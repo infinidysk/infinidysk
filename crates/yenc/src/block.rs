@@ -53,6 +53,17 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
         use std::arch::is_x86_feature_detected as has;
         let kernels = [
             (
+                "vbmi2",
+                has!("avx2")
+                    && has!("popcnt")
+                    && has!("bmi1")
+                    && has!("avx512f")
+                    && has!("avx512bw")
+                    && has!("avx512vl")
+                    && has!("avx512vbmi2"),
+                &crate::x86::VBMI2,
+            ),
+            (
                 "avx2",
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2,
