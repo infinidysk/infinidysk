@@ -74,7 +74,9 @@ pub(crate) fn decode(raw: bool, src: &[u8], dst: &mut [u8], state: &mut DecoderS
         return 0;
     }
     // rapidyenc reports no output for a raw chunk that is only the CR, or CRLF, after a
-    // carried escape. Kept so results stay identical.
+    // carried escape. Kept so results stay identical. rapidyenc's AVX2 path also drops
+    // that escaped CR from a longer chunk that starts one or two bytes before a 64-byte
+    // boundary; this decoder keeps it at every address (`plain_decode_ignores_chunk_address`).
     let carried_cr_only = raw && state.0 == ESC && (src == b"\r" || src == b"\r\n");
     let mut phase = match state.0 {
         ESC => ESC,

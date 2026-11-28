@@ -5,7 +5,7 @@
 //! results as the reference after it is removed.
 
 use crate::block::{self, Supported};
-use crate::{DecoderState, rust};
+use crate::{DecodeEnd, DecoderState, rust};
 
 /// `SplitMix64`: deterministic test data without a dependency.
 struct Rng(u64);
@@ -240,15 +240,54 @@ struct Run {
     name: &'static str,
     kernel: Option<Supported>,
     digest: u64,
+    /// Inputs decoded so far, to name the failing one.
+    inputs: usize,
+}
+
+/// The first field in which one call differs from rapidyenc's: consumed bytes, end
+/// marker, output, carried state.
+fn first_difference(
+    (used, end, out, state): (usize, DecodeEnd, &[u8], DecoderState),
+    (ref_used, ref_end, ref_out, ref_state): (usize, DecodeEnd, &[u8], DecoderState),
+) -> Option<String> {
+    if used != ref_used {
+        return Some(format!("consumed {used} bytes, rapidyenc {ref_used}"));
+    }
+    if end != ref_end {
+        return Some(format!("end {end:?}, rapidyenc {ref_end:?}"));
+    }
+    if out != ref_out {
+        let at = out.iter().zip(ref_out).position(|(a, b)| a != b);
+        let at = at.unwrap_or_else(|| out.len().min(ref_out.len()));
+        return Some(format!(
+            "output differs at byte {at} ({:?}, rapidyenc {:?}); {} bytes, rapidyenc {}",
+            out.get(at),
+            ref_out.get(at),
+            out.len(),
+            ref_out.len(),
+        ));
+    }
+    (state != ref_state).then(|| format!("state {state:?}, rapidyenc {ref_state:?}"))
 }
 
 impl Run {
+    fn new(name: &'static str, kernel: Option<Supported>) -> Self {
+        Self {
+            name,
+            kernel,
+            digest: 0,
+            inputs: 0,
+        }
+    }
+
     /// Decodes `wire` in calls of the (input length, spare capacity) pairs `schedule`
     /// returns, and compares every call with rapidyenc.
     fn stream(&mut self, wire: &[u8], schedule: &mut dyn FnMut() -> (usize, usize)) {
         /// Bytes already in the output buffer, which the decoder must not touch.
         const PREFIX: [u8; 3] = [0xa5; 3];
         let name = self.name;
+        let input_number = self.inputs;
+        self.inputs += 1;
         let mut state = DecoderState::default();
         let mut reference_state = DecoderState::default();
         let mut pos = 0;
@@ -271,11 +310,17 @@ impl Run {
             let (used, end) = block::decode_incremental(self.kernel, input, &mut out, &mut state);
             assert_eq!(out.capacity(), capacity, "{name} grew the output buffer");
             let expected = crate::decode_incremental(input, &mut reference, &mut reference_state);
-            assert!(
-                (used, end) == expected && out == reference && state == reference_state,
-                "{name} differs from rapidyenc at input offset {pos}: {} bytes, {spare} spare",
-                input.len(),
+            let difference = first_difference(
+                (used, end, &out, state),
+                (expected.0, expected.1, &reference, reference_state),
             );
+            if let Some(difference) = difference {
+                panic!(
+                    "{name}, input {input_number} of this run, call at offset {pos} ({} \
+                     bytes, {spare} spare): {difference}",
+                    input.len(),
+                );
+            }
 
             fold(
                 &mut self.digest,
@@ -293,7 +338,8 @@ impl Run {
         }
     }
 
-    /// The whole input in one call.
+    /// The whole input in one call, and the rest after an end marker in more calls. An
+    /// empty input makes no call; `empty_input_matches_rapidyenc` covers that case.
     fn whole(&mut self, wire: &[u8]) {
         self.stream(wire, &mut || (wire.len(), wire.len()));
     }
@@ -325,11 +371,7 @@ fn sections(name: &'static str, kernel: Option<Supported>) -> Vec<(&'static str,
 
     let mut rng = Rng(0x1966);
     let mut done = Vec::new();
-    let mut run = Run {
-        name,
-        kernel,
-        digest: 0,
-    };
+    let mut run = Run::new(name, kernel);
     let mut finish = |name, run: &mut Run| done.push((name, std::mem::take(&mut run.digest)));
 
     // Seed 1025, as the benchmark corpus uses.
@@ -519,6 +561,68 @@ fn encode_matches_rapidyenc() {
     assert_eq!(digest, ENCODE_GOLDEN);
 }
 
+/// An empty call changes nothing, whatever state it carries in.
+#[test]
+fn empty_input_matches_rapidyenc() {
+    const STATES: &[&[u8]] = &[
+        b"", b"=", b"\r", b"\r\n", b"\r\n.", b"\r\n=", b"\r\n.\r", b"x", b"x\r",
+    ];
+    let kernels = block::available().into_iter();
+    let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        for prefix in STATES {
+            for spare in [0, 1, 64] {
+                let (mut state, mut reference_state) =
+                    (DecoderState::default(), DecoderState::default());
+                let mut out = Vec::with_capacity(prefix.len() + spare);
+                let mut reference = Vec::with_capacity(prefix.len() + spare);
+                block::decode_incremental(kernel, prefix, &mut out, &mut state);
+                crate::decode_incremental(prefix, &mut reference, &mut reference_state);
+                let got = block::decode_incremental(kernel, &[], &mut out, &mut state);
+                let expected = crate::decode_incremental(&[], &mut reference, &mut reference_state);
+                let difference = first_difference(
+                    (got.0, got.1, &out, state),
+                    (expected.0, expected.1, &reference, reference_state),
+                );
+                assert!(
+                    difference.is_none(),
+                    "{name} after {prefix:?}: {difference:?}"
+                );
+            }
+        }
+    }
+}
+
+/// rapidyenc's plain decode with AVX2 drops an escaped CR when a raw chunk starts one
+/// byte before a 64-byte boundary (and an escaped CR of CRLF two bytes before it). The
+/// Rust decoder keeps the byte at every address. Only a chunk that is just CR or CRLF
+/// after a carried escape loses the byte, as with rapidyenc at every address.
+#[test]
+fn plain_decode_ignores_chunk_address() {
+    let mut backing = vec![0u8; 512];
+    let base = backing.as_ptr().align_offset(64);
+    for (chunk, decoded) in [
+        ([&b"\r"[..], &[b'x'; 159]].concat(), 160),
+        ([&b"\r\n"[..], &[b'x'; 158]].concat(), 159),
+    ] {
+        let mut first = None;
+        for offset in 0..64 {
+            backing[base + offset..base + offset + chunk.len()].copy_from_slice(&chunk);
+            let src = &backing[base + offset..base + offset + chunk.len()];
+            let mut state = DecoderState::default();
+            rust::decode(true, b"x=", &mut [0; 2], &mut state);
+            let mut out = vec![0; chunk.len()];
+            let written = rust::decode(true, src, &mut out, &mut state);
+            assert_eq!(written, decoded, "{} bytes at offset {offset}", chunk.len());
+            let result = (out, state);
+            assert!(
+                first.get_or_insert_with(|| result.clone()) == &result,
+                "offset {offset}"
+            );
+        }
+    }
+}
+
 #[test]
 fn plain_decode_matches_rapidyenc() {
     let mut rng = Rng(0x1966);
@@ -596,11 +700,7 @@ fn long_calls_match_rapidyenc() {
     let kernels = block::available().into_iter();
     let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
     for (name, kernel) in kernels.chain([("scalar", None)]) {
-        let mut run = Run {
-            name,
-            kernel,
-            digest: 0,
-        };
+        let mut run = Run::new(name, kernel);
         for offset in 0..64 {
             run.whole(&mixed[offset..]);
         }
@@ -637,7 +737,7 @@ proptest::proptest! {
         let kernels = block::available().into_iter().map(|(name, kernel)| (name, Some(kernel)));
         for (name, kernel) in kernels.chain([("scalar", None)]) {
             let mut calls = schedule.iter().copied().cycle();
-            let mut run = Run { name, kernel, digest: 0 };
+            let mut run = Run::new(name, kernel);
             run.stream(&wire, &mut || calls.next().expect("a nonempty schedule repeats"));
         }
     }
