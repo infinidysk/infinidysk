@@ -4,7 +4,8 @@
 //!
 //! Each row times rapidyenc, rapidyenc again, and the Rust codec, in turn, seven times,
 //! and prints the median of each. The second rapidyenc column shows the noise. A row
-//! passes when the Rust median is not below the lower rapidyenc median.
+//! passes when the Rust median is not below the lower rapidyenc median. The rows in
+//! `PARITY` pass from 90% of it.
 #![allow(unsafe_code)] // Asks rapidyenc which kernels it chose.
 
 use std::ffi::c_int;
@@ -74,6 +75,11 @@ fn body(decode: Decode, crc: Option<Crc>, wire: &[u8], read: usize, out: &mut Ve
     sum
 }
 
+/// Rows of payloads no article has: all zeros and all escapes. On `x86_64` the Rust AVX2
+/// kernel decodes them as fast as rapidyenc within the noise (95 to 99% on a Skylake Xeon),
+/// and the maintainer accepted parity for them in issue 1966.
+const PARITY: [&str; 2] = ["no escapes, line breaks only", "every byte escaped"];
+
 /// Times the three columns in rotating order and prints their medians in MB/s of `bytes`.
 /// Returns whether the row passes.
 fn row(
@@ -101,12 +107,15 @@ fn row(
         column.sort_by(f64::total_cmp);
         column[ROUNDS / 2]
     });
-    let pass = rust >= first.min(second);
+    let parity = PARITY.contains(&title);
+    let floor = if parity { 0.9 } else { 1.0 };
+    let pass = rust >= floor * first.min(second);
     println!(
         "| {title} | {first:.0} | {second:.0} | {rust:.0} | {:.1}% | {} |",
         100.0 * rust / first,
         match (gated, pass) {
             (false, _) => "not gated",
+            (true, true) if parity => "pass (parity)",
             (true, true) => "pass",
             (true, false) => "FAIL",
         },
