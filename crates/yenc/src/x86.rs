@@ -431,10 +431,22 @@ unsafe fn plain_run<const SPARSE: bool>(
             let mut remove = mask;
             if starts & (dot | mask_eq) != 0 {
                 let vcr = _mm256_set1_epi8(b'\r'.cast_signed());
-                let cr = || wide(_mm256_cmpeq_epi8(a, vcr)) | wide(_mm256_cmpeq_epi8(b, vcr)) << 32;
-                match plain_line_starts(block, starts, carry_starts, breaks, mask_eq, dot, cr) {
-                    Some(stuffed) => remove |= stuffed,
-                    None => break true,
+                // A line may start with `=` or `.`. Most `=` there are an escaped byte;
+                // `=y` is a control line, and more than one such line start is rare.
+                let equals = starts & mask_eq;
+                if equals != 0 {
+                    let at = equals.trailing_zeros() as usize;
+                    if equals & (equals - 1) != 0 || *block.add(at + 1) == b'y' {
+                        break true;
+                    }
+                }
+                if starts & dot != 0 {
+                    let cr =
+                        wide(_mm256_cmpeq_epi8(a, vcr)) | wide(_mm256_cmpeq_epi8(b, vcr)) << 32;
+                    match stuffed_line_starts(carry_starts, breaks, mask_eq, dot, cr) {
+                        Some(stuffed) => remove |= stuffed,
+                        None => break true,
+                    }
                 }
             }
             if mask & ((mask_eq << 1) | esc) != 0 {
@@ -462,40 +474,22 @@ unsafe fn plain_run<const SPARSE: bool>(
     }
 }
 
-/// The line starts of a plain block, which may start with `.` or `=`. Most of these are
-/// an escaped byte or a stuffed dot, which the masks settle: returns the stuffed dots to
-/// remove, or `None` when scalar code must decide (a control line, a `.` that may start
-/// the terminator, a dot line start carried from the block before). `cr` makes the CR
-/// mask, which only a `.` at a line start needs.
+/// The stuffed dots of a plain block in which a line starts with `.`: `dot`, `cr` and
+/// `mask_eq` mark those bytes, `breaks` CR and LF. Returns the dots to remove, or `None`
+/// when scalar code must decide: a `.` that may start the terminator, or one at a line
+/// start carried from the block before.
 ///
-/// SAFETY: `block` is readable for 65 bytes.
-#[expect(
-    clippy::inline_always,
-    reason = "part of the hot loops of `plain_run` and `plain_run_vbmi2`"
-)]
-#[inline(always)]
-unsafe fn plain_line_starts(
-    block: *const u8,
-    starts: u64,
+/// Not inlined: about one block in 500 of article data comes here, and inside the loops
+/// of `plain_run` and `plain_run_vbmi2` this code made the common path 5% slower on Zen 3.
+#[cold]
+#[inline(never)]
+fn stuffed_line_starts(
     carry_starts: u64,
     breaks: u64,
     mask_eq: u64,
     dot: u64,
-    cr: impl FnOnce() -> u64,
+    cr: u64,
 ) -> Option<u64> {
-    let equals = starts & mask_eq;
-    if equals != 0 {
-        // `=y` is a control line. More than one such line start is rare.
-        let at = equals.trailing_zeros() as usize;
-        // SAFETY: `at` is below 64, and the caller guarantees 65 bytes.
-        if equals & (equals - 1) != 0 || unsafe { *block.add(at + 1) } == b'y' {
-            return None;
-        }
-    }
-    if starts & dot == 0 {
-        return Some(0);
-    }
-    let cr = cr();
     // Directly after CRLF. The byte after the block is in no mask: the last byte counts as
     // followed by anything.
     let last = 1 << 63;
@@ -574,10 +568,21 @@ unsafe fn plain_run_vbmi2<const SPARSE: bool>(
             let starts = (breaks << 2) | carry_starts;
             let mut remove = mask;
             if starts & (dot | mask_eq) != 0 {
-                let cr = || both(a, b, vcr, vcr);
-                match plain_line_starts(block, starts, carry_starts, breaks, mask_eq, dot, cr) {
-                    Some(stuffed) => remove |= stuffed,
-                    None => break true,
+                // A line may start with `=` or `.`. Most `=` there are an escaped byte;
+                // `=y` is a control line, and more than one such line start is rare.
+                let equals = starts & mask_eq;
+                if equals != 0 {
+                    let at = equals.trailing_zeros() as usize;
+                    if equals & (equals - 1) != 0 || *block.add(at + 1) == b'y' {
+                        break true;
+                    }
+                }
+                if starts & dot != 0 {
+                    let cr = both(a, b, vcr, vcr);
+                    match stuffed_line_starts(carry_starts, breaks, mask_eq, dot, cr) {
+                        Some(stuffed) => remove |= stuffed,
+                        None => break true,
+                    }
                 }
             }
             let after = (mask_eq << 1) | esc;
