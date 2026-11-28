@@ -25,7 +25,7 @@ type TailFn = unsafe fn(*const u8, usize, *mut u8, Lut) -> Option<(usize, bool)>
 /// The block routines of one CPU feature level.
 pub(crate) struct Kernel {
     /// Decodes whole blocks starting in the DATA state, while a block and its look-ahead
-    /// byte remain. Returns the input consumed (a multiple of 64), the output written, and
+    /// byte remain. Returns the input consumed, the output written, and
     /// whether the last consumed byte was an unescaped `=`. Stops early at a block that
     /// scalar code must decide.
     ///
@@ -47,7 +47,11 @@ pub(crate) fn available() -> Vec<(&'static str, &'static Kernel)> {
     let found = {
         use std::arch::is_x86_feature_detected as has;
         let kernels = [
-            ("avx2", has!("avx2"), &crate::x86::AVX2),
+            (
+                "avx2",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2,
+            ),
             ("ssse3", has!("ssse3"), &crate::x86::SSSE3),
         ];
         let supported = kernels.into_iter().filter(|kernel| kernel.1);
@@ -103,9 +107,22 @@ pub(crate) const fn byte_popcounts(mask: u64) -> u64 {
 #[inline(never)]
 pub(crate) unsafe fn stuffed_dots(
     block: *const u8,
-    mut starts: u64,
+    starts: u64,
     last_in_call: bool,
 ) -> Option<u64> {
+    // SAFETY: passed on from the caller.
+    unsafe { line_starts(block, starts, last_in_call) }.ok()
+}
+
+/// [`stuffed_dots`], with the first candidate that scalar code must decide as the error.
+///
+/// SAFETY: as for [`stuffed_dots`].
+#[inline]
+pub(crate) unsafe fn line_starts(
+    block: *const u8,
+    mut starts: u64,
+    last_in_call: bool,
+) -> Result<u64, usize> {
     let mut dots = 0u64;
     while starts != 0 {
         let at = starts.trailing_zeros() as usize;
@@ -118,17 +135,17 @@ pub(crate) unsafe fn stuffed_dots(
             ([*here.sub(2), *here.sub(1)], *here, next)
         };
         if first == b'=' && next == b'y' {
-            return None;
+            return Err(at);
         }
         if first == b'.' && before == *b"\r\n" {
             if matches!(next, b'\r' | b'=') {
-                return None;
+                return Err(at);
             }
             dots |= 1 << at;
         }
         starts &= starts - 1;
     }
-    Some(dots)
+    Ok(dots)
 }
 
 /// The state after a kernel run, from the escape carry and the last three bytes consumed.
@@ -204,7 +221,15 @@ pub(crate) fn decode_incremental(
         unsafe { dst.set_len(dst.len() + written) };
         if consumed > 0 {
             used += consumed;
-            state.0 = exit_state(esc, &src[used - 3..used]);
+            state.0 = if let Some(last) = src[..used].last_chunk::<3>() {
+                exit_state(esc, last)
+            } else {
+                // The kernel stopped less than three bytes into the call. It started in
+                // the DATA state, so the bytes before the call count as data.
+                let mut last = [b'x'; 3];
+                last[3 - used..].copy_from_slice(&src[..used]);
+                exit_state(esc, &last)
+            };
         }
         // With a block and its look-ahead byte still unread, the kernel stopped at a
         // block it would not take. Scalar code decodes that block.

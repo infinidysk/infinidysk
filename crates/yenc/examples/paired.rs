@@ -74,24 +74,27 @@ fn body(decode: Decode, crc: Option<Crc>, wire: &[u8], read: usize, out: &mut Ve
     sum
 }
 
-/// Times the three columns in turn and prints their medians in MB/s of `bytes`.
+/// Times the three columns in rotating order and prints their medians in MB/s of `bytes`.
 /// Returns whether the row passes.
 fn row(
     title: &str,
     bytes: usize,
     iterations: usize,
     gated: bool,
-    mut columns: [&mut dyn FnMut(); 3],
+    columns: &mut [&mut dyn FnMut(); 3],
 ) -> bool {
     let megabytes = f64::from(u32::try_from(bytes * iterations).expect("below 4 GB")) / 1e6;
     let mut samples: [Vec<f64>; 3] = Default::default();
-    for _ in 0..ROUNDS {
-        for (column, run) in samples.iter_mut().zip(columns.iter_mut()) {
+    for round in 0..ROUNDS {
+        // Another column goes first in each round, so that none always runs in the same
+        // position.
+        for turn in 0..3 {
+            let column = (round + turn) % 3;
             let started = Instant::now();
             for _ in 0..iterations {
-                run();
+                columns[column]();
             }
-            column.push(megabytes / started.elapsed().as_secs_f64());
+            samples[column].push(megabytes / started.elapsed().as_secs_f64());
         }
     }
     let [first, second, rust] = samples.map(|mut column| {
@@ -141,7 +144,7 @@ fn decode_row(title: &str, payload: &[u8], wire: &[u8], read: usize, with_crc: b
         payload.len(),
         iterations,
         true,
-        [
+        &mut [
             &mut || {
                 black_box(body(
                     rapidyenc::decode_incremental,
@@ -173,6 +176,38 @@ fn decode_row(title: &str, payload: &[u8], wire: &[u8], read: usize, with_crc: b
     )
 }
 
+/// Small articles, each one different. One small article decoded over and over lets the
+/// CPU learn its branches, which no real stream does: rapidyenc then ran 25% faster than
+/// on the same number of different articles.
+fn small_articles_row(title: &str, payload: &[u8], size: usize) -> bool {
+    let parts: Vec<(&[u8], Vec<u8>)> = payload
+        .chunks_exact(size)
+        .map(|part| (part, wire_body(&rapidyenc::encode(part, 128))))
+        .collect();
+    let all = |decode: Decode, out: &mut Vec<u8>, check: bool| {
+        for (part, wire) in &parts {
+            body(decode, None, black_box(wire), 128 * 1024, out);
+            assert!(!check || out == part, "{title}: wrong output");
+        }
+        black_box(&out);
+    };
+    let buffer = || Vec::with_capacity(2 * size);
+    let (mut a, mut b, mut c) = (buffer(), buffer(), buffer());
+    all(rapidyenc::decode_incremental, &mut a, true);
+    all(rust::decode_incremental, &mut c, true);
+    row(
+        title,
+        parts.len() * size,
+        300,
+        true,
+        &mut [
+            &mut || all(rapidyenc::decode_incremental, &mut a, false),
+            &mut || all(rapidyenc::decode_incremental, &mut b, false),
+            &mut || all(rust::decode_incremental, &mut c, false),
+        ],
+    )
+}
+
 /// One CRC row over `data` in continuation chunks.
 fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> bool {
     let sum = |crc: Crc| data.chunks(chunk).fold(0, crc);
@@ -186,7 +221,7 @@ fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> bool {
         data.len(),
         2000,
         gated,
-        [
+        &mut [
             &mut || {
                 black_box(sum(rapidyenc::crc32));
             },
@@ -245,16 +280,16 @@ fn main() {
             *byte = byte.wrapping_add(128);
         }
     }
-    let small = &article[..4096];
     for (title, data) in [
         ("no escapes, line breaks only", &plain[..]),
         ("every byte escaped", &escaped[..]),
         ("twice the escape rate", &twice[..]),
-        ("4 KiB article", small),
     ] {
         let wire = wire_body(&rapidyenc::encode(data, 128));
         gate(title, decode_row(title, data, &wire, 128 * 1024, false));
     }
+    let title = "4 KiB articles, each one different";
+    gate(title, small_articles_row(title, &article, 4096));
     // rapidyenc's encoder escapes a leading dot; many posters do not, and NNTP stuffs it.
     let title = "every line starts with a stuffed dot";
     let stuffed = [&b".."[..], &[b'.'; 127], b"\r\n"]

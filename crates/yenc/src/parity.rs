@@ -567,6 +567,57 @@ fn crc32_matches_rapidyenc() {
     assert_eq!(crc, CRC_GOLDEN);
 }
 
+/// Long calls on data that changes character. The AVX2 kernel starts each call at a cache
+/// line of the input, switches between two loops by how many bytes it removes, and stops
+/// in the middle of a block at a control line.
+#[test]
+fn long_calls_match_rapidyenc() {
+    let mut rng = Rng(0x1966_0002);
+    let article = crate::encode(&Rng(1025).bytes(40_000), 128);
+    let lines_only = crate::encode(&vec![0; 40_000], 128);
+    let all_dots = encode_keeping_dots(&vec![4; 40_000], 128);
+    let all_escaped = crate::encode(&vec![214; 20_000], 128);
+    let few_escapes: Vec<u8> = (0..40_000)
+        .map(|_| if rng.below(100) == 0 { 214 } else { 0 })
+        .collect();
+    let few_escapes = crate::encode(&few_escapes, 128);
+    let parts: [&[u8]; 8] = [
+        &lines_only,
+        &article,
+        &all_dots,
+        &lines_only,
+        &all_escaped,
+        &few_escapes,
+        &article,
+        &lines_only,
+    ];
+    let mixed = wire_body(&parts.join(&b"\r\n"[..]));
+
+    let kernels = block::available().into_iter();
+    let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
+    for (name, kernel) in kernels.chain([("scalar", None)]) {
+        let mut run = Run {
+            name,
+            kernel,
+            digest: 0,
+        };
+        for offset in 0..64 {
+            run.whole(&mixed[offset..]);
+        }
+        run.stream(&mixed, &mut || (128 * 1024, mixed.len()));
+        for limit in [70_000, 20_000, 5000] {
+            run.chunks(&mixed, &mut rng, limit);
+        }
+        // An end marker at every position of a block, after a long run of plain blocks.
+        for at in 0..130 {
+            for marker in [&b"\r\n=yend\r\n"[..], b"\r\n.\r\n", b"\r\n.=y", b"=\r\n"] {
+                let wire = [&mixed[..8000 + at], marker, &mixed[..300]].concat();
+                run.whole(&wire);
+            }
+        }
+    }
+}
+
 proptest::proptest! {
     #![proptest_config(proptest::test_runner::Config {
         cases: 128,

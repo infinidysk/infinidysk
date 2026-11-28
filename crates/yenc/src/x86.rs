@@ -5,14 +5,14 @@ use core::arch::x86_64::{
     __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
     _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
-    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8, _mm256_alignr_epi8,
-    _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8,
-    _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
+    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
+    _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_min_epu8,
+    _mm256_movemask_epi8, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
     _mm256_storeu_si256, _mm256_sub_epi8,
 };
 
-use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, stuffed_dots};
+use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffed_dots};
 
 pub(crate) static SSSE3: Kernel = Kernel {
     blocks: blocks_ssse3,
@@ -88,7 +88,8 @@ unsafe fn compact_block(
 /// `=` bytes, and `shifted` is `equals` moved up by one bit with the escape carry in bit 0.
 /// Slower than the loops in `blocks_*`, but right for every block, including one where an
 /// escaped byte is itself `=`, CR or LF. Returns the new end of the output and whether the
-/// last byte is an unescaped `=`.
+/// last byte is an unescaped `=`. The bytes in `beyond` are not part of the block: they are
+/// removed whatever they are.
 ///
 /// SAFETY: `src` is readable for 64 bytes, and `dst` is writable for 16 bytes past the
 /// output position of each 16-byte group.
@@ -102,6 +103,7 @@ unsafe fn block_from_masks(
     remove: u64,
     equals: u64,
     shifted: u64,
+    beyond: u64,
 ) -> (*mut u8, bool) {
     const EVEN: u64 = 0x5555_5555_5555_5555;
     // In a run of `=`, every second one is escaped by the one before it. Adding the run
@@ -109,7 +111,7 @@ unsafe fn block_from_masks(
     let starts = equals & !shifted;
     let escapes = (equals.wrapping_add(starts & EVEN) ^ EVEN) & equals;
     let escaped = (escapes << 1) | (shifted & 1);
-    let mask = remove & !escaped;
+    let mask = (remove & !escaped) | beyond;
     let quoted = expand_mask(escaped);
     let (v42, v64) = (_mm_set1_epi8(42), _mm_set1_epi8(64));
     // SAFETY: the caller guarantees the 64-byte read and passes on the store guarantee.
@@ -196,7 +198,7 @@ unsafe fn blocks_ssse3(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
             carry_starts = breaks >> 62;
             let shifted = (mask_eq << 1) | u64::from(esc);
             if mask & shifted != 0 {
-                (out, esc) = block_from_masks(block, out, lut, mask | dots, mask_eq, shifted);
+                (out, esc) = block_from_masks(block, out, lut, mask | dots, mask_eq, shifted, 0);
                 carry_eq = _mm_set1_epi8(-i8::from(esc));
                 pos += BLOCK;
                 continue;
@@ -220,91 +222,333 @@ unsafe fn blocks_ssse3(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
     (pos, unsafe { out.offset_from_unsigned(dst) }, esc)
 }
 
-/// See [`Kernel::blocks`]. The same loop as `blocks_ssse3` with 32-byte compares.
-#[target_feature(enable = "avx2")]
+/// Where `blocks_avx2` is in its input and output, and what the last block left behind.
+struct Cursor {
+    pos: usize,
+    out: *mut u8,
+    /// 1 when the last byte consumed is an unescaped `=`.
+    esc: u64,
+    /// Line-start candidates that fall on bytes 0 and 1 of the next block.
+    carry_starts: u64,
+}
+
+/// Blocks per decision between the two loops of `blocks_avx2`. Leaving a loop costs about
+/// as much as three blocks.
+const WINDOW: usize = 256;
+/// Blocks before the first decision of a call.
+const FIRST_WINDOW: usize = 64;
+/// `blocks_avx2` tests for blocks without `=`, CR or LF while fewer than one input byte in
+/// this many is removed.
+const SPARSE_BELOW: usize = 37;
+
+/// See [`Kernel::blocks`].
+///
+/// The common block runs in `plain_run`, a loop without calls, so that its state stays in
+/// registers. A block that needs more (the first bytes of a call, a control line, a `.`
+/// that may start the terminator, an escaped `=`, CR or LF) goes through `general_block`.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
-    let table = _mm256_broadcastsi128_si256(special_table());
-    let fifteen = _mm256_set1_epi8(15);
+    let mut cur = Cursor {
+        pos: 0,
+        out: dst,
+        esc: 0,
+        carry_starts: 0,
+    };
+    // Whether the byte before `pos` is a `=` exactly when `esc` is set, which lets
+    // `plain_run` find escaped bytes with a load one byte back.
+    let mut exact = false;
+    // Whether blocks without `=`, CR or LF are common enough to test for. In article data
+    // they are not, and a test the CPU cannot predict costs more than it saves.
+    let mut sparse = false;
+    // Input and output bytes of the plain blocks since the last decision.
+    let (mut seen, mut written, mut window) = (0, 0, FIRST_WINDOW);
+    if let Some(last) = len.checked_sub(NEED) {
+        while cur.pos <= last {
+            if exact {
+                let (from, from_out) = (cur.pos, cur.out);
+                let stop = last.min(from + (window - seen / BLOCK - 1) * BLOCK);
+                // SAFETY: `stop + 65 <= len`, `from` is above 0 because a general block
+                // came first, and the caller guarantees the buffers and the table.
+                let rare = unsafe {
+                    let rare = if sparse {
+                        plain_run::<true>(src, stop, lut.cast(), &mut cur)
+                    } else {
+                        plain_run::<false>(src, stop, lut.cast(), &mut cur)
+                    };
+                    written += cur.out.offset_from_unsigned(from_out);
+                    rare
+                };
+                seen += cur.pos - from;
+                if seen >= window * BLOCK {
+                    // Line breaks alone remove about 1.5% of the input, a stuffed dot on
+                    // every line 2.3%, article data more than 3%.
+                    sparse = (seen - written) * SPARSE_BELOW < seen;
+                    (seen, written, window) = (0, 0, WINDOW);
+                }
+                if !rare {
+                    continue;
+                }
+            }
+            // The first block of a call ends where the loads of `plain_run` fit best: its
+            // second 32-byte load then stays inside one cache line. A load that crosses
+            // lines there made the loop 15% slower on Skylake.
+            let take = if cur.pos == 0 {
+                BLOCK - (src.addr() + 32) % BLOCK
+            } else {
+                BLOCK
+            };
+            // SAFETY: `cur.pos + 65 <= len`, and the caller guarantees the rest.
+            match unsafe { general_block(src, lut, &mut cur, take) } {
+                Step::Decoded(is_exact) => exact = is_exact,
+                Step::Stop => break,
+            }
+        }
+    }
+    // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
+    (
+        cur.pos,
+        unsafe { cur.out.offset_from_unsigned(dst) },
+        cur.esc != 0,
+    )
+}
+
+/// Decodes blocks from `cur.pos` up to the one at `stop` while they are plain: no line
+/// starts with `.` or `=`, and no escaped byte is `=`, CR or LF. With `SPARSE`, a block
+/// without `=`, CR or LF is tested for and copied. Returns whether it stopped at a block
+/// that is not plain.
+///
+/// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
+/// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
+/// come, and `lut` is the compaction table.
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn plain_run<const SPARSE: bool>(
+    src: *const u8,
+    stop: usize,
+    lut: *const u8,
+    cur: &mut Cursor,
+) -> bool {
+    // Entry `x & 15` equals `x` only for CR and LF. A byte above 127 looks up 0.
+    let breaks_table = _mm256_broadcastsi128_si256(_mm_set_epi8(
+        -128, -128, 13, -128, -128, 10, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
+    ));
     let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
     let veq = _mm256_set1_epi8(b'='.cast_signed());
+    let vdot = _mm256_set1_epi8(b'.'.cast_signed());
     let wide = |lane: __m256i| u64::from(_mm256_movemask_epi8(lane).cast_unsigned());
-    let mut carry_eq = _mm256_setzero_si256();
-    // Line-start candidates that fall on bytes 0 and 1 of the next block.
-    let mut carry_starts = 0u64;
-    let mut esc = false;
-    let mut pos = 0;
-    let mut out = dst;
-    'blocks: while pos + NEED <= len {
-        // SAFETY: the loop condition keeps the block and the byte after it inside `src`.
-        // The output is never longer than the input, so every store ends inside the first
-        // `pos + 64` bytes of `dst`. A line-start candidate has its two earlier bytes in
-        // this block, or in the block before it when it is carried over.
-        unsafe {
-            let block = src.add(pos);
+    let table = _mm256_broadcastsi128_si256(special_table());
+    let fifteen = _mm256_set1_epi8(15);
+    let mut out = cur.out;
+    let mut esc = cur.esc;
+    let mut carry_starts = cur.carry_starts;
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
+    // The output is never longer than the input, so every store ends inside the first
+    // `pos + 64` bytes of the output.
+    unsafe {
+        let mut block = src.add(cur.pos);
+        let end = src.add(stop);
+        let rare = loop {
+            if block > end {
+                break false;
+            }
             let a = _mm256_loadu_si256(block.cast());
             let b = _mm256_loadu_si256(block.add(32).cast());
-            // `=`, CR and LF.
-            let sp_a =
-                _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
-            let sp_b =
-                _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
-            let mask = wide(sp_a) | wide(sp_b) << 32;
-            if !esc && carry_starts == 0 && mask == 0 {
-                _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
-                _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
-                out = out.add(BLOCK);
-                pos += BLOCK;
-                continue;
-            }
-            let eq_a = _mm256_cmpeq_epi8(a, veq);
-            let eq_b = _mm256_cmpeq_epi8(b, veq);
-            let mask_eq = wide(eq_a) | wide(eq_b) << 32;
-            // The byte two after a CR or LF may start a line.
-            let breaks = mask & !mask_eq;
-            let mut starts = (breaks << 2) | carry_starts;
-            let mut dots = 0u64;
-            while starts != 0 {
-                let at = starts.trailing_zeros() as usize;
-                let first = *block.add(at);
-                if first == b'.' || (first == b'=' && *block.add(at + 1) == b'y') {
-                    match stuffed_dots(block, starts, false) {
-                        Some(found) => dots = found,
-                        None => break 'blocks,
-                    }
-                    break;
+            let (mask, mask_eq, breaks);
+            if SPARSE {
+                // `=`, CR and LF in one lookup, so that the test comes early.
+                let sp_a =
+                    _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
+                let sp_b =
+                    _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
+                mask = wide(sp_a) | wide(sp_b) << 32;
+                if mask | carry_starts | esc == 0 {
+                    _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
+                    _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
+                    out = out.add(BLOCK);
+                    block = block.add(BLOCK);
+                    continue;
                 }
-                starts &= starts - 1;
+                mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
+                breaks = mask & !mask_eq;
+            } else {
+                let breaks_a = _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(breaks_table, a));
+                let breaks_b = _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(breaks_table, b));
+                breaks = wide(breaks_a) | wide(breaks_b) << 32;
+                mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
+                mask = breaks | mask_eq;
+            }
+            // The byte two after a CR or LF may start a line.
+            let dot = wide(_mm256_cmpeq_epi8(a, vdot)) | wide(_mm256_cmpeq_epi8(b, vdot)) << 32;
+            let starts = (breaks << 2) | carry_starts;
+            let mut remove = mask;
+            if starts & (dot | mask_eq) != 0 {
+                // A line may start with `.` or `=`. Most of these are an escaped byte or a
+                // stuffed dot, which is settled here.
+                let equals = starts & mask_eq;
+                if equals != 0 {
+                    // `=y` is a control line. More than one such line start is rare.
+                    let at = equals.trailing_zeros() as usize;
+                    if equals & (equals - 1) != 0 || *block.add(at + 1) == b'y' {
+                        break true;
+                    }
+                }
+                if starts & dot != 0 {
+                    let vcr = _mm256_set1_epi8(b'\r'.cast_signed());
+                    let cr =
+                        wide(_mm256_cmpeq_epi8(a, vcr)) | wide(_mm256_cmpeq_epi8(b, vcr)) << 32;
+                    // Directly after CRLF. The byte after the block is in no mask: the
+                    // last byte counts as followed by anything.
+                    let last = 1 << 63;
+                    let stuffed = (cr << 2) & ((breaks & !cr) << 1) & dot;
+                    if carry_starts & dot != 0 || stuffed & (((cr | mask_eq) >> 1) | last) != 0 {
+                        break true;
+                    }
+                    remove |= stuffed;
+                }
+            }
+            if mask & ((mask_eq << 1) | esc) != 0 {
+                break true;
+            }
+            // Take 42 off every byte, and 64 more off the byte after an `=`. Sparse data
+            // has few `=`, so there a test for none is cheaper.
+            let (mut out_a, mut out_b) = (_mm256_sub_epi8(a, v42), _mm256_sub_epi8(b, v42));
+            if !SPARSE || mask_eq | esc != 0 {
+                let after_a = _mm256_cmpeq_epi8(_mm256_loadu_si256(block.sub(1).cast()), veq);
+                let after_b = _mm256_cmpeq_epi8(_mm256_loadu_si256(block.add(31).cast()), veq);
+                out_a = _mm256_sub_epi8(out_a, _mm256_and_si256(after_a, v64));
+                out_b = _mm256_sub_epi8(out_b, _mm256_and_si256(after_b, v64));
             }
             carry_starts = breaks >> 62;
-            let shifted = (mask_eq << 1) | u64::from(esc);
-            if mask & shifted != 0 {
-                (out, esc) = block_from_masks(block, out, lut, mask | dots, mask_eq, shifted);
-                carry_eq = _mm256_set1_epi8(-i8::from(esc));
-                pos += BLOCK;
-                continue;
+            esc = mask_eq >> 63;
+            out = compact_avx2(out, lut, remove, out_a, out_b);
+            block = block.add(BLOCK);
+        };
+        cur.pos = block.offset_from_unsigned(src);
+        cur.out = out;
+        cur.esc = esc;
+        cur.carry_starts = carry_starts;
+        rare
+    }
+}
+
+/// Writes the bytes of `out_a` and `out_b` whose bit in `remove` is clear and returns the
+/// new end of the output.
+///
+/// SAFETY: `out` is writable for 64 bytes, and `lut` is the compaction table.
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn compact_avx2(
+    out: *mut u8,
+    lut: *const u8,
+    remove: u64,
+    out_a: __m256i,
+    out_b: __m256i,
+) -> *mut u8 {
+    // Each 16-byte group goes to the output at the number of bytes kept before it.
+    let keep = !remove;
+    let kept_1 = (keep & 0xffff).count_ones() as usize;
+    let kept_2 = (keep & 0xffff_ffff).count_ones() as usize;
+    let kept_3 = (keep << 16).count_ones() as usize;
+    let kept_4 = keep.count_ones() as usize;
+    // A table entry is 16 bytes and its index has 15 bits: twice the index, times 8.
+    let twice = (remove << 1) & 0xfffe_fffe_fffe_fffe;
+    // SAFETY: every offset is below `32768 * 16`, and the caller guarantees the stores. A
+    // byte the shuffle keeps past the end of a group is overwritten by the next group.
+    unsafe {
+        let entry = |group: u64| _mm_loadu_si128(lut.add((group & 0xffff) as usize * 8).cast());
+        let shuffle_a =
+            _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(entry(twice)), entry(twice >> 16));
+        let shuffle_b = _mm256_inserti128_si256::<1>(
+            _mm256_castsi128_si256(entry(twice >> 32)),
+            entry(twice >> 48),
+        );
+        let out_a = _mm256_shuffle_epi8(out_a, shuffle_a);
+        let out_b = _mm256_shuffle_epi8(out_b, shuffle_b);
+        _mm_storeu_si128(out.cast(), _mm256_castsi256_si128(out_a));
+        _mm_storeu_si128(out.add(kept_1).cast(), _mm256_extracti128_si256::<1>(out_a));
+        _mm_storeu_si128(out.add(kept_2).cast(), _mm256_castsi256_si128(out_b));
+        _mm_storeu_si128(out.add(kept_3).cast(), _mm256_extracti128_si256::<1>(out_b));
+        out.add(kept_4)
+    }
+}
+
+/// What `general_block` did.
+enum Step {
+    /// Decoded its bytes. Holds whether the last of them is a `=` exactly when it leaves
+    /// an escape behind.
+    Decoded(bool),
+    /// Scalar code must decide the line that starts at `cur.pos`.
+    Stop,
+}
+
+/// Decodes the first `take` bytes (1 to 64) of the block at `cur.pos`, whatever they
+/// hold. When scalar code must decide a line in them, decodes the bytes before that line.
+///
+/// SAFETY: `src` is readable from `cur.pos` for 65 bytes, with two readable bytes before
+/// it when `cur.carry_starts` is set. `cur.out` is writable for 64 bytes, and `lut` is the
+/// compaction table.
+#[inline(never)]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn general_block(src: *const u8, lut: Lut, cur: &mut Cursor, take: usize) -> Step {
+    const EVEN: u64 = 0x5555_5555_5555_5555;
+    let table = _mm256_broadcastsi128_si256(special_table());
+    let fifteen = _mm256_set1_epi8(15);
+    let veq = _mm256_set1_epi8(b'='.cast_signed());
+    let wide = |lane: __m256i| u64::from(_mm256_movemask_epi8(lane).cast_unsigned());
+    // SAFETY: the caller guarantees the block, the byte after it and the stores. A line
+    // start inside the first `take` bytes has its next byte inside those 65 bytes.
+    unsafe {
+        let block = src.add(cur.pos);
+        let a = _mm256_loadu_si256(block.cast());
+        let b = _mm256_loadu_si256(block.add(32).cast());
+        // `=`, CR and LF.
+        let sp_a = _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
+        let sp_b = _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
+        let eq_a = _mm256_cmpeq_epi8(a, veq);
+        let eq_b = _mm256_cmpeq_epi8(b, veq);
+        let (whole, whole_eq) = (wide(sp_a) | wide(sp_b) << 32, wide(eq_a) | wide(eq_b) << 32);
+        // The byte two after a CR or LF may start a line, here or in the next block.
+        let whole_starts = (u128::from(whole & !whole_eq) << 2) | u128::from(cur.carry_starts);
+        let (mut take, mut stop) = (take, false);
+        let dots = loop {
+            let inside = !0u64 >> (BLOCK - take);
+            match line_starts(block, whole_starts as u64 & inside, false) {
+                Ok(dots) => break dots,
+                Err(0) => return Step::Stop,
+                // Scalar code must decide the line that starts at byte `at`.
+                Err(at) => (take, stop) = (at, true),
             }
-            // Take 42 off every byte, and 64 more off the byte after an `=`. The byte
-            // before each 16-byte half comes from the half below it.
+        };
+        let inside = !0u64 >> (BLOCK - take);
+        let (mask, mask_eq) = (whole & inside, whole_eq & inside);
+        let remove = mask | dots | !inside;
+        let shifted = (mask_eq << 1) | cur.esc;
+        let escapes = if mask & shifted == 0 {
+            // Take 42 off every byte, and 64 more off the byte after an `=`.
+            let carry_eq = _mm256_set1_epi8(-i8::from(cur.esc != 0));
             let below_a = _mm256_permute2x128_si256::<0x21>(carry_eq, eq_a);
             let below_b = _mm256_permute2x128_si256::<0x21>(eq_a, eq_b);
             let after_a = _mm256_alignr_epi8::<15>(eq_a, below_a);
             let after_b = _mm256_alignr_epi8::<15>(eq_b, below_b);
-            let out_a = _mm256_sub_epi8(a, _mm256_add_epi8(v42, _mm256_and_si256(after_a, v64)));
-            let out_b = _mm256_sub_epi8(b, _mm256_add_epi8(v42, _mm256_and_si256(after_b, v64)));
-            carry_eq = eq_b;
-            esc = mask_eq >> 63 != 0;
-            let decoded = [
-                _mm256_castsi256_si128(out_a),
-                _mm256_extracti128_si256::<1>(out_a),
-                _mm256_castsi256_si128(out_b),
-                _mm256_extracti128_si256::<1>(out_b),
-            ];
-            out = compact_block(out, lut, mask | dots, decoded);
-            pos += BLOCK;
+            let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
+            let out_a = _mm256_sub_epi8(_mm256_sub_epi8(a, v42), _mm256_and_si256(after_a, v64));
+            let out_b = _mm256_sub_epi8(_mm256_sub_epi8(b, v42), _mm256_and_si256(after_b, v64));
+            cur.out = compact_avx2(cur.out, lut.cast(), remove, out_a, out_b);
+            mask_eq
+        } else {
+            (cur.out, _) = block_from_masks(block, cur.out, lut, remove, mask_eq, shifted, !inside);
+            // As in `block_from_masks`: the `=` that escape the byte after them.
+            (mask_eq.wrapping_add(mask_eq & !shifted & EVEN) ^ EVEN) & mask_eq
+        };
+        cur.esc = (escapes >> (take - 1)) & 1;
+        cur.carry_starts = (whole_starts >> take) as u64 & 3;
+        cur.pos += take;
+        if stop {
+            Step::Stop
+        } else {
+            Step::Decoded((cur.esc != 0) == (*block.add(take - 1) == b'='))
         }
     }
-    // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
-    (pos, unsafe { out.offset_from_unsigned(dst) }, esc)
 }
 
 /// See [`Kernel::tail`]. Both kernels use it: it runs once per call.
@@ -332,7 +576,7 @@ unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option
     // SAFETY: the caller guarantees the read, the table and `max(64 - skip, 16)` writable
     // bytes, which the stores above stay inside. The end pointer comes from `dst`.
     unsafe {
-        let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, mask_eq << 1);
+        let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, mask_eq << 1, 0);
         Some((end.offset_from_unsigned(dst), esc))
     }
 }
