@@ -4,7 +4,7 @@
 //! The digests in `GOLDEN` were recorded while rapidyenc was linked, so they keep its
 //! results as the reference after it is removed.
 
-use crate::block::{self, Kernel};
+use crate::block::{self, Supported};
 use crate::{DecoderState, rust};
 
 /// `SplitMix64`: deterministic test data without a dependency.
@@ -238,7 +238,7 @@ fn padded(front: &[u8], pre: usize, case: &[u8], post: usize) -> Vec<u8> {
 /// One kernel under test (`None` is the scalar decoder) and the digest of its results.
 struct Run {
     name: &'static str,
-    kernel: Option<&'static Kernel>,
+    kernel: Option<Supported>,
     digest: u64,
 }
 
@@ -311,7 +311,7 @@ impl Run {
 }
 
 /// The digest of every section for one kernel.
-fn sections(name: &'static str, kernel: Option<&'static Kernel>) -> Vec<(&'static str, u64)> {
+fn sections(name: &'static str, kernel: Option<Supported>) -> Vec<(&'static str, u64)> {
     /// Carried states in front of a case; node-yencode's test leaves these as a TODO.
     const STATES: &[&[u8]] = &[
         b"=", b"\r", b"\r\n", b"\r\n.", b"\r\n=", b"\r\n.\r", b"x", b"x=", b"x\r", b"x\r\n",
@@ -605,8 +605,10 @@ fn long_calls_match_rapidyenc() {
             run.whole(&mixed[offset..]);
         }
         run.stream(&mixed, &mut || (128 * 1024, mixed.len()));
+        // The same call schedule for every kernel, whichever kernels ran before.
+        let mut schedule = Rng(0x1966_0003);
         for limit in [70_000, 20_000, 5000] {
-            run.chunks(&mixed, &mut rng, limit);
+            run.chunks(&mixed, &mut schedule, limit);
         }
         // An end marker at every position of a block, after a long run of plain blocks.
         for at in 0..130 {

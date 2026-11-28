@@ -41,8 +41,13 @@ pub(crate) struct Kernel {
     pub(crate) tail: TailFn,
 }
 
+/// A kernel this CPU supports. Only [`available`] makes one, after the feature check, so
+/// safe code cannot hand [`decode_incremental`] a kernel the CPU lacks.
+#[derive(Clone, Copy)]
+pub(crate) struct Supported(&'static Kernel);
+
 /// The kernels this CPU supports with their names, fastest first.
-pub(crate) fn available() -> Vec<(&'static str, &'static Kernel)> {
+pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     #[cfg(target_arch = "x86_64")]
     let found = {
         use std::arch::is_x86_feature_detected as has;
@@ -55,18 +60,21 @@ pub(crate) fn available() -> Vec<(&'static str, &'static Kernel)> {
             ("ssse3", has!("ssse3"), &crate::x86::SSSE3),
         ];
         let supported = kernels.into_iter().filter(|kernel| kernel.1);
-        supported.map(|(name, _, kernel)| (name, kernel)).collect()
+        supported
+            .map(|(name, _, kernel)| (name, Supported(kernel)))
+            .collect()
     };
     #[cfg(target_arch = "aarch64")]
-    let found = vec![("neon", &crate::neon::NEON)];
+    // NEON is part of the aarch64 base architecture.
+    let found = vec![("neon", Supported(&crate::neon::NEON))];
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let found = Vec::new();
     found
 }
 
 /// The kernel `decode_incremental` uses, or `None` for the scalar decoder.
-pub(crate) fn best() -> Option<&'static Kernel> {
-    static BEST: LazyLock<Option<&'static Kernel>> =
+pub(crate) fn best() -> Option<Supported> {
+    static BEST: LazyLock<Option<Supported>> =
         LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
     *BEST
 }
@@ -163,14 +171,14 @@ fn exit_state(esc: bool, last: &[u8]) -> i32 {
 /// Decodes dot-stuffed yEnc from `src` into the spare capacity of `dst` with `kernel`, or
 /// with the scalar decoder when there is none.
 pub(crate) fn decode_incremental(
-    kernel: Option<&Kernel>,
+    kernel: Option<Supported>,
     src: &[u8],
     dst: &mut Vec<u8>,
     state: &mut DecoderState,
 ) -> (usize, DecodeEnd) {
     // Like rapidyenc, consume no more input than the spare output capacity.
     let src = &src[..src.len().min(dst.capacity() - dst.len())];
-    let Some(kernel) = kernel else {
+    let Some(Supported(kernel)) = kernel else {
         return scalar::decode_incremental(src, dst, state);
     };
     let lut = LUT.as_ptr();
