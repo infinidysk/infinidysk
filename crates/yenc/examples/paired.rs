@@ -6,6 +6,10 @@
 //! and prints the median of each. The second rapidyenc column shows the noise. A row
 //! passes when the Rust median is not below the lower rapidyenc median. The rows in
 //! `PARITY` pass from 90% of it.
+//!
+//! The article rows decode `ARTICLES` different articles, as a stream does. Each article
+//! is first copied into one buffer, as it arrives in the read buffer of the NNTP client,
+//! and only the decoding is timed.
 #![allow(unsafe_code)] // Asks rapidyenc which kernels it chose.
 
 use std::ffi::c_int;
@@ -22,9 +26,21 @@ unsafe extern "C" {
 const ROUNDS: usize = 7;
 /// About 700 KB, the usual article size.
 const ARTICLE: usize = 716_800;
+/// Different articles in the corpus. One article decoded over and over lets the CPU learn
+/// the branches of that article, which no stream allows. On a Ryzen 7 5800X3D rapidyenc
+/// took 18.9 cycles per 64-byte block with 0.03 mispredicted branches on one repeated
+/// article, and 26.7 cycles with 0.22 on 16 different ones; 64 gave the same as 16. The
+/// Rust AVX2 kernel has no such branch and took 23 cycles either way.
+const ARTICLES: usize = 32;
+/// Payload bytes of the small-article row: this many 4 KiB articles are too many to learn.
+const SMALL_ARTICLES_FROM: usize = 12 * ARTICLE;
+/// About this many payload bytes are decoded for one timing.
+const BYTES_PER_TIMING: usize = 300 * ARTICLE;
 
 type Decode = fn(&[u8], &mut Vec<u8>, &mut DecoderState) -> (usize, DecodeEnd);
 type Crc = fn(u32, &[u8]) -> u32;
+/// One article: its payload and its NNTP wire form.
+type Part<'a> = (&'a [u8], Vec<u8>);
 
 /// `SplitMix64` with the benchmark corpus seed.
 fn payload(len: usize) -> Vec<u8> {
@@ -39,6 +55,14 @@ fn payload(len: usize) -> Vec<u8> {
     }
     data.truncate(len);
     data
+}
+
+/// `data` as articles of `size` bytes.
+fn articles(data: &[u8], size: usize) -> Vec<Part<'_>> {
+    let parts = data.chunks_exact(size);
+    parts
+        .map(|part| (part, wire_body(&rapidyenc::encode(part, 128))))
+        .collect()
 }
 
 /// The NNTP wire form: dot-stuffed lines, then `=yend` and the terminator.
@@ -80,27 +104,25 @@ fn body(decode: Decode, crc: Option<Crc>, wire: &[u8], read: usize, out: &mut Ve
 /// and the maintainer accepted parity for them in issue 1966.
 const PARITY: [&str; 2] = ["no escapes, line breaks only", "every byte escaped"];
 
-/// Times the three columns in rotating order and prints their medians in MB/s of `bytes`.
-/// Returns whether the row passes.
+/// Times the three columns in rotating order and prints their medians in MB/s. One
+/// timing is `passes` calls of `pass(column)`, which returns the seconds it spent on
+/// `bytes` payload bytes. Returns whether the row passes.
 fn row(
     title: &str,
     bytes: usize,
-    iterations: usize,
+    passes: usize,
     gated: bool,
-    columns: &mut [&mut dyn FnMut(); 3],
+    pass: &mut dyn FnMut(usize) -> f64,
 ) -> bool {
-    let megabytes = f64::from(u32::try_from(bytes * iterations).expect("below 4 GB")) / 1e6;
+    let megabytes = f64::from(u32::try_from(bytes * passes).expect("below 4 GB")) / 1e6;
     let mut samples: [Vec<f64>; 3] = Default::default();
     for round in 0..ROUNDS {
         // Another column goes first in each round, so that none always runs in the same
         // position.
         for turn in 0..3 {
             let column = (round + turn) % 3;
-            let started = Instant::now();
-            for _ in 0..iterations {
-                columns[column]();
-            }
-            samples[column].push(megabytes / started.elapsed().as_secs_f64());
+            let seconds: f64 = (0..passes).map(|_| pass(column)).sum();
+            samples[column].push(megabytes / seconds);
         }
     }
     let [first, second, rust] = samples.map(|mut column| {
@@ -123,97 +145,68 @@ fn row(
     pass
 }
 
-/// One decode row: the payload must come back, then the three columns are timed.
-fn decode_row(title: &str, payload: &[u8], wire: &[u8], read: usize, with_crc: bool) -> bool {
+/// One decode row over `parts`: each payload must come back, then the three columns are
+/// timed. `batch` articles at a time are copied into the read buffer and then decoded, so
+/// that the timer runs seldom on small articles.
+fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: bool) -> bool {
     let (native_crc, rust_crc): (Option<Crc>, Option<Crc>) = if with_crc {
         (Some(rapidyenc::crc32), Some(rust::crc32))
     } else {
         (None, None)
     };
-    let mut out = Vec::with_capacity(wire.len());
-    for (decode, crc) in [
+    let columns = [
+        (rapidyenc::decode_incremental as Decode, native_crc),
         (rapidyenc::decode_incremental as Decode, native_crc),
         (rust::decode_incremental as Decode, rust_crc),
-    ] {
-        let sum = body(decode, crc, wire, read, &mut out);
-        assert!(out == payload, "{title}: wrong output");
-        assert!(
-            crc.is_none() || sum == rapidyenc::crc32(0, payload),
-            "{title}: wrong CRC"
-        );
-    }
-    let (mut a, mut b, mut c) = (
-        Vec::with_capacity(wire.len()),
-        Vec::with_capacity(wire.len()),
-        out,
-    );
-    let iterations = (ARTICLE * 300 / payload.len()).max(1);
-    row(
-        title,
-        payload.len(),
-        iterations,
-        true,
-        &mut [
-            &mut || {
-                black_box(body(
-                    rapidyenc::decode_incremental,
-                    native_crc,
-                    black_box(wire),
-                    read,
-                    &mut a,
-                ));
-            },
-            &mut || {
-                black_box(body(
-                    rapidyenc::decode_incremental,
-                    native_crc,
-                    black_box(wire),
-                    read,
-                    &mut b,
-                ));
-            },
-            &mut || {
-                black_box(body(
-                    rust::decode_incremental,
-                    rust_crc,
-                    black_box(wire),
-                    read,
-                    &mut c,
-                ));
-            },
-        ],
-    )
-}
-
-/// Small articles, each one different. One small article decoded over and over lets the
-/// CPU learn its branches, which no real stream does: rapidyenc then ran 25% faster than
-/// on the same number of different articles.
-fn small_articles_row(title: &str, payload: &[u8], size: usize) -> bool {
-    let parts: Vec<(&[u8], Vec<u8>)> = payload
-        .chunks_exact(size)
-        .map(|part| (part, wire_body(&rapidyenc::encode(part, 128))))
-        .collect();
-    let all = |decode: Decode, out: &mut Vec<u8>, check: bool| {
-        for (part, wire) in &parts {
-            body(decode, None, black_box(wire), 128 * 1024, out);
-            assert!(!check || out == part, "{title}: wrong output");
+    ];
+    let longest = parts.iter().map(|(_, wire)| wire.len()).max();
+    let mut out = Vec::with_capacity(longest.unwrap_or(0));
+    for (decode, crc) in &columns[1..] {
+        for (payload, wire) in parts {
+            let sum = body(*decode, *crc, wire, read, &mut out);
+            assert!(out == *payload, "{title}: wrong output");
+            assert!(
+                crc.is_none() || sum == rapidyenc::crc32(0, payload),
+                "{title}: wrong CRC"
+            );
         }
-        black_box(&out);
+    }
+    // The read buffer and where each article of the batch ends in it.
+    let (mut buffer, mut ends) = (Vec::new(), Vec::new());
+    let bytes: usize = parts.iter().map(|(payload, _)| payload.len()).sum();
+    let mut pass = |column: usize| {
+        let (decode, crc) = columns[column];
+        let mut seconds = 0.0;
+        for batch in parts.chunks(batch) {
+            buffer.clear();
+            ends.clear();
+            for (_, wire) in batch {
+                buffer.extend_from_slice(wire);
+                ends.push(buffer.len());
+            }
+            let started = Instant::now();
+            let mut from = 0;
+            for &end in &ends {
+                black_box(body(
+                    decode,
+                    crc,
+                    black_box(&buffer[from..end]),
+                    read,
+                    &mut out,
+                ));
+                from = end;
+            }
+            black_box(&out);
+            seconds += started.elapsed().as_secs_f64();
+        }
+        seconds
     };
-    let buffer = || Vec::with_capacity(2 * size);
-    let (mut a, mut b, mut c) = (buffer(), buffer(), buffer());
-    all(rapidyenc::decode_incremental, &mut a, true);
-    all(rust::decode_incremental, &mut c, true);
     row(
         title,
-        parts.len() * size,
-        300,
+        bytes,
+        (BYTES_PER_TIMING / bytes).max(1),
         true,
-        &mut [
-            &mut || all(rapidyenc::decode_incremental, &mut a, false),
-            &mut || all(rapidyenc::decode_incremental, &mut b, false),
-            &mut || all(rust::decode_incremental, &mut c, false),
-        ],
+        &mut pass,
     )
 }
 
@@ -225,28 +218,19 @@ fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> bool {
         sum(rapidyenc::crc32),
         "{title}: wrong CRC"
     );
-    row(
-        title,
-        data.len(),
-        2000,
-        gated,
-        &mut [
-            &mut || {
-                black_box(sum(rapidyenc::crc32));
-            },
-            &mut || {
-                black_box(sum(rapidyenc::crc32));
-            },
-            &mut || {
-                black_box(sum(rust::crc32));
-            },
-        ],
-    )
+    let columns: [Crc; 3] = [rapidyenc::crc32, rapidyenc::crc32, rust::crc32];
+    let mut pass = |column: usize| {
+        let started = Instant::now();
+        black_box(sum(columns[column]));
+        started.elapsed().as_secs_f64()
+    };
+    row(title, data.len(), 2000, gated, &mut pass)
 }
 
 fn main() {
-    let article = payload(ARTICLE);
-    let wire = wire_body(&rapidyenc::encode(&article, 128));
+    let corpus = payload(ARTICLES * ARTICLE);
+    let article = &corpus[..ARTICLE];
+    let parts = articles(&corpus, ARTICLE);
     // SAFETY: plain getters, called after `encode` above initialised rapidyenc.
     let (decode_kernel, crc_kernel) =
         unsafe { (rapidyenc_decode_kernel(), rapidyenc_crc_kernel()) };
@@ -274,16 +258,17 @@ fn main() {
         ("article, 1 KiB reads", 1024),
         ("article, 1460-byte reads", 1460),
     ] {
-        gate(title, decode_row(title, &article, &wire, read, false));
+        gate(title, decode_row(title, &parts, 1, read, false));
     }
     let title = "article, decode then CRC, 128 KiB reads";
-    gate(title, decode_row(title, &article, &wire, 128 * 1024, true));
+    gate(title, decode_row(title, &parts, 1, 128 * 1024, true));
 
-    // The speed-test inputs of node-yencode, and a stuffed dot on every line.
+    // The speed-test inputs of node-yencode, and a stuffed dot on every line. The first
+    // two repeat one byte, so one article of each says everything.
     let plain = vec![0u8; ARTICLE];
     let escaped = vec![214u8; ARTICLE];
     let dots = vec![4u8; ARTICLE];
-    let mut twice = article.clone();
+    let mut twice = corpus.clone();
     for byte in &mut twice {
         if (64..192).contains(byte) {
             *byte = byte.wrapping_add(128);
@@ -294,36 +279,32 @@ fn main() {
         ("every byte escaped", &escaped[..]),
         ("twice the escape rate", &twice[..]),
     ] {
-        let wire = wire_body(&rapidyenc::encode(data, 128));
-        gate(title, decode_row(title, data, &wire, 128 * 1024, false));
+        let parts = articles(data, ARTICLE);
+        gate(title, decode_row(title, &parts, 1, 128 * 1024, false));
     }
     let title = "4 KiB articles, each one different";
-    gate(title, small_articles_row(title, &article, 4096));
+    let small = articles(&corpus[..SMALL_ARTICLES_FROM], 4096);
+    gate(
+        title,
+        decode_row(title, &small, ARTICLE / 4096, 128 * 1024, false),
+    );
     // rapidyenc's encoder escapes a leading dot; many posters do not, and NNTP stuffs it.
     let title = "every line starts with a stuffed dot";
     let stuffed = [&b".."[..], &[b'.'; 127], b"\r\n"]
         .concat()
         .repeat(ARTICLE / 128);
     let stuffed = [&stuffed[..], b"=yend\r\n.\r\n"].concat();
-    gate(
-        title,
-        decode_row(
-            title,
-            &dots[..ARTICLE / 128 * 128],
-            &stuffed,
-            128 * 1024,
-            false,
-        ),
-    );
+    let stuffed = [(&dots[..ARTICLE / 128 * 128], stuffed)];
+    gate(title, decode_row(title, &stuffed, 1, 128 * 1024, false));
 
     for (title, chunk) in [
         ("CRC-32, 128 KiB chunks", 128 * 1024),
         ("CRC-32, 64 KiB chunks", 65_536),
     ] {
-        gate(title, crc_row(title, &article, chunk, true));
+        gate(title, crc_row(title, article, chunk, true));
     }
     // The per-call cost on short buffers, as archive headers are. Speed does not matter there.
-    crc_row("CRC-32, 32-byte chunks", &article, 32, false);
+    crc_row("CRC-32, 32-byte chunks", article, 32, false);
 
     println!();
     if failed.is_empty() {
