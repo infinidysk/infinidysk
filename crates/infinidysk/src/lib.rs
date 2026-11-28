@@ -13,6 +13,7 @@ mod fetch;
 mod files;
 mod handoff;
 pub mod healthcheck;
+pub mod instance;
 mod library;
 pub mod logs;
 mod maintenance;

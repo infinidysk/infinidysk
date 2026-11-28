@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use infinidysk::app::{self, Boot, Exit};
+use infinidysk::instance::{Attempt, InstanceLock};
 use infinidysk::logs::{self, Capture};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -111,6 +112,8 @@ async fn main() -> anyhow::Result<()> {
             "logs are not kept across restarts: directory is not writable"
         );
     }
+    // Held until `main` returns, after `serve` has stopped the workers and unmounted.
+    let _instance = own_config_folder(&boot.home).await?;
     let listener = TcpListener::bind(boot.listen)
         .await
         .with_context(|| format!("listening on {}", boot.listen))?;
@@ -160,6 +163,35 @@ async fn main() -> anyhow::Result<()> {
         return Err(error).context("restarting");
     }
     Ok(())
+}
+
+/// Waits until no other infinidysk runs on `home`, then holds it. A folder that cannot be
+/// locked (a filesystem without file locks) is used unlocked, with one warning.
+async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<InstanceLock>> {
+    match InstanceLock::try_acquire(home) {
+        Ok(Attempt::Acquired(lock)) => Ok(Some(lock)),
+        Ok(Attempt::Busy(busy)) => {
+            tracing::warn!(
+                path = %busy.path().display(),
+                reason = "another infinidysk is using this config folder",
+                "waiting for the other server to stop before starting; it may still be shutting down"
+            );
+            let lock = tokio::task::spawn_blocking(move || busy.wait())
+                .await
+                .context("waiting for the config folder")?
+                .context("locking the config folder")?;
+            tracing::info!("the other server stopped; starting");
+            Ok(Some(lock))
+        }
+        Err(error) => {
+            tracing::warn!(
+                dir = %home.display(),
+                reason = %error,
+                "cannot lock the config folder; a second server on it would not be stopped"
+            );
+            Ok(None)
+        }
+    }
 }
 
 /// The error chain, led by the setting path when the message lacks it.
