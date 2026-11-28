@@ -169,7 +169,8 @@ extraVolumeMounts:
 - Without FUSE the container runs as `puid`/`pgid`, which must be able to write the config volume and any library volume. The pod sets `fsGroup` to `pgid` with `fsGroupChangePolicy: OnRootMismatch`, so a supporting volume is not walked on every start. CSI drivers differ. Fix restrictive existing files yourself while infinidysk is stopped.
 - The claim the chart creates (`<release>-config`) is kept on uninstall. To use it again under another release, set `persistence.existingClaim`. Delete it yourself when you no longer need the data.
 - Back up before upgrading. `helm rollback` does not roll back the database.
-- Never run two releases against the same config volume or host directory. ReadWriteOnce is not a lock: pods on the same node can share the volume. Do not scale the Deployment above one replica.
+- A Deployment starts a replacement pod as soon as the old one is deleted, evicted or drained, while the old one may still be stopping. infinidysk holds a lock on `infinidysk.lock` in `/config` until it has stopped and unmounted, so the replacement logs `waiting for the other server to stop` and starts after that. The lock needs a filesystem with file locks; without them infinidysk warns `cannot lock the config folder` at startup.
+- Never run two releases against the same config volume or host directory, and do not scale the Deployment above one replica. ReadWriteOnce does not prevent this: pods on the same node can share the volume.
 
 ## Readiness and shutdown
 
@@ -177,7 +178,7 @@ The readiness probe calls `/healthz`, which checks the database, the import work
 
 There is no startup or liveness probe. `/healthz` reports unhealthy during a 1.x import and while a failed import waits for you to retry it, so an HTTP restart deadline would interrupt both. The port opens before the import starts, so a TCP probe would add nothing.
 
-On shutdown infinidysk drains requests, stops its workers and unmounts. `terminationGracePeriodSeconds` gives it 60 seconds. A force delete or a node failure skips this and can leave a stale mount, which the next start on that node recovers.
+On shutdown infinidysk drains requests, stops its workers and unmounts. `terminationGracePeriodSeconds` gives it 60 seconds. A replacement pod waits until the old one has exited; see [Storage](#storage). A force delete or a node failure skips the shutdown and can leave a stale mount, which the next start on that node recovers.
 
 ## Ingress, Gateway API and metrics
 
