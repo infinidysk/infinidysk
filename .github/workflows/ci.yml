@@ -108,7 +108,8 @@ jobs:
             snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
             cpu=${pair%%:*}
             echo "::group::$cpu (expects ${pair##*:})"
-            docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
+            # `--init`: SDE fails to set up its signals when it is process 1.
+            docker run --rm --init --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
               -e "YENC_EXPECT_KERNEL=${pair##*:}" ubuntu:26.04 \
               sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
             echo "::endgroup::"
