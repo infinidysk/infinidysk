@@ -182,8 +182,8 @@ fn exit_on_bad_input(error: &anyhow::Error) -> ! {
 }
 
 /// Waits until no other infinidysk runs on `home`, then holds it. A lock file that cannot
-/// be opened stops startup, because the owner may still be running. A filesystem without
-/// file locks leaves the folder unlocked, with one warning.
+/// be opened stops startup, because the owner may still be running. A missing folder or a
+/// filesystem without file locks leaves the folder unlocked, with one warning.
 async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<InstanceLock>> {
     match InstanceLock::try_acquire(home) {
         Ok(Attempt::Acquired(lock)) => Ok(Some(lock)),
@@ -209,6 +209,15 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<Inst
                 "cannot open infinidysk.lock in the config folder; give it to PUID/PGID while infinidysk is stopped, then restart"
             );
             std::process::exit(1);
+        }
+        // No server can own a folder that does not exist yet.
+        Err(LockError::Open { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+            tracing::warn!(
+                dir = %home.display(),
+                reason = %source,
+                "cannot lock the config folder: it does not exist; a second server on it would not be stopped"
+            );
+            Ok(None)
         }
         Err(error @ LockError::Open { .. }) => {
             tracing::warn!(
