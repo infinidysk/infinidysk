@@ -76,6 +76,12 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
+            // Benchmark branch only: the SSSE3 kernel with `popcnt`.
+            (
+                "ssse3-popcnt",
+                has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
+                &crate::x86::SSSE3_POPCNT,
+            ),
             // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
             (
                 "ssse3",

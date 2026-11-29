@@ -54,7 +54,7 @@ done
 # One more run for each other decode kernel that this CPU supports, with rapidyenc lowered
 # to the same tier. They compare the two codecs tier by tier.
 isa() {
-  case "$1" in avx) echo 381 ;; ssse3) echo 200 ;; sse2) echo 100 ;; esac
+  case "$1" in avx) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
 }
 run=2
 for kernel in $(paired --kernels | cut -d' ' -f2-); do

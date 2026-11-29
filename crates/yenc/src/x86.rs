@@ -22,6 +22,13 @@ pub(crate) static SSSE3: Kernel = Kernel {
     table: true,
 };
 
+/// Benchmark branch only: the SSSE3 kernel with `popcnt` counts in `compact_block_popcnt`.
+pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt,
+    tail,
+    table: true,
+};
+
 pub(crate) static AVX: Kernel = Kernel {
     blocks: blocks_avx,
     tail,
@@ -192,6 +199,30 @@ unsafe fn compact_block(
     dst
 }
 
+/// [`compact_block`] with `popcnt`: four independent counts instead of the long chain of
+/// [`byte_popcounts`], which costs about 20 instructions per block on small cores.
+///
+/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact_block_popcnt(
+    mut dst: *mut u8,
+    lut: Lut,
+    mask: u64,
+    decoded: [__m128i; 4],
+) -> *mut u8 {
+    for (lane, group) in decoded.into_iter().enumerate() {
+        let bits = (mask >> (16 * lane)) & 0xffff;
+        // SAFETY: as in `compact_block`.
+        unsafe {
+            let shuffle = _mm_loadu_si128(lut.add((bits & 0x7fff) as usize).cast());
+            _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(group, shuffle));
+            dst = dst.add(16 - bits.count_ones() as usize);
+        }
+    }
+    dst
+}
+
 /// Decodes one block from its bit masks: `remove` marks the bytes to delete, `equals` the
 /// `=` bytes, and `shifted` is `equals` moved up by one bit with the escape carry in bit 0.
 /// Slower than the loops in `blocks_*`, but right for every block, including one where an
@@ -236,7 +267,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -338,7 +369,7 @@ macro_rules! ssse3_kernel {
                     let out_d = _mm_sub_epi8(d, _mm_add_epi8(v42, _mm_and_si128(after_d, v64)));
                     carry_eq = eq_d;
                     esc = mask_eq >> 63 != 0;
-                    out = compact_block(out, lut, mask | dots, [out_a, out_b, out_c, out_d]);
+                    out = $compact(out, lut, mask | dots, [out_a, out_b, out_c, out_d]);
                     pos += BLOCK;
                 }
             }
@@ -493,7 +524,7 @@ macro_rules! ssse3_kernel {
                         return (pos, out, true);
                     }
                     let remove = remove_a | remove_b << 16 | remove_c << 32 | remove_d << 48;
-                    out = compact_block(out, lut, remove, [out_a, out_b, out_c, out_d]);
+                    out = $compact(out, lut, remove, [out_a, out_b, out_c, out_d]);
                     pos += BLOCK;
                 }
             }
@@ -502,12 +533,26 @@ macro_rules! ssse3_kernel {
     };
 }
 
-ssse3_kernel!("ssse3", blocks_ssse3, blocks_ssse3_general, dense_ssse3);
+ssse3_kernel!(
+    "ssse3",
+    blocks_ssse3,
+    blocks_ssse3_general,
+    dense_ssse3,
+    compact_block
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt,
+    blocks_ssse3_popcnt_general,
+    dense_ssse3_popcnt,
+    compact_block_popcnt
+);
 ssse3_kernel!(
     "avx,ssse3,popcnt",
     blocks_avx,
     blocks_avx_general,
-    dense_avx
+    dense_avx,
+    compact_block
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
