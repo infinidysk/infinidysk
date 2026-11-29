@@ -1,0 +1,58 @@
+# Publishes the volunteer yEnc benchmark image (tools/yenc-bench). It lives on the
+# `yenc-bench` branch only: the benchmark needs rapidyenc beside the Rust codec.
+name: yEnc benchmark image
+
+on:
+  push:
+    branches: [yenc-bench]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/infinidysk/yenc-bench
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            arch: amd64
+          - runner: ubuntu-26.04-arm
+            arch: arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          submodules: true
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: |
+          docker build -f tools/yenc-bench/Dockerfile --build-arg "COMMIT=${GITHUB_SHA::8}" \
+            --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+            --label "org.opencontainers.image.description=infinidysk yEnc benchmark for volunteers" \
+            -t "$IMAGE:${{ matrix.arch }}" .
+          # The image must run here before anyone is asked to run it.
+          docker run --rm "$IMAGE:${{ matrix.arch }}"
+          docker push "$IMAGE:${{ matrix.arch }}"
+
+  manifest:
+    needs: build
+    runs-on: ubuntu-26.04
+    permissions:
+      packages: write
+    steps:
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - run: docker buildx imagetools create -t "$IMAGE:latest" "$IMAGE:amd64" "$IMAGE:arm64"
