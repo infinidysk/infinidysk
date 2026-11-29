@@ -408,7 +408,7 @@ fn make_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         make_dir(parent, owner)?;
     }
-    match DirBuilder::new().mode(0o755).create(dir) {
+    match DirBuilder::new().mode(0o777).create(dir) {
         Ok(()) => own(dir, owner),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
@@ -501,6 +501,55 @@ mod tests {
     use infinidysk_testkit::{LoopbackServer, post};
 
     use super::*;
+
+    #[test]
+    fn new_strm_files_and_folders_follow_the_umask() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::process::Command;
+
+        use nix::sys::stat::{Mode, umask};
+        use nix::unistd::{getegid, geteuid};
+
+        const CHILD: &str = "INFINIDYSK_TEST_1969_CHILD";
+        const TEST: &str = "handoff::tests::new_strm_files_and_folders_follow_the_umask";
+        // Only the child changes the umask, so tests running beside this one keep theirs.
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        umask(Mode::from_bits_truncate(0o002));
+        let owner = (geteuid().as_raw(), getegid().as_raw());
+        let root = std::env::temp_dir().join(format!("infinidysk-handoff-{}", ItemId::new()));
+        make_dir(&root, owner).unwrap();
+        let category = root.join("tv");
+        let job = category.join("job");
+        let file = job.join("a.strm");
+        Root::open(&root)
+            .unwrap()
+            .write(&file, b"pointer", owner)
+            .unwrap();
+
+        for folder in [&root, &category, &job] {
+            assert_eq!(
+                fs::metadata(folder).unwrap().mode() & 0o777,
+                0o775,
+                "{folder:?}"
+            );
+        }
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o664);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn writes_strms_and_subtitles_then_removes_what_no_arr_took() {

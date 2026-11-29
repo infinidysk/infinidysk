@@ -67,7 +67,7 @@ impl Root {
             dir,
             tmp.as_os_str(),
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o644),
+            Mode::from_bits_truncate(0o666),
         )?;
         let written = (|| {
             let mut file = File::from(fd);
@@ -211,7 +211,7 @@ impl Root {
             let fd = match (openat(parent, name, flags, Mode::empty()), create) {
                 (Ok(fd), _) => fd,
                 (Err(Errno::ENOENT), Some(owner)) => {
-                    let made = match mkdirat(parent, name, Mode::from_bits_truncate(0o755)) {
+                    let made = match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
                         Ok(()) => true,
                         Err(Errno::EEXIST) => false,
                         Err(error) => return Err(error.into()),
