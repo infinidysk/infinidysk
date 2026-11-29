@@ -559,7 +559,8 @@ fn encode_matches_rapidyenc() {
     assert_eq!(digest, ENCODE_GOLDEN);
 }
 
-/// An empty call changes nothing, whatever state it carries in.
+/// An empty call changes nothing, whatever state it carries in: it consumes nothing, finds
+/// no end, and leaves the output and the state as they were.
 #[test]
 fn empty_input_matches_rapidyenc() {
     const STATES: &[&[u8]] = &[
@@ -570,22 +571,16 @@ fn empty_input_matches_rapidyenc() {
     for (name, kernel) in kernels.chain([("scalar", None)]) {
         for prefix in STATES {
             for spare in [0, 1, 64] {
-                let (mut state, mut reference_state) =
-                    (DecoderState::default(), DecoderState::default());
+                let mut state = DecoderState::default();
                 let mut out = Vec::with_capacity(prefix.len() + spare);
-                let mut reference = Vec::with_capacity(prefix.len() + spare);
                 block::decode_incremental(kernel, prefix, &mut out, &mut state);
-                block::decode_incremental(None, prefix, &mut reference, &mut reference_state);
+                let (before, before_state) = (out.clone(), state);
                 let got = block::decode_incremental(kernel, &[], &mut out, &mut state);
-                let expected =
-                    block::decode_incremental(None, &[], &mut reference, &mut reference_state);
-                let difference = first_difference(
-                    (got.0, got.1, &out, state),
-                    (expected.0, expected.1, &reference, reference_state),
-                );
-                assert!(
-                    difference.is_none(),
-                    "{name} after {prefix:?}: {difference:?}"
+                assert_eq!(got, (0, DecodeEnd::None), "{name} after {prefix:?}");
+                assert_eq!(out, before, "{name} after {prefix:?}: output changed");
+                assert_eq!(
+                    state, before_state,
+                    "{name} after {prefix:?}: state changed"
                 );
             }
         }
