@@ -72,21 +72,19 @@ impl Busy {
     }
 }
 
-/// Opens the lock file read-only when it exists, so a file another user created (a root
-/// FUSE container before a non-root one) still locks; creates it otherwise.
+/// Opens the lock file for writing and creates it when missing, because NFS version 4 locks only a
+/// writable file. Falls back to read-only when this user cannot write it (a root FUSE
+/// container created it before a non-root one) or the folder is read-only; filesystems
+/// that lock without write access still lock it then.
 fn open(path: &Path) -> io::Result<File> {
-    match File::open(path) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => OpenOptions::new()
-            .append(true)
-            .create(true)
-            .open(path)
-            .or_else(|error| match error.kind() {
-                // Another process created it between the two calls.
-                io::ErrorKind::AlreadyExists => File::open(path),
-                _ => Err(error),
-            }),
-        result => result,
-    }
+    OpenOptions::new()
+        .append(true)
+        .create(true)
+        .open(path)
+        .or_else(|error| match error.kind() {
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => File::open(path),
+            _ => Err(error),
+        })
 }
 
 #[cfg(test)]

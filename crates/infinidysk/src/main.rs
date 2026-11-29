@@ -81,16 +81,9 @@ async fn main() -> anyhow::Result<()> {
     let boot = match Boot::from_env(setting.as_deref()) {
         Ok(boot) => boot,
         // A bad variable is a known failure: one line, no backtrace.
-        Err(error)
-            if matches!(
-                error.downcast_ref(),
-                Some(infinidysk::config::Error::Input { .. })
-            ) =>
-        {
+        Err(error) if is_bad_input(&error) => {
             tracing_subscriber::fmt().init();
-            let reason = reason(&error);
-            tracing::warn!(%reason, "cannot use the environment; fix the variable named in the reason, then restart");
-            std::process::exit(1);
+            exit_on_bad_input(&error);
         }
         Err(error) => return Err(error),
     };
@@ -113,7 +106,18 @@ async fn main() -> anyhow::Result<()> {
         );
     }
     // Held until `main` returns, after `serve` has stopped the workers and unmounted.
-    let _instance = own_config_folder(&boot.home).await?;
+    let (_instance, waited) = own_config_folder(&boot.home).await?;
+    // The other server may have changed the database selection while this one waited
+    // (a PostgreSQL cutover rewrites `database.toml`), so read it again.
+    let boot = if waited {
+        match Boot::from_env(setting.as_deref()) {
+            Ok(boot) => boot,
+            Err(error) if is_bad_input(&error) => exit_on_bad_input(&error),
+            Err(error) => return Err(error),
+        }
+    } else {
+        boot
+    };
     let listener = TcpListener::bind(boot.listen)
         .await
         .with_context(|| format!("listening on {}", boot.listen))?;
@@ -165,11 +169,26 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Waits until no other infinidysk runs on `home`, then holds it. A folder that cannot be
-/// locked (a filesystem without file locks) is used unlocked, with one warning.
-async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<InstanceLock>> {
+/// A bad environment variable, which startup reports in one line.
+fn is_bad_input(error: &anyhow::Error) -> bool {
+    matches!(
+        error.downcast_ref(),
+        Some(infinidysk::config::Error::Input { .. })
+    )
+}
+
+fn exit_on_bad_input(error: &anyhow::Error) -> ! {
+    let reason = reason(error);
+    tracing::warn!(%reason, "cannot use the environment; fix the variable named in the reason, then restart");
+    std::process::exit(1);
+}
+
+/// Waits until no other infinidysk runs on `home`, then holds it, and says whether it had
+/// to wait. A folder that cannot be locked (a filesystem without file locks) is used
+/// unlocked, with one warning.
+async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<(Option<InstanceLock>, bool)> {
     match InstanceLock::try_acquire(home) {
-        Ok(Attempt::Acquired(lock)) => Ok(Some(lock)),
+        Ok(Attempt::Acquired(lock)) => Ok((Some(lock), false)),
         Ok(Attempt::Busy(busy)) => {
             tracing::warn!(
                 path = %busy.path().display(),
@@ -181,7 +200,7 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<Inst
                 .context("waiting for the config folder")?
                 .context("locking the config folder")?;
             tracing::info!("the other server stopped; starting");
-            Ok(Some(lock))
+            Ok((Some(lock), true))
         }
         Err(error) => {
             tracing::warn!(
@@ -189,7 +208,7 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<Inst
                 reason = %error,
                 "cannot lock the config folder; a second server on it would not be stopped"
             );
-            Ok(None)
+            Ok((None, false))
         }
     }
 }
