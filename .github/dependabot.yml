@@ -52,14 +52,6 @@ updates:
     commit-message:
       prefix: build(deps)
 
-  - package-ecosystem: gitsubmodule
-    directory: /
-    labels: [dependencies, v2]
-    schedule:
-      interval: monthly
-    commit-message:
-      prefix: fix(yenc)
-
   - package-ecosystem: github-actions
     directory: /
     labels: [dependencies, github_actions, v2]

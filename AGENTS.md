@@ -70,7 +70,7 @@ The maintainer's Rust rules are in the private [`hoivikaj/rust-skills`](https://
 - Edition 2024, toolchain pinned in `rust-toolchain.toml`.
 - Product version lives in `version.txt` (owned by release-please); crate versions stay `0.0.0`.
 - Mark deliberate corner-cutting with a `ponytail:` comment naming the ceiling and the upgrade path.
-- `unsafe` only in FFI crates (e.g. yEnc), which opt in with `#![allow(unsafe_code)]`; every block needs a `// SAFETY:` comment (enforced by clippy).
+- `unsafe` only in crates that need it for FFI or SIMD intrinsics (today only yEnc), which opt in with `#![allow(unsafe_code)]`; every block needs a `// SAFETY:` comment (enforced by clippy).
 - No `unwrap` / `expect` outside tests and provably infallible cases (state the proof in the `expect` message).
 - `thiserror` in library crates, `anyhow` only at the binary edge.
 - `tracing` with structured fields. Never log secrets (provider passwords, API keys, WebDAV credentials).
