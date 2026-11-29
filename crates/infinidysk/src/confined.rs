@@ -67,7 +67,7 @@ impl Root {
             dir,
             tmp.as_os_str(),
             OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-            Mode::from_bits_truncate(0o644),
+            Mode::from_bits_truncate(0o666),
         )?;
         let written = (|| {
             let mut file = File::from(fd);
@@ -211,7 +211,7 @@ impl Root {
             let fd = match (openat(parent, name, flags, Mode::empty()), create) {
                 (Ok(fd), _) => fd,
                 (Err(Errno::ENOENT), Some(owner)) => {
-                    let made = match mkdirat(parent, name, Mode::from_bits_truncate(0o755)) {
+                    let made = match mkdirat(parent, name, Mode::from_bits_truncate(0o777)) {
                         Ok(()) => true,
                         Err(Errno::EEXIST) => false,
                         Err(error) => return Err(error.into()),
@@ -263,7 +263,7 @@ fn temporary(name: &OsStr) -> OsString {
 }
 
 /// Gives what root created to `PUID`/`PGID`; otherwise it is ours already.
-fn own(fd: impl AsFd, (uid, gid): (u32, u32)) -> io::Result<()> {
+pub fn own(fd: impl AsFd, (uid, gid): (u32, u32)) -> io::Result<()> {
     if uid != 0 && fstat(&fd)?.st_uid == 0 {
         fchown(fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
     }

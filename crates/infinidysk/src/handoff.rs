@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,12 +16,14 @@ use infinidysk_core::{FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Written};
 use infinidysk_vfs::Vfs;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
-use crate::confined::{Entry, Root};
+use crate::confined::{self, Entry, Root};
 
 /// Release subtitles written beside the STRMs; Arrs import them with the video.
 const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
@@ -408,19 +410,20 @@ fn make_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     if let Some(parent) = dir.parent() {
         make_dir(parent, owner)?;
     }
-    match DirBuilder::new().mode(0o755).create(dir) {
+    match DirBuilder::new().mode(0o777).create(dir) {
         Ok(()) => own(dir, owner),
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(error),
     }
 }
 
-/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already.
-fn own(path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.uid() == 0 && uid != 0 {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
-    }
-    Ok(())
+/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already. The folder is
+/// opened without following a symlink and owned through that descriptor, so swapping it
+/// for a symlink cannot redirect the change.
+fn own(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = open(path, flags, Mode::empty())?;
+    confined::own(&dir, owner)
 }
 
 /// Removes a handoff file, then the folders this empties below its category folder.
@@ -501,6 +504,64 @@ mod tests {
     use infinidysk_testkit::{LoopbackServer, post};
 
     use super::*;
+
+    #[test]
+    fn new_strm_files_and_folders_follow_the_umask() {
+        use std::os::unix::fs::MetadataExt as _;
+        use std::process::Command;
+
+        use nix::sys::stat::{Mode, umask};
+        use nix::unistd::{getegid, geteuid};
+
+        const CHILD: &str = "INFINIDYSK_TEST_1969_CHILD";
+        const TEST: &str = "handoff::tests::new_strm_files_and_folders_follow_the_umask";
+        // Only the child changes the umask, so tests running beside this one keep theirs.
+        if std::env::var_os(CHILD).is_none() {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
+        umask(Mode::from_bits_truncate(0o002));
+        // A default ACL on the temp folder replaces the umask, so the modes below would not hold.
+        let probe = std::env::temp_dir().join(format!("infinidysk-umask-{}", ItemId::new()));
+        DirBuilder::new().mode(0o777).create(&probe).unwrap();
+        let probed = fs::metadata(&probe).unwrap().mode() & 0o777;
+        fs::remove_dir(&probe).unwrap();
+        if probed != 0o775 {
+            eprintln!("skipped: the temp folder does not apply the umask ({probed:o})");
+            return;
+        }
+        let owner = (geteuid().as_raw(), getegid().as_raw());
+        let root = std::env::temp_dir().join(format!("infinidysk-handoff-{}", ItemId::new()));
+        make_dir(&root, owner).unwrap();
+        let category = root.join("tv");
+        let job = category.join("job");
+        let file = job.join("a.strm");
+        Root::open(&root)
+            .unwrap()
+            .write(&file, b"pointer", owner)
+            .unwrap();
+
+        for folder in [&root, &category, &job] {
+            assert_eq!(
+                fs::metadata(folder).unwrap().mode() & 0o777,
+                0o775,
+                "{folder:?}"
+            );
+        }
+        assert_eq!(fs::metadata(&file).unwrap().mode() & 0o7777, 0o664);
+        fs::remove_dir_all(&root).unwrap();
+    }
 
     #[tokio::test]
     async fn writes_strms_and_subtitles_then_removes_what_no_arr_took() {
