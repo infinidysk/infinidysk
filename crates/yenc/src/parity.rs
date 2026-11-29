@@ -529,6 +529,20 @@ const CRC_GOLDEN: u32 = 0x9afb_632c;
 
 #[test]
 fn every_kernel_matches_rapidyenc() {
+    let names: Vec<_> = block::available()
+        .into_iter()
+        .map(|kernel| kernel.0)
+        .collect();
+    // Shown with `--nocapture`, so a CI log says which kernels its CPU tested.
+    println!("yEnc kernels on this CPU, best first: {names:?}");
+    // The CPU model job sets this to the kernel that the emulated CPU must select.
+    if let Ok(expected) = std::env::var("YENC_EXPECT_KERNEL") {
+        assert_eq!(
+            names.first().copied(),
+            Some(expected.as_str()),
+            "selected kernel"
+        );
+    }
     let kernels = block::available().into_iter();
     let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
     for (name, kernel) in kernels.chain([("scalar", None)]) {

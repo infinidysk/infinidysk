@@ -73,6 +73,43 @@ jobs:
       - uses: actions/checkout@v7
       - run: bash .github/scripts/test-post-discord-messages.sh
 
+  # The yEnc tests on emulated Intel CPUs (Intel SDE), because the hosted runners have no
+  # old or small cores. Each CPU must select the kernel named after it and pass every
+  # test with it; an instruction the CPU lacks stops the run. This checks correctness and
+  # kernel selection, not speed. SDE has no AMD models.
+  yenc-cpu-models:
+    runs-on: ubuntu-26.04
+    env:
+      SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+      SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+    steps:
+      - uses: actions/checkout@v7
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --release --locked -p infinidysk-yenc --lib --no-run
+      - name: Download Intel SDE
+        run: |
+          curl -fsSL --retry 3 -A 'Mozilla/5.0' -o sde.tar.xz "$SDE_URL"
+          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c -
+          mkdir sde && tar -xf sde.tar.xz -C sde --strip-components=1
+          # SDE attaches to the test process with ptrace.
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+      - name: Run the yEnc tests on each CPU model
+        run: |
+          bin=$(find target/release/deps -maxdepth 1 -name 'infinidysk_yenc-*' -executable -type f | head -1)
+          failed=0
+          # Pentium 4 Prescott, Merom, Saltwell (Bonnell), Silvermont, Goldmont, Tremont,
+          # Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
+          # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
+          for pair in p4p:sse2 mrm:ssse3 slt:sse2 slm:sse2 glm:ssse3 tnt:ssse3 \
+            snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
+            cpu=${pair%%:*}
+            echo "::group::$cpu (expects ${pair##*:})"
+            YENC_EXPECT_KERNEL=${pair##*:} sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
   release-build:
     strategy:
       fail-fast: false
@@ -93,7 +130,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo build --release --locked
       # The yEnc kernels of this runner's CPU (NEON on arm64, up to AVX-512 VBMI2 on x86_64).
-      - run: cargo test --locked -p infinidysk-yenc --lib
+      # `--nocapture` prints the kernels that were tested.
+      - run: cargo test --locked -p infinidysk-yenc --lib -- --nocapture
       # The chart renders the same on every architecture, so check it once.
       - uses: azure/setup-helm@v5
         if: matrix.runner == 'ubuntu-26.04'
