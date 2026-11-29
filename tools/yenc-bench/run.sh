@@ -13,14 +13,38 @@ for key in 'model name' Model Hardware; do
 done
 # Family, model and stepping tell CPU generations apart when the name does not.
 ids=$(grep -m3 -E '^(cpu family|model|stepping)[[:space:]]*:' /proc/cpuinfo | cut -d: -f2 | tr -d ' ' | tr '\n' '/')
-part=$(grep -m1 '^CPU part' /proc/cpuinfo | cut -d: -f2 | tr -d ' ')
+# arm64 Linux gives no model name, only an implementer and a part number per core.
+# Boards with two kinds of core list both.
+arm_name() {
+  case "$1" in
+    0x41/0xd03) echo Cortex-A53 ;; 0x41/0xd04) echo Cortex-A35 ;;
+    0x41/0xd05) echo Cortex-A55 ;; 0x41/0xd07) echo Cortex-A57 ;;
+    0x41/0xd08) echo Cortex-A72 ;; 0x41/0xd09) echo Cortex-A73 ;;
+    0x41/0xd0a) echo Cortex-A75 ;; 0x41/0xd0b) echo Cortex-A76 ;;
+    0x41/0xd0c) echo Neoverse-N1 ;; 0x41/0xd0d) echo Cortex-A77 ;;
+    0x41/0xd40) echo Neoverse-V1 ;; 0x41/0xd41) echo Cortex-A78 ;;
+    0x41/0xd44) echo Cortex-X1 ;; 0x41/0xd46) echo Cortex-A510 ;;
+    0x41/0xd47) echo Cortex-A710 ;; 0x41/0xd48) echo Cortex-X2 ;;
+    0x41/0xd49) echo Neoverse-N2 ;; 0x41/0xd4d) echo Cortex-A715 ;;
+    0x41/0xd4f) echo Neoverse-V2 ;; 0x41/0xd80) echo Cortex-A520 ;;
+    0x41/0xd81) echo Cortex-A720 ;; 0xc0/*) echo "Ampere $1" ;;
+    0x61/*) echo "Apple $1" ;; *) echo "implementer/part $1" ;;
+  esac
+}
+part=
+if [ -z "$model" ]; then
+  for id in $(awk -F': ' '/^CPU implementer/ {i=$2} /^CPU part/ {print i "/" $2}' /proc/cpuinfo | sort -u); do
+    model="$model${model:+ +} $(arm_name "$id")"
+    part="$part${part:+,}$id"
+  done
+fi
 
 echo 'The benchmark runs twice and takes 2 to 10 minutes. Please keep the machine quiet.' >&2
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'
 echo "infinidysk yEnc benchmark, commit ${YENC_BENCH_COMMIT:-unknown}"
-echo "CPU:${model:- unknown} | $(uname -m) | ${ids:+family/model/stepping ${ids%/} | }${part:+part $part | }$(nproc) threads | yEnc tier: $tier"
+echo "CPU:${model:- unknown} | $(uname -m) | ${ids:+family/model/stepping ${ids%/} | }${part:+implementer/part $part | }$(nproc) threads | yEnc tier: $tier"
 status=0
 for run in 1 2; do
   echo
