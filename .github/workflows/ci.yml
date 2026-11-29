@@ -72,7 +72,10 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      # A new advisory arrives without a commit of ours; advisories.yml checks those.
       - uses: EmbarkStudios/cargo-deny-action@v2
+        with:
+          command-arguments: bans licenses sources
 
   discord-announce:
     runs-on: ubuntu-latest
