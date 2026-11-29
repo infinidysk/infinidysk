@@ -10,8 +10,8 @@ use core::arch::x86_64::{
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
     _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8, _mm256_movemask_epi8,
-    _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8, _mm256_storeu_si256,
-    _mm256_sub_epi8,
+    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
+    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
 };
 
 use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffed_dots};
@@ -251,14 +251,14 @@ const SPARSE_BELOW: usize = 37;
 /// See [`Kernel::blocks`]. The AVX2 kernel; see [`drive`].
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
-    // SAFETY: the caller guarantees the buffers, the table and the CPU. `drive` runs
-    // `plain_run` only after a block that leaves the byte before `cur.pos` exact.
+    // SAFETY: the caller guarantees the buffers, the table and the CPU. `drive` runs the
+    // plain loops only after a block that leaves the byte before `cur.pos` exact.
     unsafe {
         drive(src, len, dst, lut, true, |stop, cur, sparse| {
             if sparse {
-                plain_run::<true>(src, stop, lut.cast(), cur)
+                plain_run_sparse(src, stop, lut.cast(), cur)
             } else {
-                plain_run::<false>(src, stop, lut.cast(), cur)
+                plain_run_dense(src, stop, lut.cast(), cur)
             }
         })
     }
@@ -285,9 +285,10 @@ unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
 /// registers. A block that needs more (the first bytes of a call, a control line, a `.`
 /// that may start the terminator, an escaped `=`, CR or LF) goes through `general_block`.
 /// `run(stop, cursor, sparse)` decodes plain blocks up to the one at `stop` and returns
-/// whether it stopped at one that is not plain; with `sparse` it tests for blocks without
-/// `=`, CR or LF. With `needs_exact`, `run` reads the byte before `cur.pos` to find escaped
-/// bytes, so it runs only while that byte is a `=` exactly when `cur.esc` is set.
+/// whether it stopped at one that is not plain; with `sparse` it runs the loop that tests
+/// for blocks without `=`, CR or LF. With `needs_exact`, `run` reads the byte before
+/// `cur.pos` to find escaped bytes, so it runs only while that byte is a `=` exactly when
+/// `cur.esc` is set.
 ///
 /// SAFETY: as for [`Kernel::blocks`], and the CPU supports AVX2, `popcnt` and BMI1. `run`
 /// may assume `cur.pos > 0` and `stop + 65 <= len`.
@@ -360,26 +361,18 @@ unsafe fn drive(
     )
 }
 
-/// Decodes blocks from `cur.pos` up to the one at `stop` while they are plain: no line
-/// starts with `.` or `=`, and no escaped byte is `=`, CR or LF. With `SPARSE`, a block
-/// without `=`, CR or LF is tested for and copied. Returns whether it stopped at a block
-/// that is not plain.
+/// The sparse loop of the AVX2 kernel, for data with few `=`, CR and LF: a block
+/// without them is tested for and copied. Decodes blocks from `cur.pos` up to the one at
+/// `stop` while they are plain: no line starts with `=y` or with a `.` that scalar code
+/// must decide, and no escaped byte is `=`, CR or LF. Returns whether it stopped at a
+/// block that is not plain.
 ///
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and `lut` is the compaction table.
 #[inline]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
-unsafe fn plain_run<const SPARSE: bool>(
-    src: *const u8,
-    stop: usize,
-    lut: *const u8,
-    cur: &mut Cursor,
-) -> bool {
-    // Entry `x & 15` equals `x` only for CR and LF. A byte above 127 looks up 0.
-    let breaks_table = _mm256_broadcastsi128_si256(_mm_set_epi8(
-        -128, -128, 13, -128, -128, 10, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
-    ));
+unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
     let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
     let veq = _mm256_set1_epi8(b'='.cast_signed());
     let vdot = _mm256_set1_epi8(b'.'.cast_signed());
@@ -401,30 +394,21 @@ unsafe fn plain_run<const SPARSE: bool>(
             }
             let a = _mm256_loadu_si256(block.cast());
             let b = _mm256_loadu_si256(block.add(32).cast());
-            let (mask, mask_eq, breaks);
-            if SPARSE {
-                // `=`, CR and LF in one lookup, so that the test comes early.
-                let sp_a =
-                    _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
-                let sp_b =
-                    _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
-                mask = wide(sp_a) | wide(sp_b) << 32;
-                if mask | carry_starts | esc == 0 {
-                    _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
-                    _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
-                    out = out.add(BLOCK);
-                    block = block.add(BLOCK);
-                    continue;
-                }
-                mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
-                breaks = mask & !mask_eq;
-            } else {
-                let breaks_a = _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(breaks_table, a));
-                let breaks_b = _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(breaks_table, b));
-                breaks = wide(breaks_a) | wide(breaks_b) << 32;
-                mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
-                mask = breaks | mask_eq;
+            // `=`, CR and LF in one lookup, so that the test comes early.
+            let sp_a =
+                _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
+            let sp_b =
+                _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
+            let mask = wide(sp_a) | wide(sp_b) << 32;
+            if mask | carry_starts | esc == 0 {
+                _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
+                _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
+                out = out.add(BLOCK);
+                block = block.add(BLOCK);
+                continue;
             }
+            let mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
+            let breaks = mask & !mask_eq;
             // The byte two after a CR or LF may start a line.
             let dot = wide(_mm256_cmpeq_epi8(a, vdot)) | wide(_mm256_cmpeq_epi8(b, vdot)) << 32;
             let starts = (breaks << 2) | carry_starts;
@@ -453,9 +437,9 @@ unsafe fn plain_run<const SPARSE: bool>(
                 break true;
             }
             // Take 42 off every byte, and 64 more off the byte after an `=`. Sparse data
-            // has few `=`, so there a test for none is cheaper.
+            // has few `=`, so a test for none is cheaper.
             let (mut out_a, mut out_b) = (_mm256_sub_epi8(a, v42), _mm256_sub_epi8(b, v42));
-            if !SPARSE || mask_eq | esc != 0 {
+            if mask_eq | esc != 0 {
                 let after_a = _mm256_cmpeq_epi8(_mm256_loadu_si256(block.sub(1).cast()), veq);
                 let after_b = _mm256_cmpeq_epi8(_mm256_loadu_si256(block.add(31).cast()), veq);
                 out_a = _mm256_sub_epi8(out_a, _mm256_and_si256(after_a, v64));
@@ -474,13 +458,119 @@ unsafe fn plain_run<const SPARSE: bool>(
     }
 }
 
+/// The constants of `plain_run_dense`: the CR and LF lookup (entry `x & 15` equals `x`
+/// only for CR and LF; a byte above 127 looks up 0), `=`, `.`, `y`, 42 and 64.
+#[repr(C, align(32))]
+struct DenseConsts([[u8; 32]; 6]);
+static DENSE_CONSTS: DenseConsts = DenseConsts([
+    [
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 10, 128, 128, 13, 128, 128, 128, 128,
+        128, 128, 128, 128, 128, 128, 128, 128, 10, 128, 128, 13, 128, 128,
+    ],
+    [b'='; 32],
+    [b'.'; 32],
+    [b'y'; 32],
+    [42; 32],
+    [64; 32],
+]);
+
+/// The dense loop of the AVX2 kernel, for article data, where almost every block has a
+/// `=`, CR or LF. It has no test for blocks without them and keeps no line state between
+/// blocks. It looks at the byte after each CR and LF for a `.`, and after each `=` for a
+/// `y`, and leaves every such block, and every block with an escaped `=`, CR or LF, to
+/// `general_block`. Two bit masks leave the vector registers per block: Zen 3
+/// is short of that transfer, and with a mask each for `=`, CR and LF, and `.`, the loop
+/// was 15% slower there. Returns whether it stopped at a block that is not plain.
+///
+/// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
+/// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
+/// come, and `lut` is the compaction table.
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
+    // The constants come from memory the compiler cannot see through. Otherwise it
+    // rebuilds them inside the loop with byte broadcasts, which cost a shuffle each on
+    // Intel CPUs.
+    let consts = core::hint::black_box(&DENSE_CONSTS);
+    // SAFETY: each row is 32 readable bytes.
+    let [breaks_table, veq, vdot, vy, v42, v64] = consts
+        .0
+        .each_ref()
+        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    // What marks a half as not plain (a `.` after a CR or LF, which a line that starts
+    // with `.` has, `=y`, an escaped `=`, CR or LF), the bytes to remove, and the decoded
+    // bytes.
+    //
+    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+    let half = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let breaks = _mm256_cmpeq_epi8(x, _mm256_shuffle_epi8(breaks_table, x));
+        let eq = _mm256_cmpeq_epi8(x, veq);
+        let special = _mm256_or_si256(breaks, eq);
+        // The byte after an `=` is escaped.
+        let after = _mm256_cmpeq_epi8(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        let next = _mm256_loadu_si256(at.add(1).cast());
+        let (dot, y) = (_mm256_cmpeq_epi8(next, vdot), _mm256_cmpeq_epi8(next, vy));
+        let rare = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(breaks, dot), _mm256_and_si256(eq, y)),
+            _mm256_and_si256(special, after),
+        );
+        // Take 42 off every byte, and 64 more off the byte after an `=`.
+        let out = _mm256_sub_epi8(_mm256_sub_epi8(x, v42), _mm256_and_si256(after, v64));
+        let remove = u64::from(_mm256_movemask_epi8(special).cast_unsigned());
+        (rare, remove, out)
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
+    // The output is never longer than the input, so every store ends inside the first
+    // `pos + 64` bytes of the output.
+    unsafe {
+        let first = src.add(cur.pos);
+        // A line start that the block before left for bytes 0 and 1. Later blocks have
+        // theirs found by the block before them.
+        if (cur.carry_starts & 1 != 0 && *first == b'.')
+            || (cur.carry_starts & 2 != 0 && *first.add(1) == b'.')
+        {
+            return true;
+        }
+        let end = src.add(stop);
+        let mut block = first;
+        let mut out = cur.out;
+        let rare = loop {
+            if block > end {
+                break false;
+            }
+            // One 32-byte half at a time, so that few values are live at once.
+            let (rare_a, remove_a, out_a) = half(block);
+            let (rare_b, remove_b, out_b) = half(block.add(32));
+            let rare = _mm256_or_si256(rare_a, rare_b);
+            if _mm256_testz_si256(rare, rare) == 0 {
+                break true;
+            }
+            let remove = remove_a | remove_b << 32;
+            out = compact_avx2(out, lut, remove, out_a, out_b);
+            block = block.add(BLOCK);
+        };
+        if block != first {
+            // What the last block leaves behind, from its last two bytes: a plain block
+            // has no escaped byte there.
+            let is_break = |byte: u8| u64::from(matches!(byte, b'\r' | b'\n'));
+            cur.carry_starts = is_break(*block.sub(2)) | is_break(*block.sub(1)) << 1;
+            cur.esc = u64::from(*block.sub(1) == b'=');
+            cur.pos = block.offset_from_unsigned(src);
+            cur.out = out;
+        }
+        rare
+    }
+}
+
 /// The stuffed dots of a plain block in which a line starts with `.`: `dot`, `cr` and
 /// `mask_eq` mark those bytes, `breaks` CR and LF. Returns the dots to remove, or `None`
 /// when scalar code must decide: a `.` that may start the terminator, or one at a line
 /// start carried from the block before.
 ///
 /// Not inlined: about one block in 500 of article data comes here, and inside the loops
-/// of `plain_run` and `plain_run_vbmi2` this code made the common path 5% slower on Zen 3.
+/// of `plain_run_sparse` and `plain_run_vbmi2` this code made the common path 5% slower on
+/// Zen 3.
 #[cold]
 #[inline(never)]
 fn stuffed_line_starts(
@@ -500,7 +590,8 @@ fn stuffed_line_starts(
     Some(stuffed)
 }
 
-/// [`plain_run`] for CPUs with AVX-512 VBMI2. The compares make bit masks directly, the
+/// The plain-block loop of the VBMI2 kernel; with `SPARSE`, a block without `=`, CR or LF
+/// is tested for and copied. The compares make bit masks directly, the
 /// byte after an `=` takes a masked subtract instead of a second load, and each 32-byte
 /// half is compacted with one `vpcompressb` instead of two table shuffles. Like rapidyenc,
 /// it stores the compressed register: the form that compresses into memory is microcoded
