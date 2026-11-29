@@ -78,6 +78,17 @@ async fn main() -> anyhow::Result<()> {
             std::process::exit(1);
         }
     };
+    // Taken before anything reads the folder, so the selection, the logs and the database
+    // are those the previous owner left once it exited. Held until `main` returns, after
+    // `serve` has stopped the workers and unmounted.
+    let _instance = {
+        // Logs only to stderr while waiting: the persisted logs belong to the owner.
+        let _stderr = tracing_subscriber::registry()
+            .with(logs::filter(std::env::var("RUST_LOG").ok().as_deref()))
+            .with(tracing_subscriber::fmt::layer())
+            .set_default();
+        own_config_folder(&app::home(setting.as_deref())).await?
+    };
     let boot = match Boot::from_env(setting.as_deref()) {
         Ok(boot) => boot,
         // A bad variable is a known failure: one line, no backtrace.
@@ -105,19 +116,6 @@ async fn main() -> anyhow::Result<()> {
             "logs are not kept across restarts: directory is not writable"
         );
     }
-    // Held until `main` returns, after `serve` has stopped the workers and unmounted.
-    let (_instance, waited) = own_config_folder(&boot.home).await?;
-    // The other server may have changed the database selection while this one waited
-    // (a PostgreSQL cutover rewrites `database.toml`), so read it again.
-    let boot = if waited {
-        match Boot::from_env(setting.as_deref()) {
-            Ok(boot) => boot,
-            Err(error) if is_bad_input(&error) => exit_on_bad_input(&error),
-            Err(error) => return Err(error),
-        }
-    } else {
-        boot
-    };
     let listener = TcpListener::bind(boot.listen)
         .await
         .with_context(|| format!("listening on {}", boot.listen))?;
@@ -183,12 +181,12 @@ fn exit_on_bad_input(error: &anyhow::Error) -> ! {
     std::process::exit(1);
 }
 
-/// Waits until no other infinidysk runs on `home`, then holds it, and says whether it had
-/// to wait. A folder that cannot be locked (a filesystem without file locks) is used
-/// unlocked, with one warning.
-async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<(Option<InstanceLock>, bool)> {
+/// Waits until no other infinidysk runs on `home`, then holds it. A lock file this user
+/// cannot open stops startup, because the owner may still be running. Any other failure
+/// (a filesystem without file locks) leaves the folder unlocked, with one warning.
+async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<InstanceLock>> {
     match InstanceLock::try_acquire(home) {
-        Ok(Attempt::Acquired(lock)) => Ok((Some(lock), false)),
+        Ok(Attempt::Acquired(lock)) => Ok(Some(lock)),
         Ok(Attempt::Busy(busy)) => {
             tracing::warn!(
                 path = %busy.path().display(),
@@ -200,7 +198,15 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<(Option<Ins
                 .context("waiting for the config folder")?
                 .context("locking the config folder")?;
             tracing::info!("the other server stopped; starting");
-            Ok((Some(lock), true))
+            Ok(Some(lock))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            tracing::warn!(
+                dir = %home.display(),
+                reason = %error,
+                "cannot open infinidysk.lock in the config folder; give it to PUID/PGID while infinidysk is stopped, then restart"
+            );
+            std::process::exit(1);
         }
         Err(error) => {
             tracing::warn!(
@@ -208,7 +214,7 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<(Option<Ins
                 reason = %error,
                 "cannot lock the config folder; a second server on it would not be stopped"
             );
-            Ok((None, false))
+            Ok(None)
         }
     }
 }
