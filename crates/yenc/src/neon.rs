@@ -10,7 +10,11 @@ use core::arch::aarch64::{
 
 use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, stuffed_dots};
 
-pub(crate) static NEON: Kernel = Kernel { blocks, tail };
+pub(crate) static NEON: Kernel = Kernel {
+    blocks,
+    tail,
+    table: true,
+};
 
 /// One bit per byte lane, to turn compare results into bit masks.
 const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];

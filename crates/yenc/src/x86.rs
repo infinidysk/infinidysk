@@ -3,7 +3,7 @@
 #![allow(clippy::cast_possible_truncation)] // 64-bit only: `u64` to `usize` keeps every bit.
 
 use core::arch::x86_64::{
-    __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
+    __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
     _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_shuffle_epi8,
     _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
@@ -19,27 +19,55 @@ use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffe
 pub(crate) static SSSE3: Kernel = Kernel {
     blocks: blocks_ssse3,
     tail,
+    table: true,
 };
 
 pub(crate) static AVX: Kernel = Kernel {
     blocks: blocks_avx,
     tail,
+    table: true,
 };
 
 pub(crate) static SSE2: Kernel = Kernel {
     blocks: blocks_sse2,
     tail: tail_sse2,
+    table: false,
 };
 
 pub(crate) static AVX2: Kernel = Kernel {
     blocks: blocks_avx2,
     tail,
+    table: true,
 };
 
 pub(crate) static VBMI2: Kernel = Kernel {
     blocks: blocks_vbmi2,
     tail,
+    table: true,
 };
+
+/// Whether this CPU has SSSE3 with a byte shuffle so slow that the SSE2 kernel is the
+/// better choice. The list is rapidyenc's (`platform.cc`): Intel Bonnell and Silvermont,
+/// and AMD Bobcat. None of them has AVX.
+pub(crate) fn slow_shuffle() -> bool {
+    slow_shuffle_model(__cpuid(1).eax)
+}
+
+/// [`slow_shuffle`] for the family and model in `eax` of CPUID leaf 1.
+fn slow_shuffle_model(eax: u32) -> bool {
+    let family = ((eax >> 8) & 0xf) + ((eax >> 16) & 0xff0);
+    let model = ((eax >> 4) & 0xf) + ((eax >> 12) & 0xf0);
+    match family {
+        // Intel Bonnell and Silvermont.
+        6 => matches!(
+            model,
+            0x1c | 0x26 | 0x27 | 0x35 | 0x36 | 0x37 | 0x4a | 0x4c | 0x4d | 0x5a | 0x5d
+        ),
+        // AMD Bobcat.
+        0x5f => model <= 2,
+        _ => false,
+    }
+}
 
 /// See [`Kernel::blocks`]. The kernel for CPUs without SSSE3, which have no byte shuffle
 /// to remove bytes inside a vector. It copies 16 bytes at a time up to the next `=`, CR or
@@ -1192,5 +1220,33 @@ unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option
     unsafe {
         let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, mask_eq << 1, 0);
         Some((end.offset_from_unsigned(dst), esc))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::slow_shuffle_model;
+
+    /// `eax` of CPUID leaf 1 for a display family and model.
+    fn eax(family: u32, model: u32) -> u32 {
+        let (base, extended) = if family > 0xf {
+            (0xf, family - 0xf)
+        } else {
+            (family, 0)
+        };
+        extended << 20 | (model >> 4) << 16 | base << 8 | (model & 0xf) << 4
+    }
+
+    #[test]
+    fn slow_shuffle_cpus_match_rapidyenc() {
+        // Silvermont, Bonnell and Bobcat.
+        assert!(slow_shuffle_model(eax(6, 0x37)));
+        assert!(slow_shuffle_model(eax(6, 0x1c)));
+        assert!(slow_shuffle_model(eax(0x14, 2)));
+        // Goldmont, Skylake, Jaguar and Zen 3.
+        assert!(!slow_shuffle_model(eax(6, 0x5c)));
+        assert!(!slow_shuffle_model(eax(6, 0x55)));
+        assert!(!slow_shuffle_model(eax(0x16, 0)));
+        assert!(!slow_shuffle_model(eax(0x19, 0x21)));
     }
 }

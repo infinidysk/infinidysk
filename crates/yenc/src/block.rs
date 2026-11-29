@@ -39,6 +39,9 @@ pub(crate) struct Kernel {
     /// SAFETY: `window` is readable for 64 bytes, `dst` is writable for `max(64 - skip, 16)`
     /// bytes, `skip` is below 64, and the CPU supports the kernel.
     pub(crate) tail: TailFn,
+    /// Whether the routines read the compaction table. Without it they get a null pointer
+    /// and the 512 KiB table is never built.
+    pub(crate) table: bool,
 }
 
 /// A kernel this CPU supports. Only [`available`] makes one, after the feature check, so
@@ -73,7 +76,12 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
-            ("ssse3", has!("ssse3"), &crate::x86::SSSE3),
+            // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
+            (
+                "ssse3",
+                has!("ssse3") && !crate::x86::slow_shuffle(),
+                &crate::x86::SSSE3,
+            ),
             // Every `x86_64` CPU has SSE2.
             ("sse2", true, &crate::x86::SSE2),
         ];
@@ -203,7 +211,11 @@ pub(crate) fn decode_incremental(
     if src.len() < BLOCK {
         return scalar::decode_incremental(src, dst, state);
     }
-    let lut = LUT.as_ptr();
+    let lut = if kernel.table {
+        LUT.as_ptr()
+    } else {
+        std::ptr::null()
+    };
     let mut used = 0;
     loop {
         // The kernels start in the DATA state.
