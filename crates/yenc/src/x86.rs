@@ -9,9 +9,9 @@ use core::arch::x86_64::{
     _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
-    _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8, _mm256_movemask_epi8,
-    _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_shuffle_epi8,
-    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
+    _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
+    _mm256_movemask_epi8, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
+    _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
 };
 
 use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffed_dots};
@@ -254,7 +254,7 @@ unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (us
     // SAFETY: the caller guarantees the buffers, the table and the CPU. `drive` runs the
     // plain loops only after a block that leaves the byte before `cur.pos` exact.
     unsafe {
-        drive(src, len, dst, lut, true, |stop, cur, sparse| {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
             if sparse {
                 plain_run_sparse(src, stop, lut.cast(), cur)
             } else {
@@ -267,13 +267,13 @@ unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (us
 /// See [`Kernel::blocks`]. The AVX-512 VBMI2 kernel; see [`drive`].
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
-    // SAFETY: the caller guarantees the buffers, the table and the CPU.
+    // SAFETY: as in `blocks_avx2`.
     unsafe {
-        drive(src, len, dst, lut, false, |stop, cur, sparse| {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
             if sparse {
-                plain_run_vbmi2::<true>(src, stop, cur)
+                plain_run_sparse_vbmi2(src, stop, cur)
             } else {
-                plain_run_vbmi2::<false>(src, stop, cur)
+                plain_run_dense_vbmi2(src, stop, cur)
             }
         })
     }
@@ -286,9 +286,8 @@ unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
 /// that may start the terminator, an escaped `=`, CR or LF) goes through `general_block`.
 /// `run(stop, cursor, sparse)` decodes plain blocks up to the one at `stop` and returns
 /// whether it stopped at one that is not plain; with `sparse` it runs the loop that tests
-/// for blocks without `=`, CR or LF. With `needs_exact`, `run` reads the byte before
-/// `cur.pos` to find escaped bytes, so it runs only while that byte is a `=` exactly when
-/// `cur.esc` is set.
+/// for blocks without `=`, CR or LF. `run` reads the byte before `cur.pos` to find escaped
+/// bytes, so it runs only while that byte is a `=` exactly when `cur.esc` is set.
 ///
 /// SAFETY: as for [`Kernel::blocks`], and the CPU supports AVX2, `popcnt` and BMI1. `run`
 /// may assume `cur.pos > 0` and `stop + 65 <= len`.
@@ -302,7 +301,6 @@ unsafe fn drive(
     len: usize,
     dst: *mut u8,
     lut: Lut,
-    needs_exact: bool,
     mut run: impl FnMut(usize, &mut Cursor, bool) -> bool,
 ) -> (usize, usize, bool) {
     let mut cur = Cursor {
@@ -348,7 +346,7 @@ unsafe fn drive(
             };
             // SAFETY: `cur.pos + 65 <= len`, and the caller guarantees the rest.
             match unsafe { general_block(src, lut, &mut cur, take) } {
-                Step::Decoded(exact) => ready = exact || !needs_exact,
+                Step::Decoded(exact) => ready = exact,
                 Step::Stop => break,
             }
         }
@@ -525,11 +523,7 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
     // `pos + 64` bytes of the output.
     unsafe {
         let first = src.add(cur.pos);
-        // A line start that the block before left for bytes 0 and 1. Later blocks have
-        // theirs found by the block before them.
-        if (cur.carry_starts & 1 != 0 && *first == b'.')
-            || (cur.carry_starts & 2 != 0 && *first.add(1) == b'.')
-        {
+        if dense_must_wait(cur, first) {
             return true;
         }
         let end = src.add(stop);
@@ -551,13 +545,114 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
             block = block.add(BLOCK);
         };
         if block != first {
-            // What the last block leaves behind, from its last two bytes: a plain block
-            // has no escaped byte there.
-            let is_break = |byte: u8| u64::from(matches!(byte, b'\r' | b'\n'));
-            cur.carry_starts = is_break(*block.sub(2)) | is_break(*block.sub(1)) << 1;
-            cur.esc = u64::from(*block.sub(1) == b'=');
-            cur.pos = block.offset_from_unsigned(src);
-            cur.out = out;
+            dense_leave(cur, src, block, out);
+        }
+        rare
+    }
+}
+
+/// Whether a dense loop must leave the block at `first` to `general_block`: a line start
+/// that the block before left for bytes 0 and 1 holds a `.`. Later blocks have theirs
+/// found by the block before them.
+///
+/// SAFETY: `first` is readable for two bytes.
+#[inline]
+unsafe fn dense_must_wait(cur: &Cursor, first: *const u8) -> bool {
+    // SAFETY: the caller guarantees the two bytes.
+    unsafe {
+        (cur.carry_starts & 1 != 0 && *first == b'.')
+            || (cur.carry_starts & 2 != 0 && *first.add(1) == b'.')
+    }
+}
+
+/// Sets the cursor after a dense loop that decoded up to `block`: what the last block
+/// leaves behind comes from its last two bytes, because a plain block has no escaped byte
+/// there.
+///
+/// SAFETY: `block` points into `src` with at least two readable bytes before it, and
+/// `out` points into the output buffer.
+#[inline]
+unsafe fn dense_leave(cur: &mut Cursor, src: *const u8, block: *const u8, out: *mut u8) {
+    let is_break = |byte: u8| u64::from(matches!(byte, b'\r' | b'\n'));
+    // SAFETY: the caller guarantees the two bytes and that `block` comes from `src`.
+    unsafe {
+        cur.carry_starts = is_break(*block.sub(2)) | is_break(*block.sub(1)) << 1;
+        cur.esc = u64::from(*block.sub(1) == b'=');
+        cur.pos = block.offset_from_unsigned(src);
+    }
+    cur.out = out;
+}
+
+/// The dense loop of the VBMI2 kernel: [`plain_run_dense`] with mask registers. The
+/// compares make bit masks directly, the tests for a block that is not plain are masked
+/// compares, the byte after an `=` takes a masked subtract, and each 32-byte half is
+/// compacted with one `vpcompressb` instead of two table shuffles. Like rapidyenc, it
+/// stores the compressed register: the form that compresses into memory is microcoded on
+/// Zen 4. Returns whether it stopped at a block that is not plain.
+///
+/// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
+/// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
+/// come, and the CPU supports the enabled features.
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
+    // As in `plain_run_dense`.
+    let consts = core::hint::black_box(&DENSE_CONSTS);
+    // SAFETY: each row is 32 readable bytes.
+    let [breaks_table, veq, vdot, vy, v42, v64] = consts
+        .0
+        .each_ref()
+        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    // What marks a half as not plain (a `.` after a CR or LF, `=y`, an escaped `=`, CR or
+    // LF), the bytes to keep, and the decoded bytes.
+    //
+    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+    let half = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let breaks = _mm256_cmpeq_epi8_mask(x, _mm256_shuffle_epi8(breaks_table, x));
+        let eq = _mm256_cmpeq_epi8_mask(x, veq);
+        let special = breaks | eq;
+        // The byte after an `=` is escaped.
+        let after = _mm256_cmpeq_epi8_mask(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        let next = _mm256_loadu_si256(at.add(1).cast());
+        let rare = _mm256_mask_cmpeq_epi8_mask(breaks, next, vdot)
+            | _mm256_mask_cmpeq_epi8_mask(eq, next, vy)
+            | (special & after);
+        // Take 42 off every byte, and 64 more off the byte after an `=`.
+        let out = _mm256_sub_epi8(x, v42);
+        let out = _mm256_mask_sub_epi8(out, after, out, v64);
+        (rare, !special, out)
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
+    // The output is never longer than the input, so every store ends inside the first
+    // `pos + 64` bytes of the output.
+    unsafe {
+        let first = src.add(cur.pos);
+        if dense_must_wait(cur, first) {
+            return true;
+        }
+        let end = src.add(stop);
+        let mut block = first;
+        let mut out = cur.out;
+        let rare = loop {
+            if block > end {
+                break false;
+            }
+            let (rare_a, keep_a, out_a) = half(block);
+            let (rare_b, keep_b, out_b) = half(block.add(32));
+            if rare_a | rare_b != 0 {
+                break true;
+            }
+            // The second store starts where the first one's kept bytes end, so it writes
+            // over what the first stored past them.
+            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
+            out = out.add(keep_a.count_ones() as usize);
+            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
+            out = out.add(keep_b.count_ones() as usize);
+            block = block.add(BLOCK);
+        };
+        if block != first {
+            dense_leave(cur, src, block, out);
         }
         rare
     }
@@ -569,8 +664,7 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
 /// start carried from the block before.
 ///
 /// Not inlined: about one block in 500 of article data comes here, and inside the loops
-/// of `plain_run_sparse` and `plain_run_vbmi2` this code made the common path 5% slower on
-/// Zen 3.
+/// of the sparse loops this code made the common path 5% slower on Zen 3.
 #[cold]
 #[inline(never)]
 fn stuffed_line_starts(
@@ -590,26 +684,15 @@ fn stuffed_line_starts(
     Some(stuffed)
 }
 
-/// The plain-block loop of the VBMI2 kernel; with `SPARSE`, a block without `=`, CR or LF
-/// is tested for and copied. The compares make bit masks directly, the
-/// byte after an `=` takes a masked subtract instead of a second load, and each 32-byte
-/// half is compacted with one `vpcompressb` instead of two table shuffles. Like rapidyenc,
-/// it stores the compressed register: the form that compresses into memory is microcoded
-/// on Zen 4. Returns whether it stopped at a block that is not plain.
+/// The sparse loop of the VBMI2 kernel: [`plain_run_sparse`] with mask registers, a masked
+/// subtract for the byte after an `=`, and `vpcompressb`. Returns whether it stopped at a
+/// block that is not plain.
 ///
 /// SAFETY: `src` is readable from `cur.pos` to `stop + 65`, `cur.out` is writable for the
 /// input still to come, and the CPU supports the enabled features.
 #[inline]
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
-unsafe fn plain_run_vbmi2<const SPARSE: bool>(
-    src: *const u8,
-    stop: usize,
-    cur: &mut Cursor,
-) -> bool {
-    // Entry `x & 15` equals `x` only for CR and LF. A byte above 127 looks up 0.
-    let breaks_table = _mm256_broadcastsi128_si256(_mm_set_epi8(
-        -128, -128, 13, -128, -128, 10, -128, -128, -128, -128, -128, -128, -128, -128, -128, -128,
-    ));
+unsafe fn plain_run_sparse_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
     let table = _mm256_broadcastsi128_si256(special_table());
     let fifteen = _mm256_set1_epi8(15);
     let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
@@ -634,26 +717,18 @@ unsafe fn plain_run_vbmi2<const SPARSE: bool>(
             }
             let a = _mm256_loadu_si256(block.cast());
             let b = _mm256_loadu_si256(block.add(32).cast());
-            let (mask, mask_eq, breaks);
-            if SPARSE {
-                // `=`, CR and LF in one lookup, so that the test comes early.
-                let special = |x| _mm256_shuffle_epi8(table, _mm256_min_epu8(x, fifteen));
-                mask = both(a, b, special(a), special(b));
-                if mask | carry_starts | esc == 0 {
-                    _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
-                    _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
-                    out = out.add(BLOCK);
-                    block = block.add(BLOCK);
-                    continue;
-                }
-                mask_eq = both(a, b, veq, veq);
-                breaks = mask & !mask_eq;
-            } else {
-                let lookup = |x| _mm256_shuffle_epi8(breaks_table, x);
-                breaks = both(a, b, lookup(a), lookup(b));
-                mask_eq = both(a, b, veq, veq);
-                mask = breaks | mask_eq;
+            // `=`, CR and LF in one lookup, so that the test comes early.
+            let special = |x| _mm256_shuffle_epi8(table, _mm256_min_epu8(x, fifteen));
+            let mask = both(a, b, special(a), special(b));
+            if mask | carry_starts | esc == 0 {
+                _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
+                _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
+                out = out.add(BLOCK);
+                block = block.add(BLOCK);
+                continue;
             }
+            let mask_eq = both(a, b, veq, veq);
+            let breaks = mask & !mask_eq;
             // The byte two after a CR or LF may start a line.
             let dot = both(a, b, vdot, vdot);
             let starts = (breaks << 2) | carry_starts;
