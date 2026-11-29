@@ -12,6 +12,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain none \
     && rustup toolchain install
 COPY . .
+# Lets the benchmark lower rapidyenc's decode tier, to compare the tiers of both codecs.
+RUN patch -p0 -d crates/yenc/rapidyenc < tools/yenc-bench/rapidyenc-decode-isa.patch
 RUN cargo build --release --locked -p infinidysk-yenc --example paired \
     && cp target/release/examples/paired /usr/local/bin/paired
 

@@ -51,15 +51,18 @@ for run in 1 2; do
   echo "Run $run"
   paired || status=1
 done
-# One more run for each other decode kernel that this CPU supports. They show whether the
-# kernel that the codec selects is the fastest one here.
+# One more run for each other decode kernel that this CPU supports, with rapidyenc lowered
+# to the same tier. They compare the two codecs tier by tier.
+isa() {
+  case "$1" in avx) echo 381 ;; ssse3) echo 200 ;; sse2) echo 100 ;; esac
+}
 run=2
 for kernel in $(paired --kernels | cut -d' ' -f2-); do
   [ "$kernel" = "$(paired --kernels | cut -d' ' -f1)" ] && continue
   run=$((run + 1))
   echo
-  echo "Run $run, comparison only: Rust decode kernel forced to $kernel (a FAIL here is expected)"
-  YENC_KERNEL=$kernel paired || true
+  echo "Run $run: both codecs forced to the $kernel tier"
+  YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
 done
 echo '```'
 if [ "$status" = 1 ]; then

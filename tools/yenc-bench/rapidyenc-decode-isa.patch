@@ -1,0 +1,23 @@
+diff --git src/decoder.cc src/decoder.cc
+index bc74c8d..b466dd8 100644
+--- src/decoder.cc
++++ src/decoder.cc
+@@ -1,3 +1,4 @@
++#include <stdlib.h>
+ #include "common.h"
+ 
+ #include "decoder_common.h"
+@@ -406,6 +407,13 @@ void RapidYenc::decoder_init() {
+ 	decoder_set_native_funcs();
+ # else
+ 	int use_isa = cpu_supports_isa();
++	// infinidysk benchmark branch only: RAPIDYENC_DECODE_ISA (hex) lowers the decode
++	// level, so that the volunteer benchmark compares the same tier of both codecs.
++	if(const char* cap = getenv("RAPIDYENC_DECODE_ISA")) {
++		int level = (int)strtol(cap, NULL, 16);
++		if(level > 0 && level < use_isa)
++			use_isa = level;
++	}
+ 	if(use_isa >= ISA_LEVEL_VBMI2)
+ 		decoder_set_vbmi2_funcs();
+ 	else if(use_isa >= ISA_LEVEL_AVX2)
