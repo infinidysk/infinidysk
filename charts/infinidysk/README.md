@@ -50,8 +50,8 @@ Keep credentials in Secrets you manage, and name them in the values:
 
 | Value | What the Secret holds |
 |---|---|
-| `existingEnvSecret` | Application environment variables. Each key is the variable name, verbatim. |
-| `database.existingSecret` | The PostgreSQL URL under `database.key` (default `url`). |
+| `existingEnvSecret` | Application environment variables. Each key is the variable name, verbatim. The chart sets `INFINIDYSK_LISTEN`, `INFINIDYSK_CONFIG_DIR`, `PUID` and `PGID` itself, and those win over the Secret. |
+| `database.existingSecret` | The PostgreSQL URL under `database.key` (default `url`). See [Database](#database). |
 | `adminApiKey.existingSecret` | The admin API key (`auth.api_key`) under `adminApiKey.key` (default `api-key`). |
 
 Typical `existingEnvSecret` keys are `INFINIDYSK__PROVIDERS` and `INFINIDYSK__ARR_INSTANCES` (JSON lists), and `INFINIDYSK_ADMIN_USERNAME` with `INFINIDYSK_ADMIN_PASSWORD` for the first account. The two admin variables create an account only when none exists. Changing them later does not reset a password. See the [environment reference](https://www.infinidysk.com/v2/reference/environment/).
@@ -166,11 +166,20 @@ extraVolumeMounts:
 `/config` is needed with PostgreSQL too. It holds metrics, logs, repair files, backup state and the database selection.
 
 - SQLite needs working file locks. Use a local or block storage class. An arbitrary NFS or ReadWriteMany claim is not automatically suitable.
-- Without FUSE the container runs as `puid`/`pgid`, which must be able to write the config volume and any library volume. The pod sets `fsGroup` to `pgid` with `fsGroupChangePolicy: OnRootMismatch`, so a supporting volume is not walked on every start. CSI drivers differ. Fix restrictive existing files yourself while infinidysk is stopped.
+- With FUSE the container runs as root, and the files it creates in `/config` (such as the SQLite database) are writable only by root. Without FUSE it runs as `puid`/`pgid`, so the pod sets `fsGroup` to `pgid` with `fsGroupChangePolicy: Always`: on every start Kubernetes makes the volume group-writable for `pgid`, including files a FUSE pod left behind. With FUSE the policy is `OnRootMismatch`, which skips that walk.
+- CSI drivers differ, and some ignore `fsGroup`. If yours does, and you turn FUSE off on a volume a FUSE pod used, hand the files to `puid`/`pgid` while infinidysk is stopped (`kubectl scale deployment <release> --replicas=0`, then `chown -R` from a one-off root pod that mounts the claim). The same applies to library volumes you add.
 - The claim the chart creates (`<release>-config`) is kept on uninstall. To use it again under another release, set `persistence.existingClaim`. Delete it yourself when you no longer need the data.
 - Back up before upgrading. `helm rollback` does not roll back the database.
 - A Deployment starts a replacement pod as soon as the old one is deleted, evicted or drained, while the old one may still be stopping. infinidysk holds a lock on `infinidysk.lock` in `/config` until it has stopped and unmounted, so the replacement logs `waiting for the other server to stop` and starts after that. The lock needs a filesystem with file locks; without them infinidysk warns `cannot lock the config folder` at startup.
 - Never run two releases against the same config volume or host directory, and do not scale the Deployment above one replica. ReadWriteOnce does not prevent this: pods on the same node can share the volume.
+
+## Database
+
+infinidysk uses SQLite in `/config` until you switch to PostgreSQL. Switch either in the app or with `database.existingSecret`:
+
+- A switch made in the app copies the library to PostgreSQL and records the URL in `/config/database.toml`. Later starts use that URL, so leave `database.existingSecret` empty.
+- `database.existingSecret` overrides `/config/database.toml` and opens that database at the next start. It does not copy the existing library. On an install that already has data, a new empty database starts empty.
+- Clearing `database.existingSecret` goes back to what `/config` selects, not necessarily SQLite.
 
 ## Readiness and shutdown
 

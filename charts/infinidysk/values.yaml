@@ -39,7 +39,10 @@ secretSettings: {}
 # as INFINIDYSK__PROVIDERS, INFINIDYSK_ADMIN_USERNAME and INFINIDYSK_ADMIN_PASSWORD.
 existingEnvSecret: ""
 
-# A Secret you manage that holds the PostgreSQL URL. Empty uses SQLite in /config.
+# A Secret you manage that holds the PostgreSQL URL. Empty keeps the database /config
+# selects: the PostgreSQL URL in /config/database.toml after a switch made in the app,
+# else SQLite in /config. Naming a Secret opens that database at the next start; it does
+# not copy the existing library into it.
 database:
   existingSecret: ""
   key: url

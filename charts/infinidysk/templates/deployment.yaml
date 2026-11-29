@@ -26,7 +26,9 @@ spec:
       terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       securityContext:
         fsGroup: {{ .Values.pgid | int64 }}
-        fsGroupChangePolicy: OnRootMismatch
+        {{- /* A FUSE pod runs as root and creates files only root can write. Without FUSE,
+        walk the volume on every start so those files become group-writable for pgid. */}}
+        fsGroupChangePolicy: {{ ternary "OnRootMismatch" "Always" .Values.fuse.enabled }}
       nodeSelector:
         {{- mergeOverwrite (dict) .Values.nodeSelector (dict "kubernetes.io/os" "linux") | toYaml | nindent 8 }}
       {{- with .Values.tolerations }}
@@ -71,6 +73,9 @@ spec:
               value: {{ .Values.timezone | replace "$" "$$" | quote }}
             - name: INFINIDYSK_CONFIG_DIR
               value: /config
+            # The port and the readiness probe use 3000; `env` wins over `envFrom`.
+            - name: INFINIDYSK_LISTEN
+              value: "0.0.0.0:3000"
             - name: INFINIDYSK__MOUNT__FUSE
               value: {{ .Values.fuse.enabled | quote }}
             {{- if .Values.fuse.enabled }}

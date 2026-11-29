@@ -144,6 +144,7 @@ class ChartTests(unittest.TestCase):
         }
         external = {
             "fixture-environment": {
+                "INFINIDYSK_LISTEN": "0.0.0.0:8080",
                 "INFINIDYSK_ADMIN_USERNAME": "fixture-admin",
                 "INFINIDYSK_ADMIN_PASSWORD": "fixture-admin-password",
                 "INFINIDYSK__PROVIDERS": json.dumps([{
@@ -170,6 +171,7 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(environment["PGID"], "1000680001")
         self.assertEqual(environment["INFINIDYSK_ADMIN_USERNAME"], "fixture-admin")
         self.assertEqual(environment["INFINIDYSK_ADMIN_PASSWORD"], "fixture-admin-password")
+        self.assertEqual(environment["INFINIDYSK_LISTEN"], "0.0.0.0:3000")
         environment["PATH"] = os.environ.get("PATH", os.defpath)
         result = subprocess.run(
             [str(Path(BINARY).resolve()), "config", "validate"],
@@ -218,7 +220,7 @@ class ChartTests(unittest.TestCase):
         pod = spec["template"]["spec"]
         self.assertEqual(
             pod["securityContext"],
-            {"fsGroup": 1000, "fsGroupChangePolicy": "OnRootMismatch"},
+            {"fsGroup": 1000, "fsGroupChangePolicy": "Always"},
         )
         self.assertEqual(pod["terminationGracePeriodSeconds"], 60)
         self.assertIs(pod["automountServiceAccountToken"], False)
@@ -247,7 +249,7 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(environment["INFINIDYSK__MOUNT__FUSE"], "false")
         self.assertEqual(environment["INFINIDYSK_CONFIG_DIR"], "/config")
         self.assertNotIn("INFINIDYSK__MOUNT__DIR", environment)
-        self.assertNotIn("INFINIDYSK_LISTEN", environment)
+        self.assertEqual(environment["INFINIDYSK_LISTEN"], "0.0.0.0:3000")
         self.assertEqual(container["ports"], [{"name": "http", "containerPort": 3000}])
         self.assertEqual(
             container["readinessProbe"]["httpGet"], {"path": "/healthz", "port": "http"}
@@ -277,6 +279,7 @@ class ChartTests(unittest.TestCase):
         self.assertEqual(environment["INFINIDYSK__MOUNT__FUSE"], "true")
         self.assertEqual(environment["INFINIDYSK__MOUNT__DIR"], "/mnt/infinidysk")
         pod = self.resource(documents, "Deployment")["spec"]["template"]["spec"]
+        self.assertEqual(pod["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
         self.assertEqual(pod["volumes"], [
             {"name": "config",
              "persistentVolumeClaim": {"claimName": "fixture-config-external"}},
