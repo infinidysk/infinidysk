@@ -5,6 +5,7 @@
   "required": [
     "image",
     "imagePullSecrets",
+    "fullnameOverride",
     "puid",
     "pgid",
     "timezone",
@@ -20,6 +21,7 @@
     "httpRoute",
     "serviceMonitor",
     "terminationGracePeriodSeconds",
+    "podAnnotations",
     "resources",
     "nodeSelector",
     "tolerations",
@@ -70,6 +72,11 @@
           }
         }
       }
+    },
+    "fullnameOverride": {
+      "type": "string",
+      "maxLength": 63,
+      "pattern": "^([a-z]([-a-z0-9]*[a-z0-9])?)?$"
     },
     "puid": {
       "type": "integer",
@@ -269,6 +276,9 @@
     "terminationGracePeriodSeconds": {
       "type": "integer",
       "minimum": 30
+    },
+    "podAnnotations": {
+      "$ref": "#/definitions/stringMap"
     },
     "resources": {
       "type": "object"

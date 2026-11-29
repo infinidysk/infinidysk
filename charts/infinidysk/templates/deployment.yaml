@@ -16,9 +16,13 @@ spec:
     metadata:
       labels:
         {{- include "infinidysk.selector" . | nindent 8 }}
+      {{- $annotations := mergeOverwrite (dict) .Values.podAnnotations }}
       {{- if .Values.secretSettings }}
+      {{- $_ := set $annotations "checksum/settings" (include (print $.Template.BasePath "/secret.yaml") . | sha256sum) }}
+      {{- end }}
+      {{- with $annotations }}
       annotations:
-        checksum/settings: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- toYaml . | nindent 8 }}
       {{- end }}
     spec:
       automountServiceAccountToken: false
@@ -142,7 +146,7 @@ spec:
       volumes:
         - name: config
           persistentVolumeClaim:
-            claimName: {{ default (printf "%s-config" .Release.Name) .Values.persistence.existingClaim | quote }}
+            claimName: {{ default (printf "%s-config" (include "infinidysk.name" .)) .Values.persistence.existingClaim | quote }}
         {{- if .Values.fuse.enabled }}
         - name: mount
           hostPath:

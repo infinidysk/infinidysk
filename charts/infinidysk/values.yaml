@@ -5,6 +5,10 @@ image:
   pullPolicy: IfNotPresent
 imagePullSecrets: []
 
+# Names the resources instead of the release name. The same rules apply: at most 63
+# characters, lowercase letters, digits and hyphens, starting with a letter.
+fullnameOverride: ""
+
 # Owner of the files infinidysk writes. Without FUSE the container also runs as
 # this user and group, so both must be nonzero and able to write the config volume.
 puid: 1000
@@ -76,6 +80,9 @@ serviceMonitor:
 
 # Time to drain requests and unmount before the container is killed.
 terminationGracePeriodSeconds: 60
+
+# Extra annotations on the pod. The chart's own checksum/settings annotation wins.
+podAnnotations: {}
 
 # Empty sets no CPU or memory limit.
 resources: {}

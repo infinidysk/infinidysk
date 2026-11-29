@@ -28,7 +28,7 @@ helm upgrade --install infinidysk oci://ghcr.io/infinidysk/charts/infinidysk \
   --values values.yaml --timeout 15m --wait
 ```
 
-The release name becomes the name of the resources. It must start with a lowercase letter, contain only lowercase letters, digits and hyphens, and end in a letter or digit.
+The release name becomes the name of the resources. Set `fullnameOverride` to use another name. The name must be at most 63 characters, start with a lowercase letter, contain only lowercase letters, digits and hyphens, and end in a letter or digit. The `app.kubernetes.io/instance` label keeps the release name.
 
 Open the UI through a private port-forward:
 
@@ -168,7 +168,7 @@ extraVolumeMounts:
 - SQLite needs working file locks. Use a local or block storage class. An arbitrary NFS or ReadWriteMany claim is not automatically suitable.
 - With FUSE the container runs as root, and the files it creates in `/config` (such as the SQLite database) are writable only by root. Without FUSE it runs as `puid`/`pgid`, so the pod sets `fsGroup` to `pgid` with `fsGroupChangePolicy: Always`: on every start Kubernetes makes the volume group-writable for `pgid`, including files a FUSE pod left behind. With FUSE the policy is `OnRootMismatch`, which skips that walk.
 - CSI drivers differ, and some ignore `fsGroup`. If yours does, and you turn FUSE off on a volume a FUSE pod used, hand the files to `puid`/`pgid` while infinidysk is stopped (`kubectl scale deployment <release> --replicas=0`, then `chown -R` from a one-off root pod that mounts the claim). The same applies to library volumes you add.
-- The claim the chart creates (`<release>-config`) is kept on uninstall. To use it again under another release, set `persistence.existingClaim`. Delete it yourself when you no longer need the data.
+- The claim the chart creates (`<name>-config`, where `<name>` is `fullnameOverride` or the release name) is kept on uninstall. Changing `fullnameOverride` on an existing release creates a new, empty claim; set `persistence.existingClaim` to the old one to keep your data. To use it again under another release, set `persistence.existingClaim`. Delete it yourself when you no longer need the data.
 - Back up before upgrading. `helm rollback` does not roll back the database.
 - A Deployment starts a replacement pod as soon as the old one is deleted, evicted or drained, while the old one may still be stopping. infinidysk holds a lock on `infinidysk.lock` in `/config` until it has stopped and unmounted, so the replacement logs `waiting for the other server to stop` and starts after that. The lock needs a filesystem with file locks; without them infinidysk warns `cannot lock the config folder` at startup.
 - Never run two releases against the same config volume or host directory, and do not scale the Deployment above one replica. ReadWriteOnce does not prevent this: pods on the same node can share the volume.
@@ -258,6 +258,8 @@ kubectl --namespace infinidysk rollout status deployment/infinidysk --timeout=15
 ```
 
 A restart does not change the password of an existing admin account.
+
+`podAnnotations` adds annotations to the pod, for example for a backup or service-mesh tool. Changing them restarts the pod on the next `helm upgrade`. The chart sets `checksum/settings` itself when `secretSettings` is not empty, and that value wins.
 
 ## Versioning
 
