@@ -68,6 +68,11 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2,
             ),
+            (
+                "avx",
+                has!("avx") && has!("ssse3") && has!("popcnt"),
+                &crate::x86::AVX,
+            ),
             ("ssse3", has!("ssse3"), &crate::x86::SSSE3),
             // Every `x86_64` CPU has SSE2.
             ("sse2", true, &crate::x86::SSE2),
