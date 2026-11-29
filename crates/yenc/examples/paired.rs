@@ -99,10 +99,21 @@ fn body(decode: Decode, crc: Option<Crc>, wire: &[u8], read: usize, out: &mut Ve
     sum
 }
 
-/// Rows of payloads no article has: all zeros and all escapes. On `x86_64` the Rust AVX2
-/// kernel decodes them as fast as rapidyenc within the noise (95 to 99% on a Skylake Xeon),
-/// and the maintainer accepted parity for them in issue 1966.
-const PARITY: [&str; 2] = ["no escapes, line breaks only", "every byte escaped"];
+/// Rows where the maintainer accepted parity in issue 1966.
+///
+/// The first two are payloads no article has: all zeros and all escapes. On `x86_64` the
+/// Rust AVX2 kernel decodes them as fast as rapidyenc within the noise (95 to 99% on a
+/// Skylake Xeon).
+///
+/// The CRC-32 rows time `crc32fast` against rapidyenc's CRC-32 with no decoding. The two tie
+/// within about 1% on a Zen 3 and on a Neoverse-N2, so the row fell either way. The
+/// decode-then-CRC row, which is what playback does, stays gated at 100%.
+const PARITY: [&str; 4] = [
+    "no escapes, line breaks only",
+    "every byte escaped",
+    "CRC-32, 128 KiB chunks",
+    "CRC-32, 64 KiB chunks",
+];
 
 /// Times the three columns in rotating order and prints their medians in MB/s. One
 /// timing is `passes` calls of `pass(column)`, which returns the seconds it spent on
