@@ -89,7 +89,7 @@ impl Boot {
     /// (default: `ffprobe` on `PATH`).
     pub fn from_env(setting: Option<&Path>) -> anyhow::Result<Self> {
         check_env_is_text()?;
-        let home = setting.map_or_else(|| DEFAULT_HOME.into(), Path::to_path_buf);
+        let home = home(setting);
         let url = config::supplied_text(
             "INFINIDYSK_DATABASE_URL",
             std::env::var("INFINIDYSK_DATABASE_URL").ok(),
@@ -257,7 +257,15 @@ fn prepare(dir: &Path) -> anyhow::Result<()> {
 
 /// [`Boot::home`] without creating or checking it, for `import-report`.
 pub fn home_from_env() -> anyhow::Result<PathBuf> {
-    Ok(config_dir_setting(config_dir_var()?.as_deref())?.unwrap_or_else(|| DEFAULT_HOME.into()))
+    Ok(home(
+        config_dir_setting(config_dir_var()?.as_deref())?.as_deref(),
+    ))
+}
+
+/// [`Boot::home`] for `INFINIDYSK_CONFIG_DIR` as [`config_dir_from_env`] checked it.
+#[must_use]
+pub fn home(setting: Option<&Path>) -> PathBuf {
+    setting.map_or_else(|| DEFAULT_HOME.into(), Path::to_path_buf)
 }
 
 /// The raw `INFINIDYSK_CONFIG_DIR`; a value that is not UTF-8 is an error, not unset.
