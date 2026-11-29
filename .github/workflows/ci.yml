@@ -98,6 +98,9 @@ jobs:
         run: |
           bin=$(find target/release/deps -maxdepth 1 -name 'infinidysk_yenc-*' -executable -type f | head -1)
           failed=0
+          # The runner's glibc needs x86-64-v3, so it does not start on the older models.
+          # The `ubuntu:26.04` image, the base of the product image, has the baseline glibc.
+          docker pull -q ubuntu:26.04
           # Pentium 4 Prescott, Merom, Saltwell (Bonnell), Silvermont, Goldmont, Tremont,
           # Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
           # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
@@ -105,7 +108,9 @@ jobs:
             snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
             cpu=${pair%%:*}
             echo "::group::$cpu (expects ${pair##*:})"
-            YENC_EXPECT_KERNEL=${pair##*:} sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
+            docker run --rm --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
+              -e "YENC_EXPECT_KERNEL=${pair##*:}" ubuntu:26.04 \
+              sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
