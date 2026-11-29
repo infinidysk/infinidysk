@@ -80,20 +80,37 @@ fn wire_body(encoded: &[u8]) -> Vec<u8> {
     wire
 }
 
-/// The BODY loop of the NNTP client: decode each read, then continue the CRC over the
-/// new bytes when a CRC function is given.
+/// Spare output bytes past the decoded length, as `DECODE_SLACK` in the NNTP client.
+const DECODE_SLACK: usize = 64;
+
+/// The BODY loop of the NNTP client (`infinidysk-nntp`, `connection.rs`): decode each read,
+/// then continue the CRC over the new bytes when a CRC function is given.
+///
+/// `out` holds the decoded length plus [`DECODE_SLACK`], as the client reserves. The
+/// decoders take no more input than `out` has room for, so a call near the end of an
+/// article leaves part of its read behind. The client then decodes that rest in a call of
+/// its own before it reads again, and so does this loop: a 4 KiB article takes two calls.
 fn body(decode: Decode, crc: Option<Crc>, wire: &[u8], read: usize, out: &mut Vec<u8>) -> u32 {
     out.clear();
     let mut state = DecoderState::default();
     let mut sum = 0;
-    for chunk in wire.chunks(read) {
+    // The unread part of the current read.
+    let (mut from, mut to) = (0, read.min(wire.len()));
+    while from < to {
+        if out.capacity() == out.len() {
+            out.reserve(read);
+        }
         let before = out.len();
-        let (_, end) = decode(chunk, out, &mut state);
+        let (used, end) = decode(&wire[from..to], out, &mut state);
         if let Some(crc) = crc {
             sum = crc(sum, &out[before..]);
         }
+        from += used;
         if end != DecodeEnd::None {
             break;
+        }
+        if from == to {
+            to = wire.len().min(to + read);
         }
     }
     sum
@@ -170,8 +187,14 @@ fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: 
         (rapidyenc::decode_incremental as Decode, native_crc),
         (rust::decode_incremental as Decode, rust_crc),
     ];
-    let longest = parts.iter().map(|(_, wire)| wire.len()).max();
-    let mut out = Vec::with_capacity(longest.unwrap_or(0));
+    // Every article of a row has the same length, so one buffer has the capacity that the
+    // client gives each of them.
+    let decoded = parts.first().map_or(0, |(payload, _)| payload.len());
+    assert!(
+        parts.iter().all(|(payload, _)| payload.len() == decoded),
+        "{title}: articles differ in length"
+    );
+    let mut out = Vec::with_capacity(decoded + DECODE_SLACK);
     for (decode, crc) in &columns[1..] {
         for (payload, wire) in parts {
             let sum = body(*decode, *crc, wire, read, &mut out);
