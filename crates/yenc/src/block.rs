@@ -199,6 +199,10 @@ pub(crate) fn decode_incremental(
     let Some(Supported(kernel)) = kernel else {
         return scalar::decode_incremental(src, dst, state);
     };
+    // No kernel takes less than a block, so such a call does not build the table either.
+    if src.len() < BLOCK {
+        return scalar::decode_incremental(src, dst, state);
+    }
     let lut = LUT.as_ptr();
     let mut used = 0;
     loop {
