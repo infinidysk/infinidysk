@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::Context as _;
 use infinidysk::app::{self, Boot, Exit};
-use infinidysk::instance::{Attempt, InstanceLock};
+use infinidysk::instance::{Attempt, Error as LockError, InstanceLock};
 use infinidysk::logs::{self, Capture};
 use tokio::net::TcpListener;
 use tokio::signal::unix::{SignalKind, signal};
@@ -85,7 +85,7 @@ async fn main() -> anyhow::Result<()> {
         // Logs only to stderr while waiting: the persisted logs belong to the owner.
         let _stderr = tracing_subscriber::registry()
             .with(logs::filter(std::env::var("RUST_LOG").ok().as_deref()))
-            .with(tracing_subscriber::fmt::layer())
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
             .set_default();
         own_config_folder(&app::home(setting.as_deref())).await?
     };
@@ -181,9 +181,9 @@ fn exit_on_bad_input(error: &anyhow::Error) -> ! {
     std::process::exit(1);
 }
 
-/// Waits until no other infinidysk runs on `home`, then holds it. A lock file this user
-/// cannot open stops startup, because the owner may still be running. Any other failure
-/// (a filesystem without file locks) leaves the folder unlocked, with one warning.
+/// Waits until no other infinidysk runs on `home`, then holds it. A lock file that cannot
+/// be opened stops startup, because the owner may still be running. A filesystem without
+/// file locks leaves the folder unlocked, with one warning.
 async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<InstanceLock>> {
     match InstanceLock::try_acquire(home) {
         Ok(Attempt::Acquired(lock)) => Ok(Some(lock)),
@@ -200,15 +200,25 @@ async fn own_config_folder(home: &std::path::Path) -> anyhow::Result<Option<Inst
             tracing::info!("the other server stopped; starting");
             Ok(Some(lock))
         }
-        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+        Err(LockError::Open { source, .. })
+            if source.kind() == std::io::ErrorKind::PermissionDenied =>
+        {
             tracing::warn!(
                 dir = %home.display(),
-                reason = %error,
+                reason = %source,
                 "cannot open infinidysk.lock in the config folder; give it to PUID/PGID while infinidysk is stopped, then restart"
             );
             std::process::exit(1);
         }
-        Err(error) => {
+        Err(error @ LockError::Open { .. }) => {
+            tracing::warn!(
+                dir = %home.display(),
+                reason = %error,
+                "cannot open infinidysk.lock in the config folder; replace it with an empty file while infinidysk is stopped, then restart"
+            );
+            std::process::exit(1);
+        }
+        Err(error @ LockError::Lock { .. }) => {
             tracing::warn!(
                 dir = %home.display(),
                 reason = %error,

@@ -29,6 +29,18 @@ pub enum Attempt {
     Busy(Busy),
 }
 
+/// Why [`InstanceLock::try_acquire`] could not lock the folder.
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    /// The lock file cannot be opened or created. The owner may still be running, so
+    /// startup must stop.
+    #[error("cannot open {}: {source}", path.display())]
+    Open { path: PathBuf, source: io::Error },
+    /// The file opened but the filesystem refused the lock, e.g. it has no file locks.
+    #[error("cannot lock {}: {source}", path.display())]
+    Lock { path: PathBuf, source: io::Error },
+}
+
 /// The lock file while another process holds it.
 #[derive(Debug)]
 pub struct Busy {
@@ -41,15 +53,18 @@ impl InstanceLock {
     ///
     /// # Errors
     ///
-    /// The lock file cannot be opened or created, or the filesystem does not support
-    /// file locks.
-    pub fn try_acquire(dir: &Path) -> io::Result<Attempt> {
+    /// [`Error::Open`] when the lock file cannot be opened or created, [`Error::Lock`]
+    /// when the filesystem does not support file locks.
+    pub fn try_acquire(dir: &Path) -> Result<Attempt, Error> {
         let path = dir.join(FILE_NAME);
-        let file = open(&path)?;
+        let file = match open(&path) {
+            Ok(file) => file,
+            Err(source) => return Err(Error::Open { path, source }),
+        };
         match file.try_lock() {
             Ok(()) => Ok(Attempt::Acquired(Self { _file: file })),
             Err(TryLockError::WouldBlock) => Ok(Attempt::Busy(Busy { file, path })),
-            Err(TryLockError::Error(error)) => Err(error),
+            Err(TryLockError::Error(source)) => Err(Error::Lock { path, source }),
         }
     }
 }
@@ -147,6 +162,17 @@ mod tests {
         assert!(matches!(
             InstanceLock::try_acquire(&dir).expect("attempt"),
             Attempt::Acquired(_)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_file_that_cannot_be_opened_is_an_open_error() {
+        let dir = folder();
+        std::fs::create_dir(dir.join(FILE_NAME)).expect("created a folder in its place");
+        assert!(matches!(
+            InstanceLock::try_acquire(&dir),
+            Err(Error::Open { .. })
         ));
         let _ = std::fs::remove_dir_all(&dir);
     }
