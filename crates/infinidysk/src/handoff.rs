@@ -529,6 +529,15 @@ mod tests {
         }
 
         umask(Mode::from_bits_truncate(0o002));
+        // A default ACL on the temp folder replaces the umask, so the modes below would not hold.
+        let probe = std::env::temp_dir().join(format!("infinidysk-umask-{}", ItemId::new()));
+        DirBuilder::new().mode(0o777).create(&probe).unwrap();
+        let probed = fs::metadata(&probe).unwrap().mode() & 0o777;
+        fs::remove_dir(&probe).unwrap();
+        if probed != 0o775 {
+            eprintln!("skipped: the temp folder does not apply the umask ({probed:o})");
+            return;
+        }
         let owner = (geteuid().as_raw(), getegid().as_raw());
         let root = std::env::temp_dir().join(format!("infinidysk-handoff-{}", ItemId::new()));
         make_dir(&root, owner).unwrap();
