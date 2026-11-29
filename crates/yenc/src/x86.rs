@@ -29,6 +29,20 @@ pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     table: true,
 };
 
+/// Benchmark branch only: [`SSSE3_POPCNT`] with [`cluster_switch`] in its dense loop.
+pub(crate) static SSSE3_POPCNT_JMP: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_jmp,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX2`] with [`cluster_switch`] in its dense loop.
+pub(crate) static AVX2_JMP: Kernel = Kernel {
+    blocks: blocks_avx2_jmp,
+    tail,
+    table: true,
+};
+
 pub(crate) static AVX: Kernel = Kernel {
     blocks: blocks_avx,
     tail,
@@ -170,6 +184,19 @@ fn expand_mask(mask: u64) -> [__m128i; 4] {
     })
 }
 
+/// A jump to the next instruction. Benchmark branch only.
+///
+/// Intel's small cores (Tremont, Gracemont) decode with two clusters of three instructions,
+/// and the second cluster starts only at the target of a taken jump. A long loop body
+/// without one decodes three instructions per cycle instead of six. Tremont never splits
+/// such a body by itself; Gracemont learns to, but not always.
+#[expect(clippy::inline_always, reason = "the jump must be in the loop itself")]
+#[inline(always)]
+fn cluster_switch() {
+    // SAFETY: the jump changes no register, no flag and no memory.
+    unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
+}
+
 /// Writes the bytes of `decoded` whose bit in `mask` is clear and returns the new end of the
 /// output.
 ///
@@ -267,7 +294,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident, $jump:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -516,6 +543,9 @@ macro_rules! ssse3_kernel {
                     let block = src.add(pos);
                     let (rare_a, remove_a, out_a) = quarter(block);
                     let (rare_b, remove_b, out_b) = quarter(block.add(16));
+                    if $jump {
+                        cluster_switch();
+                    }
                     let (rare_c, remove_c, out_c) = quarter(block.add(32));
                     let (rare_d, remove_d, out_d) = quarter(block.add(48));
                     let rare =
@@ -524,6 +554,9 @@ macro_rules! ssse3_kernel {
                         return (pos, out, true);
                     }
                     let remove = remove_a | remove_b << 16 | remove_c << 32 | remove_d << 48;
+                    if $jump {
+                        cluster_switch();
+                    }
                     out = $compact(out, lut, remove, [out_a, out_b, out_c, out_d]);
                     pos += BLOCK;
                 }
@@ -538,21 +571,32 @@ ssse3_kernel!(
     blocks_ssse3,
     blocks_ssse3_general,
     dense_ssse3,
-    compact_block
+    compact_block,
+    false
 );
 ssse3_kernel!(
     "ssse3,popcnt",
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
-    compact_block_popcnt
+    compact_block_popcnt,
+    false
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt_jmp,
+    blocks_ssse3_popcnt_jmp_general,
+    dense_ssse3_popcnt_jmp,
+    compact_block_popcnt,
+    true
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",
     blocks_avx,
     blocks_avx_general,
     dense_avx,
-    compact_block
+    compact_block,
+    false
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
@@ -584,7 +628,27 @@ unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (us
             if sparse {
                 plain_run_sparse(src, stop, lut.cast(), cur)
             } else {
-                plain_run_dense(src, stop, lut.cast(), cur)
+                plain_run_dense::<false>(src, stop, lut.cast(), cur)
+            }
+        })
+    }
+}
+
+/// Benchmark branch only: [`blocks_avx2`] with [`cluster_switch`] in its dense loop.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn blocks_avx2_jmp(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                plain_run_sparse(src, stop, lut.cast(), cur)
+            } else {
+                plain_run_dense::<true>(src, stop, lut.cast(), cur)
             }
         })
     }
@@ -811,7 +875,12 @@ static DENSE_CONSTS: DenseConsts = DenseConsts([
 /// come, and `lut` is the compaction table.
 #[inline]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
-unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
+unsafe fn plain_run_dense<const JUMP: bool>(
+    src: *const u8,
+    stop: usize,
+    lut: *const u8,
+    cur: &mut Cursor,
+) -> bool {
     // The constants come from memory the compiler cannot see through. Otherwise it
     // rebuilds them inside the loop with byte broadcasts, which cost a shuffle each on
     // Intel CPUs.
@@ -861,12 +930,18 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
             }
             // One 32-byte half at a time, so that few values are live at once.
             let (rare_a, remove_a, out_a) = half(block);
+            if JUMP {
+                cluster_switch();
+            }
             let (rare_b, remove_b, out_b) = half(block.add(32));
             let rare = _mm256_or_si256(rare_a, rare_b);
             if _mm256_testz_si256(rare, rare) == 0 {
                 break true;
             }
             let remove = remove_a | remove_b << 32;
+            if JUMP {
+                cluster_switch();
+            }
             out = compact_avx2(out, lut, remove, out_a, out_b);
             block = block.add(BLOCK);
         };

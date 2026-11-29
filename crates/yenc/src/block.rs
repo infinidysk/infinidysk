@@ -76,11 +76,22 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
+            // Benchmark branch only: the kernels with jumps for the small Intel cores.
+            (
+                "avx2-jmp",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_JMP,
+            ),
             // Benchmark branch only: the SSSE3 kernel with `popcnt`.
             (
                 "ssse3-popcnt",
                 has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
                 &crate::x86::SSSE3_POPCNT,
+            ),
+            (
+                "ssse3-popcnt-jmp",
+                has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
+                &crate::x86::SSSE3_POPCNT_JMP,
             ),
             // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
             (

@@ -367,20 +367,25 @@ fn main() {
     let stuffed = [(&dots[..ARTICLE / 128 * 128], stuffed)];
     gate(title, decode_row(title, &stuffed, 1, 128 * 1024, false));
 
-    for (title, chunk) in [
-        ("CRC-32, 128 KiB chunks", 128 * 1024),
-        ("CRC-32, 64 KiB chunks", 65_536),
-    ] {
-        gate(title, crc_row(title, article, chunk, true));
+    // The CRC rows do not depend on the decode kernel, so a run that only compares decode
+    // kernels leaves them out.
+    if std::env::var_os("YENC_DECODE_ONLY").is_none() {
+        for (title, chunk) in [
+            ("CRC-32, 128 KiB chunks", 128 * 1024),
+            ("CRC-32, 64 KiB chunks", 65_536),
+        ] {
+            gate(title, crc_row(title, article, chunk, true));
+        }
+        // The per-call cost on short buffers, as archive headers are. Speed does not matter
+        // there.
+        let short = crc_row("CRC-32, 32-byte chunks", article, 32, false);
+        noisy += usize::from(short == Verdict::Noisy);
     }
-    // The per-call cost on short buffers, as archive headers are. Speed does not matter there.
-    let short = crc_row("CRC-32, 32-byte chunks", article, 32, false);
-    noisy += usize::from(short == Verdict::Noisy);
 
     println!();
     if noisy > 0 {
         println!(
-            "NOISY: {noisy} of 14 rows had timings that spread too much to judge. Something \
+            "NOISY: {noisy} rows had timings that spread too much to judge. Something \
              else used the CPU. Please run again on a quiet machine."
         );
     }

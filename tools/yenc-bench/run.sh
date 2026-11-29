@@ -39,7 +39,7 @@ if [ -z "$model" ]; then
   done
 fi
 
-echo 'The benchmark runs two to five times and takes 2 to 20 minutes. Please keep the machine quiet.' >&2
+echo 'The benchmark runs up to ten times and takes 2 to 20 minutes. Please keep the machine quiet.' >&2
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'
@@ -54,15 +54,21 @@ done
 # One more run for each other decode kernel that this CPU supports, with rapidyenc lowered
 # to the same tier. They compare the two codecs tier by tier.
 isa() {
-  case "$1" in avx) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
+  case "$1" in avx2*) echo 403 ;; avx) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
 }
 run=2
 for kernel in $(paired --kernels | cut -d' ' -f2-); do
   [ "$kernel" = "$(paired --kernels | cut -d' ' -f1)" ] && continue
-  run=$((run + 1))
-  echo
-  echo "Run $run: both codecs forced to the $kernel tier"
-  YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
+  # The kernels under test run twice: one of them had two speeds between runs.
+  times=1
+  case "$kernel" in *-jmp) times=2 ;; esac
+  while [ "$times" -gt 0 ]; do
+    times=$((times - 1))
+    run=$((run + 1))
+    echo
+    echo "Run $run: both codecs forced to the $kernel tier"
+    YENC_DECODE_ONLY=1 YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
+  done
 done
 echo '```'
 if [ "$status" = 1 ]; then
