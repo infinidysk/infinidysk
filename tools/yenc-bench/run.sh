@@ -39,7 +39,7 @@ if [ -z "$model" ]; then
   done
 fi
 
-echo 'The benchmark runs twice and takes 2 to 10 minutes. Please keep the machine quiet.' >&2
+echo 'The benchmark runs two to five times and takes 2 to 20 minutes. Please keep the machine quiet.' >&2
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'
@@ -50,6 +50,16 @@ for run in 1 2; do
   echo
   echo "Run $run"
   paired || status=1
+done
+# One more run for each other decode kernel that this CPU supports. They show whether the
+# kernel that the codec selects is the fastest one here.
+run=2
+for kernel in $(paired --kernels | cut -d' ' -f2-); do
+  [ "$kernel" = "$(paired --kernels | cut -d' ' -f1)" ] && continue
+  run=$((run + 1))
+  echo
+  echo "Run $run, comparison only: Rust decode kernel forced to $kernel (a FAIL here is expected)"
+  YENC_KERNEL=$kernel paired || true
 done
 echo '```'
 if [ "$status" = 1 ]; then

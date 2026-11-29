@@ -292,6 +292,11 @@ fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> Verdict {
 }
 
 fn main() {
+    // For the volunteer image: the kernels to time one after the other.
+    if std::env::args().nth(1).as_deref() == Some("--kernels") {
+        println!("{}", rust::kernels().join(" "));
+        return;
+    }
     let corpus = payload(ARTICLES * ARTICLE);
     let article = &corpus[..ARTICLE];
     let parts = articles(&corpus, ARTICLE);

@@ -95,6 +95,14 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     let found = vec![("neon", Supported(&crate::neon::NEON))];
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let found = Vec::new();
+    // Benchmark branch only: `YENC_KERNEL` moves one supported kernel to the front, so
+    // that the volunteer benchmark can time every kernel on one CPU.
+    let mut found: Vec<(&'static str, Supported)> = found;
+    if let Ok(forced) = std::env::var("YENC_KERNEL")
+        && let Some(at) = found.iter().position(|kernel| kernel.0 == forced)
+    {
+        found[..=at].rotate_right(1);
+    }
     found
 }
 

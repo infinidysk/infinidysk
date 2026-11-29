@@ -182,6 +182,14 @@ pub fn crc32(crc: u32, data: &[u8]) -> u32 {
 pub mod rust {
     use crate::{DecodeEnd, DecoderState, block, scalar};
 
+    /// The kernels this CPU supports, best first.
+    pub fn kernels() -> Vec<&'static str> {
+        block::available()
+            .into_iter()
+            .map(|kernel| kernel.0)
+            .collect()
+    }
+
     /// The kernel `decode_incremental` uses on this CPU.
     pub fn kernel() -> &'static str {
         block::available()
