@@ -1,5 +1,5 @@
-//! The SSSE3, AVX2 and AVX-512 VBMI2 kernels (`x86_64`). `block.rs` holds the parts every
-//! kernel shares.
+//! The SSE2, SSSE3, AVX2 and AVX-512 VBMI2 kernels (`x86_64`). `block.rs` holds the parts
+//! every kernel shares.
 #![allow(clippy::cast_possible_truncation)] // 64-bit only: `u64` to `usize` keeps every bit.
 
 use core::arch::x86_64::{
@@ -21,6 +21,11 @@ pub(crate) static SSSE3: Kernel = Kernel {
     tail,
 };
 
+pub(crate) static SSE2: Kernel = Kernel {
+    blocks: blocks_sse2,
+    tail: tail_sse2,
+};
+
 pub(crate) static AVX2: Kernel = Kernel {
     blocks: blocks_avx2,
     tail,
@@ -30,6 +35,69 @@ pub(crate) static VBMI2: Kernel = Kernel {
     blocks: blocks_vbmi2,
     tail,
 };
+
+/// See [`Kernel::blocks`]. The kernel for CPUs without SSSE3, which have no byte shuffle
+/// to remove bytes inside a vector. It copies 16 bytes at a time up to the next `=`, CR or
+/// LF and settles that byte, and any that follow it directly, with the bytes after it. A
+/// control line, a `.` that may start the terminator and an escaped CR are left to scalar
+/// code.
+#[target_feature(enable = "sse2")]
+unsafe fn blocks_sse2(src: *const u8, len: usize, dst: *mut u8, _: Lut) -> (usize, usize, bool) {
+    /// A group of 16 bytes and the three bytes that may settle its last byte.
+    const AHEAD: usize = 19;
+    let v42 = _mm_set1_epi8(42);
+    let special = (*b"=\r\n").map(|byte| _mm_set1_epi8(byte.cast_signed()));
+    let (mut pos, mut out) = (0, dst);
+    'groups: while pos + AHEAD <= len {
+        // SAFETY: the loop conditions keep 19 bytes readable from `pos`. The output is
+        // never longer than the input, so the 16-byte store ends inside the first
+        // `pos + 16` bytes of `dst`.
+        unsafe {
+            let x = _mm_loadu_si128(src.add(pos).cast());
+            let found = special.map(|byte| _mm_cmpeq_epi8(x, byte));
+            let found = _mm_or_si128(_mm_or_si128(found[0], found[1]), found[2]);
+            let mask = _mm_movemask_epi8(found).cast_unsigned();
+            // The bytes after the first special one are stored too, and written over.
+            _mm_storeu_si128(out.cast(), _mm_sub_epi8(x, v42));
+            if mask == 0 {
+                (pos, out) = (pos + 16, out.add(16));
+                continue;
+            }
+            let plain = mask.trailing_zeros() as usize;
+            (pos, out) = (pos + plain, out.add(plain));
+            // Special bytes often come in a row: every byte of the group may be escaped.
+            while pos + AHEAD <= len {
+                let at = src.add(pos);
+                match [*at, *at.add(1), *at.add(2), *at.add(3)] {
+                    // An escaped CR leaves the decoder waiting for LF.
+                    [b'=', b'\r', ..] => break 'groups,
+                    [b'=', escaped, ..] => {
+                        *out = escaped.wrapping_sub(106);
+                        (pos, out) = (pos + 2, out.add(1));
+                    }
+                    // A `.` that may start the terminator, and a control line: scalar
+                    // code decides those, from the CR on.
+                    [b'\r', b'\n', b'.', b'\r' | b'='] | [b'\r', b'\n', b'=', b'y'] => {
+                        break 'groups;
+                    }
+                    // A stuffed dot.
+                    [b'\r', b'\n', b'.', _] => pos += 3,
+                    [b'\r', b'\n', ..] => pos += 2,
+                    // A CR or LF on its own is dropped.
+                    [b'\r' | b'\n', ..] => pos += 1,
+                    _ => break,
+                }
+            }
+        }
+    }
+    // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
+    (pos, unsafe { out.offset_from_unsigned(dst) }, false)
+}
+
+/// See [`Kernel::tail`]. The last bytes of a call go to scalar code.
+unsafe fn tail_sse2(_: *const u8, _: usize, _: *mut u8, _: Lut) -> Option<(usize, bool)> {
+    None
+}
 
 /// rapidyenc's lookup for `=`, CR and LF: entry `min(x, 15)` equals `x` only for those.
 #[inline]

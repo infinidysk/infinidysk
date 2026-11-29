@@ -69,6 +69,8 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 &crate::x86::AVX2,
             ),
             ("ssse3", has!("ssse3"), &crate::x86::SSSE3),
+            // Every `x86_64` CPU has SSE2.
+            ("sse2", true, &crate::x86::SSE2),
         ];
         let supported = kernels.into_iter().filter(|kernel| kernel.1);
         supported
