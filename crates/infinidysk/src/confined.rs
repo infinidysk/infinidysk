@@ -263,7 +263,7 @@ fn temporary(name: &OsStr) -> OsString {
 }
 
 /// Gives what root created to `PUID`/`PGID`; otherwise it is ours already.
-fn own(fd: impl AsFd, (uid, gid): (u32, u32)) -> io::Result<()> {
+pub fn own(fd: impl AsFd, (uid, gid): (u32, u32)) -> io::Result<()> {
     if uid != 0 && fstat(&fd)?.st_uid == 0 {
         fchown(fd, Some(Uid::from_raw(uid)), Some(Gid::from_raw(gid)))?;
     }

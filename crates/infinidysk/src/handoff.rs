@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::{self, DirBuilder};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _};
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,12 +16,14 @@ use infinidysk_core::{FileMeta, ItemId, media};
 use infinidysk_db::{Db, Handoff};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Written};
 use infinidysk_vfs::Vfs;
+use nix::fcntl::{OFlag, open};
+use nix::sys::stat::Mode;
 use tokio::io::AsyncReadExt as _;
 use tokio::sync::oneshot;
 use tracing::{info, warn};
 
 use crate::config::{ImportStrategy, Settings};
-use crate::confined::{Entry, Root};
+use crate::confined::{self, Entry, Root};
 
 /// Release subtitles written beside the STRMs; Arrs import them with the video.
 const SUBTITLES: [&str; 7] = ["srt", "ass", "ssa", "vtt", "sub", "idx", "sup"];
@@ -415,12 +417,13 @@ fn make_dir(dir: &Path, owner: (u32, u32)) -> io::Result<()> {
     }
 }
 
-/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already.
-fn own(path: &Path, (uid, gid): (u32, u32)) -> io::Result<()> {
-    if fs::symlink_metadata(path)?.uid() == 0 && uid != 0 {
-        std::os::unix::fs::chown(path, Some(uid), Some(gid))?;
-    }
-    Ok(())
+/// Gives what root created to `PUID`/`PGID`; otherwise it is ours already. The folder is
+/// opened without following a symlink and owned through that descriptor, so swapping it
+/// for a symlink cannot redirect the change.
+fn own(path: &Path, owner: (u32, u32)) -> io::Result<()> {
+    let flags = OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC;
+    let dir = open(path, flags, Mode::empty())?;
+    confined::own(&dir, owner)
 }
 
 /// Removes a handoff file, then the folders this empties below its category folder.
