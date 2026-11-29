@@ -16,7 +16,7 @@ spec:
     metadata:
       labels:
         {{- include "infinidysk.selector" . | nindent 8 }}
-      {{- $annotations := mergeOverwrite (dict) .Values.podAnnotations }}
+      {{- $annotations := mergeOverwrite (dict) (default (dict) .Values.podAnnotations) }}
       {{- if .Values.secretSettings }}
       {{- $_ := set $annotations "checksum/settings" (include (print $.Template.BasePath "/secret.yaml") . | sha256sum) }}
       {{- end }}

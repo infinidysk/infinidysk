@@ -5,7 +5,6 @@
   "required": [
     "image",
     "imagePullSecrets",
-    "fullnameOverride",
     "puid",
     "pgid",
     "timezone",
@@ -21,7 +20,6 @@
     "httpRoute",
     "serviceMonitor",
     "terminationGracePeriodSeconds",
-    "podAnnotations",
     "resources",
     "nodeSelector",
     "tolerations",

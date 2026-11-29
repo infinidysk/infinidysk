@@ -414,6 +414,11 @@ class ChartTests(unittest.TestCase):
             ["annotations"]["checksum/settings"],
             "^[0-9a-f]{64}$",
         )
+        # A release upgraded with --reuse-values has neither key.
+        self.assertEqual(
+            self.render({"fullnameOverride": None, "podAnnotations": None}),
+            self.render(),
+        )
         # An override lifts the release name rule; the label keeps the release name.
         self.render({"fullnameOverride": "media"}, release_name="media.test")
         self.assertNotIn(
