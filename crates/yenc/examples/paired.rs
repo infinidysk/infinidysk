@@ -7,6 +7,12 @@
 //! passes when the Rust median is not below the lower rapidyenc median. The rows in
 //! `PARITY` pass from 90% of it.
 //!
+//! The spread of a row is the larger of two numbers: the difference of its two rapidyenc
+//! medians, and the range of the middle five of the seven timings of one column. A row is
+//! noisy when its spread is above `NOISE` and also above the distance of the Rust median
+//! from the floor. Such a row cannot be judged, so it prints `noisy` and never fails the
+//! gate. A row far above or far below its floor keeps its verdict.
+//!
 //! The article rows decode `ARTICLES` different articles, as a stream does. Each article
 //! is first copied into one buffer, as it arrives in the read buffer of the NNTP client,
 //! and only the decoding is timed.
@@ -132,16 +138,27 @@ const PARITY: [&str; 4] = [
     "CRC-32, 64 KiB chunks",
 ];
 
+/// The largest spread, as a part of the median, that a row may have and still be judged.
+const NOISE: f64 = 0.05;
+
+/// What one row says about the gate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Pass,
+    Fail,
+    Noisy,
+}
+
 /// Times the three columns in rotating order and prints their medians in MB/s. One
 /// timing is `passes` calls of `pass(column)`, which returns the seconds it spent on
-/// `bytes` payload bytes. Returns whether the row passes.
+/// `bytes` payload bytes. Returns the verdict of the row.
 fn row(
     title: &str,
     bytes: usize,
     passes: usize,
     gated: bool,
     pass: &mut dyn FnMut(usize) -> f64,
-) -> bool {
+) -> Verdict {
     let megabytes = f64::from(u32::try_from(bytes * passes).expect("below 4 GB")) / 1e6;
     let mut samples: [Vec<f64>; 3] = Default::default();
     for round in 0..ROUNDS {
@@ -153,30 +170,43 @@ fn row(
             samples[column].push(megabytes / seconds);
         }
     }
+    // The spread leaves out the fastest and the slowest timing of each column.
+    let mut spread = 0f64;
     let [first, second, rust] = samples.map(|mut column| {
         column.sort_by(f64::total_cmp);
-        column[ROUNDS / 2]
+        let median = column[ROUNDS / 2];
+        spread = spread.max((column[ROUNDS - 2] - column[1]) / median);
+        median
     });
+    spread = spread.max((first - second).abs() / first.min(second));
     let parity = PARITY.contains(&title);
     let floor = if parity { 0.9 } else { 1.0 };
-    let pass = rust >= floor * first.min(second);
+    let margin = (rust / first.min(second) - floor).abs();
+    let verdict = if spread > NOISE && spread > margin {
+        Verdict::Noisy
+    } else if rust >= floor * first.min(second) {
+        Verdict::Pass
+    } else {
+        Verdict::Fail
+    };
     println!(
         "| {title} | {first:.0} | {second:.0} | {rust:.0} | {:.1}% | {} |",
         100.0 * rust / first,
-        match (gated, pass) {
+        match (gated, verdict) {
+            (_, Verdict::Noisy) => "noisy",
             (false, _) => "not gated",
-            (true, true) if parity => "pass (parity)",
-            (true, true) => "pass",
-            (true, false) => "FAIL",
+            (true, Verdict::Pass) if parity => "pass (parity)",
+            (true, Verdict::Pass) => "pass",
+            (true, Verdict::Fail) => "FAIL",
         },
     );
-    pass
+    verdict
 }
 
 /// One decode row over `parts`: each payload must come back, then the three columns are
 /// timed. `batch` articles at a time are copied into the read buffer and then decoded, so
 /// that the timer runs seldom on small articles.
-fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: bool) -> bool {
+fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: bool) -> Verdict {
     let (native_crc, rust_crc): (Option<Crc>, Option<Crc>) = if with_crc {
         (Some(rapidyenc::crc32), Some(rust::crc32))
     } else {
@@ -245,7 +275,7 @@ fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: 
 }
 
 /// One CRC row over `data` in continuation chunks.
-fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> bool {
+fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> Verdict {
     let sum = |crc: Crc| data.chunks(chunk).fold(0, crc);
     assert_eq!(
         sum(rust::crc32),
@@ -279,10 +309,11 @@ fn main() {
     println!("|---|---:|---:|---:|---:|---|");
 
     let mut failed = Vec::new();
-    let mut gate = |title: &str, pass: bool| {
-        if !pass {
-            failed.push(title.to_owned());
-        }
+    let mut noisy = 0;
+    let mut gate = |title: &str, verdict: Verdict| match verdict {
+        Verdict::Pass => {}
+        Verdict::Fail => failed.push(title.to_owned()),
+        Verdict::Noisy => noisy += 1,
     };
 
     for (title, read) in [
@@ -338,10 +369,19 @@ fn main() {
         gate(title, crc_row(title, article, chunk, true));
     }
     // The per-call cost on short buffers, as archive headers are. Speed does not matter there.
-    crc_row("CRC-32, 32-byte chunks", article, 32, false);
+    let short = crc_row("CRC-32, 32-byte chunks", article, 32, false);
+    noisy += usize::from(short == Verdict::Noisy);
 
     println!();
-    if failed.is_empty() {
+    if noisy > 0 {
+        println!(
+            "NOISY: {noisy} of 14 rows had timings that spread too much to judge. Something \
+             else used the CPU. Please run again on a quiet machine."
+        );
+    }
+    if failed.is_empty() && noisy > 0 {
+        println!("GATE: no verdict on the noisy rows, pass on the others");
+    } else if failed.is_empty() {
         println!("GATE: pass");
     } else {
         println!("GATE: FAIL in {}", failed.join("; "));

@@ -55,4 +55,5 @@ echo '```'
 if [ "$status" = 1 ]; then
   echo >&2
   echo 'A "GATE: FAIL" line is a useful result, not an error on your side. Please paste it too.' >&2
+  echo 'A "NOISY" line means that something else used the CPU. Please paste it and, if you can, run again.' >&2
 fi
