@@ -1358,8 +1358,12 @@ async fn a_stuck_attempt_is_requeued_and_retried() {
     let server = LoopbackServer::start_stalling(c.clone(), 0, Duration::from_secs(5))
         .await
         .unwrap();
-    let (_server, queue) = setup_on(server).await;
-    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    // The stalled connection outlives the first attempt: its abandoned reply is still
+    // drained. Enough connections that no request of the retry pipelines behind it.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let queue = queue_sized(&[&server], &path, 16)
+        .await
+        .with_stall_timeout(Duration::from_millis(300));
     let job = Submission {
         file_name: "job.nzb",
         category: "tv",
