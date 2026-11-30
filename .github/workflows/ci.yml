@@ -101,10 +101,12 @@ jobs:
           # The runner's glibc needs x86-64-v3, so it does not start on the older models.
           # The `ubuntu:26.04` image, the base of the product image, has the baseline glibc.
           docker pull -q ubuntu:26.04
-          # Pentium 4 Prescott, Merom, Saltwell (Bonnell), Silvermont, Goldmont, Tremont,
-          # Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
+          # Pentium 4 Prescott, Merom, Nehalem, Saltwell (Bonnell), Silvermont, Goldmont,
+          # Tremont, Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
           # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
-          for pair in p4p:sse2 mrm:ssse3 slt:sse2 slm:sse2 glm:ssse3 tnt:ssse3 \
+          # Merom has SSSE3 without `popcnt`.
+          for pair in p4p:sse2 mrm:ssse3 nhm:ssse3-popcnt slt:sse2 slm:sse2 \
+            glm:ssse3-popcnt tnt:ssse3-popcnt \
             snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
             cpu=${pair%%:*}
             echo "::group::$cpu (expects ${pair##*:})"
