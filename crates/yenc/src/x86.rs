@@ -753,6 +753,23 @@ static DENSE_CONSTS: DenseConsts = DenseConsts([
     [64; 32],
 ]);
 
+/// A jump to the next instruction, for the decoders of Intel's small cores.
+///
+/// Tremont and Gracemont decode with two clusters of three instructions each, and the
+/// second cluster starts only at the target of a taken jump. A long loop body without a
+/// jump can decode three instructions per cycle instead of six. Gracemont learns to split
+/// such a body by itself, but not in every process: on an Intel N150 the dense loop
+/// without jumps ran at 5100 MB/s in 13 of 24 processes and at 6200 MB/s in the others,
+/// against 5500 MB/s for rapidyenc. With the two jumps it ran at 6200 MB/s in 24 of 24.
+/// Intel's optimization manual recommends such jumps. They cost nothing that could be
+/// measured on Zen 1, Zen 4, Zen 5 and a Skylake Xeon.
+#[expect(clippy::inline_always, reason = "the jump must be in the loop itself")]
+#[inline(always)]
+fn cluster_switch() {
+    // SAFETY: the jump changes no register, no flag and no memory.
+    unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
+}
+
 /// The dense loop of the AVX2 kernel, for article data, where almost every block has a
 /// `=`, CR or LF. It has no test for blocks without them and keeps no line state between
 /// blocks. It looks at the byte after each CR and LF for a `.`, and after each `=` for a
@@ -816,12 +833,14 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
             }
             // One 32-byte half at a time, so that few values are live at once.
             let (rare_a, remove_a, out_a) = half(block);
+            cluster_switch();
             let (rare_b, remove_b, out_b) = half(block.add(32));
             let rare = _mm256_or_si256(rare_a, rare_b);
             if _mm256_testz_si256(rare, rare) == 0 {
                 break true;
             }
             let remove = remove_a | remove_b << 32;
+            cluster_switch();
             out = compact_avx2(out, lut, remove, out_a, out_b);
             block = block.add(BLOCK);
         };
