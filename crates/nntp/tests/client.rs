@@ -888,6 +888,41 @@ async fn no_fitting_copy_reports_where_providers_posted_it() {
 }
 
 #[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // False positive: the client is used to the end.
+async fn a_misplaced_copy_is_reported_with_the_provider_that_sent_it() {
+    let a = LoopbackServer::start([placed("x@test", 1, 3, 2000, 0, &[1; 700])])
+        .await
+        .unwrap();
+    let b = LoopbackServer::start([placed("x@test", 2, 2, 1536, 768, &[2; 768])])
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let client = Client::new([
+        provider(a.addr().port(), 0, Some("one"), &downloads),
+        provider(b.addr().port(), 1, Some("two"), &downloads),
+    ]);
+    let first = client.stats()[0].id;
+    let Err(Error::Placement(placement)) = client
+        .body_with(
+            "x@test",
+            Workload::Stream,
+            None,
+            None,
+            Some(Expect::exact(0, 768)),
+        )
+        .await
+    else {
+        panic!("no copy fits");
+    };
+    assert_eq!((placement.providers, placement.agree), (2, false));
+    assert_eq!(
+        (placement.provider, placement.offset, placement.len),
+        (first, 0, 700),
+        "the fields and the provider come from the same copy"
+    );
+}
+
+#[tokio::test]
 async fn a_decoded_length_is_checked_only_against_a_layout() {
     // Announces 8 bytes and decodes 9 with a valid CRC: SABnzbd keeps such an article.
     let data = b"abcdefghi";

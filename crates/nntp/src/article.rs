@@ -89,7 +89,8 @@ pub struct Placement {
     pub file_size: u64,
     pub part: Option<u32>,
     pub total: Option<u32>,
-    /// The last provider that served such a copy, as in [`crate::ProviderStats::id`].
+    /// The provider that served the copy these fields describe, as in
+    /// [`crate::ProviderStats::id`].
     pub provider: u16,
     /// Providers whose copy disagreed with the layout.
     pub providers: u16,
