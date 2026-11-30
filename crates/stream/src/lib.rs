@@ -343,8 +343,9 @@ struct Partial {
     /// The fetch's [`Progress::wanted`], set once it is among the first
     /// [`STREAMED_FETCHES`] of the window.
     wanted: Arc<AtomicBool>,
-    /// Bytes of `data` the reader has taken.
-    served: usize,
+    /// Ranges of `data` the reader has taken, sorted and merged; a seek can start one
+    /// anywhere in the segment.
+    served: Vec<std::ops::Range<usize>>,
     /// A new response began after the reader took bytes of an earlier one, so nothing
     /// more streams: the whole body is awaited and compared with what was served.
     stopped: bool,
@@ -357,11 +358,12 @@ impl Partial {
             // A retry, on this provider or another, resends from offset 0. Its bytes
             // may differ from the response that failed.
             if at == 0 && !self.data.is_empty() && !self.stopped {
-                if self.served == 0 {
-                    self.data.clear();
-                } else {
-                    self.stopped = true;
-                    self.data.truncate(self.served);
+                match self.served.last() {
+                    None => self.data.clear(),
+                    Some(last) => {
+                        self.stopped = true;
+                        self.data.truncate(last.end);
+                    }
                 }
             }
             if self.stopped {
@@ -376,12 +378,28 @@ impl Partial {
                 self.data.extend_from_slice(new);
             }
         }
-        &self.data
+        // Bytes the reader has not taken came from a copy that may have failed.
+        if self.stopped { &[] } else { &self.data }
     }
 
-    /// Whether `body`, the whole article, starts with every byte already served.
+    /// Records that the reader took `range` of the streamed bytes.
+    fn serve(&mut self, range: std::ops::Range<usize>) {
+        self.served.push(range);
+        self.served.sort_unstable_by_key(|r| r.start);
+        self.served.dedup_by(|next, kept| {
+            let joins = next.start <= kept.end;
+            if joins {
+                kept.end = kept.end.max(next.end);
+            }
+            joins
+        });
+    }
+
+    /// Whether `body`, the whole article, holds every byte already served.
     fn served_from(&self, body: &[u8]) -> bool {
-        body.get(..self.served) == self.data.get(..self.served)
+        self.served
+            .iter()
+            .all(|range| body.get(range.clone()) == self.data.get(range.clone()))
     }
 }
 
@@ -772,7 +790,7 @@ impl SegmentReader {
                     rx,
                     data: Vec::new(),
                     wanted,
-                    served: 0,
+                    served: Vec::new(),
                     stopped: false,
                 };
                 (Some(progress), Some(partial))
@@ -916,7 +934,7 @@ impl SegmentReader {
                 rx,
                 data: Vec::new(),
                 wanted,
-                served: 0,
+                served: Vec::new(),
                 stopped: false,
             }),
             urgent: None,
@@ -1173,7 +1191,7 @@ impl SegmentReader {
         let n = buf.remaining().min(available - offset);
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
-        partial.served = partial.served.max(offset + n);
+        partial.serve(offset..offset + n);
         true
     }
 }

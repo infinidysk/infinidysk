@@ -1330,3 +1330,38 @@ async fn a_retry_never_mixes_its_bytes_with_a_failed_copy_already_read() {
         }
     }
 }
+
+#[tokio::test]
+async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let key = b"pcrc32=";
+    let wire = &corpus.articles[0].wire;
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    let good = String::from_utf8(wire[at..at + 8].to_vec()).unwrap();
+    // A copy that differs only before the seek point, failing the right CRC.
+    let mut differs = corpus.data.clone();
+    for byte in &mut differs[..500] {
+        *byte ^= 0xFF;
+    }
+    let mut copy = infinidysk_testkit::post("x", "loopback.bin", &differs, SIZE).remove(0);
+    copy.message_id.clone_from(&corpus.articles[0].message_id);
+    copy.wire = with_crc(&copy.wire, &good);
+    let slow = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let a = LoopbackServer::start_impaired([copy], slow).await.unwrap();
+    let b = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&a, &b]);
+    let mut reader = SegmentReader::new(client, layout, 1);
+    reader.seek(SeekFrom::Start(1000)).await.unwrap();
+    let mut head = vec![0; 100];
+    let n = reader.read(&mut head).await.unwrap();
+    assert!(n > 0);
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert_eq!([&head[..n], &rest[..]].concat(), corpus.data[1000..]);
+}
