@@ -24,7 +24,7 @@
 
 infinidysk is a Usenet-backed virtual filesystem. Sonarr, Radarr and other Arr apps add it as a SABnzbd download client. It never downloads the release: your media server reads the files over a native FUSE mount or WebDAV, and infinidysk streams them from your Usenet providers on demand.
 
-This is infinidysk **2.0**, rewritten in Rust and now in **beta**. On 1.x? See [Looking for 1.x?](#looking-for-1x)
+This is infinidysk **2.0**, rewritten in Rust and now a **release candidate**. On 1.x? See [Looking for 1.x?](#looking-for-1x)
 
 > [!WARNING]
 > **Moving from 1.x to 2.x is a breaking change.** Changing the image name alone is not an upgrade. Follow [Upgrade from 1.x](https://www.infinidysk.com/v2/upgrade/), and check [what is not in 2.x yet](https://www.infinidysk.com/v2/whats-new/#feature-comparison).
@@ -93,7 +93,7 @@ Next steps in the docs:
 
 ## Status
 
-2.0 is in beta. It is a from-scratch rewrite, so it does not have every 1.x feature yet.
+2.0 is a release candidate. It is a from-scratch rewrite, so it does not have every 1.x feature yet.
 
 **In 2.x now**
 
