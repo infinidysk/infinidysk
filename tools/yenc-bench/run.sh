@@ -42,7 +42,7 @@ fi
 if [ "${1:-}" = perf ]; then
   echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2
 else
-  echo 'The benchmark runs up to sixteen times, then a probe, and takes 5 to 50 minutes. Please keep the machine quiet.' >&2
+  echo 'The benchmark runs up to nineteen times, then a probe, and takes 6 to 60 minutes. Please keep the machine quiet.' >&2
 fi
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
@@ -190,6 +190,18 @@ for run in 1 2; do
   echo "Run $run"
   timed paired
 done
+run=2
+# The product kernel again in the build that keeps every jump inside a 32-byte block of
+# code. A row that is faster here than in runs 1 and 2 was slow because of where a jump
+# landed in the first build.
+if [ "$(uname -m)" = x86_64 ]; then
+  for time in 1 2; do
+    run=$((run + 1))
+    echo
+    echo "Run $run: the product kernel, jumps inside 32-byte blocks, $time of 2"
+    timed paired-b32
+  done
+fi
 # More runs for each other decode kernel that this CPU supports, with rapidyenc lowered to
 # the same tier. They compare the two codecs tier by tier. A kernel can have two speed
 # levels between processes, so one run cannot judge it: a candidate for the product
@@ -202,7 +214,6 @@ if [ -z "$kernels" ]; then
   broken=1
   echo 'ERROR: the benchmark did not list its kernels.'
 fi
-run=2
 for kernel in $(echo "$kernels" | cut -d' ' -f2-); do
   [ "$kernel" = "${kernels%% *}" ] && continue
   case "$kernel" in *-pre) times='1 2 3' ;; *) times=1 ;; esac

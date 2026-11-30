@@ -50,6 +50,13 @@ pub(crate) static AVX: Kernel = Kernel {
     table: true,
 };
 
+/// Benchmark branch only: [`AVX2_NOJMP`] with its stack frame aligned to 64 bytes.
+pub(crate) static AVX2_ALIGNED: Kernel = Kernel {
+    blocks: blocks_avx2_aligned,
+    tail,
+    table: true,
+};
+
 /// Benchmark branch only: [`AVX`] with `compact_block_popcnt`. On an Ivy Bridge Xeon the
 /// SSSE3 kernel with `popcnt` ran the article rows 17% faster than [`AVX`].
 pub(crate) static AVX_POPCNT: Kernel = Kernel {
@@ -729,6 +736,38 @@ unsafe fn blocks_avx2_nojmp(
 }
 
 /// See [`Kernel::blocks`]. The AVX-512 VBMI2 kernel; see [`drive`].
+/// Benchmark branch only: [`blocks_avx2_nojmp`] with a stack frame aligned to 64 bytes.
+///
+/// The AVX2 kernels keep 32-byte constants in stack slots and reload them in the dense loop.
+/// Without this, the slots are only 16-byte aligned, and Linux starts the stack at a random
+/// multiple of 16 bytes: in some processes a slot crosses a cache line. With an aligned
+/// frame the compiler aligns each slot to 32 bytes, so none crosses a line.
+///
+/// SAFETY: as [`blocks_avx2`].
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn blocks_avx2_aligned(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    #[repr(align(64))]
+    struct Line([u8; 64]);
+    // A local with this alignment makes the compiler align the frame of this function.
+    let line = Line([0; 64]);
+    core::hint::black_box(&line);
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                plain_run_sparse(src, stop, lut.cast(), cur)
+            } else {
+                plain_run_dense::<false>(src, stop, lut.cast(), cur)
+            }
+        })
+    }
+}
+
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
     // SAFETY: as in `blocks_avx2`.

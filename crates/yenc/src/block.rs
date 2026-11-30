@@ -93,6 +93,12 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2_NOJMP,
             ),
+            // Benchmark branch only: that kernel with an aligned stack frame.
+            (
+                "avx2-aligned",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_ALIGNED,
+            ),
             // Benchmark branch only: the SSSE3 kernel with `popcnt`.
             (
                 "ssse3-popcnt",
