@@ -39,7 +39,7 @@ if [ -z "$model" ]; then
   done
 fi
 
-echo 'The benchmark runs up to nine times, then a probe, and takes 3 to 25 minutes. Please keep the machine quiet.' >&2
+echo 'The benchmark runs up to nine times, then a probe, and takes 4 to 35 minutes. Please keep the machine quiet.' >&2
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'

@@ -18,7 +18,7 @@
 //! and only the decoding is timed.
 #![allow(unsafe_code)] // Asks rapidyenc which kernels it chose.
 
-use std::ffi::c_int;
+use std::ffi::{c_int, c_void};
 use std::hint::black_box;
 use std::time::Instant;
 
@@ -27,6 +27,14 @@ use infinidysk_yenc::{self as rapidyenc, DecodeEnd, DecoderState, rust};
 unsafe extern "C" {
     fn rapidyenc_decode_kernel() -> c_int;
     fn rapidyenc_crc_kernel() -> c_int;
+    // For the probe: a child process without a new program.
+    fn fork() -> c_int;
+    fn pipe(fds: *mut c_int) -> c_int;
+    fn read(fd: c_int, buffer: *mut c_void, count: usize) -> isize;
+    fn write(fd: c_int, buffer: *const c_void, count: usize) -> isize;
+    fn close(fd: c_int) -> c_int;
+    fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
+    fn _exit(status: c_int) -> !;
 }
 
 const ROUNDS: usize = 7;
@@ -307,6 +315,8 @@ const SAME_LEVEL: f64 = 0.07;
 /// The Rust decoder alone on `parts` with 128 KiB reads, in MB/s: the median of three
 /// timings after one that is not counted.
 fn probe_speed(parts: &[Part], offset: usize) -> f64 {
+    let stack = 0u8;
+    let mut addresses = Vec::new();
     let decoded = parts.first().map_or(0, |(payload, _)| payload.len());
     let passes = (PROBE_TIMING / parts.len()).max(1);
     let megabytes =
@@ -330,6 +340,7 @@ fn probe_speed(parts: &[Part], offset: usize) -> f64 {
                 ));
                 black_box(&out);
                 seconds += started.elapsed().as_secs_f64();
+                addresses = vec![buffer.as_ptr() as usize, out.as_ptr() as usize];
             }
         }
         megabytes / seconds
@@ -337,11 +348,75 @@ fn probe_speed(parts: &[Part], offset: usize) -> f64 {
     timing();
     let mut samples = [timing(), timing(), timing()];
     samples.sort_by(f64::total_cmp);
+    addresses.push(&raw const stack as usize);
+    ADDRESSES
+        .lock()
+        .expect("no panic holds this lock")
+        .push(addresses);
     samples[1]
 }
 
-/// One probe process: the article at each of `OFFSETS`, then twice the escape rate, then
-/// every byte escaped. Prints the six speeds on one line.
+/// The input, output and stack address of each `probe_speed` call, for `YENC_PROBE_ADDRESSES`.
+static ADDRESSES: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
+
+/// How deep `deeper` goes for the three stack timings. One step is about 130 bytes.
+const DEPTHS: [usize; 3] = [1, 5, 20];
+/// Children made with `fork` in one probe process.
+const FORKS: usize = 3;
+
+/// The article speed with the stack `depth` frames lower.
+#[inline(never)]
+fn deeper(depth: usize, parts: &[Part]) -> f64 {
+    let pad = black_box([0u8; 104]);
+    let speed = if depth == 0 {
+        probe_speed(parts, 0)
+    } else {
+        deeper(depth - 1, parts)
+    };
+    black_box(&pad);
+    speed
+}
+
+/// The article speed in a child made with `fork`, or 0 when that failed. The child has the
+/// addresses of this process, and its pages for the code, the table and the input.
+fn forked_speed(parts: &[Part]) -> f64 {
+    let mut fds = [0; 2];
+    let mut bits = [0u8; 8];
+    // SAFETY: this process has one thread, so the child can allocate. `fds` has room for
+    // the two descriptors, and each read and write stays inside its 8-byte array.
+    let got = unsafe {
+        if pipe(fds.as_mut_ptr()) != 0 {
+            return 0.0;
+        }
+        let child = fork();
+        if child == 0 {
+            let speed = probe_speed(parts, 0).to_bits().to_ne_bytes();
+            write(fds[1], speed.as_ptr().cast(), speed.len());
+            _exit(0);
+        }
+        close(fds[1]);
+        let got = if child > 0 {
+            read(fds[0], bits.as_mut_ptr().cast(), bits.len())
+        } else {
+            0
+        };
+        close(fds[0]);
+        if child > 0 {
+            waitpid(child, std::ptr::null_mut(), 0);
+        }
+        got
+    };
+    if got == 8 {
+        f64::from_bits(u64::from_ne_bytes(bits))
+    } else {
+        0.0
+    }
+}
+
+/// One probe process. Prints its speeds on one line: the article at each of `OFFSETS`,
+/// twice the escape rate, every byte escaped, then the article again in these ways: lower
+/// on the stack (`DEPTHS`), on a new thread, in `FORKS` children made with `fork`, as
+/// before, and with buffers at new addresses.
 fn probe_one() {
     let corpus = payload(PROBE_ARTICLES * ARTICLE);
     let mut twice = corpus.clone();
@@ -363,6 +438,24 @@ fn probe_one() {
         .collect();
     speeds.push(probe_speed(&articles(&twice, ARTICLE), 0));
     speeds.push(probe_speed(&articles(&escaped, ARTICLE), 0));
+    speeds.extend(DEPTHS.iter().map(|&depth| deeper(depth, &article)));
+    speeds.push(std::thread::scope(|scope| {
+        let thread = scope.spawn(|| probe_speed(&article, 0));
+        thread.join().expect("the timing does not panic")
+    }));
+    speeds.extend((0..FORKS).map(|_| forked_speed(&article)));
+    speeds.push(probe_speed(&article, 0));
+    // These take the free memory of the earlier timings, so the next buffers are elsewhere.
+    // The first two have the size of the output buffer, the others are above the input.
+    let ballast: Vec<Vec<u8>> = [0, 0, 50_000, 54_096, 58_192]
+        .iter()
+        .map(|more| vec![1u8; ARTICLE + DECODE_SLACK + more])
+        .collect();
+    speeds.push(probe_speed(&article, 0));
+    black_box(&ballast);
+    if std::env::var_os("YENC_PROBE_ADDRESSES").is_some() {
+        eprintln!("{:?}", ADDRESSES.lock().expect("no panic holds this lock"));
+    }
     let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
     println!("{}", speeds.join(" "));
 }
@@ -404,13 +497,21 @@ fn probe() {
     );
     println!();
     println!(
-        "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
-         escape rate | every byte escaped | article, by CPU |"
+        "The last column counts the processes where the article speed changed level: lower on \
+         the stack / on a new thread / in a child made with fork / with new buffers."
     );
-    println!("|---|---|---|---|---|---|");
+    println!();
+    println!(
+        "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
+         escape rate | every byte escaped | article, by CPU | stack / thread / fork / buffers |"
+    );
+    println!("|---|---|---|---|---|---|---|");
     for kernel in rust::kernels() {
         let mut columns: [Vec<f64>; 3] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
+        // Stack, thread, fork, buffers.
+        let mut changed = [0; 4];
+        let mut fork_failed = false;
         let mut by_cpu = vec![Vec::new(); cpus];
         let mut pinned = true;
         for process in 0..PROBES {
@@ -437,15 +538,33 @@ fn probe() {
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
-            let [first, shifted, far, again, twice, escaped] = speeds[..] else {
-                println!("| {kernel} | a probe process failed | | | | |");
+            let [first, shifted, far, again, twice, escaped, ref tests @ ..] = speeds[..] else {
+                println!("| {kernel} | a probe process failed | | | | | |");
+                continue;
+            };
+            let [stack @ .., thread, fork_a, fork_b, fork_c, last, buffers] = tests else {
+                println!("| {kernel} | a probe process failed | | | | | |");
                 continue;
             };
             let same = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
-            if !same(first, again) {
+            if !same(first, again) || !same(first, *last) {
                 in_time += 1;
-            } else if !same(first, shifted) || !same(first, far) {
-                with_offset += 1;
+            } else {
+                if !same(first, shifted) || !same(first, far) {
+                    with_offset += 1;
+                }
+                // The level of this process held from `first` to `last`, so a test between
+                // them that is at another level changed it.
+                let forks = [*fork_a, *fork_b, *fork_c];
+                fork_failed |= forks.contains(&0.0);
+                let moved = |speeds: &[f64]| {
+                    let moved = |&speed: &f64| speed > 0.0 && !same(first, speed);
+                    usize::from(speeds.iter().any(moved))
+                };
+                changed[0] += moved(stack);
+                changed[1] += moved(&[*thread]);
+                changed[2] += moved(&forks);
+                changed[3] += moved(&[*buffers]);
             }
             by_cpu[cpu].push(format!("{first:.0}"));
             columns[0].push(first);
@@ -462,8 +581,15 @@ fn probe() {
         } else {
             "not pinned".to_owned()
         };
+        let [stack, thread, fork, buffers] = changed;
+        let fork = if fork_failed {
+            "no fork".to_owned()
+        } else {
+            fork.to_string()
+        };
         println!(
-            "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {by_cpu} |"
+            "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {by_cpu} \
+             | {stack} / {thread} / {fork} / {buffers} |"
         );
     }
 }
