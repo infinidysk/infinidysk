@@ -22,8 +22,9 @@ pub(crate) static SSSE3: Kernel = Kernel {
     table: true,
 };
 
-/// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont and
-/// Tremont. It counts the kept bytes of each 16-byte group with `popcnt`.
+/// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont,
+/// Goldmont Plus and Tremont. It counts the kept bytes of each 16-byte group with `popcnt`
+/// and loads its shuffles before it stores (`compact_block_loads_first`).
 pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt,
     tail,
@@ -229,6 +230,39 @@ unsafe fn compact_block_popcnt(
         }
     }
     dst
+}
+
+/// [`compact_block_popcnt`] with every table load and every output position of the block
+/// before its first store, so that no load of the block follows a store of the block.
+///
+/// The SSSE3 kernel with `popcnt` uses it. On a Celeron J4125 (Goldmont Plus) that kernel
+/// ran the 128 KiB article row at 99 to 108% of rapidyenc with this order, and at 95 to 98%
+/// with the order of [`compact_block_popcnt`]. On a Celeron J6412 (Tremont), a Skylake
+/// Xeon, an Alder Lake P-core and Zen 3, 4 and 5 the two orders measure the same.
+///
+/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact_block_loads_first(
+    dst: *mut u8,
+    lut: Lut,
+    mask: u64,
+    decoded: [__m128i; 4],
+) -> *mut u8 {
+    let bits = [0, 1, 2, 3].map(|lane| ((mask >> (16 * lane)) & 0xffff) as usize);
+    // SAFETY: as in `compact_block`.
+    unsafe {
+        let shuffles = bits.map(|bits| _mm_loadu_si128(lut.add(bits & 0x7fff).cast()));
+        let packed = [0, 1, 2, 3].map(|lane| _mm_shuffle_epi8(decoded[lane], shuffles[lane]));
+        let second = dst.add(16 - bits[0].count_ones() as usize);
+        let third = second.add(16 - bits[1].count_ones() as usize);
+        let fourth = third.add(16 - bits[2].count_ones() as usize);
+        _mm_storeu_si128(dst.cast(), packed[0]);
+        _mm_storeu_si128(second.cast(), packed[1]);
+        _mm_storeu_si128(third.cast(), packed[2]);
+        _mm_storeu_si128(fourth.cast(), packed[3]);
+        fourth.add(16 - bits[3].count_ones() as usize)
+    }
 }
 
 /// Decodes one block from its bit masks: `remove` marks the bytes to delete, `equals` the
@@ -553,7 +587,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
-    compact_block_popcnt
+    compact_block_loads_first
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",
