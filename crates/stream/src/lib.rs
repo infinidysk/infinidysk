@@ -1253,12 +1253,18 @@ async fn fetch(
         Ok(repaired) => (repaired, None),
         Err(error) => (None, Some(io::Error::other(Arc::new(error)))),
     };
+    // A repair that misses an untrusted guess is a copy as posted: a provider copy that
+    // fits is preferred, and the repair plays when no provider has one.
+    let mut as_posted = None;
     if let Some(body) = repaired {
         if body.data.len() == size {
             if let Some(gaps) = &hole.gaps {
                 gaps.repaired(hole.index);
             }
             return Ok((body.data, false));
+        }
+        if !segment.trusted && !strict {
+            as_posted = Some(body.data);
         }
         local = Some(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1322,7 +1328,15 @@ async fn fetch(
             Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
             Err(error) if is_transient(&error) => return Err(error),
-            Err(_) => return Err(local),
+            Err(_) => match as_posted {
+                Some(data) => {
+                    if let Some(gaps) = &hole.gaps {
+                        gaps.repaired(hole.index);
+                    }
+                    return Ok((resized(&data, size), false));
+                }
+                None => return Err(local),
+            },
         };
         if data.len() == size {
             // A later read whose repair is gone must ask providers, not fill.
@@ -1332,6 +1346,9 @@ async fn fetch(
             return Ok((data, false));
         }
         if !strict && (explained || expect.is_some()) {
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
             return Ok((resized(&data, size), false));
         }
         return sized(&data, segment, size, hole, strict);

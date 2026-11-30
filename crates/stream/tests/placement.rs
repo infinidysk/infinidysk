@@ -473,3 +473,37 @@ async fn a_damaged_repair_with_a_cached_misfit_still_plays_a_copy_that_fits_nowh
     );
     assert_eq!(&bytes[1000..], &data[1000..]);
 }
+
+#[tokio::test]
+async fn a_repair_that_misses_an_untrusted_guess_plays_when_no_provider_has_the_article() {
+    let (data, mut articles) = file(2);
+    articles.remove(0);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    client.set_repairs(Box::new(|key| {
+        let infinidysk_nntp::RepairKey::Article(found) = key else {
+            return None;
+        };
+        (found == id(0)).then(|| {
+            Box::pin(async {
+                Ok(Some(infinidysk_nntp::Body {
+                    data: bytes::Bytes::from_static(&[0xAB; 900]),
+                    offset: 0,
+                    file_size: 9000,
+                    part: Some(1),
+                    total: Some(9),
+                    announced: 900,
+                }))
+            }) as _
+        })
+    }));
+    let mut reader = SegmentReader::new(client, layout(&[1000, 1000], false, 0..2000), 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes[..900].iter().all(|&b| b == 0xAB), "the repair plays");
+    assert!(
+        bytes[900..1000].iter().all(|&b| b == 0),
+        "padded to the layout"
+    );
+    assert_eq!(&bytes[1000..], &data[1000..]);
+}
