@@ -319,7 +319,7 @@ const OFFSETS: [usize; 4] = [0, 16, 2048, 0];
 /// Two speeds are the same level when they differ by less than this part.
 const SAME_LEVEL: f64 = 0.07;
 /// What one probe process does before each timing with fixed buffers, after the first.
-const STEPS: [&str; 9] = [
+const STEPS: [&str; 13] = [
     "nothing",
     "new output pages",
     "new input pages",
@@ -327,9 +327,20 @@ const STEPS: [&str; 9] = [
     "sleep",
     "fork (child)",
     "fork (parent)",
+    "stack 16 bytes lower",
+    "stack 32 bytes lower",
+    "stack 48 bytes lower",
+    "buffers at 2 MiB, small pages",
     "huge pages",
     "huge pages, input moved by 2048",
 ];
+/// For each of `STEPS`, the timing it is compared with: 0 is the first timing with fixed
+/// buffers, and n is the timing after step n. The fork steps both follow the sleep. The
+/// stack steps and the 2 MiB step follow the parent of the fork. Each huge-page step
+/// follows the step before it.
+const BEFORE: [usize; 13] = [0, 1, 2, 3, 4, 5, 5, 7, 7, 7, 7, 11, 12];
+/// The first of `STEPS` that needs huge pages.
+const FIRST_HUGE_STEP: usize = 11;
 /// The size of a huge page on `x86_64`.
 const HUGE: usize = 2 << 20;
 
@@ -446,24 +457,27 @@ fn forked_speed(mut timing: impl FnMut() -> f64) -> f64 {
 
 /// The Rust decoder alone on one article, in MB/s, with the input and the output each at
 /// the start of a huge page, and the megabytes of huge pages that this process then has.
-/// `shift` moves the input that far into its huge page.
+/// `shift` moves the input that far into its huge page. With `huge` false, the same two
+/// addresses get small pages: that timing shows what the addresses and this code path do
+/// without huge pages.
 ///
 /// The kernel gives a huge page only when it has one free, so the caller must read the
 /// second number: below 4, one of the two buffers is on small pages.
-fn huge_speed(wire: &[u8], shift: usize) -> (f64, usize) {
-    const MADV_HUGEPAGE: c_int = 14;
+fn huge_speed(wire: &[u8], shift: usize, huge: bool) -> (f64, usize) {
+    // MADV_HUGEPAGE and MADV_NOHUGEPAGE.
+    let advice: c_int = if huge { 14 } else { 15 };
     // Untouched zero pages, three huge pages long: one whole huge page is inside.
     let mut input = vec![0u8; 3 * HUGE];
     let start = input.as_ptr().align_offset(HUGE);
     // SAFETY: the 2 MiB after `start` are inside `input`. The advice changes no content.
-    unsafe { madvise(input.as_mut_ptr().add(start).cast(), HUGE, MADV_HUGEPAGE) };
+    unsafe { madvise(input.as_mut_ptr().add(start).cast(), HUGE, advice) };
     let input = &mut input[start + shift..start + shift + wire.len()];
     input.copy_from_slice(wire);
     let mut out = Vec::<u8>::with_capacity(3 * HUGE);
     let keep = out.as_ptr().align_offset(HUGE);
     out.resize(keep, 0);
     // SAFETY: the 2 MiB after `keep` are inside the capacity of `out` and not yet in use.
-    unsafe { madvise(out.as_mut_ptr().add(keep).cast(), HUGE, MADV_HUGEPAGE) };
+    unsafe { madvise(out.as_mut_ptr().add(keep).cast(), HUGE, advice) };
     let megabytes = f64::from(u32::try_from(ARTICLE * PROBE_TIMING).expect("below 4 GB")) / 1e6;
     let speed = median_speed(|| {
         let started = Instant::now();
@@ -494,6 +508,45 @@ fn huge_speed(wire: &[u8], shift: usize) -> (f64, usize) {
         .find_map(|line| line.strip_prefix("AnonHugePages:"))
         .and_then(|rest| rest.split_whitespace().next()?.parse::<usize>().ok());
     (speed, huge.unwrap_or(0) / 1024)
+}
+
+/// `timing` with the stack pointer `shift` bytes lower than a plain call has it. `shift` is
+/// a multiple of 16, as the calling convention needs.
+///
+/// Linux starts each process with its stack at a random multiple of 16 bytes. So the local
+/// variables of a kernel are at another place in their 64-byte cache line in each process,
+/// and a 32-byte variable can then cross the end of a line. This step moves them on purpose.
+#[cfg(target_arch = "x86_64")]
+fn on_lower_stack(shift: usize, timing: &mut dyn FnMut() -> f64) -> f64 {
+    type Slot<'a> = (&'a mut dyn FnMut() -> f64, f64);
+    extern "C" fn run(slot: *mut c_void) {
+        // SAFETY: `on_lower_stack` passes a pointer to its own `Slot`, which lives until
+        // this function returns.
+        let slot = unsafe { &mut *slot.cast::<Slot>() };
+        slot.1 = (slot.0)();
+    }
+    let mut slot: Slot = (timing, 0.0);
+    // SAFETY: the block lowers the stack pointer, calls `run` by the C convention and puts
+    // the stack pointer back. `r12` keeps its value across a C call. The block is not
+    // `nostack`, so the compiler keeps nothing below the stack pointer.
+    unsafe {
+        core::arch::asm!(
+            "sub rsp, r12",
+            "call {run}",
+            "add rsp, r12",
+            run = sym run,
+            in("rdi") &raw mut slot,
+            in("r12") shift,
+            clobber_abi("C"),
+        );
+    }
+    slot.1
+}
+
+/// Other CPUs do not run the probe.
+#[cfg(not(target_arch = "x86_64"))]
+fn on_lower_stack(_shift: usize, timing: &mut dyn FnMut() -> f64) -> f64 {
+    timing()
 }
 
 /// One probe process. Prints its speeds on one line.
@@ -554,11 +607,16 @@ fn probe_one() {
     speeds.push(forked_speed(|| fixed_speed(&input, &mut out)));
     // "fork (parent)"
     speeds.push(fixed_speed(&input, &mut out));
-    // "huge pages", then "huge pages, input moved by 2048", then the megabytes of huge
-    // pages that this process had during the first of the two.
-    let (speed, megabytes) = huge_speed(wire, 0);
+    // The three stack steps: the same buffers and the same code, only the stack moves.
+    for shift in [16, 32, 48] {
+        speeds.push(on_lower_stack(shift, &mut || fixed_speed(&input, &mut out)));
+    }
+    // "buffers at 2 MiB, small pages", "huge pages", "huge pages, input moved by 2048",
+    // then the megabytes of huge pages that this process had during "huge pages".
+    speeds.push(huge_speed(wire, 0, false).0);
+    let (speed, megabytes) = huge_speed(wire, 0, true);
     speeds.push(speed);
-    speeds.push(huge_speed(wire, 2048).0);
+    speeds.push(huge_speed(wire, 2048, true).0);
     speeds.push(f64::from(u32::try_from(megabytes).expect("below 4 GB")));
     let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
     println!("{}", speeds.join(" "));
@@ -663,29 +721,8 @@ fn probe() {
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
-            let (
-                true,
-                &[
-                    first,
-                    shifted,
-                    far,
-                    again,
-                    twice,
-                    escaped,
-                    base,
-                    same,
-                    output_pages,
-                    input_pages,
-                    faults,
-                    sleep,
-                    child,
-                    parent,
-                    huge,
-                    huge_moved,
-                    huge_megabytes,
-                ],
-            ) = (output.status.success(), &speeds[..])
-            else {
+            let expected = OFFSETS.len() + 2 + 1 + STEPS.len() + 1;
+            if !output.status.success() || speeds.len() != expected {
                 failures += 1;
                 raw.push(format!(
                     "{kernel} FAILED ({}): {} {}",
@@ -694,7 +731,13 @@ fn probe() {
                     String::from_utf8_lossy(&output.stderr).trim()
                 ));
                 continue;
-            };
+            }
+            let (first, shifted, far, again) = (speeds[0], speeds[1], speeds[2], speeds[3]);
+            let (twice, escaped) = (speeds[4], speeds[5]);
+            // The first timing with fixed buffers, then the timing after each step.
+            let fixed = &speeds[6..=6 + STEPS.len()];
+            let base = fixed[0];
+            let huge_megabytes = speeds[expected - 1];
             let cpu_name = if pinned {
                 cpu.to_string()
             } else {
@@ -706,25 +749,13 @@ fn probe() {
             } else if !same_level(first, shifted) || !same_level(first, far) {
                 with_offset += 1;
             }
-            fork_failed |= child == 0.0;
-            // Each step against the timing before it. The child and the parent of the fork
-            // both follow the sleep.
-            let steps = [
-                (base, same),
-                (same, output_pages),
-                (output_pages, input_pages),
-                (input_pages, faults),
-                (faults, sleep),
-                (sleep, child),
-                (sleep, parent),
-                (parent, huge),
-                (huge, huge_moved),
-            ];
-            // Two buffers on huge pages are 4 MB. With less, the last two steps say nothing.
+            fork_failed |= fixed[6] == 0.0;
+            // Two buffers on huge pages are 4 MB. With less, the huge-page steps say nothing.
             let on_huge_pages = huge_megabytes >= 4.0;
             huge_processes += usize::from(on_huge_pages);
-            for (step, (count, (before, after))) in changed.iter_mut().zip(steps).enumerate() {
-                let counts = step < 7 || on_huge_pages;
+            for (step, count) in changed.iter_mut().enumerate() {
+                let (before, after) = (fixed[BEFORE[step]], fixed[step + 1]);
+                let counts = step < FIRST_HUGE_STEP || on_huge_pages;
                 *count += usize::from(counts && after > 0.0 && !same_level(before, after));
             }
             by_cpu[cpu].push(base);
@@ -748,8 +779,8 @@ fn probe() {
         if fork_failed {
             changed[5] = "no fork".to_owned();
         }
-        // The last two steps count only the processes that got huge pages.
-        for step in &mut changed[7..] {
+        // The huge-page steps count only the processes that got huge pages.
+        for step in &mut changed[FIRST_HUGE_STEP..] {
             *step = format!("{step} of {huge_processes}");
         }
         println!(
