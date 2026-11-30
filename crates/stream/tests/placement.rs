@@ -361,3 +361,33 @@ async fn a_damaged_repair_still_plays_a_copy_that_fits_nowhere() {
     );
     assert!(bytes[900..].iter().all(|&b| b == 0), "padded to the layout");
 }
+
+#[tokio::test]
+async fn readers_sharing_a_fetch_with_one_expectation_sweep_providers_once() {
+    let other = placed(&id(0), 1, 9, 9000, 0, &[0xAB; 900]);
+    let a = LoopbackServer::start([other.clone()]).await.unwrap();
+    let b = LoopbackServer::start([other]).await.unwrap();
+    let client = client(&[&a, &b]);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let layout = layout(&[1000], false, 0..1000);
+    let (arrived, release) = a.hold_article(&id(0));
+    let read = || {
+        let (client, layout, cache) =
+            (Arc::clone(&client), Arc::clone(&layout), Arc::clone(&cache));
+        tokio::spawn(async move { read_cached(&client, &layout, &cache).await })
+    };
+    let first = read();
+    arrived.await.unwrap();
+    let second = read();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    for reader in [first, second] {
+        let bytes = reader.await.unwrap();
+        assert!(bytes[..900].iter().all(|&b| b == 0xAB), "played as posted");
+    }
+    assert_eq!(
+        b.body_commands(),
+        1,
+        "one checked sweep reached the second provider"
+    );
+}

@@ -88,12 +88,14 @@ struct Inflight {
     flights: HashMap<Arc<str>, WeakFlight>,
 }
 
-/// A flight's generation, future, leader wait and starting workload.
+/// A flight's generation, future, leader wait, starting workload and the expectation
+/// it fetches with.
 type WeakFlight = (
     u64,
     WeakShared<BoxFuture<'static, Landed>>,
     Option<Arc<Wait>>,
     Workload,
+    Option<Expect>,
 );
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -345,13 +347,13 @@ impl Cache {
             progress.clone(),
         );
         let landed = flight.await;
-        if !joined {
+        let Some(theirs) = joined else {
             let (entry, from_disk) = landed?;
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
             }
             return Ok(entry.data);
-        }
+        };
         // Another reader's fetch checked its own layout, not this one.
         match landed {
             Ok((entry, _)) if entry.fits(expect) => {
@@ -372,7 +374,8 @@ impl Cache {
                     .await;
                 fetched.map(|entry| entry.data)
             }
-            Err(error) if matches!(*error, Error::Placement(_)) => {
+            // A fetch with this same expectation already found no copy that fits.
+            Err(error) if matches!(*error, Error::Placement(_)) && theirs != expect => {
                 let fetched = self
                     .direct(
                         client,
@@ -454,7 +457,8 @@ impl Cache {
         }
     }
 
-    /// The fetch in flight for `message_id`, and whether it was already running.
+    /// The fetch in flight for `message_id`, and the expectation it was started with when
+    /// it was already running.
     fn flight(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -463,16 +467,16 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> (Flight, bool) {
+    ) -> (Flight, Option<Option<Expect>>) {
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, flight, leader)) = inflight
+        if let Some((generation, flight, leader, theirs)) = inflight
             .flights
             .get(message_id)
-            .filter(|(_, _, _, started)| {
+            .filter(|(_, _, _, started, _)| {
                 workload != Workload::Stream || *started == Workload::Stream
             })
-            .and_then(|(generation, weak, leader, _)| {
-                Some((*generation, weak.upgrade()?, leader.clone()))
+            .and_then(|(generation, weak, leader, _, theirs)| {
+                Some((*generation, weak.upgrade()?, leader.clone(), *theirs))
             })
         {
             drop(inflight);
@@ -482,7 +486,7 @@ impl Cache {
                     wait.follow(leader);
                 }
             }
-            return (flight, true);
+            return (flight, Some(theirs));
         }
         inflight.generation += 1;
         let generation = inflight.generation;
@@ -528,12 +532,13 @@ impl Cache {
         .boxed()
         .shared();
         if let Some(weak) = flight.downgrade() {
-            inflight
-                .flights
-                .insert(message_id.into(), (generation, weak, leader, workload));
+            inflight.flights.insert(
+                message_id.into(),
+                (generation, weak, leader, workload, expect),
+            );
         }
         drop(inflight);
-        (flight, false)
+        (flight, None)
     }
 }
 
@@ -557,7 +562,7 @@ impl Drop for Landing {
         if inflight
             .flights
             .get(&self.key)
-            .is_some_and(|(generation, _, _, _)| *generation == self.generation)
+            .is_some_and(|(generation, _, _, _, _)| *generation == self.generation)
         {
             inflight.flights.remove(&self.key);
         }
@@ -591,14 +596,20 @@ mod tests {
             let flight =
                 |workload| cache.flight(&client, "priority@test", workload, None, None, None);
             let (original, joined) = flight(background);
-            assert!(!joined);
+            assert!(joined.is_none());
             let (follower, joined) = flight(background);
-            assert!(joined, "background readers still share");
+            assert!(joined.is_some(), "background readers still share");
             let (playback, joined) = flight(Workload::Stream);
-            assert!(!joined, "playback replaces the background flight");
+            assert!(joined.is_none(), "playback replaces the background flight");
             drop((original, follower));
-            assert!(flight(Workload::Stream).1, "old cleanup preserves playback");
-            assert!(flight(background).1, "background can join playback");
+            assert!(
+                flight(Workload::Stream).1.is_some(),
+                "old cleanup preserves playback"
+            );
+            assert!(
+                flight(background).1.is_some(),
+                "background can join playback"
+            );
             drop(playback);
             assert!(cache.inflight.lock().unwrap().flights.is_empty());
         }
