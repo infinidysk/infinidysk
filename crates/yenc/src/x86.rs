@@ -205,6 +205,11 @@ unsafe fn compact_block(
 /// (Tremont) the SSSE3 kernel decodes article data at 86 to 92% of rapidyenc with the
 /// chain, and at 100 to 127% with `popcnt`.
 ///
+/// The AVX kernel uses it. Every CPU with AVX has `popcnt`. With the chain, the AVX kernel
+/// decoded article data at 97 to 99% of rapidyenc on an Ivy Bridge Xeon (E3-1270 v2), and
+/// the SSSE3 kernel with `popcnt` was 17% faster than it on that CPU. With `popcnt` the AVX
+/// kernel is 12 to 17% faster than with the chain on a Skylake Xeon and on a Zen 4 EPYC.
+///
 /// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
 #[inline]
 #[target_feature(enable = "ssse3,popcnt")]
@@ -555,7 +560,7 @@ ssse3_kernel!(
     blocks_avx,
     blocks_avx_general,
     dense_avx,
-    compact_block
+    compact_block_popcnt
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
