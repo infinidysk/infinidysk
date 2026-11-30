@@ -44,7 +44,7 @@ product=d9b035e6
 case "${1:-}" in
   perf) echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2 ;;
   full) echo 'This mode times every kernel variant and takes 6 to 60 minutes. Please keep the machine quiet.' >&2 ;;
-  *) echo 'The benchmark runs four times, then a short probe, and takes 3 to 12 minutes. Please keep the machine quiet.' >&2 ;;
+  *) echo 'The benchmark runs up to six times, then a short probe, and takes 3 to 15 minutes. Please keep the machine quiet.' >&2 ;;
 esac
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
@@ -59,6 +59,12 @@ host() {
   echo "Host: SMT ${smt:-unknown} | huge pages ${thp:-unknown} | load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
 }
 host
+# Linux can forbid a process to load from memory while the address of an earlier store is
+# still unknown (Speculative Store Bypass Disable). Kernels before 5.16 do that to every
+# process with a seccomp filter, which a Docker container has by default; newer kernels only
+# to a process that asks. It changes the speed of both codecs, so every result names it.
+bypass=$(paired --store-bypass 2>/dev/null | tail -1)
+echo "Linux $(uname -r) | store bypass: ${bypass:-unknown}"
 
 # Two different outcomes, never mixed:
 #   status=1  a row was below its floor. That is a result, and the volunteer pastes it.
@@ -187,46 +193,57 @@ if [ "${1:-}" = perf ]; then
   echo '```'
   exit "$broken"
 fi
-# The default run times the kernel that the product selects on this CPU, and nothing else:
-# the same code that the pull request ships. It runs in two builds in turn. The second
-# build keeps every jump inside a 32-byte block of code; Intel CPUs from Skylake to Cascade
-# Lake are slow on a jump that crosses such a boundary, and where a jump lands in a build
-# is luck. The turns keep a drift of the machine out of the comparison of the builds.
-run=0
-if [ "$(uname -m)" = x86_64 ]; then
-  for build in normal aligned normal aligned; do
-    run=$((run + 1))
-    echo
-    if [ "$build" = normal ]; then
-      echo "Run $run: product kernel, normal build"
-      timed paired
-    else
-      echo "Run $run: product kernel, build with jumps inside 32-byte blocks"
-      timed paired-b32
-    fi
-  done
-else
-  for run in 1 2; do
-    echo
-    echo "Run $run: product kernel"
-    timed paired
-  done
-fi
-isa() {
-  case "$1" in avx2*) echo 403 ;; avx*) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
-}
 kernels=$(paired --kernels) || kernels=
 if [ -z "$kernels" ]; then
   broken=1
   echo 'ERROR: the benchmark did not list its kernels.'
 fi
+# The default run times the kernel that the product selects on this CPU, as the pull request
+# ships it, and the candidates to replace it: the same kernel with a dense loop that looks
+# at the next block before it stores the current one (`-ahead`, `-reload`). When the store
+# bypass mitigation is off and the kernel lets this container turn it on, every kernel runs
+# again with it on.
+chosen=${kernels%% *}
+candidates=$(echo "$kernels" | tr ' ' '\n' | grep -E "^$chosen-(ahead|reload)\$" | tr '\n' ' ')
+states=given
+case "$bypass" in
+  *mitigated*) ;;
+  *) YENC_SSBD=1 paired --store-bypass 2>/dev/null | tail -1 | grep -q mitigated && states='given on' ;;
+esac
+run=0
+for state in $states; do
+  if [ "$state" = on ]; then
+    note=', store bypass mitigation on'
+    export YENC_SSBD=1
+  else
+    note=
+  fi
+  run=$((run + 1))
+  echo
+  echo "Run $run: product kernel$note"
+  if [ "$run" = 1 ]; then
+    timed paired
+  else
+    timed env YENC_DECODE_ONLY=1 paired
+  fi
+  for kernel in $candidates; do
+    run=$((run + 1))
+    echo
+    echo "Run $run: candidate kernel $kernel$note"
+    timed env YENC_DECODE_ONLY=1 YENC_KERNEL="$kernel" paired
+  done
+done
+unset YENC_SSBD
+isa() {
+  case "$1" in vbmi2*) ;; avx2*) echo 403 ;; avx*) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
+}
 # `full` adds one run for each other kernel that this CPU supports, with rapidyenc lowered
 # to the same tier, and probes every kernel. The names with a suffix (`avx-chain`,
-# `avx-pre`, `avx2-nojmp`, `avx2-aligned`, `ssse3-popcnt-lane`) are variants that the
-# product does not ship.
+# `avx-pre`, `avx2-nojmp`, `avx2-aligned`, `ssse3-popcnt-lane`, `-ahead`, `-reload`) are
+# variants that the product does not ship.
 if [ "${1:-}" = full ]; then
   for kernel in $(echo "$kernels" | cut -d' ' -f2-); do
-    [ "$kernel" = "${kernels%% *}" ] && continue
+    case " $candidates " in *" $kernel "*) continue ;; esac
     run=$((run + 1))
     echo
     echo "Run $run: both codecs forced to the $kernel tier"

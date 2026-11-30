@@ -5,8 +5,8 @@
 use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_shuffle_epi8,
-    _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
+    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
     _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
@@ -42,6 +42,42 @@ pub(crate) static SSSE3_POPCNT_LANE: Kernel = Kernel {
 /// before the jumps went into the product kernel.
 pub(crate) static AVX2_NOJMP: Kernel = Kernel {
     blocks: blocks_avx2_nojmp,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX2`] with a dense loop that looks at the next block before it
+/// stores the current one (`plain_run_dense_ahead`).
+pub(crate) static AVX2_AHEAD: Kernel = Kernel {
+    blocks: blocks_avx2_ahead,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX2_AHEAD`], but the block is loaded again when it is stored.
+pub(crate) static AVX2_RELOAD: Kernel = Kernel {
+    blocks: blocks_avx2_reload,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`SSSE3_POPCNT`] with a dense loop one block ahead.
+pub(crate) static SSSE3_POPCNT_AHEAD: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_ahead,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX`] with a dense loop one block ahead.
+pub(crate) static AVX_AHEAD: Kernel = Kernel {
+    blocks: blocks_avx_ahead,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`VBMI2`] with a dense loop one block ahead.
+pub(crate) static VBMI2_AHEAD: Kernel = Kernel {
+    blocks: blocks_vbmi2_ahead,
     tail,
     table: true,
 };
@@ -228,6 +264,25 @@ fn cluster_switch() {
     unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
 }
 
+/// `value`, with its origin hidden from the compiler.
+///
+/// A bit mask that goes from one turn of a loop to the next must pass through this.
+/// Otherwise the compiler carries the compare result as a vector of single bits and rebuilds
+/// the mask bit by bit: the AVX2 dense loop that looks one block ahead ran at 1250 MB/s
+/// instead of 7000 on a Skylake Xeon.
+#[expect(
+    clippy::inline_always,
+    reason = "it exists only to shape the caller's code"
+)]
+#[inline(always)]
+fn opaque(mut value: u64) -> u64 {
+    // SAFETY: the template holds no instruction.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) value, options(pure, nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 /// Writes the bytes of `decoded` whose bit in `mask` is clear and returns the new end of the
 /// output.
 ///
@@ -358,7 +413,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:expr, $jump:literal) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:expr, $jump:literal, $ahead:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -599,6 +654,75 @@ macro_rules! ssse3_kernel {
                 let remove = u64::from(_mm_movemask_epi8(special).cast_unsigned());
                 (rare, remove, decoded)
             };
+            if $ahead {
+                // Benchmark branch only: one block ahead, as `plain_run_dense_ahead`, but
+                // only the bit mask of a block goes to the next turn. The block is loaded
+                // again when it is stored: sixteen registers do not hold the decoded bytes
+                // of two blocks and the six constants.
+                //
+                // Whether the block at `at` is not plain, and its bytes to remove.
+                //
+                // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+                let look = |at: *const u8| unsafe {
+                    let mut any = _mm_setzero_si128();
+                    let mut remove = 0;
+                    for lane in 0..4 {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let breaks = _mm_cmpeq_epi8(x, _mm_shuffle_epi8(breaks_table, x));
+                        let eq = _mm_cmpeq_epi8(x, veq);
+                        let special = _mm_or_si128(breaks, eq);
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        let next = _mm_loadu_si128(at.add(1).cast());
+                        let (dot, y) = (_mm_cmpeq_epi8(next, vdot), _mm_cmpeq_epi8(next, vy));
+                        let rare = _mm_or_si128(
+                            _mm_or_si128(_mm_and_si128(breaks, dot), _mm_and_si128(eq, y)),
+                            _mm_and_si128(special, after),
+                        );
+                        any = _mm_or_si128(any, rare);
+                        remove |=
+                            u64::from(_mm_movemask_epi8(special).cast_unsigned()) << (16 * lane);
+                    }
+                    (_mm_movemask_epi8(any) != 0, opaque(remove))
+                };
+                // The decoded bytes of the block at `at`.
+                //
+                // SAFETY: `at` is readable from one byte before it to 64 bytes after it.
+                let decode = |at: *const u8| unsafe {
+                    [0, 1, 2, 3].map(|lane| {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        _mm_sub_epi8(_mm_sub_epi8(x, v42), _mm_and_si128(after, v64))
+                    })
+                };
+                if pos > stop {
+                    return (pos, out, false);
+                }
+                // SAFETY: the caller guarantees the loads of every block up to the one at
+                // `stop`, and the stores as in the loop below.
+                unsafe {
+                    // The bytes to remove of the block at `pos`, which is plain.
+                    let (rare, mut remove) = look(src.add(pos));
+                    if rare {
+                        return (pos, out, true);
+                    }
+                    loop {
+                        let next = pos + BLOCK;
+                        if next > stop {
+                            let decoded = decode(src.add(pos));
+                            return (next, $compact(out, lut, remove, decoded), false);
+                        }
+                        let (rare, ahead) = look(src.add(next));
+                        out = $compact(out, lut, remove, decode(src.add(pos)));
+                        pos = next;
+                        if rare {
+                            return (pos, out, true);
+                        }
+                        remove = ahead;
+                    }
+                }
+            }
             while pos <= stop {
                 // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64`. The output
                 // is never longer than the input, so every store ends inside the first `pos + 64`
@@ -642,6 +766,7 @@ ssse3_kernel!(
     blocks_ssse3_general,
     dense_ssse3,
     compact_block,
+    false,
     false
 );
 ssse3_kernel!(
@@ -650,6 +775,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
     compact_block_loads_first,
+    false,
     false
 );
 ssse3_kernel!(
@@ -658,6 +784,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt_lane_general,
     dense_ssse3_popcnt_lane,
     compact_block_popcnt::<false>,
+    false,
     false
 );
 ssse3_kernel!(
@@ -666,6 +793,7 @@ ssse3_kernel!(
     blocks_avx_general,
     dense_avx,
     compact_block_popcnt::<false>,
+    false,
     false
 );
 ssse3_kernel!(
@@ -674,6 +802,7 @@ ssse3_kernel!(
     blocks_avx_chain_general,
     dense_avx_chain,
     compact_block,
+    false,
     false
 );
 ssse3_kernel!(
@@ -682,7 +811,26 @@ ssse3_kernel!(
     blocks_avx_pre_general,
     dense_avx_pre,
     compact_block_loads_first,
+    false,
     false
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt_ahead,
+    blocks_ssse3_popcnt_ahead_general,
+    dense_ssse3_popcnt_ahead,
+    compact_block_loads_first,
+    false,
+    true
+);
+ssse3_kernel!(
+    "avx,ssse3,popcnt",
+    blocks_avx_ahead,
+    blocks_avx_ahead_general,
+    dense_avx_ahead,
+    compact_block_popcnt::<false>,
+    false,
+    true
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
@@ -740,7 +888,46 @@ unsafe fn blocks_avx2_nojmp(
     }
 }
 
-/// See [`Kernel::blocks`]. The AVX-512 VBMI2 kernel; see [`drive`].
+/// Benchmark branch only: [`blocks_avx2`] with `plain_run_dense_ahead` as its dense loop.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn blocks_avx2_ahead(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                plain_run_sparse(src, stop, lut.cast(), cur)
+            } else {
+                plain_run_dense_ahead(src, stop, lut.cast(), cur)
+            }
+        })
+    }
+}
+
+/// Benchmark branch only: [`blocks_avx2`] with `plain_run_dense_reload` as its dense loop.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn blocks_avx2_reload(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                plain_run_sparse(src, stop, lut.cast(), cur)
+            } else {
+                plain_run_dense_reload(src, stop, lut.cast(), cur)
+            }
+        })
+    }
+}
+
 /// Benchmark branch only: [`blocks_avx2_nojmp`] with a stack frame aligned to 64 bytes.
 ///
 /// The AVX2 kernels keep 32-byte constants in stack slots and reload them in the dense loop.
@@ -782,6 +969,26 @@ unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
                 plain_run_sparse_vbmi2(src, stop, cur)
             } else {
                 plain_run_dense_vbmi2(src, stop, cur)
+            }
+        })
+    }
+}
+
+/// Benchmark branch only: [`blocks_vbmi2`] with `plain_run_dense_vbmi2_ahead`.
+#[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+unsafe fn blocks_vbmi2_ahead(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                plain_run_sparse_vbmi2(src, stop, cur)
+            } else {
+                plain_run_dense_vbmi2_ahead(src, stop, cur)
             }
         })
     }
@@ -1070,6 +1277,199 @@ unsafe fn plain_run_dense<const JUMP: bool>(
     }
 }
 
+/// Benchmark branch only: [`plain_run_dense`] one block ahead. Each turn of the loop loads
+/// and tests the next block, and only then stores the current one.
+///
+/// The address of a store depends on how many bytes the blocks before it kept. In
+/// `plain_run_dense` the loads of a block follow the stores of the block before, whose
+/// addresses the CPU does not know yet. A CPU normally guesses that such a load does not
+/// read what those stores write, and loads at once. With the Linux mitigation Speculative
+/// Store Bypass Disable it may not guess: every load waits until the address of every
+/// earlier store is known, so the blocks no longer overlap. Here the loads of a block come
+/// before the stores of the block before it, and wait only for stores that are one block
+/// older.
+///
+/// SAFETY: as [`plain_run_dense`].
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn plain_run_dense_ahead(
+    src: *const u8,
+    stop: usize,
+    lut: *const u8,
+    cur: &mut Cursor,
+) -> bool {
+    // As in `plain_run_dense`.
+    let consts = core::hint::black_box(&DENSE_CONSTS);
+    // SAFETY: each row is 32 readable bytes.
+    let [breaks_table, veq, vdot, vy, v42, v64] = consts
+        .0
+        .each_ref()
+        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+    let half = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let breaks = _mm256_cmpeq_epi8(x, _mm256_shuffle_epi8(breaks_table, x));
+        let eq = _mm256_cmpeq_epi8(x, veq);
+        let special = _mm256_or_si256(breaks, eq);
+        let after = _mm256_cmpeq_epi8(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        let next = _mm256_loadu_si256(at.add(1).cast());
+        let (dot, y) = (_mm256_cmpeq_epi8(next, vdot), _mm256_cmpeq_epi8(next, vy));
+        let rare = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(breaks, dot), _mm256_and_si256(eq, y)),
+            _mm256_and_si256(special, after),
+        );
+        let out = _mm256_sub_epi8(_mm256_sub_epi8(x, v42), _mm256_and_si256(after, v64));
+        let remove = u64::from(_mm256_movemask_epi8(special).cast_unsigned());
+        (rare, remove, out)
+    };
+    // What marks the block at `at` as not plain, its bytes to remove, and its decoded
+    // halves.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, remove_a, out_a) = half(at);
+        cluster_switch();
+        let (rare_b, remove_b, out_b) = half(at.add(32));
+        (
+            _mm256_or_si256(rare_a, rare_b),
+            opaque(remove_a | remove_b << 32),
+            out_a,
+            out_b,
+        )
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
+    unsafe {
+        let first = src.add(cur.pos);
+        if dense_must_wait(cur, first) {
+            return true;
+        }
+        let end = src.add(stop);
+        if first > end {
+            return false;
+        }
+        let mut block = first;
+        let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut remove, mut out_a, mut out_b) = look(block);
+        let rare = loop {
+            if _mm256_testz_si256(rare, rare) == 0 {
+                break true;
+            }
+            let next = block.add(BLOCK);
+            if next > end {
+                out = compact_avx2(out, lut, remove, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
+            cluster_switch();
+            out = compact_avx2(out, lut, remove, out_a, out_b);
+            block = next;
+            (rare, remove, out_a, out_b) = ahead;
+        };
+        if block != first {
+            dense_leave(cur, src, block, out);
+        }
+        rare
+    }
+}
+
+/// Benchmark branch only: [`plain_run_dense_ahead`], but only the bit mask of a block goes
+/// to the next turn of the loop. The block is loaded again when it is stored.
+///
+/// SAFETY: as [`plain_run_dense`].
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn plain_run_dense_reload(
+    src: *const u8,
+    stop: usize,
+    lut: *const u8,
+    cur: &mut Cursor,
+) -> bool {
+    // As in `plain_run_dense`.
+    let consts = core::hint::black_box(&DENSE_CONSTS);
+    // SAFETY: each row is 32 readable bytes.
+    let [breaks_table, veq, vdot, vy, v42, v64] = consts
+        .0
+        .each_ref()
+        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    // What marks a half as not plain, and its bytes to remove.
+    //
+    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+    let half = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let breaks = _mm256_cmpeq_epi8(x, _mm256_shuffle_epi8(breaks_table, x));
+        let eq = _mm256_cmpeq_epi8(x, veq);
+        let special = _mm256_or_si256(breaks, eq);
+        let after = _mm256_cmpeq_epi8(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        let next = _mm256_loadu_si256(at.add(1).cast());
+        let (dot, y) = (_mm256_cmpeq_epi8(next, vdot), _mm256_cmpeq_epi8(next, vy));
+        let rare = _mm256_or_si256(
+            _mm256_or_si256(_mm256_and_si256(breaks, dot), _mm256_and_si256(eq, y)),
+            _mm256_and_si256(special, after),
+        );
+        (
+            rare,
+            u64::from(_mm256_movemask_epi8(special).cast_unsigned()),
+        )
+    };
+    // Whether the block at `at` is not plain, and its bytes to remove.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, remove_a) = half(at);
+        cluster_switch();
+        let (rare_b, remove_b) = half(at.add(32));
+        let rare = _mm256_or_si256(rare_a, rare_b);
+        (
+            _mm256_testz_si256(rare, rare) == 0,
+            opaque(remove_a | remove_b << 32),
+        )
+    };
+    // The decoded bytes of the half at `at`.
+    //
+    // SAFETY: `at` is readable from one byte before it to 32 bytes after it.
+    let decode = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let after = _mm256_cmpeq_epi8(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        _mm256_sub_epi8(_mm256_sub_epi8(x, v42), _mm256_and_si256(after, v64))
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
+    unsafe {
+        let first = src.add(cur.pos);
+        if dense_must_wait(cur, first) {
+            return true;
+        }
+        let end = src.add(stop);
+        if first > end {
+            return false;
+        }
+        let mut block = first;
+        let mut out = cur.out;
+        // The bytes to remove of the block at `block`.
+        let (mut rare, mut remove) = look(block);
+        while !rare {
+            let next = block.add(BLOCK);
+            let ahead = if next > end { None } else { Some(look(next)) };
+            cluster_switch();
+            out = compact_avx2(out, lut, remove, decode(block), decode(block.add(32)));
+            block = next;
+            match ahead {
+                Some(ahead) => (rare, remove) = ahead,
+                None => break,
+            }
+        }
+        if block != first {
+            dense_leave(cur, src, block, out);
+        }
+        rare
+    }
+}
+
 /// Whether a dense loop must leave the block at `first` to `general_block`: a line start
 /// that the block before left for bytes 0 and 1 holds a `.`. Later blocks have theirs
 /// found by the block before them.
@@ -1169,6 +1569,92 @@ unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -
             _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
             out = out.add(keep_b.count_ones() as usize);
             block = block.add(BLOCK);
+        };
+        if block != first {
+            dense_leave(cur, src, block, out);
+        }
+        rare
+    }
+}
+
+/// Benchmark branch only: [`plain_run_dense_vbmi2`] one block ahead, as
+/// [`plain_run_dense_ahead`].
+///
+/// SAFETY: as [`plain_run_dense_vbmi2`].
+#[inline]
+#[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+unsafe fn plain_run_dense_vbmi2_ahead(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
+    // As in `plain_run_dense`.
+    let consts = core::hint::black_box(&DENSE_CONSTS);
+    // SAFETY: each row is 32 readable bytes.
+    let [breaks_table, veq, vdot, vy, v42, v64] = consts
+        .0
+        .each_ref()
+        .map(|row| unsafe { _mm256_loadu_si256(row.as_ptr().cast()) });
+    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+    let half = |at: *const u8| unsafe {
+        let x = _mm256_loadu_si256(at.cast());
+        let breaks = _mm256_cmpeq_epi8_mask(x, _mm256_shuffle_epi8(breaks_table, x));
+        let eq = _mm256_cmpeq_epi8_mask(x, veq);
+        let special = breaks | eq;
+        let after = _mm256_cmpeq_epi8_mask(_mm256_loadu_si256(at.sub(1).cast()), veq);
+        let next = _mm256_loadu_si256(at.add(1).cast());
+        let rare = _mm256_mask_cmpeq_epi8_mask(breaks, next, vdot)
+            | _mm256_mask_cmpeq_epi8_mask(eq, next, vy)
+            | (special & after);
+        let out = _mm256_sub_epi8(x, v42);
+        let out = _mm256_mask_sub_epi8(out, after, out, v64);
+        (rare, !special, out)
+    };
+    // Whether the block at `at` is not plain, the bytes to keep of its halves, and its
+    // decoded halves.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, keep_a, out_a) = half(at);
+        let (rare_b, keep_b, out_b) = half(at.add(32));
+        (rare_a | rare_b, keep_a, keep_b, out_a, out_b)
+    };
+    // The second store starts where the first one's kept bytes end, so it writes over what
+    // the first stored past them.
+    //
+    // SAFETY: `out` is writable for 64 bytes.
+    let store = |out: *mut u8, keep_a: u32, keep_b: u32, out_a: __m256i, out_b: __m256i| unsafe {
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
+        let out = out.add(keep_a.count_ones() as usize);
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
+        out.add(keep_b.count_ones() as usize)
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
+    unsafe {
+        let first = src.add(cur.pos);
+        if dense_must_wait(cur, first) {
+            return true;
+        }
+        let end = src.add(stop);
+        if first > end {
+            return false;
+        }
+        let mut block = first;
+        let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut keep_a, mut keep_b, mut out_a, mut out_b) = look(block);
+        let rare = loop {
+            if rare != 0 {
+                break true;
+            }
+            let next = block.add(BLOCK);
+            if next > end {
+                out = store(out, keep_a, keep_b, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
+            out = store(out, keep_a, keep_b, out_a, out_b);
+            block = next;
+            (rare, keep_a, keep_b, out_a, out_b) = ahead;
         };
         if block != first {
             dense_leave(cur, src, block, out);

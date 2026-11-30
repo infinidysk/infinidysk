@@ -90,6 +90,38 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX_PRE,
             ),
+            // Benchmark branch only: the kernels with a dense loop one block ahead.
+            (
+                "vbmi2-ahead",
+                has!("avx2")
+                    && has!("popcnt")
+                    && has!("bmi1")
+                    && has!("avx512f")
+                    && has!("avx512bw")
+                    && has!("avx512vl")
+                    && has!("avx512vbmi2"),
+                &crate::x86::VBMI2_AHEAD,
+            ),
+            (
+                "avx2-ahead",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_AHEAD,
+            ),
+            (
+                "avx2-reload",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_RELOAD,
+            ),
+            (
+                "avx-ahead",
+                has!("avx") && has!("ssse3") && has!("popcnt"),
+                &crate::x86::AVX_AHEAD,
+            ),
+            (
+                "ssse3-popcnt-ahead",
+                has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
+                &crate::x86::SSSE3_POPCNT_AHEAD,
+            ),
             // Benchmark branch only: the AVX2 kernel as it was without its two jumps.
             (
                 "avx2-nojmp",

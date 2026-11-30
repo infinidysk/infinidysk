@@ -42,6 +42,54 @@ unsafe extern "C" {
     fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
 }
 
+#[cfg(target_os = "linux")]
+unsafe extern "C" {
+    fn prctl(option: c_int, ...) -> c_int;
+}
+
+/// Turns on the Linux mitigation Speculative Store Bypass Disable for this process and the
+/// processes it starts, when `YENC_SSBD` is set. Returns whether the kernel refused.
+///
+/// With the mitigation, a load waits until the CPU knows the address of every earlier
+/// store. Kernels before Linux 5.16 turn it on for every process with a seccomp filter,
+/// which a Docker container has by default; newer kernels only for a process that asks.
+#[cfg(target_os = "linux")]
+fn store_bypass_off() -> bool {
+    const PR_SET_SPECULATION_CTRL: c_int = 53;
+    const PR_SPEC_STORE_BYPASS: std::ffi::c_ulong = 0;
+    const PR_SPEC_DISABLE: std::ffi::c_ulong = 1 << 2;
+    const UNUSED: std::ffi::c_ulong = 0;
+    if std::env::var_os("YENC_SSBD").is_none() {
+        return false;
+    }
+    // SAFETY: the call changes only how this process speculates.
+    let result = unsafe {
+        prctl(
+            PR_SET_SPECULATION_CTRL,
+            PR_SPEC_STORE_BYPASS,
+            PR_SPEC_DISABLE,
+            UNUSED,
+            UNUSED,
+        )
+    };
+    result != 0
+}
+
+#[cfg(not(target_os = "linux"))]
+fn store_bypass_off() -> bool {
+    std::env::var_os("YENC_SSBD").is_some()
+}
+
+/// What Linux says about Speculative Store Bypass for this process, for example
+/// `thread vulnerable` (no mitigation) or `thread force mitigated`.
+fn store_bypass() -> String {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Speculation_Store_Bypass:"))
+        .map_or_else(|| "unknown".to_owned(), |state| state.trim().to_owned())
+}
+
 const ROUNDS: usize = 7;
 /// The exit code for a row below its floor. A panic exits with 101.
 const TIMING_MISS: i32 = 3;
@@ -703,11 +751,18 @@ fn probe() {
     let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
     let mut raw = Vec::new();
     let mut failures = 0;
-    // `--probe product` times only the kernel that this CPU selects.
+    // `--probe product` times only the kernel that this CPU selects and the candidates to
+    // replace it, which have its name and a suffix.
     let product_only = std::env::args().nth(2).as_deref() == Some("product");
     let kernels = rust::kernels();
-    let count = if product_only { 1 } else { kernels.len() };
-    for kernel in kernels.into_iter().take(count) {
+    let product = kernels.first().copied().unwrap_or_default();
+    let wanted = |kernel: &&str| {
+        let candidate = ["-ahead", "-reload"]
+            .iter()
+            .any(|suffix| kernel.strip_suffix(suffix) == Some(product));
+        !product_only || *kernel == product || candidate
+    };
+    for kernel in kernels.into_iter().filter(wanted) {
         let mut columns: [Vec<f64>; 4] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
         let mut changed = [0; STEPS.len()];
@@ -836,7 +891,12 @@ fn probe_level() {
 }
 
 fn main() {
+    if store_bypass_off() {
+        println!("The kernel refused to turn the store bypass mitigation on.");
+    }
     match std::env::args().nth(1).as_deref() {
+        // For the volunteer image: the store bypass state of this process.
+        Some("--store-bypass") => return println!("{}", store_bypass()),
         // For the volunteer image: the kernels to time one after the other.
         Some("--kernels") => return println!("{}", rust::kernels().join(" ")),
         Some("--probe") => return probe(),
@@ -851,10 +911,11 @@ fn main() {
     let (decode_kernel, crc_kernel) =
         unsafe { (rapidyenc_decode_kernel(), rapidyenc_crc_kernel()) };
     println!(
-        "{} {}: rapidyenc decode kernel {decode_kernel:#x}, CRC kernel {crc_kernel:#x}; Rust decode kernel {}",
+        "{} {}: rapidyenc decode kernel {decode_kernel:#x}, CRC kernel {crc_kernel:#x}; Rust decode kernel {}; store bypass: {}",
         std::env::consts::OS,
         std::env::consts::ARCH,
         rust::kernel(),
+        store_bypass(),
     );
     println!();
     println!("| Row | rapidyenc MB/s | rapidyenc again | Rust MB/s | Rust / rapidyenc | Gate |");
