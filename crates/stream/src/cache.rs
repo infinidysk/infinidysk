@@ -13,7 +13,7 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Client, Error, Progress, Workload};
+use infinidysk_nntp::{Client, Error, Expect, Progress, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
@@ -266,7 +266,7 @@ impl Cache {
         client: &Arc<Client>,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
     ) -> Body {
@@ -279,7 +279,7 @@ impl Cache {
             self.served(&self.memory_hits, &data, Tier::Memory, probe);
             return Ok(data);
         }
-        let (flight, joined) = self.flight(client, message_id, workload, begin, probe, progress);
+        let (flight, joined) = self.flight(client, message_id, workload, expect, probe, progress);
         let (data, from_disk) = flight.await?;
         if joined {
             self.served(&self.joined, &data, Tier::Shared, probe);
@@ -295,13 +295,13 @@ impl Cache {
         client: &Client,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
     ) -> Body {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let body = client
-            .provider_body_with(message_id, workload, probe, progress, begin)
+            .provider_body_with(message_id, workload, probe, progress, expect)
             .await;
         let data = body.map_err(Arc::new)?.data;
         self.insert(message_id, data.clone());
@@ -313,11 +313,11 @@ impl Cache {
         &self,
         client: &Client,
         message_id: &str,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
     ) -> Body {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = client.provider_hedge(message_id, probe, begin).await;
+        let body = client.provider_hedge(message_id, probe, expect).await;
         let data = body.map_err(Arc::new)?.data;
         self.insert(message_id, data.clone());
         Ok(data)
@@ -341,7 +341,7 @@ impl Cache {
         client: &Arc<Client>,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
     ) -> (Flight, bool) {
@@ -389,7 +389,7 @@ impl Cache {
                     &client,
                     &landing.key,
                     workload,
-                    begin,
+                    expect,
                     probe.as_ref(),
                     progress.as_ref(),
                 )

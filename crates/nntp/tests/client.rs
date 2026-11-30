@@ -6,10 +6,10 @@ use std::time::Duration;
 
 use infinidysk_core::trace::Probe;
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, Error, Phase, Pool, PoolConfig, Progress, Provider, TlsMode,
-    Usage, Workload,
+    Client, Downloads, Endpoint, Error, Expect, Phase, Pool, PoolConfig, Progress, Provider,
+    TlsMode, Usage, Workload,
 };
-use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, post};
+use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 
@@ -104,7 +104,13 @@ async fn repaired_bodies_and_effective_stat_use_no_provider_or_download_permit()
     let available = downloads.available_permits();
     assert_eq!(
         client
-            .body_with("repair@loopback", Workload::Stream, None, None, Some(100))
+            .body_with(
+                "repair@loopback",
+                Workload::Stream,
+                None,
+                None,
+                Some(Expect::at(100))
+            )
             .await
             .unwrap()
             .data
@@ -113,7 +119,7 @@ async fn repaired_bodies_and_effective_stat_use_no_provider_or_download_permit()
     );
     assert_eq!(
         client
-            .hedge("repair@loopback", None, Some(100))
+            .hedge("repair@loopback", None, Some(Expect::at(100)))
             .await
             .unwrap()
             .data
@@ -134,7 +140,13 @@ async fn repaired_bodies_and_effective_stat_use_no_provider_or_download_permit()
     ));
     assert!(
         client
-            .body_with("repair@loopback", Workload::Stream, None, None, Some(101))
+            .body_with(
+                "repair@loopback",
+                Workload::Stream,
+                None,
+                None,
+                Some(Expect::at(101))
+            )
             .await
             .is_err()
     );
@@ -621,7 +633,7 @@ async fn client_fails_over_from_a_wrong_part() {
     let id = &corpus.articles[0].message_id;
 
     let body = client
-        .body_with(id, Workload::Stream, None, None, Some(0))
+        .body_with(id, Workload::Stream, None, None, Some(Expect::at(0)))
         .await
         .unwrap();
     assert_eq!(body.data, corpus.data[..ARTICLE_SIZE]);
@@ -703,9 +715,9 @@ async fn a_complete_trailerless_part_with_a_split_header_is_kept() {
     assert_eq!(downloads.available_permits(), 16);
 }
 
-/// Asks for `begin` twice on one connection: a wrong offset fails before any byte
-/// reaches progress, and the connection still reads the next reply.
-async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], begin: u64, wrong: u64) {
+/// Asks with `wrong`, then `right`, on one connection: a misplaced article fails before
+/// any byte reaches progress, and the connection still reads the next reply.
+async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], right: Expect, wrong: Expect) {
     let port = raw_body_server(chunks).await;
     let client = Client::new([provider(port, 0, None, &Downloads::new(16))]);
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -713,19 +725,19 @@ async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], begin: u64, wrong: u6
         tx,
         wanted: Arc::new(AtomicBool::new(true)),
     };
-    let fetch = |begin| {
+    let fetch = |expect| {
         client.body_with(
             "a@test",
             Workload::Stream,
             None,
             Some(&progress),
-            Some(begin),
+            Some(expect),
         )
     };
 
     assert!(
-        fetch(wrong).await.is_err(),
-        "offset {wrong} is another part"
+        matches!(fetch(wrong).await, Err(Error::Placement(_))),
+        "{wrong:?} is another article"
     );
     assert!(rx.try_recv().is_err(), "nothing of another part is sent");
     let ids = |client: &Client| -> Vec<u32> {
@@ -734,8 +746,8 @@ async fn check_identity(chunks: Vec<Vec<u8>>, data: &[u8], begin: u64, wrong: u6
     let before = ids(&client);
     assert_eq!(before.len(), 1);
 
-    let body = fetch(begin).await.unwrap();
-    assert_eq!((&*body.data, body.offset), (data, begin));
+    let body = fetch(right).await.unwrap();
+    assert_eq!((&*body.data, body.offset), (data, right.offset));
     assert_eq!(
         ids(&client),
         before,
@@ -766,13 +778,18 @@ async fn fragmented_part_headers_preserve_identity_checks() {
     .concat();
 
     let contiguous = vec![[&head[..], part.as_bytes(), &tail].concat()];
-    check_identity(contiguous, data, begin, 0).await;
+    check_identity(contiguous.clone(), data, Expect::at(begin), Expect::at(0)).await;
+    // The right offset with another announced length is another article too.
+    let len = u32::try_from(data.len()).unwrap();
+    let exact = Expect::exact(begin, len);
+    check_identity(contiguous, data, exact, Expect::exact(begin, len + 1)).await;
     // The `=ypart` line split after `=yp`, so the first read cannot see it.
     let split = vec![
         [&head[..], b"=yp"].concat(),
         [&part.as_bytes()[3..], &tail].concat(),
     ];
-    check_identity(split, data, begin, 0).await;
+    check_identity(split.clone(), data, Expect::at(begin), Expect::at(0)).await;
+    check_identity(split, data, exact, Expect::exact(begin, len - 1)).await;
 
     // No `=ypart`: the offset is 0, checked at the first decoded byte.
     let data = b"abcdefgh";
@@ -787,7 +804,8 @@ async fn fragmented_part_headers_preserve_identity_checks() {
         .concat(),
         format!("nd size=8 crc32={crc:08x}\r\n.\r\n").into_bytes(),
     ];
-    check_identity(whole, data, 0, 5).await;
+    check_identity(whole.clone(), data, Expect::at(0), Expect::at(5)).await;
+    check_identity(whole, data, Expect::exact(0, 8), Expect::exact(0, 9)).await;
 
     // An empty article never decodes a byte, but its offset is still checked.
     let empty = [
@@ -795,7 +813,106 @@ async fn fragmented_part_headers_preserve_identity_checks() {
         b"=ybegin line=128 size=0 name=x\r\n=yend size=0\r\n.\r\n",
     ]
     .concat();
-    check_identity(vec![empty], b"", 0, 5).await;
+    check_identity(vec![empty], b"", Expect::at(0), Expect::at(5)).await;
+}
+
+/// The first article of a two-part post, `768` bytes at offset 0.
+const FIRST: usize = 768;
+
+#[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // False positive: the client is used to the end.
+async fn a_copy_posted_elsewhere_fails_over_to_the_one_that_fits() {
+    let data: Vec<u8> = (0..FIRST * 2)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let right = placed("x@test", 1, 2, data.len(), 0, &data[..FIRST]);
+    // Another post's article under the same id: another offset with the same length,
+    // and the right offset and part with another length, count and file size.
+    let others = [
+        placed("x@test", 2, 2, data.len(), FIRST, &data[FIRST..]),
+        placed("x@test", 1, 3, 2000, 0, &data[..700]),
+    ];
+    for other in others {
+        let wrong = LoopbackServer::start([other]).await.unwrap();
+        let full = LoopbackServer::start([right.clone()]).await.unwrap();
+        let downloads = Downloads::new(16);
+        let client = Client::new([
+            provider(wrong.addr().port(), 0, None, &downloads),
+            provider(full.addr().port(), 1, None, &downloads),
+        ]);
+        let expect = Some(Expect::exact(0, u32::try_from(FIRST).unwrap()));
+        let body = client
+            .body_with("x@test", Workload::Stream, None, None, expect)
+            .await
+            .unwrap();
+        assert_eq!(&*body.data, &data[..FIRST]);
+        let rescues = client.rescues();
+        assert_eq!(rescues.len(), 1, "the second provider rescued it");
+    }
+}
+
+#[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // False positive: the client is used to the end.
+async fn no_fitting_copy_reports_where_providers_posted_it() {
+    let data = vec![7u8; 700];
+    let other = placed("x@test", 1, 3, 2000, 0, &data);
+    let a = LoopbackServer::start([other.clone()]).await.unwrap();
+    let b = LoopbackServer::start([other]).await.unwrap();
+    let missing = LoopbackServer::start(Vec::<Article>::new()).await.unwrap();
+    let downloads = Downloads::new(16);
+    let client = Client::new([
+        provider(a.addr().port(), 0, Some("one"), &downloads),
+        provider(b.addr().port(), 1, Some("two"), &downloads),
+        provider(missing.addr().port(), 2, Some("three"), &downloads),
+    ]);
+    let expect = Some(Expect::exact(0, 768));
+    let error = client
+        .body_with("x@test", Workload::Stream, None, None, expect)
+        .await
+        .unwrap_err();
+    let Error::Placement(placement) = error else {
+        panic!("a misplaced copy outranks a miss: {error:?}");
+    };
+    assert_eq!(
+        (placement.offset, placement.len, placement.file_size),
+        (0, 700, 2000)
+    );
+    assert_eq!((placement.part, placement.total), (Some(1), Some(3)));
+    assert_eq!((placement.providers, placement.agree), (2, true));
+    // Without an expectation the copy is taken as is.
+    let body = client
+        .body_with("x@test", Workload::Stream, None, None, Some(Expect::at(0)))
+        .await
+        .unwrap();
+    assert_eq!(body.data.len(), 700);
+}
+
+#[tokio::test]
+async fn a_decoded_length_is_checked_only_against_a_layout() {
+    // Announces 8 bytes and decodes 9 with a valid CRC: SABnzbd keeps such an article.
+    let data = b"abcdefghi";
+    let crc = infinidysk_yenc::crc32(0, data);
+    let article = [
+        REPLY,
+        b"=ybegin part=1 total=2 line=128 size=16 name=x\r\n=ypart begin=1 end=8\r\n",
+        &infinidysk_yenc::encode(data, 128),
+        format!("\r\n=yend size=9 part=1 pcrc32={crc:08x}\r\n.\r\n").as_bytes(),
+    ]
+    .concat();
+    let port = raw_body_server(vec![article]).await;
+    let client = Client::new([provider(port, 0, None, &Downloads::new(16))]);
+    let fetch = |expect| client.body_with("a@test", Workload::Stream, None, None, expect);
+
+    assert_eq!(&*fetch(None).await.unwrap().data, data);
+    assert_eq!(&*fetch(Some(Expect::at(0))).await.unwrap().data, data);
+    assert_eq!(
+        &*fetch(Some(Expect::at_least(0, 8))).await.unwrap().data,
+        data
+    );
+    let Err(Error::Placement(placement)) = fetch(Some(Expect::exact(0, 8))).await else {
+        panic!("9 decoded bytes are not the 8 the layout holds");
+    };
+    assert_eq!((placement.len, placement.decoded), (8, Some(9)));
 }
 
 #[tokio::test]

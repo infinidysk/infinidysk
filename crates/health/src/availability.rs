@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::{BlobId, ItemId, blob};
-use infinidysk_nntp::{Error as SourceError, MAX_DECODED_LEN};
+use infinidysk_nntp::{Error as SourceError, Expect, MAX_DECODED_LEN};
 use tokio::sync::{Mutex as AsyncMutex, Semaphore};
 use tokio_util::sync::CancellationToken;
 
@@ -283,7 +283,11 @@ impl Health {
                                         result = Some(probe);
                                         used
                                     } else {
-                                        match direct.client.repaired(&segment.id, begin).await {
+                                        match direct
+                                            .client
+                                            .repaired(&segment.id, begin.map(Expect::at))
+                                            .await
+                                        {
                                             // Playback rejects a placed repair of another length.
                                             Ok(Some(repair))
                                                 if begin.is_some()

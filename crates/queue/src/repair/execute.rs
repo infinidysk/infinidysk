@@ -532,7 +532,8 @@ impl Fetch {
                             ReadError::NotFound
                             | ReadError::Yenc(_)
                             | ReadError::CrcMismatch { .. }
-                            | ReadError::TooLarge,
+                            | ReadError::TooLarge
+                            | ReadError::Placement(_),
                         )) => Ok(None),
                         Err(error) => Err(error),
                     }
@@ -579,7 +580,8 @@ async fn fetch_article(
                 ReadError::NotFound
                 | ReadError::Yenc(_)
                 | ReadError::CrcMismatch { .. }
-                | ReadError::TooLarge,
+                | ReadError::TooLarge
+                | ReadError::Placement(_),
             )) => None,
             Err(error) => return Err(error),
         }

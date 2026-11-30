@@ -4,7 +4,7 @@
 use infinidysk_core::crypt::{BLOCK, Cipher};
 use infinidysk_core::{FileMeta, Par2Proof, Segment, Segments};
 use infinidysk_db::Defect;
-use infinidysk_nntp::Articles;
+use infinidysk_nntp::{Articles, Expect};
 
 /// Bumped whenever a rule changes, so evidence from older rules needs a fresh sighting.
 const CLASSIFIER: u8 = 2;
@@ -286,7 +286,7 @@ async fn fetch(
     begin: u64,
     proof: Option<&Par2Proof>,
 ) -> Result<Vec<u8>, String> {
-    let error = match articles.read(segment, Some(begin), proof).await {
+    let error = match articles.read(segment, Some(Expect::at(begin)), proof).await {
         Ok(data) if data.len() == segment.size as usize => return Ok(data.into()),
         Ok(_) => "decoded size differs from the layout".to_owned(),
         Err(e) => e.to_string(),

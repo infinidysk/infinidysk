@@ -1397,7 +1397,11 @@ async fn durable_files_become_effective_only_after_commit_and_survive_restart() 
     let client = f.client();
     assert_eq!(
         client
-            .hedge("repair@loopback", None, Some(7000))
+            .hedge(
+                "repair@loopback",
+                None,
+                Some(infinidysk_nntp::Expect::at(7000))
+            )
             .await
             .unwrap()
             .data

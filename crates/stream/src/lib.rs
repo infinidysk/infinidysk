@@ -17,7 +17,7 @@ use bytes::Bytes;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Progress, RepairKey, Workload};
+use infinidysk_nntp::{Client, Error, Expect, Progress, RepairKey, Workload};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -1211,10 +1211,10 @@ async fn fetch(
     }
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
-    let (id, begin) = (&segment.message_id, segment.begin);
+    let (id, expect) = (&segment.message_id, segment.begin.map(Expect::at));
     let repaired = match &hole.omitted {
         Some(key) => client.repaired_omitted(key).await,
-        None => client.repaired(id, begin).await,
+        None => client.repaired(id, expect).await,
     };
     // A damaged local repair must not hide a provider's copy. Its error is reported only
     // when no provider has the article, and it skips the gap filler: a repair existed.
@@ -1248,18 +1248,18 @@ async fn fetch(
     } else {
         match source {
             Source::Direct => client
-                .provider_body_with(id, workload, probe, progress.as_ref(), begin)
+                .provider_body_with(id, workload, probe, progress.as_ref(), expect)
                 .await
                 .map(|body| body.data)
                 .map_err(Arc::new),
             Source::Shared(cache) => {
                 cache
-                    .body(client, id, workload, begin, probe, progress)
+                    .body(client, id, workload, expect, probe, progress)
                     .await
             }
-            Source::Hedge(Some(cache)) => cache.hedge(client, id, begin, probe).await,
+            Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, probe).await,
             Source::Hedge(None) => client
-                .provider_hedge(id, probe, begin)
+                .provider_hedge(id, probe, expect)
                 .await
                 .map(|body| body.data)
                 .map_err(Arc::new),
@@ -1269,7 +1269,7 @@ async fn fetch(
         // A wrong-size cache entry must not stand in for a provider's copy of a repair.
         let body = match body {
             Ok(data) if cached && data.len() != size => client
-                .provider_body_with(id, workload, probe, None, begin)
+                .provider_body_with(id, workload, probe, None, expect)
                 .await
                 .map(|body| body.data)
                 .map_err(Arc::new),
@@ -1297,7 +1297,10 @@ async fn fetch(
             if !strict
                 && matches!(
                     *error,
-                    Error::NotFound | Error::CrcMismatch { .. } | Error::Yenc(_)
+                    Error::NotFound
+                        | Error::CrcMismatch { .. }
+                        | Error::Yenc(_)
+                        | Error::Placement(_)
                 ) =>
         {
             let suppressed = hole.gaps.as_ref().map_or(Some(0), |gaps| {
