@@ -343,13 +343,30 @@ struct Partial {
     /// The fetch's [`Progress::wanted`], set once it is among the first
     /// [`STREAMED_FETCHES`] of the window.
     wanted: Arc<AtomicBool>,
+    /// Bytes of `data` the reader has taken.
+    served: usize,
+    /// A new response began after the reader took bytes of an earlier one, so nothing
+    /// more streams: the whole body is awaited and compared with what was served.
+    stopped: bool,
 }
 
 impl Partial {
-    /// Bytes received so far.
+    /// Bytes received so far that may be served.
     fn poll(&mut self, cx: &mut Context<'_>) -> &[u8] {
         while let Poll::Ready(Some((at, chunk))) = self.rx.poll_recv(cx) {
-            // A retry on another provider resends from offset 0; keep only new bytes.
+            // A retry, on this provider or another, resends from offset 0. Its bytes
+            // may differ from the response that failed.
+            if at == 0 && !self.data.is_empty() && !self.stopped {
+                if self.served == 0 {
+                    self.data.clear();
+                } else {
+                    self.stopped = true;
+                    self.data.truncate(self.served);
+                }
+            }
+            if self.stopped {
+                continue;
+            }
             if let Some(new) = self
                 .data
                 .len()
@@ -360,6 +377,11 @@ impl Partial {
             }
         }
         &self.data
+    }
+
+    /// Whether `body`, the whole article, starts with every byte already served.
+    fn served_from(&self, body: &[u8]) -> bool {
+        body.get(..self.served) == self.data.get(..self.served)
     }
 }
 
@@ -408,6 +430,9 @@ pub struct SegmentReader {
     waiting: Option<(usize, Instant)>,
     /// When the last [`Event::Sample`] was recorded.
     sampled: Option<Instant>,
+    /// The head segment whose whole body differs from streamed bytes the reader
+    /// already took; the read fails once and the next is served from the whole body.
+    diverged: Option<usize>,
 }
 
 impl SegmentReader {
@@ -450,6 +475,7 @@ impl SegmentReader {
             gaps: None,
             waiting: None,
             sampled: None,
+            diverged: None,
         }
     }
 
@@ -746,6 +772,8 @@ impl SegmentReader {
                     rx,
                     data: Vec::new(),
                     wanted,
+                    served: 0,
+                    stopped: false,
                 };
                 (Some(progress), Some(partial))
             };
@@ -888,6 +916,8 @@ impl SegmentReader {
                 rx,
                 data: Vec::new(),
                 wanted,
+                served: 0,
+                stopped: false,
             }),
             urgent: None,
             wait,
@@ -925,10 +955,11 @@ impl SegmentReader {
                 cx.waker().wake_by_ref();
                 return Poll::Pending;
             }
-            self.pending.pop_front();
+            let partial = self.pending.pop_front().and_then(|head| head.partial);
             self.drop_hedge();
             self.clear_head();
             let (fetched, took) = result.map_err(io::Error::other)??;
+            self.diverged = diverged(partial.as_ref(), &fetched).then_some(self.head);
             if !fetched.2 {
                 if self.latencies.len() == LATENCY_SAMPLES {
                     self.latencies.pop_front();
@@ -944,9 +975,13 @@ impl SegmentReader {
             match Pin::new(hedge).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled)))) => {
                     self.hedge = None;
+                    let mut partial = None;
                     if let Some(head) = self.pending.pop_front() {
                         head.task.abort();
+                        partial = head.partial;
                     }
+                    self.diverged = diverged(partial.as_ref(), &(data.clone(), None, filled))
+                        .then_some(self.head);
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
@@ -1095,6 +1130,17 @@ impl SegmentReader {
                 self.note(Event::Served { segment });
                 self.current = Some((index, data));
                 self.schedule(index);
+                if self.diverged.take().is_some() {
+                    tracing::warn!(
+                        segment = index,
+                        reason = "a provider's copy differs from bytes already read",
+                        "failing a read that would mix two copies of a segment"
+                    );
+                    return Poll::Ready(Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "segment bytes already read differ from the article",
+                    )));
+                }
                 &self.current.as_ref().expect("held segment set above").1.0
             }
         };
@@ -1107,10 +1153,9 @@ impl SegmentReader {
     }
 
     /// Serves the head segment's bytes already received; `false` when none are new.
-    // ponytail: streamed bytes are served before the article's CRC is checked, so a
-    // corrupt copy that a later provider replaces leaves its prefix served (a fetch the
-    // reader streamed whole still finishes and reports a segment no provider has intact);
-    // buffer the head whole if that shows up in practice.
+    /// Streamed bytes are served before the article's CRC is checked; a copy that fails
+    /// later stops the stream, and the whole body must start with what was served.
+    // ponytail: bytes the kernel cached from a read that later fails stay cached.
     fn read_partial(&mut self, cx: &mut Context<'_>, index: usize, buf: &mut ReadBuf<'_>) -> bool {
         let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
             return false;
@@ -1119,13 +1164,16 @@ impl SegmentReader {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let offset = usize::try_from(self.pos - self.layout.start(index))
             .expect("offset lies within a segment held in memory");
-        let available = data.len().min(size);
+        // The last byte waits for the whole article, so the reader cannot finish a
+        // segment whose copy may still fail and be replaced.
+        let available = data.len().min(size.saturating_sub(1));
         if available <= offset {
             return false;
         }
         let n = buf.remaining().min(available - offset);
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
+        partial.served = partial.served.max(offset + n);
         true
     }
 }
@@ -1152,6 +1200,12 @@ impl Drop for SegmentReader {
     fn drop(&mut self) {
         self.abort_all();
     }
+}
+
+/// Whether the reader took streamed bytes that `fetched` does not start with. Filler
+/// replaces only what is not yet read, so it never diverges.
+fn diverged(partial: Option<&Partial>, fetched: &Fetched) -> bool {
+    !fetched.2 && partial.is_some_and(|partial| !partial.served_from(&fetched.0))
 }
 
 /// Segment index as recorded in traces.

@@ -1266,3 +1266,67 @@ async fn a_damaged_local_repair_falls_back_to_providers_and_reports_only_when_th
         }
     }
 }
+
+/// `wire` with its `pcrc32=` value replaced by `crc`.
+fn with_crc(wire: &[u8], crc: &str) -> Vec<u8> {
+    let key = b"pcrc32=";
+    let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+    [&wire[..at], crc.as_bytes(), &wire[at + 8..]].concat()
+}
+
+#[tokio::test]
+async fn a_retry_never_mixes_its_bytes_with_a_failed_copy_already_read() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let crc = |wire: &[u8]| {
+        let key = b"pcrc32=";
+        let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + key.len();
+        String::from_utf8(wire[at..at + 8].to_vec()).unwrap()
+    };
+    let good = crc(&corpus.articles[0].wire);
+    // Another post's bytes posted the same way, failing the right article's CRC; and the
+    // right bytes with a CRC that fails.
+    let other = Corpus::generate(7, 1, SIZE).articles[0].wire.clone();
+    let wrong = with_crc(&other, &good);
+    let damaged = with_crc(&corpus.articles[0].wire, "0badc0de");
+    for (copy, differs) in [(wrong, true), (damaged, false)] {
+        let mut first = corpus.articles.clone();
+        first[0].wire = copy;
+        // A second per article, so the reader takes streamed bytes before the CRC fails.
+        let slow = Impairment {
+            bandwidth: Some(SIZE as u64),
+            ..Impairment::default()
+        };
+        let a = LoopbackServer::start_impaired(first, slow).await.unwrap();
+        let b = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let (client, layout) = setup_on(&corpus, &[&a, &b]);
+        let mut reader = SegmentReader::new(client, layout, 1);
+        let mut head = vec![0; 1024];
+        let n = reader.read(&mut head).await.unwrap();
+        assert!(n > 0, "streamed bytes are read before the article ends");
+        let mut rest = Vec::new();
+        if differs {
+            // The bytes already read are the failed copy's; the read says so before any
+            // byte of the second copy follows them.
+            let error = reader.read_to_end(&mut rest).await.unwrap_err();
+            assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+            let taken = n + rest.len();
+            assert!(
+                taken < SIZE,
+                "the end of the segment waited for the whole copy"
+            );
+            let mut tail = Vec::new();
+            reader.read_to_end(&mut tail).await.unwrap();
+            assert_eq!(
+                tail,
+                corpus.data[taken..],
+                "the next read serves the whole copy"
+            );
+        } else {
+            reader.read_to_end(&mut rest).await.unwrap();
+            assert_eq!([&head[..n], &rest[..]].concat(), corpus.data);
+        }
+    }
+}
