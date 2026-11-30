@@ -18,7 +18,9 @@ pub const COMMIT: Option<&str> = match option_env!("INFINIDYSK_COMMIT") {
 };
 const CHECK_EVERY: Duration = Duration::from_hours(1);
 const REGISTRY: &str = "https://ghcr.io";
-const IMAGE: &str = "infinidysk/infinidysk-next";
+/// 2.x pre-releases are published to `infinidysk-next`. 2.0 moves to the main image, which
+/// also holds the 1.x tags, so a pre-release build must read both to find it.
+const IMAGES: [&str; 2] = ["infinidysk/infinidysk-next", "infinidysk/infinidysk"];
 /// Bounds a registry that keeps answering with a next page; 1000 tags each.
 const MAX_PAGES: usize = 100;
 /// The release workflow publishes this page before it pushes the image tag.
@@ -96,17 +98,25 @@ async fn check(
     commit: &str,
     current: &Version,
 ) -> reqwest::Result<Option<Update>> {
+    let mut tags = Vec::new();
+    for image in IMAGES {
+        tags.extend(image_tags(http, image).await?);
+    }
+    Ok(update(commit, current, &tags))
+}
+
+async fn image_tags(http: &reqwest::Client, image: &str) -> reqwest::Result<Vec<String>> {
     // The package is public, so an anonymous pull token lists its tags.
     let Token { token } = http
         .get(format!("{REGISTRY}/token"))
-        .query(&[("scope", format!("repository:{IMAGE}:pull"))])
+        .query(&[("scope", format!("repository:{image}:pull"))])
         .send()
         .await?
         .error_for_status()?
         .json()
         .await?;
     let mut tags = Vec::new();
-    let mut next = Some(format!("{REGISTRY}/v2/{IMAGE}/tags/list?n=1000"));
+    let mut next = Some(format!("{REGISTRY}/v2/{image}/tags/list?n=1000"));
     for _ in 0..MAX_PAGES {
         let Some(url) = next.take() else { break };
         let response = http
@@ -118,7 +128,7 @@ async fn check(
         next = next_page(response.headers());
         tags.extend(response.json::<Tags>().await?.tags.unwrap_or_default());
     }
-    Ok(update(commit, current, &tags))
+    Ok(tags)
 }
 
 /// The `rel="next"` page of a registry `Link` header; only ever on the registry, which gets the token.
@@ -137,8 +147,9 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
     path.starts_with('/').then(|| format!("{REGISTRY}{path}"))
 }
 
-/// The newest release tag past `current`, only for a build the registry published as `sha-<commit>`.
-/// A stable build is not offered prereleases. Comparing versions is enough because the release
+/// The newest release tag past `current` in the tags of every image, only for a build the registry
+/// published as `sha-<commit>`. A stable build is not offered prereleases. The 1.x tags of the main
+/// image are all older than any 2.x build, so they are never offered. Comparing versions is enough because the release
 /// workflow only pushes an image together with a new version tag; `edge` never moves on its own.
 /// The nightly workflow pushes no `sha-<commit>` tag, so a nightly build never checks.
 fn update(commit: &str, current: &Version, tags: &[String]) -> Option<Update> {
@@ -195,6 +206,43 @@ mod tests {
             newest("2.0.0-alpha.3", &tags).as_deref(),
             Some("v2.1.0-alpha.1")
         );
+    }
+
+    #[test]
+    fn a_beta_is_offered_the_release_candidate_and_a_candidate_the_release() {
+        let tags = [
+            "sha-cbc5d44f01df",
+            "v2.0.0-beta.11",
+            "v2.0.0-beta.12",
+            "v2.0.0-rc.1",
+        ];
+        assert_eq!(
+            newest("2.0.0-beta.12", &tags).as_deref(),
+            Some("v2.0.0-rc.1")
+        );
+        assert_eq!(newest("2.0.0-rc.1", &tags), None);
+        let tags = ["sha-cbc5d44f01df", "v2.0.0-rc.1", "v2.0.0-rc.2", "v2.0.0"];
+        assert_eq!(newest("2.0.0-beta.12", &tags).as_deref(), Some("v2.0.0"));
+        assert_eq!(newest("2.0.0-rc.1", &tags).as_deref(), Some("v2.0.0"));
+        assert_eq!(newest("2.0.0", &tags), None);
+    }
+
+    #[test]
+    fn finds_the_release_among_the_1x_tags_of_the_main_image() {
+        let tags = [
+            "sha-cbc5d44f01df",
+            "v2.0.0-rc.1",
+            "latest",
+            "lts",
+            "rc",
+            "v1",
+            "v1.7",
+            "v1.7.2",
+            "v1.7.3-rc.1",
+        ];
+        assert_eq!(newest("2.0.0-rc.1", &tags), None);
+        let tags = [&tags[..], &["v2.0.0"][..]].concat();
+        assert_eq!(newest("2.0.0-rc.1", &tags).as_deref(), Some("v2.0.0"));
     }
 
     #[test]
