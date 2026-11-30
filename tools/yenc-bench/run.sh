@@ -45,6 +45,14 @@ echo >&2
 echo '```'
 echo "infinidysk yEnc benchmark, commit ${YENC_BENCH_COMMIT:-unknown}"
 echo "CPU:${model:- unknown} | $(uname -m) | ${ids:+family/model/stepping ${ids%/} | }${part:+implementer/part $part | }$(nproc) threads | yEnc tier: $tier"
+# What can explain a speed that changes between runs: another thread on the same core,
+# huge pages that only some buffers get, and other work on the machine.
+host() {
+  smt=$(cat /sys/devices/system/cpu/smt/active 2>/dev/null)
+  thp=$(sed -n 's/.*\[\(.*\)\].*/\1/p' /sys/kernel/mm/transparent_hugepage/enabled 2>/dev/null)
+  echo "Host: SMT ${smt:-unknown} | huge pages ${thp:-unknown} | load $(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null)"
+}
+host
 status=0
 for run in 1 2; do
   echo
@@ -75,6 +83,8 @@ if [ "$(uname -m)" = x86_64 ]; then
   echo "Probe 2: binary at a fixed address"
   paired-static --probe || true
 fi
+echo
+host
 echo '```'
 if [ "$status" = 1 ]; then
   echo >&2
