@@ -390,32 +390,55 @@ fn levels(mut speeds: Vec<f64>) -> String {
 
 /// Times each kernel that this CPU supports in `PROBES` new processes. A kernel that has
 /// two speeds between processes shows two levels in its row.
+///
+/// Each process is pinned to one of the first four CPUs in turn, with `taskset`. The last
+/// column lists the article speeds by CPU: a level that belongs to a CPU shows there.
 fn probe() {
+    use std::process::Command;
     let exe = std::env::current_exe().expect("the path of this benchmark");
+    let cpus = std::thread::available_parallelism()
+        .map_or(1, usize::from)
+        .min(4);
     println!(
         "Rust only, {PROBES} new processes per kernel. MB/s as: lowest to highest (processes)."
     );
     println!();
     println!(
         "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
-         escape rate | every byte escaped |"
+         escape rate | every byte escaped | article, by CPU |"
     );
-    println!("|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|");
     for kernel in rust::kernels() {
         let mut columns: [Vec<f64>; 3] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
-        for _ in 0..PROBES {
-            let output = std::process::Command::new(&exe)
+        let mut by_cpu = vec![Vec::new(); cpus];
+        let mut pinned = true;
+        for process in 0..PROBES {
+            let cpu = process % cpus;
+            let on_cpu = Command::new("taskset")
+                .args(["-c", &cpu.to_string()])
+                .arg(&exe)
                 .arg("--probe-one")
                 .env("YENC_KERNEL", kernel)
-                .output()
-                .expect("the benchmark starts itself");
+                .output();
+            let output = match on_cpu {
+                Ok(output) if output.status.success() => output,
+                // No `taskset`, or the container may not use that CPU.
+                _ => {
+                    pinned = false;
+                    Command::new(&exe)
+                        .arg("--probe-one")
+                        .env("YENC_KERNEL", kernel)
+                        .output()
+                        .expect("the benchmark starts itself")
+                }
+            };
             let speeds: Vec<f64> = String::from_utf8_lossy(&output.stdout)
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
             let [first, shifted, far, again, twice, escaped] = speeds[..] else {
-                println!("| {kernel} | a probe process failed | | | |");
+                println!("| {kernel} | a probe process failed | | | | |");
                 continue;
             };
             let same = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
@@ -424,12 +447,24 @@ fn probe() {
             } else if !same(first, shifted) || !same(first, far) {
                 with_offset += 1;
             }
+            by_cpu[cpu].push(format!("{first:.0}"));
             columns[0].push(first);
             columns[1].push(twice);
             columns[2].push(escaped);
         }
         let [article, twice, escaped] = columns.map(levels);
-        println!("| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} |");
+        let by_cpu = if pinned {
+            let cpus = by_cpu.iter().enumerate();
+            let cpus: Vec<String> = cpus
+                .map(|(cpu, speeds)| format!("{cpu}: {}", speeds.join(" ")))
+                .collect();
+            cpus.join("; ")
+        } else {
+            "not pinned".to_owned()
+        };
+        println!(
+            "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {by_cpu} |"
+        );
     }
 }
 
