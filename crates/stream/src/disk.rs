@@ -12,6 +12,7 @@ use bytes::Bytes;
 use infinidysk_core::trace::{Probe, Step};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 const MAGIC: &[u8; 4] = b"IDSC";
 /// Version 2 added where the article is posted, under the CRC. Files of version 1 are
@@ -225,36 +226,40 @@ impl Disk {
         if self.lock().entries.contains_key(&key(message_id)) {
             return;
         }
-        self.queue(message_id, posted, data, false);
+        if self.queue(message_id, posted, data, false).is_err() {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+        }
     }
 
     /// [`offer`](Self::offer) in place of the article's file, which held another copy.
     ///
     /// The single writer orders it with offers for the same article: an offer queued
     /// before it is overwritten, and one queued after it finds the file and is dropped.
-    pub(crate) async fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
-        if self.queue(message_id, posted, data, true) {
-            return;
+    /// When the writer is behind, the replacement waits for room instead of being
+    /// dropped. Removing the file here instead would race the writer.
+    pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
+        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true) {
+            let writes = self.writes.clone();
+            // ponytail: one task per replacement while the writer is behind; replacements
+            // follow a passed-over copy, so they are rare.
+            tokio::spawn(async move { writes.send(write).await.ok() });
         }
-        // The writer is behind: drop the other copy rather than keep it.
-        let key = key(message_id);
-        self.lock().remove(key);
-        let _ = tokio::fs::remove_file(self.path(key)).await;
     }
 
-    /// Whether the writer took the write.
-    fn queue(&self, message_id: &str, posted: Posted, data: Bytes, replace: bool) -> bool {
+    fn queue(
+        &self,
+        message_id: &str,
+        posted: Posted,
+        data: Bytes,
+        replace: bool,
+    ) -> Result<(), TrySendError<Write>> {
         let write = Write {
             message_id: message_id.into(),
             posted,
             data,
             replace,
         };
-        let queued = self.writes.try_send(write).is_ok();
-        if !queued {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-        }
-        queued
+        self.writes.try_send(write)
     }
 
     /// The article's body and where it is posted.
@@ -602,14 +607,12 @@ mod tests {
                 false
             }
         };
-        disk.replace("a@b", posted(0, 5), Bytes::from_static(b"right"))
-            .await;
+        disk.replace("a@b", posted(0, 5), Bytes::from_static(b"right"));
         assert!(written("a@b").await);
 
         // An offer queued before a replacement is overwritten; one after it is dropped.
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
-        disk.replace("c@d", posted(0, 5), Bytes::from_static(b"right"))
-            .await;
+        disk.replace("c@d", posted(0, 5), Bytes::from_static(b"right"));
         disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
         assert!(written("c@d").await);
         tokio::time::sleep(Duration::from_millis(50)).await;

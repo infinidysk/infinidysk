@@ -277,11 +277,10 @@ impl Cache {
 
     /// Keeps a body a provider served. One that fit the caller's layout replaces what
     /// is held, on disk too when the caller found that copy there and passed it over.
-    async fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
+    fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
         if let Some(disk) = self.disk() {
             if checked && replace_disk {
-                disk.replace(message_id, entry.posted, entry.data.clone())
-                    .await;
+                disk.replace(message_id, entry.posted, entry.data.clone());
             } else {
                 disk.offer(message_id, entry.posted, entry.data.clone());
             }
@@ -396,8 +395,10 @@ impl Cache {
                     .await;
                 fetched.map(|entry| entry.data)
             }
-            // A fetch with this same expectation already found no copy that fits.
-            Err(error) if matches!(*error, Error::Placement(_)) && theirs != expect => {
+            // A fetch with another expectation may have rejected a copy that fits this
+            // one, as misplaced or behind a provider that failed after it. Only a miss
+            // everywhere holds for every expectation.
+            Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
                 let fetched = self
                     .direct(
                         client,
@@ -459,8 +460,7 @@ impl Cache {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let body = request.await.map_err(Arc::new)?;
         let entry = Entry::new(&body);
-        self.keep(message_id, &entry, expect.is_some(), replace_disk)
-            .await;
+        self.keep(message_id, &entry, expect.is_some(), replace_disk);
         Ok(entry)
     }
 
@@ -526,7 +526,8 @@ impl Cache {
             {
                 let entry = Entry { data, posted };
                 if entry.fits(expect) {
-                    cache.remember(&landing.key, entry.clone(), true);
+                    // Only a checked hit replaces what a concurrent fetch kept meanwhile.
+                    cache.remember(&landing.key, entry.clone(), expect.is_some());
                     return Ok((entry, true));
                 }
                 cache.bypass(&landing.key, &entry, expect, Tier::Disk);

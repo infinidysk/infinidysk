@@ -507,3 +507,42 @@ async fn a_repair_that_misses_an_untrusted_guess_plays_when_no_provider_has_the_
     );
     assert_eq!(&bytes[1000..], &data[1000..]);
 }
+
+#[tokio::test]
+async fn a_reader_with_another_expectation_is_not_failed_by_a_shared_fetch() {
+    let (data, articles) = file(1);
+    let a = LoopbackServer::start(articles).await.unwrap();
+    let b = LoopbackServer::start([]).await.unwrap();
+    let client = client(&[&a, &b]);
+    // The second provider cannot be asked, so a misplaced copy reads as unavailable.
+    b.refuse().await;
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let at = |offset| {
+        Arc::new(Layout::new(vec![Segment {
+            message_id: id(0),
+            size: SIZE as u64,
+            expect: Some(Expect::exact(offset, 1000)),
+            trusted: true,
+        }]))
+    };
+    let read = |layout: Arc<Layout>| {
+        let (client, cache) = (Arc::clone(&client), Arc::clone(&cache));
+        tokio::spawn(async move {
+            let mut reader = SegmentReader::new(client, layout, 1).with_cache(cache);
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.map(|_| bytes)
+        })
+    };
+    let (arrived, release) = a.hold_article(&id(0));
+    let elsewhere = read(at(SIZE as u64));
+    arrived.await.unwrap();
+    let here = read(at(0));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+    assert!(elsewhere.await.unwrap().is_err(), "no copy fits the first");
+    assert_eq!(
+        here.await.unwrap().unwrap(),
+        data,
+        "the copy the first passed over fits the second"
+    );
+}
