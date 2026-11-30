@@ -319,7 +319,7 @@ const OFFSETS: [usize; 4] = [0, 16, 2048, 0];
 /// Two speeds are the same level when they differ by less than this part.
 const SAME_LEVEL: f64 = 0.07;
 /// What one probe process does before each timing with fixed buffers, after the first.
-const STEPS: [&str; 7] = [
+const STEPS: [&str; 9] = [
     "nothing",
     "new output pages",
     "new input pages",
@@ -327,7 +327,11 @@ const STEPS: [&str; 7] = [
     "sleep",
     "fork (child)",
     "fork (parent)",
+    "huge pages",
+    "huge pages, input moved by 2048",
 ];
+/// The size of a huge page on `x86_64`.
+const HUGE: usize = 2 << 20;
 
 /// The median of three timings after one that is not counted.
 fn median_speed(mut timing: impl FnMut() -> f64) -> f64 {
@@ -440,6 +444,58 @@ fn forked_speed(mut timing: impl FnMut() -> f64) -> f64 {
     }
 }
 
+/// The Rust decoder alone on one article, in MB/s, with the input and the output each at
+/// the start of a huge page, and the megabytes of huge pages that this process then has.
+/// `shift` moves the input that far into its huge page.
+///
+/// The kernel gives a huge page only when it has one free, so the caller must read the
+/// second number: below 4, one of the two buffers is on small pages.
+fn huge_speed(wire: &[u8], shift: usize) -> (f64, usize) {
+    const MADV_HUGEPAGE: c_int = 14;
+    // Untouched zero pages, three huge pages long: one whole huge page is inside.
+    let mut input = vec![0u8; 3 * HUGE];
+    let start = input.as_ptr().align_offset(HUGE);
+    // SAFETY: the 2 MiB after `start` are inside `input`. The advice changes no content.
+    unsafe { madvise(input.as_mut_ptr().add(start).cast(), HUGE, MADV_HUGEPAGE) };
+    let input = &mut input[start + shift..start + shift + wire.len()];
+    input.copy_from_slice(wire);
+    let mut out = Vec::<u8>::with_capacity(3 * HUGE);
+    let keep = out.as_ptr().align_offset(HUGE);
+    out.resize(keep, 0);
+    // SAFETY: the 2 MiB after `keep` are inside the capacity of `out` and not yet in use.
+    unsafe { madvise(out.as_mut_ptr().add(keep).cast(), HUGE, MADV_HUGEPAGE) };
+    let megabytes = f64::from(u32::try_from(ARTICLE * PROBE_TIMING).expect("below 4 GB")) / 1e6;
+    let speed = median_speed(|| {
+        let started = Instant::now();
+        for _ in 0..PROBE_TIMING {
+            // As `body`, but the output starts at `keep`.
+            out.truncate(keep);
+            let mut state = DecoderState::default();
+            let (mut from, mut to) = (0, (128 * 1024).min(input.len()));
+            while from < to {
+                let (used, end) =
+                    rust::decode_incremental(black_box(&input[from..to]), &mut out, &mut state);
+                from += used;
+                if end != DecodeEnd::None {
+                    break;
+                }
+                if from == to {
+                    to = input.len().min(to + 128 * 1024);
+                }
+            }
+        }
+        black_box(&out);
+        megabytes / started.elapsed().as_secs_f64()
+    });
+    assert!(out.len() == keep + ARTICLE, "probe: wrong output length");
+    let rollup = std::fs::read_to_string("/proc/self/smaps_rollup").unwrap_or_default();
+    let huge = rollup
+        .lines()
+        .find_map(|line| line.strip_prefix("AnonHugePages:"))
+        .and_then(|rest| rest.split_whitespace().next()?.parse::<usize>().ok());
+    (speed, huge.unwrap_or(0) / 1024)
+}
+
 /// One probe process. Prints its speeds on one line.
 ///
 /// First the six of the earlier probes, each with new buffers: the article at each of
@@ -498,6 +554,12 @@ fn probe_one() {
     speeds.push(forked_speed(|| fixed_speed(&input, &mut out)));
     // "fork (parent)"
     speeds.push(fixed_speed(&input, &mut out));
+    // "huge pages", then "huge pages, input moved by 2048", then the megabytes of huge
+    // pages that this process had during the first of the two.
+    let (speed, megabytes) = huge_speed(wire, 0);
+    speeds.push(speed);
+    speeds.push(huge_speed(wire, 2048).0);
+    speeds.push(f64::from(u32::try_from(megabytes).expect("below 4 GB")));
     let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
     println!("{}", speeds.join(" "));
 }
@@ -579,6 +641,7 @@ fn probe() {
         let (mut with_offset, mut in_time) = (0, 0);
         let mut changed = [0; STEPS.len()];
         let mut fork_failed = false;
+        let mut huge_processes = 0;
         // The first fixed-buffer speed of each process, by CPU.
         let mut by_cpu = vec![Vec::new(); cpus];
         for process in 0..PROBES {
@@ -617,6 +680,9 @@ fn probe() {
                     sleep,
                     child,
                     parent,
+                    huge,
+                    huge_moved,
+                    huge_megabytes,
                 ],
             ) = (output.status.success(), &speeds[..])
             else {
@@ -651,9 +717,15 @@ fn probe() {
                 (faults, sleep),
                 (sleep, child),
                 (sleep, parent),
+                (parent, huge),
+                (huge, huge_moved),
             ];
-            for (count, (before, after)) in changed.iter_mut().zip(steps) {
-                *count += usize::from(after > 0.0 && !same_level(before, after));
+            // Two buffers on huge pages are 4 MB. With less, the last two steps say nothing.
+            let on_huge_pages = huge_megabytes >= 4.0;
+            huge_processes += usize::from(on_huge_pages);
+            for (step, (count, (before, after))) in changed.iter_mut().zip(steps).enumerate() {
+                let counts = step < 7 || on_huge_pages;
+                *count += usize::from(counts && after > 0.0 && !same_level(before, after));
             }
             by_cpu[cpu].push(base);
             columns[0].push(first);
@@ -676,6 +748,10 @@ fn probe() {
         if fork_failed {
             changed[5] = "no fork".to_owned();
         }
+        // The last two steps count only the processes that got huge pages.
+        for step in &mut changed[7..] {
+            *step = format!("{step} of {huge_processes}");
+        }
         println!(
             "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {fixed} \
              | {two_levels} | {} |",
@@ -686,7 +762,9 @@ fn probe() {
     println!(
         "Raw probe timings, MB/s. Each line is one process: kernel, CPU, the article with the \
          input at offset 0, 16, 2048 and 0, twice the escape rate, every byte escaped, then \
-         fixed buffers: first, and after each step in the order above."
+         fixed buffers: first, and after each step in the order above; last, the megabytes of \
+         huge pages that the process had in the two huge-page steps (below 4: not on huge \
+         pages)."
     );
     println!();
     for line in raw {
