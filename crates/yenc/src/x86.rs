@@ -50,6 +50,21 @@ pub(crate) static AVX: Kernel = Kernel {
     table: true,
 };
 
+/// Benchmark branch only: [`AVX`] with `compact_block_popcnt`. On an Ivy Bridge Xeon the
+/// SSSE3 kernel with `popcnt` ran the article rows 17% faster than [`AVX`].
+pub(crate) static AVX_POPCNT: Kernel = Kernel {
+    blocks: blocks_avx_popcnt,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX`] with `compact_block_loads_first`.
+pub(crate) static AVX_PRE: Kernel = Kernel {
+    blocks: blocks_avx_pre,
+    tail,
+    table: true,
+};
+
 pub(crate) static SSE2: Kernel = Kernel {
     blocks: blocks_sse2,
     tail: tail_sse2,
@@ -639,6 +654,22 @@ ssse3_kernel!(
     blocks_avx_general,
     dense_avx,
     compact_block,
+    false
+);
+ssse3_kernel!(
+    "avx,ssse3,popcnt",
+    blocks_avx_popcnt,
+    blocks_avx_popcnt_general,
+    dense_avx_popcnt,
+    compact_block_popcnt::<false>,
+    false
+);
+ssse3_kernel!(
+    "avx,ssse3,popcnt",
+    blocks_avx_pre,
+    blocks_avx_pre_general,
+    dense_avx_pre,
+    compact_block_loads_first,
     false
 );
 

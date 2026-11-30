@@ -42,7 +42,7 @@ fi
 if [ "${1:-}" = perf ]; then
   echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2
 else
-  echo 'The benchmark runs up to eleven times, then a probe, and takes 4 to 40 minutes. Please keep the machine quiet.' >&2
+  echo 'The benchmark runs up to sixteen times, then a probe, and takes 5 to 50 minutes. Please keep the machine quiet.' >&2
 fi
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
@@ -195,7 +195,7 @@ done
 # levels between processes, so one run cannot judge it: a candidate for the product
 # (`*-pre`) runs three times.
 isa() {
-  case "$1" in avx2*) echo 403 ;; avx) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
+  case "$1" in avx2*) echo 403 ;; avx*) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
 }
 kernels=$(paired --kernels) || kernels=
 if [ -z "$kernels" ]; then

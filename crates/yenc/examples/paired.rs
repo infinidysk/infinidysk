@@ -316,6 +316,10 @@ const PROBE_TIMING: usize = 160;
 /// input half a page away from the output. The last timing repeats the first: when those
 /// two differ, the speed changed in time, not with the offset.
 const OFFSETS: [usize; 4] = [0, 16, 2048, 0];
+/// More input offsets, timed last in each probe process and printed in the raw line only.
+/// A Celeron J4125 decoded 8% faster with the input at offset 16 than at offset 0, in every
+/// process. These show which positions in a 64-byte cache line are slow.
+const MORE_OFFSETS: [usize; 5] = [1, 8, 24, 32, 48];
 /// Two speeds are the same level when they differ by less than this part.
 const SAME_LEVEL: f64 = 0.07;
 /// What one probe process does before each timing with fixed buffers, after the first.
@@ -618,6 +622,11 @@ fn probe_one() {
     speeds.push(speed);
     speeds.push(huge_speed(wire, 2048, true).0);
     speeds.push(f64::from(u32::try_from(megabytes).expect("below 4 GB")));
+    speeds.extend(
+        MORE_OFFSETS
+            .iter()
+            .map(|&offset| probe_speed(&article, offset)),
+    );
     let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
     println!("{}", speeds.join(" "));
 }
@@ -721,7 +730,8 @@ fn probe() {
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
-            let expected = OFFSETS.len() + 2 + 1 + STEPS.len() + 1;
+            let before_offsets = OFFSETS.len() + 2 + 1 + STEPS.len() + 1;
+            let expected = before_offsets + MORE_OFFSETS.len();
             if !output.status.success() || speeds.len() != expected {
                 failures += 1;
                 raw.push(format!(
@@ -737,7 +747,7 @@ fn probe() {
             // The first timing with fixed buffers, then the timing after each step.
             let fixed = &speeds[6..=6 + STEPS.len()];
             let base = fixed[0];
-            let huge_megabytes = speeds[expected - 1];
+            let huge_megabytes = speeds[before_offsets - 1];
             let cpu_name = if pinned {
                 cpu.to_string()
             } else {
@@ -794,8 +804,8 @@ fn probe() {
         "Raw probe timings, MB/s. Each line is one process: kernel, CPU, the article with the \
          input at offset 0, 16, 2048 and 0, twice the escape rate, every byte escaped, then \
          fixed buffers: first, and after each step in the order above; last, the megabytes of \
-         huge pages that the process had in the two huge-page steps (below 4: not on huge \
-         pages)."
+         huge pages that the process had in the huge-page steps (below 4: not on huge \
+         pages); last, the article again with the input at offset {MORE_OFFSETS:?}."
     );
     println!();
     for line in raw {

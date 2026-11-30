@@ -76,6 +76,17 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
+            // Benchmark branch only: the AVX kernel with the two `popcnt` compactions.
+            (
+                "avx-popcnt",
+                has!("avx") && has!("ssse3") && has!("popcnt"),
+                &crate::x86::AVX_POPCNT,
+            ),
+            (
+                "avx-pre",
+                has!("avx") && has!("ssse3") && has!("popcnt"),
+                &crate::x86::AVX_PRE,
+            ),
             // Benchmark branch only: the AVX2 kernel as it was without its two jumps.
             (
                 "avx2-nojmp",
