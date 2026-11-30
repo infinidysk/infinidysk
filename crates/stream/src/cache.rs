@@ -14,16 +14,16 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Client, Error, Expect, Progress, Workload};
+use infinidysk_nntp::{Body, Client, Error, Expect, Progress, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats};
+use crate::disk::{Disk, DiskStats, Posted};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
-type Body = Result<Bytes, Arc<Error>>;
+type Served = Result<Bytes, Arc<Error>>;
 type Fetched = Result<Entry, Arc<Error>>;
 /// A body, and whether it came from the disk tier.
 type Landed = Result<(Entry, bool), Arc<Error>>;
@@ -33,13 +33,27 @@ type Flight = Shared<BoxFuture<'static, Landed>>;
 #[derive(Clone, Debug)]
 struct Entry {
     data: Bytes,
-    offset: u64,
+    posted: Posted,
 }
 
 impl Entry {
-    /// Whether a reader expecting `expect` may take this body.
+    fn new(body: &Body) -> Self {
+        Self {
+            data: body.data.clone(),
+            posted: Posted {
+                offset: body.offset,
+                announced: body.announced,
+            },
+        }
+    }
+
+    /// Whether a reader expecting `expect` may take this body: as a provider read
+    /// judges it, by the length its headers announce and the length it decoded.
     fn fits(&self, expect: Option<Expect>) -> bool {
-        expect.is_none_or(|expect| expect.admits(self.offset, self.data.len() as u64))
+        let Posted { offset, announced } = self.posted;
+        expect.is_none_or(|expect| {
+            expect.admits(offset, announced) && expect.admits(offset, self.data.len() as u64)
+        })
     }
 }
 
@@ -232,12 +246,12 @@ impl Cache {
             .clone()
     }
 
-    /// Keeps a decoded body posted at `offset` for later readers, unless one is held: a
-    /// body no layout checked never replaces one.
-    pub fn insert(&self, message_id: &str, offset: u64, data: Bytes) {
-        let entry = Entry { data, offset };
+    /// Keeps a decoded body for later readers, unless one is held: a body no layout
+    /// checked never replaces one.
+    pub fn insert(&self, message_id: &str, body: &Body) {
+        let entry = Entry::new(body);
         if let Some(disk) = self.disk() {
-            disk.offer(message_id, entry.offset, entry.data.clone());
+            disk.offer(message_id, entry.posted, entry.data.clone());
         }
         self.remember(message_id, entry, false);
     }
@@ -259,10 +273,10 @@ impl Cache {
     async fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
         if let Some(disk) = self.disk() {
             if checked && replace_disk {
-                disk.replace(message_id, entry.offset, entry.data.clone())
+                disk.replace(message_id, entry.posted, entry.data.clone())
                     .await;
             } else {
-                disk.offer(message_id, entry.offset, entry.data.clone());
+                disk.offer(message_id, entry.posted, entry.data.clone());
             }
         }
         self.remember(message_id, entry.clone(), checked);
@@ -274,7 +288,8 @@ impl Cache {
         tracing::debug!(
             message_id,
             ?tier,
-            offset = entry.offset,
+            offset = entry.posted.offset,
+            announced = entry.posted.announced,
             len = entry.data.len(),
             ?expect,
             "passing over a cached copy posted elsewhere"
@@ -325,7 +340,7 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> Body {
+    ) -> Served {
         let cached = self
             .enabled
             .load(Ordering::Relaxed)
@@ -417,7 +432,7 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         probe: Option<&Probe>,
-    ) -> Body {
+    ) -> Served {
         let fetched = self
             .provided(message_id, expect, false, async {
                 client.provider_hedge(message_id, probe, expect).await
@@ -432,14 +447,11 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         replace_disk: bool,
-        request: impl Future<Output = Result<infinidysk_nntp::Body, Error>>,
+        request: impl Future<Output = Result<Body, Error>>,
     ) -> Fetched {
         self.misses.fetch_add(1, Ordering::Relaxed);
         let body = request.await.map_err(Arc::new)?;
-        let entry = Entry {
-            data: body.data,
-            offset: body.offset,
-        };
+        let entry = Entry::new(&body);
         self.keep(message_id, &entry, expect.is_some(), replace_disk)
             .await;
         Ok(entry)
@@ -503,9 +515,9 @@ impl Cache {
         let flight = async move {
             let mut passed_over = false;
             if let Some(disk) = cache.disk()
-                && let Some((data, offset)) = disk.get(&landing.key, probe.as_ref()).await
+                && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
-                let entry = Entry { data, offset };
+                let entry = Entry { data, posted };
                 if entry.fits(expect) {
                     cache.remember(&landing.key, entry.clone(), true);
                     return Ok((entry, true));
@@ -589,7 +601,10 @@ mod tests {
     fn entry(data: &'static [u8]) -> Entry {
         Entry {
             data: Bytes::from_static(data),
-            offset: 0,
+            posted: Posted {
+                offset: 0,
+                announced: data.len() as u64,
+            },
         }
     }
 

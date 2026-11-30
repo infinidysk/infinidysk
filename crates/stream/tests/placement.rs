@@ -245,7 +245,10 @@ async fn a_cached_copy_posted_elsewhere_is_passed_over_and_replaced() {
     let layout = layout(&[1000; 2], false, 0..2000);
     let cache = Arc::new(Cache::new(true, 1 << 20));
     // A wrong article kept before: the second part under the first id.
-    cache.insert(&id(0), SIZE as u64, Bytes::copy_from_slice(&data[SIZE..]));
+    cache.insert(
+        &id(0),
+        &kept(SIZE as u64, Bytes::copy_from_slice(&data[SIZE..])),
+    );
 
     assert_eq!(read_cached(&client, &layout, &cache).await, data);
     assert_eq!(server.body_commands(), 2);
@@ -291,7 +294,10 @@ async fn a_disk_copy_posted_elsewhere_is_replaced_on_disk() {
         }
     };
     items(0).await;
-    cache.insert(&id(0), SIZE as u64, Bytes::copy_from_slice(&data[SIZE..]));
+    cache.insert(
+        &id(0),
+        &kept(SIZE as u64, Bytes::copy_from_slice(&data[SIZE..])),
+    );
     items(1).await;
 
     assert_eq!(read_cached(&client, &layout, &cache).await, data);
@@ -390,4 +396,51 @@ async fn readers_sharing_a_fetch_with_one_expectation_sweep_providers_once() {
         1,
         "one checked sweep reached the second provider"
     );
+}
+
+#[tokio::test]
+async fn a_cached_copy_is_judged_by_its_announced_length_as_a_provider_read_is() {
+    let (data, articles) = file(1);
+    // Announces 900 bytes and decodes 1000 with a valid CRC: kept without a layout, never
+    // the article a layout of 1000 bytes expects.
+    let mut short = placed(&id(0), 1, 1, 1000, 0, &[0xAB; 1000]);
+    let at = short
+        .wire
+        .windows(8)
+        .position(|w| w == b"end=1000")
+        .unwrap();
+    short.wire.splice(at..at + 8, b"end=900".iter().copied());
+    let a = LoopbackServer::start([short]).await.unwrap();
+    let b = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&a, &b]);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let loose = Arc::new(Layout::new(vec![Segment {
+        message_id: id(0),
+        size: 1000,
+        expect: None,
+        trusted: false,
+    }]));
+    assert_eq!(read_cached(&client, &loose, &cache).await, [0xAB; 1000]);
+    assert_eq!(b.body_commands(), 0);
+
+    let checked = layout(&[1000], true, 0..1000);
+    assert_eq!(read_cached(&client, &checked, &cache).await, data);
+    assert_eq!(
+        b.body_commands(),
+        1,
+        "the cached copy was passed over, as a cold read does"
+    );
+    assert_eq!(cache.stats().bypassed, 1);
+}
+
+/// A body to keep in a cache, posted at `offset` and announcing its own length.
+fn kept(offset: u64, data: bytes::Bytes) -> infinidysk_nntp::Body {
+    infinidysk_nntp::Body {
+        announced: data.len() as u64,
+        data,
+        offset,
+        file_size: 0,
+        part: None,
+        total: None,
+    }
 }
