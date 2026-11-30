@@ -104,7 +104,7 @@ impl<S> Conn<S> {
         }
         if !self.expired {
             self.expired = true;
-            tracing::info!(
+            tracing::warn!(
                 peer = %self.peer,
                 timeout_s = self.timeout.as_secs(),
                 reason = "the client stopped reading",
