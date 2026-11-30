@@ -20,10 +20,10 @@ RUN cargo build --release --locked -p infinidysk-yenc --example paired \
     && cp target/release/examples/paired /usr/local/bin/paired
 
 FROM ubuntu:26.04
-# rapidyenc is C++.
+# rapidyenc is C++. `perf` is for the optional mode that counts CPU events.
 RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com#http://azure.archive.ubuntu.com#' /etc/apt/sources.list.d/ubuntu.sources \
     && apt-get update \
-    && apt-get install -y --no-install-recommends libstdc++6 \
+    && apt-get install -y --no-install-recommends libstdc++6 linux-perf \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/paired /usr/local/bin/paired
 COPY tools/yenc-bench/run.sh /usr/local/bin/yenc-bench

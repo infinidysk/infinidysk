@@ -29,9 +29,9 @@ pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     table: true,
 };
 
-/// Benchmark branch only: [`SSSE3_POPCNT`] with [`cluster_switch`] in its dense loop.
-pub(crate) static SSSE3_POPCNT_JMP: Kernel = Kernel {
-    blocks: blocks_ssse3_popcnt_jmp,
+/// Benchmark branch only: [`SSSE3_POPCNT`] with `compact_block_loads_first`.
+pub(crate) static SSSE3_POPCNT_PRE: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_pre,
     tail,
     table: true,
 };
@@ -255,6 +255,36 @@ unsafe fn compact_block_popcnt<const JUMP: bool>(
         }
     }
     dst
+}
+
+/// Benchmark branch only: [`compact_block_popcnt`] with every table load and every output
+/// position of the block before its first store. No load of the block then follows a store
+/// of the block, so the CPU does not have to guess whether such a load reads what a store
+/// just wrote.
+///
+/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact_block_loads_first(
+    dst: *mut u8,
+    lut: Lut,
+    mask: u64,
+    decoded: [__m128i; 4],
+) -> *mut u8 {
+    let bits = [0, 1, 2, 3].map(|lane| ((mask >> (16 * lane)) & 0xffff) as usize);
+    // SAFETY: as in `compact_block`.
+    unsafe {
+        let shuffles = bits.map(|bits| _mm_loadu_si128(lut.add(bits & 0x7fff).cast()));
+        let packed = [0, 1, 2, 3].map(|lane| _mm_shuffle_epi8(decoded[lane], shuffles[lane]));
+        let second = dst.add(16 - bits[0].count_ones() as usize);
+        let third = second.add(16 - bits[1].count_ones() as usize);
+        let fourth = third.add(16 - bits[2].count_ones() as usize);
+        _mm_storeu_si128(dst.cast(), packed[0]);
+        _mm_storeu_si128(second.cast(), packed[1]);
+        _mm_storeu_si128(third.cast(), packed[2]);
+        _mm_storeu_si128(fourth.cast(), packed[3]);
+        fourth.add(16 - bits[3].count_ones() as usize)
+    }
 }
 
 /// Decodes one block from its bit masks: `remove` marks the bytes to delete, `equals` the
@@ -597,11 +627,11 @@ ssse3_kernel!(
 );
 ssse3_kernel!(
     "ssse3,popcnt",
-    blocks_ssse3_popcnt_jmp,
-    blocks_ssse3_popcnt_jmp_general,
-    dense_ssse3_popcnt_jmp,
-    compact_block_popcnt::<true>,
-    true
+    blocks_ssse3_popcnt_pre,
+    blocks_ssse3_popcnt_pre_general,
+    dense_ssse3_popcnt_pre,
+    compact_block_loads_first,
+    false
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",

@@ -89,9 +89,9 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 &crate::x86::SSSE3_POPCNT,
             ),
             (
-                "ssse3-popcnt-jmp",
+                "ssse3-popcnt-pre",
                 has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
-                &crate::x86::SSSE3_POPCNT_JMP,
+                &crate::x86::SSSE3_POPCNT_PRE,
             ),
             // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
             (

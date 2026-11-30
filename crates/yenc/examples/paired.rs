@@ -35,6 +35,7 @@ unsafe extern "C" {
     fn close(fd: c_int) -> c_int;
     fn waitpid(pid: c_int, status: *mut c_int, options: c_int) -> c_int;
     fn _exit(status: c_int) -> !;
+    fn madvise(address: *mut c_void, length: usize, advice: c_int) -> c_int;
 }
 
 const ROUNDS: usize = 7;
@@ -311,19 +312,35 @@ const PROBE_TIMING: usize = 160;
 const OFFSETS: [usize; 4] = [0, 16, 2048, 0];
 /// Two speeds are the same level when they differ by less than this part.
 const SAME_LEVEL: f64 = 0.07;
+/// What one probe process does before each timing with fixed buffers, after the first.
+const STEPS: [&str; 7] = [
+    "nothing",
+    "new output pages",
+    "new input pages",
+    "other page faults",
+    "sleep",
+    "fork (child)",
+    "fork (parent)",
+];
 
-/// The Rust decoder alone on `parts` with 128 KiB reads, in MB/s: the median of three
-/// timings after one that is not counted.
+/// The median of three timings after one that is not counted.
+fn median_speed(mut timing: impl FnMut() -> f64) -> f64 {
+    timing();
+    let mut samples = [timing(), timing(), timing()];
+    samples.sort_by(f64::total_cmp);
+    samples[1]
+}
+
+/// The Rust decoder alone on `parts` with 128 KiB reads, in MB/s. Each article is first
+/// copied into one read buffer. The buffers are new in each call.
 fn probe_speed(parts: &[Part], offset: usize) -> f64 {
-    let stack = 0u8;
-    let mut addresses = Vec::new();
     let decoded = parts.first().map_or(0, |(payload, _)| payload.len());
     let passes = (PROBE_TIMING / parts.len()).max(1);
     let megabytes =
         f64::from(u32::try_from(decoded * parts.len() * passes).expect("below 4 GB")) / 1e6;
     let mut out = Vec::with_capacity(decoded + DECODE_SLACK);
     let mut buffer = Vec::new();
-    let mut timing = || {
+    median_speed(|| {
         let mut seconds = 0.0;
         for _ in 0..passes {
             for (_, wire) in parts {
@@ -340,46 +357,50 @@ fn probe_speed(parts: &[Part], offset: usize) -> f64 {
                 ));
                 black_box(&out);
                 seconds += started.elapsed().as_secs_f64();
-                addresses = vec![buffer.as_ptr() as usize, out.as_ptr() as usize];
             }
         }
         megabytes / seconds
-    };
-    timing();
-    let mut samples = [timing(), timing(), timing()];
-    samples.sort_by(f64::total_cmp);
-    addresses.push(&raw const stack as usize);
-    ADDRESSES
-        .lock()
-        .expect("no panic holds this lock")
-        .push(addresses);
-    samples[1]
+    })
 }
 
-/// The input, output and stack address of each `probe_speed` call, for `YENC_PROBE_ADDRESSES`.
-static ADDRESSES: std::sync::Mutex<Vec<Vec<usize>>> = std::sync::Mutex::new(Vec::new());
-
-/// How deep `deeper` goes for the three stack timings. One step is about 130 bytes.
-const DEPTHS: [usize; 3] = [1, 5, 20];
-/// Children made with `fork` in one probe process.
-const FORKS: usize = 3;
-
-/// The article speed with the stack `depth` frames lower.
-#[inline(never)]
-fn deeper(depth: usize, parts: &[Part]) -> f64 {
-    let pad = black_box([0u8; 104]);
-    let speed = if depth == 0 {
-        probe_speed(parts, 0)
-    } else {
-        deeper(depth - 1, parts)
-    };
-    black_box(&pad);
-    speed
+/// The Rust decoder alone on one article, in MB/s, from `input` into `out`. Nothing is
+/// copied or allocated: every call with the same two buffers uses the same memory.
+fn fixed_speed(input: &[u8], out: &mut Vec<u8>) -> f64 {
+    let megabytes = f64::from(u32::try_from(ARTICLE * PROBE_TIMING).expect("below 4 GB")) / 1e6;
+    median_speed(|| {
+        let started = Instant::now();
+        for _ in 0..PROBE_TIMING {
+            black_box(body(
+                rust::decode_incremental,
+                None,
+                black_box(input),
+                128 * 1024,
+                out,
+            ));
+        }
+        black_box(&*out);
+        megabytes / started.elapsed().as_secs_f64()
+    })
 }
 
-/// The article speed in a child made with `fork`, or 0 when that failed. The child has the
-/// addresses of this process, and its pages for the code, the table and the input.
-fn forked_speed(parts: &[Part]) -> f64 {
+/// Gives the whole pages inside the `len` bytes at `memory` back to the kernel. The next
+/// touch of each gets a new page of zeros at the same address.
+///
+/// SAFETY: the bytes are one allocated block that the caller may overwrite.
+unsafe fn drop_pages(memory: *mut u8, len: usize) {
+    const PAGE: usize = 4096;
+    const MADV_DONTNEED: c_int = 4;
+    let skip = memory.align_offset(PAGE);
+    if let Some(whole) = len.checked_sub(skip).map(|len| len & !(PAGE - 1)) {
+        // SAFETY: the range is inside the block of the caller. The allocator keeps nothing
+        // of its own inside an allocated block.
+        unsafe { madvise(memory.add(skip).cast(), whole, MADV_DONTNEED) };
+    }
+}
+
+/// `timing` in a child made with `fork`, or 0 when that failed. The child has the addresses
+/// of this process and shares each page with it until one of the two writes to the page.
+fn forked_speed(mut timing: impl FnMut() -> f64) -> f64 {
     let mut fds = [0; 2];
     let mut bits = [0u8; 8];
     // SAFETY: this process has one thread, so the child can allocate. `fds` has room for
@@ -390,7 +411,7 @@ fn forked_speed(parts: &[Part]) -> f64 {
         }
         let child = fork();
         if child == 0 {
-            let speed = probe_speed(parts, 0).to_bits().to_ne_bytes();
+            let speed = timing().to_bits().to_ne_bytes();
             write(fds[1], speed.as_ptr().cast(), speed.len());
             _exit(0);
         }
@@ -413,10 +434,13 @@ fn forked_speed(parts: &[Part]) -> f64 {
     }
 }
 
-/// One probe process. Prints its speeds on one line: the article at each of `OFFSETS`,
-/// twice the escape rate, every byte escaped, then the article again in these ways: lower
-/// on the stack (`DEPTHS`), on a new thread, in `FORKS` children made with `fork`, as
-/// before, and with buffers at new addresses.
+/// One probe process. Prints its speeds on one line.
+///
+/// First the six of the earlier probes, each with new buffers: the article at each of
+/// `OFFSETS`, twice the escape rate, every byte escaped.
+///
+/// Then one article with two buffers that stay: once, and once more after each of `STEPS`.
+/// A step that changes the speed level shows what selects the level.
 fn probe_one() {
     let corpus = payload(PROBE_ARTICLES * ARTICLE);
     let mut twice = corpus.clone();
@@ -438,24 +462,33 @@ fn probe_one() {
         .collect();
     speeds.push(probe_speed(&articles(&twice, ARTICLE), 0));
     speeds.push(probe_speed(&articles(&escaped, ARTICLE), 0));
-    speeds.extend(DEPTHS.iter().map(|&depth| deeper(depth, &article)));
-    speeds.push(std::thread::scope(|scope| {
-        let thread = scope.spawn(|| probe_speed(&article, 0));
-        thread.join().expect("the timing does not panic")
-    }));
-    speeds.extend((0..FORKS).map(|_| forked_speed(&article)));
-    speeds.push(probe_speed(&article, 0));
-    // These take the free memory of the earlier timings, so the next buffers are elsewhere.
-    // The first two have the size of the output buffer, the others are above the input.
-    let ballast: Vec<Vec<u8>> = [0, 0, 50_000, 54_096, 58_192]
-        .iter()
-        .map(|more| vec![1u8; ARTICLE + DECODE_SLACK + more])
-        .collect();
-    speeds.push(probe_speed(&article, 0));
-    black_box(&ballast);
-    if std::env::var_os("YENC_PROBE_ADDRESSES").is_some() {
-        eprintln!("{:?}", ADDRESSES.lock().expect("no panic holds this lock"));
-    }
+
+    let wire = &article[0].1;
+    let mut input = wire.clone();
+    let mut out = Vec::with_capacity(ARTICLE + DECODE_SLACK);
+    speeds.push(fixed_speed(&input, &mut out));
+    // "nothing"
+    speeds.push(fixed_speed(&input, &mut out));
+    // "new output pages"
+    // SAFETY: the capacity of `out` is one block, and the next timing writes it again.
+    unsafe { drop_pages(out.as_mut_ptr(), out.capacity()) };
+    speeds.push(fixed_speed(&input, &mut out));
+    // "new input pages"
+    // SAFETY: `input` is one block, and the next line fills it again.
+    unsafe { drop_pages(input.as_mut_ptr(), input.len()) };
+    input.copy_from_slice(wire);
+    speeds.push(fixed_speed(&input, &mut out));
+    // "other page faults": 2048 new pages that the decoder never uses.
+    drop(black_box(vec![1u8; 8 << 20]));
+    speeds.push(fixed_speed(&input, &mut out));
+    // "sleep"
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    speeds.push(fixed_speed(&input, &mut out));
+    // "fork (child)": the child reads the input pages of this process and writes to its
+    // own copies of the output pages.
+    speeds.push(forked_speed(|| fixed_speed(&input, &mut out)));
+    // "fork (parent)"
+    speeds.push(fixed_speed(&input, &mut out));
     let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
     println!("{}", speeds.join(" "));
 }
@@ -484,8 +517,8 @@ fn levels(mut speeds: Vec<f64>) -> String {
 /// Times each kernel that this CPU supports in `PROBES` new processes. A kernel that has
 /// two speeds between processes shows two levels in its row.
 ///
-/// Each process is pinned to one of the first four CPUs in turn, with `taskset`. The last
-/// column lists the article speeds by CPU: a level that belongs to a CPU shows there.
+/// Each process is pinned to one of the first four CPUs in turn, with `taskset`, when the
+/// container may do that.
 fn probe() {
     use std::process::Command;
     let exe = std::env::current_exe().expect("the path of this benchmark");
@@ -497,27 +530,24 @@ fn probe() {
     );
     println!();
     println!(
-        "The last column counts the processes where the article speed changed level: lower on \
-         the stack / on a new thread / in a child made with fork / with new buffers."
+        "The last column is for one article with two buffers that stay. It counts the \
+         processes where the speed changed level after: {}.",
+        STEPS.join(" / ")
     );
     println!();
     println!(
         "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
-         escape rate | every byte escaped | article, by CPU | stack / thread / fork / buffers |"
+         escape rate | every byte escaped | one article, fixed buffers | level changed after |"
     );
     println!("|---|---|---|---|---|---|---|");
     for kernel in rust::kernels() {
-        let mut columns: [Vec<f64>; 3] = Default::default();
+        let mut columns: [Vec<f64>; 4] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
-        // Stack, thread, fork, buffers.
-        let mut changed = [0; 4];
+        let mut changed = [0; STEPS.len()];
         let mut fork_failed = false;
-        let mut by_cpu = vec![Vec::new(); cpus];
-        let mut pinned = true;
         for process in 0..PROBES {
-            let cpu = process % cpus;
             let on_cpu = Command::new("taskset")
-                .args(["-c", &cpu.to_string()])
+                .args(["-c", &(process % cpus).to_string()])
                 .arg(&exe)
                 .arg("--probe-one")
                 .env("YENC_KERNEL", kernel)
@@ -525,73 +555,83 @@ fn probe() {
             let output = match on_cpu {
                 Ok(output) if output.status.success() => output,
                 // No `taskset`, or the container may not use that CPU.
-                _ => {
-                    pinned = false;
-                    Command::new(&exe)
-                        .arg("--probe-one")
-                        .env("YENC_KERNEL", kernel)
-                        .output()
-                        .expect("the benchmark starts itself")
-                }
+                _ => Command::new(&exe)
+                    .arg("--probe-one")
+                    .env("YENC_KERNEL", kernel)
+                    .output()
+                    .expect("the benchmark starts itself"),
             };
             let speeds: Vec<f64> = String::from_utf8_lossy(&output.stdout)
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
-            let [first, shifted, far, again, twice, escaped, ref tests @ ..] = speeds[..] else {
+            let [first, shifted, far, again, twice, escaped, ref fixed @ ..] = speeds[..] else {
                 println!("| {kernel} | a probe process failed | | | | | |");
                 continue;
             };
-            let [stack @ .., thread, fork_a, fork_b, fork_c, last, buffers] = tests else {
+            let &[
+                base,
+                same,
+                output_pages,
+                input_pages,
+                faults,
+                sleep,
+                child,
+                parent,
+            ] = fixed
+            else {
                 println!("| {kernel} | a probe process failed | | | | | |");
                 continue;
             };
-            let same = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
-            if !same(first, again) || !same(first, *last) {
+            let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
+            if !same_level(first, again) {
                 in_time += 1;
-            } else {
-                if !same(first, shifted) || !same(first, far) {
-                    with_offset += 1;
-                }
-                // The level of this process held from `first` to `last`, so a test between
-                // them that is at another level changed it.
-                let forks = [*fork_a, *fork_b, *fork_c];
-                fork_failed |= forks.contains(&0.0);
-                let moved = |speeds: &[f64]| {
-                    let moved = |&speed: &f64| speed > 0.0 && !same(first, speed);
-                    usize::from(speeds.iter().any(moved))
-                };
-                changed[0] += moved(stack);
-                changed[1] += moved(&[*thread]);
-                changed[2] += moved(&forks);
-                changed[3] += moved(&[*buffers]);
+            } else if !same_level(first, shifted) || !same_level(first, far) {
+                with_offset += 1;
             }
-            by_cpu[cpu].push(format!("{first:.0}"));
+            fork_failed |= child == 0.0;
+            // Each step against the timing before it. The child and the parent of the fork
+            // both follow the sleep.
+            let steps = [
+                (base, same),
+                (same, output_pages),
+                (output_pages, input_pages),
+                (input_pages, faults),
+                (faults, sleep),
+                (sleep, child),
+                (sleep, parent),
+            ];
+            for (count, (before, after)) in changed.iter_mut().zip(steps) {
+                *count += usize::from(after > 0.0 && !same_level(before, after));
+            }
             columns[0].push(first);
             columns[1].push(twice);
             columns[2].push(escaped);
+            columns[3].push(base);
         }
-        let [article, twice, escaped] = columns.map(levels);
-        let by_cpu = if pinned {
-            let cpus = by_cpu.iter().enumerate();
-            let cpus: Vec<String> = cpus
-                .map(|(cpu, speeds)| format!("{cpu}: {}", speeds.join(" ")))
-                .collect();
-            cpus.join("; ")
-        } else {
-            "not pinned".to_owned()
-        };
-        let [stack, thread, fork, buffers] = changed;
-        let fork = if fork_failed {
-            "no fork".to_owned()
-        } else {
-            fork.to_string()
-        };
+        let [article, twice, escaped, fixed] = columns.map(levels);
+        let mut changed: Vec<String> = changed.iter().map(usize::to_string).collect();
+        if fork_failed {
+            changed[5] = "no fork".to_owned();
+        }
         println!(
-            "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {by_cpu} \
-             | {stack} / {thread} / {fork} / {buffers} |"
+            "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {fixed} \
+             | {} |",
+            changed.join(" / ")
         );
     }
+}
+
+/// For the `perf` mode of the volunteer image: one article with two buffers that stay,
+/// decoded the same number of times in every process. Prints the speed in MB/s. With the
+/// same work in each process, an event count differs only with the speed level.
+fn probe_level() {
+    let corpus = payload(ARTICLE);
+    let input = articles(&corpus, ARTICLE).remove(0).1;
+    let mut out = Vec::with_capacity(ARTICLE + DECODE_SLACK);
+    let mut speeds: Vec<f64> = (0..9).map(|_| fixed_speed(&input, &mut out)).collect();
+    speeds.sort_by(f64::total_cmp);
+    println!("{:.0}", speeds[speeds.len() / 2]);
 }
 
 fn main() {
@@ -600,6 +640,7 @@ fn main() {
         Some("--kernels") => return println!("{}", rust::kernels().join(" ")),
         Some("--probe") => return probe(),
         Some("--probe-one") => return probe_one(),
+        Some("--probe-level") => return probe_level(),
         _ => {}
     }
     let corpus = payload(ARTICLES * ARTICLE);
