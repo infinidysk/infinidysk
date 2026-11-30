@@ -21,7 +21,7 @@ use infinidysk_core::{
     media, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
-use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Workload};
+use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -394,7 +394,7 @@ impl Articles for Job {
         })
     }
 
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes> {
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             let cached = self.bodies().get(id).cloned();
             if let Some(data) = &cached
@@ -407,7 +407,7 @@ impl Articles for Job {
             let (_slot, probe) = self.slot().await;
             self.progress.request();
             let body = async {
-                if let Some(body) = self.client.repaired(id, begin).await? {
+                if let Some(body) = self.client.repaired(id, expect).await? {
                     return Ok(body.data);
                 }
                 if let Some(data) = cached {
@@ -415,11 +415,11 @@ impl Articles for Job {
                 }
                 let body = if self.inspected() {
                     self.client
-                        .body_unremembered(id, Workload::Queue, Some(&probe), begin)
+                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
                         .await?
                 } else {
                     self.client
-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, begin)
+                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
                         .await?
                 };
                 Ok(body.data)
@@ -893,17 +893,18 @@ where
 /// article for another part of the posted file counts as corrupt.
 async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
     use infinidysk_nntp::Error as E;
+    let expect = begin.map(Expect::at);
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
     job.progress.request();
     let body = if job.inspected() {
         job.client
-            .body_unremembered(id, Workload::Queue, Some(&probe), begin)
+            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
             .await
     } else {
         job.client
-            .body_with(id, Workload::Queue, Some(&probe), None, begin)
+            .body_with(id, Workload::Queue, Some(&probe), None, expect)
             .await
     };
     job.progress.answer();
@@ -917,7 +918,13 @@ async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, 
             job.missed(id);
             Ok(None)
         }
-        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => Ok(None),
+        Err(
+            E::CrcMismatch { .. }
+            | E::Yenc(_)
+            | E::TooLarge
+            | E::InvalidArgument(_)
+            | E::Placement(_),
+        ) => Ok(None),
         Err(error) => Err(Error::Retry(error)),
     }
 }
@@ -1373,7 +1380,7 @@ impl Volume {
                 .ok_or_else(|| missing(&self.name))?
                 .data
         } else {
-            job.read(segment, begin, proof)
+            job.read(segment, begin.map(Expect::at), proof)
                 .await
                 .map_err(|error| match error {
                     infinidysk_nntp::Error::NotFound => {
@@ -1383,7 +1390,8 @@ impl Volume {
                     infinidysk_nntp::Error::CrcMismatch { .. }
                     | infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                    | infinidysk_nntp::Error::InvalidArgument(_)
+                    | infinidysk_nntp::Error::Placement(_) => missing(&self.name),
                     error => Error::Retry(error),
                 })?
         };
@@ -2393,6 +2401,7 @@ mod tests {
                     return Err(infinidysk_nntp::Error::Repair("stored article is corrupt"));
                 }
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: Bytes::from_static(data),
                     offset,
                     file_size,
@@ -2466,7 +2475,10 @@ mod tests {
             );
         }
         assert_eq!(
-            job.body("named@loopback", Some(0)).await.unwrap().as_ref(),
+            job.body("named@loopback", Some(Expect::at(0)))
+                .await
+                .unwrap()
+                .as_ref(),
             b"new"
         );
         assert_eq!(job.bodies().get("").unwrap().as_ref(), b"bad");

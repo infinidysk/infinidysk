@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::media::{self, Exceeded};
 use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segment, Segments, repair::Omitted};
-use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Workload};
+use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Expect, Workload};
 
 const MP4: &[&str] = &["mp4", "m4v", "mov"];
 /// Random sampled segments decoded besides the first.
@@ -44,11 +44,11 @@ impl Articles for Direct<'_> {
         Box::pin(self.client.stat(id, Workload::Health, None))
     }
 
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes> {
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             let body = self
                 .client
-                .body_with(id, Workload::Health, self.meter, None, begin)
+                .body_with(id, Workload::Health, self.meter, None, expect)
                 .await?;
             Ok(body.data)
         })
@@ -278,13 +278,16 @@ pub(super) async fn fetch(
     begin: Option<u64>,
     proof: Option<&Par2Proof>,
 ) -> (Probe, Option<Bytes>) {
-    let probe = match articles.read(segment, begin, proof).await {
+    let probe = match articles.read(segment, begin.map(Expect::at), proof).await {
         Ok(data) if begin.is_some() && data.len() != segment.size as usize => Probe::Corrupt,
         Ok(data) => return (Probe::Present, Some(data)),
         Err(NntpError::NotFound) => Probe::Missing,
-        Err(NntpError::CrcMismatch { .. } | NntpError::Yenc(_) | NntpError::TooLarge) => {
-            Probe::Corrupt
-        }
+        Err(
+            NntpError::CrcMismatch { .. }
+            | NntpError::Yenc(_)
+            | NntpError::TooLarge
+            | NntpError::Placement(_),
+        ) => Probe::Corrupt,
         Err(e) => Probe::Inconclusive(e),
     };
     (probe, None)

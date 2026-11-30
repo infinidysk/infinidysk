@@ -1162,7 +1162,7 @@ impl Sizer<'_> {
         if let Err(error) = &body
             && !matches!(
                 error,
-                E::NotFound | E::Yenc(_) | E::CrcMismatch { .. } | E::TooLarge
+                E::NotFound | E::Yenc(_) | E::CrcMismatch { .. } | E::TooLarge | E::Placement(_)
             )
         {
             self.provider_errors += 1;

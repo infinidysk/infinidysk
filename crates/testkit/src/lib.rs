@@ -5,5 +5,5 @@
 mod corpus;
 mod server;
 
-pub use corpus::{Article, Corpus, post};
+pub use corpus::{Article, Corpus, placed, post};
 pub use server::{Impairment, LoopbackServer};
