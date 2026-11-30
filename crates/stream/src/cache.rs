@@ -347,7 +347,7 @@ impl Cache {
             progress.clone(),
         );
         let landed = flight.await;
-        let Some(theirs) = joined else {
+        let Some(Joined { expect: theirs }) = joined else {
             let (entry, from_disk) = landed?;
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
@@ -467,7 +467,7 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> (Flight, Option<Option<Expect>>) {
+    ) -> (Flight, Option<Joined>) {
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((generation, flight, leader, theirs)) = inflight
             .flights
@@ -486,7 +486,7 @@ impl Cache {
                     wait.follow(leader);
                 }
             }
-            return (flight, Some(theirs));
+            return (flight, Some(Joined { expect: theirs }));
         }
         inflight.generation += 1;
         let generation = inflight.generation;
@@ -540,6 +540,11 @@ impl Cache {
         drop(inflight);
         (flight, None)
     }
+}
+
+/// A fetch another reader had already started, and the expectation it fetches with.
+struct Joined {
+    expect: Option<Expect>,
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader
