@@ -98,11 +98,28 @@ async fn check(
     commit: &str,
     current: &Version,
 ) -> reqwest::Result<Option<Update>> {
+    let [next, main] = IMAGES;
+    let (next, main) = tokio::join!(image_tags(http, next), image_tags(http, main));
+    update_from_images(commit, current, [next, main])
+}
+
+fn update_from_images<E>(
+    commit: &str,
+    current: &Version,
+    images: [Result<Vec<String>, E>; 2],
+) -> Result<Option<Update>, E> {
     let mut tags = Vec::new();
-    for image in IMAGES {
-        tags.extend(image_tags(http, image).await?);
+    let mut failure = None;
+    for result in images {
+        match result {
+            Ok(image_tags) => tags.extend(image_tags),
+            Err(error) => failure = Some(error),
+        }
     }
-    Ok(update(commit, current, &tags))
+    match (update(commit, current, &tags), failure) {
+        (None, Some(error)) => Err(error),
+        (found, _) => Ok(found),
+    }
 }
 
 async fn image_tags(http: &reqwest::Client, image: &str) -> reqwest::Result<Vec<String>> {
@@ -225,6 +242,20 @@ mod tests {
         assert_eq!(newest("2.0.0-beta.12", &tags).as_deref(), Some("v2.0.0"));
         assert_eq!(newest("2.0.0-rc.1", &tags).as_deref(), Some("v2.0.0"));
         assert_eq!(newest("2.0.0", &tags), None);
+    }
+
+    #[test]
+    fn partial_image_results_must_confirm_an_update() {
+        let current = Version::parse("2.0.0-beta.12").unwrap();
+        let tags = vec!["sha-cbc5d44f01df".to_owned(), "v2.0.0-rc.1".to_owned()];
+        for images in [[Ok(tags.clone()), Err(())], [Err(()), Ok(tags)]] {
+            let found = update_from_images(COMMIT, &current, images)
+                .unwrap()
+                .unwrap();
+            assert_eq!(found.version, "v2.0.0-rc.1");
+        }
+        let missing_sha = vec!["v2.0.0-rc.1".to_owned()];
+        assert!(update_from_images(COMMIT, &current, [Ok(missing_sha), Err(())]).is_err());
     }
 
     #[test]
