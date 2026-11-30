@@ -4,6 +4,7 @@
 //! puts the article elsewhere asks providers instead of taking it.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::hash::RandomState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -262,8 +263,14 @@ impl Cache {
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            if replace || self.memory.peek(message_id).is_none() {
+            if replace {
                 self.memory.insert(message_id.into(), entry);
+            } else {
+                // Insert-if-absent in one step: a checked insert that lands first wins.
+                let key: Arc<str> = message_id.into();
+                let _ = self
+                    .memory
+                    .get_or_insert_with(&key, || Ok::<_, Infallible>(entry));
             }
         }
     }

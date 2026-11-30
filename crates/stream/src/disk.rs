@@ -58,7 +58,7 @@ pub(crate) struct Disk {
     max_bytes: AtomicU64,
     max_age_secs: AtomicU64,
     index: Mutex<Index>,
-    writes: mpsc::Sender<(Arc<str>, Posted, Bytes)>,
+    writes: mpsc::Sender<Write>,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
     tmp_suffix: String,
     indexing: AtomicBool,
@@ -225,21 +225,36 @@ impl Disk {
         if self.lock().entries.contains_key(&key(message_id)) {
             return;
         }
-        if self
-            .writes
-            .try_send((message_id.into(), posted, data))
-            .is_err()
-        {
-            self.skipped.fetch_add(1, Ordering::Relaxed);
-        }
+        self.queue(message_id, posted, data, false);
     }
 
     /// [`offer`](Self::offer) in place of the article's file, which held another copy.
+    ///
+    /// The single writer orders it with offers for the same article: an offer queued
+    /// before it is overwritten, and one queued after it finds the file and is dropped.
     pub(crate) async fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
+        if self.queue(message_id, posted, data, true) {
+            return;
+        }
+        // The writer is behind: drop the other copy rather than keep it.
         let key = key(message_id);
         self.lock().remove(key);
         let _ = tokio::fs::remove_file(self.path(key)).await;
-        self.offer(message_id, posted, data);
+    }
+
+    /// Whether the writer took the write.
+    fn queue(&self, message_id: &str, posted: Posted, data: Bytes, replace: bool) -> bool {
+        let write = Write {
+            message_id: message_id.into(),
+            posted,
+            data,
+            replace,
+        };
+        let queued = self.writes.try_send(write).is_ok();
+        if !queued {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+        }
+        queued
     }
 
     /// The article's body and where it is posted.
@@ -465,16 +480,29 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
     }
 }
 
-async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<(Arc<str>, Posted, Bytes)>) {
-    while let Some((message_id, posted, data)) = queue.recv().await {
+/// A body queued for the writer.
+struct Write {
+    message_id: Arc<str>,
+    posted: Posted,
+    data: Bytes,
+    /// Overwrites a file the article has; an offer never does.
+    replace: bool,
+}
+
+async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
+    while let Some(write) = queue.recv().await {
         let Some(disk) = disk.upgrade() else {
             return;
         };
-        let Some(file) = encode(&message_id, posted, &data) else {
+        let key = key(&write.message_id);
+        // Another write for the article landed after this offer was queued.
+        if !write.replace && disk.lock().entries.contains_key(&key) {
+            continue;
+        }
+        let Some(file) = encode(&write.message_id, write.posted, &write.data) else {
             continue;
         };
         let bytes = file.len() as u64;
-        let key = key(&message_id);
         let path = disk.path(key);
         let tmp = disk.tmp_path(key);
         let written = async {
@@ -561,12 +589,34 @@ mod tests {
             "an offer keeps a file"
         );
 
+        let right = Some((Bytes::from_static(b"right"), posted(0, 5)));
+        let written = |id| {
+            let (disk, right) = (&disk, &right);
+            async move {
+                for _ in 0..500 {
+                    if disk.get(id, None).await == *right {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                false
+            }
+        };
         disk.replace("a@b", posted(0, 5), Bytes::from_static(b"right"))
             .await;
-        until(|| disk.stats().items == 1).await;
+        assert!(written("a@b").await);
+
+        // An offer queued before a replacement is overwritten; one after it is dropped.
+        disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
+        disk.replace("c@d", posted(0, 5), Bytes::from_static(b"right"))
+            .await;
+        disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
+        assert!(written("c@d").await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
         assert_eq!(
-            disk.get("a@b", None).await,
-            Some((Bytes::from_static(b"right"), posted(0, 5)))
+            disk.get("c@d", None).await,
+            right,
+            "the later offer is dropped"
         );
 
         // A version 1 file, as an earlier release wrote it.
