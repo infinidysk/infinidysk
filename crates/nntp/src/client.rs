@@ -788,11 +788,12 @@ impl Client {
                     placement.provider = entry.id;
                     placed = Some(match placed.take() {
                         None => (placement.clone(), &entry.stats),
-                        // The first copy stays the sample, with the provider that sent it.
-                        Some((mut merged, _)) => {
+                        // The first copy stays the sample, with the provider that sent it
+                        // and that provider's statistics.
+                        Some((mut merged, stats)) => {
                             merged.agree &= same_place(&merged, placement);
                             merged.providers = merged.providers.saturating_add(1);
-                            (merged, &entry.stats)
+                            (merged, stats)
                         }
                     });
                 }

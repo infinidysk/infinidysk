@@ -922,6 +922,16 @@ async fn a_misplaced_copy_is_reported_with_the_provider_that_sent_it() {
         (first, 0, 700),
         "the fields and the provider come from the same copy"
     );
+    let failed: Vec<_> = client
+        .stats()
+        .iter()
+        .map(|p| p.workloads[0].failed)
+        .collect();
+    assert_eq!(
+        failed,
+        [1, 0],
+        "the failure counts against the sampled provider"
+    );
 }
 
 #[tokio::test]
