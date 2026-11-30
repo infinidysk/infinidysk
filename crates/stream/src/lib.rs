@@ -1295,16 +1295,21 @@ async fn fetch(
     };
     if let Some(local) = local {
         // A wrong-size cache entry must not stand in for a provider's copy of a repair.
+        // It is asked again as the copy was found: a copy that fit nowhere, without
+        // the layout's guess.
         let body = match body {
-            Ok((data, _)) if cached && data.len() != size => client
-                .provider_body_with(id, workload, probe, None, expect)
-                .await
-                .map(|body| body.data)
-                .map_err(Arc::new),
-            body => body.map(|(data, _)| data),
+            Ok((data, explained)) if cached && data.len() != size => {
+                let expect = expect.filter(|_| !explained);
+                client
+                    .provider_body_with(id, workload, probe, None, expect)
+                    .await
+                    .map(|body| (body.data, explained))
+                    .map_err(Arc::new)
+            }
+            body => body,
         };
-        let data = match body.map_err(io::Error::other) {
-            Ok(data) => data,
+        let (data, explained) = match body.map_err(io::Error::other) {
+            Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
             Err(error) if is_transient(&error) => return Err(error),
             Err(_) => return Err(local),
@@ -1315,6 +1320,9 @@ async fn fetch(
                 gaps.served(hole.index);
             }
             return Ok((data, false));
+        }
+        if !strict && (explained || expect.is_some()) {
+            return Ok((resized(&data, size), false));
         }
         return sized(&data, segment, size, hole, strict);
     }
