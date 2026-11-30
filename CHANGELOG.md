@@ -1,5 +1,41 @@
 # Changelog
 
+## [2.0.0-beta.12](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.11...v2.0.0-beta.12) (2026-11-30)
+
+
+### ⚠ BREAKING CHANGES
+
+* **api:** startup now fails on unknown INFINIDYSK__ names, out-of-range env values and env list entries without an id. Add a UUID "id" to every entry of INFINIDYSK__PROVIDERS and INFINIDYSK__ARR_INSTANCES.
+
+### Features
+
+* **api:** support full headless deployment ([#1970](https://github.com/infinidysk/infinidysk/issues/1970)) ([12f1dc2](https://github.com/infinidysk/infinidysk/commit/12f1dc2aaa095f88e289d61092dd5f4bf0a3eacf))
+* **docker:** let the Helm chart rename its resources and annotate the pod ([#1984](https://github.com/infinidysk/infinidysk/issues/1984)) ([6903fbc](https://github.com/infinidysk/infinidysk/commit/6903fbcdac186c36b99e2b61e95cceadbb99532b))
+* **metrics:** log the observed RSS drop for idle memory trims ([#1968](https://github.com/infinidysk/infinidysk/issues/1968)) ([89db517](https://github.com/infinidysk/infinidysk/commit/89db51738ba6517c72f7972fbc3f7d6d68c13008))
+
+
+### Bug Fixes
+
+* **api:** idle memory trim no longer stays blocked by files that are opened but not read ([#1962](https://github.com/infinidysk/infinidysk/issues/1962)) ([7831229](https://github.com/infinidysk/infinidysk/commit/78312298cf3877bcaaeb9f77c93cc191f29f08e8))
+* **deps:** Bump the cargo-minor-patch group with 8 updates ([#1978](https://github.com/infinidysk/infinidysk/issues/1978)) ([b72ffe2](https://github.com/infinidysk/infinidysk/commit/b72ffe2eab9a1001dc80618e33cac9c11ecb36c8))
+* **deps:** Bump the npm-minor-patch group in /ui with 6 updates ([#1979](https://github.com/infinidysk/infinidysk/issues/1979)) ([be6c714](https://github.com/infinidysk/infinidysk/commit/be6c714851d2f6fac565b9d5c95be01f2867e877))
+* **deps:** update curve25519-dalek to 5.1.0 and sha2 to 0.11.3 ([#1994](https://github.com/infinidysk/infinidysk/issues/1994)) ([e10392e](https://github.com/infinidysk/infinidysk/commit/e10392eb416222ef1b8d334eff4353e167fff0fc))
+* **mount:** a replacement container waits for the old one to stop instead of taking over its mount ([#1974](https://github.com/infinidysk/infinidysk/issues/1974)) ([1ff32e8](https://github.com/infinidysk/infinidysk/commit/1ff32e8c03f67c36c90fa562ee7ab46db62b473b))
+* **nntp:** a provider that serves another post's article under a segment's id is recognised as a wrong copy ([#1986](https://github.com/infinidysk/infinidysk/issues/1986)) ([6f5d481](https://github.com/infinidysk/infinidysk/commit/6f5d48151fe69b02b580e8fd1a7e185f4a08bd9c))
+* **queue:** honor the service umask for completed STRM downloads ([#1975](https://github.com/infinidysk/infinidysk/issues/1975)) ([d10771b](https://github.com/infinidysk/infinidysk/commit/d10771b08e6b18542d2d840d4a84691c0f6b1457))
+* **stream:** a segment no longer plays as another post's article when another provider has the right one ([#1987](https://github.com/infinidysk/infinidysk/issues/1987)) ([e733756](https://github.com/infinidysk/infinidysk/commit/e7337567d1607992c39710e342ea4e88ca8fe034))
+* **stream:** a wrong article kept in the segment cache is no longer played in place of the right one ([#1988](https://github.com/infinidysk/infinidysk/issues/1988)) ([5ce29fc](https://github.com/infinidysk/infinidysk/commit/5ce29fc6554edc30ba21e230f81b74ced1dd666d))
+* **stream:** playback no longer joins two providers' copies of a segment when the first one fails partway ([#1989](https://github.com/infinidysk/infinidysk/issues/1989)) ([311f5d4](https://github.com/infinidysk/infinidysk/commit/311f5d48dd049931c58fe33dcbb3c2533f2d74a6)), closes [#1915](https://github.com/infinidysk/infinidysk/issues/1915)
+* **ui:** live data keeps updating behind nginx-style reverse proxies ([#1965](https://github.com/infinidysk/infinidysk/issues/1965)) ([67b02a6](https://github.com/infinidysk/infinidysk/commit/67b02a6ee3c71d6b9ec9bf0f1f4b2902427846ed))
+* **webdav:** a paused or stuck player no longer keeps its read open forever ([#1993](https://github.com/infinidysk/infinidysk/issues/1993)) ([98227d8](https://github.com/infinidysk/infinidysk/commit/98227d8bb3e80b3f218eb841e0ce4b9e768e80f7))
+
+
+### Build System
+
+* **docker:** publish a nightly infinidysk-next image from main ([#1967](https://github.com/infinidysk/infinidysk/issues/1967)) ([29468de](https://github.com/infinidysk/infinidysk/commit/29468de7f1bedeb09b41bb116e8ec85232a91a80))
+* **docker:** publish an official Helm chart for Kubernetes installs ([#1972](https://github.com/infinidysk/infinidysk/issues/1972)) ([0e4eca2](https://github.com/infinidysk/infinidysk/commit/0e4eca2392b86d8e02774581839e047bfe0075bf))
+* **yenc:** build from source without a git submodule or CMake ([#1973](https://github.com/infinidysk/infinidysk/issues/1973)) ([b200d65](https://github.com/infinidysk/infinidysk/commit/b200d6585cf6e79cc00bd7e5ba8f837d63a7bdf7))
+
 ## [2.0.0-beta.11](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.10...v2.0.0-beta.11) (2026-11-23)
 
 
