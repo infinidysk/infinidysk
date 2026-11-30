@@ -1333,7 +1333,8 @@ async fn fetch(
                     if let Some(gaps) = &hole.gaps {
                         gaps.repaired(hole.index);
                     }
-                    return Ok((resized(&data, size), false));
+                    // Warns, throttled, that the repair is aligned to the layout.
+                    return sized(&data, segment, size, hole, strict);
                 }
                 None => return Err(local),
             },
