@@ -14,9 +14,11 @@ use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 
 const MAGIC: &[u8; 4] = b"IDSC";
-const VERSION: u16 = 1;
-/// Magic, version, id length, data length, CRC32.
-const HEADER: usize = 4 + 2 + 2 + 4 + 4;
+/// Version 2 added the posted offset. Files of version 1 are dropped when read, which
+/// also drops wrong articles cached before bodies were checked against their layout.
+const VERSION: u16 = 2;
+/// Magic, version, id length, data length, CRC32, posted offset.
+const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8;
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
@@ -46,7 +48,7 @@ pub(crate) struct Disk {
     max_bytes: AtomicU64,
     max_age_secs: AtomicU64,
     index: Mutex<Index>,
-    writes: mpsc::Sender<(Arc<str>, Bytes)>,
+    writes: mpsc::Sender<(Arc<str>, u64, Bytes)>,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
     tmp_suffix: String,
     indexing: AtomicBool,
@@ -207,17 +209,35 @@ impl Disk {
         )
     }
 
-    /// Queues `data` for writing; dropped when the writer is behind.
-    pub(crate) fn offer(&self, message_id: &str, data: Bytes) {
+    /// Queues `data`, posted at `offset`, for writing unless a file for the article
+    /// exists; dropped when the writer is behind.
+    pub(crate) fn offer(&self, message_id: &str, offset: u64, data: Bytes) {
         if self.lock().entries.contains_key(&key(message_id)) {
             return;
         }
-        if self.writes.try_send((message_id.into(), data)).is_err() {
+        if self
+            .writes
+            .try_send((message_id.into(), offset, data))
+            .is_err()
+        {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    pub(crate) async fn get(&self, message_id: &str, probe: Option<&Probe>) -> Option<Bytes> {
+    /// [`offer`](Self::offer) in place of the article's file, which held another copy.
+    pub(crate) async fn replace(&self, message_id: &str, offset: u64, data: Bytes) {
+        let key = key(message_id);
+        self.lock().remove(key);
+        let _ = tokio::fs::remove_file(self.path(key)).await;
+        self.offer(message_id, offset, data);
+    }
+
+    /// The article's body and where it is posted.
+    pub(crate) async fn get(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+    ) -> Option<(Bytes, u64)> {
         let key = key(message_id);
         if !self.lock().entries.contains_key(&key) {
             return None;
@@ -329,7 +349,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn encode(message_id: &str, data: &[u8]) -> Option<Vec<u8>> {
+fn encode(message_id: &str, offset: u64, data: &[u8]) -> Option<Vec<u8>> {
     let id_len = u16::try_from(message_id.len()).ok()?;
     let data_len = u32::try_from(data.len()).ok()?;
     let mut file = Vec::with_capacity(HEADER + message_id.len() + data.len());
@@ -338,14 +358,15 @@ fn encode(message_id: &str, data: &[u8]) -> Option<Vec<u8>> {
     file.extend_from_slice(&id_len.to_le_bytes());
     file.extend_from_slice(&data_len.to_le_bytes());
     file.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    file.extend_from_slice(&offset.to_le_bytes());
     file.extend_from_slice(message_id.as_bytes());
     file.extend_from_slice(data);
     Some(file)
 }
 
-/// The body in `file` if it is intact and belongs to `message_id`. The body shares
-/// `file`'s buffer instead of being copied out of it.
-fn decode(file: Vec<u8>, message_id: &str) -> Option<Bytes> {
+/// The body in `file` and its posted offset, if it is intact and belongs to `message_id`.
+/// The body shares `file`'s buffer instead of being copied out of it.
+fn decode(file: Vec<u8>, message_id: &str) -> Option<(Bytes, u64)> {
     let (header, rest) = file.split_at_checked(HEADER)?;
     let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let u32_at = |at: usize| {
@@ -359,7 +380,14 @@ fn decode(file: Vec<u8>, message_id: &str) -> Option<Bytes> {
     let intact = id == message_id.as_bytes()
         && u32::try_from(data.len()).ok()? == u32_at(8)
         && crc32fast::hash(data) == u32_at(12);
-    intact.then(|| Bytes::from(file).slice(HEADER + id_len..))
+    let mut offset = [0; 8];
+    offset.copy_from_slice(&header[16..24]);
+    intact.then(|| {
+        (
+            Bytes::from(file).slice(HEADER + id_len..),
+            u64::from_le_bytes(offset),
+        )
+    })
 }
 
 /// Indexes files left by earlier runs and removes their unfinished writes; `ours` is
@@ -414,12 +442,12 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
     }
 }
 
-async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<(Arc<str>, Bytes)>) {
-    while let Some((message_id, data)) = queue.recv().await {
+async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<(Arc<str>, u64, Bytes)>) {
+    while let Some((message_id, offset, data)) = queue.recv().await {
         let Some(disk) = disk.upgrade() else {
             return;
         };
-        let Some(file) = encode(&message_id, &data) else {
+        let Some(file) = encode(&message_id, offset, &data) else {
             continue;
         };
         let bytes = file.len() as u64;
@@ -469,8 +497,11 @@ mod tests {
 
     #[test]
     fn files_round_trip_and_reject_damage() {
-        let file = encode("a@b", b"body").unwrap();
-        assert_eq!(decode(file.clone(), "a@b").as_deref(), Some(&b"body"[..]));
+        let file = encode("a@b", 7, b"body").unwrap();
+        assert_eq!(
+            decode(file.clone(), "a@b"),
+            Some((Bytes::from_static(b"body"), 7))
+        );
         assert_eq!(decode(file.clone(), "other@b"), None, "wrong article");
         let mut damaged = file.clone();
         *damaged.last_mut().unwrap() ^= 1;
@@ -483,11 +514,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_file_holds_the_new_copy_and_an_old_version_is_dropped() {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-replace-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
+        disk.offer("a@b", 5, Bytes::from_static(b"wrong"));
+        until(|| disk.stats().items == 1).await;
+        disk.offer("a@b", 0, Bytes::from_static(b"right"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            disk.get("a@b", None).await.unwrap().1,
+            5,
+            "an offer keeps a file"
+        );
+
+        disk.replace("a@b", 0, Bytes::from_static(b"right")).await;
+        until(|| disk.stats().items == 1).await;
+        assert_eq!(
+            disk.get("a@b", None).await,
+            Some((Bytes::from_static(b"right"), 0))
+        );
+
+        // A version 1 file, as an earlier release wrote it.
+        let path = disk.path(key("a@b"));
+        let mut old = std::fs::read(&path).unwrap();
+        old[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(disk.get("a@b", None).await, None);
+        assert!(!path.exists(), "the old file is removed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_hit_refreshes_the_file_time() {
         let dir =
             std::env::temp_dir().join(format!("infinidysk-disk-touch-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
-        disk.offer("a@b", Bytes::from_static(b"body"));
+        disk.offer("a@b", 0, Bytes::from_static(b"body"));
         for _ in 0..500 {
             if disk.stats().items == 1 {
                 break;
@@ -598,14 +662,14 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let first = Disk::open(alias.clone(), 1 << 30, 3600).await.unwrap();
-        first.offer("a@b", Bytes::from_static(b"body"));
+        first.offer("a@b", 0, Bytes::from_static(b"body"));
         until(|| first.stats().items == 1).await;
 
         let second = Disk::open(real, 1 << 30, 3600).await.unwrap();
         std::fs::remove_file(alias).unwrap();
         assert_eq!(
-            second.get("a@b", None).await.as_deref(),
-            Some(&b"body"[..]),
+            second.get("a@b", None).await,
+            Some((Bytes::from_static(b"body"), 0)),
             "the cache still read through the removed link"
         );
         std::fs::remove_dir_all(base).unwrap();
@@ -639,7 +703,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("infinidysk-disk-stats-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
-        disk.offer("a@b", Bytes::from_static(b"body"));
+        disk.offer("a@b", 0, Bytes::from_static(b"body"));
         for _ in 0..500 {
             let stats = disk.stats();
             if stats.items == 1 && !stats.indexing {

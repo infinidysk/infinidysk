@@ -21,7 +21,7 @@ const MISSING: usize = 5;
 async fn waiting_segment_admission_leaves_memory_for_other_readers() {
     let client = Arc::new(Client::new([]));
     let cache = Arc::new(Cache::new(true, 1024));
-    cache.insert("admission@test", bytes::Bytes::from_static(b"new"));
+    cache.insert("admission@test", 0, bytes::Bytes::from_static(b"new"));
     let budget = Budget::new(3);
     let layout = Arc::new(Layout::new(vec![Segment {
         message_id: "admission@test".into(),
@@ -76,7 +76,7 @@ async fn segment_admission_covers_cache_hits_and_known_hole_filler() {
     for known_hole in [false, true] {
         let client = Arc::new(Client::new([]));
         let cache = Arc::new(Cache::new(true, 1024));
-        cache.insert("admission@test", bytes::Bytes::from_static(b"old"));
+        cache.insert("admission@test", 0, bytes::Bytes::from_static(b"old"));
         let gaps = Arc::new(Gaps::default());
         if known_hole {
             gaps.refresh([0].into_iter().collect(), false);
@@ -166,7 +166,7 @@ async fn omitted_articles_keep_separate_source_keys_and_never_use_an_empty_id_ca
         .unwrap(),
     );
     let cache = Arc::new(Cache::new(true, 1_000_000));
-    cache.insert("", bytes::Bytes::from_static(b"bad"));
+    cache.insert("", 0, bytes::Bytes::from_static(b"bad"));
     for known in [false, true] {
         let gaps = Arc::new(Gaps::default());
         if known {
@@ -275,7 +275,7 @@ async fn repaired_articles_beat_cached_bytes_and_known_holes_in_order() {
                 })
                 .await;
         }
-        cache.insert(&id, bytes::Bytes::from(vec![9; ARTICLE_SIZE]));
+        cache.insert(&id, 0, bytes::Bytes::from(vec![9; ARTICLE_SIZE]));
         if disk {
             tokio::time::timeout(Duration::from_secs(5), async {
                 while cache.stats().disk.is_none_or(|s| s.items != 1) {
@@ -1196,7 +1196,7 @@ async fn a_provider_copy_after_a_damaged_repair_skips_a_bad_cache_and_clears_the
     let (client, layout) = setup(&corpus, &server);
     let damaged = corpus.articles[MISSING].message_id.clone();
     let cache = Arc::new(Cache::new(true, 1_000_000));
-    cache.insert(&damaged, bytes::Bytes::from(vec![9; 2]));
+    cache.insert(&damaged, 0, bytes::Bytes::from(vec![9; 2]));
     // The lookup installs once, so shared state turns the local repair off later.
     let local = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let lookup = Arc::clone(&local);

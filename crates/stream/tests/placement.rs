@@ -4,9 +4,12 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use infinidysk_core::Segments;
 use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
-use infinidysk_stream::{Fault, Gaps, Layout, Report, Segment, SegmentReader};
+use infinidysk_stream::{
+    Cache, CacheConfig, DiskConfig, Fault, Gaps, Layout, Report, Segment, SegmentReader,
+};
 use infinidysk_testkit::{Article, LoopbackServer, placed};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
@@ -223,4 +226,116 @@ async fn the_end_of_untrusted_data_needs_only_the_bytes_read() {
             "the copy fit, so no other provider was asked"
         );
     }
+}
+
+/// Every byte `layout` reads through `cache`.
+async fn read_cached(client: &Arc<Client>, layout: &Arc<Layout>, cache: &Arc<Cache>) -> Vec<u8> {
+    let mut reader =
+        SegmentReader::new(Arc::clone(client), Arc::clone(layout), 1).with_cache(Arc::clone(cache));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    bytes
+}
+
+#[tokio::test]
+async fn a_cached_copy_posted_elsewhere_is_passed_over_and_replaced() {
+    let (data, articles) = file(2);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    let layout = layout(&[1000; 2], false, 0..2000);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    // A wrong article kept before: the second part under the first id.
+    cache.insert(&id(0), SIZE as u64, Bytes::copy_from_slice(&data[SIZE..]));
+
+    assert_eq!(read_cached(&client, &layout, &cache).await, data);
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(cache.stats().bypassed, 1);
+    assert_eq!(read_cached(&client, &layout, &cache).await, data);
+    assert_eq!(server.body_commands(), 2, "the right copy replaced it");
+}
+
+#[tokio::test]
+async fn a_disk_copy_posted_elsewhere_is_replaced_on_disk() {
+    let dir =
+        std::env::temp_dir().join(format!("infinidysk-placement-disk-{}", std::process::id()));
+    let (data, articles) = file(2);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    let layout = layout(&[1000; 2], true, 0..2000);
+    let cache = Arc::new(Cache::new(false, 1 << 20));
+    cache
+        .configure(&CacheConfig {
+            memory_enabled: false,
+            memory_bytes: 1 << 20,
+            disk: Some(DiskConfig {
+                dir: dir.clone(),
+                max_bytes: 1 << 30,
+                max_age: Duration::from_secs(3600),
+            }),
+        })
+        .await;
+    let items = |n| {
+        let cache = Arc::clone(&cache);
+        async move {
+            for _ in 0..500 {
+                if cache
+                    .stats()
+                    .disk
+                    .is_some_and(|d| !d.indexing && d.items == n)
+                {
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("the disk tier never held {n} files");
+        }
+    };
+    items(0).await;
+    cache.insert(&id(0), SIZE as u64, Bytes::copy_from_slice(&data[SIZE..]));
+    items(1).await;
+
+    assert_eq!(read_cached(&client, &layout, &cache).await, data);
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(cache.stats().bypassed, 1);
+    items(2).await;
+    assert_eq!(read_cached(&client, &layout, &cache).await, data);
+    assert_eq!(server.body_commands(), 2, "both now come from disk");
+    assert_eq!(cache.stats().disk_hits, 2);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn a_reader_joining_a_fetch_takes_its_body_only_if_it_fits() {
+    let (data, articles) = file(1);
+    let other = placed(&id(0), 1, 9, 9000, 0, &[0xAB; 768]);
+    let wrong = LoopbackServer::start([other]).await.unwrap();
+    let right = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&wrong, &right]);
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    // The fetch in flight checks nothing, as when a file's checks are paused.
+    let loose = Arc::new(Layout::new(vec![Segment {
+        message_id: id(0),
+        size: 1000,
+        expect: None,
+        trusted: false,
+    }]));
+    let (arrived, release) = wrong.hold_article(&id(0));
+    let leader = tokio::spawn({
+        let (client, cache) = (Arc::clone(&client), Arc::clone(&cache));
+        async move { read_cached(&client, &loose, &cache).await }
+    });
+    arrived.await.unwrap();
+    let joiner = tokio::spawn({
+        let (client, cache) = (Arc::clone(&client), Arc::clone(&cache));
+        let checked = layout(&[1000], true, 0..1000);
+        async move { read_cached(&client, &checked, &cache).await }
+    });
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    release.send(()).unwrap();
+
+    let loose = leader.await.unwrap();
+    assert!(loose[..768].iter().all(|&b| b == 0xAB), "played as before");
+    assert_eq!(joiner.await.unwrap(), data);
+    assert_eq!(right.body_commands(), 1);
+    assert_eq!(cache.stats().bypassed, 1);
 }
