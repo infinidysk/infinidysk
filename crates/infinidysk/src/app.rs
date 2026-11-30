@@ -492,7 +492,7 @@ pub async fn serve(
         let cache = Arc::clone(&cache);
         client.set_sink(Box::new(move |id, workload, body, drained| {
             if workload == Workload::Queue || (drained && workload == Workload::Stream) {
-                cache.insert(id, body.data.clone());
+                cache.insert(id, body);
             }
         }));
     }

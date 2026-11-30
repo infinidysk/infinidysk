@@ -12,11 +12,24 @@ use bytes::Bytes;
 use infinidysk_core::trace::{Probe, Step};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
+use tokio::sync::mpsc::error::TrySendError;
 
 const MAGIC: &[u8; 4] = b"IDSC";
-const VERSION: u16 = 1;
-/// Magic, version, id length, data length, CRC32.
-const HEADER: usize = 4 + 2 + 2 + 4 + 4;
+/// Version 2 added where the article is posted, under the CRC. Files of version 1 are
+/// dropped when read, which
+/// also drops wrong articles cached before bodies were checked against their layout.
+const VERSION: u16 = 2;
+/// Magic, version, id length, data length, CRC32, posted offset, announced length. The
+/// CRC covers every byte of the file but itself.
+const HEADER: usize = 4 + 2 + 2 + 4 + 4 + 8 + 8;
+
+/// Where a cached article is posted, as its yEnc headers say.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Posted {
+    pub(crate) offset: u64,
+    /// Bytes the headers announce, which can differ from the body's length.
+    pub(crate) announced: u64,
+}
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
@@ -46,7 +59,7 @@ pub(crate) struct Disk {
     max_bytes: AtomicU64,
     max_age_secs: AtomicU64,
     index: Mutex<Index>,
-    writes: mpsc::Sender<(Arc<str>, Bytes)>,
+    writes: mpsc::Sender<Write>,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
     tmp_suffix: String,
     indexing: AtomicBool,
@@ -207,17 +220,54 @@ impl Disk {
         )
     }
 
-    /// Queues `data` for writing; dropped when the writer is behind.
-    pub(crate) fn offer(&self, message_id: &str, data: Bytes) {
+    /// Queues `data`, posted as `posted` says, for writing unless a file for the article
+    /// exists; dropped when the writer is behind.
+    pub(crate) fn offer(&self, message_id: &str, posted: Posted, data: Bytes) {
         if self.lock().entries.contains_key(&key(message_id)) {
             return;
         }
-        if self.writes.try_send((message_id.into(), data)).is_err() {
+        if self.queue(message_id, posted, data, false).is_err() {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    pub(crate) async fn get(&self, message_id: &str, probe: Option<&Probe>) -> Option<Bytes> {
+    /// [`offer`](Self::offer) in place of the article's file, which held another copy.
+    ///
+    /// The single writer orders it with offers for the same article: an offer queued
+    /// before it is overwritten, and one queued after it finds the file and is dropped.
+    /// When the writer is behind, the replacement waits for room instead of being
+    /// dropped. Removing the file here instead would race the writer.
+    pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
+        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true) {
+            let writes = self.writes.clone();
+            // ponytail: one task per replacement while the writer is behind; replacements
+            // follow a passed-over copy, so they are rare.
+            tokio::spawn(async move { writes.send(write).await.ok() });
+        }
+    }
+
+    fn queue(
+        &self,
+        message_id: &str,
+        posted: Posted,
+        data: Bytes,
+        replace: bool,
+    ) -> Result<(), TrySendError<Write>> {
+        let write = Write {
+            message_id: message_id.into(),
+            posted,
+            data,
+            replace,
+        };
+        self.writes.try_send(write)
+    }
+
+    /// The article's body and where it is posted.
+    pub(crate) async fn get(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+    ) -> Option<(Bytes, Posted)> {
         let key = key(message_id);
         if !self.lock().entries.contains_key(&key) {
             return None;
@@ -329,7 +379,7 @@ fn now() -> u64 {
         .map_or(0, |d| d.as_secs())
 }
 
-fn encode(message_id: &str, data: &[u8]) -> Option<Vec<u8>> {
+fn encode(message_id: &str, posted: Posted, data: &[u8]) -> Option<Vec<u8>> {
     let id_len = u16::try_from(message_id.len()).ok()?;
     let data_len = u32::try_from(data.len()).ok()?;
     let mut file = Vec::with_capacity(HEADER + message_id.len() + data.len());
@@ -337,15 +387,27 @@ fn encode(message_id: &str, data: &[u8]) -> Option<Vec<u8>> {
     file.extend_from_slice(&VERSION.to_le_bytes());
     file.extend_from_slice(&id_len.to_le_bytes());
     file.extend_from_slice(&data_len.to_le_bytes());
-    file.extend_from_slice(&crc32fast::hash(data).to_le_bytes());
+    file.extend_from_slice(&[0; 4]);
+    file.extend_from_slice(&posted.offset.to_le_bytes());
+    file.extend_from_slice(&posted.announced.to_le_bytes());
     file.extend_from_slice(message_id.as_bytes());
     file.extend_from_slice(data);
+    let crc = checksum(&file);
+    file[12..16].copy_from_slice(&crc.to_le_bytes());
     Some(file)
 }
 
-/// The body in `file` if it is intact and belongs to `message_id`. The body shares
-/// `file`'s buffer instead of being copied out of it.
-fn decode(file: Vec<u8>, message_id: &str) -> Option<Bytes> {
+/// CRC32 of every byte of `file` but the CRC field.
+fn checksum(file: &[u8]) -> u32 {
+    let mut hasher = crc32fast::Hasher::new();
+    hasher.update(&file[..12]);
+    hasher.update(&file[16..]);
+    hasher.finalize()
+}
+
+/// The body in `file` and where it is posted, if it is intact and belongs to
+/// `message_id`. The body shares `file`'s buffer instead of being copied out of it.
+fn decode(file: Vec<u8>, message_id: &str) -> Option<(Bytes, Posted)> {
     let (header, rest) = file.split_at_checked(HEADER)?;
     let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let u32_at = |at: usize| {
@@ -356,10 +418,19 @@ fn decode(file: Vec<u8>, message_id: &str) -> Option<Bytes> {
     }
     let id_len = usize::from(u16_at(6));
     let (id, data) = rest.split_at_checked(id_len)?;
+    let u64_at = |at: usize| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&header[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
     let intact = id == message_id.as_bytes()
         && u32::try_from(data.len()).ok()? == u32_at(8)
-        && crc32fast::hash(data) == u32_at(12);
-    intact.then(|| Bytes::from(file).slice(HEADER + id_len..))
+        && checksum(&file) == u32_at(12);
+    let posted = Posted {
+        offset: u64_at(16),
+        announced: u64_at(24),
+    };
+    intact.then(|| (Bytes::from(file).slice(HEADER + id_len..), posted))
 }
 
 /// Indexes files left by earlier runs and removes their unfinished writes; `ours` is
@@ -414,16 +485,29 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
     }
 }
 
-async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<(Arc<str>, Bytes)>) {
-    while let Some((message_id, data)) = queue.recv().await {
+/// A body queued for the writer.
+struct Write {
+    message_id: Arc<str>,
+    posted: Posted,
+    data: Bytes,
+    /// Overwrites a file the article has; an offer never does.
+    replace: bool,
+}
+
+async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
+    while let Some(write) = queue.recv().await {
         let Some(disk) = disk.upgrade() else {
             return;
         };
-        let Some(file) = encode(&message_id, &data) else {
+        let key = key(&write.message_id);
+        // Another write for the article landed after this offer was queued.
+        if !write.replace && disk.lock().entries.contains_key(&key) {
+            continue;
+        }
+        let Some(file) = encode(&write.message_id, write.posted, &write.data) else {
             continue;
         };
         let bytes = file.len() as u64;
-        let key = key(&message_id);
         let path = disk.path(key);
         let tmp = disk.tmp_path(key);
         let written = async {
@@ -467,10 +551,22 @@ async fn sweep(disk: Weak<Disk>) {
 mod tests {
     use super::*;
 
+    const fn posted(offset: u64, announced: u64) -> Posted {
+        Posted { offset, announced }
+    }
+
     #[test]
     fn files_round_trip_and_reject_damage() {
-        let file = encode("a@b", b"body").unwrap();
-        assert_eq!(decode(file.clone(), "a@b").as_deref(), Some(&b"body"[..]));
+        let file = encode("a@b", posted(7, 4), b"body").unwrap();
+        assert_eq!(
+            decode(file.clone(), "a@b"),
+            Some((Bytes::from_static(b"body"), posted(7, 4)))
+        );
+        for (at, what) in [(16, "posted offset"), (24, "announced length")] {
+            let mut damaged = file.clone();
+            damaged[at] ^= 1;
+            assert_eq!(decode(damaged, "a@b"), None, "flipped {what}");
+        }
         assert_eq!(decode(file.clone(), "other@b"), None, "wrong article");
         let mut damaged = file.clone();
         *damaged.last_mut().unwrap() ^= 1;
@@ -483,11 +579,65 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_replaced_file_holds_the_new_copy_and_an_old_version_is_dropped() {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-replace-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
+        disk.offer("a@b", posted(5, 5), Bytes::from_static(b"wrong"));
+        until(|| disk.stats().items == 1).await;
+        disk.offer("a@b", posted(0, 5), Bytes::from_static(b"right"));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            disk.get("a@b", None).await.unwrap().1.offset,
+            5,
+            "an offer keeps a file"
+        );
+
+        let right = Some((Bytes::from_static(b"right"), posted(0, 5)));
+        let written = |id| {
+            let (disk, right) = (&disk, &right);
+            async move {
+                for _ in 0..500 {
+                    if disk.get(id, None).await == *right {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                false
+            }
+        };
+        disk.replace("a@b", posted(0, 5), Bytes::from_static(b"right"));
+        assert!(written("a@b").await);
+
+        // An offer queued before a replacement is overwritten; one after it is dropped.
+        disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
+        disk.replace("c@d", posted(0, 5), Bytes::from_static(b"right"));
+        disk.offer("c@d", posted(5, 5), Bytes::from_static(b"wrong"));
+        assert!(written("c@d").await);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(
+            disk.get("c@d", None).await,
+            right,
+            "the later offer is dropped"
+        );
+
+        // A version 1 file, as an earlier release wrote it.
+        let path = disk.path(key("a@b"));
+        let mut old = std::fs::read(&path).unwrap();
+        old[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        std::fs::write(&path, old).unwrap();
+        assert_eq!(disk.get("a@b", None).await, None);
+        assert!(!path.exists(), "the old file is removed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
     async fn a_hit_refreshes_the_file_time() {
         let dir =
             std::env::temp_dir().join(format!("infinidysk-disk-touch-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
-        disk.offer("a@b", Bytes::from_static(b"body"));
+        disk.offer("a@b", posted(0, 4), Bytes::from_static(b"body"));
         for _ in 0..500 {
             if disk.stats().items == 1 {
                 break;
@@ -598,14 +748,14 @@ mod tests {
         std::fs::create_dir_all(&real).unwrap();
         std::os::unix::fs::symlink(&real, &alias).unwrap();
         let first = Disk::open(alias.clone(), 1 << 30, 3600).await.unwrap();
-        first.offer("a@b", Bytes::from_static(b"body"));
+        first.offer("a@b", posted(0, 4), Bytes::from_static(b"body"));
         until(|| first.stats().items == 1).await;
 
         let second = Disk::open(real, 1 << 30, 3600).await.unwrap();
         std::fs::remove_file(alias).unwrap();
         assert_eq!(
-            second.get("a@b", None).await.as_deref(),
-            Some(&b"body"[..]),
+            second.get("a@b", None).await,
+            Some((Bytes::from_static(b"body"), posted(0, 4))),
             "the cache still read through the removed link"
         );
         std::fs::remove_dir_all(base).unwrap();
@@ -639,7 +789,7 @@ mod tests {
         let dir =
             std::env::temp_dir().join(format!("infinidysk-disk-stats-{}", std::process::id()));
         let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
-        disk.offer("a@b", Bytes::from_static(b"body"));
+        disk.offer("a@b", posted(0, 4), Bytes::from_static(b"body"));
         for _ in 0..500 {
             let stats = disk.stats();
             if stats.items == 1 && !stats.indexing {
