@@ -2,7 +2,9 @@
 # No network, no provider and no configuration. Build from the repository root:
 #   docker build -f tools/yenc-bench/Dockerfile -t yenc-bench .
 FROM ubuntu:26.04 AS build
-RUN apt-get update \
+# archive.ubuntu.com did not answer on 2026-11-30; this mirror did. arm64 uses another host.
+RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com#http://azure.archive.ubuntu.com#' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
@@ -19,7 +21,8 @@ RUN cargo build --release --locked -p infinidysk-yenc --example paired \
 
 FROM ubuntu:26.04
 # rapidyenc is C++.
-RUN apt-get update \
+RUN sed -i -E 's#http://(archive|security)\.ubuntu\.com#http://azure.archive.ubuntu.com#' /etc/apt/sources.list.d/ubuntu.sources \
+    && apt-get update \
     && apt-get install -y --no-install-recommends libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=build /usr/local/bin/paired /usr/local/bin/paired
