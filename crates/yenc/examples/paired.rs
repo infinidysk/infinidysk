@@ -13,6 +13,10 @@
 //! from the floor. Such a row cannot be judged, so it prints `noisy` and never fails the
 //! gate. A row far above or far below its floor keeps its verdict.
 //!
+//! Exit codes: 0 when no row failed, `TIMING_MISS` when a row was below its floor. Any other
+//! code means that the benchmark stopped before its end: a wrong decoded byte, a wrong CRC
+//! or a crash. The caller must not take that for a timing result.
+//!
 //! The article rows decode `ARTICLES` different articles, as a stream does. Each article
 //! is first copied into one buffer, as it arrives in the read buffer of the NNTP client,
 //! and only the decoding is timed.
@@ -39,6 +43,8 @@ unsafe extern "C" {
 }
 
 const ROUNDS: usize = 7;
+/// The exit code for a row below its floor. A panic exits with 101.
+const TIMING_MISS: i32 = 3;
 /// About 700 KB, the usual article size.
 const ARTICLE: usize = 716_800;
 /// Different articles in the corpus. One article decoded over and over lets the CPU learn
@@ -467,6 +473,7 @@ fn probe_one() {
     let mut input = wire.clone();
     let mut out = Vec::with_capacity(ARTICLE + DECODE_SLACK);
     speeds.push(fixed_speed(&input, &mut out));
+    assert!(out == article[0].0, "probe: wrong output");
     // "nothing"
     speeds.push(fixed_speed(&input, &mut out));
     // "new output pages"
@@ -481,8 +488,10 @@ fn probe_one() {
     // "other page faults": 2048 new pages that the decoder never uses.
     drop(black_box(vec![1u8; 8 << 20]));
     speeds.push(fixed_speed(&input, &mut out));
-    // "sleep"
+    // "sleep". The CPU clock can fall while the process sleeps, so one timing is not
+    // counted.
     std::thread::sleep(std::time::Duration::from_millis(100));
+    fixed_speed(&input, &mut out);
     speeds.push(fixed_speed(&input, &mut out));
     // "fork (child)": the child reads the input pages of this process and writes to its
     // own copies of the output pages.
@@ -517,17 +526,38 @@ fn levels(mut speeds: Vec<f64>) -> String {
 /// Times each kernel that this CPU supports in `PROBES` new processes. A kernel that has
 /// two speeds between processes shows two levels in its row.
 ///
-/// Each process is pinned to one of the first four CPUs in turn, with `taskset`, when the
-/// container may do that.
+/// Each process is pinned to one of the first four CPUs in turn, with `taskset`. When the
+/// container may not do that, no process is pinned and the output says so. The timings of
+/// every process are printed after the table, with its CPU.
+///
+/// Exits with 1 when a probe process failed.
 fn probe() {
     use std::process::Command;
     let exe = std::env::current_exe().expect("the path of this benchmark");
     let cpus = std::thread::available_parallelism()
         .map_or(1, usize::from)
         .min(4);
+    let pinned = (0..cpus).all(|cpu| {
+        let pin = Command::new("taskset")
+            .args(["-c", &cpu.to_string(), "true"])
+            .output();
+        pin.is_ok_and(|output| output.status.success())
+    });
     println!(
         "Rust only, {PROBES} new processes per kernel. MB/s as: lowest to highest (processes)."
     );
+    if pinned {
+        println!(
+            "Each process is pinned to one CPU, in turn CPU 0 to {}. The levels in a row mix \
+             these CPUs; the column \"CPUs with two levels\" and the raw timings do not.",
+            cpus - 1
+        );
+    } else {
+        println!(
+            "NOT PINNED: this container may not choose a CPU, so a process can move between \
+             CPUs. A speed difference can then come from the CPU."
+        );
+    }
     println!();
     println!(
         "The last column is for one article with two buffers that stay. It counts the \
@@ -537,53 +567,74 @@ fn probe() {
     println!();
     println!(
         "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
-         escape rate | every byte escaped | one article, fixed buffers | level changed after |"
+         escape rate | every byte escaped | one article, fixed buffers | CPUs with two levels \
+         | level changed after |"
     );
-    println!("|---|---|---|---|---|---|---|");
+    println!("|---|---|---|---|---|---|---|---|");
+    let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
+    let mut raw = Vec::new();
+    let mut failures = 0;
     for kernel in rust::kernels() {
         let mut columns: [Vec<f64>; 4] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
         let mut changed = [0; STEPS.len()];
         let mut fork_failed = false;
+        // The first fixed-buffer speed of each process, by CPU.
+        let mut by_cpu = vec![Vec::new(); cpus];
         for process in 0..PROBES {
-            let on_cpu = Command::new("taskset")
-                .args(["-c", &(process % cpus).to_string()])
-                .arg(&exe)
+            let cpu = process % cpus;
+            let mut command = if pinned {
+                let mut command = Command::new("taskset");
+                command.args(["-c", &cpu.to_string()]).arg(&exe);
+                command
+            } else {
+                Command::new(&exe)
+            };
+            let output = command
                 .arg("--probe-one")
                 .env("YENC_KERNEL", kernel)
-                .output();
-            let output = match on_cpu {
-                Ok(output) if output.status.success() => output,
-                // No `taskset`, or the container may not use that CPU.
-                _ => Command::new(&exe)
-                    .arg("--probe-one")
-                    .env("YENC_KERNEL", kernel)
-                    .output()
-                    .expect("the benchmark starts itself"),
-            };
-            let speeds: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+                .output()
+                .expect("the benchmark starts itself");
+            let text = String::from_utf8_lossy(&output.stdout);
+            let speeds: Vec<f64> = text
                 .split_whitespace()
                 .filter_map(|speed| speed.parse().ok())
                 .collect();
-            let [first, shifted, far, again, twice, escaped, ref fixed @ ..] = speeds[..] else {
-                println!("| {kernel} | a probe process failed | | | | | |");
-                continue;
-            };
-            let &[
-                base,
-                same,
-                output_pages,
-                input_pages,
-                faults,
-                sleep,
-                child,
-                parent,
-            ] = fixed
+            let (
+                true,
+                &[
+                    first,
+                    shifted,
+                    far,
+                    again,
+                    twice,
+                    escaped,
+                    base,
+                    same,
+                    output_pages,
+                    input_pages,
+                    faults,
+                    sleep,
+                    child,
+                    parent,
+                ],
+            ) = (output.status.success(), &speeds[..])
             else {
-                println!("| {kernel} | a probe process failed | | | | | |");
+                failures += 1;
+                raw.push(format!(
+                    "{kernel} FAILED ({}): {} {}",
+                    output.status,
+                    text.trim(),
+                    String::from_utf8_lossy(&output.stderr).trim()
+                ));
                 continue;
             };
-            let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
+            let cpu_name = if pinned {
+                cpu.to_string()
+            } else {
+                "-".to_owned()
+            };
+            raw.push(format!("{kernel} {cpu_name} {}", text.trim()));
             if !same_level(first, again) {
                 in_time += 1;
             } else if !same_level(first, shifted) || !same_level(first, far) {
@@ -604,21 +655,47 @@ fn probe() {
             for (count, (before, after)) in changed.iter_mut().zip(steps) {
                 *count += usize::from(after > 0.0 && !same_level(before, after));
             }
+            by_cpu[cpu].push(base);
             columns[0].push(first);
             columns[1].push(twice);
             columns[2].push(escaped);
             columns[3].push(base);
         }
         let [article, twice, escaped, fixed] = columns.map(levels);
+        // A CPU has two levels when two of its own processes differ.
+        let two_levels = by_cpu.iter().filter(|speeds| {
+            let lowest = speeds.iter().copied().fold(f64::INFINITY, f64::min);
+            speeds.iter().any(|&speed| !same_level(lowest, speed))
+        });
+        let two_levels = if pinned {
+            format!("{} of {cpus}", two_levels.count())
+        } else {
+            "not pinned".to_owned()
+        };
         let mut changed: Vec<String> = changed.iter().map(usize::to_string).collect();
         if fork_failed {
             changed[5] = "no fork".to_owned();
         }
         println!(
             "| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} | {fixed} \
-             | {} |",
+             | {two_levels} | {} |",
             changed.join(" / ")
         );
+    }
+    println!();
+    println!(
+        "Raw probe timings, MB/s. Each line is one process: kernel, CPU, the article with the \
+         input at offset 0, 16, 2048 and 0, twice the escape rate, every byte escaped, then \
+         fixed buffers: first, and after each step in the order above."
+    );
+    println!();
+    for line in raw {
+        println!("{line}");
+    }
+    if failures > 0 {
+        println!();
+        println!("ERROR: {failures} probe processes failed. Their lines above say how.");
+        std::process::exit(1);
     }
 }
 
@@ -630,6 +707,7 @@ fn probe_level() {
     let input = articles(&corpus, ARTICLE).remove(0).1;
     let mut out = Vec::with_capacity(ARTICLE + DECODE_SLACK);
     let mut speeds: Vec<f64> = (0..9).map(|_| fixed_speed(&input, &mut out)).collect();
+    assert!(out == corpus, "probe: wrong output");
     speeds.sort_by(f64::total_cmp);
     println!("{:.0}", speeds[speeds.len() / 2]);
 }
@@ -741,6 +819,6 @@ fn main() {
         println!("GATE: pass");
     } else {
         println!("GATE: FAIL in {}", failed.join("; "));
-        std::process::exit(1);
+        std::process::exit(TIMING_MISS);
     }
 }

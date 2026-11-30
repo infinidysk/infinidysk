@@ -40,11 +40,13 @@ jobs:
             --label "org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
             --label "org.opencontainers.image.description=infinidysk yEnc benchmark for volunteers" \
             -t "$IMAGE:${{ matrix.arch }}" .
-          # The image must run here before anyone is asked to run it.
+          # The image must run here before anyone is asked to run it. A row below its floor
+          # does not fail this step. A wrong decoded byte, a wrong CRC or a crash does, and
+          # then the image is not pushed.
           docker run --rm "$IMAGE:${{ matrix.arch }}"
           # The optional mode too. A runner has no hardware counters, so this only shows
           # that the mode runs to its end.
-          docker run --rm --privileged "$IMAGE:${{ matrix.arch }}" perf || true
+          docker run --rm --privileged "$IMAGE:${{ matrix.arch }}" perf
           docker push "$IMAGE:${{ matrix.arch }}"
 
   manifest:
