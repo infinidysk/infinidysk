@@ -1300,11 +1300,21 @@ async fn fetch(
         let body = match body {
             Ok((data, explained)) if cached && data.len() != size => {
                 let expect = expect.filter(|_| !explained);
-                client
+                match client
                     .provider_body_with(id, workload, probe, None, expect)
                     .await
-                    .map(|body| (body.data, explained))
-                    .map_err(Arc::new)
+                {
+                    // As above: no copy fits an untrusted guess, so play one as posted.
+                    Err(Error::Placement(placement)) if !segment.trusted => {
+                        unresolved(segment, hole, expect, &placement);
+                        client
+                            .provider_body_with(id, workload, probe, None, None)
+                            .await
+                            .map(|body| (body.data, true))
+                            .map_err(Arc::new)
+                    }
+                    body => body.map(|body| (body.data, explained)).map_err(Arc::new),
+                }
             }
             body => body,
         };

@@ -246,3 +246,32 @@ async fn a_damaged_repair_still_plays_a_copy_that_fits_nowhere() {
     );
     assert!(bytes[900..].iter().all(|&b| b == 0), "padded to the layout");
 }
+
+#[tokio::test]
+async fn a_damaged_repair_with_a_cached_misfit_still_plays_a_copy_that_fits_nowhere() {
+    let (data, mut articles) = file(2);
+    articles[0] = placed(&id(0), 1, 9, 9000, 4500, &[0xAB; 900]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Err(infinidysk_nntp::Error::Repair("stored article is corrupt"))
+        }))
+    }));
+    let cache = Arc::new(infinidysk_stream::Cache::new(true, 1 << 20));
+    // A copy that fit nowhere, cached by an earlier read.
+    cache.insert(&id(0), bytes::Bytes::from_static(&[0xCD; 900]));
+    let mut reader =
+        SegmentReader::new(client, layout(&[1000, 1000], false, 0..2000), 1).with_cache(cache);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(
+        bytes[..900].iter().all(|&b| b == 0xAB),
+        "the provider's copy plays"
+    );
+    assert!(
+        bytes[900..1000].iter().all(|&b| b == 0),
+        "padded to the layout"
+    );
+    assert_eq!(&bytes[1000..], &data[1000..]);
+}

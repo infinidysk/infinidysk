@@ -283,8 +283,12 @@ pub(super) async fn fetch(
     trusted: bool,
     proof: Option<&Par2Proof>,
 ) -> (Probe, Option<Bytes>) {
+    // An untrusted layout's guess is only a preference. Playback plays a copy, or a local
+    // repair, that fits nowhere, so the check reads it again without the guess.
     let read = match articles.read(segment, expect, proof).await {
-        Err(NntpError::Placement(_)) if !trusted => articles.read(segment, None, proof).await,
+        Err(NntpError::Placement(_) | NntpError::Repair(_)) if !trusted => {
+            articles.read(segment, None, proof).await
+        }
         read => read,
     };
     let probe = match read {
@@ -429,6 +433,42 @@ mod tests {
         assert!(matches!(probe, Probe::Corrupt));
         // Playback serves the provider's copy of an untrusted layout, so the check does.
         let (probe, data) = fetch(&Misplaced, &segment, expect, false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap().len(), 900);
+    }
+
+    /// A local repair that is shorter than the layout's guess, and no provider copy.
+    struct ShortRepair;
+
+    impl Articles for ShortRepair {
+        fn stat<'a>(&'a self, _: &'a str) -> ArticleFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
+            Box::pin(async move {
+                match expect {
+                    Some(_) => Err(NntpError::Repair(
+                        "posted range differs from the requested article",
+                    )),
+                    None => Ok(Bytes::from_static(&[1; 900])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_misses_an_untrusted_guess_is_still_checked() {
+        let segment = Segment {
+            id: "a".into(),
+            size: 1000,
+            fallbacks: Vec::new(),
+        };
+        let expect = Some(Expect::exact(0, 1000));
+        let (probe, _) = fetch(&ShortRepair, &segment, expect, true, None).await;
+        assert!(matches!(probe, Probe::Inconclusive(NntpError::Repair(_))));
+        // Playback reads an untrusted layout's repair without the guess, so the check does.
+        let (probe, data) = fetch(&ShortRepair, &segment, expect, false, None).await;
         assert!(matches!(probe, Probe::Present));
         assert_eq!(data.unwrap().len(), 900);
     }

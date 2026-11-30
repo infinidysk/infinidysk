@@ -58,6 +58,8 @@ struct Key {
     id: String,
     expect: Option<Expect>,
     size: Option<u32>,
+    /// An untrusted check may accept a copy that fits nowhere; a trusted one never does.
+    trusted: bool,
     /// A STAT receipt must not satisfy a BODY probe.
     body: bool,
 }
@@ -236,6 +238,7 @@ impl Health {
                                 id: segment.id.clone(),
                                 expect: placed.then_some(expect).flatten(),
                                 size: placed.then_some(segment.size),
+                                trusted: placed && trusted,
                                 body,
                             })
                         });
