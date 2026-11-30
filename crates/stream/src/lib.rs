@@ -17,7 +17,7 @@ use bytes::Bytes;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Expect, Progress, RepairKey, Workload};
+use infinidysk_nntp::{Client, Error, Expect, Placement, Progress, RepairKey, Workload};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -122,9 +122,12 @@ pub struct Segment {
     pub message_id: String,
     /// Exact decoded size.
     pub size: u64,
-    /// `=ypart` offset in the posted file, when known; a provider serving another part
-    /// then fails over instead of being played.
-    pub begin: Option<u64>,
+    /// Where the layout puts the article in its posted file; a provider serving a copy
+    /// posted elsewhere then fails over to one that fits.
+    pub expect: Option<Expect>,
+    /// The layout's sizes are measured, so a copy that fits nowhere is corrupt. Without
+    /// it a fitting copy is only preferred, and with none the provider's copy is played.
+    pub trusted: bool,
 }
 
 /// A file's segments in order.
@@ -165,7 +168,8 @@ impl Layout {
                 ));
             };
             if !segment.message_id.is_empty()
-                || segment.begin != Some(key.range.start)
+                || !segment.trusted
+                || segment.expect.map(|expect| expect.offset) != Some(key.range.start)
                 || key.range.is_empty()
                 || segment.size != key.range.len()
                 || key.range.end > key.file_length
@@ -444,6 +448,8 @@ pub struct SegmentReader {
     access: Option<Access>,
     filler: Filler,
     gaps: Option<Arc<Gaps>>,
+    /// The library item read, for warnings.
+    item: Option<Arc<str>>,
     /// Segment the reader has been waiting for, and since when; traced reads only.
     waiting: Option<(usize, Instant)>,
     /// When the last [`Event::Sample`] was recorded.
@@ -491,6 +497,7 @@ impl SegmentReader {
             access: None,
             filler: Filler::Zeros,
             gaps: None,
+            item: None,
             waiting: None,
             sampled: None,
             diverged: None,
@@ -582,6 +589,13 @@ impl SegmentReader {
         self
     }
 
+    /// Names the library item read in warnings.
+    #[must_use]
+    pub fn with_item(mut self, item: impl std::fmt::Display) -> Self {
+        self.item = Some(item.to_string().into());
+        self
+    }
+
     fn hole(&self, index: usize) -> Hole {
         Hole {
             index,
@@ -591,6 +605,7 @@ impl SegmentReader {
             access: self.access.clone(),
             gaps: self.gaps.clone(),
             omitted: self.layout.omitted.get(&index).copied(),
+            item: self.item.clone(),
         }
     }
 
@@ -1246,6 +1261,7 @@ fn is_transient(error: &io::Error) -> bool {
 }
 
 /// Where [`fetch`] gets a body.
+#[derive(Clone, Copy)]
 enum Source<'a> {
     Direct,
     /// Through the cache, joining a fetch already in flight.
@@ -1264,6 +1280,7 @@ struct Hole {
     access: Option<Access>,
     gaps: Option<Arc<Gaps>>,
     omitted: Option<Omitted>,
+    item: Option<Arc<str>>,
 }
 
 /// Body sized exactly to the segment. Articles unusable on every provider are filled
@@ -1283,10 +1300,24 @@ async fn fetch(
     }
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
-    let (id, expect) = (&segment.message_id, segment.begin.map(Expect::at));
+    let id = &segment.message_id;
+    // An untrusted layout's guess is checked until the file has shown it is wrong.
+    let expect = segment.expect.filter(|_| {
+        segment.trusted
+            || hole
+                .gaps
+                .as_ref()
+                .is_none_or(|gaps| gaps.validates(hole.index))
+    });
+    // Placed by offset on trusted runs, as before; the size decides below.
+    let placed = segment.expect.filter(|_| segment.trusted);
     let repaired = match &hole.omitted {
         Some(key) => client.repaired_omitted(key).await,
-        None => client.repaired(id, expect).await,
+        None => {
+            client
+                .repaired(id, placed.map(|expect| Expect::at(expect.offset)))
+                .await
+        }
     };
     // A damaged local repair must not hide a provider's copy. Its error is reported only
     // when no provider has the article, and it skips the gap filler: a repair existed.
@@ -1294,12 +1325,18 @@ async fn fetch(
         Ok(repaired) => (repaired, None),
         Err(error) => (None, Some(io::Error::other(Arc::new(error)))),
     };
+    // A repair that misses an untrusted guess is a copy as posted: a provider copy that
+    // fits is preferred, and the repair plays when no provider has one.
+    let mut as_posted = None;
     if let Some(body) = repaired {
         if body.data.len() == size {
             if let Some(gaps) = &hole.gaps {
                 gaps.repaired(hole.index);
             }
             return Ok((body.data, false));
+        }
+        if !segment.trusted && !strict {
+            as_posted = Some(body.data);
         }
         local = Some(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1318,40 +1355,61 @@ async fn fetch(
     let body = if id.is_empty() {
         Err(Arc::new(Error::NotFound))
     } else {
-        match source {
-            Source::Direct => client
-                .provider_body_with(id, workload, probe, progress.as_ref(), expect)
-                .await
-                .map(|body| body.data)
-                .map_err(Arc::new),
-            Source::Shared(cache) => {
-                cache
-                    .body(client, id, workload, expect, probe, progress)
-                    .await
-            }
-            Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, probe).await,
-            Source::Hedge(None) => client
-                .provider_hedge(id, probe, expect)
-                .await
-                .map(|body| body.data)
-                .map_err(Arc::new),
+        let resend = progress.clone();
+        let body = request(client, source, id, workload, expect, probe, progress).await;
+        match body {
+            // No provider has a copy that fits an untrusted guess: play one as posted.
+            Err(error) if !segment.trusted => match &*error {
+                Error::Placement(placement) => {
+                    unresolved(segment, hole, expect, placement);
+                    request(client, source, id, workload, None, probe, resend)
+                        .await
+                        .map(|data| (data, true))
+                }
+                _ => Err(error),
+            },
+            body => body.map(|data| (data, false)),
         }
     };
     if let Some(local) = local {
         // A wrong-size cache entry must not stand in for a provider's copy of a repair.
+        // It is asked again as the copy was found: a copy that fit nowhere, without
+        // the layout's guess.
         let body = match body {
-            Ok(data) if cached && data.len() != size => client
-                .provider_body_with(id, workload, probe, None, expect)
-                .await
-                .map(|body| body.data)
-                .map_err(Arc::new),
+            Ok((data, explained)) if cached && data.len() != size => {
+                let expect = expect.filter(|_| !explained);
+                match client
+                    .provider_body_with(id, workload, probe, None, expect)
+                    .await
+                {
+                    // As above: no copy fits an untrusted guess, so play one as posted.
+                    Err(Error::Placement(placement)) if !segment.trusted => {
+                        unresolved(segment, hole, expect, &placement);
+                        client
+                            .provider_body_with(id, workload, probe, None, None)
+                            .await
+                            .map(|body| (body.data, true))
+                            .map_err(Arc::new)
+                    }
+                    body => body.map(|body| (body.data, explained)).map_err(Arc::new),
+                }
+            }
             body => body,
         };
-        let data = match body.map_err(io::Error::other) {
-            Ok(data) => data,
+        let (data, explained) = match body.map_err(io::Error::other) {
+            Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
             Err(error) if is_transient(&error) => return Err(error),
-            Err(_) => return Err(local),
+            Err(_) => match as_posted {
+                Some(data) => {
+                    if let Some(gaps) = &hole.gaps {
+                        gaps.repaired(hole.index);
+                    }
+                    // Warns, throttled, that the repair is aligned to the layout.
+                    return sized(&data, segment, size, hole, strict);
+                }
+                None => return Err(local),
+            },
         };
         if data.len() == size {
             // A later read whose repair is gone must ask providers, not fill.
@@ -1360,11 +1418,22 @@ async fn fetch(
             }
             return Ok((data, false));
         }
+        if !strict && (explained || expect.is_some()) {
+            if let Some(gaps) = &hole.gaps {
+                gaps.served(hole.index);
+            }
+            return Ok((resized(&data, size), false));
+        }
         return sized(&data, segment, size, hole, strict);
     }
     match body {
-        Ok(data) if data.len() == size => Ok((data, false)),
-        Ok(data) => sized(&data, segment, size, hole, strict),
+        Ok((data, _)) if data.len() == size => Ok((data, false)),
+        // The copy fits the layout's guess (the end of untrusted data needs only the bytes
+        // a reader uses), or it was named above as fitting nowhere.
+        Ok((data, explained)) if !strict && (explained || expect.is_some()) => {
+            Ok((resized(&data, size), false))
+        }
+        Ok((data, _)) => sized(&data, segment, size, hole, strict),
         Err(error)
             if !strict
                 && matches!(
@@ -1401,6 +1470,78 @@ async fn fetch(
     }
 }
 
+/// A body from `source`; `expect` as in [`Client::body_with`].
+async fn request(
+    client: &Arc<Client>,
+    source: Source<'_>,
+    id: &str,
+    workload: Workload,
+    expect: Option<Expect>,
+    probe: Option<&Probe>,
+    progress: Option<Progress>,
+) -> Result<Bytes, Arc<Error>> {
+    match source {
+        Source::Direct => client
+            .provider_body_with(id, workload, probe, progress.as_ref(), expect)
+            .await
+            .map(|body| body.data)
+            .map_err(Arc::new),
+        Source::Shared(cache) => {
+            cache
+                .body(client, id, workload, expect, probe, progress)
+                .await
+        }
+        Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, probe).await,
+        Source::Hedge(None) => client
+            .provider_hedge(id, probe, expect)
+            .await
+            .map(|body| body.data)
+            .map_err(Arc::new),
+    }
+}
+
+/// No provider has a copy of an untrusted segment posted where the layout guesses: the
+/// guess or every provider is wrong. Remembered for the file so it is asked once.
+fn unresolved(segment: &Segment, hole: &Hole, expect: Option<Expect>, placement: &Placement) {
+    let paused = hole
+        .gaps
+        .as_ref()
+        .is_some_and(|gaps| gaps.unresolved(hole.index));
+    let expect = expect.unwrap_or(Expect::at(0));
+    // Analysis reads share no file state; playback names the file once a minute.
+    if let Some(suppressed) = hole.gaps.as_ref().and_then(|gaps| gaps.log()) {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            segment = hole.index,
+            expected_offset = expect.offset,
+            expected_min_len = expect.min_len,
+            expected_max_len = expect.max_len,
+            offset = placement.offset,
+            len = placement.len,
+            decoded = placement.decoded,
+            file_size = placement.file_size,
+            part = placement.part,
+            total = placement.total,
+            layout_offset = hole.at,
+            basis = "untrusted",
+            provider = placement.provider,
+            providers = placement.providers,
+            agree = placement.agree,
+            size = segment.size,
+            reason = "no provider has a copy posted where the layout guesses",
+            suppressed,
+            "playing a segment as posted"
+        );
+    }
+    if paused {
+        tracing::warn!(
+            item = hole.item.as_deref(),
+            reason = "segments disagree with the file's untrusted layout",
+            "no longer checking where this file's segments are posted until it is idle"
+        );
+    }
+}
+
 /// A provider body whose size disagrees with the layout: strict reads fail, playback aligns it.
 fn sized(
     data: &[u8],
@@ -1425,11 +1566,16 @@ fn sized(
             "aligning segment to layout size"
         );
     }
-    // ponytail: with a known `begin` a wrong part already failed over; a size
-    // that still disagrees is padded or cut with a warning.
+    // ponytail: a size that still disagrees without an expectation is padded or cut
+    // with a warning.
+    Ok((resized(data, size), false))
+}
+
+/// `data` padded with zeros or cut to `size`.
+fn resized(data: &[u8], size: usize) -> Bytes {
     let mut data = data.to_vec();
     data.resize(size, 0);
-    Ok((data.into(), false))
+    data.into()
 }
 
 #[cfg(test)]

@@ -17,6 +17,9 @@ const IN_A_ROW_WINDOW: Duration = Duration::from_secs(30);
 const EXPIRY: Duration = Duration::from_mins(5);
 /// One fill or alignment warning per file this often.
 const LOG_EVERY: Duration = Duration::from_secs(60);
+/// Segments that fit nowhere before a file's untrusted layout stops being checked: past
+/// this the layout is the likelier culprit, and each check costs a provider sweep.
+const PAUSE_AFTER: usize = 3;
 
 #[derive(Debug, Default)]
 pub struct Gaps {
@@ -33,6 +36,8 @@ struct State {
     filled: BTreeSet<usize>,
     /// Recorded holes served by a repair or provider for this read version.
     served: BTreeSet<usize>,
+    /// Segments no provider has a copy of that fits the untrusted layout.
+    unresolved: BTreeSet<usize>,
     /// Damage is capped as health caps a `degraded` file.
     budget: bool,
     in_a_row: Vec<Instant>,
@@ -88,6 +93,25 @@ impl Gaps {
         state.known.remove(&index);
         state.found.remove(&index);
         state.filled.remove(&index);
+    }
+
+    /// Whether a read of segment `index` still checks where its copy is posted against
+    /// the file's untrusted layout.
+    pub(crate) fn validates(&self, index: usize) -> bool {
+        let mut state = self.lock();
+        state.expire();
+        state.unresolved.len() < PAUSE_AFTER && !state.unresolved.contains(&index)
+    }
+
+    /// No provider has a copy of segment `index` that fits the untrusted layout; `true`
+    /// when this stops the file's checks.
+    pub(crate) fn unresolved(&self, index: usize) -> bool {
+        let mut state = self.lock();
+        state.expire();
+        let before = state.unresolved.len();
+        state.unresolved.insert(index);
+        state.last_event = Some(Instant::now());
+        before < PAUSE_AFTER && state.unresolved.len() == PAUSE_AFTER
     }
 
     /// The reader moved onto a good segment.
@@ -176,6 +200,7 @@ impl State {
         if self.last_event.is_some_and(|at| at.elapsed() >= EXPIRY) {
             self.found.clear();
             self.filled.clear();
+            self.unresolved.clear();
             self.in_a_row.clear();
             self.last_event = None;
         }
@@ -219,6 +244,25 @@ mod tests {
         assert!(gaps.stale());
         gaps.refresh(BTreeSet::new(), false);
         assert!(!gaps.is_hole(22), "found holes expire");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn stops_checking_a_layout_that_fits_nowhere_until_expiry() {
+        let gaps = Gaps::default();
+        assert!(gaps.validates(4));
+        assert!(!gaps.unresolved(4));
+        assert!(
+            !gaps.validates(4),
+            "a segment that fit nowhere is asked once"
+        );
+        assert!(gaps.validates(5));
+        assert!(!gaps.unresolved(5));
+        assert!(gaps.unresolved(9), "the third pauses the file");
+        assert!(!gaps.validates(20));
+        assert!(!gaps.unresolved(21), "pausing is reported once");
+
+        tokio::time::advance(EXPIRY).await;
+        assert!(gaps.validates(4), "checks resume once the file is idle");
     }
 
     #[tokio::test(start_paused = true)]

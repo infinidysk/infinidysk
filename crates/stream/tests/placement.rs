@@ -1,0 +1,311 @@
+//! A provider serving another post's article under a segment's id.
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
+
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use infinidysk_core::Segments;
+use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_stream::{Fault, Gaps, Layout, Report, Segment, SegmentReader};
+use infinidysk_testkit::{Article, LoopbackServer, placed};
+use tokio::io::{AsyncReadExt, AsyncSeekExt};
+
+const SIZE: usize = 1000;
+
+/// A file of `count` articles of [`SIZE`] bytes, posted with ids `f-<index>@test`.
+fn file(count: usize) -> (Vec<u8>, Vec<Article>) {
+    let data: Vec<u8> = (0..count * SIZE)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let articles = data
+        .chunks(SIZE)
+        .enumerate()
+        .map(|(i, payload)| placed(&id(i), i + 1, count, data.len(), i * SIZE, payload))
+        .collect();
+    (data, articles)
+}
+
+fn id(index: usize) -> String {
+    format!("f-{index}@test")
+}
+
+/// A layout over articles claimed to hold `sizes`, as `vfs` builds one for a file whose
+/// posted bytes `data` are read.
+fn layout(sizes: &[u32], trusted: bool, data: std::ops::Range<u64>) -> Arc<Layout> {
+    let segments = Segments {
+        items: sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &size)| infinidysk_core::Segment {
+                id: id(i),
+                size,
+                fallbacks: Vec::new(),
+            })
+            .collect(),
+        sizes_trusted: trusted,
+        ..Segments::default()
+    };
+    let expects = Expect::for_run(&segments, 0, data);
+    Arc::new(Layout::new(
+        segments
+            .items
+            .iter()
+            .zip(expects)
+            .map(|(s, expect)| Segment {
+                message_id: s.id.clone(),
+                size: u64::from(s.size),
+                expect,
+                trusted,
+            })
+            .collect(),
+    ))
+}
+
+/// A client asking `servers` in order, each on its own backbone.
+fn client(servers: &[&LoopbackServer]) -> Arc<Client> {
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    Arc::new(Client::new(servers.iter().zip(0..).map(
+        |(server, priority)| {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap();
+            Provider {
+                pool: Pool::new(endpoint, config, Downloads::new(8)).unwrap(),
+                key: format!("p{priority}"),
+                name: String::new(),
+                priority,
+                backbone: Some(format!("b{priority}")),
+            }
+        },
+    )))
+}
+
+type Seen = Arc<Mutex<Vec<(usize, Fault)>>>;
+
+/// What a reader with `report` reported, once it is dropped.
+fn reports() -> (Report, Seen) {
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let report: Report = Arc::new(move |index, fault| sink.lock().unwrap().push((index, fault)));
+    (report, seen)
+}
+
+#[tokio::test]
+async fn a_wrong_article_on_one_provider_is_replaced_by_the_one_that_fits() {
+    let (data, articles) = file(4);
+    // Another post's article under the first id: another part with the same length, and
+    // the first part of a post with another length, part count and file size.
+    let others = [
+        placed(&id(0), 2, 4, data.len(), SIZE, &data[SIZE..2 * SIZE]),
+        placed(&id(0), 1, 9, 9000, 0, &[0xAB; 768]),
+    ];
+    for trusted in [true, false] {
+        for other in others.clone() {
+            let mut first = articles.clone();
+            first[0] = other;
+            let wrong = LoopbackServer::start(first).await.unwrap();
+            let right = LoopbackServer::start(articles.clone()).await.unwrap();
+            let (report, seen) = reports();
+            let mut reader = SegmentReader::new(
+                client(&[&wrong, &right]),
+                layout(&[1000; 4], trusted, 0..4000),
+                1,
+            )
+            .with_report(report)
+            .with_gaps(Arc::new(Gaps::default()));
+            let mut bytes = Vec::new();
+            reader.read_to_end(&mut bytes).await.unwrap();
+            drop(reader);
+            assert_eq!(bytes, data, "trusted {trusted}");
+            assert!(seen.lock().unwrap().is_empty(), "nothing is reported");
+            assert_eq!(
+                right.body_commands(),
+                1,
+                "only the wrong article was asked again"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn no_fitting_copy_is_corrupt_when_trusted_and_played_when_not() {
+    let (data, mut articles) = file(3);
+    articles[1] = placed(&id(1), 1, 9, 9000, SIZE, &[0xAB; 900]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    for trusted in [true, false] {
+        let (report, seen) = reports();
+        let mut reader =
+            SegmentReader::new(client(&[&server]), layout(&[1000; 3], trusted, 0..3000), 1)
+                .with_report(report)
+                .with_gaps(Arc::new(Gaps::default()));
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        drop(reader);
+        assert_eq!(bytes[..SIZE], data[..SIZE]);
+        assert_eq!(bytes[2 * SIZE..], data[2 * SIZE..]);
+        let middle = &bytes[SIZE..2 * SIZE];
+        if trusted {
+            assert!(middle.iter().all(|&b| b == 0), "filled");
+            assert_eq!(*seen.lock().unwrap(), [(1, Fault::Corrupt)]);
+        } else {
+            // The provider's copy, padded to the layout as before.
+            assert!(middle[..900].iter().all(|&b| b == 0xAB));
+            assert!(middle[900..].iter().all(|&b| b == 0));
+            assert!(seen.lock().unwrap().is_empty(), "a guess is no evidence");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_untrusted_size_is_checked_three_times_then_played_as_before() {
+    let (data, articles) = file(6);
+    let a = LoopbackServer::start(articles.clone()).await.unwrap();
+    let b = LoopbackServer::start(articles).await.unwrap();
+    // One claimed size is 4 bytes too long, so every later guessed offset is off by 4.
+    let sizes = [1000, 1004, 1000, 1000, 1000, 1000];
+    let (report, seen) = reports();
+    let gaps = Arc::new(Gaps::default());
+    let mut reader = SegmentReader::new(client(&[&a, &b]), layout(&sizes, false, 0..6004), 1)
+        .with_report(report)
+        .with_gaps(Arc::clone(&gaps));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    let before = [&data[..2 * SIZE], &[0; 4], &data[2 * SIZE..]].concat();
+    assert_eq!(bytes, before, "the bytes played before");
+    // Segments 1 to 3 were asked of both providers and once more; then checks stopped.
+    assert_eq!((a.body_commands(), b.body_commands()), (9, 3));
+
+    reader.seek(std::io::SeekFrom::Start(0)).await.unwrap();
+    bytes.clear();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    drop(reader);
+    assert_eq!(bytes, before);
+    assert_eq!(
+        (a.body_commands(), b.body_commands()),
+        (15, 3),
+        "a read again asks once per segment"
+    );
+    assert!(seen.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_end_of_untrusted_data_needs_only_the_bytes_read() {
+    let (data, mut articles) = file(3);
+    let right = LoopbackServer::start(articles.clone()).await.unwrap();
+    // The claimed last size is 1000; the article holds 1200, or 950 when only 900 are read.
+    for (len, read) in [(1200, 3000), (950, 2900)] {
+        let tail: Vec<u8> = (0..len).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        articles[2] = placed(&id(2), 3, 3, 2 * SIZE + len, 2 * SIZE, &tail);
+        let posted = LoopbackServer::start(articles.clone()).await.unwrap();
+        let mut reader = SegmentReader::new(
+            client(&[&posted, &right]),
+            layout(&[1000; 3], false, 0..read),
+            1,
+        );
+        let mut bytes = Vec::new();
+        reader.read_to_end(&mut bytes).await.unwrap();
+        let read = usize::try_from(read).unwrap();
+        assert_eq!(bytes[..2 * SIZE], data[..2 * SIZE]);
+        assert_eq!(bytes[2 * SIZE..read], tail[..read - 2 * SIZE]);
+        assert_eq!(
+            right.body_commands(),
+            0,
+            "the copy fit, so no other provider was asked"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_damaged_repair_still_plays_a_copy_that_fits_nowhere() {
+    let (_, mut articles) = file(1);
+    articles[0] = placed(&id(0), 1, 9, 9000, 0, &[0xAB; 900]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Err(infinidysk_nntp::Error::Repair("stored article is corrupt"))
+        }))
+    }));
+    let mut reader = SegmentReader::new(client, layout(&[1000], false, 0..1000), 1)
+        .with_cache(Arc::new(infinidysk_stream::Cache::new(true, 1 << 20)));
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(
+        bytes[..900].iter().all(|&b| b == 0xAB),
+        "the provider's copy plays"
+    );
+    assert!(bytes[900..].iter().all(|&b| b == 0), "padded to the layout");
+}
+
+#[tokio::test]
+async fn a_damaged_repair_with_a_cached_misfit_still_plays_a_copy_that_fits_nowhere() {
+    let (data, mut articles) = file(2);
+    articles[0] = placed(&id(0), 1, 9, 9000, 4500, &[0xAB; 900]);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Err(infinidysk_nntp::Error::Repair("stored article is corrupt"))
+        }))
+    }));
+    let cache = Arc::new(infinidysk_stream::Cache::new(true, 1 << 20));
+    // A copy that fit nowhere, cached by an earlier read.
+    cache.insert(&id(0), bytes::Bytes::from_static(&[0xCD; 900]));
+    let mut reader =
+        SegmentReader::new(client, layout(&[1000, 1000], false, 0..2000), 1).with_cache(cache);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(
+        bytes[..900].iter().all(|&b| b == 0xAB),
+        "the provider's copy plays"
+    );
+    assert!(
+        bytes[900..1000].iter().all(|&b| b == 0),
+        "padded to the layout"
+    );
+    assert_eq!(&bytes[1000..], &data[1000..]);
+}
+
+#[tokio::test]
+async fn a_repair_that_misses_an_untrusted_guess_plays_when_no_provider_has_the_article() {
+    let (data, mut articles) = file(2);
+    articles.remove(0);
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let client = client(&[&server]);
+    client.set_repairs(Box::new(|key| {
+        let infinidysk_nntp::RepairKey::Article(found) = key else {
+            return None;
+        };
+        (found == id(0)).then(|| {
+            Box::pin(async {
+                Ok(Some(infinidysk_nntp::Body {
+                    data: bytes::Bytes::from_static(&[0xAB; 900]),
+                    offset: 0,
+                    file_size: 9000,
+                    part: Some(1),
+                    total: Some(9),
+                    announced: 900,
+                }))
+            }) as _
+        })
+    }));
+    let mut reader = SegmentReader::new(client, layout(&[1000, 1000], false, 0..2000), 1);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes[..900].iter().all(|&b| b == 0xAB), "the repair plays");
+    assert!(
+        bytes[900..1000].iter().all(|&b| b == 0),
+        "padded to the layout"
+    );
+    assert_eq!(&bytes[1000..], &data[1000..]);
+}

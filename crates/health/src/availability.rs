@@ -56,8 +56,10 @@ struct Key {
     epoch: u64,
     source: Option<(BlobId, i64)>,
     id: String,
-    begin: Option<u64>,
+    expect: Option<Expect>,
     size: Option<u32>,
+    /// An untrusted check may accept a copy that fits nowhere; a trusted one never does.
+    trusted: bool,
     /// A STAT receipt must not satisfy a BODY probe.
     body: bool,
 }
@@ -220,144 +222,141 @@ impl Health {
                 let evidence = options.evidence.as_deref();
                 let progress = &options.progress;
                 let local_repairs = direct.client.has_repair_lookup();
-                let requests =
-                    segments
-                        .iter()
-                        .enumerate()
-                        .map(|(i, &(index, (segment, begin, proof)))| {
-                            // STAT cannot clear a recorded corrupt article; only its body can.
-                            let body = segment.id.is_empty()
-                                || corrupt.contains(&index)
-                                || [0, total / 2, total - 1].contains(&i);
-                            // A local repair is checked against this layout, so its receipt is too.
-                            let placed = body || local_repairs;
-                            let slot =
-                                evidence.filter(|_| !segment.id.is_empty()).map(|evidence| {
-                                    evidence.slot(Key {
-                                        epoch,
-                                        // Repair patches are stored per generation, so receipts are too.
-                                        source: generation,
-                                        id: segment.id.clone(),
-                                        begin: placed.then_some(begin).flatten(),
-                                        size: placed.then_some(segment.size),
-                                        body,
+                let requests = segments.iter().enumerate().map(
+                    |(i, &(index, (segment, expect, trusted, proof)))| {
+                        // STAT cannot clear a recorded corrupt article; only its body can.
+                        let body = segment.id.is_empty()
+                            || corrupt.contains(&index)
+                            || [0, total / 2, total - 1].contains(&i);
+                        // A local repair is checked against this layout, so its receipt is too.
+                        let placed = body || local_repairs;
+                        let slot = evidence.filter(|_| !segment.id.is_empty()).map(|evidence| {
+                            evidence.slot(Key {
+                                epoch,
+                                // Repair patches are stored per generation, so receipts are too.
+                                source: generation,
+                                id: segment.id.clone(),
+                                expect: placed.then_some(expect).flatten(),
+                                size: placed.then_some(segment.size),
+                                trusted: placed && trusted,
+                                body,
+                            })
+                        });
+                        let body_permits = &body_permits;
+                        let remaining = &remaining;
+                        let direct = &direct;
+                        async move {
+                            let mut receipt = if let Some(slot) = &slot {
+                                Some(slot.lock().await)
+                            } else {
+                                None
+                            };
+                            if receipt.as_deref().copied() == Some(true) {
+                                drop(receipt);
+                                progress.checked.fetch_add(1, Ordering::Release);
+                                return Ok(Probe::Present);
+                            }
+                            let mut result = None;
+                            if placed {
+                                let _permit = body_permits
+                                    .acquire()
+                                    .await
+                                    .expect("spot check semaphore never closes");
+                                if remaining
+                                    .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
+                                        left.checked_sub(MAX_DECODED_LEN as u64)
                                     })
-                                });
-                            let body_permits = &body_permits;
-                            let remaining = &remaining;
-                            let direct = &direct;
-                            async move {
-                                let mut receipt = if let Some(slot) = &slot {
-                                    Some(slot.lock().await)
-                                } else {
-                                    None
-                                };
-                                if receipt.as_deref().copied() == Some(true) {
-                                    drop(receipt);
-                                    progress.checked.fetch_add(1, Ordering::Release);
-                                    return Ok(Probe::Present);
+                                    .is_err()
+                                {
+                                    return Err("source read allowance exceeded");
                                 }
-                                let mut result = None;
-                                if placed {
-                                    let _permit = body_permits
-                                        .acquire()
+                                let used = if body {
+                                    let (probe, bytes) =
+                                        check::fetch(direct, segment, expect, trusted, proof).await;
+                                    // A missing article decoded nothing.
+                                    let used = match (&probe, bytes) {
+                                        (_, Some(bytes)) => Some(bytes.len()),
+                                        (Probe::Missing, None) => Some(0),
+                                        _ => None,
+                                    };
+                                    result = Some(probe);
+                                    used
+                                } else {
+                                    match direct
+                                        .client
+                                        // Placed by offset; the length decides below.
+                                        .repaired(
+                                            &segment.id,
+                                            expect
+                                                .filter(|_| trusted)
+                                                .map(|expect| Expect::at(expect.offset)),
+                                        )
                                         .await
-                                        .expect("spot check semaphore never closes");
-                                    if remaining
+                                    {
+                                        // Playback rejects a placed repair of another length.
+                                        Ok(Some(repair))
+                                            if trusted
+                                                && repair.data.len() != segment.size as usize =>
+                                        {
+                                            result = Some(Probe::Corrupt);
+                                            Some(repair.data.len())
+                                        }
+                                        Ok(Some(repair)) => {
+                                            result = Some(Probe::Present);
+                                            Some(repair.data.len())
+                                        }
+                                        Ok(None) => Some(0),
+                                        Err(SourceError::DamagedRepair(bytes)) => Some(bytes),
+                                        Err(error) => {
+                                            result = Some(Probe::Inconclusive(error));
+                                            None
+                                        }
+                                    }
+                                };
+                                if let Some(used) = used {
+                                    progress
+                                        .body_bytes
+                                        .fetch_add(used as u64, Ordering::Relaxed);
+                                    if used <= MAX_DECODED_LEN {
+                                        remaining.fetch_add(
+                                            (MAX_DECODED_LEN - used) as u64,
+                                            Ordering::Relaxed,
+                                        );
+                                    } else if remaining
                                         .try_update(Ordering::Relaxed, Ordering::Relaxed, |left| {
-                                            left.checked_sub(MAX_DECODED_LEN as u64)
+                                            left.checked_sub((used - MAX_DECODED_LEN) as u64)
                                         })
                                         .is_err()
                                     {
                                         return Err("source read allowance exceeded");
                                     }
-                                    let used = if body {
-                                        let (probe, bytes) =
-                                            check::fetch(direct, segment, begin, proof).await;
-                                        // A missing article decoded nothing.
-                                        let used = match (&probe, bytes) {
-                                            (_, Some(bytes)) => Some(bytes.len()),
-                                            (Probe::Missing, None) => Some(0),
-                                            _ => None,
-                                        };
-                                        result = Some(probe);
-                                        used
-                                    } else {
-                                        match direct
-                                            .client
-                                            .repaired(&segment.id, begin.map(Expect::at))
-                                            .await
-                                        {
-                                            // Playback rejects a placed repair of another length.
-                                            Ok(Some(repair))
-                                                if begin.is_some()
-                                                    && repair.data.len()
-                                                        != segment.size as usize =>
-                                            {
-                                                result = Some(Probe::Corrupt);
-                                                Some(repair.data.len())
-                                            }
-                                            Ok(Some(repair)) => {
-                                                result = Some(Probe::Present);
-                                                Some(repair.data.len())
-                                            }
-                                            Ok(None) => Some(0),
-                                            Err(SourceError::DamagedRepair(bytes)) => Some(bytes),
-                                            Err(error) => {
-                                                result = Some(Probe::Inconclusive(error));
-                                                None
-                                            }
-                                        }
-                                    };
-                                    if let Some(used) = used {
-                                        progress
-                                            .body_bytes
-                                            .fetch_add(used as u64, Ordering::Relaxed);
-                                        if used <= MAX_DECODED_LEN {
-                                            remaining.fetch_add(
-                                                (MAX_DECODED_LEN - used) as u64,
-                                                Ordering::Relaxed,
-                                            );
-                                        } else if remaining
-                                            .try_update(
-                                                Ordering::Relaxed,
-                                                Ordering::Relaxed,
-                                                |left| {
-                                                    left.checked_sub(
-                                                        (used - MAX_DECODED_LEN) as u64,
-                                                    )
-                                                },
-                                            )
-                                            .is_err()
-                                        {
-                                            return Err("source read allowance exceeded");
-                                        }
-                                    }
                                 }
-                                let result = match result {
-                                    Some(probe) => probe,
-                                    None => match direct
-                                        .client
-                                        .provider_stat(
-                                            &segment.id,
-                                            infinidysk_nntp::Workload::Health,
-                                            None,
-                                        )
-                                        .await
-                                    {
-                                        Ok(()) => Probe::Present,
-                                        Err(SourceError::NotFound) => Probe::Missing,
-                                        Err(error) => Probe::Inconclusive(error),
-                                    },
-                                };
-                                if let Some(receipt) = &mut receipt {
-                                    **receipt = matches!(result, Probe::Present);
-                                }
-                                drop(receipt);
-                                progress.checked.fetch_add(1, Ordering::Release);
-                                Ok(result)
                             }
-                        });
+                            let result = match result {
+                                Some(probe) => probe,
+                                None => match direct
+                                    .client
+                                    .provider_stat(
+                                        &segment.id,
+                                        infinidysk_nntp::Workload::Health,
+                                        None,
+                                    )
+                                    .await
+                                {
+                                    Ok(()) => Probe::Present,
+                                    Err(SourceError::NotFound) => Probe::Missing,
+                                    Err(error) => Probe::Inconclusive(error),
+                                },
+                            };
+                            if let Some(receipt) = &mut receipt {
+                                **receipt = matches!(result, Probe::Present);
+                            }
+                            drop(receipt);
+                            progress.checked.fetch_add(1, Ordering::Release);
+                            Ok(result)
+                        }
+                    },
+                );
                 let mut requests = stream::iter(requests).buffer_unordered(concurrency);
                 let (mut missing, mut corrupt) = (0, 0);
                 loop {

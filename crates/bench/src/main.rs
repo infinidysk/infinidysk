@@ -340,7 +340,8 @@ fn generate(scenario: &Scenario) -> (Corpus, Arc<Layout>) {
             .map(|a| Segment {
                 message_id: a.message_id.clone(),
                 size: scenario.article_size as u64,
-                begin: None,
+                expect: None,
+                trusted: false,
             })
             .collect(),
     );
