@@ -76,11 +76,11 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
-            // Benchmark branch only: the kernels with jumps for the small Intel cores.
+            // Benchmark branch only: the AVX2 kernel as it was without its two jumps.
             (
-                "avx2-jmp",
+                "avx2-nojmp",
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
-                &crate::x86::AVX2_JMP,
+                &crate::x86::AVX2_NOJMP,
             ),
             // Benchmark branch only: the SSSE3 kernel with `popcnt`.
             (

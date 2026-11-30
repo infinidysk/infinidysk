@@ -36,9 +36,10 @@ pub(crate) static SSSE3_POPCNT_JMP: Kernel = Kernel {
     table: true,
 };
 
-/// Benchmark branch only: [`AVX2`] with [`cluster_switch`] in its dense loop.
-pub(crate) static AVX2_JMP: Kernel = Kernel {
-    blocks: blocks_avx2_jmp,
+/// Benchmark branch only: [`AVX2`] without [`cluster_switch`] in its dense loop, as it was
+/// before the jumps went into the product kernel.
+pub(crate) static AVX2_NOJMP: Kernel = Kernel {
+    blocks: blocks_avx2_nojmp,
     tail,
     table: true,
 };
@@ -184,12 +185,15 @@ fn expand_mask(mask: u64) -> [__m128i; 4] {
     })
 }
 
-/// A jump to the next instruction. Benchmark branch only.
+/// A jump to the next instruction, for the decoders of Intel's small cores.
 ///
-/// Intel's small cores (Tremont, Gracemont) decode with two clusters of three instructions,
-/// and the second cluster starts only at the target of a taken jump. A long loop body
-/// without one decodes three instructions per cycle instead of six. Tremont never splits
-/// such a body by itself; Gracemont learns to, but not always.
+/// Tremont and Gracemont decode with two clusters of three instructions each, and the
+/// second cluster starts only at the target of a taken jump. A long loop body without a
+/// jump can decode three instructions per cycle instead of six. Gracemont learns to split
+/// such a body by itself, but not in every process: on an Intel N150 the AVX2 dense loop
+/// without jumps ran at 5100 MB/s in 13 of 24 processes and at 6200 MB/s in the others.
+/// With two jumps it ran at 6200 MB/s in 24 of 24. Intel's optimization manual recommends
+/// a jump every 16 to 32 instructions.
 #[expect(clippy::inline_always, reason = "the jump must be in the loop itself")]
 #[inline(always)]
 fn cluster_switch() {
@@ -232,13 +236,16 @@ unsafe fn compact_block(
 /// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
 #[inline]
 #[target_feature(enable = "ssse3,popcnt")]
-unsafe fn compact_block_popcnt(
+unsafe fn compact_block_popcnt<const JUMP: bool>(
     mut dst: *mut u8,
     lut: Lut,
     mask: u64,
     decoded: [__m128i; 4],
 ) -> *mut u8 {
     for (lane, group) in decoded.into_iter().enumerate() {
+        if JUMP && lane == 2 {
+            cluster_switch();
+        }
         let bits = (mask >> (16 * lane)) & 0xffff;
         // SAFETY: as in `compact_block`.
         unsafe {
@@ -294,7 +301,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident, $jump:literal) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:expr, $jump:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -542,11 +549,17 @@ macro_rules! ssse3_kernel {
                 unsafe {
                     let block = src.add(pos);
                     let (rare_a, remove_a, out_a) = quarter(block);
+                    if $jump {
+                        cluster_switch();
+                    }
                     let (rare_b, remove_b, out_b) = quarter(block.add(16));
                     if $jump {
                         cluster_switch();
                     }
                     let (rare_c, remove_c, out_c) = quarter(block.add(32));
+                    if $jump {
+                        cluster_switch();
+                    }
                     let (rare_d, remove_d, out_d) = quarter(block.add(48));
                     let rare =
                         _mm_or_si128(_mm_or_si128(rare_a, rare_b), _mm_or_si128(rare_c, rare_d));
@@ -579,7 +592,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
-    compact_block_popcnt,
+    compact_block_popcnt::<false>,
     false
 );
 ssse3_kernel!(
@@ -587,7 +600,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt_jmp,
     blocks_ssse3_popcnt_jmp_general,
     dense_ssse3_popcnt_jmp,
-    compact_block_popcnt,
+    compact_block_popcnt::<true>,
     true
 );
 ssse3_kernel!(
@@ -628,15 +641,15 @@ unsafe fn blocks_avx2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (us
             if sparse {
                 plain_run_sparse(src, stop, lut.cast(), cur)
             } else {
-                plain_run_dense::<false>(src, stop, lut.cast(), cur)
+                plain_run_dense::<true>(src, stop, lut.cast(), cur)
             }
         })
     }
 }
 
-/// Benchmark branch only: [`blocks_avx2`] with [`cluster_switch`] in its dense loop.
+/// Benchmark branch only: [`blocks_avx2`] without [`cluster_switch`] in its dense loop.
 #[target_feature(enable = "avx2,popcnt,bmi1")]
-unsafe fn blocks_avx2_jmp(
+unsafe fn blocks_avx2_nojmp(
     src: *const u8,
     len: usize,
     dst: *mut u8,
@@ -648,7 +661,7 @@ unsafe fn blocks_avx2_jmp(
             if sparse {
                 plain_run_sparse(src, stop, lut.cast(), cur)
             } else {
-                plain_run_dense::<true>(src, stop, lut.cast(), cur)
+                plain_run_dense::<false>(src, stop, lut.cast(), cur)
             }
         })
     }

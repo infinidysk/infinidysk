@@ -73,15 +73,11 @@ for kernel in $(paired --kernels | cut -d' ' -f2-); do
   YENC_DECODE_ONLY=1 YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
 done
 # Some Intel CPUs gave the Rust kernels two speeds, one per process. The probe starts each
-# kernel in many new processes and prints the speed levels it saw. The second binary is
-# always loaded at the same address, which tells whether the address of the code decides.
+# kernel in many new processes and prints the speed levels it saw.
 if [ "$(uname -m)" = x86_64 ]; then
   echo
-  echo "Probe 1: normal binary"
+  echo "Probe"
   paired --probe || true
-  echo
-  echo "Probe 2: binary at a fixed address"
-  paired-static --probe || true
 fi
 echo
 host
