@@ -76,11 +76,14 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
-            // Benchmark branch only: the AVX kernel with the two `popcnt` compactions.
+            // The entries without a "benchmark branch only" note are the kernels of the
+            // product pull request, in its order. A CPU takes the first that it supports.
+            // Benchmark branch only: the AVX kernel before `popcnt`, and with the other
+            // `popcnt` compaction.
             (
-                "avx-popcnt",
+                "avx-chain",
                 has!("avx") && has!("ssse3") && has!("popcnt"),
-                &crate::x86::AVX_POPCNT,
+                &crate::x86::AVX_CHAIN,
             ),
             (
                 "avx-pre",
@@ -99,16 +102,16 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2_ALIGNED,
             ),
-            // Benchmark branch only: the SSSE3 kernel with `popcnt`.
             (
                 "ssse3-popcnt",
                 has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
                 &crate::x86::SSSE3_POPCNT,
             ),
+            // Benchmark branch only: that kernel with the older order of loads and stores.
             (
-                "ssse3-popcnt-pre",
+                "ssse3-popcnt-lane",
                 has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
-                &crate::x86::SSSE3_POPCNT_PRE,
+                &crate::x86::SSSE3_POPCNT_LANE,
             ),
             // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
             (

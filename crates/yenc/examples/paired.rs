@@ -703,7 +703,11 @@ fn probe() {
     let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
     let mut raw = Vec::new();
     let mut failures = 0;
-    for kernel in rust::kernels() {
+    // `--probe product` times only the kernel that this CPU selects.
+    let product_only = std::env::args().nth(2).as_deref() == Some("product");
+    let kernels = rust::kernels();
+    let count = if product_only { 1 } else { kernels.len() };
+    for kernel in kernels.into_iter().take(count) {
         let mut columns: [Vec<f64>; 4] = Default::default();
         let (mut with_offset, mut in_time) = (0, 0);
         let mut changed = [0; STEPS.len()];

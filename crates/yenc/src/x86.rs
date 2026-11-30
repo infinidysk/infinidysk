@@ -22,16 +22,18 @@ pub(crate) static SSSE3: Kernel = Kernel {
     table: true,
 };
 
-/// Benchmark branch only: the SSSE3 kernel with `popcnt` counts in `compact_block_popcnt`.
+/// The SSSE3 kernel with `popcnt`, as in the product pull request: counts with `popcnt` and
+/// loads its shuffles before it stores (`compact_block_loads_first`).
 pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt,
     tail,
     table: true,
 };
 
-/// Benchmark branch only: [`SSSE3_POPCNT`] with `compact_block_loads_first`.
-pub(crate) static SSSE3_POPCNT_PRE: Kernel = Kernel {
-    blocks: blocks_ssse3_popcnt_pre,
+/// Benchmark branch only: [`SSSE3_POPCNT`] with the older `compact_block_popcnt`, which
+/// loads the shuffle of a group after it stored the group before.
+pub(crate) static SSSE3_POPCNT_LANE: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_lane,
     tail,
     table: true,
 };
@@ -44,6 +46,8 @@ pub(crate) static AVX2_NOJMP: Kernel = Kernel {
     table: true,
 };
 
+/// The AVX kernel as in the product pull request: counts with `popcnt`
+/// (`compact_block_popcnt`).
 pub(crate) static AVX: Kernel = Kernel {
     blocks: blocks_avx,
     tail,
@@ -57,10 +61,11 @@ pub(crate) static AVX2_ALIGNED: Kernel = Kernel {
     table: true,
 };
 
-/// Benchmark branch only: [`AVX`] with `compact_block_popcnt`. On an Ivy Bridge Xeon the
-/// SSSE3 kernel with `popcnt` ran the article rows 17% faster than [`AVX`].
-pub(crate) static AVX_POPCNT: Kernel = Kernel {
-    blocks: blocks_avx_popcnt,
+/// Benchmark branch only: [`AVX`] as it was before, with the count chain of
+/// `compact_block`. On an Ivy Bridge Xeon the SSSE3 kernel with `popcnt` ran the article
+/// rows 17% faster than this kernel.
+pub(crate) static AVX_CHAIN: Kernel = Kernel {
+    blocks: blocks_avx_chain,
     tail,
     table: true,
 };
@@ -644,15 +649,15 @@ ssse3_kernel!(
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
-    compact_block_popcnt::<false>,
+    compact_block_loads_first,
     false
 );
 ssse3_kernel!(
     "ssse3,popcnt",
-    blocks_ssse3_popcnt_pre,
-    blocks_ssse3_popcnt_pre_general,
-    dense_ssse3_popcnt_pre,
-    compact_block_loads_first,
+    blocks_ssse3_popcnt_lane,
+    blocks_ssse3_popcnt_lane_general,
+    dense_ssse3_popcnt_lane,
+    compact_block_popcnt::<false>,
     false
 );
 ssse3_kernel!(
@@ -660,15 +665,15 @@ ssse3_kernel!(
     blocks_avx,
     blocks_avx_general,
     dense_avx,
-    compact_block,
+    compact_block_popcnt::<false>,
     false
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",
-    blocks_avx_popcnt,
-    blocks_avx_popcnt_general,
-    dense_avx_popcnt,
-    compact_block_popcnt::<false>,
+    blocks_avx_chain,
+    blocks_avx_chain_general,
+    dense_avx_chain,
+    compact_block,
     false
 );
 ssse3_kernel!(

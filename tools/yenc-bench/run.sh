@@ -39,15 +39,17 @@ if [ -z "$model" ]; then
   done
 fi
 
-if [ "${1:-}" = perf ]; then
-  echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2
-else
-  echo 'The benchmark runs up to nineteen times, then a probe, and takes 6 to 60 minutes. Please keep the machine quiet.' >&2
-fi
+# The commit of the product pull request (#1976) whose kernels this image selects by default.
+product=d9b035e6
+case "${1:-}" in
+  perf) echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2 ;;
+  full) echo 'This mode times every kernel variant and takes 6 to 60 minutes. Please keep the machine quiet.' >&2 ;;
+  *) echo 'The benchmark runs four times, then a short probe, and takes 3 to 12 minutes. Please keep the machine quiet.' >&2 ;;
+esac
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'
-echo "infinidysk yEnc benchmark, commit ${YENC_BENCH_COMMIT:-unknown}"
+echo "infinidysk yEnc benchmark, commit ${YENC_BENCH_COMMIT:-unknown}, mode ${1:-default}, product kernels of $product"
 echo "CPU:${model:- unknown} | $(uname -m) | ${ids:+family/model/stepping ${ids%/} | }${part:+implementer/part $part | }$(nproc) threads | yEnc tier: $tier"
 # What can explain a speed that changes between runs: another thread on the same core,
 # huge pages that only some buffers get, and other work on the machine.
@@ -185,27 +187,31 @@ if [ "${1:-}" = perf ]; then
   echo '```'
   exit "$broken"
 fi
-for run in 1 2; do
-  echo
-  echo "Run $run"
-  timed paired
-done
-run=2
-# The product kernel again in the build that keeps every jump inside a 32-byte block of
-# code. A row that is faster here than in runs 1 and 2 was slow because of where a jump
-# landed in the first build.
+# The default run times the kernel that the product selects on this CPU, and nothing else:
+# the same code that the pull request ships. It runs in two builds in turn. The second
+# build keeps every jump inside a 32-byte block of code; Intel CPUs from Skylake to Cascade
+# Lake are slow on a jump that crosses such a boundary, and where a jump lands in a build
+# is luck. The turns keep a drift of the machine out of the comparison of the builds.
+run=0
 if [ "$(uname -m)" = x86_64 ]; then
-  for time in 1 2; do
+  for build in normal aligned normal aligned; do
     run=$((run + 1))
     echo
-    echo "Run $run: the product kernel, jumps inside 32-byte blocks, $time of 2"
-    timed paired-b32
+    if [ "$build" = normal ]; then
+      echo "Run $run: product kernel, normal build"
+      timed paired
+    else
+      echo "Run $run: product kernel, build with jumps inside 32-byte blocks"
+      timed paired-b32
+    fi
+  done
+else
+  for run in 1 2; do
+    echo
+    echo "Run $run: product kernel"
+    timed paired
   done
 fi
-# More runs for each other decode kernel that this CPU supports, with rapidyenc lowered to
-# the same tier. They compare the two codecs tier by tier. A kernel can have two speed
-# levels between processes, so one run cannot judge it: a candidate for the product
-# (`*-pre`) runs three times.
 isa() {
   case "$1" in avx2*) echo 403 ;; avx*) echo 381 ;; ssse3*) echo 200 ;; sse2) echo 100 ;; esac
 }
@@ -214,22 +220,29 @@ if [ -z "$kernels" ]; then
   broken=1
   echo 'ERROR: the benchmark did not list its kernels.'
 fi
-for kernel in $(echo "$kernels" | cut -d' ' -f2-); do
-  [ "$kernel" = "${kernels%% *}" ] && continue
-  case "$kernel" in *-pre) times='1 2 3' ;; *) times=1 ;; esac
-  for time in $times; do
+# `full` adds one run for each other kernel that this CPU supports, with rapidyenc lowered
+# to the same tier, and probes every kernel. The names with a suffix (`avx-chain`,
+# `avx-pre`, `avx2-nojmp`, `avx2-aligned`, `ssse3-popcnt-lane`) are variants that the
+# product does not ship.
+if [ "${1:-}" = full ]; then
+  for kernel in $(echo "$kernels" | cut -d' ' -f2-); do
+    [ "$kernel" = "${kernels%% *}" ] && continue
     run=$((run + 1))
     echo
-    echo "Run $run: both codecs forced to the $kernel tier$([ "$times" = 1 ] || echo ", $time of 3")"
+    echo "Run $run: both codecs forced to the $kernel tier"
     timed env YENC_DECODE_ONLY=1 YENC_KERNEL="$kernel" RAPIDYENC_DECODE_ISA="$(isa "$kernel")" paired
   done
-done
-# Some Intel CPUs gave the Rust kernels two speeds, one per process. The probe starts each
-# kernel in many new processes and prints the speed levels it saw.
+fi
+# Some CPUs gave a kernel two speeds, one per process. The probe starts the kernel in many
+# new processes and prints the speed levels it saw.
 if [ "$(uname -m)" = x86_64 ]; then
   echo
   echo "Probe"
-  timed paired --probe
+  if [ "${1:-}" = full ]; then
+    timed paired --probe
+  else
+    timed paired --probe product
+  fi
 fi
 echo
 host
