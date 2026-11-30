@@ -778,6 +778,7 @@ impl Connection {
             file_size,
             part,
             total,
+            announced: expected as u64,
         })
     }
 

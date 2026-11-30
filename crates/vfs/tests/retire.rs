@@ -38,6 +38,7 @@ async fn retirement_replaces_buffered_bytes_at_the_open_cursor() {
             }
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: data.into(),
                     offset: 0,
                     file_size: 8192,
@@ -200,6 +201,7 @@ async fn linked_file(publisher: bool) -> (Vfs, Item, BlobId, Vec<u8>) {
             let data = data.clone();
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: data.into(),
                     offset: 0,
                     file_size: 4096,

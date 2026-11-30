@@ -39,6 +39,7 @@ async fn an_omitted_repair_must_match_its_exact_posted_range_and_file_length() {
         client.set_repairs(Box::new(move |_| {
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: bytes::Bytes::from_static(data),
                     offset,
                     file_size,
@@ -92,6 +93,7 @@ async fn repaired_bodies_and_effective_stat_use_no_provider_or_download_permit()
         matches!(id, infinidysk_nntp::RepairKey::Article("repair@loopback")).then(|| {
             Box::pin(async {
                 Ok(Some(infinidysk_nntp::Body {
+                    announced: 8,
                     data: bytes::Bytes::from_static(b"repaired"),
                     offset: 100,
                     file_size: 200,
@@ -938,7 +940,8 @@ async fn a_decoded_length_is_checked_only_against_a_layout() {
     let client = Client::new([provider(port, 0, None, &Downloads::new(16))]);
     let fetch = |expect| client.body_with("a@test", Workload::Stream, None, None, expect);
 
-    assert_eq!(&*fetch(None).await.unwrap().data, data);
+    let body = fetch(None).await.unwrap();
+    assert_eq!((&*body.data, body.announced), (&data[..], 8));
     assert_eq!(&*fetch(Some(Expect::at(0))).await.unwrap().data, data);
     assert_eq!(
         &*fetch(Some(Expect::at_least(0, 8))).await.unwrap().data,

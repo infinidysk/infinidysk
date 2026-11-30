@@ -143,6 +143,7 @@ async fn omitted_articles_keep_separate_source_keys_and_never_use_an_empty_id_ca
         };
         Some(Box::pin(async {
             Ok(Some(Body {
+                announced: data.len() as u64,
                 data: bytes::Bytes::from_static(data),
                 offset: 100,
                 file_size: 200,
@@ -195,6 +196,7 @@ async fn a_repaired_article_is_never_padded_to_fit_stale_layout_sizes() {
     client.set_repairs(Box::new(|_| {
         Some(Box::pin(async {
             Ok(Some(infinidysk_nntp::Body {
+                announced: 3,
                 data: bytes::Bytes::from_static(b"abc"),
                 offset: 0,
                 file_size: 3,
@@ -238,6 +240,7 @@ async fn repaired_articles_beat_cached_bytes_and_known_holes_in_order() {
         let (client, layout) = setup(&corpus, &server);
         let id = corpus.articles[MISSING].message_id.clone();
         let body = infinidysk_nntp::Body {
+            announced: ARTICLE_SIZE as u64,
             data: bytes::Bytes::copy_from_slice(
                 &corpus.data[MISSING * ARTICLE_SIZE..(MISSING + 1) * ARTICLE_SIZE],
             ),
