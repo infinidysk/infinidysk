@@ -291,11 +291,155 @@ fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> Verdict {
     row(title, data.len(), 2000, gated, &mut pass)
 }
 
+/// New processes per kernel in the probe.
+const PROBES: usize = 12;
+/// Different articles in the probe, and articles decoded for one of its timings.
+const PROBE_ARTICLES: usize = 8;
+const PROBE_TIMING: usize = 160;
+/// Where the article starts in the read buffer, for the four article timings of one probe
+/// process. 16 moves every 32-byte load to the other half of its cache line. 2048 moves the
+/// input half a page away from the output. The last timing repeats the first: when those
+/// two differ, the speed changed in time, not with the offset.
+const OFFSETS: [usize; 4] = [0, 16, 2048, 0];
+/// Two speeds are the same level when they differ by less than this part.
+const SAME_LEVEL: f64 = 0.07;
+
+/// The Rust decoder alone on `parts` with 128 KiB reads, in MB/s: the median of three
+/// timings after one that is not counted.
+fn probe_speed(parts: &[Part], offset: usize) -> f64 {
+    let decoded = parts.first().map_or(0, |(payload, _)| payload.len());
+    let passes = (PROBE_TIMING / parts.len()).max(1);
+    let megabytes =
+        f64::from(u32::try_from(decoded * parts.len() * passes).expect("below 4 GB")) / 1e6;
+    let mut out = Vec::with_capacity(decoded + DECODE_SLACK);
+    let mut buffer = Vec::new();
+    let mut timing = || {
+        let mut seconds = 0.0;
+        for _ in 0..passes {
+            for (_, wire) in parts {
+                buffer.clear();
+                buffer.resize(offset, 0);
+                buffer.extend_from_slice(wire);
+                let started = Instant::now();
+                black_box(body(
+                    rust::decode_incremental,
+                    None,
+                    black_box(&buffer[offset..]),
+                    128 * 1024,
+                    &mut out,
+                ));
+                black_box(&out);
+                seconds += started.elapsed().as_secs_f64();
+            }
+        }
+        megabytes / seconds
+    };
+    timing();
+    let mut samples = [timing(), timing(), timing()];
+    samples.sort_by(f64::total_cmp);
+    samples[1]
+}
+
+/// One probe process: the article at each of `OFFSETS`, then twice the escape rate, then
+/// every byte escaped. Prints the six speeds on one line.
+fn probe_one() {
+    let corpus = payload(PROBE_ARTICLES * ARTICLE);
+    let mut twice = corpus.clone();
+    for byte in &mut twice {
+        if (64..192).contains(byte) {
+            *byte = byte.wrapping_add(128);
+        }
+    }
+    let escaped = vec![214u8; ARTICLE];
+    let article = articles(&corpus, ARTICLE);
+    // Not counted: the CPU clock rises and the pages of the buffers arrive.
+    let started = Instant::now();
+    while started.elapsed().as_millis() < 300 {
+        probe_speed(&article, 0);
+    }
+    let mut speeds: Vec<f64> = OFFSETS
+        .iter()
+        .map(|&offset| probe_speed(&article, offset))
+        .collect();
+    speeds.push(probe_speed(&articles(&twice, ARTICLE), 0));
+    speeds.push(probe_speed(&articles(&escaped, ARTICLE), 0));
+    let speeds: Vec<String> = speeds.iter().map(|speed| format!("{speed:.0}")).collect();
+    println!("{}", speeds.join(" "));
+}
+
+/// `speeds` as levels: runs of sorted speeds where each is within `SAME_LEVEL` of the one
+/// before. Each level prints as `lowest to highest (count)`.
+fn levels(mut speeds: Vec<f64>) -> String {
+    speeds.sort_by(f64::total_cmp);
+    let mut text = Vec::new();
+    let mut from = 0;
+    for at in 1..=speeds.len() {
+        if at < speeds.len() && speeds[at] <= speeds[at - 1] * (1.0 + SAME_LEVEL) {
+            continue;
+        }
+        let (low, high) = (speeds[from], speeds[at - 1]);
+        text.push(if at - from == 1 {
+            format!("{low:.0} (1)")
+        } else {
+            format!("{low:.0} to {high:.0} ({})", at - from)
+        });
+        from = at;
+    }
+    text.join(", ")
+}
+
+/// Times each kernel that this CPU supports in `PROBES` new processes. A kernel that has
+/// two speeds between processes shows two levels in its row.
+fn probe() {
+    let exe = std::env::current_exe().expect("the path of this benchmark");
+    println!(
+        "Rust only, {PROBES} new processes per kernel. MB/s as: lowest to highest (processes)."
+    );
+    println!();
+    println!(
+        "| Kernel | article, 128 KiB reads | changed with input offset / in time | twice the \
+         escape rate | every byte escaped |"
+    );
+    println!("|---|---|---|---|---|");
+    for kernel in rust::kernels() {
+        let mut columns: [Vec<f64>; 3] = Default::default();
+        let (mut with_offset, mut in_time) = (0, 0);
+        for _ in 0..PROBES {
+            let output = std::process::Command::new(&exe)
+                .arg("--probe-one")
+                .env("YENC_KERNEL", kernel)
+                .output()
+                .expect("the benchmark starts itself");
+            let speeds: Vec<f64> = String::from_utf8_lossy(&output.stdout)
+                .split_whitespace()
+                .filter_map(|speed| speed.parse().ok())
+                .collect();
+            let [first, shifted, far, again, twice, escaped] = speeds[..] else {
+                println!("| {kernel} | a probe process failed | | | |");
+                continue;
+            };
+            let same = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
+            if !same(first, again) {
+                in_time += 1;
+            } else if !same(first, shifted) || !same(first, far) {
+                with_offset += 1;
+            }
+            columns[0].push(first);
+            columns[1].push(twice);
+            columns[2].push(escaped);
+        }
+        let [article, twice, escaped] = columns.map(levels);
+        println!("| {kernel} | {article} | {with_offset} / {in_time} | {twice} | {escaped} |");
+    }
+}
+
 fn main() {
-    // For the volunteer image: the kernels to time one after the other.
-    if std::env::args().nth(1).as_deref() == Some("--kernels") {
-        println!("{}", rust::kernels().join(" "));
-        return;
+    match std::env::args().nth(1).as_deref() {
+        // For the volunteer image: the kernels to time one after the other.
+        Some("--kernels") => return println!("{}", rust::kernels().join(" ")),
+        Some("--probe") => return probe(),
+        Some("--probe-one") => return probe_one(),
+        _ => {}
     }
     let corpus = payload(ARTICLES * ARTICLE);
     let article = &corpus[..ARTICLE];

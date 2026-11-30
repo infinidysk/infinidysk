@@ -39,7 +39,7 @@ if [ -z "$model" ]; then
   done
 fi
 
-echo 'The benchmark runs up to ten times and takes 2 to 20 minutes. Please keep the machine quiet.' >&2
+echo 'The benchmark runs up to nine times, then a probe, and takes 3 to 25 minutes. Please keep the machine quiet.' >&2
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
 echo '```'
@@ -59,17 +59,22 @@ isa() {
 run=2
 for kernel in $(paired --kernels | cut -d' ' -f2-); do
   [ "$kernel" = "$(paired --kernels | cut -d' ' -f1)" ] && continue
-  # The kernels under test run twice: one of them had two speeds between runs.
-  times=1
-  case "$kernel" in *-jmp) times=2 ;; esac
-  while [ "$times" -gt 0 ]; do
-    times=$((times - 1))
-    run=$((run + 1))
-    echo
-    echo "Run $run: both codecs forced to the $kernel tier"
-    YENC_DECODE_ONLY=1 YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
-  done
+  run=$((run + 1))
+  echo
+  echo "Run $run: both codecs forced to the $kernel tier"
+  YENC_DECODE_ONLY=1 YENC_KERNEL=$kernel RAPIDYENC_DECODE_ISA=$(isa "$kernel") paired || true
 done
+# Some Intel CPUs gave the Rust kernels two speeds, one per process. The probe starts each
+# kernel in many new processes and prints the speed levels it saw. The second binary is
+# always loaded at the same address, which tells whether the address of the code decides.
+if [ "$(uname -m)" = x86_64 ]; then
+  echo
+  echo "Probe 1: normal binary"
+  paired --probe || true
+  echo
+  echo "Probe 2: binary at a fixed address"
+  paired-static --probe || true
+fi
 echo '```'
 if [ "$status" = 1 ]; then
   echo >&2
