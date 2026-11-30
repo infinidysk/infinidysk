@@ -739,6 +739,15 @@ impl Client {
                         } else {
                             Outcome::Miss
                         });
+                        if let Some((placement, _)) = &placed {
+                            tracing::debug!(
+                                provider = entry.provider.name.as_str(),
+                                offset = placement.offset,
+                                len = placement.len,
+                                providers = placement.providers,
+                                "served a copy that fits after another provider's did not"
+                            );
+                        }
                         if let Some((from, reason)) = first_miss {
                             *self
                                 .rescues

@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_core::wait::{Stage, Watch};
-use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{
     Budget, Cache, CacheConfig, DiskConfig, Fault, Filler, Gaps, Layout, Report, Segment,
     SegmentReader,
@@ -26,7 +26,8 @@ async fn waiting_segment_admission_leaves_memory_for_other_readers() {
     let layout = Arc::new(Layout::new(vec![Segment {
         message_id: "admission@test".into(),
         size: 3,
-        begin: None,
+        expect: None,
+        trusted: false,
     }]));
     let make_reader = || {
         SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
@@ -85,7 +86,8 @@ async fn segment_admission_covers_cache_hits_and_known_hole_filler() {
             Arc::new(Layout::new(vec![Segment {
                 message_id: "admission@test".into(),
                 size: 3,
-                begin: None,
+                expect: None,
+                trusted: false,
             }])),
             1,
         )
@@ -155,7 +157,8 @@ async fn omitted_articles_keep_separate_source_keys_and_never_use_an_empty_id_ca
                 .map(|_| Segment {
                     message_id: String::new(),
                     size: 3,
-                    begin: Some(100),
+                    expect: Some(Expect::at(100)),
+                    trusted: true,
                 })
                 .collect(),
         )
@@ -203,7 +206,8 @@ async fn a_repaired_article_is_never_padded_to_fit_stale_layout_sizes() {
     let layout = Arc::new(Layout::new(vec![Segment {
         message_id: "repair@loopback".into(),
         size: 4,
-        begin: Some(0),
+        expect: Some(Expect::at(0)),
+        trusted: true,
     }]));
     for cached in [false, true] {
         let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1);
@@ -1158,7 +1162,8 @@ fn setup_timed(
             .map(|a| Segment {
                 message_id: a.message_id.clone(),
                 size: article_size as u64,
-                begin: None,
+                expect: None,
+                trusted: false,
             })
             .collect(),
     );

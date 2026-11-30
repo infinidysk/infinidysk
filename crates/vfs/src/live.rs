@@ -73,7 +73,10 @@ impl Opened {
         };
         let reader = if let Some((entries, tolerance)) = &self.gaps {
             let gaps = gaps(entries, &self.item, meta, version, *tolerance);
-            reader.with_filler(meta, &self.item.name).with_gaps(gaps)
+            reader
+                .with_filler(meta, &self.item.name)
+                .with_gaps(gaps)
+                .with_item(self.item.id)
         } else {
             reader.into_strict()
         };

@@ -1,6 +1,7 @@
 //! Seekable readers over a file's bytes: in memory, one segment run, or parts of several.
 
 use std::io::{self, Cursor, SeekFrom};
+use std::ops::Range;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
@@ -9,7 +10,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher};
 use infinidysk_core::trace::Trace;
 use infinidysk_core::wait::Watch;
 use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segments, repair::Omitted};
-use infinidysk_nntp::Client;
+use infinidysk_nntp::{Client, Expect};
 use infinidysk_stream::{
     Access, Budget, Cache, Filler, Gaps, Layout, Report, Segment, SegmentReader,
 };
@@ -66,6 +67,7 @@ impl Reader {
                     &mut omitted,
                     &file.segments,
                     0,
+                    0..file.segments.size(),
                     file.proof.as_ref(),
                     source,
                 )?;
@@ -95,6 +97,7 @@ impl Reader {
                         &mut omitted,
                         &part.segments,
                         part.offset,
+                        part.data.start..part.data.end,
                         part.proof.as_ref(),
                         source,
                     )?;
@@ -147,17 +150,19 @@ fn prefetch(read_ahead: u64, size: u64, floor: Option<usize>) -> usize {
     }
 }
 
-/// Stream segments; `offset` is where the first starts in its posted file, so trusted
-/// sizes give each segment's expected `=ypart` offset.
+/// Stream segments; `offset` is where the first starts in its posted file and `data` is
+/// the posted bytes read from them, so each segment knows where its article is posted.
 fn append_layout(
     layout: &mut Vec<Segment>,
     omitted: &mut Vec<(usize, Omitted)>,
     segments: &Segments,
     mut at: u64,
+    data: Range<u64>,
     proof: Option<&Par2Proof>,
     source: Option<(BlobId, i64)>,
 ) -> Result<(), Error> {
-    for s in &segments.items {
+    let expects = Expect::for_run(segments, at, data);
+    for (s, expect) in segments.items.iter().zip(expects) {
         let end = at
             .checked_add(u64::from(s.size))
             .ok_or(Error::Corrupt("segment range overflow"))?;
@@ -170,7 +175,8 @@ fn append_layout(
         layout.push(Segment {
             message_id: s.id.clone(),
             size: u64::from(s.size),
-            begin,
+            expect,
+            trusted: segments.sizes_trusted,
         });
         at = end;
     }
@@ -219,6 +225,23 @@ impl Reader {
             }
             Self::Crypt(mut r) => {
                 r.inner.inner = r.inner.inner.with_gaps(gaps);
+                Self::Crypt(r)
+            }
+        }
+    }
+
+    /// Names the library item read in warnings.
+    #[must_use]
+    pub(crate) fn with_item(self, item: impl std::fmt::Display + Copy) -> Self {
+        match self {
+            Self::Memory(_) | Self::Live(_) => self,
+            Self::Segments(r) => Self::Segments(r.with_item(item)),
+            Self::Parts(mut r) => {
+                r.inner = r.inner.with_item(item);
+                Self::Parts(r)
+            }
+            Self::Crypt(mut r) => {
+                r.inner.inner = r.inner.inner.with_item(item);
                 Self::Crypt(r)
             }
         }
