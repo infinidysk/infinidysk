@@ -407,6 +407,7 @@ impl Store {
             file_size: patch.source.file_length,
             part: patch.source.part,
             total: patch.source.total,
+            announced: patch.source.range.len(),
         })
     }
 }

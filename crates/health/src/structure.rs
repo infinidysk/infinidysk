@@ -432,6 +432,7 @@ mod tests {
             };
             Some(Box::pin(async move {
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: data.into(),
                     offset: 100,
                     file_size: 200,

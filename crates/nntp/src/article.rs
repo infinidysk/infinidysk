@@ -17,6 +17,9 @@ pub struct Body {
     pub part: Option<u32>,
     /// Number of parts the file was posted in, from `=ybegin total=`.
     pub total: Option<u32>,
+    /// Bytes the yEnc headers announce: the `=ypart` span, or `=ybegin size=` for a
+    /// single-part article. It can differ from `data`'s length on posts SABnzbd keeps.
+    pub announced: u64,
 }
 
 /// What the caller's layout says about an article, checked against its yEnc headers.

@@ -942,6 +942,7 @@ async fn legacy_candidates_become_patches_only_after_complete_par2_verification(
         }
         Some(Box::pin(async {
             Ok(Some(infinidysk_nntp::Body {
+                announced: 7_000,
                 data: data(100_000)[21_000..28_000].to_vec().into(),
                 offset: 21_000,
                 file_size: 100_000,

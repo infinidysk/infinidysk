@@ -973,6 +973,7 @@ mod tests {
             matches!(key, RepairKey::Article(_)).then(|| {
                 Box::pin(async {
                     Ok(Some(Body {
+                        announced: 1,
                         data: bytes::Bytes::from_static(b"x"),
                         offset: 0,
                         file_size: 1,

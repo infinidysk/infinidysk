@@ -2401,6 +2401,7 @@ mod tests {
                     return Err(infinidysk_nntp::Error::Repair("stored article is corrupt"));
                 }
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: Bytes::from_static(data),
                     offset,
                     file_size,
