@@ -1299,6 +1299,23 @@ async fn provider_proxy_needs_a_host_and_a_whole_login_while_on() {
 }
 
 #[tokio::test]
+async fn changing_only_the_proxy_password_invalidates_the_login_check_revision() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.unwrap();
+    let mut settings = store.settings().clone();
+    settings.network.provider_proxy = proxy_on();
+    store.save(settings).await.unwrap();
+    let revision = store.revision();
+    let masked = store.settings().masked();
+    let mut rotated = masked.clone();
+    rotated.network.provider_proxy.password = Secret("updated-secret".into());
+    store.save(rotated).await.unwrap();
+    assert_eq!(store.settings().masked(), masked);
+    assert_ne!(store.revision(), revision);
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
 async fn a_kept_provider_proxy_password_never_goes_to_another_proxy() {
     let (db, path) = temp_db().await;
     let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
