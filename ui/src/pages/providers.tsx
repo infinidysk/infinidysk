@@ -55,6 +55,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ago } from "../format";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
 import { ProviderTestDialog, type TestTarget, useProviderTests } from "./provider-test-dialog";
 
@@ -329,6 +330,10 @@ export function Providers({ title, description }: { title: string; description: 
           </div>
         </DndContext>
       )}
+      <ProviderProxy
+        settings={view.settings}
+        locked={(path) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`))}
+      />
 
       <ProviderSheet
         provider={editing}
@@ -627,7 +632,8 @@ function Row({
           {speed && (
             <span title={`Last speed test ${ago(speed.at)}`}>
               {" · "}
-              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span> {ago(speed.at)}
+              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span>
+              {speed.route && (speed.route === "socks5" ? " via SOCKS5" : " direct")} {ago(speed.at)}
             </span>
           )}
         </div>

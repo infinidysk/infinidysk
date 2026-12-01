@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
-import { MASK, uuid } from "../settings";
+import { MASK, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -62,6 +62,7 @@ export function ProviderSheet({
   const [blocked, setBlocked] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);
+  const proxied = !!useSettings().data?.settings.network.provider_proxy.enabled;
   const { reset } = check;
   useEffect(() => {
     setDraft(provider);
@@ -280,6 +281,7 @@ export function ProviderSheet({
                   <Status tone="success">Logged in</Status>
                 ))}
             </div>
+            {proxied && <p className="text-muted-foreground text-xs">The test goes through the saved SOCKS5 proxy.</p>}
           </FieldGroup>
 
           <FieldGroup title="Connections">

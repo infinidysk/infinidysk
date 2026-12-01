@@ -1172,10 +1172,32 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Opens one connection with a provider's settings, saved or not, and logs in. A masked
-         *     password is the saved password of the provider with the same id.
+         * Opens one connection with a provider's settings, saved or not, and logs in, through
+         *     the saved provider proxy when it is on. A masked password is the saved password of
+         *     the provider with the same id.
          */
         post: operations["post_provider_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/proxy-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
+         *     its greeting with that provider's TLS setting. Stops before the provider login, so
+         *     the proxy tried never gets the provider's username or password. Changes nothing.
+         */
+        post: operations["post_proxy_check"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2543,6 +2565,8 @@ export interface components {
             id: string;
             kind: components["schemas"]["Kind"];
             providers: components["schemas"]["Run"][];
+            /** @description The route every provider in the job is tested on: the one in effect at the start. */
+            route: components["schemas"]["Route"];
             state: components["schemas"]["RunState"];
         };
         /** @enum {string} */
@@ -3313,6 +3337,17 @@ export interface components {
              */
             download_limit_mb_per_s: number | null;
             /**
+             * @description SOCKS5 proxy for every Usenet provider connection.
+             * @default {
+             *       "enabled": false,
+             *       "host": "",
+             *       "password": "",
+             *       "port": 1080,
+             *       "username": ""
+             *     }
+             */
+            provider_proxy: components["schemas"]["ProviderProxy"];
+            /**
              * @description URL Arrs and browsers use to reach this app, such as the reverse-proxy address;
              *     empty when not set.
              * @default
@@ -3839,6 +3874,32 @@ export interface components {
              */
             trips: number;
         };
+        /**
+         * @description The SOCKS5 proxy every Usenet provider connection goes through while `enabled`, at
+         *     every priority level. It looks up provider names itself. Other traffic, such as Arr
+         *     and webhook calls, never uses it. A configured proxy that fails is never bypassed.
+         */
+        ProviderProxy: {
+            /** @default false */
+            enabled: boolean;
+            /**
+             * @description Host name or IP address of the proxy.
+             * @default
+             */
+            host: string;
+            /** @default  */
+            password: components["schemas"]["Secret"];
+            /**
+             * Format: int32
+             * @default 1080
+             */
+            port: number;
+            /**
+             * @description Proxy login; empty for none. SOCKS5 sends it to the proxy unencrypted.
+             * @default
+             */
+            username: string;
+        };
         ProviderScore: {
             /**
              * Format: int64
@@ -3923,6 +3984,18 @@ export interface components {
              * @description Bytes read from the provider this period.
              */
             used: number;
+        };
+        ProxyCheckRequest: {
+            /**
+             * Format: uuid
+             * @description Saved provider to reach through the proxy; the first enabled one when absent.
+             */
+            provider_id?: string | null;
+            /**
+             * @description Proxy settings to try, saved or not; tried even while `enabled` is off. A masked
+             *     password is the saved one, and only while the host and port are the saved ones.
+             */
+            proxy: components["schemas"]["ProviderProxy"];
         };
         /**
          * @description One pressure line: percent of wall time stalled, averaged by the kernel over 10, 60 and
@@ -4291,6 +4364,11 @@ export interface components {
         RevealedKey: {
             value: string;
         };
+        /**
+         * @description How a test reached the provider.
+         * @enum {string}
+         */
+        Route: "direct" | "socks5";
         /** @description One provider's part of a job. */
         Run: {
             /** @description Whether `recommended_depth` was saved. */
@@ -4478,6 +4556,13 @@ export interface components {
             /**
              * @default {
              *       "download_limit_mb_per_s": null,
+             *       "provider_proxy": {
+             *         "enabled": false,
+             *         "host": "",
+             *         "password": "",
+             *         "port": 1080,
+             *         "username": ""
+             *       },
              *       "public_url": "",
              *       "trusted_proxies": [
              *         "127.0.0.0/8",
@@ -4592,6 +4677,7 @@ export interface components {
             at: number;
             /** Format: double */
             mb_per_s: number;
+            route?: components["schemas"]["Route"] | null;
         };
         Started: {
             /** Format: uuid */
@@ -7084,6 +7170,37 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["Provider"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderCheck"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_proxy_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyCheckRequest"];
             };
         };
         responses: {
