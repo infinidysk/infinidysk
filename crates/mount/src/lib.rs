@@ -127,20 +127,7 @@ pub async fn run(
         );
         return;
     }
-    // ponytail: container detection is the docker/podman marker files only.
-    let in_container =
-        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    if in_container
-        && let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await
-        && shared(&mountinfo, &dir) == Some(false)
-    {
-        warn!(
-            path = %dir.display(),
-            reason = "its parent mount is private",
-            "FUSE mount is visible only inside this container; bind its parent directory with \
-             `:rshared` (e.g. `/mnt:/mnt:rshared`) so the host and other containers see it"
-        );
-    }
+    warn_if_private(&dir).await;
     let mut delay = Duration::from_secs(1);
     loop {
         if unmount_stale(&dir).await {
@@ -244,6 +231,107 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
         entry?;
     }
     Ok(())
+}
+
+/// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
+/// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
+async fn warn_if_private(dir: &Path) {
+    let environ = read_init_environ().await;
+    let Some(container) = container(
+        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        environ.as_deref(),
+    ) else {
+        return;
+    };
+    let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
+        return;
+    };
+    if let Some(remedy) = private_remedy(container, &mountinfo, dir) {
+        warn!(
+            path = %dir.display(),
+            reason = "its parent mount is private",
+            "FUSE mount is visible only inside this container; {remedy}"
+        );
+    }
+}
+
+/// How to fix a FUSE mount at `dir` that `mountinfo` shows is private; `None` when its
+/// mount is shared or unknown.
+fn private_remedy(container: Container, mountinfo: &str, dir: &Path) -> Option<&'static str> {
+    (shared(mountinfo, dir) == Some(false)).then(|| container.remedy())
+}
+
+/// `/proc/1/environ` holds only init's starting environment; never read more.
+const MAX_ENVIRON: u64 = 128 * 1024;
+
+/// Init's environment, NUL separated; `None` when unreadable (another user's init).
+async fn read_init_environ() -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open("/proc/1/environ")
+        .await
+        .ok()?
+        .take(MAX_ENVIRON)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    Some(bytes)
+}
+
+/// The kind of container we run in, which decides how a private mount is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Kubernetes,
+    /// Docker or Podman.
+    Docker,
+    /// Only init's `container=` says so (LXC, systemd-nspawn, …).
+    Other,
+}
+
+impl Container {
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::Kubernetes => {
+                "set `mountPropagation: Bidirectional` on the volume mount that holds it and run \
+                 the container privileged (`securityContext.privileged: true`) so the node and \
+                 other pods see it"
+            }
+            Self::Docker => {
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            }
+            Self::Other => {
+                "make its parent mount shared (`:rshared` on a Docker or Podman bind, \
+                 `mountPropagation: Bidirectional` on a Kubernetes volume mount) so the host \
+                 and other containers see it"
+            }
+        }
+    }
+}
+
+/// Which container we run in, if any: `kubernetes_host` is `KUBERNETES_SERVICE_HOST`,
+/// `marker` whether `/.dockerenv` or `/run/.containerenv` exists and `init_environ` the
+/// raw `/proc/1/environ`. Only its `container=` key is looked at. Cgroup paths are no
+/// signal: with a private cgroup namespace they read `0::/`.
+fn container(
+    kubernetes_host: Option<&OsStr>,
+    marker: bool,
+    init_environ: Option<&[u8]>,
+) -> Option<Container> {
+    if kubernetes_host.is_some_and(|host| !host.is_empty()) {
+        return Some(Container::Kubernetes);
+    }
+    if marker {
+        return Some(Container::Docker);
+    }
+    init_environ?
+        .split(|&b| b == 0)
+        .any(|entry| {
+            entry
+                .strip_prefix(b"container=")
+                .is_some_and(|v| !v.is_empty())
+        })
+        .then_some(Container::Other)
 }
 
 /// Whether the mount holding `dir` propagates new mounts to its peers; `None` when no
@@ -1714,6 +1802,79 @@ mod tests {
         assert_eq!(shared(info, Path::new("/mnt/remote/x")), Some(false));
         assert_eq!(shared(info, Path::new("/my media/x")), Some(true));
         assert_eq!(shared(info, Path::new("/mntx")), Some(true));
+    }
+
+    #[test]
+    fn containers_are_told_apart_by_their_signals() {
+        let k8s = Some(OsStr::new("10.43.0.1"));
+        assert_eq!(container(k8s, false, None), Some(Container::Kubernetes));
+        // Kubernetes on a Docker runtime still needs the Kubernetes remedy.
+        assert_eq!(container(k8s, true, None), Some(Container::Kubernetes));
+        assert_eq!(container(Some(OsStr::new("")), false, None), None);
+        assert_eq!(container(None, true, None), Some(Container::Docker));
+        let lxc = b"PATH=/usr/bin\0container=lxc\0HOME=/\0";
+        assert_eq!(container(None, false, Some(lxc)), Some(Container::Other));
+        assert_eq!(
+            container(None, false, Some(b"container=systemd-nspawn")),
+            Some(Container::Other)
+        );
+        assert_eq!(
+            container(None, false, Some(b"PATH=/usr/bin\0HOME=/\0")),
+            None
+        );
+        assert_eq!(container(None, false, None), None);
+    }
+
+    #[test]
+    fn a_malformed_init_environ_is_no_container() {
+        for environ in [
+            &b""[..],
+            b"\0\0\0",
+            b"\xff\xfe\x00container",
+            b"container=\0",
+            b"xcontainer=lxc\0",
+            b"PATH=/bin container=lxc",
+        ] {
+            assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_private_mount_in_a_container_needs_a_remedy() {
+        let private = "22 1 0:21 / / rw - overlay overlay rw\n\
+                       30 22 8:1 /mnt /mnt rw - ext4 /dev/sda1 rw\n";
+        let bidirectional = "22 1 0:21 / / rw - overlay overlay rw\n\
+                             30 22 8:1 /mnt /mnt rw shared:3 - ext4 /dev/sda1 rw\n";
+        let dir = Path::new("/mnt/infinidysk");
+        let k8s = container(Some(OsStr::new("10.43.0.1")), false, None).unwrap();
+        let remedy = private_remedy(k8s, private, dir).unwrap();
+        assert!(
+            remedy.contains("`mountPropagation: Bidirectional`"),
+            "{remedy}"
+        );
+        assert!(
+            remedy.contains("`securityContext.privileged: true`"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains(":rshared"), "{remedy}");
+        assert_eq!(private_remedy(k8s, bidirectional, dir), None);
+        // Unknown propagation: no mount holds the path, or mountinfo was empty.
+        assert_eq!(private_remedy(k8s, "", dir), None);
+        assert_eq!(private_remedy(k8s, "garbage\n", dir), None);
+
+        let docker = container(None, true, None).unwrap();
+        assert_eq!(
+            private_remedy(docker, private, dir),
+            Some(
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            )
+        );
+        assert_eq!(private_remedy(docker, bidirectional, dir), None);
+
+        let other = container(None, false, Some(b"container=lxc\0")).unwrap();
+        let remedy = private_remedy(other, private, dir).unwrap();
+        assert!(remedy.contains(":rshared") && remedy.contains("mountPropagation: Bidirectional"));
     }
 
     #[test]
