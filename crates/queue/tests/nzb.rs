@@ -166,7 +166,13 @@ fn bzip2_output_is_capped() {
 #[test]
 fn reads_utf16_with_and_without_a_byte_order_mark() {
     let name = "caf\u{e9} \u{4e2d} \u{1f600}.mkv";
-    for prolog in ["", r#"<?xml version="1.0" encoding="UTF-16"?>"#] {
+    for prolog in [
+        "",
+        r#"<?xml version="1.0" encoding="UTF-16"?>"#,
+        // Leading whitespace with no declaration: the zero bytes still name the order.
+        "\n",
+        " \r\n\t",
+    ] {
         let units: Vec<u16> = String::from_utf8(one_file(prolog, name.as_bytes()))
             .unwrap()
             .encode_utf16()

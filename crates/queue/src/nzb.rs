@@ -125,12 +125,14 @@ fn inflate(decoder: impl Read) -> Result<Cow<'static, [u8]>, Error> {
 /// SABnzbd's XML parser reads it. This never fails: what cannot be read that way is read as
 /// UTF-8 when valid, else as Latin-1.
 fn text(xml: &[u8]) -> Cow<'_, str> {
-    // A byte order mark, or the zero byte beside a UTF-16 `<`, outranks the declaration.
+    // A byte order mark, or a zero byte in the first two, outranks the declaration. As in
+    // Expat, a document opens with an ASCII character (`<` or whitespace), so a leading
+    // zero byte means UTF-16BE and a zero second byte means UTF-16LE.
     let (encoding, body) = match Encoding::for_bom(xml) {
         Some((encoding, bom)) => (Some(encoding), &xml[bom..]),
         None => match xml {
-            [b'<', 0, ..] => (Some(UTF_16LE), xml),
-            [0, b'<', ..] => (Some(UTF_16BE), xml),
+            [0, _, ..] => (Some(UTF_16BE), xml),
+            [_, 0, ..] => (Some(UTF_16LE), xml),
             _ => (None, xml),
         },
     };
