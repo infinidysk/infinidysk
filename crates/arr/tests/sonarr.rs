@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::Request;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use infinidysk_arr::queue::{self, Entry};
+use infinidysk_arr::queue::{self, Completeness, Entry};
 use infinidysk_arr::webhook::{self, Hook};
 use infinidysk_arr::{Arr, Error, Profile, refresh_downloads};
 use serde_json::{Value, json};
@@ -17,8 +17,11 @@ use tokio::net::TcpListener;
 type Log = Arc<Mutex<Vec<String>>>;
 
 /// Answers `GET /api` with `info` (`None`: not found) and every other call with
-/// `answer(path)`; logs each call with its query. Rejects the API key `bad`.
-async fn sonarr(info: Option<Value>, answer: fn(&str) -> Value) -> (Arr, Log) {
+/// `answer(path, query)`; logs each call with its query. Rejects the API key `bad`.
+async fn sonarr(
+    info: Option<Value>,
+    answer: impl Fn(&str, &str) -> Value + Clone + Send + Sync + 'static,
+) -> (Arr, Log) {
     let log: Log = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}/sonarr", listener.local_addr().unwrap());
@@ -27,6 +30,7 @@ async fn sonarr(info: Option<Value>, answer: fn(&str) -> Value) -> (Arr, Log) {
         move |req: Request| {
             let log = Arc::clone(&log);
             let info = info.clone();
+            let answer = answer.clone();
             async move {
                 assert_eq!(req.headers()["X-Sonarr-Client"], "infinidysk");
                 log.lock()
@@ -39,7 +43,9 @@ async fn sonarr(info: Option<Value>, answer: fn(&str) -> Value) -> (Arr, Log) {
                     }
                     ("/api", Some(info)) => Json(info.clone()).into_response(),
                     ("/api", None) => StatusCode::NOT_FOUND.into_response(),
-                    (path, _) => Json(answer(path)).into_response(),
+                    (path, _) => {
+                        Json(answer(path, req.uri().query().unwrap_or_default())).into_response()
+                    }
                 };
                 response
             }
@@ -71,7 +77,7 @@ fn calls(log: &Log) -> Vec<String> {
     std::mem::take(&mut *log.lock().unwrap())
 }
 
-fn queue_page(path: &str) -> Value {
+fn queue_page(path: &str, _query: &str) -> Value {
     match path {
         "/api/v5/queue" => json!({ "records": [{
             "id": 7, "title": "pack", "downloadId": "job", "downloadClient": "sab",
@@ -88,9 +94,10 @@ async fn sonarr_v5_is_spoken_to_through_its_v5_api() {
     let http = reqwest::Client::new();
     let (arr, log) = sonarr(Some(v5()), queue_page).await;
 
-    let entries = queue::queue(&http, &arr).await.unwrap();
+    let read = queue::queue(&http, &arr).await.unwrap();
+    assert_eq!(read.completeness, Completeness::Complete);
     assert_eq!(
-        entries,
+        read.entries,
         [Entry {
             id: 7,
             title: "pack".to_owned(),
@@ -232,4 +239,105 @@ async fn a_rejected_api_key_is_not_taken_for_an_older_sonarr() {
         "{error}"
     );
     assert_eq!(calls(&log), ["GET /sonarr/api"]);
+}
+
+/// A Sonarr v4 queue of `len` records served by page, every third without a download id
+/// (so it never becomes an entry), and the total each page reports.
+fn long_queue(
+    len: usize,
+    total: impl Fn(usize) -> Option<usize> + Clone + Send + Sync + 'static,
+) -> impl Fn(&str, &str) -> Value + Clone + Send + Sync + 'static {
+    move |path, query| {
+        assert_eq!(path, "/api/v3/queue");
+        let param = |key: &str| -> usize {
+            query
+                .split('&')
+                .find_map(|p| p.strip_prefix(key))
+                .unwrap()
+                .parse()
+                .unwrap()
+        };
+        let (page, size) = (param("page="), param("pageSize="));
+        let records: Vec<Value> = ((page - 1) * size..(page * size).min(len))
+            .map(|n| {
+                if n % 3 == 2 {
+                    json!({ "id": n })
+                } else {
+                    json!({ "id": n, "downloadId": format!("d{n}") })
+                }
+            })
+            .collect();
+        let mut body = json!({ "records": records });
+        if let Some(total) = total(page) {
+            body["totalRecords"] = json!(total);
+        }
+        body
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_queue_past_the_request_budget_says_it_was_read_in_part() {
+    let http = reqwest::Client::new();
+    let read = |len: usize, total: fn(usize, usize) -> Option<usize>| {
+        let http = http.clone();
+        async move {
+            let (arr, log) =
+                sonarr(Some(v4()), long_queue(len, move |page| total(len, page))).await;
+            let read = queue::queue(&http, &arr).await.unwrap();
+            let pages = calls(&log).len() - 1;
+            (read, pages)
+        }
+    };
+    let reported = |len, _| Some(len);
+
+    let (full, pages) = read(10_000, reported).await;
+    assert_eq!(
+        full.completeness,
+        Completeness::Complete,
+        "exactly the budget"
+    );
+    assert_eq!(pages, 50);
+    assert_eq!(
+        full.entries.len(),
+        6_667,
+        "raw records are counted, not entries"
+    );
+
+    let (over, pages) = read(10_001, reported).await;
+    assert_eq!(
+        over.completeness,
+        Completeness::Incomplete {
+            total: 10_001,
+            read: 10_000
+        }
+    );
+    assert_eq!(pages, 50, "the budget holds");
+
+    assert_eq!(
+        read(10_001, |_, _| None).await.0.completeness,
+        Completeness::PossiblyIncomplete { read: 10_000 },
+        "a full last page without a total"
+    );
+    assert_eq!(
+        read(10_050, |len, page| Some(if page == 1 {
+            9_000
+        } else {
+            len
+        }))
+        .await
+        .0
+        .completeness,
+        Completeness::Incomplete {
+            total: 10_050,
+            read: 10_000
+        },
+        "the queue grew while it was read"
+    );
+    let (shrunk, pages) = read(9_950, |_, page| (page == 1).then_some(10_500)).await;
+    assert_eq!(
+        shrunk.completeness,
+        Completeness::Complete,
+        "a short last page is the end, whatever the first page said"
+    );
+    assert_eq!(pages, 50);
 }
