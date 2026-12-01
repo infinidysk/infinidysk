@@ -15,7 +15,8 @@ infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 quick_cache.workspace = true
 thiserror.workspace = true
-tokio = { workspace = true, features = ["io-util", "rt", "sync", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "sync", "time"] }
+tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]

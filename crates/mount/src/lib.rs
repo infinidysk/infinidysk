@@ -1019,7 +1019,7 @@ impl Fs {
 
     async fn delete(&self, parent: Inode, name: &OsStr) -> Result<()> {
         let path = child_path(&self.path(parent)?, name)?;
-        if self.vfs.delete_link(&self.node(&path).await?) {
+        if self.vfs.delete_link(&self.node(&path).await?).await {
             Ok(())
         } else {
             Err(libc::EROFS.into())
