@@ -198,6 +198,22 @@ mod tests {
     }
 
     #[test]
+    fn a_beta_is_offered_the_stable_release_past_its_moving_tags() {
+        let tags = [
+            "edge",
+            "latest",
+            "2",
+            "sha-cbc5d44f01df",
+            "v2.0.0-beta.12",
+            "v2.0.0",
+        ];
+        assert_eq!(newest("2.0.0-beta.12", &tags).as_deref(), Some("v2.0.0"));
+        assert_eq!(newest("2.0.0", &tags), None);
+        let tags = [&tags[..], &["v2.0.1"][..]].concat();
+        assert_eq!(newest("2.0.0", &tags).as_deref(), Some("v2.0.1"));
+    }
+
+    #[test]
     fn links_the_release_notes_of_the_newer_tag() {
         let tags = ["sha-cbc5d44f01df".to_owned(), "v2.0.0-beta.6".to_owned()];
         let found = update(COMMIT, &Version::parse("2.0.0-beta.5").unwrap(), &tags).unwrap();
