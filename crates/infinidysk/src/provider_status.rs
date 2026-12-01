@@ -87,15 +87,25 @@ pub async fn post_proxy_check(
     let store = admin.config.read().await;
     let settings = store.settings();
     let provider = match request.provider_id {
-        Some(id) => settings.providers.iter().find(|p| p.id == id),
-        None => settings.providers.iter().find(|p| p.enabled),
+        Some(id) => settings
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("The provider to test through no longer exists"),
+        None if settings.providers.is_empty() => {
+            Err("Add a provider first: the test opens a tunnel to one")
+        }
+        None => settings
+            .providers
+            .iter()
+            .find(|p| p.enabled)
+            .ok_or("Enable a provider first: the test opens a tunnel to one"),
     }
-    .cloned();
+    .cloned()
+    .map_err(|message| Fail::Bad(message.to_owned()));
     let saved = settings.network.provider_proxy.clone();
     drop(store);
-    let provider = provider.ok_or_else(|| {
-        Fail::Bad("Add a provider first: the test opens a tunnel to one".to_owned())
-    })?;
+    let provider = provider?;
     let mut proxy = request.proxy;
     if proxy.password.0 == config::MASK {
         if proxy.destination() != saved.destination() {

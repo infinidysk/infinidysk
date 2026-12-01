@@ -217,7 +217,9 @@ function ProxyDialog({
               <p className="text-muted-foreground text-xs">
                 {target
                   ? `Opens a tunnel to ${target.name} and reads its greeting, without saving. Your provider login is not sent.`
-                  : "Add a provider first: the test opens a tunnel to one."}
+                  : settings.providers.length > 0
+                    ? "Enable a provider first: the test opens a tunnel to one."
+                    : "Add a provider first: the test opens a tunnel to one."}
               </p>
             </div>
             {save.isError && !(save.error instanceof HttpError && save.error.path?.startsWith(PATH)) && <Failure error={save.error} />}
