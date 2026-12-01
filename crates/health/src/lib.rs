@@ -584,7 +584,7 @@ impl Health {
         missing: &[usize],
         corrupt: &[usize],
     ) -> Result<bool, Error> {
-        for _ in 0..REPORT_ATTEMPTS {
+        for attempt in 1..=REPORT_ATTEMPTS {
             let Some((blob_id, generation, mut meta)) = read else {
                 return Ok(true);
             };
@@ -595,6 +595,10 @@ impl Health {
                     .await?
             {
                 return Ok(true);
+            }
+            // A failed read after the last lost write must not skip the caller's fallback.
+            if attempt == REPORT_ATTEMPTS {
+                break;
             }
             read = self.meta_generation(item).await?;
         }
