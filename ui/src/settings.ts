@@ -1,5 +1,5 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, body, type Schemas } from "./api/client";
+import { api, body, HttpError, type Schemas } from "./api/client";
 
 export type Settings = Schemas["Settings"];
 
@@ -20,6 +20,29 @@ export function useSaveSettings() {
   const client = useQueryClient();
   return useMutation({
     mutationFn: (settings: Settings) => body(api.PUT("/api/v1/settings", { body: settings })),
+    onSuccess: (view) => {
+      client.setQueryData(["settings"], view);
+      void client.invalidateQueries({ queryKey: ["auth"] });
+    },
+  });
+}
+
+/**
+ * Changes only the given settings, on top of the `revision` they were read at, so a stale
+ * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
+ */
+export function usePatchSettings() {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async ({ revision, changes }: { revision: string; changes: Partial<Settings> }) => {
+      try {
+        return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 409) throw error;
+        void client.invalidateQueries({ queryKey: ["settings"] });
+        throw new HttpError(409, "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again.");
+      }
+    },
     onSuccess: (view) => {
       client.setQueryData(["settings"], view);
       void client.invalidateQueries({ queryKey: ["auth"] });

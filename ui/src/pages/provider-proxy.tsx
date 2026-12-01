@@ -1,4 +1,4 @@
-import { type FormEvent, useEffect, useState } from "react";
+import { type FormEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -49,20 +49,21 @@ export function ProviderProxy({ view, locked }: { view: View; locked: (path: str
 
 /**
  * Saves only `network.provider_proxy` through the revision-checked PATCH, so a stale tab
- * never reverts settings someone else changed meanwhile.
+ * never reverts settings someone else changed meanwhile. A conflict never saves on its own:
+ * masked settings cannot show a rotated proxy password, so the user saves again.
  */
-function useSaveProxy(base: { revision: string; proxy: Proxy }) {
+function useSaveProxy(base: { revision: RefObject<string>; proxy: Proxy }) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (proxy: Proxy): Promise<View> => {
-      const send = (revision: string) =>
-        body(api.PATCH("/api/v1/settings", { body: { revision, changes: { network: { provider_proxy: proxy } } } }));
       try {
-        return await send(base.revision);
+        return await body(
+          api.PATCH("/api/v1/settings", {
+            body: { revision: base.revision.current, changes: { network: { provider_proxy: proxy } } },
+          }),
+        );
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 409) throw error;
-        // Other settings changed since the dialog opened. Saving on top of them is safe
-        // unless the proxy itself changed.
         const fresh = await body(api.GET("/api/v1/settings"));
         client.setQueryData(["settings"], fresh);
         if (JSON.stringify(fresh.settings.network.provider_proxy) !== JSON.stringify(base.proxy))
@@ -70,7 +71,10 @@ function useSaveProxy(base: { revision: string; proxy: Proxy }) {
             409,
             "The provider proxy was changed elsewhere since you opened this dialog. Cancel to see the saved proxy, then edit it again.",
           );
-        return send(fresh.revision);
+        // The visible proxy is unchanged: the next save goes on top of the new settings.
+        // A kept password follows whatever password is saved by then.
+        base.revision.current = fresh.revision;
+        throw new HttpError(409, "Settings changed elsewhere since you opened this dialog. Save again to apply this proxy on top of them.");
       }
     },
     onSuccess: (view) => client.setQueryData(["settings"], view),
@@ -88,7 +92,8 @@ function ProxyDialog({
 }) {
   const settings: Settings = view.settings;
   // The revision and proxy the draft started from; a refetch while open does not move them.
-  const [base] = useState(() => ({ revision: view.revision, proxy: view.settings.network.provider_proxy }));
+  const revision = useRef(view.revision);
+  const [base] = useState(() => ({ revision, proxy: view.settings.network.provider_proxy }));
   const saved = base.proxy;
   const [draft, setDraft] = useState<Proxy>(saved);
   const save = useSaveProxy(base);
@@ -243,9 +248,9 @@ function ProxyDialog({
                 {current &&
                   !current.isPending &&
                   (failed ? (
-                    <p role="alert" className="text-destructive flex items-start gap-2">
+                    <p role="alert" className="text-destructive flex min-w-0 items-start gap-2">
                       <CircleAlert className="mt-0.5 size-4 shrink-0" />
-                      {failed}
+                      <span className="min-w-0 break-words">{failed}</span>
                     </p>
                   ) : (
                     current.isSuccess && <Status tone="success">Reached {target?.name ?? "the provider"}</Status>

@@ -26,7 +26,7 @@ import {
   useState,
 } from "react";
 import { api, body, type Schemas } from "../api/client";
-import { type Settings, useCatalog, useSaveSettings, useSettings } from "../settings";
+import { useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -110,7 +110,7 @@ function lanesOf(ordered: Provider[], colors: Map<string, string>): Lane[] {
 export function Providers({ title, description }: { title: string; description: string }) {
   const settings = useSettings();
   const catalog = useCatalog();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [editing, setEditing] = useState<Provider | null>(null);
   const tests = useProviderTests();
   const [testing, setTesting] = useState<TestTarget | null>(null);
@@ -144,7 +144,7 @@ export function Providers({ title, description }: { title: string; description: 
   const view = settings.data;
   const locked = view.locked.some((path) => path === "providers" || path.startsWith("providers."));
   // Show the pending save at once, so a drop does not snap back while it saves.
-  const providers = (save.isPending ? save.variables?.providers : undefined) ?? view.settings.providers;
+  const providers = (save.isPending ? save.variables?.changes.providers : undefined) ?? view.settings.providers;
   const levels = levelsOf(providers);
   const backbones = new Map(catalog.data.backbones.map((b) => [b.id, b.name]));
   // Hue by catalog position, so a backbone keeps its color across visits.
@@ -161,8 +161,9 @@ export function Providers({ title, description }: { title: string; description: 
   };
 
   const store = (next: Provider[], after?: () => void) => {
-    const doc: Settings = { ...view.settings, providers: compact(next) };
-    save.mutate(doc, {
+    // Only the list, on the revision it was read at: a stale page must not revert the
+    // proxy or any other setting saved elsewhere.
+    save.mutate({ revision: view.revision, changes: { providers: compact(next) } }, {
       onSuccess: () => {
         void queryClient.invalidateQueries({ queryKey: STATUS });
         after?.();

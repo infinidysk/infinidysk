@@ -2508,6 +2508,25 @@ async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
         "********"
     );
 
+    // The provider list saves on its own and leaves the proxy on.
+    let list = json!({"providers": [{"id": "0190f6c4-0000-7000-8000-0000000000f1",
+        "name": "p", "hostname": "news.example", "enabled": false}]});
+    let (code, listed) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": list}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{listed}");
+    let body: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        true
+    );
+
     // Another admin changes an unrelated setting; a save from the stale tab is refused.
     let (code, _) = send(
         addr,
