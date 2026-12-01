@@ -658,17 +658,19 @@ impl Redactor {
 
     fn redact(&mut self, text: &str) -> String {
         let mut text = text.to_owned();
+        // The host first: a secret inside it (a username like `socks`) would leave a
+        // partial name the whole-name match no longer finds.
+        if let Some(host) = &self.host {
+            let (replaced, n) = replace_name(&text, host);
+            self.secrets_found += n;
+            text = replaced;
+        }
         for secret in &self.secrets {
             let n = text.matches(secret.as_str()).count();
             if n > 0 {
                 self.secrets_found += n;
                 text = text.replace(secret.as_str(), REDACTED);
             }
-        }
-        if let Some(host) = &self.host {
-            let (replaced, n) = replace_name(&text, host);
-            self.secrets_found += n;
-            text = replaced;
         }
         for (re, with) in CREDENTIALS.iter() {
             let n = re.find_iter(&text).count();
@@ -808,6 +810,14 @@ mod tests {
                 "at SoCkS.Example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
             ),
             "at [REDACTED]. not mysocks.example.invalid or socks.example.invalid.net"
+        );
+
+        // A login that is part of the host does not keep the rest of the host visible.
+        settings.network.provider_proxy.username = "socks".to_owned();
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("proxy=socks.example.invalid user=socks"),
+            "proxy=[REDACTED] user=[REDACTED]"
         );
 
         // A one-word host is too common to replace.
