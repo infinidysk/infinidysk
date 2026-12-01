@@ -544,6 +544,16 @@ pub async fn all_imports(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Import
     Ok(imports)
 }
 
+/// What [`replace`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Requested {
+    /// A replacement was already imported or queued before anything was asked.
+    Underway,
+    /// The release was blocklisted (now, or by the attempt `resume` continues), or the
+    /// file was deleted and searched.
+    Asked,
+}
+
 /// Gets `owner` a replacement for download `job`: blocklist the release, wait up to `wait`
 /// while the Arr searches the media, else delete our file and search. Once the blocklist
 /// succeeds, `resume` holds the newest grab id read before it; given one, the release is
@@ -558,14 +568,19 @@ pub async fn replace(
     owner: &Owner,
     wait: Duration,
     resume: &mut Option<i64>,
-) -> Result<(), Error> {
+) -> Result<Requested, Error> {
     if owner.replaced() {
-        return Ok(());
+        return Ok(Requested::Underway);
     }
     let s = Session::open(http, arr).await?;
     let call = |method, path: String| s.call(method, &path);
     if replacing(&s, job, owner).await? {
-        return Ok(());
+        // A queued replacement after our own blocklist is what we asked for.
+        return Ok(if resume.is_some() {
+            Requested::Asked
+        } else {
+            Requested::Underway
+        });
     }
     if let Some(job) = job {
         if resume.is_none() || wait.is_zero() {
@@ -604,10 +619,11 @@ pub async fn replace(
             && let Some(since) = *resume
             && own_search(&s, job, owner, since, wait).await?
         {
-            return Ok(());
+            return Ok(Requested::Asked);
         }
     }
-    delete_and_search(&s, owner).await
+    delete_and_search(&s, owner).await?;
+    Ok(Requested::Asked)
 }
 
 /// Whether the replacement the Arr grabbed for `owner` after `since_ms` (Unix ms) has

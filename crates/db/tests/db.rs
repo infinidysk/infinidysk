@@ -1039,20 +1039,23 @@ async fn listing_changes_follow_committed_writes(db: &Db) {
 /// The replacement cap: per media and Arr instance, all or nothing for a pack, an
 /// unfinished attempt counted once, a user's grant past it, and successor links.
 async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
-    use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS, Replaced};
+    use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS};
     const W: i64 = REPLACEMENT_WINDOW_MS;
     let begin = |item: ItemId, ids: &'static [i64], at: i64| {
         db.begin_replacement(item, "/content/x.mkv", arr, "episode", ids, at)
     };
     let allowed = |admission| match admission {
-        Admission::Allowed(attempt) => attempt,
+        Admission::Allowed { attempt, .. } => attempt,
         Admission::Capped { .. } => panic!("capped"),
     };
     let first_file = ItemId::new();
     let first = allowed(begin(first_file, &[1, 2], 10).await.expect("begin"));
     assert_eq!(
         begin(first_file, &[1, 2], 11).await.expect("begin"),
-        Admission::Allowed(first),
+        Admission::Allowed {
+            attempt: first,
+            new: false
+        },
         "an unfinished attempt is used again, not counted twice"
     );
     db.requested_replacement(first, 12).await.expect("update");
@@ -1065,7 +1068,8 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         Admission::Capped { until: 10 + W },
         "episode 1 had 3 attempts; the oldest leaves the window first"
     );
-    allowed(begin(ItemId::new(), &[3], 40).await.expect("begin"));
+    let dropped = allowed(begin(ItemId::new(), &[3], 40).await.expect("begin"));
+    db.discard_replacement(dropped).await.expect("discard");
     allowed(
         db.begin_replacement(
             ItemId::new(),
@@ -1078,6 +1082,27 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         .await
         .expect("begin"),
     );
+
+    // An unfinished attempt resumed for more episodes needs room for the new ones.
+    let resumed = ItemId::new();
+    let unfinished = allowed(begin(resumed, &[3], 41).await.expect("begin"));
+    assert!(matches!(
+        begin(resumed, &[3, 1], 42).await.expect("begin"),
+        Admission::Capped { .. }
+    ));
+    assert!(
+        matches!(
+            db.begin_replacement(resumed, "/p", uuid::Uuid::now_v7(), "episode", &[3], 43)
+                .await
+                .expect("begin"),
+            Admission::Allowed { new: true, .. }
+        ),
+        "another Arr starts its own attempt"
+    );
+    db.requested_replacement(unfinished, 44)
+        .await
+        .expect("update");
+
     let late = ItemId::new();
     allowed(begin(late, &[1], 10 + W).await.expect("begin"));
     assert!(
@@ -1109,17 +1134,24 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         Admission::Capped { .. }
     ));
 
-    // A new file for episode 1 replaced the attempts still in the window, once.
+    // A file for episode 1 alone replaces the attempts for episode 1 alone, once; the
+    // pack of episodes 1 and 3 waits for a file that covers both.
+    let pack = ItemId::new();
+    let pack_attempt = allowed(
+        db.begin_replacement(pack, "/pack", arr, "episode", &[3, 4], 24 + W)
+            .await
+            .expect("begin"),
+    );
     let successor = ItemId::new();
-    let mut linked = db
-        .link_replacement(arr, "episode", &[1, 2], successor, 25 + W)
+    let linked = db
+        .link_replacement(arr, "episode", &[1, 3], successor, 25 + W)
         .await
         .expect("link");
-    linked.sort_by_key(|r| r.attempt);
     let items: Vec<_> = linked.iter().map(|r| r.item).collect();
-    assert_eq!(items.len(), 3, "the attempts in the window: {items:?}");
-    assert!(items.contains(&late) && items.contains(&granted));
+    assert_eq!(items.len(), 4, "the attempts in the window: {items:?}");
+    assert!(items.contains(&late) && items.contains(&granted) && items.contains(&resumed));
     assert!(!items.contains(&first_file), "outside the window");
+    assert!(!items.contains(&pack), "episode 4 is not covered");
     assert_eq!(
         db.link_replacement(arr, "episode", &[1], successor, 26 + W)
             .await
@@ -1127,11 +1159,27 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         []
     );
     assert!(db.replacement_linked(late).await.expect("query"));
-    let Replaced { attempt, .. } = linked[0].clone();
-    db.reported_replacement(attempt, 27 + W)
+    assert!(!db.replacement_linked(pack).await.expect("query"));
+    let other = ItemId::new();
+    let linked = db
+        .link_replacement(arr, "episode", &[3, 4], other, 26 + W)
         .await
-        .expect("update");
-    assert_eq!(db.replaced_by(successor).await.expect("query").len(), 2);
+        .expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [pack_attempt]
+    );
+
+    // Each outcome is written once, however often it is reported.
+    let report = |at| db.report_replacement(successor, HealthResult::Healthy, "passed", at);
+    assert_eq!(report(27 + W).await.expect("report"), 4);
+    assert_eq!(report(28 + W).await.expect("report"), 0);
+    let rows = db.item_checks(late, 5).await.expect("query");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (rows[0].repair, rows[0].message.as_deref()),
+        (Repair::Replaced, Some("passed"))
+    );
 
     db.prune_replacements(i64::MAX).await.expect("prune");
     allowed(begin(ItemId::new(), &[1], 28 + W).await.expect("begin"));

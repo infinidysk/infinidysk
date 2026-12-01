@@ -1801,6 +1801,12 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
         check.message.as_deref(),
         Some("The replacement /content/tv/next/next.mkv passed its sampled health check")
     );
+    // A retried webhook delivery writes nothing twice.
+    let rows = db.item_checks(broken.id, 50).await.unwrap().len();
+    infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), "episode", &[5], successor.id)
+        .await
+        .unwrap();
+    assert_eq!(db.item_checks(broken.id, 50).await.unwrap().len(), rows);
 
     // Two more replacements of the episode; the next damage stops at the cap, even after a
     // restart, although each file had budget left.
@@ -1810,7 +1816,7 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
             .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
             .await
             .unwrap();
-        let infinidysk_db::replacements::Admission::Allowed(attempt) = admission else {
+        let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
             panic!("capped too early");
         };
         db.requested_replacement(attempt, now).await.unwrap();

@@ -2471,6 +2471,32 @@ impl Db {
         handled: Recheck,
         pending: Recheck,
     ) -> Result<(), Error> {
+        self.write_health(id, status, handled, pending, None).await
+    }
+
+    /// [`Self::set_health`] and [`Self::requested_replacement`] of `attempt` at `now` in
+    /// one transaction, so a restart cannot leave the file repairing with its attempt
+    /// finished.
+    pub async fn set_health_replaced(
+        &self,
+        id: ItemId,
+        status: &HealthStatus,
+        handled: Recheck,
+        attempt: Uuid,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.write_health(id, status, handled, Recheck::None, Some((attempt, now)))
+            .await
+    }
+
+    async fn write_health(
+        &self,
+        id: ItemId,
+        status: &HealthStatus,
+        handled: Recheck,
+        pending: Recheck,
+        requested: Option<(Uuid, i64)>,
+    ) -> Result<(), Error> {
         const STORED: &str = "SELECT path, health_state FROM items WHERE id = $1";
         const STORED_LOCKED: &str = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
@@ -2503,6 +2529,13 @@ impl Db {
                 .bind(pending as i16)
                 .execute(&mut *tx)
                 .await?;
+            if let Some((attempt, now)) = requested {
+                sqlx::query("UPDATE replacement_attempts SET requested_at = $2 WHERE id = $1")
+                    .bind(attempt)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
             tx.commit().await?;
             before
         });

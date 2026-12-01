@@ -278,8 +278,8 @@ impl Discovery {
     }
 
     /// Records `arr` as the owner of the items of job `job` it imported as `files` for
-    /// `media`, and links them to the files recent automatic replacements of that media
-    /// removed (health policy §7.4).
+    /// `media`. A single file is linked to the files recent automatic replacements of that
+    /// media removed (health policy §7.4).
     async fn adopt(
         &self,
         db: &Db,
@@ -291,6 +291,9 @@ impl Discovery {
         let Some(dir) = db.job_dir(job).await? else {
             return Ok(());
         };
+        // The media ids belong to the whole delivery; with several files none can be
+        // said to replace them all.
+        let media = media.filter(|_| files.len() == 1);
         let storage = db.history_entry(job).await?.and_then(|h| h.storage);
         let mut history = None;
         for file in files {
