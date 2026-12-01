@@ -43,9 +43,11 @@ pub struct Replaced {
 
 /// The open attempt of an item that Arr `$3` may use for kind `$4`: a grant no repair
 /// used yet first, else its own unfinished attempt; newest first. Another Arr's
-/// unfinished attempt does not hide either.
+/// unfinished attempt does not hide either. An attempt with a successor is closed: the
+/// successor vouches only for the media it covered when linked, so that set must not grow.
 const OPEN: &str = "SELECT id, instance_id FROM replacement_attempts \
-                    WHERE item_id = $1 AND requested_at IS NULL AND created_at > $2 \
+                    WHERE item_id = $1 AND requested_at IS NULL AND successor IS NULL \
+                    AND created_at > $2 \
                     AND (instance_id IS NULL OR (instance_id = $3 AND kind = $4)) \
                     ORDER BY CASE WHEN instance_id IS NULL THEN 0 ELSE 1 END, \
                     created_at DESC LIMIT 1";

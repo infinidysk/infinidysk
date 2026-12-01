@@ -1197,6 +1197,20 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
         [pack_attempt]
     );
+    // A linked attempt does not grow: the successor vouches only for episodes 3 and 4.
+    let Admission::Allowed {
+        attempt: after_link,
+        new: true,
+        ..
+    } = db
+        .begin_replacement(pack, "/pack", arr, "episode", &[3, 4, 5], 26 + W)
+        .await
+        .expect("begin")
+    else {
+        panic!("a linked attempt is not used again");
+    };
+    assert_ne!(after_link, pack_attempt);
+    db.discard_replacement(after_link).await.expect("discard");
 
     // Each outcome is written once, however often it is reported.
     let report = |at| db.report_replacement(successor, HealthResult::Healthy, "passed", at);
