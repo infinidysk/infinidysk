@@ -19,9 +19,32 @@ env:
   # each run says which kernel ran.
   KERNELS: vbmi2 vbmi2-ahead vbmi2-ahead-split avx2 avx2-ahead-split
   ROUNDS: 5
+  PRODUCT_COMMIT: e5ffb694aa5186c0fcd9c14034e92840b78846c7
 
 jobs:
+  # The tests of the product branch at one commit, on several machines, so that at least
+  # one CPU with VBMI2 runs them. Each job says whether its CPU has VBMI2.
+  product-tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ env.PRODUCT_COMMIT }}
+      - name: Test the yEnc crate
+        run: |
+          grep -m1 'model name' /proc/cpuinfo
+          if grep -q avx512_vbmi2 /proc/cpuinfo; then echo 'VBMI2: yes'; else echo 'VBMI2: no'; fi
+          cargo test --release --locked -p infinidysk-yenc --lib
+          cargo run --release --locked -p infinidysk-yenc --example paired | grep -E '^\| |decode kernel|GATE' || true
+
   compare:
+    # Off while only the product tests are wanted.
+    if: ${{ false }}
     strategy:
       fail-fast: false
       matrix:
