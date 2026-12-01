@@ -955,6 +955,9 @@ impl Health {
             blocklisted: since.map(|since| Blocklisted { arr: arr.id, since }),
             ..status
         };
+        // A publish or patch eviction during the Arr call resets the item's repair, so
+        // the marker of this repair must not overwrite that reset.
+        let repair_epoch = self.db.repair_epoch();
         let (mut since, mut stored) = (resume, Ok(()));
         let replaced = self
             .released(writing, async {
@@ -976,20 +979,24 @@ impl Health {
                     // The permit is held for this write only; a recheck request stays for the
                     // write that ends this repair.
                     let _writing = self.db.write_permit().await;
-                    stored = self
-                        .db
-                        .set_health(item.id, &marked(since), Recheck::None)
-                        .await;
-                    if stored.is_err() {
-                        // Returned below, before the result counts.
-                        return Ok(());
+                    if self.db.repair_epoch() == repair_epoch {
+                        stored = self
+                            .db
+                            .set_health(item.id, &marked(since), Recheck::None)
+                            .await;
+                        if stored.is_err() {
+                            // Returned below, before the result counts.
+                            return Ok(());
+                        }
                     }
                 }
                 replacement.finish(since).await
             })
             .await;
         stored?;
-        let status = marked(since);
+        // After a reset the later writes of this repair must not restore the marker either.
+        let reset = self.db.repair_epoch() != repair_epoch;
+        let status = marked(since.filter(|_| !reset));
         match replaced {
             Ok(()) => {
                 self.reject(item, &job_name).await?;
