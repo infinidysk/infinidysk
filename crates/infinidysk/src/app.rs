@@ -413,6 +413,7 @@ pub async fn serve(
         return Ok(Exit::Stopped);
     }
     crate::upgrade::stamp_migrated(&db, &boot.config_dir).await;
+    crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;

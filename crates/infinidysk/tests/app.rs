@@ -211,6 +211,7 @@ async fn lists_1x_data_left_after_the_import() {
     db.write_config(
         &[
             ("upgrade.download_ids", "true"),
+            ("upgrade.handoff_jobs", "true"),
             ("upgrade.skipped_retried.5", "true"),
         ],
         &[],

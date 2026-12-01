@@ -902,6 +902,7 @@ async fn import_with_progress(
             serde_json::to_string(&LegacyStrm::default())?,
         ),
         (DOWNLOAD_IDS_KEY, "true".to_owned()),
+        (HANDOFF_JOBS_KEY, "true".to_owned()),
         (UNOWNED_KEPT_KEY, "true".to_owned()),
         (SKIPPED_RETRIED_KEY, "true".to_owned()),
     ];
@@ -977,6 +978,48 @@ pub async fn stamp_migrated(db: &Db, config: &Path) {
     }
     if let Err(error) = db.write_config(&[(DOWNLOAD_IDS_KEY, "true")], &[]).await {
         tracing::warn!(reason = %error, "could not record the C# folder downloads");
+    }
+}
+
+/// Config key set once a finished C# import has its STRM and symlink handoffs tied to
+/// their jobs.
+const HANDOFF_JOBS_KEY: &str = "upgrade.handoff_jobs";
+
+/// Ties the STRM files and symlinks an earlier C# import recorded without a job to their
+/// job, so cleanup removes them with the job's history row. Runs once; a run that fails
+/// runs again on the next start.
+// ponytail: remove with the importer; it only matters to installs imported before
+// handoffs carried their job.
+pub async fn fill_handoff_jobs_migrated(db: &Db, config: &Path) {
+    let stored = match db.config().await {
+        Ok(stored) => stored,
+        Err(error) => {
+            tracing::warn!(reason = %error, "could not read the C# import state");
+            return;
+        }
+    };
+    let done = stored
+        .iter()
+        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
+    if !done || stored.iter().any(|(k, _)| k == HANDOFF_JOBS_KEY) {
+        return;
+    }
+    if config.join("db.sqlite").is_file() {
+        match infinidysk_import::fill_handoff_jobs(config, db).await {
+            Ok(n) => tracing::info!(files = n, "tied C# STRM files and symlinks to their jobs"),
+            Err(error) => {
+                tracing::warn!(reason = %error, "could not tie C# STRM files and symlinks to their jobs");
+                return;
+            }
+        }
+    } else {
+        tracing::warn!(
+            reason = "the C# database is gone",
+            "could not tie C# STRM files and symlinks to their jobs; they are removed with their file"
+        );
+    }
+    if let Err(error) = db.write_config(&[(HANDOFF_JOBS_KEY, "true")], &[]).await {
+        tracing::warn!(reason = %error, "could not record the C# handoff jobs");
     }
 }
 
