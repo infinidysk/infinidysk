@@ -360,6 +360,10 @@ fn throttled(refused: Refused) -> Response {
             )
         }
         Refused::Busy => (1, "a sign-in from this client is still running".to_owned()),
+        Refused::Full => (
+            1,
+            "too many sign-ins are running; try again in 1 s".to_owned(),
+        ),
     };
     (
         StatusCode::TOO_MANY_REQUESTS,

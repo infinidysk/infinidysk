@@ -25,7 +25,8 @@ const MAX_BLOCK: Duration = Duration::from_mins(15);
 /// A record this long past its last failure is dropped.
 const FORGET: Duration = Duration::from_hours(1);
 /// Clients tracked at once. Past this, forgotten records go first, then the one whose
-/// last failure is oldest.
+/// last failure is oldest. A record with a sign-in in flight is never dropped, so when
+/// every record has one, a new client is refused until one ends.
 const MAX_CLIENTS: usize = 4096;
 
 /// Who is signing in, as the throttle tells clients apart.
@@ -66,6 +67,8 @@ pub(crate) enum Refused {
     Blocked(Duration),
     /// The client already has a sign-in in flight.
     Busy,
+    /// [`MAX_CLIENTS`] sign-ins are already in flight.
+    Full,
 }
 
 struct Record {
@@ -91,26 +94,72 @@ impl Record {
 }
 
 #[derive(Default)]
+struct Table {
+    clients: HashMap<Client, Record>,
+    /// Records with `in_flight` set, so a full table of them is refused without a scan.
+    in_flight: usize,
+}
+
+impl Table {
+    /// Makes room for one more record. False when every record has a sign-in in flight.
+    fn make_room(&mut self, now: Instant) -> bool {
+        if self.in_flight >= MAX_CLIENTS {
+            return false;
+        }
+        self.clients.retain(|_, r| !r.forgotten(now));
+        if self.clients.len() >= MAX_CLIENTS {
+            // `in_flight < MAX_CLIENTS <= len`, so a record without one exists.
+            let oldest = self
+                .clients
+                .iter()
+                .filter(|(_, r)| !r.in_flight)
+                .min_by_key(|(_, r)| r.last_failure)
+                .map(|(client, _)| *client);
+            if let Some(oldest) = oldest {
+                self.clients.remove(&oldest);
+            }
+        }
+        true
+    }
+
+    /// Clears `client`'s in-flight mark, if set.
+    fn land(&mut self, client: Client) {
+        if let Some(record) = self.clients.get_mut(&client)
+            && record.in_flight
+        {
+            record.in_flight = false;
+            self.in_flight -= 1;
+        }
+    }
+}
+
+#[derive(Default)]
 pub(crate) struct Throttle {
-    clients: Mutex<HashMap<Client, Record>>,
+    table: Mutex<Table>,
 }
 
 impl Throttle {
-    fn clients(&self) -> MutexGuard<'_, HashMap<Client, Record>> {
-        // The map stays consistent between statements, so a poisoned lock is safe to use.
-        self.clients.lock().unwrap_or_else(PoisonError::into_inner)
+    fn table(&self) -> MutexGuard<'_, Table> {
+        // The table stays consistent between statements, so a poisoned lock is safe to use.
+        self.table.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Starts a sign-in for `client`, or says why it must wait.
     pub(crate) fn begin(&self, client: Client, now: Instant) -> Result<Attempt<'_>, Refused> {
-        let mut clients = self.clients();
-        if clients.get(&client).is_some_and(|r| r.forgotten(now)) {
-            clients.remove(&client);
+        let mut table = self.table();
+        if table.clients.get(&client).is_some_and(|r| r.forgotten(now)) {
+            table.clients.remove(&client);
         }
-        if clients.len() >= MAX_CLIENTS && !clients.contains_key(&client) {
-            evict(&mut clients, now);
+        if !table.clients.contains_key(&client)
+            && table.clients.len() >= MAX_CLIENTS
+            && !table.make_room(now)
+        {
+            return Err(Refused::Full);
         }
-        let record = clients.entry(client).or_insert_with(|| Record::new(now));
+        let record = table
+            .clients
+            .entry(client)
+            .or_insert_with(|| Record::new(now));
         let wait = record.blocked_until.saturating_duration_since(now);
         let started = if !wait.is_zero() {
             Err(Refused::Blocked(wait))
@@ -118,28 +167,14 @@ impl Throttle {
             Err(Refused::Busy)
         } else {
             record.in_flight = true;
+            table.in_flight += 1;
             Ok(())
         };
-        drop(clients);
+        drop(table);
         started.map(|()| Attempt {
             throttle: self,
             client,
         })
-    }
-}
-
-fn evict(clients: &mut HashMap<Client, Record>, now: Instant) {
-    clients.retain(|_, r| !r.forgotten(now));
-    if clients.len() < MAX_CLIENTS {
-        return;
-    }
-    let oldest = clients
-        .iter()
-        .filter(|(_, r)| !r.in_flight)
-        .min_by_key(|(_, r)| r.last_failure)
-        .map(|(client, _)| *client);
-    if let Some(oldest) = oldest {
-        clients.remove(&oldest);
     }
 }
 
@@ -153,13 +188,17 @@ pub(crate) struct Attempt<'a> {
 impl Attempt<'_> {
     /// The password was right: the client starts over.
     pub(crate) fn succeeded(self) {
-        self.throttle.clients().remove(&self.client);
+        let mut table = self.throttle.table();
+        table.land(self.client);
+        table.clients.remove(&self.client);
     }
 
     /// The password was wrong. Returns how long the client is now blocked, if it is.
     pub(crate) fn failed(self, now: Instant) -> Option<Duration> {
-        let mut clients = self.throttle.clients();
-        let record = clients
+        let mut table = self.throttle.table();
+        table.land(self.client);
+        let record = table
+            .clients
             .entry(self.client)
             .or_insert_with(|| Record::new(now));
         record.failures = record.failures.saturating_add(1);
@@ -171,16 +210,14 @@ impl Attempt<'_> {
         if let Some(block) = block {
             record.blocked_until = now + block;
         }
-        drop(clients);
+        drop(table);
         block
     }
 }
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        if let Some(record) = self.throttle.clients().get_mut(&self.client) {
-            record.in_flight = false;
-        }
+        self.throttle.table().land(self.client);
     }
 }
 
@@ -275,9 +312,30 @@ mod tests {
             let client = Client::Ip(IpAddr::V4(i.into()));
             fail(&throttle, client, now + Duration::from_millis(i.into()));
         }
-        assert_eq!(throttle.clients().len(), MAX_CLIENTS);
+        assert_eq!(throttle.table().clients.len(), MAX_CLIENTS);
         // The oldest failure went first.
         let first = Client::Ip(IpAddr::V4(0.into()));
-        assert!(!throttle.clients().contains_key(&first));
+        assert!(!throttle.table().clients.contains_key(&first));
+    }
+
+    #[test]
+    fn a_table_full_of_sign_ins_in_flight_refuses_new_clients() {
+        let throttle = Throttle::default();
+        let now = Instant::now();
+        let clients =
+            (0..u32::try_from(MAX_CLIENTS).unwrap()).map(|i| Client::Ip(IpAddr::V4(i.into())));
+        let open: Vec<_> = clients.map(|c| throttle.begin(c, now).unwrap()).collect();
+        let late = Client::Ip(IpAddr::V4(u32::MAX.into()));
+        assert_eq!(throttle.begin(late, now).err(), Some(Refused::Full));
+        assert_eq!(throttle.table().clients.len(), MAX_CLIENTS);
+        // One sign-in ends: its record can now make room.
+        let mut open = open.into_iter();
+        open.next().unwrap().failed(now);
+        let admitted = throttle.begin(late, now).unwrap();
+        assert_eq!(throttle.table().clients.len(), MAX_CLIENTS);
+        drop(open);
+        assert_eq!(throttle.table().in_flight, 1);
+        drop(admitted);
+        assert_eq!(throttle.table().in_flight, 0);
     }
 }
