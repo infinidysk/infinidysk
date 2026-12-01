@@ -661,7 +661,7 @@ function Details({
                     <span className="font-mono text-xs">{id}</span>
                   </Fact>
                 </dl>
-                <div className="space-y-4">
+                <div className="min-w-0 space-y-4">
                   {media && <Media media={media} />}
                   {file && <ReadHistory id={id} />}
                   <div>
