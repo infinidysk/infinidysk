@@ -428,6 +428,27 @@ export function JobCard({
   );
 }
 
+/** Unlinked files a review removes when confirmed; the rest start or keep their wait. */
+const dueNow = (r: Report) => r.unlinked - r.deferred;
+
+/** The review button: which files go on the click, which are scheduled. */
+function reviewAction(r: Report): string {
+  const now = dueNow(r);
+  if (!now) return `Schedule removal of ${plural(r.deferred, "file")}`;
+  if (!r.deferred) return `Remove ${plural(now, "file")} now`;
+  return `Remove ${plural(now, "file")} now, schedule ${r.deferred.toLocaleString()}`;
+}
+
+/** What confirming a review does to each group of files. */
+function reviewNote(r: Report): string {
+  const now = dueNow(r);
+  const parts = [];
+  if (now) parts.push(`${plural(now, "file")} a run found unlinked at least 20 hours ago ${now === 1 ? "is" : "are"} deleted when you confirm, if still unlinked.`);
+  if (r.deferred)
+    parts.push(`${plural(r.deferred, "file")} ${r.deferred === 1 ? "goes" : "go"} once 20 hours have passed since a run first found ${r.deferred === 1 ? "it" : "them"} unlinked.`);
+  return parts.join(" ");
+}
+
 function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose: () => void }) {
   const client = useQueryClient();
   const [offset, setOffset] = useState(0);
@@ -507,7 +528,7 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
               <Pager offset={offset} more={offset + PAGE < p.total} onChange={setOffset} />
             </div>
             {!links && reviewable(r) && (
-              <p className="text-muted-foreground text-xs">Each file goes once 20 hours have passed since a run first found it unlinked.</p>
+              <p className="text-muted-foreground text-xs">{reviewNote(r)}</p>
             )}
             {confirm.isError && <p className="text-destructive text-xs">{confirm.error.message}</p>}
           </div>
@@ -526,7 +547,7 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
           {r && reviewable(r) && (
             <Button variant="destructive" disabled={busy || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
               {confirm.isPending && <Loader2 className="animate-spin" />}
-              {links ? `Remove ${plural(r.unlinked, noun)}` : `Schedule removal of ${plural(r.unlinked, noun)}`}
+              {links ? `Remove ${plural(r.unlinked, noun)}` : reviewAction(r)}
             </Button>
           )}
         </DialogFooter>
