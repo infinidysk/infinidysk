@@ -2389,3 +2389,91 @@ async fn an_nzb_inspection_reports_files_stores_nothing_and_runs_one_at_a_time()
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_saved_provider_proxy_carries_every_provider_connection() {
+    use infinidysk_testkit::{LoopbackServer, SocksProxy, post};
+
+    let articles = post("p", "Clip.mkv", &[7u8; 2000], 1000);
+    let nzb = format!(
+        "<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">\
+         <groups><group>a.b</group></groups><segments>\
+         <segment bytes=\"1021\" number=\"1\">{}</segment>\
+         <segment bytes=\"1021\" number=\"2\">{}</segment></segments></file></nzb>",
+        articles[0].message_id, articles[1].message_id
+    );
+    let provider = LoopbackServer::start(articles).await.unwrap();
+    // Only the proxy knows this provider name.
+    let socks = SocksProxy::routing("news.invalid", 119, provider.addr())
+        .await
+        .unwrap();
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
+    assert_eq!(settings["network"]["provider_proxy"]["enabled"], false);
+    settings["providers"] = json!([{ "hostname": "news.invalid", "port": 119, "tls": false }]);
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+
+    // A draft proxy is tried without saving it, up to the provider's greeting.
+    let draft = json!({ "enabled": false, "host": "127.0.0.1", "port": socks.addr().port() });
+    let check = |proxy: &Value| {
+        admin_request(
+            "POST",
+            "/api/v1/providers/proxy-check",
+            &json!({ "proxy": proxy }).to_string(),
+        )
+    };
+    let (code, body) = send(addr, &check(&draft)).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null
+    );
+    assert_eq!(socks.connects(), ["news.invalid:119"]);
+    let closed = TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let (_, body) = send(
+        addr,
+        &check(&json!({ "host": "127.0.0.1", "port": closed.port() })),
+    )
+    .await;
+    let error = serde_json::from_str::<Value>(&body).unwrap()["error"].take();
+    assert!(error.as_str().unwrap().contains("SOCKS5 proxy"), "{error}");
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let saved = serde_json::from_str::<Value>(&body).unwrap();
+    assert_eq!(saved["settings"]["network"]["provider_proxy"]["host"], "");
+
+    // Saved and on, it takes every provider connection at once.
+    let mut settings = saved["settings"].clone();
+    settings["network"]["provider_proxy"] = json!({
+        "enabled": true, "host": "127.0.0.1", "port": socks.addr().port(),
+    });
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+    let request = inspect_request(ADMIN_KEY, &[("nzb", Some("job.nzb"), &nzb)]);
+    let (code, body) = send(addr, &request).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["diagnostics"]["failure"], Value::Null, "{report}");
+    assert_eq!(report["files"][0]["size_bytes"], 2000);
+    let provider_check = admin_request(
+        "POST",
+        "/api/v1/providers/check",
+        &settings["providers"][0].to_string(),
+    );
+    let (_, body) = send(addr, &provider_check).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null,
+        "{body}"
+    );
+    assert!(socks.connects().len() >= 3, "{:?}", socks.connects());
+    assert!(socks.connects().iter().all(|c| c == "news.invalid:119"));
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}

@@ -389,7 +389,8 @@ async fn build(
         })
 }
 
-/// Settings with secrets, usernames and the rclone RC destination masked.
+/// Settings with secrets, usernames, the rclone RC destination and the provider proxy
+/// address masked.
 fn masked_copy(settings: &Settings) -> Settings {
     let mut settings = settings.masked();
     for p in &mut settings.providers {
@@ -398,6 +399,10 @@ fn masked_copy(settings: &Settings) -> Settings {
     mask(&mut settings.webdav.user);
     let rc = &mut settings.rclone_rc;
     for value in [&mut rc.user, &mut rc.url, &mut rc.fs] {
+        mask(value);
+    }
+    let proxy = &mut settings.network.provider_proxy;
+    for value in [&mut proxy.host, &mut proxy.username] {
         mask(value);
     }
     settings
@@ -609,6 +614,7 @@ impl Redactor {
             &settings.webdav.password,
             &settings.webdav.download_key,
             &settings.rclone_rc.password,
+            &settings.network.provider_proxy.password,
             &settings.imports.strm_key,
         ]
         .into_iter()
@@ -616,7 +622,15 @@ impl Redactor {
         .chain(settings.arr_instances.iter().map(|a| &a.api_key))
         .map(|s| s.0.clone())
         .chain(settings.providers.iter().map(|p| p.username.clone()))
-        .chain([settings.rclone_rc.user.clone()])
+        .chain([
+            settings.rclone_rc.user.clone(),
+            settings.network.provider_proxy.username.clone(),
+        ])
+        // Logs name the proxy by host; an IP address gets the alias every public one does.
+        .chain(
+            Some(settings.network.provider_proxy.host.clone())
+                .filter(|host| host.parse::<IpAddr>().is_err()),
+        )
         .filter(|s| s.chars().count() >= 4)
         .flat_map(|s| {
             // As it appears inside JSON strings too.
@@ -730,5 +744,31 @@ mod tests {
             r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
         assert_eq!((r.secrets_found, r.credentials_found), (4, 3));
+    }
+
+    #[test]
+    fn redacts_the_provider_proxy_address_and_login() {
+        let mut settings = Settings::default();
+        settings.network.provider_proxy = crate::config::ProviderProxy {
+            enabled: true,
+            host: "socks.example.invalid".to_owned(),
+            port: 1080,
+            username: "proxy-login".to_owned(),
+            password: Secret("proxy-secret".to_owned()),
+        };
+        let copy = masked_copy(&settings).network.provider_proxy;
+        assert_eq!(
+            (
+                copy.host.as_str(),
+                copy.username.as_str(),
+                copy.password.0.as_str()
+            ),
+            (MASK, MASK, MASK)
+        );
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("WARN cannot use the SOCKS5 proxy proxy=socks.example.invalid proxy-login proxy-secret"),
+            "WARN cannot use the SOCKS5 proxy proxy=[REDACTED] [REDACTED] [REDACTED]"
+        );
     }
 }

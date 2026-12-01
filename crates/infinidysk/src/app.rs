@@ -19,7 +19,7 @@ use infinidysk_health::{
 };
 use infinidysk_nntp::{
     Articles, Bandwidth, Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider,
-    TlsMode, Workload,
+    Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -194,7 +194,7 @@ pub(crate) enum EndpointCheck {
 /// `providers` must be resolved (see [`config::Provider::resolve`]).
 pub(crate) fn check_endpoints(providers: &[config::Provider]) -> Result<(), EndpointCheck> {
     for (index, provider) in providers.iter().enumerate().filter(|(_, p)| p.enabled) {
-        match endpoint(provider) {
+        match endpoint(provider, None) {
             Ok(_) => {}
             Err(infinidysk_nntp::Error::InvalidArgument(_)) => {
                 return Err(EndpointCheck::Host(config::Error::Input {
@@ -438,8 +438,11 @@ pub async fn serve(
         tokio::spawn(async move { quotas.run(cancel).await })
     };
     let bandwidth = Arc::new(Bandwidth::new(download_limit(&settings)));
+    let proxy = provider_proxy(&settings.network.provider_proxy)
+        .context("configuring the provider proxy")?;
     let client = Arc::new(Client::new(providers(
         &settings.providers,
+        proxy.as_ref(),
         &quotas,
         &bandwidth,
     )?));
@@ -728,7 +731,12 @@ pub async fn serve(
         cache: Arc::clone(&cache),
         arr: arr_tx.clone(),
         health: health_tx,
-        providers: Mutex::new(settings.providers.clone()),
+        applied: Mutex::new(Box::new(Applied {
+            providers: settings.providers.clone(),
+            route: settings.network.provider_proxy.route().cloned(),
+            proxy,
+            generation: watch::Sender::new(0),
+        })),
         quotas,
         bandwidth,
         cleanup,
@@ -1068,8 +1076,9 @@ pub struct Live {
     cache: Arc<Cache>,
     arr: watch::Sender<Vec<Arr>>,
     health: watch::Sender<HealthSettings>,
-    /// Last applied, so saves that leave providers alone keep warm connections.
-    providers: Mutex<Vec<config::Provider>>,
+    /// Last applied, so saves that leave providers alone keep warm connections. Boxed
+    /// to keep `serve`'s future small; `Live` lives in it.
+    applied: Mutex<Box<Applied>>,
     quotas: Arc<Quotas>,
     bandwidth: Arc<Bandwidth>,
     /// Wakes the cleanup after a retention change.
@@ -1089,6 +1098,17 @@ pub struct Live {
     handoff: Arc<crate::handoff::Writer>,
 }
 
+/// Provider settings in effect.
+struct Applied {
+    providers: Vec<config::Provider>,
+    /// The proxy settings while the proxy is on.
+    route: Option<config::ProviderProxy>,
+    proxy: Option<Arc<Proxy>>,
+    /// Counts route changes, so a measurement taken on an older route is never saved,
+    /// even when the route changed back since.
+    generation: watch::Sender<u64>,
+}
+
 impl Live {
     pub async fn apply(&self, settings: &Settings) -> anyhow::Result<()> {
         self.quotas.configure(&settings.providers);
@@ -1104,18 +1124,39 @@ impl Live {
                     })
                     .collect()
             };
-            let mut current = self
-                .providers
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
-            if pools(&current) != pools(&settings.providers) {
-                self.client.replace(providers(
+            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+            let route = settings.network.provider_proxy.route();
+            let new_route = applied.route.as_ref() != route;
+            if new_route || pools(&applied.providers) != pools(&settings.providers) {
+                let proxy = if new_route {
+                    provider_proxy(&settings.network.provider_proxy)
+                        .context("configuring the provider proxy")?
+                } else {
+                    applied.proxy.clone()
+                };
+                let next = providers(
                     &settings.providers,
+                    proxy.as_ref(),
                     &self.quotas,
                     &self.bandwidth,
-                )?);
-                current.clone_from(&settings.providers);
-                drop(current);
+                )?;
+                if new_route {
+                    // Nothing connects the old way after this.
+                    self.client.retire(next);
+                    applied
+                        .generation
+                        .send_modify(|generation| *generation += 1);
+                    info!(
+                        proxy = route.is_some(),
+                        "provider connections take the new route"
+                    );
+                } else {
+                    self.client.replace(next);
+                }
+                applied.providers.clone_from(&settings.providers);
+                applied.route = route.cloned();
+                applied.proxy = proxy;
+                drop(applied);
                 let client = Arc::clone(&self.client);
                 tokio::spawn(async move { client.warm().await });
             }
@@ -1175,6 +1216,21 @@ impl Live {
 
     pub const fn cache(&self) -> &Arc<Cache> {
         &self.cache
+    }
+
+    /// The route provider connections take now, and its generation.
+    pub(crate) fn route(&self) -> (u64, Option<Arc<Proxy>>) {
+        let applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+        (*applied.generation.borrow(), applied.proxy.clone())
+    }
+
+    /// Follows the route generation; see [`Self::route`].
+    pub(crate) fn route_changes(&self) -> watch::Receiver<u64> {
+        self.applied
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .generation
+            .subscribe()
     }
 
     pub fn quotas(&self) -> &Quotas {
@@ -1268,8 +1324,27 @@ pub(crate) fn download_limit(settings: &Settings) -> Option<u64> {
         .map(|mb| u64::from(mb) * MB)
 }
 
+/// The SOCKS5 proxy provider connections take; `None` to connect directly.
+pub(crate) fn provider_proxy(
+    proxy: &config::ProviderProxy,
+) -> Result<Option<Arc<Proxy>>, infinidysk_nntp::Error> {
+    let Some(proxy) = proxy.route() else {
+        return Ok(None);
+    };
+    let credentials = (!proxy.username.is_empty()).then(|| Credentials {
+        username: proxy.username.clone(),
+        password: proxy.password.0.clone(),
+    });
+    Ok(Some(Arc::new(Proxy::new(
+        proxy.host.clone(),
+        proxy.port,
+        credentials,
+    )?)))
+}
+
 pub(crate) fn providers(
     providers: &[config::Provider],
+    proxy: Option<&Arc<Proxy>>,
     quotas: &Quotas,
     bandwidth: &Arc<Bandwidth>,
 ) -> anyhow::Result<Vec<Provider>> {
@@ -1303,7 +1378,7 @@ pub(crate) fn providers(
             };
             Ok(Provider {
                 pool: Pool::new(
-                    endpoint(p)?
+                    endpoint(p, proxy)?
                         .with_usage(quotas.usage(p.id))
                         .with_bandwidth(Arc::clone(bandwidth)),
                     config,
@@ -1332,7 +1407,11 @@ fn pipeline_depth(p: &config::Provider) -> usize {
         .unwrap_or_else(|| p.pipeline_depth.into())
 }
 
-pub(crate) fn endpoint(p: &config::Provider) -> Result<Endpoint, infinidysk_nntp::Error> {
+/// How to reach and log in to `p`, through `proxy` when set.
+pub(crate) fn endpoint(
+    p: &config::Provider,
+    proxy: Option<&Arc<Proxy>>,
+) -> Result<Endpoint, infinidysk_nntp::Error> {
     let credentials = (!p.username.is_empty()).then(|| Credentials {
         username: p.username.clone(),
         password: p.password.0.clone(),
@@ -1342,13 +1421,14 @@ pub(crate) fn endpoint(p: &config::Provider) -> Result<Endpoint, infinidysk_nntp
     } else {
         TlsMode::Plain
     };
-    Endpoint::new(
+    Ok(Endpoint::new(
         p.hostname.clone(),
         p.port,
         tls,
         credentials,
         PROVIDER_TIMEOUT,
-    )
+    )?
+    .with_proxy(proxy.cloned()))
 }
 
 #[cfg(test)]

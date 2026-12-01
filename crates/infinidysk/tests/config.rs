@@ -1175,3 +1175,231 @@ fn validation_rejects_unknown_catalog_entries_and_bad_arr_urls() {
     public.network.public_url = "media.example.com".into();
     assert!(matches!(public.validate(), Err(Error::Invalid { .. })));
 }
+
+async fn temp_db() -> (Db, std::path::PathBuf) {
+    let path =
+        std::env::temp_dir().join(format!("infinidysk-config-{}.sqlite", uuid::Uuid::now_v7()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .expect("connect");
+    (db, path)
+}
+
+async fn drop_db(db: Db, path: &std::path::Path) {
+    db.close().await;
+    for suffix in ["", "-wal", "-shm"] {
+        let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+    }
+}
+
+fn proxy_on() -> infinidysk::config::ProviderProxy {
+    infinidysk::config::ProviderProxy {
+        enabled: true,
+        host: "socks.example.invalid".into(),
+        port: 1080,
+        username: "proxy-user".into(),
+        password: Secret("proxy-secret".into()),
+    }
+}
+
+#[tokio::test]
+async fn provider_proxy_is_off_by_default_and_keeps_its_fields_when_off() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let proxy = &store.settings().network.provider_proxy;
+    assert!(!proxy.enabled);
+    assert_eq!((proxy.host.as_str(), proxy.port), ("", 1080));
+
+    let mut settings = store.settings().clone();
+    settings.network.provider_proxy = proxy_on();
+    store.save(settings).await.expect("on");
+    let mut off = store.settings().masked();
+    off.network.provider_proxy.enabled = false;
+    store.save(off).await.expect("off");
+    let saved = &store.settings().network.provider_proxy;
+    assert!(!saved.enabled);
+    assert_eq!(saved.host, "socks.example.invalid");
+    assert_eq!(saved.password, Secret("proxy-secret".into()));
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
+async fn provider_proxy_needs_a_host_and_a_whole_login_while_on() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let base = store.settings().clone();
+    let try_save = |proxy: infinidysk::config::ProviderProxy| {
+        let mut settings = base.clone();
+        settings.network.provider_proxy = proxy;
+        settings
+    };
+    let bad = [
+        (
+            infinidysk::config::ProviderProxy {
+                host: String::new(),
+                ..proxy_on()
+            },
+            "network.provider_proxy.host",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
+                host: "socks5://socks.example.invalid:1080".into(),
+                ..proxy_on()
+            },
+            "network.provider_proxy.host",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
+                port: 0,
+                ..proxy_on()
+            },
+            "network.provider_proxy.port",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
+                password: Secret::default(),
+                ..proxy_on()
+            },
+            "network.provider_proxy.password",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
+                username: "u".repeat(256),
+                ..proxy_on()
+            },
+            "network.provider_proxy.username",
+        ),
+    ];
+    for (proxy, field) in bad {
+        let settings = try_save(proxy);
+        let error = store.save(settings).await.expect_err(field);
+        assert_eq!(error.path(), Some(field));
+    }
+    for host in ["192.0.2.1", "2001:db8::1", "socks"] {
+        let settings = try_save(infinidysk::config::ProviderProxy {
+            host: host.into(),
+            username: String::new(),
+            password: Secret::default(),
+            ..proxy_on()
+        });
+        store.save(settings).await.expect(host);
+    }
+    let settings = try_save(infinidysk::config::ProviderProxy {
+        enabled: false,
+        host: String::new(),
+        username: String::new(),
+        password: Secret::default(),
+        ..proxy_on()
+    });
+    store
+        .save(settings)
+        .await
+        .expect("an empty proxy may stay off");
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
+async fn a_kept_provider_proxy_password_never_goes_to_another_proxy() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let mut settings = store.settings().clone();
+    settings.network.provider_proxy = proxy_on();
+    store.save(settings).await.expect("save");
+
+    let masked = store.settings().masked();
+    for (host, port) in [
+        ("other.example.invalid", 1080),
+        ("socks.example.invalid", 1081),
+    ] {
+        let mut moved = masked.clone();
+        moved.network.provider_proxy.host = host.into();
+        moved.network.provider_proxy.port = port;
+        let error = store.save(moved).await.expect_err("new address");
+        assert_eq!(error.path(), Some("network.provider_proxy.password"));
+    }
+    // Also while off: turning it back on must not send the password elsewhere.
+    let mut off_and_moved = masked.clone();
+    off_and_moved.network.provider_proxy.enabled = false;
+    off_and_moved.network.provider_proxy.host = "other.example.invalid".into();
+    assert!(store.save(off_and_moved).await.is_err());
+
+    let mut same = masked.clone();
+    same.network.provider_proxy.host = "SOCKS.example.invalid".into();
+    store.save(same).await.expect("same host in other case");
+    let mut entered = masked;
+    entered.network.provider_proxy.host = "other.example.invalid".into();
+    entered.network.provider_proxy.password = Secret("other-secret".into());
+    store
+        .save(entered)
+        .await
+        .expect("new address with its password");
+    assert_eq!(
+        store.settings().network.provider_proxy.password,
+        Secret("other-secret".into())
+    );
+    drop_db(db, &path).await;
+}
+
+#[tokio::test]
+async fn a_provider_proxy_env_address_never_carries_the_saved_password_elsewhere() {
+    let (db, path) = temp_db().await;
+    let env = |key: &str, value: &str| {
+        (
+            format!("INFINIDYSK__NETWORK__PROVIDER_PROXY__{key}"),
+            value.to_owned(),
+        )
+    };
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let mut settings = store.settings().clone();
+    settings.network.provider_proxy = proxy_on();
+    store.save(settings).await.expect("save");
+
+    for moved in [
+        vec![env("HOST", "other.example.invalid")],
+        vec![env("PORT", "1081")],
+    ] {
+        let error = ConfigStore::load(db.clone(), moved)
+            .await
+            .err()
+            .expect("saved password, env address elsewhere");
+        assert_eq!(error.path(), Some("network.provider_proxy.host"));
+        assert!(!error.to_string().contains("proxy-secret"));
+    }
+    ConfigStore::load(db.clone(), [env("HOST", "socks.example.invalid")])
+        .await
+        .expect("same address");
+    let both = ConfigStore::load(
+        db.clone(),
+        [
+            env("HOST", "other.example.invalid"),
+            env("PASSWORD", "env-secret"),
+        ],
+    )
+    .await
+    .expect("env password goes with the env address");
+    assert_eq!(
+        both.settings().network.provider_proxy.password,
+        Secret("env-secret".into())
+    );
+
+    // A password entered under an env address is stored with that address, so removing
+    // the variable later keeps them together.
+    db.write_config(&[], &["network"]).await.expect("reset");
+    let mut store = ConfigStore::load(db.clone(), [env("HOST", "other.example.invalid")])
+        .await
+        .expect("no saved password");
+    let mut entered = store.settings().masked();
+    entered.network.provider_proxy = infinidysk::config::ProviderProxy {
+        host: "other.example.invalid".into(),
+        password: Secret("new-secret".into()),
+        ..proxy_on()
+    };
+    store.save(entered).await.expect("enter password");
+    let without_env = ConfigStore::load(db.clone(), []).await.expect("reload");
+    let proxy = &without_env.settings().network.provider_proxy;
+    assert_eq!(
+        (proxy.host.as_str(), &proxy.password),
+        ("other.example.invalid", &Secret("new-secret".into()))
+    );
+    drop_db(db, &path).await;
+}
