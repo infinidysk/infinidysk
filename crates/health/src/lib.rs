@@ -948,23 +948,48 @@ impl Health {
             return Ok(());
         }
         let job_id = job.map(|j| j.to_string());
-        let mut resume = status
+        let resume = status
             .blocklisted
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
-        let replaced = arr::replace(
-            &self.http,
-            &arr,
-            job_id.as_deref(),
-            &owner,
-            self.arr_wait,
-            &mut resume,
-        );
-        let replaced = self.released(writing, replaced).await;
-        // Stored with the status, so a retry after a restart does not blocklist again.
-        let status = HealthStatus {
-            blocklisted: resume.map(|since| Blocklisted { arr: arr.id, since }),
+        let marked = |since: Option<i64>| HealthStatus {
+            blocklisted: since.map(|since| Blocklisted { arr: arr.id, since }),
             ..status
         };
+        let (mut since, mut stored) = (resume, Ok(()));
+        let replaced = self
+            .released(writing, async {
+                let replacement = arr::Replacement::open(
+                    &self.http,
+                    &arr,
+                    job_id.as_deref(),
+                    &owner,
+                    self.arr_wait,
+                )
+                .await?;
+                since = match replacement.blocklist(resume).await? {
+                    arr::Blocklist::Replacing => return Ok(()),
+                    arr::Blocklist::Blocklisted { since } => Some(since),
+                    arr::Blocklist::Search => None,
+                };
+                if since != resume {
+                    // Stored before the wait, so a restart during it does not blocklist again.
+                    // The permit is held for this write only; a recheck request stays for the
+                    // write that ends this repair.
+                    let _writing = self.db.write_permit().await;
+                    stored = self
+                        .db
+                        .set_health(item.id, &marked(since), Recheck::None)
+                        .await;
+                    if stored.is_err() {
+                        // Returned below, before the result counts.
+                        return Ok(());
+                    }
+                }
+                replacement.finish(since).await
+            })
+            .await;
+        stored?;
+        let status = marked(since);
         match replaced {
             Ok(()) => {
                 self.reject(item, &job_name).await?;

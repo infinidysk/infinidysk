@@ -1241,21 +1241,28 @@ async fn a_co_owner_that_cannot_repair_does_not_stop_one_that_can() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_resumes_the_arr_search_it_stopped_waiting_for() {
-    resumed_repair(true, false).await;
+    resumed_repair(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_repair_without_a_grab_deletes_and_searches() {
-    resumed_repair(false, false).await;
+    resumed_repair(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_restart_does_not_blocklist_a_repair_again() {
-    resumed_repair(true, true).await;
+    resumed_repair(true, true, false).await;
 }
 
-/// With `restart`, every step runs on a fresh [`Health`] over the same database.
-async fn resumed_repair(grabbed: bool, restart: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_wait_does_not_blocklist_again() {
+    resumed_repair(true, true, true).await;
+}
+
+/// With `restart`, every step runs on a fresh [`Health`] over the same database. With
+/// `crash`, a first step is stopped while it waits for the Arr's search, as a restart
+/// would stop it.
+async fn resumed_repair(grabbed: bool, restart: bool, crash: bool) {
     // Phase 0 runs, phase 1 fails, phase 2 ends with no grab or one failed and one pending.
     async fn slow(
         State((log, phase, grabbed)): State<(Log, Arc<AtomicU8>, bool)>,
@@ -1339,11 +1346,12 @@ async fn resumed_repair(grabbed: bool, restart: bool) {
         api_key: "k".to_owned(),
     }]);
     let (_settings_tx, settings) = watch::channel(Settings::default());
-    let start = || {
+    let start_with = |wait| {
         Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
             .unwrap()
-            .with_arr_wait(Duration::from_secs(1))
+            .with_arr_wait(wait)
     };
+    let start = || start_with(Duration::from_secs(1));
     let mut health = start();
 
     // The running search spends an attempt; the unavailable command list does not.
@@ -1352,7 +1360,28 @@ async fn resumed_repair(grabbed: bool, restart: bool) {
     let poll = |c: &str| c == "GET /api/v3/command";
     let failed = |c: &str| c.ends_with(" 503");
     assert!(health.request_repair(item.id).await.unwrap());
-    for next in 1..=2 {
+    if crash {
+        let waiting = start_with(Duration::from_secs(60));
+        let step = tokio::spawn(async move { waiting.step().await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while count(blocklist) == 0 || count(poll) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the step blocklisted and waits for the Arr's search");
+        step.abort();
+        assert!(step.await.unwrap_err().is_cancelled());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert!(
+            status.blocklisted.is_some(),
+            "the blocklist is stored before the wait"
+        );
+        // Straight to the Arr's grab: more steps would hit the shared search limit.
+        phase.store(2, Ordering::Relaxed);
+    }
+    let phases = if crash { 0 } else { 2 };
+    for next in 1..=phases {
         if restart {
             health = start();
         }
