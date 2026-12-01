@@ -1211,8 +1211,13 @@ async fn measure(
             unused.entry(offset).or_default().insert(i);
         }
     }
-    // Entries whose other copies were already asked for.
-    let mut asked = vec![false; ids.len()];
+    // Whether an unused entry reaches past `end`: bytes before it are lacking.
+    let beyond = |unused: &HashMap<u64, BTreeSet<usize>>, end: u64| {
+        unused.iter().any(|(&offset, at)| {
+            at.iter()
+                .any(|&i| bodies[i].is_some_and(|(_, len)| offset + len > end))
+        })
+    };
     let mut sizes = Vec::with_capacity(ids.len());
     let (mut end, mut next) = (0, 0);
     loop {
@@ -1225,33 +1230,22 @@ async fn measure(
         };
         // The only entry claiming a later place: most likely right where it is.
         let alone = |offset: u64| offset >= end && unused[&offset].len() == 1;
-        let head = listed().find(|&(i, ..)| !asked[i]);
-        let mut found = None;
-        // The entry listed next should hold these bytes. A provider may have served
-        // another part under its id; the others may hold the right one.
-        if let Some((i, offset, len)) = head {
-            if offset == end {
-                found = Some((i, len));
-            } else {
-                asked[i] = true;
-                found = copy_at(job, &ids[i], end).await?.map(|len| (i, len));
-            }
-        }
-        // Else any entry that holds them, wherever it is listed.
-        if found.is_none() {
-            found = unused
-                .get(&end)
-                .and_then(|at| at.range(next..).next().or_else(|| at.first()))
-                .and_then(|&i| bodies[i].map(|(_, len)| (i, len)));
-        }
-        // Else a provider served the wrong part under some other id.
-        if found.is_none() {
-            let mut spare = head.is_some_and(|(_, offset, _)| !alone(offset));
+        // An entry that holds these bytes, preferring the one listed next.
+        let mut found = unused
+            .get(&end)
+            .and_then(|at| at.range(next..).next().or_else(|| at.first()))
+            .and_then(|&i| bodies[i].map(|(_, len)| (i, len)));
+        // Else a provider served another part under some id; the others may hold the
+        // right one. Asked in listed order: every entry whose place is in doubt, and of
+        // those claiming a later place alone, only the first. A miss rules an entry out
+        // at this place only; it may still hold the bytes of a later one. At the file's
+        // end nothing is asked unless an unused entry reaches past it.
+        if found.is_none() && (!complete(end) || beyond(&unused, end)) {
+            let mut spare = true;
             for (i, offset, _) in listed() {
-                if asked[i] || (alone(offset) && !std::mem::take(&mut spare)) {
+                if alone(offset) && !std::mem::take(&mut spare) {
                     continue;
                 }
-                asked[i] = true;
                 if let Some(len) = copy_at(job, &ids[i], end).await? {
                     found = Some((i, len));
                     break;
@@ -1268,19 +1262,11 @@ async fn measure(
         next = i + 1;
         sizes.push((ids[i].clone(), len));
     }
-    // An unused entry reaching past the end means bytes before it are lacking.
-    let mut repeats = 0;
-    let mut beyond = false;
-    for (&offset, at) in &unused {
-        for (_, len) in at.iter().filter_map(|&i| bodies[i]) {
-            repeats += 1;
-            beyond |= offset + len > end;
-        }
-    }
-    if beyond || !complete(end) {
+    if beyond(&unused, end) || !complete(end) {
         let lost = bodies.iter().any(Option::is_none);
         return Err(if lost { missing(name) } else { lacks(name) });
     }
+    let repeats: usize = unused.values().map(BTreeSet::len).sum();
     if repeats > 0 {
         tracing::debug!(
             file = name,

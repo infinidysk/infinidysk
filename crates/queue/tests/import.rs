@@ -1263,10 +1263,10 @@ async fn import_with_an_early_repost(sizes: &[usize]) {
     let got: Vec<_> = f.segments.items.iter().map(|s| s.size as usize).collect();
     assert_eq!(got, sizes);
     assert_eq!(f.segments.size(), len as u64);
-    // Each listed article once, the first article and the ready check, and one request
-    // for another copy of the repost.
+    // Each listed article once, the first article and the ready check. The walk finds
+    // every part among the measured articles, so it asks for no other copy.
     let bodies = server.body_commands();
-    assert!(bodies <= listed.len() + 3, "{bodies} BODY commands");
+    assert!(bodies <= listed.len() + 2, "{bodies} BODY commands");
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1333,6 +1333,43 @@ async fn a_wrong_article_behind_an_early_repost_falls_over_to_the_next_provider(
         let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
         let posted: Vec<_> = right.iter().map(|a| a.message_id.as_str()).collect();
         assert_eq!(ids, posted, "{claimed}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_article_asked_at_another_offset_is_still_found_at_its_own() {
+    let right = split(&[1000, 1500, 500, 2000]);
+    // Listed out of order: the third part before the second.
+    let listed = [&right[..1], &right[2..3], &right[1..2], &right[3..]].concat();
+    // The first provider serves the fourth part's bytes under these listed parts' ids;
+    // the second has every right article. The walk asks for another copy of the third
+    // listed part where the second belongs, and must still ask for it at its own place.
+    for wrong in [vec![2], vec![1, 2]] {
+        let mut served = right.clone();
+        for &i in &wrong {
+            served[i].wire.clone_from(&right[3].wire);
+        }
+        let bad = LoopbackServer::start(served).await.unwrap();
+        let good = LoopbackServer::start(right.clone()).await.unwrap();
+        let queue = queue_on(&[&bad, &good]).await;
+        let db = queue.db().clone();
+
+        let xml = nzb(&[("Clip.mkv", &listed, 5000, 1000)]);
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{wrong:?}: {:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+            panic!("clip imported")
+        };
+        let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
+        let posted: Vec<_> = right.iter().map(|a| a.message_id.as_str()).collect();
+        assert_eq!(ids, posted, "{wrong:?}");
+        let got: Vec<_> = f.segments.items.iter().map(|s| s.size).collect();
+        assert_eq!(got, [1000, 1500, 500, 2000], "{wrong:?}");
     }
 }
 
