@@ -136,6 +136,19 @@ impl Client {
 
     /// Switches every new request to `providers`, with fresh circuit breakers.
     pub fn replace(&self, providers: impl IntoIterator<Item = Provider>) {
+        drop(self.swap(providers));
+    }
+
+    /// [`replace`](Self::replace), and closes the old pools at once: requests already on
+    /// a connection finish, and nothing opens another connection the old way. For a new
+    /// route to the providers, such as another SOCKS5 proxy.
+    pub fn retire(&self, providers: impl IntoIterator<Item = Provider>) {
+        for entry in self.swap(providers).iter() {
+            entry.provider.pool.close();
+        }
+    }
+
+    fn swap(&self, providers: impl IntoIterator<Item = Provider>) -> Arc<[Entry]> {
         let next = {
             let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
             providers
@@ -163,10 +176,13 @@ impl Client {
                 })
                 .collect()
         };
-        *self
-            .providers
-            .write()
-            .unwrap_or_else(PoisonError::into_inner) = next;
+        std::mem::replace(
+            &mut *self
+                .providers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner),
+            next,
+        )
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -710,11 +726,6 @@ impl Client {
                     ..base.clone()
                 };
                 let result = entry.provider.pool.fetch(command, message_id, &tag).await;
-                // No slot in time says nothing about the provider: the attempt drops unrecorded.
-                if matches!(result, Err(Failure::Request(Error::Unavailable))) {
-                    skipped = true;
-                    continue;
-                }
                 if let Err(Failure::Request(error @ (Error::Status { .. } | Error::Protocol))) =
                     &result
                 {
@@ -732,6 +743,12 @@ impl Client {
                     }
                 }
                 let (outcome, mut error) = match result {
+                    // No slot in time, or a failed SOCKS5 proxy, says nothing about the
+                    // provider: the attempt drops unrecorded.
+                    Err(Failure::Request(Error::Unavailable) | Failure::Route(_)) => {
+                        skipped = true;
+                        continue;
+                    }
                     Ok(body) => {
                         // Only a delivered body proves the provider fully healthy.
                         attempt.finish(if body.is_some() {

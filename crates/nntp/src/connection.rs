@@ -17,8 +17,10 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
+use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
+use crate::socks::{self, Proxy};
 use crate::{Bandwidth, Credentials, Error, Usage, resolve, tls};
 
 /// Socket read buffer; large enough that one TLS record batch fits per fill.
@@ -77,6 +79,28 @@ where
             "could not resolve to any address",
         ))
     }))
+}
+
+/// A failure before the tunnel opened is the proxy's, whatever error it took.
+fn proxy_fault(stage: Stage, error: Error) -> Error {
+    let reason = match (stage, error) {
+        (Stage::Tunnel | Stage::Tls | Stage::Greeting | Stage::Auth, error)
+        // A closed pool stopped the dial.
+        | (_, error @ (Error::Proxy(_) | Error::Closed)) => return error,
+        (_, Error::Timeout) => "did not answer in time".to_owned(),
+        (Stage::Resolve, error) => format!("could not be looked up: {}", detail(&error)),
+        (Stage::Tcp, error) => format!("is unreachable: {}", detail(&error)),
+        (Stage::Proxy, error) => format!("ended the handshake: {}", detail(&error)),
+    };
+    Error::Proxy(reason.into())
+}
+
+/// The I/O error itself, without the "connection i/o failed" wrapper.
+fn detail(error: &Error) -> String {
+    match error {
+        Error::Io(io) => io.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Counts the NNTP bytes read (after TLS) into the provider's [`Usage`] and the
@@ -147,15 +171,21 @@ impl Phase {
 /// Where a connect failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
+    /// Looking up the first hop: the provider, or the SOCKS5 proxy on that route.
     Resolve,
     Tcp,
+    /// SOCKS5 greeting and login.
+    Proxy,
+    /// Waiting for the SOCKS5 proxy to connect to the provider.
+    Tunnel,
     Tls,
     Greeting,
     Auth,
 }
 
 impl Stage {
-    /// Whether the server had accepted the TCP connection.
+    /// Whether the server had accepted the TCP connection; through a proxy, whether the
+    /// tunnel to it was open.
     pub(crate) const fn reached(self) -> bool {
         matches!(self, Self::Tls | Self::Greeting | Self::Auth)
     }
@@ -164,6 +194,8 @@ impl Stage {
         match self {
             Self::Resolve => "resolve",
             Self::Tcp => "tcp",
+            Self::Proxy => "proxy",
+            Self::Tunnel => "tunnel",
             Self::Tls => "tls",
             Self::Greeting => "greeting",
             Self::Auth => "auth",
@@ -270,6 +302,7 @@ pub struct Endpoint {
     timeout: Duration,
     usage: Option<Arc<Usage>>,
     bandwidth: Option<Arc<Bandwidth>>,
+    proxy: Option<Arc<Proxy>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -292,6 +325,18 @@ impl Endpoint {
 
     pub(crate) const fn usage(&self) -> Option<&Arc<Usage>> {
         self.usage.as_ref()
+    }
+
+    pub(crate) fn proxy(&self) -> Option<&Proxy> {
+        self.proxy.as_deref()
+    }
+
+    /// Connects through `proxy`, or directly when `None`. TLS still checks the
+    /// provider's certificate and name.
+    #[must_use]
+    pub fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
+        self.proxy = proxy;
+        self
     }
 
     pub(crate) const fn timeout(&self) -> Duration {
@@ -339,6 +384,7 @@ impl Endpoint {
             timeout,
             usage: None,
             bandwidth: None,
+            proxy: None,
         })
     }
 }
@@ -384,45 +430,44 @@ impl Connection {
 
     /// [`connect`](Self::connect), with the stage a failure happened in.
     pub(crate) async fn connect_staged(endpoint: &Endpoint) -> Result<Self, (Stage, Error)> {
-        Self::connect_staged_until(endpoint, tokio::time::Instant::now() + endpoint.timeout).await
+        let deadline = tokio::time::Instant::now() + endpoint.timeout;
+        Self::connect_staged_until(endpoint, deadline, &CancellationToken::new()).await
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
+    /// `closed` stops it with [`Error::Closed`] until the provider is reached: through
+    /// lookup, TCP connect and SOCKS5. A handshake with the provider runs on.
     pub(crate) async fn connect_staged_until(
         endpoint: &Endpoint,
         deadline: tokio::time::Instant,
+        closed: &CancellationToken,
     ) -> Result<Self, (Stage, Error)> {
         let mut stage = Stage::Resolve;
-        match tokio::time::timeout_at(deadline, Self::connect_at(endpoint, &mut stage, deadline))
+        let connect = Self::connect_at(endpoint, &mut stage, deadline, closed);
+        let result = tokio::time::timeout_at(deadline, connect)
             .await
-        {
-            Ok(result) => result.map_err(|error| (stage, error)),
-            Err(_) => Err((stage, Error::Timeout)),
-        }
+            .unwrap_or(Err(Error::Timeout));
+        result.map_err(|error| match endpoint.proxy {
+            Some(_) => (stage, proxy_fault(stage, error)),
+            None => (stage, error),
+        })
     }
 
     async fn connect_at(
         endpoint: &Endpoint,
         stage: &mut Stage,
         deadline: tokio::time::Instant,
+        closed: &CancellationToken,
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
-        let addrs = resolve::PROVIDERS
-            .resolve(&endpoint.host, endpoint.port, resolve::system)
-            .await?;
-        let resolved = Instant::now();
-        *stage = Stage::Tcp;
-        let tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
-        let connected = Instant::now();
-        let peer = tcp.peer_addr().ok();
-        tcp.set_nodelay(true)?;
-        SockRef::from(&tcp).set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(60))
-                .with_interval(Duration::from_secs(5))
-                .with_retries(3),
-        )?;
+        // Checked first, so a closed pool never dials.
+        let (tcp, resolved, connected, peer) = tokio::select! {
+            biased;
+            () = closed.cancelled() => return Err(Error::Closed),
+            dialed = Self::dial(endpoint, stage, deadline) => dialed?,
+        };
+        let tunneled = Instant::now();
         *stage = Stage::Tls;
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
@@ -476,7 +521,9 @@ impl Connection {
             peer = ?peer,
             dns_ms = ms(started, resolved),
             tcp_ms = ms(resolved, connected),
-            tls_ms = ms(connected, secured),
+            proxied = endpoint.proxy.is_some(),
+            proxy_ms = ms(connected, tunneled),
+            tls_ms = ms(tunneled, secured),
             tls_resumed = resumed,
             greeting_ms = ms(secured, greeted),
             auth_ms = ms(greeted, Instant::now()),
@@ -484,6 +531,43 @@ impl Connection {
             "connection opened"
         );
         Ok(conn)
+    }
+
+    /// Opens TCP to the provider, or to the proxy and through it to the provider. Returns
+    /// when the lookup and the TCP connect finished, and the TCP peer: the proxy on
+    /// that route.
+    async fn dial(
+        endpoint: &Endpoint,
+        stage: &mut Stage,
+        deadline: tokio::time::Instant,
+    ) -> Result<(TcpStream, Instant, Instant, Option<std::net::SocketAddr>), Error> {
+        // The first hop. A proxy looks up the provider's name itself.
+        let (hop, hop_port) = endpoint
+            .proxy
+            .as_deref()
+            .map_or((endpoint.host.as_str(), endpoint.port), |proxy| {
+                (proxy.host(), proxy.port())
+            });
+        let addrs = resolve::PROVIDERS
+            .resolve(hop, hop_port, resolve::system)
+            .await?;
+        let resolved = Instant::now();
+        *stage = Stage::Tcp;
+        let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
+        let connected = Instant::now();
+        let peer = tcp.peer_addr().ok();
+        tcp.set_nodelay(true)?;
+        SockRef::from(&tcp).set_tcp_keepalive(
+            &TcpKeepalive::new()
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(5))
+                .with_retries(3),
+        )?;
+        if let Some(proxy) = &endpoint.proxy {
+            *stage = Stage::Proxy;
+            socks::connect(&mut tcp, proxy, &endpoint.host, endpoint.port, stage).await?;
+        }
+        Ok((tcp, resolved, connected, peer))
     }
 
     /// Requests not yet answered by [`read_body`](Self::read_body).
@@ -949,6 +1033,21 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_connect_failing_at_the_proxy_never_counts_as_reaching_the_provider() {
+        // `reached` limits the pool as if the provider turned a connect away.
+        assert!(!Stage::Proxy.reached());
+        assert!(!Stage::Tunnel.reached());
+        assert!(Stage::Tls.reached());
+        let fault = proxy_fault(Stage::Tunnel, Error::Timeout);
+        assert!(
+            matches!(fault, Error::Timeout),
+            "the provider was slow: {fault:?}"
+        );
+        let fault = proxy_fault(Stage::Proxy, Error::Timeout);
+        assert!(matches!(fault, Error::Proxy(_)), "{fault:?}");
     }
 
     #[tokio::test]
