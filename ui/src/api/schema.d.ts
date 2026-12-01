@@ -1751,7 +1751,10 @@ export interface components {
             /** Format: uuid */
             id: string;
             name: string;
-            /** @description Downloads in its queue whose import only the user can settle. */
+            /**
+             * @description Downloads in its queue whose import only the user can settle, and whether the
+             *     queue is too long to read in full.
+             */
             queue_issues: components["schemas"]["ArrQueueIssue"][];
             version?: string | null;
             /** @description Settings of this Arr that work against this app. */
@@ -1777,10 +1780,17 @@ export interface components {
          * @enum {string}
          */
         ArrProfile: "sonarr" | "radarr" | "lidarr" | "chaptarr" | "whisparr" | "sportarr";
-        /** @description A download the Arr will not import for a reason only the user can settle. */
+        /** @description Something in an Arr's queue only the user can settle. */
         ArrQueueIssue: {
+            /** @enum {string} */
+            kind: "download";
             messages: string[];
             title: string;
+        } | {
+            /** @enum {string} */
+            kind: "partial_queue";
+            read: number;
+            total?: number | null;
         };
         /** @description What discovery last found; secret-free. */
         ArrStatus: {

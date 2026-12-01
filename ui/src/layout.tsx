@@ -289,7 +289,7 @@ function useNavCounts(): Record<string, NavCount[]> {
     refetchInterval: 30_000,
   }).data;
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
-  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.length, 0) ?? 0;
+  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const queueCounts: NavCount[] = [];
   if (queue?.length) queueCounts.push({ count: queue.length, label: `${queue.length.toLocaleString()} in queue` });
   if (arrIssues) {

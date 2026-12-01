@@ -1575,7 +1575,20 @@ async fn fake_arr(State(app): State<SocketAddr>, req: Request) -> Json<Value> {
                 .push(json!({ "name": "audiobookCategory", "value": "audiobooks" }));
             json!([books, sab(2, "audiobookCategory", "other", "otherkey")])
         }
-        "/sonarr/api/v3/queue" => json!({ "records": QUEUE.lock().unwrap().clone() }),
+        "/sonarr/api/v3/queue" => {
+            let query = req.uri().query().unwrap_or_default();
+            let param = |key: &str| -> usize {
+                let found = query.split('&').find_map(|p| p.strip_prefix(key));
+                found.unwrap().parse().unwrap()
+            };
+            let (page, size) = (param("page="), param("pageSize="));
+            let (total, records): (usize, Vec<Value>) = {
+                let queue = QUEUE.lock().unwrap();
+                let page = queue.iter().skip((page - 1) * size).take(size);
+                (queue.len(), page.cloned().collect())
+            };
+            json!({ "totalRecords": total, "records": records })
+        }
         "/chaptarr/api/v1/queue" => json!({ "records": [] }),
         removed if removed.starts_with("/sonarr/api/v3/queue/") => {
             assert_eq!(req.method(), axum::http::Method::DELETE);
@@ -2043,7 +2056,35 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         *REMOVED.lock().unwrap(),
         ["/sonarr/api/v3/queue/7?removeFromClient=true&blocklist=true&skipRedownload=false"]
     );
-    let issues = loop {
+    let issues = series_queue_issues(addr, deadline, |issues| *issues != json!([])).await;
+    assert_eq!(
+        issues,
+        json!([{ "kind": "download", "title": "release", "messages": ["Unknown Series"] }])
+    );
+
+    // A queue longer than one poll reads shows as read in part until a poll reads all of it.
+    let other = |id: i64| {
+        json!({
+            "id": id, "title": "other", "downloadId": format!("other {id}"),
+            "downloadClient": "sab 2", "status": "downloading",
+            "trackedDownloadState": "downloading", "statusMessages": [],
+        })
+    };
+    *QUEUE.lock().unwrap() = (100..10_101).map(other).collect();
+    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    series_queue_issues(addr, deadline, |issues| *issues == partial).await;
+    QUEUE.lock().unwrap().truncate(3);
+    series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
+}
+
+/// The `queue_issues` of the Arr named `series` once `done` accepts them.
+async fn series_queue_issues(
+    addr: SocketAddr,
+    deadline: std::time::Instant,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
         let (_, body) = send(addr, &admin_request("GET", "/api/v1/arr/status", "")).await;
         let found: Value = serde_json::from_str(&body).unwrap();
         let series = found["instances"]
@@ -2053,16 +2094,16 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             .find(|i| i["name"] == "series")
             .unwrap()
             .clone();
-        if series["queue_issues"] != json!([]) {
+        if done(&series["queue_issues"]) {
             break series["queue_issues"].clone();
         }
-        assert!(std::time::Instant::now() < deadline, "no issues shown");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queue issues stayed {}",
+            series["queue_issues"]
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        issues,
-        json!([{ "title": "release", "messages": ["Unknown Series"] }])
-    );
+    }
 }
 
 /// Our webhook is on each Arr using us, and its deliveries track which items it owns.

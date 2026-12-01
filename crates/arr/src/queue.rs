@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::{Api, Arr, Error, Profile, Session, fetch, request, send};
 
 const PAGE: usize = 200;
-/// ponytail: queues past 10,000 entries are read only in part; page further if one shows up.
+/// The request budget: one read asks for at most `PAGE * MAX_PAGES` (10,000) records and
+/// says so in its [`Completeness`] when the queue is longer.
 const MAX_PAGES: usize = 50;
 /// The header over per-file rejections when only part of a release imported; the
 /// rejections follow as their own entries.
@@ -29,6 +30,34 @@ pub struct Entry {
     pub messages: Vec<String>,
     /// The media it stands for, as the search limit counts it.
     pub media: Vec<(&'static str, i64)>,
+}
+
+/// A queue as one read saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queue {
+    /// In the Arr's order.
+    pub entries: Vec<Entry>,
+    pub completeness: Completeness,
+}
+
+/// How much of the queue one read saw. Counts are raw records, including those without
+/// a download id that never become an [`Entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completeness {
+    /// The read reached the end of the queue.
+    Complete,
+    /// The read stopped at its budget of `read` records while the Arr lists `total`.
+    Incomplete { total: usize, read: usize },
+    /// The read stopped at its budget of `read` records on a full page, and the Arr did
+    /// not say how many it lists.
+    PossiblyIncomplete { read: usize },
+}
+
+impl Completeness {
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
 }
 
 /// What to do with an entry whose import is stuck; the stronger one wins.
@@ -99,10 +128,11 @@ pub fn action(messages: &[String]) -> Option<Action> {
         .max()
 }
 
-/// Every entry in the queue, unknown media included.
-pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Entry>, Error> {
+/// The entries in the queue, unknown media included, up to the request budget.
+pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
     let s = Session::open(http, arr).await?;
     let mut entries = Vec::new();
+    let (mut read, mut total, mut end) = (0, None, false);
     for page in 1..=MAX_PAGES {
         let body: Value = fetch(call(&s, Method::GET, "queue").query(&[
             ("page", page.to_string().as_str()),
@@ -116,12 +146,29 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Entry>, Erro
         let records = body["records"]
             .as_array()
             .ok_or(Error::Unexpected("queue without records"))?;
+        // The first page's total tells early how long the queue is; a later page's
+        // replaces it, since the queue can change while it is read.
+        if let Some(t) = body["totalRecords"].as_u64() {
+            total = usize::try_from(t).ok();
+        }
+        read += records.len();
         entries.extend(records.iter().filter_map(entry));
         if records.len() < PAGE {
+            end = true;
             break;
         }
     }
-    Ok(entries)
+    // The pages read are the final evidence: a short page is the end, whatever the total.
+    let completeness = match total {
+        _ if end => Completeness::Complete,
+        Some(total) if total <= read => Completeness::Complete,
+        Some(total) => Completeness::Incomplete { total, read },
+        None => Completeness::PossiblyIncomplete { read },
+    };
+    Ok(Queue {
+        entries,
+        completeness,
+    })
 }
 
 /// Removes entry `id` and the download from our client (which keeps its content). With a

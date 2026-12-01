@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use infinidysk_arr::queue::{self as arr_queue, Action, Entry};
+use infinidysk_arr::queue::{self as arr_queue, Action, Completeness, Entry};
 use infinidysk_arr::{self as arr, Arr, Profile};
 use infinidysk_core::JobId;
 use infinidysk_db::{Db, now_ms};
@@ -22,11 +22,19 @@ const GRACE_MS: i64 = 5 * 60 * 1000;
 /// Tracking states where the Arr is done trying; anything else is still in motion.
 const SETTLED: &[&str] = &["importBlocked", "importPending", "importFailed", "imported"];
 
-/// A download the Arr will not import for a reason only the user can settle.
-#[derive(Clone, Debug, Serialize, ToSchema)]
-pub struct ArrQueueIssue {
-    pub title: String,
-    pub messages: Vec<String>,
+/// Something in an Arr's queue only the user can settle.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ArrQueueIssue {
+    /// A download the Arr will not import for a reason only the user can settle.
+    Download {
+        title: String,
+        messages: Vec<String>,
+    },
+    /// The queue is longer than one poll reads: stuck downloads past the first `read`
+    /// entries are not settled. `total` is `None` when the Arr does not say how many it
+    /// lists.
+    PartialQueue { read: usize, total: Option<usize> },
 }
 
 impl Discovery {
@@ -57,11 +65,14 @@ impl Discovery {
                 continue;
             }
             for (arr, ours) in known {
-                let issues = if ours.is_empty() {
-                    Vec::new()
+                let (issues, completeness) = if ours.is_empty() {
+                    (Vec::new(), None)
                 } else {
                     match arr_queue::queue(&self.http, &arr).await {
-                        Ok(entries) => self.settle(&db, &arr, &ours, entries).await,
+                        Ok(queue) => (
+                            self.settle(&db, &arr, &ours, queue.entries).await,
+                            Some(queue.completeness),
+                        ),
                         Err(error) => {
                             tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr queue failed");
                             continue;
@@ -70,6 +81,10 @@ impl Discovery {
                 };
                 if let Some(k) = self.lock().get_mut(&arr.id) {
                     k.queue_issues = issues;
+                    if let Some(completeness) = completeness {
+                        let partial = partial_queue(&arr, &mut k.queue_partial, completeness);
+                        k.queue_issues.extend(partial);
+                    }
                 }
             }
         }
@@ -129,7 +144,7 @@ impl Discovery {
             };
             match action {
                 Some(action) => self.act(db, arr, &entries, action).await,
-                None if !messages.is_empty() => issues.push(ArrQueueIssue {
+                None if !messages.is_empty() => issues.push(ArrQueueIssue::Download {
                     title: entries[0].title.clone(),
                     messages,
                 }),
@@ -195,5 +210,105 @@ impl Discovery {
                 false
             }
         }
+    }
+}
+
+/// The issue to show while a poll reads only part of `arr`'s queue. Logs one warning when
+/// that starts and one note when a poll reads the whole queue again, nothing in between;
+/// `partial` keeps which of the two the last poll saw.
+fn partial_queue(
+    arr: &Arr,
+    partial: &mut bool,
+    completeness: Completeness,
+) -> Option<ArrQueueIssue> {
+    let issue = match completeness {
+        Completeness::Complete => None,
+        Completeness::Incomplete { total, read } => Some(ArrQueueIssue::PartialQueue {
+            read,
+            total: Some(total),
+        }),
+        Completeness::PossiblyIncomplete { read } => {
+            Some(ArrQueueIssue::PartialQueue { read, total: None })
+        }
+    };
+    match (&issue, *partial) {
+        (Some(ArrQueueIssue::PartialQueue { read, total }), false) => tracing::warn!(
+            arr = %arr.name, read, total,
+            reason = "the queue is longer than one poll reads",
+            "reading only part of the Arr queue; stuck downloads past it are not settled"
+        ),
+        (None, true) => tracing::info!(arr = %arr.name, "reading the whole Arr queue again"),
+        _ => {}
+    }
+    *partial = issue.is_some();
+    issue
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    use super::*;
+
+    /// Counts warnings and notes.
+    #[derive(Clone, Default)]
+    struct Count(Arc<[AtomicUsize; 2]>);
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            match *event.metadata().level() {
+                tracing::Level::WARN => self.0[0].fetch_add(1, Ordering::Relaxed),
+                tracing::Level::INFO => self.0[1].fetch_add(1, Ordering::Relaxed),
+                _ => 0,
+            };
+        }
+    }
+
+    #[test]
+    fn warns_once_while_the_queue_is_read_in_part() {
+        let arr = Arr {
+            id: Uuid::nil(),
+            name: "series".to_owned(),
+            profile: Profile::Sonarr,
+            url: "http://x".to_owned(),
+            api_key: "k".to_owned(),
+        };
+        let count = Count::default();
+        let subscriber = tracing_subscriber::registry().with(count.clone());
+        let seen = || count.0.each_ref().map(|n| n.load(Ordering::Relaxed));
+        let mut partial = false;
+        tracing::subscriber::with_default(subscriber, || {
+            let mut poll = |completeness| partial_queue(&arr, &mut partial, completeness);
+            assert_eq!(poll(Completeness::Complete), None);
+            let over = Completeness::Incomplete {
+                total: 10_001,
+                read: 10_000,
+            };
+            assert_eq!(
+                poll(over),
+                Some(ArrQueueIssue::PartialQueue {
+                    read: 10_000,
+                    total: Some(10_001)
+                })
+            );
+            assert_eq!(
+                poll(Completeness::PossiblyIncomplete { read: 10_000 }),
+                Some(ArrQueueIssue::PartialQueue {
+                    read: 10_000,
+                    total: None
+                })
+            );
+            assert_eq!(seen(), [1, 0], "one warning while it lasts");
+            assert_eq!(poll(Completeness::Complete), None, "cleared");
+            assert_eq!(poll(Completeness::Complete), None);
+            assert_eq!(seen(), [1, 1], "one note on recovery");
+        });
     }
 }
