@@ -2431,11 +2431,10 @@ async fn a_saved_provider_proxy_carries_every_provider_connection() {
         Value::Null
     );
     assert_eq!(socks.connects(), ["news.invalid:119"]);
-    let closed = TcpListener::bind("127.0.0.1:0")
-        .await
-        .unwrap()
-        .local_addr()
-        .unwrap();
+    // Bound but not listening, so the port refuses connections and no one else can take it.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
     let (_, body) = send(
         addr,
         &check(&json!({ "host": "127.0.0.1", "port": closed.port() })),
