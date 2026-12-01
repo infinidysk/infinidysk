@@ -697,15 +697,28 @@ impl Maintenance {
             )));
         }
         let at = report.at_ms;
-        let sightings: HashMap<ItemId, i64> = self
-            .parts
-            .db
-            .unlinked_records()
-            .await?
-            .into_iter()
-            .filter(|r| r.last_seen_at >= at - UNLINKED_EXPIRE_MS)
-            .map(|r| (r.id, r.first_seen_at))
-            .collect();
+        let (last_kept, changed) = match self.unlinked_baseline().await? {
+            Last::None => (None, None),
+            Last::Unreadable(error) => (
+                None,
+                Some(format!("what the last run saw could not be read ({error})")),
+            ),
+            Last::Seen(last) => (Some(last.kept), removed_dir(&last, dirs)),
+        };
+        // Sightings made with library folders that are gone, or that cannot be compared,
+        // prove nothing now: every file starts over.
+        let sightings: HashMap<ItemId, i64> = if changed.is_some() {
+            HashMap::new()
+        } else {
+            self.parts
+                .db
+                .unlinked_records()
+                .await?
+                .into_iter()
+                .filter(|r| r.last_seen_at >= at - UNLINKED_EXPIRE_MS)
+                .map(|r| (r.id, r.first_seen_at))
+                .collect()
+        };
         let mut unlinked: Vec<_> = files
             .into_iter()
             .filter(|f| !pointers.keep(f.id, &f.path))
@@ -736,12 +749,11 @@ impl Maintenance {
         count(report);
         report.newly_unlinked = new;
         // A review accepts its files; the runs it confirmed held already.
-        if run.only.is_none() {
-            let baseline = self.stored(UNLINKED_BASELINE_KEY).await;
-            if let Some(why) = hold(new, report.checked, baseline.as_ref(), dirs) {
-                report.reason = Some(why);
-                return Err(Stop::Held);
-            }
+        if run.only.is_none()
+            && let Some(why) = hold(new, report.checked, last_kept, changed.as_deref())
+        {
+            report.reason = Some(why);
+            return Err(Stop::Held);
         }
         // With no files left, a stopped run's empty folders still go.
         if run.dry_run {
@@ -768,10 +780,15 @@ impl Maintenance {
             file.removable_ms = Some(at + UNLINKED_GRACE_MS);
         }
         let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
+        let stale_before = if changed.is_some() {
+            i64::MAX
+        } else {
+            at - UNLINKED_EXPIRE_MS
+        };
         let seen: Vec<ItemId> = report.files.iter().map(|f| ItemId(f.id)).collect();
         self.parts
             .db
-            .note_unlinked(&all, &seen, at, at - UNLINKED_EXPIRE_MS)
+            .note_unlinked(&all, &seen, at, stale_before)
             .await?;
 
         live.step("Removing files", Some(report.unlinked - report.deferred));
@@ -1136,6 +1153,21 @@ impl Maintenance {
         }
     }
 
+    /// The last finished remove unlinked files run's baseline. A database error stops the
+    /// run; a value that does not parse holds it, since nothing can be compared.
+    async fn unlinked_baseline(&self) -> Result<Last, Stop> {
+        let config = self.parts.db.config().await?;
+        Ok(
+            match config.into_iter().find(|(k, _)| k == UNLINKED_BASELINE_KEY) {
+                None => Last::None,
+                Some((_, value)) => match serde_json::from_str(&value) {
+                    Ok(last) => Last::Seen(last),
+                    Err(error) => Last::Unreadable(error),
+                },
+            },
+        )
+    }
+
     async fn store<T: Serialize>(&self, key: &str, value: &T) {
         let value = serde_json::to_string(value).unwrap_or_default();
         if let Err(error) = self.parts.db.write_config(&[(key, &value)], &[]).await {
@@ -1324,17 +1356,34 @@ fn window(now: Timestamp, tz: &TimeZone, (start, end): (u16, u16)) -> Option<(i6
     None
 }
 
+/// What the last finished remove unlinked files run saw, as far as it can be read.
+enum Last {
+    None,
+    Seen(UnlinkedBaseline),
+    Unreadable(serde_json::Error),
+}
+
+/// A library folder `last` walked that is no longer set, as a reason to hold.
+fn removed_dir(last: &UnlinkedBaseline, dirs: &[crate::config::LibraryDir]) -> Option<String> {
+    let gone = last
+        .library_dirs
+        .iter()
+        .find(|old| !dirs.iter().any(|d| &d.path == *old))?;
+    Some(format!(
+        "library folder {gone} was removed since the last run"
+    ))
+}
+
 /// Why a remove unlinked files run that found `new` newly unlinked files out of `checked`
-/// waits for review, compared with the last finished run, if it does. Files earlier runs
+/// waits for review, if it does. `last_kept` is how many files the last finished run found
+/// linked; `changed` says why the last run's sightings no longer count. Files earlier runs
 /// or a review accepted do not count, so a run with nothing new never holds.
-fn hold(
-    new: u64,
-    checked: u64,
-    last: Option<&UnlinkedBaseline>,
-    dirs: &[crate::config::LibraryDir],
-) -> Option<String> {
+fn hold(new: u64, checked: u64, last_kept: Option<u64>, changed: Option<&str>) -> Option<String> {
     if new == 0 {
         return None;
+    }
+    if let Some(why) = changed {
+        return Some(format!("{why}; {new} files are newly unlinked"));
     }
     if new * 100 > checked * HOLD_PERCENT {
         return Some(format!(
@@ -1342,22 +1391,11 @@ fn hold(
              {HOLD_PERCENT}%"
         ));
     }
-    let last = last?;
-    if let Some(gone) = last
-        .library_dirs
-        .iter()
-        .find(|old| !dirs.iter().any(|d| &d.path == *old))
-    {
-        return Some(format!(
-            "library folder {gone} was removed since the last run; {new} files are newly \
-             unlinked"
-        ));
-    }
-    (new > SHRINK_MIN_FILES && new * 100 > last.kept * SHRINK_PERCENT).then(|| {
+    let kept = last_kept?;
+    (new > SHRINK_MIN_FILES && new * 100 > kept * SHRINK_PERCENT).then(|| {
         format!(
-            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {} the last \
-             run found linked; part of a library folder may be out of view",
-            last.kept
+            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {kept} the \
+             last run found linked; part of a library folder may be out of view"
         )
     })
 }
@@ -1813,50 +1851,41 @@ mod tests {
 
     #[test]
     fn unlinked_runs_hold_when_the_library_looks_partly_out_of_view() {
+        let held = |new, checked, kept, changed| hold(new, checked, kept, changed).is_some();
+        let gone = Some("library folder /movies was removed since the last run");
+        assert!(!held(0, 10, Some(1000), gone), "nothing new never holds");
+        assert!(
+            held(1, 2000, Some(1000), gone),
+            "a removed folder holds any new file"
+        );
+        assert!(held(91, 100, None, None), "most files checked are new");
+        assert!(!held(90, 100, None, None));
+        assert!(
+            !held(500, 2000, None, None),
+            "no earlier run to compare with"
+        );
+        assert!(
+            held(101, 2000, Some(1000), None),
+            "over 10% of what was linked"
+        );
+        assert!(!held(100, 2000, Some(1000), None));
+        assert!(!held(20, 2000, Some(50), None), "a few files never hold");
+        assert!(held(21, 2000, Some(50), None));
+
         let dir = |path: &str| crate::config::LibraryDir {
             path: path.to_owned(),
             arr_path: String::new(),
         };
-        let dirs = [dir("/tv"), dir("/movies")];
         let last = UnlinkedBaseline {
             kept: 1000,
             library_dirs: vec!["/tv".to_owned(), "/movies".to_owned()],
         };
-        let held = |new, checked, last: Option<&UnlinkedBaseline>, dirs: &[_]| {
-            hold(new, checked, last, dirs).is_some()
-        };
-        assert!(
-            !held(0, 10, Some(&last), &dirs[..1]),
-            "nothing new never holds"
-        );
-        assert!(held(91, 100, None, &dirs), "most files checked are new");
-        assert!(!held(90, 100, None, &dirs));
-        assert!(
-            !held(500, 2000, None, &dirs),
-            "no earlier run to compare with"
-        );
-        assert!(
-            held(101, 2000, Some(&last), &dirs),
-            "over 10% of what was linked"
-        );
-        assert!(!held(100, 2000, Some(&last), &dirs));
-        let small = UnlinkedBaseline {
-            kept: 50,
-            library_dirs: last.library_dirs.clone(),
-        };
-        assert!(
-            !held(20, 2000, Some(&small), &dirs),
-            "a few files never hold"
-        );
-        assert!(held(21, 2000, Some(&small), &dirs));
-        let why = hold(1, 2000, Some(&last), &dirs[..1]).expect("a library folder went");
+        let why = removed_dir(&last, &[dir("/tv")]).expect("a library folder went");
         assert!(why.contains("/movies"), "{why}");
-        assert!(!held(
-            1,
-            2000,
-            Some(&last),
-            &[dir("/tv"), dir("/movies"), dir("/new")]
-        ));
+        assert_eq!(
+            removed_dir(&last, &[dir("/movies"), dir("/tv"), dir("/new")]),
+            None
+        );
     }
 
     #[test]
