@@ -250,6 +250,18 @@ struct Inner {
     total_bytes: u64,
 }
 
+/// Download slots held by imports in `now` that got no answer since `before`.
+fn held_still(before: &[(Arc<Progress>, u64)], now: &[(Arc<Progress>, u64)]) -> usize {
+    now.iter()
+        .filter(|(p, answered)| {
+            before
+                .iter()
+                .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
+        })
+        .map(|(p, _)| p.held())
+        .sum()
+}
+
 /// Removes a claimed job from [`Queue::active`] when its attempt ends, however it ends.
 struct Claim<'a> {
     queue: &'a Queue,
@@ -999,10 +1011,10 @@ impl Queue {
     }
 
     /// Returns once `progress` stood still for the stall timeout. Time with a download slot
-    /// free counts. Time with every slot taken counts only while imports that answered
-    /// nothing, this one among them, and requests of ended attempts hold every slot: their
-    /// own requests hang. Waiting behind playback, health checks or an import that still
-    /// gets answers is not a stall.
+    /// free counts. Time with every slot taken counts only while hung requests hold every
+    /// slot: either requests of ended attempts alone, or those together with imports that
+    /// answered nothing, this one among them. Waiting behind playback, health checks or an
+    /// import that still gets answers is not a stall.
     async fn stalled(&self, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
@@ -1026,38 +1038,28 @@ impl Queue {
         }
     }
 
-    /// Whether `progress` holds a download slot while imports that got no answer since
-    /// `before` and requests of ended attempts hold every slot.
+    /// Whether hung requests hold every download slot while `progress` waits. Requests of
+    /// ended attempts count for every import. Imports that got no answer since `before`
+    /// count only while `progress` holds a slot itself, so a job that only waits behind
+    /// another import never counts that import's hang as its own.
     fn held_up(
         &self,
         progress: &Progress,
         before: &[(Arc<Progress>, u64)],
         now: &[(Arc<Progress>, u64)],
     ) -> bool {
-        progress.held() > 0
-            && self
-                .client
-                .total_permits()
-                .is_some_and(|total| self.held_still(before, now) >= total)
+        let Some(total) = self.client.total_permits() else {
+            return false;
+        };
+        let abandoned = self.abandoned();
+        abandoned >= total || (progress.held() > 0 && abandoned + held_still(before, now) >= total)
     }
 
-    /// Download slots held by imports in `now` that got no answer since `before`, and by
-    /// the requests ended attempts left behind.
-    fn held_still(&self, before: &[(Arc<Progress>, u64)], now: &[(Arc<Progress>, u64)]) -> usize {
+    /// Download slots held by the requests ended attempts left behind.
+    fn abandoned(&self) -> usize {
         let mut draining = self.lock_draining();
         draining.retain(|p| p.held() > 0);
-        let abandoned: usize = draining.iter().map(|p| p.held()).sum();
-        drop(draining);
-        let still: usize = now
-            .iter()
-            .filter(|(p, answered)| {
-                before
-                    .iter()
-                    .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
-            })
-            .map(|(p, _)| p.held())
-            .sum();
-        still + abandoned
+        draining.iter().map(|p| p.held()).sum()
     }
 
     /// Each importing job's progress with its answers so far.

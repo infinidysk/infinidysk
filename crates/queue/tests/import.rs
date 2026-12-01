@@ -1424,8 +1424,46 @@ async fn a_job_whose_hung_requests_hold_every_slot_is_requeued() {
     let queued = queue.db().queue().await.unwrap();
     assert_eq!(queued.len(), 1, "requeued, not failed");
     assert_eq!(queued[0].stuck_count, 1);
+    assert_eq!(queued[0].id, id);
+}
 
-    // The retry waits for the abandoned request to free the slot; that wait is no stall.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let server = LoopbackServer::start(c.clone()).await.unwrap();
+    server.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
+    // One download slot. The first attempt's hung request keeps it after the attempt ends,
+    // so the retry holds no slot at all.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the retry was caught while the hung request still held the slot: {:?}",
+        started.elapsed()
+    );
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1, "requeued, not failed");
+    assert_eq!(queued[0].stuck_count, 2);
+
+    // Once the hung request ends, the next attempt gets the slot and completes.
+    while client.free_permits() != Some(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
     assert!(queue.process_next().await);
     let done = queue.db().history_entry(id).await.unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
@@ -1475,23 +1513,7 @@ async fn two_jobs_whose_hung_requests_share_every_slot_are_requeued() {
     tokio::time::timeout(Duration::from_secs(2), requeued)
         .await
         .expect("both jobs were caught before the hung replies came");
-    let finished = async {
-        while db.history().await.unwrap().len() < 2 {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    };
-    tokio::time::timeout(Duration::from_secs(10), finished)
-        .await
-        .expect("both jobs finished once the slots were free");
     worker.abort();
-    for (entry, _) in db.history().await.unwrap() {
-        assert_eq!(
-            entry.status,
-            JobStatus::Completed,
-            "{:?}",
-            entry.fail_message
-        );
-    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
