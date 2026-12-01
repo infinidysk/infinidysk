@@ -465,18 +465,24 @@ function RemoveDialog({
   const whole = !!folderId && scope === "folder";
   const preview = whole ? folder : item;
   const target = whole ? folderId : id;
+  // Each time the dialog is open is one session, and closing it ends the session. A removal remembers the session it
+  // started in. When it finishes, it always reports the removed path, but it only closes the dialog if its session is
+  // still the current one. A request that outlives its dialog (closed, or closed and opened again for the same or
+  // another item) cannot close or reset a newer one.
+  const session = useRef(0);
   const remove = useMutation({
-    mutationFn: async ({ id, path }: { id: string; path: string }) => {
-      await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id }, query: { forget_history: forget } } }));
-      return path;
+    mutationFn: async (v: { id: string; path: string; forget: boolean; session: number }) => {
+      await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id: v.id }, query: { forget_history: v.forget } } }));
+      return v;
     },
-    onSuccess: (path) => {
+    onSuccess: ({ path, session: started }) => {
       toast.success("Removed");
-      close();
+      if (started === session.current) close();
       onRemoved(path);
     },
   });
   function close() {
+    session.current += 1;
     onOpenChange(false);
     remove.reset();
     setScope("file");
@@ -551,7 +557,7 @@ function RemoveDialog({
             Cancel
           </Button>
           <Button variant="destructive" disabled={!deletable || remove.isPending}
-            onClick={() => p && remove.mutate({ id: target, path: p.path })}
+            onClick={() => p && remove.mutate({ id: target, path: p.path, forget, session: session.current })}
           >
             {remove.isPending && <Loader2 className="animate-spin" />}
             {folderId ? (whole ? "Remove folder" : "Remove file") : "Remove"}
@@ -793,8 +799,7 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
-  // A fresh object per opened dialog, so a late close from an earlier dialog for the same item cannot close this one.
-  const [removing, setRemoving] = useState<{ id: string }>();
+  const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
   const minBytes = Number.parseFloat(minSize) * 1e9;
@@ -848,7 +853,7 @@ export function Explorer() {
   };
   const actions: Actions = {
     play: setPlaying,
-    remove: (e) => setRemoving(e.item_id ? { id: e.item_id } : undefined),
+    remove: (e) => setRemoving(e.item_id ?? undefined),
     select: (e) => setSelected(e.item_id ?? undefined),
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
@@ -1135,10 +1140,10 @@ export function Explorer() {
       )}
       {removing && (
         <RemoveDialog
-          key={removing.id}
-          id={removing.id}
+          key={removing}
+          id={removing}
           open
-          onOpenChange={(open) => !open && setRemoving((current) => (current === removing ? undefined : current))}
+          onOpenChange={(open) => !open && setRemoving(undefined)}
           onRemoved={removed}
         />
       )}
