@@ -558,17 +558,14 @@ fn write(
     Ok(zip.finish()?.into_inner())
 }
 
-/// URL query values, URL logins, `Authorization` values and API key headers.
+/// API key header values.
 ///
 /// An `X-Api-Key` value is opaque, so it is redacted to its closing quote when quoted
 /// (as in a logged header map) and to the end of the line otherwise, never to the first
-/// comma or semicolon. The header patterns run before the query pattern, so a query
-/// string inside a quoted header value cannot strip the escape from an embedded quote and
-/// leave the tail of the value behind.
-///
-/// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
-/// `api-key`), since indexers and proxies spell them every way.
-static CREDENTIALS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
+/// comma or semicolon. These patterns run before configured secrets and [`CREDENTIALS`],
+/// so neither a secret ending in `\` nor a query string inside a quoted value can strip
+/// the escape from an embedded quote and leave the tail of the value behind.
+static API_KEY_HEADERS: LazyLock<[(Regex, &str); 2]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
         (
@@ -579,6 +576,16 @@ static CREDENTIALS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
             re(r#"(?i)\b(x-api-key"?\s*[:=][ \t]*)[^"\s][^\r\n]*"#),
             "${1}[REDACTED]",
         ),
+    ]
+});
+
+/// URL query values, URL logins and `Authorization` values.
+///
+/// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
+/// `api-key`), since indexers and proxies spell them every way.
+static CREDENTIALS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+    let re = |p| Regex::new(p).expect("the pattern is a valid literal");
+    [
         (
             re(
                 r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)[^&\s"'#\[]+"#,
@@ -658,7 +665,7 @@ impl Redactor {
     }
 
     fn redact(&mut self, text: &str) -> String {
-        let mut text = text.to_owned();
+        let mut text = self.credentials(&*API_KEY_HEADERS, text.to_owned());
         for secret in &self.secrets {
             let n = text.matches(secret.as_str()).count();
             if n > 0 {
@@ -666,13 +673,7 @@ impl Redactor {
                 text = text.replace(secret.as_str(), REDACTED);
             }
         }
-        for (re, with) in CREDENTIALS.iter() {
-            let n = re.find_iter(&text).count();
-            if n > 0 {
-                self.credentials_found += n;
-                text = re.replace_all(&text, *with).into_owned();
-            }
-        }
+        let text = self.credentials(&*CREDENTIALS, text);
         let text = IPV4.replace_all(&text, |c: &Captures| match c[2].parse::<Ipv4Addr>() {
             Ok(ip) if c.get(1).is_none() && public_v4(ip) => self.alias(ip.into()),
             _ => c[0].to_owned(),
@@ -682,6 +683,17 @@ impl Redactor {
             _ => c[0].to_owned(),
         })
         .into_owned()
+    }
+
+    fn credentials(&mut self, patterns: &[(Regex, &str)], mut text: String) -> String {
+        for (re, with) in patterns {
+            let n = re.find_iter(&text).count();
+            if n > 0 {
+                self.credentials_found += n;
+                text = re.replace_all(&text, *with).into_owned();
+            }
+        }
+        text
     }
 
     fn alias(&mut self, ip: IpAddr) -> String {
@@ -778,6 +790,18 @@ mod tests {
         let mut r = Redactor::new(&Settings::default());
         let out = r.redact("{\"X-Api-Key\": \"x?key=value\\\"TAILSECRET\"}");
         assert_eq!(out, "{\"X-Api-Key\": \"[REDACTED]\"}");
+        assert!(!out.contains("TAILSECRET"), "the value tail leaked");
+    }
+
+    /// A configured secret ending in `\` does not strip the escape from a quote inside a
+    /// quoted API key header value.
+    #[test]
+    fn redacts_quoted_api_key_header_after_a_secret_ending_in_a_backslash() {
+        let mut settings = Settings::default();
+        settings.webdav.password = Secret("prefix\\".to_owned());
+        let mut r = Redactor::new(&settings);
+        let out = r.redact("X-Api-Key: \"prefix\\\"TAILSECRET\"");
+        assert_eq!(out, "X-Api-Key: \"[REDACTED]\"");
         assert!(!out.contains("TAILSECRET"), "the value tail leaked");
     }
 }
