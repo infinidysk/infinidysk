@@ -558,14 +558,21 @@ fn write(
     Ok(zip.finish()?.into_inner())
 }
 
-/// URL query values, URL logins and `Authorization` values.
-static CREDENTIALS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+/// URL query values, URL logins, `Authorization` values and API key headers.
+///
+/// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
+/// `api-key`), since indexers and proxies spell them every way.
+static CREDENTIALS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
         (
             re(
-                r#"(?i)([?&](?:apikey|api_key|access_token|token|pass|password|auth|downloadkey|key)=)[^&\s"'#\[]+"#,
+                r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)[^&\s"'#\[]+"#,
             ),
+            "${1}[REDACTED]",
+        ),
+        (
+            re(r#"(?i)\b(x-api-key"?\s*[:=]\s*"?)[^\s"',;]+"#),
             "${1}[REDACTED]",
         ),
         (
@@ -723,12 +730,12 @@ mod tests {
         );
         let mut r = Redactor::new(&settings);
         let out = r.redact(
-            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
+            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 https://h/api?t=search&api-key=abc123&Client_Secret=xyz&sig=s1 X-Api-Key: k3y Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
         );
         assert_eq!(
             out,
-            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
+            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] X-Api-Key: [REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
-        assert_eq!((r.secrets_found, r.credentials_found), (4, 3));
+        assert_eq!((r.secrets_found, r.credentials_found), (4, 7));
     }
 }
