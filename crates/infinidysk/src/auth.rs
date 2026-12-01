@@ -77,7 +77,7 @@ pub struct Auth {
     config: Arc<RwLock<ConfigStore>>,
     admin: RwLock<Option<Admin>>,
     /// One password hash at a time, so login attempts cannot starve streaming of CPU.
-    hashing: Semaphore,
+    hashing: Arc<Semaphore>,
     throttle: Throttle,
     pub(crate) sso: crate::oidc::Sso,
 }
@@ -105,7 +105,7 @@ impl Auth {
             db,
             config,
             admin: RwLock::new(admin),
-            hashing: Semaphore::new(1),
+            hashing: Arc::new(Semaphore::new(1)),
             throttle: Throttle::default(),
             sso: crate::oidc::Sso::new()?,
         })
@@ -265,32 +265,42 @@ impl Auth {
     }
 
     async fn hash(&self, password: String) -> Result<String, Fail> {
-        let _permit = self.hashing.acquire().await.map_err(|_| Fail::Internal)?;
-        tokio::task::spawn_blocking(move || {
+        run_hash(&self.hashing, move || {
             Argon2::default()
                 .hash_password(password.as_bytes())
                 .map(|h| h.to_string())
         })
-        .await
-        .map_err(|_| Fail::Internal)?
+        .await?
         .map_err(|error| {
             tracing::warn!(reason = %error, "password hashing failed");
             Fail::Internal
         })
     }
+}
 
-    async fn verify(&self, password: String, hash: String) -> Result<bool, Fail> {
-        let _permit = self.hashing.acquire().await.map_err(|_| Fail::Internal)?;
-        tokio::task::spawn_blocking(move || {
-            infinidysk_import::verify_legacy(&hash, &password).unwrap_or_else(|| {
-                Argon2::default()
-                    .verify_password(password.as_bytes(), hash.as_str())
-                    .is_ok()
-            })
-        })
+async fn run_hash<T: Send + 'static>(
+    hashing: &Arc<Semaphore>,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Result<T, Fail> {
+    let permit = hashing
+        .clone()
+        .acquire_owned()
         .await
-        .map_err(|_| Fail::Internal)
-    }
+        .map_err(|_| Fail::Internal)?;
+    tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        work()
+    })
+    .await
+    .map_err(|_| Fail::Internal)
+}
+
+fn verify_password(password: &str, hash: &str) -> bool {
+    infinidysk_import::verify_legacy(hash, password).unwrap_or_else(|| {
+        Argon2::default()
+            .verify_password(password.as_bytes(), hash)
+            .is_ok()
+    })
 }
 
 /// Gates admin routes on a session cookie or the admin API key.
@@ -571,7 +581,7 @@ pub(crate) async fn setup(
         (status = 401, body = ApiError),
         (status = 403, body = ApiError, description = "Password sign-in is turned off"),
         (status = 429, body = ApiError,
-            description = "Too many failed sign-ins from this client, or one is still running; \
+            description = "Too many failed sign-ins, a sign-in is already running for this client, or the sign-in table is full; \
                 `Retry-After` says when to try again"),
     ))]
 pub(crate) async fn login(
@@ -598,9 +608,13 @@ pub(crate) async fn login(
             Fail::Throttled(refused)
         })?;
     // Hash first so a wrong username costs the same as a wrong password.
-    let ok = auth
-        .verify(body.password.clone(), admin.hash.clone())
-        .await?
+    let password = body.password.clone();
+    let hash = admin.hash.clone();
+    let (verified, attempt) = run_hash(&auth.hashing, move || {
+        (verify_password(&password, &hash), attempt)
+    })
+    .await?;
+    let ok = verified
         // Case-insensitive, as in C#, which stored usernames lowercased.
         && same(
             body.username.to_lowercase().as_bytes(),
@@ -662,7 +676,11 @@ pub(crate) async fn change_password(
     let caller = auth.session(&headers).await.map(|s| s.method);
     let username = body.username.unwrap_or(current.username);
     check(&username, &body.password)?;
-    if !auth.verify(body.current_password, current.hash).await? {
+    if !run_hash(&auth.hashing, move || {
+        verify_password(&body.current_password, &current.hash)
+    })
+    .await?
+    {
         return Err(Fail::Bad("current password is wrong"));
     }
     let admin = Admin {

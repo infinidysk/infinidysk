@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv6Addr};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Failed sign-ins a client gets before it is blocked.
@@ -133,9 +133,9 @@ impl Table {
     }
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Throttle {
-    table: Mutex<Table>,
+    table: Arc<Mutex<Table>>,
 }
 
 impl Throttle {
@@ -145,7 +145,7 @@ impl Throttle {
     }
 
     /// Starts a sign-in for `client`, or says why it must wait.
-    pub(crate) fn begin(&self, client: Client, now: Instant) -> Result<Attempt<'_>, Refused> {
+    pub(crate) fn begin(&self, client: Client, now: Instant) -> Result<Attempt, Refused> {
         let mut table = self.table();
         if table.clients.get(&client).is_some_and(|r| r.forgotten(now)) {
             table.clients.remove(&client);
@@ -172,7 +172,7 @@ impl Throttle {
         };
         drop(table);
         started.map(|()| Attempt {
-            throttle: self,
+            throttle: self.clone(),
             client,
             active: true,
         })
@@ -181,13 +181,13 @@ impl Throttle {
 
 /// A sign-in in flight. Dropping it without an outcome (a server error, or the client
 /// went away) frees the client's slot and counts nothing.
-pub(crate) struct Attempt<'a> {
-    throttle: &'a Throttle,
+pub(crate) struct Attempt {
+    throttle: Throttle,
     client: Client,
     active: bool,
 }
 
-impl Attempt<'_> {
+impl Attempt {
     /// The password was right: the client starts over.
     pub(crate) fn succeeded(mut self) {
         let mut table = self.throttle.table();
@@ -219,7 +219,7 @@ impl Attempt<'_> {
     }
 }
 
-impl Drop for Attempt<'_> {
+impl Drop for Attempt {
     fn drop(&mut self) {
         if self.active {
             self.throttle.table().land(self.client);
@@ -343,5 +343,41 @@ mod tests {
         assert_eq!(throttle.table().in_flight, 1);
         drop(admitted);
         assert_eq!(throttle.table().in_flight, 0);
+    }
+}
+
+#[cfg(test)]
+mod cancellation_tests {
+    use super::*;
+    use tokio::sync::{Semaphore, oneshot};
+
+    #[tokio::test]
+    async fn disconnected_hash_keeps_both_slots_until_work_finishes() {
+        let hashing = Arc::new(Semaphore::new(1));
+        let throttle = Throttle::default();
+        let client = Client::Unknown;
+        let attempt = throttle.begin(client, Instant::now()).unwrap();
+        let (started, running) = oneshot::channel();
+        let (finish, wait) = std::sync::mpsc::channel();
+        let request = tokio::spawn({
+            let hashing = hashing.clone();
+            async move {
+                super::super::run_hash(&hashing, move || {
+                    started.send(()).unwrap();
+                    wait.recv().unwrap();
+                    attempt
+                })
+                .await
+            }
+        });
+        running.await.unwrap();
+        request.abort();
+        assert!(matches!(request.await, Err(error) if error.is_cancelled()));
+        assert_eq!(hashing.available_permits(), 0);
+        assert_eq!(
+            throttle.begin(client, Instant::now()).err(),
+            Some(Refused::Busy)
+        );
+        finish.send(()).unwrap();
     }
 }

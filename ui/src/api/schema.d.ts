@@ -5094,7 +5094,7 @@ export interface operations {
                     "application/json": components["schemas"]["ApiError"];
                 };
             };
-            /** @description Too many failed sign-ins from this client, or one is still running; `Retry-After` says when to try again */
+            /** @description Too many failed sign-ins, a sign-in is already running for this client, or the sign-in table is full; `Retry-After` says when to try again */
             429: {
                 headers: {
                     [name: string]: unknown;
