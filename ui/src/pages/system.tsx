@@ -360,14 +360,10 @@ function Leftovers() {
           )}
         </span>
       </div>
-      {v.in_use ? (
-        <p className="text-warning-text mt-0.5">Still in use. {v.in_use} Keep it until then.</p>
-      ) : (
-        measured.length > 0 && (
-          <p className="text-muted-foreground mt-0.5">
-            2.x no longer reads these. Once your library plays as expected, you can delete them to free disk space.
-          </p>
-        )
+      {measured.length > 0 && (
+        <p className="text-muted-foreground mt-0.5">
+          2.x no longer reads these. Once your library plays as expected, you can delete them to free disk space.
+        </p>
       )}
       {measured.length > 0 && paths(measured)}
       {skipped.length > 0 && (

@@ -273,7 +273,7 @@ function Leftovers() {
     mutationFn: () => body(api.POST("/api/v1/upgrade/leftovers/dismiss")),
     onSuccess: () => client.invalidateQueries({ queryKey: ["upgrade", "leftovers"] }),
   });
-  if (!view?.imported || !view.present || view.in_use || view.dismissed) return null;
+  if (!view?.imported || !view.present || view.dismissed) return null;
   return (
     <Alert className="mb-6">
       <Info />

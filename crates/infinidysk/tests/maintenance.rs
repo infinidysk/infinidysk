@@ -497,3 +497,105 @@ async fn removes_dead_links_and_has_the_arr_search_again() {
     server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(root);
 }
+
+/// An install whose import from 1.x never finished bringing back the files it skipped
+/// keeps its library links to them: after the upgrade, remove dead links holds them for
+/// review, even below the usual hold share, until the admin confirms one run.
+#[tokio::test]
+async fn links_the_1x_import_may_have_skipped_wait_for_review() {
+    use sqlx::Connection as _;
+
+    let root = std::env::temp_dir().join(format!("infinidysk-review-links-{}", ItemId::new()));
+    let (lib, mount) = (root.join("lib"), root.join("mnt"));
+    let show = lib.join("Show");
+    fs::create_dir_all(&show).unwrap();
+    fs::create_dir_all(mount.join(".ids")).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+
+    // The database as the previous release left it: the import finished, the pass that
+    // brings back skipped files did not, and migration 0015 has not run.
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(
+        &[
+            ("upgrade.state", "\"done\""),
+            ("upgrade.report", "\"r\""),
+            ("upgrade.download_ids", "true"),
+            ("upgrade.unowned_kept", "true"),
+            ("upgrade.skipped_retried.4", "true"),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    db.close().await;
+    let mut raw = sqlx::SqliteConnection::connect(&url).await.unwrap();
+    sqlx::query("DELETE FROM _sqlx_migrations WHERE version = 15")
+        .execute(&mut raw)
+        .await
+        .unwrap();
+    raw.close().await.unwrap();
+
+    let (addr, server, cancel) = start(&root, &[]).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
+    settings["health"]["enabled"] = json!(false);
+    let (code, _) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+
+    let db = Db::connect(&url).await.unwrap();
+    let review = || async {
+        db.config()
+            .await
+            .unwrap()
+            .iter()
+            .any(|(k, _)| k == "maintenance.dead_links_review")
+    };
+    assert!(
+        review().await,
+        "the upgrade turns the unfinished pass into a review"
+    );
+    let names: Vec<String> = (0..20).map(|n| format!("e{n}.mkv")).collect();
+    let names: Vec<&str> = names.iter().map(String::as_str).collect();
+    let (_, live) = download(&db, "live", &names).await;
+    let pointer = |id: ItemId| format!("{}/{}", mount.display(), id.ids_path());
+    for file in &live {
+        std::os::unix::fs::symlink(pointer(file.id), show.join(&file.name)).unwrap();
+    }
+    // Points at a 1.x id this install never got: a file the import skipped.
+    std::os::unix::fs::symlink(pointer(ItemId::new()), show.join("skipped.mkv")).unwrap();
+    let present = |name: &str| fs::symlink_metadata(show.join(name)).is_ok();
+
+    // One dead link in 21 is below the usual hold share, yet the run waits.
+    let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "held", "{report}");
+    assert_eq!(
+        (report["checked"].as_u64(), report["unlinked"].as_u64()),
+        (Some(21), Some(1))
+    );
+    assert!(
+        report["reason"].as_str().unwrap().contains("1.x"),
+        "{report}"
+    );
+    assert!(present("skipped.mkv"), "a held run removes nothing");
+    assert!(review().await);
+
+    let confirm = json!({ "at_ms": report["at_ms"] });
+    let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(!present("skipped.mkv"));
+    assert!(!review().await, "a reviewed run ends the review");
+
+    // Later runs act on their own again.
+    std::os::unix::fs::symlink(pointer(ItemId::new()), show.join("gone.mkv")).unwrap();
+    let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(!present("gone.mkv"));
+    assert!(names.iter().all(|n| present(n)));
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(root);
+}

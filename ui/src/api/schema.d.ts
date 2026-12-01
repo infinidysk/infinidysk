@@ -2632,8 +2632,6 @@ export interface components {
             dismissed: boolean;
             /** @description This install finished an import from 1.x; everything else is empty when not. */
             imported: boolean;
-            /** @description Why infinidysk still reads the 1.x data; absent once it no longer does. */
-            in_use?: string | null;
             /** @description Some 1.x data is still on disk; a quick check without sizes. */
             present: boolean;
             scan?: components["schemas"]["LeftoverScan"] | null;
@@ -3056,6 +3054,7 @@ export interface components {
             folders_removed: number;
             job: components["schemas"]["MaintenanceJob"];
             outcome: components["schemas"]["RunOutcome"];
+            /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
             /** Format: int64 */
             removed: number;

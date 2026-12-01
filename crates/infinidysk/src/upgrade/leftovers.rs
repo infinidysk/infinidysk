@@ -14,7 +14,7 @@ use infinidysk_import::Source;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{DOWNLOAD_IDS_KEY, SKIPPED_RETRIED_KEY, STATE_KEY};
+use super::STATE_KEY;
 use crate::admin::{Admin, Fail};
 
 /// Config key, set once the admin has dismissed the Overview notice.
@@ -88,8 +88,6 @@ pub struct LeftoversView {
     pub imported: bool,
     /// Where 1.x kept its database, as far as the environment and `/config` still tell.
     pub source: Option<LeftoverSource>,
-    /// Why infinidysk still reads the 1.x data; absent once it no longer does.
-    pub in_use: Option<String>,
     /// Some 1.x data is still on disk; a quick check without sizes.
     pub present: bool,
     pub dismissed: bool,
@@ -378,21 +376,6 @@ fn source(config_dir: &Path) -> LeftoverSource {
     }
 }
 
-/// Why the one-time passes after the import still need the 1.x data.
-fn in_use(has: impl Fn(&str) -> bool) -> Option<String> {
-    let mut why = Vec::new();
-    if !has(DOWNLOAD_IDS_KEY) {
-        why.push("Finding the downloads of 1.x folders has not finished; it runs again at the next start.");
-    }
-    if !has(SKIPPED_RETRIED_KEY) {
-        why.push(
-            "Bringing back files the 1.x import skipped has not finished; it runs again at each \
-             start and needs your library folders in the settings.",
-        );
-    }
-    (!why.is_empty()).then(|| why.join(" "))
-}
-
 async fn view(admin: &Admin, measure: bool) -> Result<LeftoversView, Fail> {
     let config = admin.queue.db().config().await?;
     let has = |key: &str| config.iter().any(|(k, _)| k == key);
@@ -429,7 +412,6 @@ async fn view(admin: &Admin, measure: bool) -> Result<LeftoversView, Fail> {
                 .await
                 .unwrap_or(LeftoverSource::Unknown),
         ),
-        in_use: in_use(has),
         present,
         dismissed: has(DISMISSED_KEY),
         scan,
@@ -659,16 +641,6 @@ mod tests {
         assert!(scan.gone);
         assert_eq!(scan.bytes, 0);
         fs::remove_dir_all(dir).unwrap();
-    }
-
-    #[test]
-    fn pending_passes_say_why() {
-        assert!(in_use(|_| true).is_none());
-        let why = in_use(|k| k != SKIPPED_RETRIED_KEY).unwrap();
-        assert!(why.contains("skipped"));
-        assert!(!why.contains("downloads"));
-        let why = in_use(|_| false).unwrap();
-        assert!(why.contains("downloads") && why.contains("skipped"));
     }
 
     #[test]

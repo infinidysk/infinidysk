@@ -49,8 +49,8 @@ const HOLD_PERCENT: u64 = 90;
 /// A remove dead links run that finds more than this share of the links dead waits for
 /// review.
 const DEAD_HOLD_PERCENT: u64 = 5;
-const SKIPPED_PENDING: &str = "Files the C# import skipped are not brought back yet; that runs on \
-                               the next start once the library folders are readable.";
+const DEAD_LINKS_REVIEW: &str = "Some may point at files the import from 1.x skipped, so nothing \
+                                 is removed until you review the list.";
 const PAGE_MAX: usize = 1000;
 const NO_LIBRARY: &str = "Set your library folders under Imports first.";
 const MB: u64 = 1_000_000;
@@ -64,6 +64,11 @@ const PAUSE_WAIT: Duration = Duration::from_mins(2);
 
 /// Config key set once remove dead links was scheduled; turning it off afterwards sticks.
 const DEAD_LINKS_SCHEDULED_KEY: &str = "maintenance.dead_links_scheduled";
+/// Config key set while remove dead links holds every dead link it finds for review.
+/// Migration 0015 sets it on installs whose import from 1.x never finished bringing back
+/// the files it skipped: library links to those files look dead, and removing them would
+/// delete the Arr's records and search for the media again.
+const DEAD_LINKS_REVIEW_KEY: &str = "maintenance.dead_links_review";
 
 /// Schedules remove dead links once on installs that saved their own job list before
 /// it existed; new installs have it by default.
@@ -238,6 +243,7 @@ pub struct MaintenanceReport {
     at_ms: i64,
     finished_ms: i64,
     outcome: RunOutcome,
+    /// Why the run stopped, or why a held run waits for review.
     reason: Option<String>,
     /// Problems a real run would stop on.
     warnings: Vec<String>,
@@ -741,9 +747,13 @@ impl Maintenance {
             return Err(Stop::Reason(NO_LIBRARY.to_owned()));
         }
         self.library_settled().await?;
-        if crate::upgrade::skipped_pending(&self.parts.db).await? {
-            return Err(Stop::Reason(SKIPPED_PENDING.to_owned()));
-        }
+        let review = self
+            .parts
+            .db
+            .config()
+            .await?
+            .iter()
+            .any(|(k, _)| k == DEAD_LINKS_REVIEW_KEY);
 
         live.step("Reading library folders", None);
         let links = self
@@ -764,7 +774,11 @@ impl Maintenance {
             .collect();
         report.unlinked = dead.len() as u64;
         if dead.is_empty() {
-            return Ok(());
+            return if run.dry_run {
+                Ok(())
+            } else {
+                self.end_review(review).await
+            };
         }
 
         live.step("Reading the Arr libraries", None);
@@ -800,6 +814,10 @@ impl Maintenance {
                     .collect(),
             })
             .collect();
+        if run.only.is_none() && review {
+            report.reason = Some(DEAD_LINKS_REVIEW.to_owned());
+            return Err(Stop::Held);
+        }
         if run.only.is_none() && report.unlinked * 100 > report.checked * DEAD_HOLD_PERCENT {
             return Err(Stop::Held);
         }
@@ -882,6 +900,19 @@ impl Maintenance {
                     ),
                 }
             }
+        }
+        self.end_review(review).await
+    }
+
+    /// Lets remove dead links act on its own again after a run the admin reviewed, or
+    /// one that found nothing dead. `review` is whether [`DEAD_LINKS_REVIEW_KEY`] was set.
+    async fn end_review(&self, review: bool) -> Result<(), Stop> {
+        if review {
+            self.parts
+                .db
+                .write_config(&[], &[DEAD_LINKS_REVIEW_KEY])
+                .await?;
+            info!("dead library links no longer wait for review");
         }
         Ok(())
     }
@@ -1272,7 +1303,7 @@ impl Pointers {
 
 /// Walks the library folders and the STRM folder for pointers. Stops on any read
 /// error, an empty or missing library folder, or one inside the mount.
-pub fn read_folders(
+fn read_folders(
     roots: &[PathBuf],
     strm_dir: &Path,
     mounts: &[PathBuf],
