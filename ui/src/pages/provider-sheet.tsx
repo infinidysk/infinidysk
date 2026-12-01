@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, Info, Loader2, PlugZap } from "lucide-react";
+import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { MASK, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -121,8 +121,8 @@ export function ProviderSheet({
       error={error}
       notice={
         draft && superseded === loginOf(draft) && !showBlocked ? (
-          <Alert>
-            <Info />
+          <Alert variant="destructive">
+            <CircleAlert />
             <AlertDescription>
               Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the
               current settings.
