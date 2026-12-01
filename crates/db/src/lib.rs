@@ -2139,7 +2139,9 @@ impl Db {
 
     /// Records that a cleanup run at `at` saw `seen` unlinked, and forgets the record of
     /// every file not in `unlinked` (linked again, or back in history). A record last
-    /// seen before `stale_before` starts over at `at`. One transaction.
+    /// seen before `stale_before` starts over at `at`; one of a file in `unlinked` but not
+    /// in `seen` is forgotten, so that file starts over when a run next sees it. One
+    /// transaction.
     pub async fn note_unlinked(
         &self,
         unlinked: &[ItemId],
@@ -2156,6 +2158,14 @@ impl Db {
             for id in recorded.into_iter().filter(|id| !unlinked.contains(id)) {
                 sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1")
                     .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let seen_ids: std::collections::HashSet<Uuid> = seen.iter().map(|id| id.0).collect();
+            for id in unlinked.iter().filter(|id| !seen_ids.contains(id)) {
+                sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1 AND last_seen_at < $2")
+                    .bind(id)
+                    .bind(stale_before)
                     .execute(&mut *tx)
                     .await?;
             }

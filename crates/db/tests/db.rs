@@ -1332,6 +1332,23 @@ async fn unlinked(db: &Db) {
         [(loose_file.id, 300, 300)],
         "a record last seen too long ago starts over"
     );
+    db.note_unlinked(&both, &[], 400, 250).await.expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 300, 300)],
+        "an unlinked file the run did not see keeps a fresh record"
+    );
+    db.note_unlinked(&both, &[], 400, i64::MAX)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [],
+        "an unlinked file the run did not see loses a stale record"
+    );
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 300, 0)
+        .await
+        .expect("note");
     db.note_unlinked(&both, &both, before, 0)
         .await
         .expect("note");
