@@ -645,6 +645,8 @@ impl Health {
         };
         let probe = self.db.media_probe(item.id).await?;
         let mut pending = Recheck::None;
+        // A passing result, reported to the files this one replaced once it is saved.
+        let mut passed = None;
         let now = now_ms();
         let mut next = HealthStatus {
             last_check: Some(now),
@@ -777,7 +779,7 @@ impl Health {
                     }
                 }
                 self.record(item, result, Repair::None, &message).await?;
-                report_replacement(&self.db, item, result).await?;
+                passed = Some(result);
                 if settings.media_probe
                     && self.analyzer.is_some()
                     && media::is_analyzable(&item.name)
@@ -790,6 +792,11 @@ impl Health {
         self.db
             .set_health_recheck(item.id, &next, status.recheck, pending)
             .await?;
+        // After the save: a successor linked before it is reported here, one linked after
+        // it reads the saved state in `replacement_imported`.
+        if let Some(result) = passed {
+            report_replacement(&self.db, item, result).await?;
+        }
         Ok(())
     }
 
