@@ -1134,7 +1134,7 @@ export function Explorer() {
           key={removing}
           id={removing}
           open
-          onOpenChange={(open) => !open && setRemoving(undefined)}
+          onOpenChange={(open) => !open && setRemoving((current) => (current === removing ? undefined : current))}
           onRemoved={removed}
         />
       )}
