@@ -837,8 +837,11 @@ export function Explorer() {
   };
   // A removal can take the open details item with it; close them when it was at or under the removed path.
   const removed = (path: string) => {
-    const open = selected && client.getQueryData<Schemas["FileDetails"]>(["file", selected])?.entry.path;
-    if (open && (open === path || open.startsWith(`${path}/`))) setSelected(undefined);
+    // Read the current selection, not the one from the render where the removal started.
+    setSelected((current) => {
+      const open = current && client.getQueryData<Schemas["FileDetails"]>(["file", current])?.entry.path;
+      return open && (open === path || open.startsWith(`${path}/`)) ? undefined : current;
+    });
     void client.invalidateQueries({ queryKey: ["files"] });
     void client.invalidateQueries({ queryKey: ["file"] });
   };
