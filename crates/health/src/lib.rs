@@ -1235,8 +1235,32 @@ impl Health {
         }
         let now = now_ms();
         let (kind, ids) = owner.searches();
+        // Deleting is destructive: it continues the attempt that hid the file, or, when the
+        // Arr had queued that replacement by itself, needs a slot of its own (§7.4).
+        let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
+        let (attempt, new) = match self
+            .db
+            .charged_replacement(item.id, arr.id, requested)
+            .await?
+        {
+            Some(attempt) => (attempt, false),
+            None => match self
+                .db
+                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+                .await?
+            {
+                Admission::Allowed { attempt, new } => (attempt, new),
+                Admission::Capped { .. } => {
+                    tracing::info!(path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
+                    return Ok(false);
+                }
+            },
+        };
         if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; searching again waits");
+            if new {
+                self.db.discard_replacement(attempt).await?;
+            }
             return Ok(false);
         }
         let asked = arr::search_again(&self.http, arr, owner);
@@ -1258,7 +1282,9 @@ impl Health {
             hidden_until: Some(now + HIDDEN_WAIT_MS),
             ..status
         };
-        self.db.set_health(item.id, &next, Recheck::None).await?;
+        self.db
+            .set_health_replaced(item.id, &next, Recheck::None, attempt, now)
+            .await?;
         Ok(true)
     }
 
@@ -1507,15 +1533,22 @@ pub async fn replacement_imported(
     ids: &[i64],
     successor: ItemId,
 ) -> Result<(), Error> {
+    // ponytail: an album or book has several files and repairs are counted per album or
+    // book, so its id cannot tell which file replaced which; their outcome stays unknown.
+    // Linking them needs the replaced file's track or part recorded with the attempt.
+    if matches!(kind, "album" | "book") {
+        return Ok(());
+    }
     db.link_replacement(instance, kind, ids, successor, now_ms())
         .await?;
     let Some((item, status)) = db.health(successor).await? else {
         return Ok(());
     };
+    // Only a passing check is evidence here. A file repairing or hidden may be there by
+    // the user's request; confirmed damage is reported by the check that confirms it.
     let result = match status.state {
         HealthState::Healthy => HealthResult::Healthy,
         HealthState::Degraded => HealthResult::Degraded,
-        HealthState::Repairing | HealthState::Hidden => HealthResult::Missing,
         _ => return Ok(()),
     };
     report_replacement(db, &item, result).await

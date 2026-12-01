@@ -171,6 +171,25 @@ impl Db {
         Ok(())
     }
 
+    /// The attempt through Arr `instance` that asked for `item`'s replacement at or after
+    /// `since` (Unix ms), if one did.
+    pub async fn charged_replacement(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+        since: i64,
+    ) -> Result<Option<Uuid>, Error> {
+        let sql = "SELECT id FROM replacement_attempts \
+                   WHERE item_id = $1 AND instance_id = $2 AND requested_at >= $3 \
+                   ORDER BY requested_at DESC LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(item.0)
+            .bind(instance)
+            .bind(since)
+            .fetch_optional(pool)
+            .await?))
+    }
+
     /// Drops unfinished `attempt`, which asked the Arr for nothing.
     pub async fn discard_replacement(&self, attempt: Uuid) -> Result<(), Error> {
         let sql = "DELETE FROM replacement_attempts WHERE id = $1 AND requested_at IS NULL";

@@ -1392,15 +1392,22 @@ async fn resumed_repair(grabbed: bool) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_is_searched_again_when_its_replacement_fails() {
-    failed_replacement(false).await;
+    failed_replacement(false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_waits_while_another_replacement_is_queued() {
-    failed_replacement(true).await;
+    failed_replacement(true, false).await;
 }
 
-async fn failed_replacement(queued: bool) {
+/// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
+/// after other repairs filled the limit, the file is not deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
+    failed_replacement(false, true).await;
+}
+
+async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
     async fn arr(
         State((log, phase, queued, grabbed_at)): State<(Log, Arc<AtomicU8>, bool, String)>,
@@ -1505,6 +1512,20 @@ async fn failed_replacement(queued: bool) {
     assert_eq!(status.hidden_until, hidden.hidden_until);
     assert_eq!((count(&delete), count(&search)), (0, 0));
 
+    if uncharged_at_limit {
+        db.prune_replacements(i64::MAX).await.unwrap();
+        let now = infinidysk_db::now_ms();
+        for _ in 0..3 {
+            let admission = db
+                .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
+                .await
+                .unwrap();
+            let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
+                panic!("capped too early");
+            };
+            db.requested_replacement(attempt, now).await.unwrap();
+        }
+    }
     phase.store(2, Ordering::Relaxed);
     let status = reconcile().await;
     let calls = log.0.lock().unwrap().clone();
@@ -1514,7 +1535,7 @@ async fn failed_replacement(queued: bool) {
         (HealthState::Hidden, 1),
         "the same attempt"
     );
-    if queued {
+    if queued || uncharged_at_limit {
         assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
         assert_eq!(status.hidden_until, hidden.hidden_until);
         return;
@@ -1783,14 +1804,27 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     assert!(health.step().await.unwrap());
     assert_eq!(state(db.clone()).await, HealthState::Hidden);
     log.1.store(false, Ordering::Relaxed);
-    infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), "episode", &[5], successor.id)
-        .await
-        .unwrap();
+    let imported = |kind| {
+        infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), kind, &[5], successor.id)
+    };
+    imported("album").await.unwrap();
+    assert!(
+        !db.replacement_linked(broken.id).await.unwrap(),
+        "an album id cannot tell which track replaced which"
+    );
+    // A successor repairing by the user's request has proved nothing yet.
+    let (_, unchecked) = db.health(successor.id).await.unwrap().unwrap();
+    assert!(health.request_repair(successor.id).await.unwrap());
+    imported("episode").await.unwrap();
+    assert!(db.replacement_linked(broken.id).await.unwrap());
     assert_eq!(
         latest(db.clone()).await.repair,
         Repair::ReplacementRequested,
-        "unchecked; nothing to report yet"
+        "nothing to report yet"
     );
+    db.set_health(successor.id, &unchecked, Recheck::None)
+        .await
+        .unwrap();
     assert!(health.step().await.unwrap());
     let check = latest(db.clone()).await;
     assert_eq!(
