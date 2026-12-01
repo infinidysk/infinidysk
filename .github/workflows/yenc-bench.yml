@@ -5,6 +5,8 @@ name: yEnc benchmark image
 on:
   push:
     branches: [yenc-bench]
+    paths-ignore:
+      - .github/workflows/yenc-ab.yml
   workflow_dispatch:
 
 permissions:

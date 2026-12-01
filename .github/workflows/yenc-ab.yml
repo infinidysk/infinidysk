@@ -1,0 +1,43 @@
+# Times AVX2 kernel variants against each other on hosted runners, in turn, so that no
+# volunteer has to. It lives on the `yenc-bench` branch only and uses a published
+# benchmark image. Each job is one virtual machine; the runners have different AMD CPUs,
+# and every job prints its own.
+name: yEnc kernel comparison
+
+on:
+  push:
+    branches: [yenc-bench]
+    paths:
+      - .github/workflows/yenc-ab.yml
+
+permissions:
+  contents: read
+
+env:
+  IMAGE: ghcr.io/infinidysk/yenc-bench:52e90d9b
+  KERNELS: avx2 avx2-sparse avx2-ahead-sparse avx2-ahead-split avx2-reload-sparse avx2-reload-split
+  ROUNDS: 5
+
+jobs:
+  compare:
+    strategy:
+      fail-fast: false
+      matrix:
+        machine: [1, 2, 3, 4, 5, 6]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - name: Time the kernels in turn
+        run: |
+          docker pull -q "$IMAGE"
+          grep -m1 'model name' /proc/cpuinfo
+          grep -m3 -E '^(cpu family|model|stepping)[[:space:]]*:' /proc/cpuinfo | tr '\n' ' '; echo
+          docker run --rm --entrypoint paired "$IMAGE" --store-bypass
+          for round in $(seq "$ROUNDS"); do
+            for kernel in $KERNELS; do
+              echo "== $kernel round $round"
+              # Exit code 3 is a row below its floor: a result, not a failure of this job.
+              docker run --rm --cpuset-cpus 1 -e YENC_DECODE_ONLY=1 -e YENC_KERNEL="$kernel" \
+                -e RAPIDYENC_DECODE_ISA=403 --entrypoint paired "$IMAGE" | grep -E '^\| ' || true
+            done
+          done
