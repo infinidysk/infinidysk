@@ -192,8 +192,8 @@ impl Attempt<'_> {
     pub(crate) fn succeeded(mut self) {
         let mut table = self.throttle.table();
         table.land(self.client);
-        table.clients.remove(&self.client);
         self.active = false;
+        table.clients.remove(&self.client);
     }
 
     /// The password was wrong. Returns how long the client is now blocked, if it is.
