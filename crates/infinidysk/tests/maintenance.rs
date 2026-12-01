@@ -278,8 +278,14 @@ async fn removes_only_files_no_library_link_points_to() {
     );
     assert!(exists(&old[6]).await && exists(&gone[0]).await);
 
-    // A run 20 hours after the first sighting removes them.
+    // A run 20 hours after the first sighting removes them; a dry run first says so.
     age(&[&old[6], &gone[0]]).await;
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": true })).await;
+    assert_eq!(
+        (report["unlinked"].as_u64(), report["deferred"].as_u64()),
+        (Some(2), Some(0)),
+        "both are due"
+    );
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
     assert_eq!(
@@ -346,6 +352,7 @@ async fn removes_only_files_no_library_link_points_to() {
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "held", "{report}");
     assert_eq!(report["newly_unlinked"], 5);
+    assert_eq!(report["deferred"], 5, "none of them was seen before");
     assert!(
         report["reason"]
             .as_str()
