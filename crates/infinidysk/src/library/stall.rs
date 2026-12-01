@@ -1,0 +1,385 @@
+//! A library folder whose filesystem never answers, as a hung rclone or network mount
+//! does, held open by a test seam instead of a real mount.
+
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::time::Duration;
+
+use axum::Router;
+use axum::body::Body;
+use axum::http::{Request, StatusCode, header};
+use http_body_util::BodyExt as _;
+use infinidysk_core::ItemId;
+use infinidysk_db::{Conversion, Db};
+use infinidysk_nntp::Client;
+use infinidysk_queue::Queue;
+use infinidysk_stream::Budget;
+use infinidysk_vfs::Vfs;
+use infinidysk_webdav::WebDav;
+use tokio::sync::{Notify, RwLock};
+use tower::ServiceExt as _;
+
+use super::gate::Gates;
+use super::{ConversionState, Fault, INTENT, Library, Next, Parts, Run, folders};
+use crate::arr::Discovery;
+use crate::config::{ConfigStore, LibraryDir};
+use crate::sab::Sab;
+
+/// Paths whose filesystem calls hang until released.
+static STALLS: Mutex<Vec<(PathBuf, Arc<Stall>)>> = Mutex::new(Vec::new());
+
+#[derive(Default)]
+pub(super) struct Stall {
+    entered: Notify,
+    released: Mutex<bool>,
+    wake: Condvar,
+}
+
+/// Held by the test; dropping it lets the hung calls return.
+pub(super) struct Hung {
+    path: PathBuf,
+    stall: Arc<Stall>,
+}
+
+impl Hung {
+    pub(super) fn new(path: &Path) -> Self {
+        let stall = Arc::new(Stall::default());
+        STALLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((path.to_owned(), Arc::clone(&stall)));
+        Self {
+            path: path.to_owned(),
+            stall,
+        }
+    }
+
+    /// Returns once a filesystem call is hung on the path.
+    pub(super) async fn entered(&self) {
+        self.stall.entered.notified().await;
+    }
+}
+
+impl Drop for Hung {
+    fn drop(&mut self) {
+        STALLS
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(p, _)| *p != self.path);
+        *self
+            .stall
+            .released
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = true;
+        self.stall.wake.notify_all();
+    }
+}
+
+/// The seam: a filesystem call on a hung `path` blocks here until the test lets go.
+pub(super) fn stall_point(path: &Path) {
+    let stall = STALLS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(p, _)| path.starts_with(p))
+        .map(|(_, s)| Arc::clone(s));
+    let Some(stall) = stall else {
+        return;
+    };
+    stall.entered.notify_one();
+    let mut released = stall
+        .released
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    while !*released {
+        released = stall
+            .wake
+            .wait(released)
+            .unwrap_or_else(PoisonError::into_inner);
+    }
+    drop(released);
+}
+
+const NZB: &str = r#"<?xml version="1.0"?><nzb><file poster="p" date="0" subject="a.mkv"><groups><group>a.b</group></groups><segments><segment bytes="100" number="1">a@b</segment></segments></file></nzb>"#;
+
+struct Fixture {
+    root: PathBuf,
+    mount: PathBuf,
+    db: Db,
+    library: Arc<Library>,
+    sab: Router,
+    /// Library folders `tv` and `movies`.
+    tv: PathBuf,
+    movies: PathBuf,
+}
+
+impl Fixture {
+    async fn new() -> Self {
+        let root = std::env::temp_dir().join(format!("infinidysk-stall-{}", ItemId::new()));
+        let mount = root.join("mnt");
+        let (tv, movies) = (root.join("tv"), root.join("movies"));
+        for dir in [mount.join(".ids"), tv.clone(), movies.clone()] {
+            std::fs::create_dir_all(dir).unwrap();
+        }
+        let db = Db::connect(&format!("sqlite:{}", root.join("db.sqlite").display()))
+            .await
+            .unwrap();
+        let mount_dir = mount.display().to_string();
+        let env = [
+            ("INFINIDYSK__SAB__API_KEY".to_owned(), "key".to_owned()),
+            ("INFINIDYSK__MOUNT__DIR".to_owned(), mount_dir.clone()),
+        ];
+        let mut config = ConfigStore::load(db.clone(), env).await.unwrap();
+        let mut settings = config.settings().clone();
+        settings.imports.library_dirs = [&tv, &movies]
+            .into_iter()
+            .map(|p| LibraryDir {
+                path: p.display().to_string(),
+                arr_path: String::new(),
+            })
+            .collect();
+        settings.imports.strm_dir = root.join("strm").display().to_string();
+        config.save(settings.clone()).await.unwrap();
+        let config = Arc::new(RwLock::new(config));
+        let client = Arc::new(Client::new([]));
+        let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
+        let vfs = Arc::new(Vfs::new(
+            db.clone(),
+            client,
+            Budget::new(1 << 20),
+            1 << 20,
+            &mount_dir,
+        ));
+        let handoff = Arc::new(crate::handoff::Writer::new(
+            Arc::clone(&vfs),
+            (0, 0),
+            &settings,
+        ));
+        let dav = Arc::new(WebDav {
+            vfs: Arc::clone(&vfs),
+            queue: Arc::clone(&queue),
+            access: std::sync::RwLock::new(crate::app::access(&settings)),
+        });
+        let sab = Sab::new(Arc::clone(&queue), Arc::clone(&config)).unwrap();
+        let discovery =
+            Arc::new(Discovery::new(Arc::clone(&config), Arc::clone(&sab.probes), queue).unwrap());
+        let mut library = Library::load(Parts {
+            db: db.clone(),
+            vfs,
+            handoff,
+            dav,
+            config,
+            discovery,
+            mount_dir,
+            busy: Box::new(|| false),
+        })
+        .await;
+        library.gates = Gates::new(STALL);
+        let library = Arc::new(library);
+        Self {
+            root,
+            mount,
+            db,
+            library,
+            sab: crate::sab::router(Arc::new(sab)),
+            tv,
+            movies,
+        }
+    }
+
+    /// What an Arr does to grab a release: `mode=addfile`.
+    async fn add(&self) -> StatusCode {
+        let multipart = format!(
+            "--b\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"job.nzb\"\r\n\r\n{NZB}\r\n--b--\r\n"
+        );
+        let req = Request::post("/api?mode=addfile&cat=tv&apikey=key&output=json")
+            .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+            .body(Body::from(multipart))
+            .unwrap();
+        let res = self.sab.clone().oneshot(req).await.unwrap();
+        let code = res.status();
+        let _ = res.into_body().collect().await;
+        code
+    }
+}
+
+impl Fixture {
+    /// A link at `path` to an item, in the mount's `.ids` form.
+    fn link(&self, path: &Path) -> ItemId {
+        let id = ItemId::new();
+        let target = format!("{}/{}", self.mount.display(), id.ids_path());
+        std::os::unix::fs::symlink(target, path).unwrap();
+        id
+    }
+
+    fn job(&self) -> (ConversionState, Option<String>, u64) {
+        let job = self.library.lock();
+        (job.state, job.reason.clone(), job.progress.dangling)
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+/// Long enough for anything that is not stuck.
+const LIMIT: Duration = Duration::from_secs(10);
+/// How long the fixture's library waits on a folder that does not move on.
+const STALL: Duration = Duration::from_millis(300);
+
+/// A conversion walking a hung library folder, a repair publication pausing writes, and
+/// an Arr adding a download: the pause and the download both go through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_library_folder_does_not_stop_downloads_being_added() {
+    let f = Fixture::new().await;
+    let hung = Hung::new(&f.tv);
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let task = tokio::spawn(Arc::clone(&f.library).run());
+    tokio::time::timeout(LIMIT, hung.entered())
+        .await
+        .expect("the conversion never walked the library folder");
+
+    // Queue the pause as a repair publication does, then add a download behind it.
+    let mut pause = Box::pin(f.db.pause_writes());
+    let queued = tokio::time::timeout(Duration::ZERO, &mut pause).await;
+    let publication = async move {
+        drop(match queued {
+            Ok(paused) => paused,
+            Err(_) => pause.await,
+        });
+    };
+    let (published, added) = tokio::join!(
+        tokio::time::timeout(LIMIT, publication),
+        tokio::time::timeout(LIMIT, f.add()),
+    );
+    task.abort();
+    drop(hung);
+    assert_eq!(
+        (published.is_ok(), added.ok()),
+        (true, Some(StatusCode::OK)),
+        "the write pause and adding a download waited for a hung library folder"
+    );
+}
+
+/// One library folder hangs during a conversion run: the other is converted, the run
+/// waits instead of finishing, and finishes once the folder answers again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_library_folder_does_not_hold_up_the_others() {
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("gone.mkv"));
+    let hung = Hung::new(&f.tv);
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    let (state, reason, dangling) = f.job();
+    assert_eq!(state, ConversionState::Waiting);
+    assert!(
+        reason.as_deref().is_some_and(|r| r.contains("tv")),
+        "{reason:?}"
+    );
+    assert_eq!(dangling, 1, "the folder that answers was converted");
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_some());
+
+    drop(hung);
+    f.library.gates.settled(&f.tv).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.job().0, ConversionState::Idle);
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+}
+
+/// A pointer's new form is written after the converter gave up on its folder: the journal
+/// keeps the move, and the next run finds the written target and finishes it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_lands_late_is_finished_from_the_journal() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    let hung = Hung::new(&f.movies);
+    let stepped = f
+        .library
+        .steps(c, Vec::new(), false, &folders(&settings))
+        .await;
+    assert!(matches!(stepped, Err(Fault::Stalled(_))));
+    let journal = f.db.conversions().await.unwrap();
+    assert_eq!(
+        journal.iter().map(|c| c.state).collect::<Vec<_>>(),
+        [INTENT],
+        "the journal keeps a move whose write may still land"
+    );
+
+    drop(hung);
+    f.library.gates.settled(&f.movies).await;
+    assert!(
+        target.exists(),
+        "the write landed after the converter gave up"
+    );
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the move finished");
+    assert_eq!(waiting, None);
+    assert!(
+        std::fs::symlink_metadata(&source).is_err(),
+        "the old form is gone"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "http://x/view/a.mkv?downloadKey=k"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+/// Remove dead links reads the library through `pointers`: a hung folder is an error,
+/// never an empty folder, and a second look is turned away without another worker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_hung_library_folder_never_reads_as_empty() {
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("gone.mkv"));
+    let settings = f.library.settings().await;
+    let hung = Hung::new(&f.movies);
+    for _ in 0..2 {
+        let read = f.library.pointers(&settings).await;
+        assert!(
+            read.as_ref().is_err_and(|e| e.contains("movies")),
+            "{:?}",
+            read.map(|p| p.len())
+        );
+    }
+    drop(hung);
+    f.library.gates.settled(&f.movies).await;
+    assert_eq!(f.library.pointers(&settings).await.unwrap().len(), 1);
+}

@@ -1,0 +1,386 @@
+//! One gate per folder the library task touches (each library folder, the completed STRM
+//! directory, each mount folder), so a mount that stops answering stalls only the calls
+//! on its own folder. A blocking call runs on a worker that holds its folder's gate until
+//! the call returns, however long that takes. A caller waits while the call makes
+//! progress and gives up once it stops; later callers on that folder are turned away at
+//! once, without starting another worker, until the hung call returns.
+
+use std::collections::HashMap;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
+
+use tokio::sync::{OwnedMutexGuard, oneshot};
+use tracing::{info, warn};
+
+/// How long a call may go without progress before its caller gives up.
+pub(super) const STALL: Duration = Duration::from_mins(2);
+
+/// Why a gated call has no result.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Gated {
+    /// The call failed; the folder answered.
+    Failed(String),
+    /// The folder did not answer, or an earlier call on it still has not returned. What
+    /// the call does may still happen; nothing about the folder is known.
+    Stalled(String),
+}
+
+impl std::fmt::Display for Gated {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Failed(reason) | Self::Stalled(reason) => f.write_str(reason),
+        }
+    }
+}
+
+pub(super) struct Gates {
+    gates: Mutex<HashMap<PathBuf, Arc<Gate>>>,
+    stall: Duration,
+}
+
+#[derive(Default)]
+struct Gate {
+    /// Held by the worker of the call in flight until the call returns.
+    busy: Arc<tokio::sync::Mutex<()>>,
+    /// Moved on by the call in flight as it reads entries.
+    progress: AtomicUsize,
+    /// A caller gave up on the call in flight; cleared once it returns.
+    stalled: AtomicBool,
+}
+
+impl Gates {
+    pub(super) fn new(stall: Duration) -> Self {
+        Self {
+            gates: Mutex::default(),
+            stall,
+        }
+    }
+
+    fn gate(&self, folder: &Path) -> Arc<Gate> {
+        let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        Arc::clone(gates.entry(folder.to_owned()).or_default())
+    }
+
+    /// Runs `work` on a blocking worker under the gate of `folder`. `work` moves the
+    /// progress counter it gets on for each entry it reads.
+    pub(super) async fn run<T: Send + 'static>(
+        &self,
+        folder: &Path,
+        work: impl FnOnce(&AtomicUsize) -> io::Result<T> + Send + 'static,
+    ) -> Result<T, Gated> {
+        let gate = self.gate(folder);
+        let stalled = || {
+            Gated::Stalled(format!(
+                "the folder {} did not answer within {} s",
+                folder.display(),
+                self.stall.as_secs()
+            ))
+        };
+        if gate.stalled.load(Ordering::SeqCst) {
+            return Err(stalled());
+        }
+        // An earlier call still runs: wait while it moves on.
+        let lock = Arc::clone(&gate.busy).lock_owned();
+        tokio::pin!(lock);
+        let mut seen = gate.progress.load(Ordering::SeqCst);
+        let answered = loop {
+            tokio::select! {
+                held = &mut lock => break Answered {
+                    gate: Arc::clone(&gate),
+                    folder: folder.to_owned(),
+                    late: false,
+                    _held: held,
+                },
+                () = tokio::time::sleep(self.stall) => {
+                    let now = gate.progress.load(Ordering::SeqCst);
+                    if now == seen || gate.stalled.load(Ordering::SeqCst) {
+                        return Err(stalled());
+                    }
+                    seen = now;
+                }
+            }
+        };
+        let (tx, mut rx) = oneshot::channel();
+        tokio::task::spawn_blocking(move || {
+            #[cfg(test)]
+            super::stall::stall_point(&answered.folder);
+            let result = work(&answered.gate.progress);
+            // A caller that gave up has closed `rx`.
+            answered.returned(tx.send(result).is_err());
+        });
+        let mut seen = gate.progress.load(Ordering::SeqCst);
+        loop {
+            match tokio::time::timeout(self.stall, &mut rx).await {
+                Ok(Ok(result)) => return result.map_err(|e| Gated::Failed(e.to_string())),
+                Ok(Err(_)) => return Err(Gated::Failed("the filesystem call crashed".to_owned())),
+                Err(_) => {
+                    let now = gate.progress.load(Ordering::SeqCst);
+                    if now == seen {
+                        break;
+                    }
+                    seen = now;
+                }
+            }
+        }
+        // Set before closing, so a worker that cannot hand its result over clears it.
+        gate.stalled.store(true, Ordering::SeqCst);
+        rx.close();
+        if let Ok(result) = rx.try_recv() {
+            gate.stalled.store(false, Ordering::SeqCst);
+            return result.map_err(|e| Gated::Failed(e.to_string()));
+        }
+        warn!(
+            folder = %folder.display(),
+            reason = "no answer from the filesystem",
+            "a library folder stopped answering; its library work waits until it answers again"
+        );
+        Err(stalled())
+    }
+
+    /// Waits until no call runs on `folder`.
+    #[cfg(test)]
+    pub(super) async fn settled(&self, folder: &Path) {
+        drop(self.gate(folder).busy.lock().await);
+    }
+}
+
+/// Owned by the worker of a call: once the call returns or panics, the folder answers
+/// again, then the gate opens.
+struct Answered {
+    gate: Arc<Gate>,
+    folder: PathBuf,
+    /// The caller gave up before the call returned.
+    late: bool,
+    _held: OwnedMutexGuard<()>,
+}
+
+impl Answered {
+    fn returned(mut self, late: bool) {
+        self.late = late;
+    }
+}
+
+impl Drop for Answered {
+    fn drop(&mut self) {
+        if self.gate.stalled.swap(false, Ordering::SeqCst) && self.late {
+            info!(
+                folder = %self.folder.display(),
+                "a library folder that had stopped answering answers again"
+            );
+        }
+    }
+}
+
+/// The folder whose gate guards `path`: the deepest of `folders` it lies below, else
+/// `path` itself.
+pub(super) fn folder_of(folders: &[PathBuf], path: &Path) -> PathBuf {
+    folders
+        .iter()
+        .filter(|f| path.starts_with(f))
+        .max_by_key(|f| f.components().count())
+        .map_or_else(|| path.to_owned(), Clone::clone)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use super::*;
+
+    const SHORT: Duration = Duration::from_millis(200);
+
+    /// Blocks until the returned sender sends or drops.
+    fn hang() -> (
+        mpsc::Sender<()>,
+        impl FnOnce(&AtomicUsize) -> io::Result<()> + Send + 'static,
+    ) {
+        let (tx, rx) = mpsc::channel::<()>();
+        (tx, move |_: &AtomicUsize| {
+            let _ = rx.recv();
+            Ok(())
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_walk_that_moves_on_finishes() {
+        let gates = Gates::new(SHORT);
+        let walked = gates
+            .run(Path::new("/lib"), |progress| {
+                for n in 0..10 {
+                    // Each entry takes a while; the whole walk outlasts several stalls.
+                    std::thread::sleep(SHORT / 3);
+                    progress.fetch_add(1, Ordering::SeqCst);
+                    let _ = n;
+                }
+                Ok(10)
+            })
+            .await;
+        assert_eq!(walked, Ok(10));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_second_caller_waits_for_a_slow_walk_that_moves_on() {
+        let gates = Arc::new(Gates::new(SHORT));
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move {
+                gates
+                    .run(Path::new("/lib"), move |progress| {
+                        let _ = started_tx.send(());
+                        for _ in 0..10 {
+                            std::thread::sleep(SHORT / 3);
+                            progress.fetch_add(1, Ordering::SeqCst);
+                        }
+                        Ok("first")
+                    })
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+        let second = gates.run(Path::new("/lib"), |_| Ok("second")).await;
+        assert_eq!(first.await.unwrap(), Ok("first"));
+        assert_eq!(
+            second,
+            Ok("second"),
+            "the second caller gave up on a walk that moved on"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_folder_turns_callers_away_and_others_go_on() {
+        let gates = Gates::new(SHORT);
+        let (release, work) = hang();
+        let hung = gates.run(Path::new("/hung"), work).await;
+        assert!(matches!(hung, Err(Gated::Stalled(_))), "{hung:?}");
+
+        let ran = Arc::new(AtomicBool::new(false));
+        let started = Instant::now();
+        let again = gates
+            .run(Path::new("/hung"), {
+                let ran = Arc::clone(&ran);
+                move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            })
+            .await;
+        assert!(matches!(again, Err(Gated::Stalled(_))), "{again:?}");
+        assert!(
+            started.elapsed() < SHORT,
+            "a stalled folder is turned away at once"
+        );
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "no second worker on a stalled folder"
+        );
+
+        assert_eq!(gates.run(Path::new("/other"), |_| Ok(7)).await, Ok(7));
+
+        drop(release);
+        gates.settled(Path::new("/hung")).await;
+        assert_eq!(gates.run(Path::new("/hung"), |_| Ok(8)).await, Ok(8));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiting_caller_gives_up_when_the_call_ahead_stops_moving() {
+        let gates = Arc::new(Gates::new(SHORT));
+        let (release, work) = hang();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move {
+                gates
+                    .run(Path::new("/lib"), move |progress| {
+                        let _ = started_tx.send(());
+                        work(progress)
+                    })
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+        let second = gates.run(Path::new("/lib"), |_| Ok(())).await;
+        assert!(matches!(second, Err(Gated::Stalled(_))), "{second:?}");
+        assert!(matches!(first.await.unwrap(), Err(Gated::Stalled(_))));
+        drop(release);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_late_write_keeps_its_folder_gated_until_it_lands() {
+        let root = std::env::temp_dir().join(format!(
+            "infinidysk-gate-{}",
+            infinidysk_core::ItemId::new()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("e.strm");
+        let gates = Gates::new(SHORT);
+        let (release, rx) = mpsc::channel::<()>();
+        let written = gates
+            .run(&root, {
+                let file = file.clone();
+                move |_| {
+                    let _ = rx.recv();
+                    std::fs::write(&file, "late")
+                }
+            })
+            .await;
+        assert!(matches!(written, Err(Gated::Stalled(_))), "{written:?}");
+        let looked = gates
+            .run(&root, {
+                let file = file.clone();
+                move |_| Ok(file.exists())
+            })
+            .await;
+        assert!(
+            matches!(looked, Err(Gated::Stalled(_))),
+            "a look while the write may still land is no answer: {looked:?}"
+        );
+        drop(release);
+        gates.settled(&root).await;
+        let looked = gates
+            .run(&root, {
+                let file = file.clone();
+                move |_| std::fs::read_to_string(&file)
+            })
+            .await;
+        assert_eq!(looked.as_deref(), Ok("late"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_call_that_panics_late_opens_its_folder_again() {
+        let gates = Gates::new(SHORT);
+        let (release, rx) = mpsc::channel::<()>();
+        let crashed = gates
+            .run(Path::new("/lib"), move |_| -> io::Result<()> {
+                let _ = rx.recv();
+                panic!("a filesystem call crashed");
+            })
+            .await;
+        assert!(matches!(crashed, Err(Gated::Stalled(_))), "{crashed:?}");
+        drop(release);
+        gates.settled(Path::new("/lib")).await;
+        assert_eq!(gates.run(Path::new("/lib"), |_| Ok(1)).await, Ok(1));
+    }
+
+    #[test]
+    fn a_path_takes_the_gate_of_its_deepest_folder() {
+        let folders = [PathBuf::from("/lib"), PathBuf::from("/lib/strm")];
+        assert_eq!(
+            folder_of(&folders, Path::new("/lib/a/b")),
+            Path::new("/lib")
+        );
+        assert_eq!(
+            folder_of(&folders, Path::new("/lib/strm/a")),
+            Path::new("/lib/strm")
+        );
+        assert_eq!(
+            folder_of(&folders, Path::new("/elsewhere")),
+            Path::new("/elsewhere")
+        );
+    }
+}
