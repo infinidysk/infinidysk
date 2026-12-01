@@ -769,7 +769,9 @@ pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
     Some((uses, LegacyStrmSaver { stop, task }))
 }
 
-/// The task that saves the uses of C#'s earlier STRM key form.
+/// The task that saves the uses of C#'s earlier STRM key form. Dropping it without
+/// [`finish`](Self::finish) (an early return during startup) aborts the task without a
+/// final save, so the task never outlives its owner.
 pub struct LegacyStrmSaver {
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
@@ -779,16 +781,21 @@ impl LegacyStrmSaver {
     /// Saves the uses counted since the last save and stops the task. Call it once no
     /// request can count a use anymore and before the database closes. Gives up after
     /// `within`, so shutdown does not hang on the database.
-    pub async fn finish(self, within: Duration) {
-        let Self { stop, mut task } = self;
-        stop.cancel();
-        if tokio::time::timeout(within, &mut task).await.is_err() {
-            task.abort();
+    pub async fn finish(mut self, within: Duration) {
+        self.stop.cancel();
+        if tokio::time::timeout(within, &mut self.task).await.is_err() {
+            // `Drop` aborts the task.
             tracing::warn!(
                 reason = "the database did not answer in time",
                 "C# STRM key uses since the last save are not saved"
             );
         }
+    }
+}
+
+impl Drop for LegacyStrmSaver {
+    fn drop(&mut self) {
+        self.task.abort();
     }
 }
 
@@ -1899,6 +1906,27 @@ mod tests {
         let state = stored_legacy_strm(db.config().await.unwrap()).unwrap();
         assert_eq!(state.uses, 3);
         assert!(state.last_used_ms.is_some());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_strm_saver_dropped_without_finish_stops_its_task() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let none = serde_json::to_string(&LegacyStrm::default()).unwrap();
+        db.write_config(&[(LEGACY_STRM_KEY, &none)], &[])
+            .await
+            .unwrap();
+        let (uses, saver) = legacy_strm(&db).await.unwrap();
+        assert_eq!(Arc::strong_count(&uses), 2, "the task holds the counter");
+        drop(saver);
+        // The aborted task drops its clone of the counter.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&uses) > 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the task stops when the saver is dropped");
         db.close().await;
     }
 
