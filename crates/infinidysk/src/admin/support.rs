@@ -563,24 +563,15 @@ fn write(
     Ok(zip.finish()?.into_inner())
 }
 
-/// URL query values, URL logins and `Authorization` values.
-static CREDENTIALS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+/// URL query values, URL logins and `Authorization` values; group 2 is the part to mask.
+static CREDENTIALS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
-        (
-            re(
-                r#"(?i)([?&](?:apikey|api_key|access_token|token|pass|password|auth|downloadkey|key)=)[^&\s"'#\[]+"#,
-            ),
-            "${1}[REDACTED]",
+        re(
+            r#"(?i)([?&](?:apikey|api_key|access_token|token|pass|password|auth|downloadkey|key)=)([^&\s"'#\[]+)"#,
         ),
-        (
-            re(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s"'@\[]+@"#),
-            "${1}[REDACTED]@",
-        ),
-        (
-            re(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9._~+/=-]{8,}"),
-            "$1 [REDACTED]",
-        ),
+        re(r#"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s"'@\[]+)@"#),
+        re(r"(?i)\b(basic|bearer)\s+([A-Za-z0-9._~+/=-]{8,})"),
     ]
 });
 
@@ -657,7 +648,8 @@ impl Redactor {
     }
 
     fn redact(&mut self, text: &str) -> String {
-        // Find matches in the original input so masking one cannot expose part of another.
+        // Find every match in the original input so masking one cannot expose part of another.
+        // On the same start a secret sorts first, so it is the one counted.
         let mut spans = Vec::new();
         if let Some(host) = &self.host {
             find_name(text, host, &mut spans);
@@ -666,31 +658,34 @@ impl Redactor {
             let mut offset = 0;
             while let Some(at) = text[offset..].find(secret) {
                 let start = offset + at;
-                spans.push((start, start + secret.len()));
+                spans.push((start, start + secret.len(), Found::Secret));
                 // A later occurrence can overlap the one just found.
                 offset = start + secret.chars().next().map_or(1, char::len_utf8);
+            }
+        }
+        for re in CREDENTIALS.iter() {
+            for c in re.captures_iter(text) {
+                if let Some(value) = c.get(2) {
+                    spans.push((value.start(), value.end(), Found::Credential));
+                }
             }
         }
         spans.sort_unstable();
         let mut masked = String::with_capacity(text.len());
         let mut end = 0;
-        for (start, stop) in spans {
+        for (start, stop, found) in spans {
             if start >= end {
                 masked.push_str(&text[end..start]);
                 masked.push_str(REDACTED);
-                self.secrets_found += 1;
+                match found {
+                    Found::Secret => self.secrets_found += 1,
+                    Found::Credential => self.credentials_found += 1,
+                }
             }
             end = end.max(stop);
         }
         masked.push_str(&text[end..]);
-        let mut text = masked;
-        for (re, with) in CREDENTIALS.iter() {
-            let n = re.find_iter(&text).count();
-            if n > 0 {
-                self.credentials_found += n;
-                text = re.replace_all(&text, *with).into_owned();
-            }
-        }
+        let text = masked;
         let text = IPV4.replace_all(&text, |c: &Captures| match c[2].parse::<Ipv4Addr>() {
             Ok(ip) if c.get(1).is_none() && public_v4(ip) => self.alias(ip.into()),
             _ => c[0].to_owned(),
@@ -708,8 +703,15 @@ impl Redactor {
     }
 }
 
+/// What a masked span was, for the pack's counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    Secret,
+    Credential,
+}
+
 /// Collects whole hostname matches, preserving the original byte offsets.
-fn find_name(text: &str, name: &str, spans: &mut Vec<(usize, usize)>) {
+fn find_name(text: &str, name: &str, spans: &mut Vec<(usize, usize, Found)>) {
     let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
     for (at, _) in text.to_ascii_lowercase().match_indices(name) {
         let end = at + name.len();
@@ -722,7 +724,7 @@ fn find_name(text: &str, name: &str, spans: &mut Vec<(usize, usize)>) {
         if before.is_some_and(|c| joined(c) || c == '.') || continues {
             continue;
         }
-        spans.push((at, end));
+        spans.push((at, end, Found::Secret));
     }
 }
 
@@ -814,6 +816,12 @@ mod tests {
                 "at SoCkS.Example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
             ),
             "at [REDACTED]. not mysocks.example.invalid or socks.example.invalid.net"
+        );
+
+        // A query value that starts with the host or holds a secret is masked whole.
+        assert_eq!(
+            r.redact("url /x?token=socks.example.invalid_rest&apikey=abc-proxy-secret-def&a=1"),
+            "url /x?token=[REDACTED]&apikey=[REDACTED]&a=1"
         );
 
         // A login that is part of the host does not keep the rest of the host visible.
