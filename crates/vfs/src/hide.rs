@@ -4,6 +4,11 @@
 //! A hide of a known job holds until that job's history row goes or a newer job takes
 //! its folder over. One watcher task per tree lifts those hides when history changes and
 //! ends the hides that run out; it stops while nothing is hidden.
+//!
+//! The job is looked up before its hide exists, so its history row may go before the
+//! watcher knows the job. The watcher therefore checks each newly hidden job once after it
+//! subscribed to history changes: a row that went before that check is caught by it, one
+//! that goes later by the change it sends.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
@@ -35,6 +40,8 @@ struct Hide {
 struct State {
     /// By content path.
     hidden: HashMap<String, Hide>,
+    /// Jobs hidden since the watcher last checked them.
+    unchecked: HashSet<JobId>,
     /// Whether a watcher runs; it clears this when it stops.
     watching: bool,
 }
@@ -101,8 +108,10 @@ impl Deleted {
         }
         let until = now + if job.is_some() { HELD } else { IDLE };
         state.hidden.insert(path.to_owned(), Hide { until, job });
+        state.unchecked.extend(job);
         let watch = !std::mem::replace(&mut state.watching, true);
         drop(state);
+        // A running watcher checks the new job; a new one checks it first.
         if !watch {
             self.wake.notify_one();
         }
@@ -132,17 +141,24 @@ impl Deleted {
         let next = state.hidden.values().map(|hide| hide.until).min();
         if next.is_none() {
             state.watching = false;
+            state.unchecked.clear();
         }
         drop(state);
         (shown, next)
     }
 
-    /// The known jobs with hidden entries, with their download directory's path.
-    fn jobs(&self) -> HashMap<JobId, String> {
-        self.state()
+    /// The known jobs with hidden entries to check, with their download directory's
+    /// path: all of them, or only those hidden since the last check.
+    fn jobs(&self, all: bool) -> HashMap<JobId, String> {
+        let mut state = self.state();
+        let unchecked = std::mem::take(&mut state.unchecked);
+        state
             .hidden
             .iter()
-            .filter_map(|(path, hide)| Some((hide.job?, job_dir(path).to_owned())))
+            .filter_map(|(path, hide)| {
+                let job = hide.job?;
+                (all || unchecked.contains(&job)).then(|| (job, job_dir(path).to_owned()))
+            })
             .collect()
     }
 
@@ -169,14 +185,27 @@ pub(crate) fn job_dir(path: &str) -> &str {
 
 /// Announces that `paths` show again, so a listing read while they were hidden is not
 /// kept.
-pub(crate) fn announce(db: &Db, paths: Vec<String>) {
+fn announce(db: &Db, paths: Vec<String>) {
     for path in paths {
         db.listing_changed(|| ListingChange::Link(path));
     }
 }
 
+/// Hides the deleted `path` of `job`, looked up before, and announces it; starts the
+/// watcher when none runs. The watcher checks `job` after this, so a history row that
+/// went since the lookup still lifts the hide.
+pub(crate) fn hide(deleted: &Arc<Deleted>, db: &Db, path: &str, job: Option<JobId>) {
+    let hidden = deleted.hide(path, job, Instant::now());
+    db.listing_changed(|| ListingChange::Link(path.to_owned()));
+    announce(db, hidden.shown);
+    if hidden.watch {
+        watch(deleted, db.clone());
+    }
+}
+
 /// Starts the watcher of `deleted`'s hides; once per [`Hidden::watch`].
-pub(crate) fn watch(deleted: &Arc<Deleted>, db: Db) {
+fn watch(deleted: &Arc<Deleted>, db: Db) {
+    // Subscribed before the task first checks the unchecked jobs.
     let changes = db.subscribe();
     let wake = Arc::clone(&deleted.wake);
     tokio::spawn(run(Arc::downgrade(deleted), db, changes, wake));
@@ -184,7 +213,33 @@ pub(crate) fn watch(deleted: &Arc<Deleted>, db: Db) {
 
 async fn run(deleted: Weak<Deleted>, db: Db, changes: Receiver<Change>, wake: Arc<Notify>) {
     let mut changes = Some(changes);
+    // Each round checks the newly hidden jobs, and every hidden job after history changed.
+    let mut history = false;
     loop {
+        let Some(jobs) = deleted.upgrade().map(|this| this.jobs(history)) else {
+            return;
+        };
+        let mut gone = HashSet::new();
+        for (job, dir) in jobs {
+            match held(&db, job, &dir).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    gone.insert(job);
+                }
+                // The hide runs out after `HELD` at the latest.
+                Err(e) => tracing::warn!(
+                    %job,
+                    reason = %e,
+                    "could not check whether a download's deleted completed links may show again"
+                ),
+            }
+        }
+        if !gone.is_empty() {
+            let Some(this) = deleted.upgrade() else {
+                return;
+            };
+            announce(&db, this.lift(&gone));
+        }
         let Some(next) = deleted.upgrade().and_then(|this| {
             let (shown, next) = this.expire(Instant::now());
             announce(&db, shown);
@@ -192,7 +247,7 @@ async fn run(deleted: Weak<Deleted>, db: Db, changes: Receiver<Change>, wake: Ar
         }) else {
             return;
         };
-        let history = tokio::select! {
+        history = tokio::select! {
             () = wake.notified() => false,
             () = tokio::time::sleep_until(next.into()) => false,
             change = recv(&mut changes) => match change {
@@ -212,30 +267,6 @@ async fn run(deleted: Weak<Deleted>, db: Db, changes: Receiver<Change>, wake: Ar
                     Ok(_) | Err(TryRecvError::Lagged(_)) => {}
                     Err(TryRecvError::Empty | TryRecvError::Closed) => break,
                 }
-            }
-            let Some(jobs) = deleted.upgrade().map(|this| this.jobs()) else {
-                return;
-            };
-            let mut gone = HashSet::new();
-            for (job, dir) in jobs {
-                match held(&db, job, &dir).await {
-                    Ok(true) => {}
-                    Ok(false) => {
-                        gone.insert(job);
-                    }
-                    // The hide runs out after `HELD` at the latest.
-                    Err(e) => tracing::warn!(
-                        %job,
-                        reason = %e,
-                        "could not check whether a download's deleted completed links may show again"
-                    ),
-                }
-            }
-            if !gone.is_empty() {
-                let Some(this) = deleted.upgrade() else {
-                    return;
-                };
-                announce(&db, this.lift(&gone));
             }
         }
     }
@@ -295,12 +326,14 @@ mod tests {
         assert!(deleted.hides(a, at(3600)));
         assert!(deleted.hides(sub, at(3600)));
         assert_eq!(
-            deleted.jobs(),
+            deleted.jobs(false),
             HashMap::from([
                 (job, "/content/tv/job".to_owned()),
                 (other, "/content/tv/other".to_owned()),
             ])
         );
+        assert_eq!(deleted.jobs(false), HashMap::new(), "checked once");
+        assert_eq!(deleted.jobs(true).len(), 2);
 
         // Its history row goes: all of its entries show, others stay.
         let mut shown = deleted.lift(&HashSet::from([job]));
@@ -335,6 +368,61 @@ mod tests {
         let full = deleted.hide("/content/tv/job/new.mkv", job, start);
         assert_eq!(full.shown, ["/content/tv/idle/a.mkv"]);
         assert_eq!(deleted.state().hidden.len(), CAP);
+    }
+
+    /// The history row goes between the job lookup and the hide: the watcher's first
+    /// check lifts the hide although no history change comes after it.
+    #[tokio::test]
+    async fn history_gone_before_the_hide_lifts_it() {
+        use infinidysk_core::{ItemId, ItemKind};
+        use infinidysk_db::{HistoryEntry, Item, JobStatus};
+
+        let file = std::env::temp_dir().join(format!("infinidysk-vfs-{}.sqlite", ItemId::new()));
+        let db = Db::connect(&format!("sqlite:{}", file.display()))
+            .await
+            .unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+        let folder = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+        let entry = HistoryEntry {
+            id: JobId::new(),
+            created_at: 1,
+            file_name: "job.nzb".into(),
+            job_name: "job".into(),
+            category: "tv".into(),
+            status: JobStatus::Completed,
+            total_bytes: 0,
+            download_seconds: 0,
+            fail_message: None,
+            download_dir: Some(folder.id),
+            nzb_blob: None,
+            storage: None,
+        };
+        db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+        db.add_history(&entry, std::slice::from_ref(&folder), &[])
+            .await
+            .unwrap();
+        let path = "/content/tv/job/a.mkv";
+
+        // The order of `Vfs::delete_link`, with the row deleted in between.
+        let job = db.job_at(job_dir(path)).await.unwrap().map(|(id, _)| id);
+        assert_eq!(job, Some(entry.id));
+        db.delete_history(&[entry.id]).await.unwrap();
+        let mut listings = db.subscribe_listings();
+        let deleted = Arc::new(Deleted::default());
+        hide(&deleted, &db, path, job);
+        assert!(deleted.hides(path, Instant::now()));
+
+        let mut changes = Vec::new();
+        while changes.len() < 2 {
+            match tokio::time::timeout(Duration::from_secs(10), listings.recv()).await {
+                Ok(Ok(ListingChange::Link(link))) => changes.push(link),
+                Ok(Ok(_)) => {}
+                other => panic!("no link change: {other:?}"),
+            }
+        }
+        assert_eq!(changes, [path, path], "hidden, then shown again");
+        assert!(!deleted.hides(path, Instant::now()));
     }
 
     #[test]

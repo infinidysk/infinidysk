@@ -22,7 +22,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
-use infinidysk_db::{Db, HealthState, Item, ListingChange, QueueEntry};
+use infinidysk_db::{Db, HealthState, Item, QueueEntry};
 use infinidysk_nntp::Client;
 use infinidysk_stream::{Budget, Cache, Fault, Gaps};
 use uuid::Uuid;
@@ -499,13 +499,7 @@ impl Vfs {
                 None
             }
         };
-        let hidden = self.deleted.hide(&item.path, job, Instant::now());
-        self.db
-            .listing_changed(|| ListingChange::Link(item.path.clone()));
-        hide::announce(&self.db, hidden.shown);
-        if hidden.watch {
-            hide::watch(&self.deleted, self.db.clone());
-        }
+        hide::hide(&self.deleted, &self.db, &item.path, job);
         true
     }
 
