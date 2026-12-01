@@ -103,6 +103,17 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 &crate::x86::VBMI2_AHEAD,
             ),
             (
+                "vbmi2-ahead-split",
+                has!("avx2")
+                    && has!("popcnt")
+                    && has!("bmi1")
+                    && has!("avx512f")
+                    && has!("avx512bw")
+                    && has!("avx512vl")
+                    && has!("avx512vbmi2"),
+                &crate::x86::VBMI2_AHEAD_SPLIT,
+            ),
+            (
                 "avx2-ahead",
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2_AHEAD,
@@ -111,6 +122,36 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 "avx2-reload",
                 has!("avx2") && has!("popcnt") && has!("bmi1"),
                 &crate::x86::AVX2_RELOAD,
+            ),
+            (
+                "avx2-split",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_SPLIT,
+            ),
+            (
+                "avx2-ahead-split",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_AHEAD_SPLIT,
+            ),
+            (
+                "avx2-reload-split",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_RELOAD_SPLIT,
+            ),
+            (
+                "avx2-sparse",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_SPARSE,
+            ),
+            (
+                "avx2-ahead-sparse",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_AHEAD_SPARSE,
+            ),
+            (
+                "avx2-reload-sparse",
+                has!("avx2") && has!("popcnt") && has!("bmi1"),
+                &crate::x86::AVX2_RELOAD_SPARSE,
             ),
             (
                 "avx-ahead",
@@ -161,7 +202,11 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     };
     #[cfg(target_arch = "aarch64")]
     // NEON is part of the aarch64 base architecture.
-    let found = vec![("neon", Supported(&crate::neon::NEON))];
+    let found = vec![
+        ("neon", Supported(&crate::neon::NEON)),
+        // Benchmark branch only: the NEON kernel one block ahead.
+        ("neon-ahead", Supported(&crate::neon::NEON_AHEAD)),
+    ];
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     let found = Vec::new();
     // Benchmark branch only: `YENC_KERNEL` moves one supported kernel to the front, so

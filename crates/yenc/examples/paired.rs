@@ -751,16 +751,14 @@ fn probe() {
     let same_level = |a: f64, b: f64| (a - b).abs() <= SAME_LEVEL * a.min(b);
     let mut raw = Vec::new();
     let mut failures = 0;
-    // `--probe product` times only the kernel that this CPU selects and the candidates to
-    // replace it, which have its name and a suffix.
-    let product_only = std::env::args().nth(2).as_deref() == Some("product");
+    // `--probe product` times only the kernel that this CPU selects, and the kernels named
+    // after it: the candidates to replace it.
+    let named: Vec<String> = std::env::args().skip(2).collect();
+    let product_only = named.first().is_some_and(|name| name == "product");
     let kernels = rust::kernels();
     let product = kernels.first().copied().unwrap_or_default();
     let wanted = |kernel: &&str| {
-        let candidate = ["-ahead", "-reload"]
-            .iter()
-            .any(|suffix| kernel.strip_suffix(suffix) == Some(product));
-        !product_only || *kernel == product || candidate
+        !product_only || *kernel == product || named[1..].iter().any(|name| name == kernel)
     };
     for kernel in kernels.into_iter().filter(wanted) {
         let mut columns: [Vec<f64>; 4] = Default::default();

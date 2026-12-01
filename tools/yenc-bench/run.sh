@@ -200,11 +200,19 @@ if [ -z "$kernels" ]; then
 fi
 # The default run times the kernel that the product selects on this CPU, as the pull request
 # ships it, and the candidates to replace it: the same kernel with a dense loop that looks
-# at the next block before it stores the current one (`-ahead`, `-reload`). When the store
-# bypass mitigation is off and the kernel lets this container turn it on, every kernel runs
-# again with it on.
+# at the next block before it stores the current one (`-ahead`, `-reload`), and with each
+# loop in a function of its own (`-split`). When the store bypass mitigation is off and the
+# kernel lets this container turn it on, every kernel runs again with it on.
 chosen=${kernels%% *}
-candidates=$(echo "$kernels" | tr ' ' '\n' | grep -E "^$chosen-(ahead|reload)\$" | tr '\n' ' ')
+case "$chosen" in
+  avx2) names='avx2-ahead-split avx2-reload-split' ;;
+  vbmi2) names='vbmi2-ahead vbmi2-ahead-split' ;;
+  *) names="$chosen-ahead" ;;
+esac
+candidates=
+for kernel in $names; do
+  case " $kernels " in *" $kernel "*) candidates="$candidates $kernel" ;; esac
+done
 states=given
 case "$bypass" in
   *mitigated*) ;;
@@ -239,10 +247,11 @@ isa() {
 }
 # `full` adds one run for each other kernel that this CPU supports, with rapidyenc lowered
 # to the same tier, and probes every kernel. The names with a suffix (`avx-chain`,
-# `avx-pre`, `avx2-nojmp`, `avx2-aligned`, `ssse3-popcnt-lane`, `-ahead`, `-reload`) are
-# variants that the product does not ship.
+# `avx-pre`, `avx2-nojmp`, `avx2-aligned`, `ssse3-popcnt-lane`, `-ahead`, `-reload`, `-sparse`,
+# `-split`) are variants that the product does not ship.
 if [ "${1:-}" = full ]; then
   for kernel in $(echo "$kernels" | cut -d' ' -f2-); do
+    [ "$kernel" = "$chosen" ] && continue
     case " $candidates " in *" $kernel "*) continue ;; esac
     run=$((run + 1))
     echo
@@ -258,7 +267,7 @@ if [ "$(uname -m)" = x86_64 ]; then
   if [ "${1:-}" = full ]; then
     timed paired --probe
   else
-    timed paired --probe product
+    timed paired --probe product $candidates
   fi
 fi
 echo

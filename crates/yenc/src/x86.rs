@@ -61,6 +61,51 @@ pub(crate) static AVX2_RELOAD: Kernel = Kernel {
     table: true,
 };
 
+/// Benchmark branch only: [`VBMI2_AHEAD`] with each loop in a function of its own.
+pub(crate) static VBMI2_AHEAD_SPLIT: Kernel = Kernel {
+    blocks: blocks_vbmi2_ahead_split,
+    tail,
+    table: true,
+};
+
+/// Benchmark branch only: [`AVX2`], [`AVX2_AHEAD`] and [`AVX2_RELOAD`] with the sparse loop
+/// in a function of its own (`_SPARSE`), or both loops (`_SPLIT`). In one function the
+/// compiler shares the registers between the loops: on a Skylake Xeon the row without
+/// escapes ran 3 to 8% faster with the sparse loop apart.
+///
+/// [`AVX2`], [`AVX2_AHEAD`] and [`AVX2_RELOAD`] with each loop in a
+/// function of its own.
+pub(crate) static AVX2_SPLIT: Kernel = Kernel {
+    blocks: blocks_avx2_split::<0, true>,
+    tail,
+    table: true,
+};
+pub(crate) static AVX2_SPARSE: Kernel = Kernel {
+    blocks: blocks_avx2_split::<0, false>,
+    tail,
+    table: true,
+};
+pub(crate) static AVX2_AHEAD_SPLIT: Kernel = Kernel {
+    blocks: blocks_avx2_split::<1, true>,
+    tail,
+    table: true,
+};
+pub(crate) static AVX2_AHEAD_SPARSE: Kernel = Kernel {
+    blocks: blocks_avx2_split::<1, false>,
+    tail,
+    table: true,
+};
+pub(crate) static AVX2_RELOAD_SPLIT: Kernel = Kernel {
+    blocks: blocks_avx2_split::<2, true>,
+    tail,
+    table: true,
+};
+pub(crate) static AVX2_RELOAD_SPARSE: Kernel = Kernel {
+    blocks: blocks_avx2_split::<2, false>,
+    tail,
+    table: true,
+};
+
 /// Benchmark branch only: [`SSSE3_POPCNT`] with a dense loop one block ahead.
 pub(crate) static SSSE3_POPCNT_AHEAD: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt_ahead,
@@ -928,6 +973,63 @@ unsafe fn blocks_avx2_reload(
     }
 }
 
+/// Benchmark branch only: the loops of the AVX2 kernels as functions of their own. Inside
+/// one function the compiler shares the registers between the two loops, so a change in one
+/// loop changes the code of the other. `DENSE` picks the dense loop: 0 for
+/// [`plain_run_dense`], 1 for [`plain_run_dense_ahead`], 2 for [`plain_run_dense_reload`].
+#[inline(never)]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn dense_alone<const DENSE: u8>(
+    src: *const u8,
+    stop: usize,
+    lut: *const u8,
+    cur: &mut Cursor,
+) -> bool {
+    // SAFETY: the caller passes on what the loops need.
+    unsafe {
+        match DENSE {
+            0 => plain_run_dense::<true>(src, stop, lut, cur),
+            1 => plain_run_dense_ahead(src, stop, lut, cur),
+            _ => plain_run_dense_reload(src, stop, lut, cur),
+        }
+    }
+}
+
+/// Benchmark branch only: [`plain_run_sparse`] as a function of its own.
+#[inline(never)]
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn sparse_alone(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
+    // SAFETY: the caller passes on what the loop needs.
+    unsafe { plain_run_sparse(src, stop, lut, cur) }
+}
+
+/// Benchmark branch only: an AVX2 kernel whose sparse loop is a function of its own, and
+/// with `ALONE` its dense loop too.
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn blocks_avx2_split<const DENSE: u8, const ALONE: bool>(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, sparse| {
+            if sparse {
+                sparse_alone(src, stop, lut.cast(), cur)
+            } else if ALONE {
+                dense_alone::<DENSE>(src, stop, lut.cast(), cur)
+            } else {
+                match DENSE {
+                    0 => plain_run_dense::<true>(src, stop, lut.cast(), cur),
+                    1 => plain_run_dense_ahead(src, stop, lut.cast(), cur),
+                    _ => plain_run_dense_reload(src, stop, lut.cast(), cur),
+                }
+            }
+        })
+    }
+}
+
 /// Benchmark branch only: [`blocks_avx2_nojmp`] with a stack frame aligned to 64 bytes.
 ///
 /// The AVX2 kernels keep 32-byte constants in stack slots and reload them in the dense loop.
@@ -989,6 +1091,39 @@ unsafe fn blocks_vbmi2_ahead(
                 plain_run_sparse_vbmi2(src, stop, cur)
             } else {
                 plain_run_dense_vbmi2_ahead(src, stop, cur)
+            }
+        })
+    }
+}
+
+/// Benchmark branch only: [`blocks_vbmi2_ahead`] with each loop in a function of its own, as
+/// [`blocks_avx2_split`].
+#[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+unsafe fn blocks_vbmi2_ahead_split(
+    src: *const u8,
+    len: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> (usize, usize, bool) {
+    #[inline(never)]
+    #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+    unsafe fn sparse(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
+        // SAFETY: the caller passes on what the loop needs.
+        unsafe { plain_run_sparse_vbmi2(src, stop, cur) }
+    }
+    #[inline(never)]
+    #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
+    unsafe fn dense(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
+        // SAFETY: the caller passes on what the loop needs.
+        unsafe { plain_run_dense_vbmi2_ahead(src, stop, cur) }
+    }
+    // SAFETY: as in `blocks_avx2`.
+    unsafe {
+        drive(src, len, dst, lut, |stop, cur, is_sparse| {
+            if is_sparse {
+                sparse(src, stop, cur)
+            } else {
+                dense(src, stop, cur)
             }
         })
     }
