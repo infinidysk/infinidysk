@@ -1241,15 +1241,21 @@ async fn a_co_owner_that_cannot_repair_does_not_stop_one_that_can() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_resumes_the_arr_search_it_stopped_waiting_for() {
-    resumed_repair(true).await;
+    resumed_repair(true, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_repair_without_a_grab_deletes_and_searches() {
-    resumed_repair(false).await;
+    resumed_repair(false, false).await;
 }
 
-async fn resumed_repair(grabbed: bool) {
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_blocklist_a_repair_again() {
+    resumed_repair(true, true).await;
+}
+
+/// With `restart`, every step runs on a fresh [`Health`] over the same database.
+async fn resumed_repair(grabbed: bool, restart: bool) {
     // Phase 0 runs, phase 1 fails, phase 2 ends with no grab or one failed and one pending.
     async fn slow(
         State((log, phase, grabbed)): State<(Log, Arc<AtomicU8>, bool)>,
@@ -1333,9 +1339,12 @@ async fn resumed_repair(grabbed: bool) {
         api_key: "k".to_owned(),
     }]);
     let (_settings_tx, settings) = watch::channel(Settings::default());
-    let health = Health::new(db.clone(), client(&server), arr, settings)
-        .unwrap()
-        .with_arr_wait(Duration::from_secs(1));
+    let start = || {
+        Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_arr_wait(Duration::from_secs(1))
+    };
+    let mut health = start();
 
     // The running search spends an attempt; the unavailable command list does not.
     let count = |f: fn(&str) -> bool| log.0.lock().unwrap().iter().filter(|c| f(c)).count();
@@ -1344,6 +1353,9 @@ async fn resumed_repair(grabbed: bool) {
     let failed = |c: &str| c.ends_with(" 503");
     assert!(health.request_repair(item.id).await.unwrap());
     for next in 1..=2 {
+        if restart {
+            health = start();
+        }
         assert!(health.step().await.unwrap());
         let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
         assert_eq!(
@@ -1365,10 +1377,17 @@ async fn resumed_repair(grabbed: bool) {
     }
 
     let polled = count(poll);
+    if restart {
+        health = start();
+    }
     assert!(health.step().await.unwrap());
     assert_eq!(count(poll), polled + 1);
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Hidden);
+    assert_eq!(
+        status.blocklisted, None,
+        "the replacement request ends the wait"
+    );
     let calls = log.0.lock().unwrap().clone();
     assert_eq!(count(blocklist), 1, "{calls:?}");
     assert_eq!(

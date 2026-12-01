@@ -1307,6 +1307,8 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             DROP TABLE legacy_repair_articles;
             DROP TABLE repair_patches;
             ALTER TABLE blobs DROP COLUMN generation;
+            ALTER TABLE items DROP COLUMN blocklist_arr;
+            ALTER TABLE items DROP COLUMN blocklist_since;
             DELETE FROM _sqlx_migrations WHERE version >= 10;";
         fixture.execute(old_schema, old_schema).await;
         fixture.db = Db::connect(&fixture.url).await.unwrap();
@@ -1448,11 +1450,20 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
             .unwrap();
         let mut status = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
         status.state = infinidysk_db::HealthState::Healthy;
+        status.blocklisted = Some(infinidysk_db::Blocklisted {
+            arr: uuid::Uuid::now_v7(),
+            since: 9,
+        });
         fixture
             .db
             .set_health(fixture.file.id, &status, infinidysk_db::Recheck::None)
             .await
             .unwrap();
+        let stored = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
+        assert_eq!(
+            stored.blocklisted, status.blocklisted,
+            "the marker is stored"
+        );
         let before = fixture.db.blob_epoch();
         let evicted = fixture.db.repair_epoch();
         let observation = fixture.db.repair_observation(evicted).unwrap();
@@ -1500,6 +1511,7 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
         let status = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
         assert_eq!(status.state, infinidysk_db::HealthState::Unchecked);
         assert_ne!(status.recheck, infinidysk_db::Recheck::None);
+        assert_eq!(status.blocklisted, None, "new metadata starts a new repair");
         assert_eq!(fixture.db.evict_patch(repair.id).await.unwrap(), []);
         fixture.close().await;
     }

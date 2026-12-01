@@ -8,7 +8,7 @@ mod structure;
 
 pub use availability::{Availability, AvailabilityOptions, AvailabilityProgress, Evidence};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -19,8 +19,8 @@ use futures_util::future::BoxFuture;
 use infinidysk_arr as arr;
 use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
-    Db, Defect, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus, Item, MediaProbe,
-    ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
+    Blocklisted, Db, Defect, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus,
+    Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
 };
 use infinidysk_nntp::{Articles, Client};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, watch};
@@ -145,9 +145,6 @@ pub struct Health {
     arr_wait: Duration,
     counters: [AtomicU64; 4],
     inconclusive: Mutex<HashMap<ItemId, u32>>,
-    /// Repairs whose release is blocklisted but not yet replaced: the Arr's id and the
-    /// newest grab id read before the blocklist.
-    searching: Mutex<HashMap<ItemId, (uuid::Uuid, i64)>>,
     wake: Notify,
     par2: bool,
 }
@@ -211,7 +208,6 @@ impl Health {
             arr_wait: ARR_WAIT,
             counters: Default::default(),
             inconclusive: Mutex::default(),
-            searching: Mutex::default(),
             wake: Notify::new(),
             par2: false,
         })
@@ -315,23 +311,16 @@ impl Health {
         }
     }
 
-    /// Drops the inconclusive streaks and resumable searches of items deleted since they
-    /// were recorded. Item ids are never reused, so a missing item is gone for good.
+    /// Drops the inconclusive streaks of items deleted since they were recorded. Item ids
+    /// are never reused, so a missing item is gone for good.
     async fn forget_deleted(&self) {
-        let mut ids: HashSet<ItemId> = self
+        let ids: Vec<ItemId> = self
             .inconclusive
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .keys()
             .copied()
             .collect();
-        ids.extend(
-            self.searching
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .keys()
-                .copied(),
-        );
         let mut gone = Vec::new();
         for id in ids {
             match self.db.item(id).await {
@@ -352,14 +341,6 @@ impl Health {
             .unwrap_or_else(PoisonError::into_inner);
         for id in &gone {
             inconclusive.remove(id);
-        }
-        drop(inconclusive);
-        let mut searching = self
-            .searching
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        for id in &gone {
-            searching.remove(id);
         }
     }
 
@@ -747,6 +728,7 @@ impl Health {
                 };
                 next.state = state;
                 next.repair_attempts = 0;
+                next.blocklisted = None;
                 next.next_check = Some(cadence(item.release_date.unwrap_or(item.created_at), now));
                 // Pending work absorbs new damage. A job that found the release whole or
                 // repaired it before this check began cannot have covered what it found.
@@ -966,12 +948,9 @@ impl Health {
             return Ok(());
         }
         let job_id = job.map(|j| j.to_string());
-        let mut resume = self
-            .searching
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&item.id)
-            .and_then(|(id, since)| (id == arr.id).then_some(since));
+        let mut resume = status
+            .blocklisted
+            .and_then(|b| (b.arr == arr.id).then_some(b.since));
         let replaced = arr::replace(
             &self.http,
             &arr,
@@ -981,13 +960,11 @@ impl Health {
             &mut resume,
         );
         let replaced = self.released(writing, replaced).await;
-        if let Some(since) = resume {
-            // ponytail: memory only, so a restart re-blocklists; a health column would keep it.
-            self.searching
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .insert(item.id, (arr.id, since));
-        }
+        // Stored with the status, so a retry after a restart does not blocklist again.
+        let status = HealthStatus {
+            blocklisted: resume.map(|since| Blocklisted { arr: arr.id, since }),
+            ..status
+        };
         match replaced {
             Ok(()) => {
                 self.reject(item, &job_name).await?;
@@ -1006,13 +983,10 @@ impl Health {
                     next_check: Some(now + HOUR_MS),
                     repair_attempts: status.repair_attempts + 1,
                     hidden_until: Some(now + HIDDEN_WAIT_MS),
+                    blocklisted: None,
                     ..status
                 };
                 self.db.set_health(item.id, &next, status.recheck).await?;
-                self.searching
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(&item.id);
                 Ok(())
             }
             Err(error) => {
@@ -1069,13 +1043,10 @@ impl Health {
             state: HealthState::ActionNeeded,
             next_check: Some(now_ms() + DAY_MS),
             hidden_until: None,
+            blocklisted: None,
             ..status
         };
         self.db.set_health(item.id, &next, status.recheck).await?;
-        self.searching
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .remove(&item.id);
         Ok(())
     }
 
@@ -1547,11 +1518,6 @@ mod tests {
         let health = Health::new(db, Arc::new(Client::new([])), arr, settings).unwrap();
         for id in [kept.id, gone.id] {
             health.inconclusive.lock().unwrap().insert(id, 1);
-            health
-                .searching
-                .lock()
-                .unwrap()
-                .insert(id, (uuid::Uuid::nil(), 0));
         }
 
         health.forget_deleted().await;
@@ -1563,9 +1529,7 @@ mod tests {
             .keys()
             .copied()
             .collect();
-        let searching: Vec<ItemId> = health.searching.lock().unwrap().keys().copied().collect();
         assert_eq!(inconclusive, [kept.id]);
-        assert_eq!(searching, [kept.id], "a live repair marker stays");
         assert!(!health.request_analysis(gone.id).await.unwrap());
         assert!(health.request_analysis(kept.id).await.unwrap());
     }

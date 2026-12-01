@@ -415,6 +415,18 @@ pub struct HealthStatus {
     pub recheck: Recheck,
     /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
     pub suspect_since: Option<i64>,
+    /// Set while a repair waits for the Arr's grab after blocklisting the release.
+    pub blocklisted: Option<Blocklisted>,
+}
+
+/// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
+/// instead of blocklisting again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocklisted {
+    /// The Arr instance.
+    pub arr: Uuid,
+    /// The newest grab id read before the blocklist; the Arr's grab has a larger one.
+    pub since: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -427,6 +439,8 @@ struct HealthWorkRow {
     hidden_until: Option<i64>,
     recheck_requested: i16,
     suspect_since: Option<i64>,
+    blocklist_arr: Option<Uuid>,
+    blocklist_since: Option<i64>,
 }
 
 impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
@@ -448,6 +462,10 @@ impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
                 _ => return Err(Error::Corrupt("unknown recheck reason")),
             },
             suspect_since: r.suspect_since,
+            blocklisted: r
+                .blocklist_arr
+                .zip(r.blocklist_since)
+                .map(|(arr, since)| Blocklisted { arr, since }),
         };
         Ok((item, status))
     }
@@ -857,7 +875,7 @@ macro_rules! select_health {
             "SELECT ",
             item_columns!(),
             ", last_health_check, next_health_check, repair_attempts, hidden_until, \
-             recheck_requested, suspect_since FROM items ",
+             recheck_requested, suspect_since, blocklist_arr, blocklist_since FROM items ",
             $filter
         )
     };
@@ -2513,7 +2531,8 @@ impl Db {
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
                    next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
-                   ELSE recheck_requested END, suspect_since = $8 WHERE id = $1";
+                   ELSE recheck_requested END, suspect_since = $8, blocklist_arr = $10, \
+                   blocklist_since = $11 WHERE id = $1";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -2538,6 +2557,8 @@ impl Db {
                 .bind(handled as i16)
                 .bind(suspect_since)
                 .bind(pending as i16)
+                .bind(status.blocklisted.map(|b| b.arr))
+                .bind(status.blocklisted.map(|b| b.since))
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
