@@ -671,7 +671,7 @@ function Details({
                     ) : (
                       <ul className="space-y-0.5">
                         {links.map((l) => (
-                          <li key={l} className="truncate font-mono text-xs" title={l}>
+                          <li key={l} className="font-mono text-xs break-all">
                             {l}
                           </li>
                         ))}
