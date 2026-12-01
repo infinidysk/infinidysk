@@ -21,8 +21,13 @@ pub const REPLACEMENT_WINDOW_MS: i64 = 14 * DAY_MS;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
     /// Go ahead as `attempt`. `new` when this call started it, so it may be dropped with
-    /// [`Db::discard_replacement`] if the Arr turns out to need nothing.
-    Allowed { attempt: Uuid, new: bool },
+    /// [`Db::discard_replacement`] if the Arr turns out to need nothing; `granted` when it
+    /// took an unused grant, which [`Db::release_grant`] gives back in that case.
+    Allowed {
+        attempt: Uuid,
+        new: bool,
+        granted: bool,
+    },
     /// Some piece of media the file covers had [`REPLACEMENT_LIMIT`] attempts in the
     /// window; the earliest the next one is allowed (Unix ms).
     Capped { until: i64 },
@@ -36,10 +41,19 @@ pub struct Replaced {
     pub path: String,
 }
 
-/// The newest open attempt of an item: unfinished, or a grant no repair used yet.
-const OPEN: &str = "SELECT id, instance_id, kind FROM replacement_attempts \
+/// The open attempt of an item that Arr `$3` may use for kind `$4`: a grant no repair
+/// used yet first, else its own unfinished attempt; newest first. Another Arr's
+/// unfinished attempt does not hide either.
+const OPEN: &str = "SELECT id, instance_id FROM replacement_attempts \
                     WHERE item_id = $1 AND requested_at IS NULL AND created_at > $2 \
-                    ORDER BY created_at DESC LIMIT 1";
+                    AND (instance_id IS NULL OR (instance_id = $3 AND kind = $4)) \
+                    ORDER BY CASE WHEN instance_id IS NULL THEN 0 ELSE 1 END, \
+                    created_at DESC LIMIT 1";
+
+/// A grant of an item that no repair used yet.
+const GRANT: &str = "SELECT id FROM replacement_attempts \
+                     WHERE item_id = $1 AND requested_at IS NULL AND instance_id IS NULL \
+                     AND created_at > $2 LIMIT 1";
 
 /// Attempts in the window through `$1` for media `$3` of kind `$2`, newest first.
 const COUNTED: &str = "SELECT a.created_at FROM replacement_attempts a \
@@ -54,7 +68,8 @@ impl Db {
     /// A grant from [`Self::grant_replacement`] is used without the limit. An unfinished
     /// attempt through the same Arr for the same kind is used again; only ids it did not
     /// cover yet need room. Otherwise every id needs room under the limit, and a new
-    /// attempt is recorded for all of them or for none.
+    /// attempt is recorded for all of them or for none. A grant counts from the time a
+    /// repair takes it, the moment before its first destructive call.
     pub async fn begin_replacement(
         &self,
         item: ItemId,
@@ -68,18 +83,17 @@ impl Db {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
         let _serial = self.replacements.lock().await;
         let admission = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let open: Option<(Uuid, Option<Uuid>, Option<String>)> = sqlx::query_as(OPEN)
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let open: Option<(Uuid, Option<Uuid>)> = sqlx::query_as(OPEN)
                 .bind(item.0)
                 .bind(since)
+                .bind(instance)
+                .bind(kind)
                 .fetch_optional(&mut *tx)
                 .await?;
-            // A grant has no Arr yet; an unfinished attempt is reused only for its own.
-            let (open, granted) = match open {
-                Some((id, None, _)) => (Some(id), true),
-                Some((id, Some(arr), Some(k))) if arr == instance && k == kind => (Some(id), false),
-                _ => (None, false),
-            };
+            // A grant has no Arr yet; an unfinished attempt is the Arr's own.
+            let granted = matches!(open, Some((_, None)));
+            let open = open.map(|(id, _)| id);
             let covered: BTreeSet<i64> = match open {
                 Some(attempt) => sqlx::query_scalar(
                     "SELECT media_id FROM replacement_media WHERE attempt_id = $1",
@@ -113,15 +127,19 @@ impl Db {
                 Admission::Capped { until }
             } else {
                 let (attempt, new) = if let Some(attempt) = open {
-                    sqlx::query(
-                        "UPDATE replacement_attempts SET instance_id = $2, kind = $3 \
-                         WHERE id = $1 AND instance_id IS NULL",
-                    )
-                    .bind(attempt)
-                    .bind(instance)
-                    .bind(kind)
-                    .execute(&mut *tx)
-                    .await?;
+                    if granted {
+                        sqlx::query(
+                            "UPDATE replacement_attempts \
+                             SET instance_id = $2, kind = $3, created_at = $4 \
+                             WHERE id = $1 AND instance_id IS NULL",
+                        )
+                        .bind(attempt)
+                        .bind(instance)
+                        .bind(kind)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     (attempt, false)
                 } else {
                     let attempt = Uuid::now_v7();
@@ -151,7 +169,11 @@ impl Db {
                     .await?;
                 }
                 tx.commit().await?;
-                Admission::Allowed { attempt, new }
+                Admission::Allowed {
+                    attempt,
+                    new,
+                    granted,
+                }
             }
         });
         Ok(admission)
@@ -197,8 +219,34 @@ impl Db {
         Ok(())
     }
 
+    /// Gives back grant `attempt`, which [`Self::begin_replacement`] took for a repair that
+    /// asked the Arr for nothing: it is unused again and counts against no media. It stays
+    /// open for a window from when the repair took it.
+    pub async fn release_grant(&self, attempt: Uuid) -> Result<(), Error> {
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let released = sqlx::query(
+                "UPDATE replacement_attempts SET instance_id = NULL, kind = NULL \
+                 WHERE id = $1 AND requested_at IS NULL",
+            )
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+            if released == 1 {
+                sqlx::query("DELETE FROM replacement_media WHERE attempt_id = $1")
+                    .bind(attempt)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
     /// Lets the next repair of `item` (at `path`) ask for a replacement past the limit,
-    /// as the user asked. `false` when the item already has an open attempt, which the
+    /// as the user asked. `false` when the item already has an unused grant, which the
     /// next repair uses.
     pub async fn grant_replacement(
         &self,
@@ -209,13 +257,13 @@ impl Db {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
         let _serial = self.replacements.lock().await;
         let granted = on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let open: Option<(Uuid, Option<Uuid>, Option<String>)> = sqlx::query_as(OPEN)
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let open: Option<Uuid> = sqlx::query_scalar(GRANT)
                 .bind(item.0)
                 .bind(since)
                 .fetch_optional(&mut *tx)
                 .await?;
-            let grant = !matches!(open, Some((_, None, _)));
+            let grant = open.is_none();
             if grant {
                 // An unfinished attempt stays counted; the grant is a new one past the limit.
                 sqlx::query(
@@ -257,8 +305,10 @@ impl Db {
                           AND a.created_at > $4 AND a.created_at <= $5";
         let link = "UPDATE replacement_attempts SET successor = $2 \
                     WHERE id = $1 AND successor IS NULL";
+        // The media an attempt covers changes only under this lock; the link must see one set.
+        let _serial = self.replacements.lock().await;
         let linked = on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            let mut tx = pool.begin_with(self.begin_write()).await?;
             let rows: Vec<(Uuid, Uuid, String, i64)> = sqlx::query_as(candidates)
                 .bind(successor.0)
                 .bind(instance)

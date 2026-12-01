@@ -1054,7 +1054,8 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         begin(first_file, &[1, 2], 11).await.expect("begin"),
         Admission::Allowed {
             attempt: first,
-            new: false
+            new: false,
+            granted: false,
         },
         "an unfinished attempt is used again, not counted twice"
     );
@@ -1099,6 +1100,15 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         ),
         "another Arr starts its own attempt"
     );
+    assert_eq!(
+        begin(resumed, &[3], 43).await.expect("begin"),
+        Admission::Allowed {
+            attempt: unfinished,
+            new: false,
+            granted: false,
+        },
+        "another Arr's newer attempt does not hide this one's"
+    );
     db.requested_replacement(unfinished, 44)
         .await
         .expect("update");
@@ -1125,7 +1135,25 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
             .await
             .expect("grant")
     );
-    let grant = allowed(begin(granted, &[1], 23 + W).await.expect("begin"));
+    let Admission::Allowed {
+        attempt: grant,
+        new: false,
+        granted: true,
+    } = begin(granted, &[1], 23 + W).await.expect("begin")
+    else {
+        panic!("the grant is used");
+    };
+    // A grant given back is unused again and charges nothing.
+    db.release_grant(grant).await.expect("release");
+    assert!(
+        !db.grant_replacement(granted, "/g", 23 + W)
+            .await
+            .expect("grant")
+    );
+    assert!(matches!(
+        begin(granted, &[1], 23 + W).await.expect("begin"),
+        Admission::Allowed { attempt, granted: true, .. } if attempt == grant
+    ));
     db.requested_replacement(grant, 23 + W)
         .await
         .expect("update");
