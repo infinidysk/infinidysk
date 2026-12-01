@@ -7,6 +7,7 @@ import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Failure, Field, Locked, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
 
 type Proxy = Schemas["ProviderProxy"];
@@ -100,8 +101,8 @@ function ProxyDialog({
   // Each test records the settings revision it ran against: a rotated saved password
   // changes the revision, not the masked draft.
   const check = useMutation({
-    mutationFn: ({ proxy }: { proxy: Proxy; revision: string }) =>
-      body(api.POST("/api/v1/providers/proxy-check", { body: { proxy } })),
+    mutationFn: ({ proxy, providerId }: { proxy: Proxy; providerId?: string; revision: string }) =>
+      body(api.POST("/api/v1/providers/proxy-check", { body: { proxy, provider_id: providerId } })),
   });
 
   // An edit makes an earlier save or test error stale.
@@ -129,12 +130,17 @@ function ProxyDialog({
   );
   // Only errors for the settings now in the form; an edit while pending makes them stale.
   const same = (proxy: Proxy | undefined) => !!proxy && JSON.stringify(proxy) === JSON.stringify(draft);
-  const fieldError = (field: keyof Proxy) =>
+  const serverError = (field: keyof Proxy) =>
     same(save.variables) && save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
       ? save.error.message
       : same(check.variables?.proxy) && check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
         ? check.error.message
         : undefined;
+  // A save or test error appears after an action, so it is announced; it stays on its field.
+  const fieldError = (field: keyof Proxy) => {
+    const message = serverError(field);
+    return message ? <span role="alert">{message}</span> : undefined;
+  };
   // A kept password belongs to the saved address; a new address needs its password typed again.
   const moved = draft.password === MASK && destination(draft) !== destination(saved);
   const passwordError = fieldError("password") ?? (moved ? "The address changed: enter its password, or clear it." : undefined);
@@ -243,7 +249,7 @@ function ProxyDialog({
                   type="button"
                   variant="outline"
                   disabled={check.isPending || !draft.host.trim() || moved}
-                  onClick={() => check.mutate({ proxy: draft, revision: view.revision })}
+                  onClick={() => check.mutate({ proxy: draft, providerId: target?.id, revision: view.revision })}
                 >
                   {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
                   Test proxy
@@ -256,7 +262,11 @@ function ProxyDialog({
                       <span className="min-w-0 break-words">{failed}</span>
                     </p>
                   ) : (
-                    current.isSuccess && <Status tone="success">Reached {target?.name ?? "the provider"}</Status>
+                    current.isSuccess && (
+                      <Status tone="success" className="min-w-0 whitespace-normal">
+                        <span className="min-w-0 break-words">Reached {target?.name ?? "the provider"}</span>
+                      </Status>
+                    )
                   ))}
               </div>
               <p className="text-muted-foreground text-xs">
@@ -272,10 +282,16 @@ function ProxyDialog({
               <Button type="button" variant="outline" onClick={guard.requestClose}>
                 Cancel
               </Button>
-              <Button disabled={save.isPending || !dirty}>
-                {save.isPending && <Loader2 className="animate-spin" />}
-                Save proxy
-              </Button>
+              {/* Blocked by a kept password, it stays focusable so its tooltip can say why. */}
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button disabled={save.isPending || !dirty} aria-disabled={moved || undefined} className="aria-disabled:opacity-50">
+                    {save.isPending && <Loader2 className="animate-spin" />}
+                    Save proxy
+                  </Button>
+                </TooltipTrigger>
+                {moved && <TooltipContent>Enter the password for the new address, or clear it, to save.</TooltipContent>}
+              </Tooltip>
             </DialogFooter>
           </form>
         </DialogContent>
