@@ -97,8 +97,11 @@ function ProxyDialog({
   const saved = base.proxy;
   const [draft, setDraft] = useState<Proxy>(saved);
   const save = useSaveProxy(base);
+  // Each test records the settings revision it ran against: a rotated saved password
+  // changes the revision, not the masked draft.
   const check = useMutation({
-    mutationFn: (proxy: Proxy) => body(api.POST("/api/v1/providers/proxy-check", { body: { proxy } })),
+    mutationFn: ({ proxy }: { proxy: Proxy; revision: string }) =>
+      body(api.POST("/api/v1/providers/proxy-check", { body: { proxy } })),
   });
 
   // An edit makes an earlier save or test error stale.
@@ -129,14 +132,14 @@ function ProxyDialog({
   const fieldError = (field: keyof Proxy) =>
     same(save.variables) && save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
       ? save.error.message
-      : same(check.variables) && check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
+      : same(check.variables?.proxy) && check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
         ? check.error.message
         : undefined;
   // A kept password belongs to the saved address; a new address needs its password typed again.
   const moved = draft.password === MASK && destination(draft) !== destination(saved);
   const passwordError = fieldError("password") ?? (moved ? "The address changed: enter its password, or clear it." : undefined);
   // A result for other proxy settings is stale.
-  const current = check.variables && JSON.stringify(check.variables) === JSON.stringify(draft) ? check : null;
+  const current = check.variables?.revision === view.revision && same(check.variables?.proxy) ? check : null;
   const failed = current?.data?.error ?? (current?.error && !(current.error instanceof HttpError && current.error.path) ? current.error.message : undefined);
   const plain = settings.providers.filter((p) => p.enabled && !p.tls);
   const target = settings.providers.find((p) => p.enabled);
@@ -240,7 +243,7 @@ function ProxyDialog({
                   type="button"
                   variant="outline"
                   disabled={check.isPending || !draft.host.trim() || moved}
-                  onClick={() => check.mutate(draft)}
+                  onClick={() => check.mutate({ proxy: draft, revision: view.revision })}
                 >
                   {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
                   Test proxy

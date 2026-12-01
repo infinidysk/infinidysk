@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { CircleAlert, Loader2, PlugZap } from "lucide-react";
+import { CircleAlert, Info, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { MASK, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
@@ -63,6 +63,8 @@ export function ProviderSheet({
     mutationFn: ({ provider: p }: { provider: Provider; revision: string }) => body(api.POST("/api/v1/providers/check", { body: p })),
   });
   const [blocked, setBlocked] = useState<string | null>(null);
+  // The login whose passing check was set aside because the settings changed meanwhile.
+  const [superseded, setSuperseded] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);
   const settings = useSettings().data;
@@ -73,6 +75,7 @@ export function ProviderSheet({
   useEffect(() => {
     setDraft(provider);
     setBlocked(null);
+    setSuperseded(null);
     setPicked(existing);
     reset();
   }, [provider, existing, reset]);
@@ -95,12 +98,15 @@ export function ProviderSheet({
     if (!draft || !revision) return;
     const changed = isNew || !provider || loginOf(draft) !== loginOf(provider);
     const verified = current?.isSuccess && !current.data.error;
+    setSuperseded(null);
     if (!draft.enabled || !changed || verified) return onSave(draft);
     setBlocked(loginOf(draft));
     check.mutate({ provider: draft, revision }, {
       onSuccess: (result, sent) => {
+        if (result.error) return;
         const latest = queryClient.getQueryData<Schemas["SettingsView"]>(["settings"]);
-        if (!result.error && sent.revision === latest?.revision) onSave(draft);
+        if (sent.revision === latest?.revision) onSave(draft);
+        else setSuperseded(loginOf(sent.provider));
       },
     });
   };
@@ -114,16 +120,26 @@ export function ProviderSheet({
       saving={saving || check.isPending}
       error={error}
       notice={
-        showBlocked && (
-          <Alert variant="destructive">
-            <CircleAlert />
+        draft && superseded === loginOf(draft) && !showBlocked ? (
+          <Alert>
+            <Info />
             <AlertDescription>
-              <p>Could not log in with these settings. {failed}</p>
-              <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
-                {isNew ? "Add anyway" : "Save anyway"}
-              </Button>
+              Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the
+              current settings.
             </AlertDescription>
           </Alert>
+        ) : (
+          showBlocked && (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertDescription>
+                <p>Could not log in with these settings. {failed}</p>
+                <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
+                  {isNew ? "Add anyway" : "Save anyway"}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )
         )
       }
       submit={isNew ? "Add provider" : "Save changes"}
