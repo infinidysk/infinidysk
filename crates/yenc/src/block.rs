@@ -158,11 +158,6 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX_AHEAD,
             ),
-            (
-                "ssse3-popcnt-ahead",
-                has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
-                &crate::x86::SSSE3_POPCNT_AHEAD,
-            ),
             // Benchmark branch only: the AVX2 kernel as it was without its two jumps.
             (
                 "avx2-nojmp",
@@ -185,6 +180,13 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 "ssse3-popcnt-lane",
                 has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
                 &crate::x86::SSSE3_POPCNT_LANE,
+            ),
+            // Benchmark branch only, and after the kernel it is compared with: the first
+            // kernel in this list that the CPU supports is the one that the product uses.
+            (
+                "ssse3-popcnt-ahead",
+                has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle(),
+                &crate::x86::SSSE3_POPCNT_AHEAD,
             ),
             // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
             (

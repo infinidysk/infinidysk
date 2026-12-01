@@ -203,11 +203,21 @@ fi
 # at the next block before it stores the current one (`-ahead`, `-reload`), and with each
 # loop in a function of its own (`-split`). When the store bypass mitigation is off and the
 # kernel lets this container turn it on, every kernel runs again with it on.
+#
+# The other tiers have no candidate. The look-ahead loop was slower in the AVX, SSSE3 and
+# NEON kernels on the hosts that we measured, so those kernels run as the product has them.
 chosen=${kernels%% *}
 case "$chosen" in
   avx2) names='avx2-ahead-split' ;;
   vbmi2) names='vbmi2-ahead-split' ;;
-  *) names="$chosen-ahead" ;;
+  avx | ssse3-popcnt | ssse3 | sse2 | neon | '') names= ;;
+  *)
+    # The first kernel in the list must be one that the product has. A benchmark variant
+    # in that place would be timed under the label "product kernel".
+    broken=1
+    names=
+    echo "ERROR: the benchmark selects $chosen, which is not a product kernel."
+    ;;
 esac
 candidates=
 for kernel in $names; do
