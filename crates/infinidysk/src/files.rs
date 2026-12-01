@@ -697,6 +697,8 @@ pub struct RemovalPreview {
     job: Option<JobView>,
     /// Why it may not be removed; `null` when it may.
     kept: Option<Kept>,
+    /// For a file in a folder below a category: that folder, which may be removed instead.
+    folder: Option<Uuid>,
 }
 
 /// Why a folder stays.
@@ -742,8 +744,17 @@ pub async fn get_removal(
         links: links(&admin, &item, job.as_ref()),
         job: job.map(Into::into),
         kept,
+        folder: containing_folder(&item),
         path: item.path,
     }))
+}
+
+/// The folder a file sits in, when that folder is below a category (`/content/<category>/<folder>/…`).
+fn containing_folder(item: &Item) -> Option<Uuid> {
+    let below_category = item.path.split('/').filter(|p| !p.is_empty()).count() >= 4;
+    item.parent
+        .filter(|_| item.kind != ItemKind::Directory && below_category)
+        .map(|parent| parent.0)
 }
 
 /// `/content/<category>`.

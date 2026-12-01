@@ -4181,6 +4181,11 @@ export interface components {
             directories: number;
             /** Format: int64 */
             files: number;
+            /**
+             * Format: uuid
+             * @description For a file in a folder below a category: that folder, which may be removed instead.
+             */
+            folder?: string | null;
             job?: components["schemas"]["JobView"] | null;
             kept?: components["schemas"]["Kept"] | null;
             /** @description Mount paths that stop working; library links pointing at them break. */

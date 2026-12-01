@@ -94,6 +94,7 @@ type Actions = {
   play: (entry: Entry) => void;
   select: (entry: Entry) => void;
   check: (id: string) => void;
+  remove: (entry: Entry) => void;
 };
 
 function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
@@ -107,6 +108,14 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
         !!id && entry.path !== "/content" && { label: "Details", icon: <Info />, onSelect: () => actions.select(entry) },
         file && { label: "Download", icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
         !!id && file && { label: "Re-check health", icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        // Only library items; the same items under `/.ids` and the symlink folders are views of them.
+        !!id &&
+          entry.path.startsWith("/content/") && {
+            label: "Remove",
+            icon: <Trash2 />,
+            destructive: true,
+            onSelect: () => actions.remove(entry),
+          },
       ]}
     />
   );
@@ -411,88 +420,145 @@ function ReadHistory({ id }: { id: string }) {
   );
 }
 
-function Remove({ id, onRemoved }: { id: string; onRemoved: () => void }) {
+function Remove({ id, onRemoved }: { id: string; onRemoved: (path: string) => void }) {
   const [open, setOpen] = useState(false);
-  const [forget, setForget] = useState(false);
-  const preview = useQuery({
-    queryKey: ["removal", id],
-    queryFn: () => body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } })),
-    enabled: open,
-  });
-  const remove = useMutation({
-    mutationFn: () => body(api.DELETE("/api/v1/files/{id}", { params: { path: { id }, query: { forget_history: forget } } })),
-    onSuccess: () => {
-      toast.success("Removed");
-      setOpen(false);
-      onRemoved();
-    },
-  });
-  const p = preview.data;
-  const deletable = !!p && !p.kept;
   return (
     <>
       <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
         <Trash2 />
         Remove
       </Button>
-      <Dialog
-        open={open}
-        onOpenChange={(next) => {
-          setOpen(next);
-          if (!next) remove.reset();
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Remove from the library?</DialogTitle>
-            <DialogDescription>
-              {preview.isPending
-                ? "Counting what this removes…"
-                : preview.isError
-                  ? "Could not count what this removes."
-                  : p!.kept === "configured"
-                    ? <>
-                        This category is still offered to download clients, so the folder would come back. Remove it
-                        under{" "}
-                        <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
-                          Download client
-                        </Link>{" "}
-                        first.
-                      </>
-                    : p!.kept === "not_empty"
-                      ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
-                      : p!.kept === "root"
-                        ? "This folder is part of the library layout and stays."
-                        : p!.files === 0
-                          ? "There are no files in this folder."
-                          : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
-            </DialogDescription>
-          </DialogHeader>
-          {preview.isError && <Failure error={preview.error} />}
-          {p && !p.kept && (
-            <div className="min-w-0 space-y-3">
-              <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
-              {p.job && (
-                <div className="flex items-center gap-2">
-                  <Switch id="forget" checked={forget} onCheckedChange={setForget} />
-                  <Label htmlFor="forget">Also remove it from the download history</Label>
-                </div>
-              )}
-            </div>
-          )}
-          {remove.isError && <Failure error={remove.error} />}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" disabled={!deletable || remove.isPending} onClick={() => remove.mutate()}>
-              {remove.isPending && <Loader2 className="animate-spin" />}
-              Remove
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
+      <RemoveDialog id={id} open={open} onOpenChange={setOpen} onRemoved={onRemoved} />
     </>
+  );
+}
+
+function removalPreview(id: string) {
+  return body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } }));
+}
+
+/**
+ * Confirms removing one library item, with a preview of what goes. For a file in a folder below a category, it
+ * offers removing that whole folder instead.
+ */
+function RemoveDialog({
+  id,
+  open,
+  onOpenChange,
+  onRemoved,
+}: {
+  id: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Gets the removed path. */
+  onRemoved: (path: string) => void;
+}) {
+  const [forget, setForget] = useState(false);
+  const [scope, setScope] = useState<"file" | "folder">("file");
+  const item = useQuery({ queryKey: ["removal", id], queryFn: () => removalPreview(id), enabled: open });
+  const folderId = item.data?.folder ?? undefined;
+  const folder = useQuery({
+    queryKey: ["removal", folderId],
+    queryFn: () => removalPreview(folderId!),
+    enabled: open && !!folderId && scope === "folder",
+  });
+  const whole = !!folderId && scope === "folder";
+  const preview = whole ? folder : item;
+  const target = whole ? folderId : id;
+  const remove = useMutation({
+    mutationFn: async ({ id, path }: { id: string; path: string }) => {
+      await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id }, query: { forget_history: forget } } }));
+      return path;
+    },
+    onSuccess: (path) => {
+      toast.success("Removed");
+      close();
+      onRemoved(path);
+    },
+  });
+  function close() {
+    onOpenChange(false);
+    remove.reset();
+    setScope("file");
+    setForget(false);
+  }
+  const p = preview.data;
+  const deletable = !!p && !p.kept;
+  return (
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Remove from the library?</DialogTitle>
+          {folderId && (
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              aria-label="What to remove"
+              className="w-full"
+              value={scope}
+              onValueChange={(v) => {
+                if (!v) return;
+                setScope(v as "file" | "folder");
+                remove.reset();
+              }}
+            >
+              <ToggleGroupItem value="file" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                Only this file
+              </ToggleGroupItem>
+              <ToggleGroupItem value="folder" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                Whole folder
+              </ToggleGroupItem>
+            </ToggleGroup>
+          )}
+          <DialogDescription>
+            {preview.isPending
+              ? "Counting what this removes…"
+              : preview.isError
+                ? "Could not count what this removes."
+                : p!.kept === "configured"
+                  ? <>
+                      This category is still offered to download clients, so the folder would come back. Remove it
+                      under{" "}
+                      <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
+                        Download client
+                      </Link>{" "}
+                      first.
+                    </>
+                  : p!.kept === "not_empty"
+                    ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
+                    : p!.kept === "root"
+                      ? "This folder is part of the library layout and stays."
+                      : p!.files === 0
+                        ? "There are no files in this folder."
+                        : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
+          </DialogDescription>
+        </DialogHeader>
+        {preview.isError && <Failure error={preview.error} />}
+        {p && !p.kept && (
+          <div className="min-w-0 space-y-3">
+            <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
+            {p.job && (
+              <div className="flex items-center gap-2">
+                <Switch id="forget" checked={forget} onCheckedChange={setForget} />
+                <Label htmlFor="forget">Also remove it from the download history</Label>
+              </div>
+            )}
+          </div>
+        )}
+        {remove.isError && <Failure error={remove.error} />}
+        <DialogFooter>
+          <Button variant="outline" onClick={close}>
+            Cancel
+          </Button>
+          <Button variant="destructive" disabled={!deletable || remove.isPending}
+            onClick={() => p && remove.mutate({ id: target, path: p.path })}
+          >
+            {remove.isPending && <Loader2 className="animate-spin" />}
+            {folderId ? (whole ? "Remove folder" : "Remove file") : "Remove"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -505,7 +571,7 @@ function Details({
   id: string;
   actions: Actions;
   onClose: () => void;
-  onRemoved: () => void;
+  onRemoved: (path: string) => void;
 }) {
   const client = useQueryClient();
   const details = useQuery({
@@ -727,6 +793,7 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
+  const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
   const minBytes = Number.parseFloat(minSize) * 1e9;
@@ -768,8 +835,16 @@ export function Explorer() {
     set(v);
     setOffset(0);
   };
+  // A removal can take the open details item with it; close them when it was at or under the removed path.
+  const removed = (path: string) => {
+    const open = selected && client.getQueryData<Schemas["FileDetails"]>(["file", selected])?.entry.path;
+    if (!open || open === path || open.startsWith(`${path}/`)) setSelected(undefined);
+    void client.invalidateQueries({ queryKey: ["files"] });
+    void client.invalidateQueries({ queryKey: ["file"] });
+  };
   const actions: Actions = {
     play: setPlaying,
+    remove: (e) => setRemoving(e.item_id ?? undefined),
     select: (e) => setSelected(e.item_id ?? undefined),
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
@@ -1051,10 +1126,16 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemoved={() => {
-            setSelected(undefined);
-            void client.invalidateQueries({ queryKey: ["files"] });
-          }}
+          onRemoved={removed}
+        />
+      )}
+      {removing && (
+        <RemoveDialog
+          key={removing}
+          id={removing}
+          open
+          onOpenChange={(open) => !open && setRemoving(undefined)}
+          onRemoved={removed}
         />
       )}
       {playing && <Player entry={playing} onClose={() => setPlaying(undefined)} />}
