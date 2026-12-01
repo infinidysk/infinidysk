@@ -687,7 +687,7 @@ impl Maintenance {
             .filter(|r| r.last_seen_at >= at - UNLINKED_EXPIRE_MS)
             .map(|r| (r.id, r.first_seen_at))
             .collect();
-        let unlinked: Vec<_> = files
+        let mut unlinked: Vec<_> = files
             .into_iter()
             .filter(|f| !pointers.keep(f.id, &f.path))
             .collect();
@@ -695,46 +695,61 @@ impl Maintenance {
             .iter()
             .filter(|f| !sightings.contains_key(&f.id))
             .count() as u64;
-        let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
         report.files = unlinked
-            .into_iter()
+            .iter()
             .filter(|f| run.only.as_ref().is_none_or(|only| only.contains(&f.id)))
-            .map(|f| {
-                // A real run records its first sighting now; a dry run records nothing.
-                let first = sightings
-                    .get(&f.id)
-                    .copied()
-                    .or_else(|| (!run.dry_run).then_some(at));
-                MaintenanceFile {
-                    id: f.id.0,
-                    path: f.path,
-                    size_bytes: f.size.unwrap_or(0),
-                    created_ms: f.created_at,
-                    removed: false,
-                    removable_ms: first.map(|first| first + UNLINKED_GRACE_MS),
-                    arrs: Vec::new(),
-                }
+            .map(|f| MaintenanceFile {
+                id: f.id.0,
+                path: f.path.clone(),
+                size_bytes: f.size.unwrap_or(0),
+                created_ms: f.created_at,
+                removed: false,
+                removable_ms: sightings.get(&f.id).map(|first| first + UNLINKED_GRACE_MS),
+                arrs: Vec::new(),
             })
             .collect();
-        report.unlinked = report.files.len() as u64;
-        report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
+        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= at);
+        let count = |report: &mut MaintenanceReport| {
+            report.unlinked = report.files.len() as u64;
+            report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
+            report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
+        };
+        count(report);
         // Files an earlier healthy run or a review already accepted do not count again.
         if run.only.is_none() && new * 100 > report.checked * HOLD_PERCENT {
             return Err(Stop::Held);
         }
-        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= at);
-        report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
         // With no files left, a stopped run's empty folders still go.
         if run.dry_run {
             return Ok(());
         }
+        self.library_settled().await?;
+
+        // Files old enough to go are checked against a second walk, so a link put back
+        // since the first one keeps its file and loses its sighting. The second walk only
+        // keeps files: one that sees fewer links than the first changes nothing.
+        if report.files.iter().any(due) {
+            live.step("Reading library folders again", None);
+            let again = self.read_library(&settings, cancel).await?;
+            unlinked.retain(|f| !again.keep(f.id, &f.path));
+            report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
+            count(report);
+            self.library_settled().await?;
+        }
+        if cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        // Only a run that passed every check records what it saw.
+        for file in report.files.iter_mut().filter(|f| f.removable_ms.is_none()) {
+            file.removable_ms = Some(at + UNLINKED_GRACE_MS);
+        }
+        let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
         let seen: Vec<ItemId> = report.files.iter().map(|f| ItemId(f.id)).collect();
         self.parts
             .db
             .note_unlinked(&all, &seen, at, at - UNLINKED_EXPIRE_MS)
             .await?;
 
-        self.library_settled().await?;
         live.step("Removing files", Some(report.unlinked - report.deferred));
         let mut n = 0;
         for file in report.files.iter_mut().filter(|f| due(f)) {
