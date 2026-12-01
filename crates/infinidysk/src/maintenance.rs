@@ -838,7 +838,14 @@ impl Maintenance {
             live.done(report.folders_removed);
         }
         self.parts.handoff.sweep(&self.parts.db).await;
-        self.store(UNLINKED_BASELINE_KEY, &baseline).await;
+        // The baseline must be saved for a review to count: a run that cannot save it
+        // fails, so the next run does not hold again on the old folder set.
+        let value = serde_json::to_string(&baseline)
+            .map_err(|e| Stop::Reason(format!("saving the unlinked baseline failed: {e}")))?;
+        self.parts
+            .db
+            .write_config(&[(UNLINKED_BASELINE_KEY, &value)], &[])
+            .await?;
         Ok(())
     }
 
