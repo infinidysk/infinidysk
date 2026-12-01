@@ -870,6 +870,16 @@ async fn import_with_progress(
         infinidysk_import::apply_with_progress(config, db, &client, &storage_root, progress)
             .await?;
     drop(client);
+    // A resumed import keeps the handoffs an earlier build recorded without a job, and
+    // `HANDOFF_JOBS_KEY` below stops the start-up pass from tying them later. Runs while
+    // the PostgreSQL copy is still staged.
+    let filled = infinidysk_import::fill_handoff_jobs(config, db).await?;
+    if filled > 0 {
+        tracing::info!(
+            files = filled,
+            "tied C# STRM files and symlinks to their jobs"
+        );
+    }
 
     let mut store =
         ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
