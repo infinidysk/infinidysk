@@ -2383,9 +2383,10 @@ impl Db {
     }
 
     /// Up to `limit` items with health work due at `now`, most urgent first: playback
-    /// reports, due confirmations, repairs and hidden follow-ups, never checked, user rechecks, then by
-    /// schedule (newest release on ties). Without `routine` only rechecks, confirming
-    /// re-checks of `suspect` files and pending repairs are returned.
+    /// reports; due confirming re-checks of `suspect` files, repairs and hidden
+    /// follow-ups; never checked; user rechecks; then by schedule (newest release on
+    /// ties). Without `routine` only rechecks, confirming re-checks of `suspect` files
+    /// and pending repairs are returned.
     pub async fn due_health_work(
         &self,
         now: i64,
@@ -2425,7 +2426,8 @@ impl Db {
              ORDER BY CASE WHEN COALESCE(next_health_check, 0) > $5 \
                     AND (recheck_requested <= 0 OR health_state IN (4, 5)) THEN 5 \
                 WHEN recheck_requested = 2 THEN 0 \
-                WHEN health_state IN (4, 5) OR (health_state = 3 AND COALESCE(next_health_check, 0) <= $5) THEN 1 \
+                WHEN health_state IN (4, 5) \
+                    OR (health_state = 3 AND COALESCE(next_health_check, 0) <= $5) THEN 1 \
                 WHEN health_state = 0 THEN 2 WHEN recheck_requested = 1 THEN 3 ELSE 4 END, \
                 COALESCE(next_health_check, 0), COALESCE(release_date, created_at) DESC \
              LIMIT $4"
