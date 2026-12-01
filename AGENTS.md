@@ -39,7 +39,7 @@ Policies, plans, research, benchmark results and the maintainer workflow live in
 
 ## Scope rule
 
-Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, and a one-time importer from C# `/config`.
+Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), one SOCKS5 proxy for all provider connections, health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, and a one-time importer from C# `/config`.
 
 **Out of v1** (do not build unless asked): Stremio/addon routes, Watchtower, search, search profiles, indexers, Prowlarr, Preflight, Warden, transfer connections (connection management likely returns to a single shared provider pool; final design follows prior-art research). The README's Status section is the user-facing version of both lists; change them together.
 
