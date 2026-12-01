@@ -596,10 +596,12 @@ impl ProviderProxy {
     }
 }
 
-/// A host name or an IP address, nothing around it.
+/// A host name or an IP address, nothing around it. A name may end in one dot.
 fn proxy_host_ok(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
     host.parse::<std::net::IpAddr>().is_ok()
         || (host.len() <= 253
+            && !name.split('.').any(str::is_empty)
             && !host.contains(|c: char| {
                 c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | ':' | '[' | ']')
             }))

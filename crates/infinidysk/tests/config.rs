@@ -1250,6 +1250,20 @@ async fn provider_proxy_needs_a_host_and_a_whole_login_while_on() {
         ),
         (
             infinidysk::config::ProviderProxy {
+                host: "socks..example.invalid".into(),
+                ..proxy_on()
+            },
+            "network.provider_proxy.host",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
+                host: ".example.invalid".into(),
+                ..proxy_on()
+            },
+            "network.provider_proxy.host",
+        ),
+        (
+            infinidysk::config::ProviderProxy {
                 port: 0,
                 ..proxy_on()
             },
@@ -1275,7 +1289,12 @@ async fn provider_proxy_needs_a_host_and_a_whole_login_while_on() {
         let error = store.save(settings).await.expect_err(field);
         assert_eq!(error.path(), Some(field));
     }
-    for host in ["192.0.2.1", "2001:db8::1", "socks"] {
+    for host in [
+        "192.0.2.1",
+        "2001:db8::1",
+        "socks",
+        "socks.example.invalid.",
+    ] {
         let settings = try_save(infinidysk::config::ProviderProxy {
             host: host.into(),
             username: String::new(),
@@ -1312,6 +1331,10 @@ async fn changing_only_the_proxy_password_invalidates_the_login_check_revision()
     store.save(rotated).await.unwrap();
     assert_eq!(store.settings().masked(), masked);
     assert_ne!(store.revision(), revision);
+    assert_eq!(
+        store.settings().network.provider_proxy.password.0,
+        "updated-secret"
+    );
     drop_db(db, &path).await;
 }
 
