@@ -78,7 +78,8 @@ pub enum Error {
     /// provider. The text completes "the SOCKS5 proxy …".
     #[error("the SOCKS5 proxy {0}")]
     Proxy(Box<str>),
-    /// The SOCKS5 proxy works but could not open a tunnel to the provider; its reply code.
+    /// The SOCKS5 proxy works, but the provider is unreachable, refused the connection or
+    /// timed out; the proxy's reply code (4, 5 or 6).
     #[error("the SOCKS5 proxy could not reach the server: {}", socks::reply_text(*.0))]
     Tunnel(u8),
     #[error("article body exceeds {} bytes", article::MAX_DECODED_LEN)]

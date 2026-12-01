@@ -65,9 +65,9 @@ pub struct Pool {
     busy: Arc<AtomicUsize>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
-    /// Cancelled by [`close`](Self::close): connects still running stop, so a closed
-    /// pool opens no socket after it closed.
-    closed: CancellationToken,
+    /// Cancelled by [`retire`](Self::retire): connects still on their way to the
+    /// provider stop, so a retired route opens no socket after the cutover.
+    retired: CancellationToken,
     /// Counts every failed connect, background ones included.
     stats: Arc<Stats>,
     stream_wait: Duration,
@@ -335,7 +335,7 @@ impl Pool {
             busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
-            closed: CancellationToken::new(),
+            retired: CancellationToken::new(),
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
@@ -424,14 +424,31 @@ impl Pool {
     }
 
     /// Lets go of every connection: each says QUIT once its requests are answered.
-    /// Connects still running stop, and no new one starts.
     pub(crate) fn close(&self) {
         let mut state = self.lock();
         state.closing = true;
         state.workers.clear();
         drop(state);
-        self.closed.cancel();
         self.changed.notify_waiters();
+    }
+
+    /// [`close`](Self::close), and stops connects still resolving, connecting or
+    /// negotiating with a proxy; a handshake that reached the provider finishes and
+    /// says QUIT. For a route that must open no more sockets.
+    pub(crate) fn retire(&self) {
+        self.close();
+        self.retired.cancel();
+    }
+
+    /// Closed: it takes no new requests.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.lock().closing
+    }
+
+    /// Why the last connect failed while none was open; `None` once one opens.
+    #[must_use]
+    pub fn connect_error(&self) -> Option<Arc<str>> {
+        self.lock().connect_error.clone()
     }
 
     pub(crate) fn occupied(&self) -> usize {
@@ -761,19 +778,21 @@ impl Pool {
         let (endpoint, config) = (self.endpoint.clone(), self.config);
         let usage = endpoint.usage().cloned();
         let stats = Arc::clone(&self.stats);
-        let closed = self.closed.clone();
+        let retired = self.retired.clone();
         async move {
+            if slot.lock().closing {
+                return Err(Failure::Request(Error::Closed));
+            }
             let started = Instant::now();
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
-            let conn = match Connection::connect_staged_until(&endpoint, until, &closed).await {
+            let conn = match Connection::connect_staged_until(&endpoint, until, &retired).await {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     let mut state = slot.lock();
                     if state.closing {
                         return Err(Failure::Request(Error::Closed));
                     }
-                    stats.connect_failed();
                     let live = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
                     // Excludes this handshake's reservation.
                     let others = live + state.connecting - 1;
@@ -790,8 +809,13 @@ impl Pool {
                         }
                         _ => false,
                     };
+                    // A proxy outage is not the provider's connect failure.
+                    if !route {
+                        stats.connect_failed();
+                    }
                     let result = if others == 0 {
-                        let first = state.failed_at.replace(now).is_none();
+                        // The first provider failure after a proxy outage starts its own.
+                        let first = state.failed_at.replace(now).is_none() || state.route_failed;
                         state.route_failed = route;
                         if route {
                             tracing::debug!(

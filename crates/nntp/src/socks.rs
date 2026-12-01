@@ -18,6 +18,9 @@ const CONNECT: u8 = 1;
 const IPV4: u8 = 1;
 const DOMAIN: u8 = 3;
 const IPV6: u8 = 4;
+const HOST_UNREACHABLE: u8 = 4;
+const REFUSED: u8 = 5;
+const TTL_EXPIRED: u8 = 6;
 
 /// The SOCKS5 proxy every provider connection goes through. Build one per route and
 /// share it: it remembers whether the proxy is down, so an outage is reported once for
@@ -87,7 +90,8 @@ impl Proxy {
         }
     }
 
-    /// The proxy took a login; ends an outage [`failed`](Self::failed) reported.
+    /// The proxy opened a tunnel, or reached the provider and found it down; ends an
+    /// outage [`failed`](Self::failed) reported.
     fn reached(&self) {
         if self.down.swap(false, Ordering::Relaxed) {
             tracing::info!(
@@ -105,9 +109,10 @@ fn login_field_ok(field: &str) -> bool {
 }
 
 /// Opens a tunnel to `host:port` over `stream`, a TCP connection to `proxy`. Sets
-/// `stage` to [`Stage::Tunnel`] once the proxy took the login, so a failure after that
-/// is the provider's. Reads exactly the proxy's reply: bytes the provider sends next,
-/// such as a greeting, stay in `stream`.
+/// `stage` to [`Stage::Tunnel`] once the proxy took the login. A CONNECT reply that the
+/// provider is unreachable, refused or timed out is [`Error::Tunnel`], the provider's
+/// fault; any other failure is [`Error::Proxy`]. Reads exactly the proxy's reply: bytes
+/// the provider sends next, such as a greeting, stay in `stream`.
 pub(crate) async fn connect<S>(
     stream: &mut S,
     proxy: &Proxy,
@@ -141,7 +146,6 @@ where
         }
         _ => return Err(fault("chose a login method infinidysk did not offer")),
     }
-    proxy.reached();
 
     *stage = Stage::Tunnel;
     stream.write_all(&request).await?;
@@ -150,9 +154,21 @@ where
     if head[0] != VERSION {
         return Err(fault("sent a malformed reply"));
     }
-    if head[1] != 0 {
-        return Err(Error::Tunnel(head[1]));
+    match head[1] {
+        0 => {}
+        // The provider did not answer the proxy: that provider's fault.
+        code @ (HOST_UNREACHABLE | REFUSED | TTL_EXPIRED) => {
+            proxy.reached();
+            return Err(Error::Tunnel(code));
+        }
+        // The proxy itself cannot do it: its rules, network or features.
+        code => {
+            return Err(Error::Proxy(
+                format!("refused the tunnel: {}", reply_text(code)).into(),
+            ));
+        }
     }
+    proxy.reached();
     // The address the proxy bound for the tunnel: read past it, never used.
     let len = match head[3] {
         IPV4 => 4,

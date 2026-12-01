@@ -84,10 +84,15 @@ where
 /// A failure before the tunnel opened is the proxy's, whatever error it took.
 fn proxy_fault(stage: Stage, error: Error) -> Error {
     let reason = match (stage, error) {
-        (Stage::Tunnel | Stage::Tls | Stage::Greeting | Stage::Auth, error)
-        // A closed pool stopped the dial.
-        | (_, error @ (Error::Proxy(_) | Error::Closed)) => return error,
+        // A provider slow to accept is the provider's, whoever waits for it.
+        (Stage::Tunnel, error @ Error::Timeout)
+        | (Stage::Tls | Stage::Greeting | Stage::Auth, error)
+        // A retired route stopped the dial.
+        | (_, error @ (Error::Proxy(_) | Error::Tunnel(_) | Error::Closed)) => return error,
         (_, Error::Timeout) => "did not answer in time".to_owned(),
+        (Stage::Tunnel, error) => {
+            format!("closed the connection before the tunnel opened: {}", detail(&error))
+        }
         (Stage::Resolve, error) => format!("could not be looked up: {}", detail(&error)),
         (Stage::Tcp, error) => format!("is unreachable: {}", detail(&error)),
         (Stage::Proxy, error) => format!("ended the handshake: {}", detail(&error)),
@@ -343,6 +348,14 @@ impl Endpoint {
         self.timeout
     }
 
+    /// Replaces the timeout [`new`](Self::new) took, for a one-off check with a shorter
+    /// limit.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
+    }
+
     /// Counts every byte read on connections from this endpoint into `usage`.
     #[must_use]
     pub fn with_usage(mut self, usage: Arc<Usage>) -> Self {
@@ -435,15 +448,15 @@ impl Connection {
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
-    /// `closed` stops it with [`Error::Closed`] until the provider is reached: through
+    /// `retired` stops it with [`Error::Closed`] until the provider is reached: through
     /// lookup, TCP connect and SOCKS5. A handshake with the provider runs on.
     pub(crate) async fn connect_staged_until(
         endpoint: &Endpoint,
         deadline: tokio::time::Instant,
-        closed: &CancellationToken,
+        retired: &CancellationToken,
     ) -> Result<Self, (Stage, Error)> {
         let mut stage = Stage::Resolve;
-        let connect = Self::connect_at(endpoint, &mut stage, deadline, closed);
+        let connect = Self::connect_at(endpoint, &mut stage, deadline, retired);
         let result = tokio::time::timeout_at(deadline, connect)
             .await
             .unwrap_or(Err(Error::Timeout));
@@ -457,14 +470,14 @@ impl Connection {
         endpoint: &Endpoint,
         stage: &mut Stage,
         deadline: tokio::time::Instant,
-        closed: &CancellationToken,
+        retired: &CancellationToken,
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
-        // Checked first, so a closed pool never dials.
+        // Checked first, so a retired route never dials.
         let (tcp, resolved, connected, peer) = tokio::select! {
             biased;
-            () = closed.cancelled() => return Err(Error::Closed),
+            () = retired.cancelled() => return Err(Error::Closed),
             dialed = Self::dial(endpoint, stage, deadline) => dialed?,
         };
         let tunneled = Instant::now();

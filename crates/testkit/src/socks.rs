@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::io;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -38,6 +38,8 @@ pub struct SocksProxy {
     accept: Mutex<Option<JoinHandle<()>>>,
     accepted: Arc<AtomicUsize>,
     connects: Arc<Mutex<Vec<String>>>,
+    /// Hangs up on every new connection.
+    down: Arc<AtomicBool>,
 }
 
 impl SocksProxy {
@@ -49,6 +51,7 @@ impl SocksProxy {
             accept: Mutex::new(None),
             accepted: Arc::default(),
             connects: Arc::default(),
+            down: Arc::default(),
         };
         proxy.listen(listener);
         Ok(proxy)
@@ -67,9 +70,13 @@ impl SocksProxy {
         let config = Arc::clone(&self.config);
         let accepted = Arc::clone(&self.accepted);
         let connects = Arc::clone(&self.connects);
+        let down = Arc::clone(&self.down);
         let task = tokio::spawn(async move {
             while let Ok((stream, _)) = listener.accept().await {
                 accepted.fetch_add(1, Ordering::SeqCst);
+                if down.load(Ordering::SeqCst) {
+                    continue;
+                }
                 let config = Arc::clone(&config);
                 let connects = Arc::clone(&connects);
                 // A failed tunnel only affects the test that owns it.
@@ -86,23 +93,14 @@ impl SocksProxy {
         }
     }
 
-    /// Stops listening, so new connects are refused; open tunnels keep working.
-    pub async fn refuse(&self) {
-        let accept = self
-            .accept
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .take();
-        if let Some(accept) = accept {
-            accept.abort();
-            let _ = accept.await;
-        }
+    /// Hangs up on every new connection, keeping the port; open tunnels keep working.
+    pub fn refuse(&self) {
+        self.down.store(true, Ordering::SeqCst);
     }
 
-    /// Listens again on the same port after [`refuse`](Self::refuse).
-    pub async fn resume(&self) -> io::Result<()> {
-        self.listen(TcpListener::bind(self.addr).await?);
-        Ok(())
+    /// Opens tunnels again after [`refuse`](Self::refuse).
+    pub fn resume(&self) {
+        self.down.store(false, Ordering::SeqCst);
     }
 
     #[must_use]

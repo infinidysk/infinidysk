@@ -144,7 +144,7 @@ impl Client {
     /// route to the providers, such as another SOCKS5 proxy.
     pub fn retire(&self, providers: impl IntoIterator<Item = Provider>) {
         for entry in self.swap(providers).iter() {
-            entry.provider.pool.close();
+            entry.provider.pool.retire();
         }
     }
 
@@ -676,12 +676,39 @@ impl Client {
             return Err(Error::NotFound);
         }
         validate_message_id(message_id)?;
-        let workload = base.workload;
-        let _admitted = self.admit(workload).await;
-        let providers = self.snapshot();
-        if providers.is_empty() {
-            return Err(Error::Unavailable);
+        let _admitted = self.admit(base.workload).await;
+        // A route change retires the pools under a request; it moves to the new ones once.
+        let mut providers = self.snapshot();
+        let mut moved = false;
+        loop {
+            let (result, retired) = self.cascade(&providers, command, message_id, &base).await;
+            if retired && !moved {
+                let next = self.snapshot();
+                if !Arc::ptr_eq(&providers, &next) {
+                    providers = next;
+                    moved = true;
+                    continue;
+                }
+            }
+            return result;
         }
+    }
+
+    /// One pass of [`request`](Self::request) over `providers`; also whether a provider
+    /// was skipped because its pool was retired.
+    #[allow(clippy::significant_drop_tightening)] // False positive: `order` holds only references.
+    async fn cascade(
+        &self,
+        providers: &Arc<[Entry]>,
+        command: Command,
+        message_id: &str,
+        base: &Tag,
+    ) -> (Result<Option<Body>, Error>, bool) {
+        let workload = base.workload;
+        if providers.is_empty() {
+            return (Err(Error::Unavailable), false);
+        }
+        let mut retired = false;
         let mut order: Vec<_> = providers.iter().collect();
         order.sort_by_cached_key(|entry| entry.preference());
 
@@ -749,6 +776,11 @@ impl Client {
                         skipped = true;
                         continue;
                     }
+                    // Retired by a route change: the request moves to the new pools.
+                    Err(Failure::Request(Error::Closed)) if entry.provider.pool.is_closing() => {
+                        retired = true;
+                        continue;
+                    }
                     Ok(body) => {
                         // Only a delivered body proves the provider fully healthy.
                         attempt.finish(if body.is_some() {
@@ -773,7 +805,7 @@ impl Client {
                                 .entry((from, entry.id, reason))
                                 .or_default() += 1;
                         }
-                        return Ok(body);
+                        return (Ok(body), retired);
                     }
                     Err(Failure::Request(Error::NotFound)) => (Outcome::Miss, None),
                     Err(Failure::Request(error)) if error.is_bad_copy() => {
@@ -831,7 +863,7 @@ impl Client {
         };
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
-        Err(match last_error {
+        let error = match last_error {
             // A skipped or failed provider may hold an intact copy.
             Some((error, stats)) if error.is_bad_copy() && (skipped || failed) => {
                 stats.failed(workload);
@@ -841,9 +873,11 @@ impl Client {
                 stats.failed(workload);
                 error
             }
+            None if retired => Error::Closed,
             None if skipped => Error::Unavailable,
             None => Error::NotFound,
-        })
+        };
+        (Err(error), retired)
     }
 }
 

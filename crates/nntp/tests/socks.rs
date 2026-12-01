@@ -48,10 +48,14 @@ fn provider(key: &str, endpoint: Endpoint) -> Provider {
     }
 }
 
-/// A local port nothing listens on.
-async fn closed_port() -> SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap()
+/// A local port nothing listens on, held by a bound socket so no other test takes it.
+fn closed_port() -> (socket2::Socket, SocketAddr) {
+    let socket = socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None).unwrap();
+    socket
+        .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+        .unwrap();
+    let addr = socket.local_addr().unwrap().as_socket().unwrap();
+    (socket, addr)
 }
 
 #[tokio::test]
@@ -280,7 +284,7 @@ async fn a_proxy_outage_blames_no_provider_and_marks_nothing_missing() {
     })
     .await
     .unwrap();
-    socks.refuse().await;
+    socks.refuse();
     let route = proxy_at(socks.addr(), None);
     let client = Client::new((0..2).map(|i| {
         provider(
@@ -304,7 +308,7 @@ async fn a_proxy_outage_blames_no_provider_and_marks_nothing_missing() {
     assert!(servers.iter().all(|s| s.peak_connections() == 0));
 
     // The article was never remembered as missing: it plays once the proxy is back.
-    socks.resume().await.unwrap();
+    socks.resume();
     tokio::time::sleep(Duration::from_millis(1100)).await;
     assert_eq!(
         client.body(id, Workload::Stream, None).await.unwrap().data,
@@ -313,7 +317,7 @@ async fn a_proxy_outage_blames_no_provider_and_marks_nothing_missing() {
 }
 
 #[tokio::test]
-async fn retiring_a_route_stops_its_dials_and_new_requests_take_the_new_route() {
+async fn retiring_a_route_stops_its_dials_and_moves_waiting_requests_to_the_new_route() {
     let corpus = Corpus::generate(1025, 1, SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())
         .await
@@ -348,30 +352,78 @@ async fn retiring_a_route_stops_its_dials_and_new_requests_take_the_new_route() 
         endpoint("127.0.0.1", server.addr().port(), TlsMode::Plain, None),
     )]);
 
-    // The dial on the old route stops at once instead of waiting out its timeout.
-    assert!(waiting.await.unwrap().is_err());
+    // The dial on the old route stops at once, and the waiting request is served on
+    // the new route instead of failing.
+    assert_eq!(waiting.await.unwrap().unwrap().data, corpus.data[..SIZE]);
     assert!(started.elapsed() < Duration::from_secs(2));
     assert_eq!(stalled.accepted(), 1);
-    assert_eq!(
-        client.body(&id, Workload::Health, None).await.unwrap().data,
-        corpus.data[..SIZE]
-    );
 }
 
 #[tokio::test]
 async fn an_unreachable_proxy_is_reported_as_the_proxy() {
-    let endpoint = endpoint(
+    let (_held, closed) = closed_port();
+    // Linux refuses the connect; macOS lets it time out.
+    let endpoint = Endpoint::new(
         "news.invalid",
         119,
         TlsMode::Plain,
-        proxy_at(closed_port().await, None),
-    );
+        None,
+        Duration::from_millis(500),
+    )
+    .unwrap()
+    .with_proxy(Some(proxy_at(closed, None)));
     let error = Connection::connect(&endpoint).await.err().unwrap();
+    let problem = error.connect_problem();
+    assert!(matches!(error, Error::Proxy(_)), "{error:?}");
     assert!(
-        error
-            .connect_problem()
-            .starts_with("The SOCKS5 proxy is unreachable"),
-        "{}",
-        error.connect_problem()
+        [
+            "The SOCKS5 proxy is unreachable",
+            "The SOCKS5 proxy did not answer"
+        ]
+        .iter()
+        .any(|start| problem.starts_with(start)),
+        "{problem}"
     );
+}
+
+#[tokio::test]
+async fn a_tunnel_the_proxy_itself_cannot_open_blames_no_provider() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    // 1: general failure, 3: network unreachable. Both are the proxy's.
+    for code in [1, 3] {
+        let socks = SocksProxy::start(SocksConfig {
+            refuse: Some(code),
+            ..SocksConfig::default()
+        })
+        .await
+        .unwrap();
+        let client = Client::new([provider(
+            "p",
+            endpoint(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                proxy_at(socks.addr(), None),
+            ),
+        )]);
+        for _ in 0..3 {
+            let error = client
+                .body(&corpus.articles[0].message_id, Workload::Stream, None)
+                .await
+                .err()
+                .unwrap();
+            assert!(matches!(error, Error::Unavailable), "{error:?}");
+        }
+        let stats = &client.stats()[0];
+        assert_eq!((stats.trips, stats.connect_failures), (0, 0));
+        let reason = stats.connect_error.clone().unwrap();
+        assert!(
+            reason.contains("SOCKS5 proxy refused the tunnel"),
+            "{reason}"
+        );
+    }
+    assert_eq!(server.peak_connections(), 0);
 }
