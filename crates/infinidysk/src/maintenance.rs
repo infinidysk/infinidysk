@@ -332,6 +332,9 @@ struct Order {
     trigger: RunTrigger,
     /// Review runs remove only these.
     only: Option<HashSet<ItemId>>,
+    /// Review runs remove only files that were due at the reviewed report's time, so the
+    /// count the review showed is what goes; the rest keep waiting.
+    due_by: Option<i64>,
 }
 
 pub enum Stop {
@@ -413,6 +416,7 @@ impl Maintenance {
             dry_run: false,
             trigger: RunTrigger::Window,
             only: None,
+            due_by: None,
         };
         // A manual run holds the slot; try again on the next tick.
         let Ok((slot, cancel)) = self.begin(&run) else {
@@ -471,6 +475,7 @@ impl Maintenance {
             dry_run: false,
             trigger: RunTrigger::Manual,
             only: None,
+            due_by: None,
         })?;
         self.parts.live.step(step, None);
         Ok(claimed)
@@ -708,7 +713,8 @@ impl Maintenance {
                 arrs: Vec::new(),
             })
             .collect();
-        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= at);
+        let due_at = run.due_by.map_or(at, |by| by.min(at));
+        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= due_at);
         let count = |report: &mut MaintenanceReport| {
             report.unlinked = report.files.len() as u64;
             report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
@@ -770,7 +776,7 @@ impl Maintenance {
             } else if self
                 .parts
                 .db
-                .delete_unlinked(id, at, at - UNLINKED_GRACE_MS)
+                .delete_unlinked(id, at, due_at - UNLINKED_GRACE_MS)
                 .await?
             {
                 info!(path = %file.path, "removed an unlinked file");
@@ -1543,6 +1549,7 @@ pub async fn post_run(
         dry_run: body.dry_run,
         trigger: RunTrigger::Manual,
         only: None,
+        due_by: None,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1617,6 +1624,7 @@ pub async fn post_confirm(
         dry_run: false,
         trigger: RunTrigger::Review,
         only: Some(only),
+        due_by: Some(report.at_ms),
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1647,6 +1655,7 @@ mod tests {
             dry_run: true,
             trigger: super::RunTrigger::Manual,
             only: None,
+            due_by: None,
         };
         assert_eq!(sample(&mut generation), (false, false));
         tracker.start(&dry_run);

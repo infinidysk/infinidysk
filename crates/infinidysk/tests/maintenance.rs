@@ -342,7 +342,7 @@ async fn removes_only_files_no_library_link_points_to() {
     assert!(exists(&old[0]).await && exists(&kept[0]).await);
 
     // Every link gone at once holds for review. Confirming accepts the files: the next
-    // run does not hold again, and the one 20 hours later removes them.
+    // run does not hold again, and a run 20 hours after their first sighting removes them.
     for item in &old[..5] {
         fs::remove_file(lib.join(&item.name)).unwrap();
         // Links to other items keep enough links in the library to pass the minimum.
@@ -357,20 +357,34 @@ async fn removes_only_files_no_library_link_points_to() {
         [],
         "a held run records nothing"
     );
-    let confirm = json!({ "at_ms": report["at_ms"] });
+    // A file that turns due between the report and the confirm still waits: the confirm
+    // removes only what the review said it would.
+    let held_at = report["at_ms"].as_i64().unwrap();
+    let first = held_at - 20 * HOUR_MS + 1;
+    db.note_unlinked(&[old[0].id], &[old[0].id], first, 0)
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let confirm = json!({ "at_ms": held_at });
     let report = run(addr, &format!("{JOB}/report/confirm"), confirm).await;
     assert_eq!(
         (report["removed"].as_u64(), report["deferred"].as_u64()),
-        (Some(0), Some(5))
+        (Some(0), Some(5)),
+        "{report}"
     );
+    assert!(exists(&old[0]).await);
+    // The next run does not hold again; it removes the file that is due by now.
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
-    assert_eq!(report["deferred"], 5);
-    let reviewed: Vec<&Item> = old[..5].iter().collect();
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(1), Some(4))
+    );
+    let reviewed: Vec<&Item> = old[1..5].iter().collect();
     age(&reviewed).await;
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
-    assert_eq!(report["removed"], 5);
+    assert_eq!(report["removed"], 4);
     assert!(exists(&kept[0]).await);
 
     // A run with no unlinked files left still removes the empty folders a stopped run left.
