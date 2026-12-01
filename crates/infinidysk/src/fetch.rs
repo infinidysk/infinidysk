@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use infinidysk_queue::nzb::MAX_NZB;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{CONTENT_DISPOSITION, LOCATION};
+use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, LOCATION};
 use reqwest::{Client, Url, redirect};
 
 /// Covers DNS, every redirect and the whole body.
@@ -17,10 +17,12 @@ const MAX_REDIRECTS: usize = 10;
 const METADATA_V6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
 /// Many indexers only hand NZBs to clients that look like SABnzbd.
 pub(crate) const USER_AGENT: &str = "SABnzbd/5.1.3";
+/// The job name newznab indexers send.
+const DNZB_NAME: &str = "x-dnzb-name";
 
 pub struct Fetched {
-    /// From `Content-Disposition`, else a path segment ending in `.nzb`.
-    pub file_name: Option<String>,
+    /// Job names the response suggests, best first; see [`names`].
+    pub names: Vec<String>,
     pub body: Vec<u8>,
 }
 
@@ -48,7 +50,8 @@ impl Fetcher {
             .unwrap_or_else(|_| Err("Fetching the NZB timed out after 60 seconds.".to_owned()))
     }
 
-    async fn follow(&self, mut url: Url) -> Result<Fetched, String> {
+    async fn follow(&self, asked: Url) -> Result<Fetched, String> {
+        let mut url = asked.clone();
         for _ in 0..=MAX_REDIRECTS {
             allowed(&url)?;
             let mut response = self
@@ -72,12 +75,7 @@ impl Fetcher {
             if !status.is_success() {
                 return Err(format!("The indexer answered {status}."));
             }
-            let file_name = response
-                .headers()
-                .get(CONTENT_DISPOSITION)
-                .and_then(|v| v.to_str().ok())
-                .and_then(disposition_name)
-                .or_else(|| path_name(&url));
+            let names = names(response.headers(), &asked, &url);
             let mut body = Vec::new();
             while let Some(chunk) = response.chunk().await.map_err(|e| reason(&e))? {
                 if (body.len() + chunk.len()) as u64 > MAX_NZB {
@@ -85,7 +83,7 @@ impl Fetcher {
                 }
                 body.extend_from_slice(&chunk);
             }
-            return Ok(Fetched { file_name, body });
+            return Ok(Fetched { names, body });
         }
         Err(format!(
             "The indexer redirected more than {MAX_REDIRECTS} times."
@@ -156,6 +154,49 @@ fn reason(error: &reqwest::Error) -> String {
     out
 }
 
+/// Job names the response suggests, best first: `X-DNZB-Name`, the `Content-Disposition`
+/// file name, then an NZB file name in the last path segment of the URL asked for and
+/// of the URL redirected to. A `.gz` or `.bz2` suffix is dropped, as for uploads. The
+/// caller takes the first that is a valid NZB name.
+///
+/// Two departures from SABnzbd, both on purpose: a last path segment that does not name
+/// an NZB file is never used (an opaque `/api` or an id would give many jobs one name),
+/// and nothing comes from the query string, which can carry an indexer API key.
+fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<String> {
+    let header = |name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
+    };
+    let dnzb = header(DNZB_NAME).map(str::to_owned);
+    let disposition = header(CONTENT_DISPOSITION.as_str()).and_then(disposition_name);
+    [dnzb, disposition, path_name(asked), path_name(served)]
+        .into_iter()
+        .flatten()
+        .filter_map(|name| uncompressed(&name))
+        .collect()
+}
+
+/// `name` without a `.gz` or `.bz2` suffix; `None` when nothing is left.
+fn uncompressed(name: &str) -> Option<String> {
+    let name = name.trim();
+    let name = strip_suffix(name, ".gz")
+        .or_else(|| strip_suffix(name, ".bz2"))
+        .unwrap_or(name)
+        .trim_end();
+    (!name.is_empty()).then(|| name.to_owned())
+}
+
+/// `s` without `suffix`, compared ignoring ASCII case.
+fn strip_suffix<'a>(s: &'a str, suffix: &str) -> Option<&'a str> {
+    let cut = s.len().checked_sub(suffix.len())?;
+    if s.get(cut..)?.eq_ignore_ascii_case(suffix) {
+        s.get(..cut)
+    } else {
+        None
+    }
+}
+
 /// `filename*=UTF-8''…` or `filename="…"`.
 fn disposition_name(value: &str) -> Option<String> {
     let mut plain = None;
@@ -178,16 +219,17 @@ fn disposition_name(value: &str) -> Option<String> {
     plain.filter(|n| !n.is_empty())
 }
 
-/// The last path segment when it names an NZB file; other segments are often ids.
+/// The last path segment when it names an NZB file (`.nzb`, `.nzb.gz` or `.nzb.bz2`);
+/// other segments are often ids.
 fn path_name(url: &Url) -> Option<String> {
     let last = url.path_segments()?.next_back()?;
     let last = percent_encoding::percent_decode_str(last)
         .decode_utf8()
         .ok()?;
-    let is_nzb = last.len() > 4
-        && last
-            .get(last.len() - 4..)
-            .is_some_and(|e| e.eq_ignore_ascii_case(".nzb"));
+    let plain = strip_suffix(&last, ".gz")
+        .or_else(|| strip_suffix(&last, ".bz2"))
+        .unwrap_or(&last);
+    let is_nzb = strip_suffix(plain, ".nzb").is_some_and(|stem| !stem.is_empty());
     is_nzb.then(|| last.into_owned())
 }
 
@@ -225,5 +267,35 @@ mod tests {
             Some("a b.nzb")
         );
         assert_eq!(path_name(&url("http://h/api?t=get&id=abc")), None);
+        assert_eq!(
+            path_name(&url("http://h/a.NZB.GZ")).as_deref(),
+            Some("a.NZB.GZ")
+        );
+        assert_eq!(path_name(&url("http://h/.nzb")), None);
+        assert_eq!(path_name(&url("http://h/a.gz")), None);
+    }
+
+    #[test]
+    fn names_are_ranked_and_lose_a_compression_suffix() {
+        let url = |s: &str| Url::parse(s).expect("valid url literal");
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            CONTENT_DISPOSITION,
+            r#"attachment; filename="b.nzb.gz""#.parse().expect("valid header"),
+        );
+        headers.insert(DNZB_NAME, " a ".parse().expect("valid header"));
+        assert_eq!(
+            names(&headers, &url("http://h/c.nzb.bz2"), &url("http://h/d.nzb")),
+            ["a", "b.nzb", "c.nzb", "d.nzb"]
+        );
+        assert_eq!(
+            names(
+                &HeaderMap::new(),
+                &url("http://h/api?n=x.nzb"),
+                &url("http://h/1")
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(uncompressed(" .GZ "), None);
     }
 }
