@@ -657,7 +657,8 @@ pub struct Handoff {
     pub path: String,
     /// The item it points at or copies.
     pub item: ItemId,
-    /// The job it was handed off with; absent for files carried over from C#.
+    /// The job it was handed off with; absent when C# recorded none or its history row
+    /// was not imported.
     pub job: Option<JobId>,
     /// Set for copies, which hold the item's bytes.
     pub size: Option<u64>,

@@ -172,6 +172,15 @@ struct FileRow {
     repair_pending: bool,
 }
 
+/// A C# item with the STRM file or symlink C# made for it.
+#[derive(sqlx::FromRow)]
+struct GeneratedRow {
+    id: String,
+    job: Option<String>,
+    strm: Option<String>,
+    link: Option<String>,
+}
+
 #[derive(sqlx::FromRow)]
 struct HistoryRow {
     id: String,
@@ -276,7 +285,6 @@ pub async fn apply_with_progress(
     convert_files(tree.files, &blobs, client, &nzbs, db, &mut done, &progress).await?;
     progress(Progress::counting(Stage::Finishing));
     let items: HashSet<Uuid> = db.item_ids().await?.into_iter().map(|i| i.0).collect();
-    record_handoffs(&mut cs, db, &items).await?;
 
     let finished: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
     let rows: Vec<HistoryRow> = sqlx::query_as(concat!(
@@ -336,6 +344,8 @@ pub async fn apply_with_progress(
         db.import_history(chunk).await?;
     }
     done.history = history.len() as u64;
+    let jobs: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
+    record_handoffs(&mut cs, db, &items, &jobs).await?;
     let stamped = stamp_download_ids(config, db).await?;
     tracing::info!(
         folders = stamped,
@@ -508,7 +518,8 @@ pub async fn retry_files(
         .map(|i| i.0)
         .filter(|i| ids.contains(i))
         .collect();
-    record_handoffs(&mut cs, db, &written).await?;
+    let jobs: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
+    record_handoffs(&mut cs, db, &written, &jobs).await?;
     drop(cs);
     stamp_download_ids(config, db).await?;
     Ok(done)
@@ -698,30 +709,44 @@ fn log_files(done: &Imported, total: u64) {
 }
 
 /// Records the STRM files and symlinks C# made for `items`, so cleanup removes them
-/// with their item.
+/// with their item, or with their job's history row when `jobs` holds it, as it does
+/// our own. A job missing from `jobs` is left off, so its handoff is not swept at once.
 async fn record_handoffs(
     cs: &mut sqlx::SqliteConnection,
     db: &Db,
     items: &HashSet<Uuid>,
+    jobs: &HashSet<JobId>,
 ) -> Result<(), Error> {
-    let generated: Vec<(String, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT Id, GeneratedStrmPath, GeneratedSymlinkPath FROM DavItems \
+    // C# clears `HistoryItemId` when it removes the history row; `jobs` still guards
+    // against a row this import left out.
+    let generated: Vec<GeneratedRow> = sqlx::query_as(
+        "SELECT Id AS id, HistoryItemId AS job, GeneratedStrmPath AS strm, \
+         GeneratedSymlinkPath AS link FROM DavItems \
          WHERE GeneratedStrmPath IS NOT NULL OR GeneratedSymlinkPath IS NOT NULL",
     )
     .fetch_all(&mut *cs)
     .await?;
-    // ponytail: C# handoffs carry no job, so cleanup removes them only once their item is
-    // gone; a job no Arr imported keeps its C# STRMs until then.
     let handoffs: Vec<Handoff> = generated
         .into_iter()
-        .filter_map(|(id, strm, link)| {
-            let id = uuid(&id).filter(|id| items.contains(id))?;
-            Some([strm, link].into_iter().flatten().map(move |path| Handoff {
-                path,
-                item: ItemId(id),
-                job: None,
-                size: None,
-            }))
+        .filter_map(|row| {
+            let id = uuid(&row.id).filter(|id| items.contains(id))?;
+            let job = row
+                .job
+                .as_deref()
+                .and_then(uuid)
+                .map(JobId)
+                .filter(|job| jobs.contains(job));
+            Some(
+                [row.strm, row.link]
+                    .into_iter()
+                    .flatten()
+                    .map(move |path| Handoff {
+                        path,
+                        item: ItemId(id),
+                        job,
+                        size: None,
+                    }),
+            )
         })
         .flatten()
         .collect();
@@ -1957,7 +1982,7 @@ mod tests {
                Type INTEGER, SubType INTEGER, FileSize INTEGER, FileBlobId TEXT, NzbBlobId TEXT,
                ReleaseDate INTEGER, LastHealthCheck INTEGER, NextHealthCheck INTEGER,
                HealthRepairPending INTEGER DEFAULT 0, GeneratedStrmPath TEXT,
-               GeneratedSymlinkPath TEXT, ArrDownloadId TEXT);
+               GeneratedSymlinkPath TEXT, ArrDownloadId TEXT, HistoryItemId TEXT);
              CREATE TABLE HistoryItems (Id TEXT, CreatedAt TEXT, FileName TEXT, JobName TEXT,
                Category TEXT, DownloadStatus INTEGER, TotalSegmentBytes INTEGER,
                DownloadTimeSeconds INTEGER, FailMessage TEXT, DownloadDirId TEXT,
@@ -2353,6 +2378,59 @@ mod tests {
                 db.job_at("/content/tv/a").await.unwrap(),
                 Some((JobId(download), "a".to_owned()))
             );
+        });
+    }
+
+    #[test]
+    fn csharp_strm_files_are_swept_with_their_jobs_history() {
+        rt().block_on(async {
+            use sqlx::ConnectOptions as _;
+            let (cs, dir) = seed("/content", "/content/job").await;
+            let mut c = sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(cs.join("db.sqlite"))
+                .connect()
+                .await
+                .unwrap();
+            let job = Uuid::now_v7();
+            sqlx::query(
+                "INSERT INTO HistoryItems VALUES ($1, '2025-01-01 00:00:00', 'b.nzb', 'b', '', \
+                 1, 100, 1, NULL, NULL, NULL)",
+            )
+            .bind(job.to_string().to_uppercase())
+            .execute(&mut c)
+            .await
+            .unwrap();
+            // One file of a job with history, one whose history row C# no longer has.
+            for (name, history) in [("a", Some(job)), ("b", Some(Uuid::now_v7()))] {
+                sqlx::query(
+                    "INSERT INTO DavItems (Id, ParentId, Name, Path, CreatedAt, Type, SubType, \
+                     FileSize, FileBlobId, GeneratedStrmPath, HistoryItemId) \
+                     VALUES ($1, $2, $3, $4, '2025-01-01 00:00:00', 2, 203, 100, $5, $6, $7)",
+                )
+                .bind(Uuid::now_v7().to_string())
+                .bind(dir.to_string())
+                .bind(format!("{name}.mkv"))
+                .bind(format!("/content/job/{name}.mkv"))
+                .bind(multipart_blob(&cs.join("blobs")))
+                .bind(format!("/strm/{name}.strm"))
+                .bind(history.map(|h| h.to_string().to_uppercase()))
+                .execute(&mut c)
+                .await
+                .unwrap();
+            }
+            let db = Db::connect(&format!("sqlite:{}", tmp().join("db.sqlite").display()))
+                .await
+                .unwrap();
+            let client = Client::new(Vec::<infinidysk_nntp::Provider>::new());
+            let done = apply(&cs, &db, &client, "/mnt").await.unwrap();
+            assert_eq!(done.files, 2, "{done}");
+            assert_eq!(db.stale_handoffs().await.unwrap(), []);
+
+            assert_eq!(db.delete_history(&[JobId(job)]).await.unwrap(), 1);
+            let stale = db.stale_handoffs().await.unwrap();
+            let paths: Vec<&str> = stale.iter().map(|h| h.path.as_str()).collect();
+            assert_eq!(paths, ["/strm/a.strm"]);
+            assert_eq!(stale[0].job, Some(JobId(job)));
         });
     }
 
