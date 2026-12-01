@@ -524,7 +524,7 @@ async fn run(
                         edit(index, &|r| r.applied = true);
                         Ok(())
                     }
-                    Err(reason) => Err(Stop::Failed(reason)),
+                    Err(stop) => Err(stop),
                 }
             }
             Ok(Measured::Inconclusive) => Err(Stop::Failed(
@@ -780,21 +780,24 @@ fn best_depth(samples: &[Sample]) -> Option<usize> {
 }
 
 /// Saves `depth` for `provider` unless its connection settings or the route to it
-/// changed meanwhile. `generation` is the route's when the test started.
+/// changed meanwhile. `generation` is the route's when the test started. A route
+/// change cancels the test, as it does while measuring.
 async fn save_depth(
     admin: &Admin,
     provider: &config::Provider,
     depth: u8,
     generation: u64,
-) -> Result<(), String> {
+) -> Result<(), Stop> {
     let mut store = admin.config.write().await;
     // Saves apply under this lock, so a route change since the start has counted.
     if admin.live.route().0 != generation {
-        return Err("the provider proxy changed during the test; nothing was saved".to_owned());
+        return Err(Stop::Cancelled("the provider proxy changed"));
     }
     let mut next = store.settings().clone();
     let Some(target) = next.providers.iter_mut().find(|p| p.id == provider.id) else {
-        return Err("the provider was removed during the test".to_owned());
+        return Err(Stop::Failed(
+            "the provider was removed during the test".to_owned(),
+        ));
     };
     if (
         &target.hostname,
@@ -809,18 +812,23 @@ async fn save_depth(
         &provider.username,
         provider.max_connections,
     ) {
-        return Err("the provider was edited during the test; nothing was saved".to_owned());
+        return Err(Stop::Failed(
+            "the provider was edited during the test; nothing was saved".to_owned(),
+        ));
     }
     if target.pipeline_depth == depth {
         return Ok(());
     }
     target.pipeline_depth = depth;
-    store.save(next).await.map_err(|e| e.to_string())?;
+    store
+        .save(next)
+        .await
+        .map_err(|e| Stop::Failed(e.to_string()))?;
     admin
         .live
         .apply(store.settings())
         .await
-        .map_err(|e| format!("saved, but could not apply: {e:#}"))
+        .map_err(|e| Stop::Failed(format!("saved, but could not apply: {e:#}")))
 }
 
 #[cfg(test)]
