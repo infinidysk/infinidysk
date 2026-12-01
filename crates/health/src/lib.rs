@@ -56,6 +56,8 @@ const REJECT_IDS: usize = 200;
 /// Identical `action_needed` results before checks go weekly.
 const ACTION_NEEDED_SETTLE: i64 = 3;
 const RETENTION_MS: i64 = 30 * DAY_MS;
+/// Tries at recording playback's holes while other writes of the same metadata win.
+const REPORT_ATTEMPTS: u32 = 4;
 /// Config key set once every enabled Arr was reconciled, so its owner backfill and link
 /// adoption ran.
 pub const BACKFILLED_KEY: &str = "reconcile.linked_at";
@@ -524,24 +526,27 @@ impl Health {
 
     /// Records segments playback found `missing` or `corrupt` (flat indices across parts)
     /// as the first confirmed miss of `id`, and checks it next.
-    // ponytail: a check of `id` running meanwhile may overwrite these holes; the next
-    // playback reports them again.
+    ///
+    /// The holes are merged into the metadata and never replace a newer write of it. If
+    /// other writes win every attempt, the miss still counts without them: the check may
+    /// then not probe those segments, and the next playback reports them again.
     pub async fn report(
         &self,
         id: ItemId,
         missing: &[usize],
         corrupt: &[usize],
     ) -> Result<(), Error> {
-        let Some((item, mut status)) = self.db.health(id).await? else {
+        let Some((item, _)) = self.db.health(id).await? else {
             return Ok(());
         };
-        if let Some((blob_id, mut meta)) = self.meta(&item).await?
-            && check::mark(&mut meta, missing, corrupt)
-        {
-            self.db
-                .update_blob(blob_id, &blob::encode_meta(&meta)?)
-                .await?;
+        let read = self.meta_generation(&item).await?;
+        if !self.save_holes(&item, read, missing, corrupt).await? {
+            tracing::warn!(item = %item.id, path = %item.path, reason = "its stored metadata kept changing", "could not record the segments playback found damaged");
         }
+        // Read after the holes are saved, which a check may have delayed.
+        let Some((_, mut status)) = self.db.health(id).await? else {
+            return Ok(());
+        };
         if matches!(
             status.state,
             HealthState::Unchecked | HealthState::Healthy | HealthState::Degraded
@@ -564,6 +569,33 @@ impl Health {
             self.wake.notify_one();
         }
         Ok(())
+    }
+
+    /// Adds holes to the metadata `read` from `item`, writing only over the bytes they
+    /// were added to and reading again when another write got there first. `false` when
+    /// every attempt lost.
+    async fn save_holes(
+        &self,
+        item: &Item,
+        mut read: Option<(BlobId, i64, FileMeta)>,
+        missing: &[usize],
+        corrupt: &[usize],
+    ) -> Result<bool, Error> {
+        for _ in 0..REPORT_ATTEMPTS {
+            let Some((blob_id, generation, mut meta)) = read else {
+                return Ok(true);
+            };
+            if !check::mark(&mut meta, missing, corrupt)
+                || self
+                    .db
+                    .update_blob_if(blob_id, generation, &blob::encode_meta(&meta)?)
+                    .await?
+            {
+                return Ok(true);
+            }
+            read = self.meta_generation(item).await?;
+        }
+        Ok(false)
     }
 
     async fn check(
@@ -1577,5 +1609,59 @@ mod tests {
         assert!((9 * DAY_MS..=11 * DAY_MS).contains(&next));
         assert!(cadence(0, now) - now <= CADENCE_CAP_MS * 11 / 10);
         assert!(cadence(now, now) - now >= HOUR_MS * 9 / 10);
+    }
+
+    #[tokio::test]
+    async fn a_playback_report_keeps_holes_a_check_saved_after_the_report_read() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let mut item = Item::child(&content, "a.mkv", ItemKind::NzbFile).unwrap();
+        let blob_id = BlobId::new();
+        item.meta_blob = Some(blob_id);
+        let segment = infinidysk_core::Segment {
+            id: "a@loopback".into(),
+            size: 1,
+            fallbacks: Vec::new(),
+        };
+        let meta = FileMeta::Nzb(infinidysk_core::NzbFile {
+            segments: infinidysk_core::Segments {
+                items: vec![segment; 3],
+                sizes_trusted: true,
+                missing: Vec::new(),
+                corrupt: Vec::new(),
+            },
+            proof: None,
+        });
+        let encoded = blob::encode_meta(&meta).unwrap();
+        db.insert(std::slice::from_ref(&item), &[(blob_id, &encoded)])
+            .await
+            .unwrap();
+        let (_arr, arr) = watch::channel(Vec::new());
+        let (_settings, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), Arc::new(Client::new([])), arr, settings).unwrap();
+
+        let report_read = health.meta_generation(&item).await.unwrap();
+        // A check saves its own hole between the report's read and its write.
+        let (_, generation, mut checked) = health.meta_generation(&item).await.unwrap().unwrap();
+        assert!(check::mark(&mut checked, &[0], &[]));
+        let checked = blob::encode_meta(&checked).unwrap();
+        assert!(
+            db.update_blob_if(blob_id, generation, &checked)
+                .await
+                .unwrap()
+        );
+        assert!(
+            health
+                .save_holes(&item, report_read, &[1], &[2])
+                .await
+                .unwrap()
+        );
+
+        let (_, _, FileMeta::Nzb(saved)) = health.meta_generation(&item).await.unwrap().unwrap()
+        else {
+            panic!("a plain file")
+        };
+        assert_eq!(saved.segments.missing, [0, 1]);
+        assert_eq!(saved.segments.corrupt, [2]);
     }
 }
