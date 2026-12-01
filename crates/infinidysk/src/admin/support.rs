@@ -560,9 +560,13 @@ fn write(
 
 /// URL query values, URL logins, `Authorization` values and API key headers.
 ///
+/// An `X-Api-Key` value is opaque, so it is redacted to its closing quote when quoted
+/// (as in a logged header map) and to the end of the line otherwise, never to the first
+/// comma or semicolon.
+///
 /// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
 /// `api-key`), since indexers and proxies spell them every way.
-static CREDENTIALS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
+static CREDENTIALS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
         (
@@ -572,7 +576,11 @@ static CREDENTIALS: LazyLock<[(Regex, &str); 4]> = LazyLock::new(|| {
             "${1}[REDACTED]",
         ),
         (
-            re(r#"(?i)\b(x-api-key"?\s*[:=]\s*"?)[^\s"',;]+"#),
+            re(r#"(?i)\b(x-api-key"?\s*[:=]\s*")(?:[^"\\]|\\.)+"#),
+            "${1}[REDACTED]",
+        ),
+        (
+            re(r#"(?i)\b(x-api-key"?\s*[:=][ \t]*)[^"\s][^\r\n]*"#),
             "${1}[REDACTED]",
         ),
         (
@@ -730,12 +738,34 @@ mod tests {
         );
         let mut r = Redactor::new(&settings);
         let out = r.redact(
-            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 https://h/api?t=search&api-key=abc123&Client_Secret=xyz&sig=s1 X-Api-Key: k3y Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
+            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 https://h/api?t=search&api-key=abc123&Client_Secret=xyz&sig=s1 Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
         );
         assert_eq!(
             out,
-            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] X-Api-Key: [REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
+            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
-        assert_eq!((r.secrets_found, r.credentials_found), (4, 7));
+        assert_eq!((r.secrets_found, r.credentials_found), (4, 6));
+    }
+
+    /// An API key header value the config does not know is redacted whole, even when it
+    /// contains a comma or a semicolon.
+    #[test]
+    fn redacts_whole_api_key_header_values() {
+        let mut r = Redactor::new(&Settings::default());
+        let out = r.redact(
+            "X-Api-Key: part1,part2;part3\n\
+             headers {\"x-api-key\": \"a,b;c\\\"d\", \"accept\": \"*/*\"}\n\
+             x-api-key=e,f g",
+        );
+        assert_eq!(
+            out,
+            "X-Api-Key: [REDACTED]\n\
+             headers {\"x-api-key\": \"[REDACTED]\", \"accept\": \"*/*\"}\n\
+             x-api-key=[REDACTED]"
+        );
+        for leaked in ["part2", "part3", "b;c", "d\\\"", ",f"] {
+            assert!(!out.contains(leaked), "{leaked} leaked");
+        }
+        assert_eq!(r.credentials_found, 3);
     }
 }
