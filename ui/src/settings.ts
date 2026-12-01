@@ -39,7 +39,12 @@ export function usePatchSettings() {
         return await body(api.PATCH("/api/v1/settings", { body: { revision, changes } }));
       } catch (error) {
         if (!(error instanceof HttpError) || error.status !== 409) throw error;
-        void client.invalidateQueries({ queryKey: ["settings"] });
+        // Reloaded before the user is asked to retry, so the retry carries the new revision.
+        try {
+          client.setQueryData(["settings"], await body(api.GET("/api/v1/settings")));
+        } catch {
+          throw new HttpError(409, "Settings changed elsewhere since this page loaded, and reloading them failed. Reload the page, then make the change again.");
+        }
         throw new HttpError(409, "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again.");
       }
     },
