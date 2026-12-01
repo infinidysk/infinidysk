@@ -691,7 +691,7 @@ function Details({
                             </span>
                             <span className="min-w-0">
                               <CheckStatus check={c} />
-                              {c.message && <span className="text-muted-foreground block text-xs">{c.message}</span>}
+                              {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
                             </span>
                           </li>
                         ))}
