@@ -82,6 +82,12 @@ pub struct Auth {
     pub(crate) sso: crate::oidc::Sso,
 }
 
+fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
+    extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(peer)| peer.ip())
+}
+
 impl Auth {
     pub async fn load(db: Db, config: Arc<RwLock<ConfigStore>>) -> Result<Self, LoadError> {
         let admin = db
@@ -202,12 +208,16 @@ impl Auth {
         match mode {
             AuthMode::Required => false,
             AuthMode::Disabled => true,
-            AuthMode::Local => self.client_ip(headers, extensions).await.is_some_and(local),
+            AuthMode::Local => self
+                .client_ip(headers, peer_ip(extensions))
+                .await
+                .is_some_and(local),
         }
     }
 
     /// The client's address, read through `network.trusted_proxies`.
-    async fn client_ip(&self, headers: &HeaderMap, extensions: &Extensions) -> Option<IpAddr> {
+    async fn client_ip(&self, headers: &HeaderMap, peer: Option<IpAddr>) -> Option<IpAddr> {
+        let peer = peer?;
         let trusted: Vec<_> = self
             .config
             .read()
@@ -218,8 +228,7 @@ impl Auth {
             .iter()
             .filter_map(|p| infinidysk_webdav::parse_proxy(p))
             .collect();
-        let ConnectInfo(peer) = extensions.get::<ConnectInfo<SocketAddr>>()?;
-        infinidysk_webdav::client_ip(headers, peer.ip(), &trusted)
+        infinidysk_webdav::client_ip(headers, peer, &trusted)
     }
 
     async fn issue(&self, headers: &HeaderMap, admin: &Admin) -> [(header::HeaderName, String); 1] {
@@ -579,7 +588,8 @@ pub(crate) async fn login(
     let Some(admin) = auth.admin.read().await.clone() else {
         return Err(Fail::Unauthorized);
     };
-    let client = Client::new(auth.client_ip(&headers, &extensions).await);
+    let peer = peer_ip(&extensions);
+    let client = Client::new(auth.client_ip(&headers, peer).await.or(peer));
     let attempt = auth
         .throttle
         .begin(client, Instant::now())

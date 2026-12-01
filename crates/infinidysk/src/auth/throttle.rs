@@ -174,6 +174,7 @@ impl Throttle {
         started.map(|()| Attempt {
             throttle: self,
             client,
+            active: true,
         })
     }
 }
@@ -183,18 +184,20 @@ impl Throttle {
 pub(crate) struct Attempt<'a> {
     throttle: &'a Throttle,
     client: Client,
+    active: bool,
 }
 
 impl Attempt<'_> {
     /// The password was right: the client starts over.
-    pub(crate) fn succeeded(self) {
+    pub(crate) fn succeeded(mut self) {
         let mut table = self.throttle.table();
         table.land(self.client);
         table.clients.remove(&self.client);
+        self.active = false;
     }
 
     /// The password was wrong. Returns how long the client is now blocked, if it is.
-    pub(crate) fn failed(self, now: Instant) -> Option<Duration> {
+    pub(crate) fn failed(mut self, now: Instant) -> Option<Duration> {
         let mut table = self.throttle.table();
         table.land(self.client);
         let record = table
@@ -210,6 +213,7 @@ impl Attempt<'_> {
         if let Some(block) = block {
             record.blocked_until = now + block;
         }
+        self.active = false;
         drop(table);
         block
     }
@@ -217,7 +221,9 @@ impl Attempt<'_> {
 
 impl Drop for Attempt<'_> {
     fn drop(&mut self) {
-        self.throttle.table().land(self.client);
+        if self.active {
+            self.throttle.table().land(self.client);
+        }
     }
 }
 

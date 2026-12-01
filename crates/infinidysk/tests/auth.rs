@@ -289,6 +289,8 @@ async fn login_throttles_each_client_on_its_own() {
                 .method("POST")
                 .uri("/api/v1/auth/login")
                 .header(header::CONTENT_TYPE, "application/json")
+                // Both untrusted peers claim the same forwarded address.
+                .header("x-forwarded-for", "192.0.2.1")
                 .extension(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 1)))
                 .body(Body::from(body))
                 .unwrap();
