@@ -1401,7 +1401,7 @@ async fn a_hidden_file_waits_while_another_replacement_is_queued() {
 }
 
 /// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
-/// after other repairs filled the limit, the file is not deleted.
+/// after other repairs filled the limit, the file is not deleted and needs attention.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
     failed_replacement(false, true).await;
@@ -1530,12 +1530,30 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
     let status = reconcile().await;
     let calls = log.0.lock().unwrap().clone();
     assert_eq!(count(&blocklist), 1, "never blocklisted twice: {calls:?}");
+    if uncharged_at_limit {
+        // Nothing is left to wait for: the file needs attention, with the next time.
+        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        assert_eq!(
+            (status.state, status.hidden_until),
+            (HealthState::ActionNeeded, None)
+        );
+        let checks = db.item_checks(item.id, 5).await.unwrap();
+        assert_eq!(checks[0].repair, Repair::ActionNeeded);
+        assert!(
+            checks[0]
+                .message
+                .as_deref()
+                .is_some_and(|m| m.contains("the next automatic one is allowed after")),
+            "{checks:?}"
+        );
+        return;
+    }
     assert_eq!(
         (status.state, status.repair_attempts),
         (HealthState::Hidden, 1),
         "the same attempt"
     );
-    if queued || uncharged_at_limit {
+    if queued {
         assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
         assert_eq!(status.hidden_until, hidden.hidden_until);
         return;

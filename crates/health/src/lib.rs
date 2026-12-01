@@ -982,7 +982,11 @@ impl Health {
                 .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
                 .await?;
             match admission {
-                Admission::Allowed { attempt, new } => Some((attempt, new)),
+                Admission::Allowed {
+                    attempt,
+                    new,
+                    granted,
+                } => Some((attempt, new, granted)),
                 Admission::Capped { until } => {
                     return self.give_up(item, status, &capped(until)).await;
                 }
@@ -991,8 +995,8 @@ impl Health {
         // Blocklisting makes the Arr search, so the shared search limit applies first.
         if !owner.replaced() && !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
-            if let Some((attempt, true)) = attempt {
-                self.db.discard_replacement(attempt).await?;
+            if let Some((attempt, new, granted)) = attempt {
+                self.give_back(attempt, new, granted).await?;
             }
             let next = HealthStatus {
                 next_check: Some(now + SEARCH_WAIT_MS),
@@ -1029,11 +1033,11 @@ impl Health {
                 // A replacement the Arr already had queued is not one we asked for; an
                 // attempt this repair resumed may have caused it, so that one stays.
                 let attempt = match (requested, attempt) {
-                    (arr::Requested::Underway, Some((attempt, true))) => {
-                        self.db.discard_replacement(attempt).await?;
+                    (arr::Requested::Underway, Some((attempt, new, granted))) if new || granted => {
+                        self.give_back(attempt, new, granted).await?;
                         None
                     }
-                    (_, attempt) => attempt.map(|(attempt, _)| attempt),
+                    (_, attempt) => attempt.map(|(attempt, ..)| attempt),
                 };
                 self.reject(item, &job_name).await?;
                 self.count(REPAIRED);
@@ -1110,6 +1114,17 @@ impl Health {
             next.next_check = Some(now + backoff);
         }
         self.db.set_health(item.id, &next, status.recheck).await?;
+        Ok(())
+    }
+
+    /// Gives back an attempt that asked the Arr for nothing: one the repair started is
+    /// dropped, a grant it took is unused again. A resumed attempt stays.
+    async fn give_back(&self, attempt: uuid::Uuid, new: bool, granted: bool) -> Result<(), Error> {
+        if new {
+            self.db.discard_replacement(attempt).await?;
+        } else if granted {
+            self.db.release_grant(attempt).await?;
+        }
         Ok(())
     }
 
@@ -1245,29 +1260,32 @@ impl Health {
         // Deleting is destructive: it continues the attempt that hid the file, or, when the
         // Arr had queued that replacement by itself, needs a slot of its own (§7.4).
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
-        let (attempt, new) = match self
+        let (attempt, new, granted) = match self
             .db
             .charged_replacement(item.id, arr.id, requested)
             .await?
         {
-            Some(attempt) => (attempt, false),
+            Some(attempt) => (attempt, false, false),
             None => match self
                 .db
                 .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
                 .await?
             {
-                Admission::Allowed { attempt, new } => (attempt, new),
-                Admission::Capped { .. } => {
-                    tracing::info!(path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
-                    return Ok(false);
+                Admission::Allowed {
+                    attempt,
+                    new,
+                    granted,
+                } => (attempt, new, granted),
+                Admission::Capped { until } => {
+                    // The failed replacement leaves nothing to wait for.
+                    self.give_up(item, status, &capped(until)).await?;
+                    return Ok(true);
                 }
             },
         };
         if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; searching again waits");
-            if new {
-                self.db.discard_replacement(attempt).await?;
-            }
+            self.give_back(attempt, new, granted).await?;
             return Ok(false);
         }
         let asked = arr::search_again(&self.http, arr, owner);
