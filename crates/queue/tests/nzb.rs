@@ -1,6 +1,8 @@
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
+
 use std::io::Write;
 
-use infinidysk_queue::nzb::{Error, Segment, decompress, parse};
+use infinidysk_queue::nzb::{Error, MAX_NZB, Segment, decompress, parse};
 
 const NZB: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
@@ -115,4 +117,130 @@ fn sample_nzbs_parse() {
             Err(e) => println!("#{i}: {e}"),
         }
     }
+}
+
+fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz.write_all(data).unwrap();
+    bz.finish().unwrap()
+}
+
+/// A one-file NZB after `prolog`, its subject given as bytes in the document's encoding.
+fn one_file(prolog: &str, subject: &[u8]) -> Vec<u8> {
+    [
+        prolog.as_bytes(),
+        b"<nzb><file subject=\"",
+        subject,
+        b"\"><segments><segment bytes=\"1\" number=\"1\">a@x</segment></segments></file></nzb>",
+    ]
+    .concat()
+}
+
+fn subject(xml: &[u8]) -> String {
+    parse(xml).unwrap().files.remove(0).subject
+}
+
+#[test]
+fn reads_bzip2_including_concatenated_streams() {
+    let bz = bzip2(NZB.as_bytes());
+    assert_eq!(decompress(&bz).unwrap(), NZB.as_bytes());
+
+    let (head, tail) = NZB.as_bytes().split_at(NZB.len() / 2);
+    let streams = [bzip2(head), bzip2(tail)].concat();
+    assert_eq!(decompress(&streams).unwrap(), NZB.as_bytes());
+
+    assert!(matches!(
+        decompress(&bz[..bz.len() / 2]),
+        Err(Error::Decompress(_))
+    ));
+}
+
+#[test]
+fn bzip2_output_is_capped() {
+    // Concatenated copies of one stream: past the cap without compressing 256 MB.
+    let megabyte = bzip2(&vec![b' '; 1_000_000]);
+    let bomb = megabyte.repeat(usize::try_from(MAX_NZB / 1_000_000).unwrap() + 1);
+    assert!(matches!(decompress(&bomb), Err(Error::TooLarge)));
+}
+
+#[test]
+fn reads_utf16_with_and_without_a_byte_order_mark() {
+    let name = "caf\u{e9} \u{4e2d} \u{1f600}.mkv";
+    for prolog in ["", r#"<?xml version="1.0" encoding="UTF-16"?>"#] {
+        let units: Vec<u16> = String::from_utf8(one_file(prolog, name.as_bytes()))
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        let le: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+        for (bom, body) in [([0xff, 0xfe], &le), ([0xfe, 0xff], &be)] {
+            assert_eq!(subject(&[&bom[..], body].concat()), name);
+            assert_eq!(subject(body), name);
+        }
+    }
+}
+
+#[test]
+fn honours_a_declared_encoding() {
+    for (label, bytes, name) in [
+        (
+            "windows-1251",
+            &b"\xf4\xe0\xe9\xeb"[..],
+            "\u{444}\u{430}\u{439}\u{43b}",
+        ),
+        ("Shift_JIS", b"\x93\xfa\x96\x7b", "\u{65e5}\u{672c}"),
+        ("windows-1252", b"\x80", "\u{20ac}"),
+        // Latin-1 proper, even for bytes that also happen to be valid UTF-8.
+        ("ISO-8859-1", b"\xc3\xa9\x80", "\u{c3}\u{a9}\u{80}"),
+    ] {
+        let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+        assert_eq!(subject(&one_file(&prolog, bytes)), name, "{label}");
+    }
+}
+
+#[test]
+fn what_cannot_be_decoded_as_declared_is_read_as_utf8_or_latin1() {
+    for label in [
+        "utf-8",
+        "us-ascii",
+        "utf-16",
+        "no-such-encoding",
+        "Shift_JIS",
+    ] {
+        let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+        // 0xE9 before a quote is neither UTF-8 nor Shift_JIS.
+        assert_eq!(
+            subject(&one_file(&prolog, b"caf\xe9")),
+            "caf\u{e9}",
+            "{label}"
+        );
+        if label != "Shift_JIS" {
+            let utf8 = "caf\u{e9}";
+            assert_eq!(
+                subject(&one_file(&prolog, utf8.as_bytes())),
+                utf8,
+                "{label}"
+            );
+        }
+    }
+    // A UTF-8 byte order mark outranks the declaration.
+    let prolog = "\u{feff}<?xml version=\"1.0\" encoding=\"windows-1251\"?>";
+    assert_eq!(
+        subject(&one_file(prolog, "caf\u{e9}".as_bytes())),
+        "caf\u{e9}"
+    );
+}
+
+#[test]
+fn only_the_declaration_that_opens_the_document_counts() {
+    // Far enough apart that a streaming decoder would have moved past its first buffer.
+    let gap = " ".repeat(20_000);
+    let later = r#"<?xml version="1.0" encoding="koi8-r"?>"#;
+    let first = r#"<?xml version="1.0" encoding="windows-1251"?>"#;
+    let xml = one_file(&format!("{first}{gap}{later}"), b"\xf4");
+    assert_eq!(subject(&xml), "\u{444}");
+
+    let plain = r#"<?xml version="1.0"?>"#;
+    let xml = one_file(&format!("{plain}{gap}{later}"), b"\xf4");
+    assert_eq!(subject(&xml), "\u{f4}");
 }

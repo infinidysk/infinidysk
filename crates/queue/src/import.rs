@@ -241,7 +241,7 @@ pub enum Imported {
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
     },
-    /// The job holds this NZB file in place of a release, as posted (plain or gzip).
+    /// The job holds this NZB file in place of a release, as posted (plain, gzip or bzip2).
     Nzb(Vec<u8>),
 }
 

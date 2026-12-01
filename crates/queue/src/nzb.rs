@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::LazyLock;
 
+use encoding_rs::{Encoding, UTF_16BE, UTF_16LE, WINDOWS_1252};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use regex::Regex;
@@ -100,24 +101,78 @@ impl File {
     }
 }
 
-/// Undoes gzip compression (detected by magic, like SABnzbd), capped at [`MAX_NZB`].
+/// Undoes gzip or bzip2 compression (detected by magic, like SABnzbd), capped at
+/// [`MAX_NZB`].
 pub fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
-    if !raw.starts_with(&[0x1f, 0x8b]) {
-        // ponytail: bzip2 NZBs are not handled; add a bz2 decoder here if indexers serve them.
-        return if raw.len() as u64 > MAX_NZB {
-            Err(Error::TooLarge)
-        } else {
-            Ok(Cow::Borrowed(raw))
-        };
+    match raw {
+        [0x1f, 0x8b, ..] => inflate(flate2::read::MultiGzDecoder::new(raw)),
+        [b'B', b'Z', b'h', b'1'..=b'9', ..] => inflate(bzip2::read::MultiBzDecoder::new(raw)),
+        _ if raw.len() as u64 > MAX_NZB => Err(Error::TooLarge),
+        _ => Ok(Cow::Borrowed(raw)),
     }
+}
+
+fn inflate(decoder: impl Read) -> Result<Cow<'static, [u8]>, Error> {
     let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(raw)
-        .take(MAX_NZB + 1)
-        .read_to_end(&mut out)?;
+    decoder.take(MAX_NZB + 1).read_to_end(&mut out)?;
     if out.len() as u64 > MAX_NZB {
         return Err(Error::TooLarge);
     }
     Ok(Cow::Owned(out))
+}
+
+/// The document as text, in the encoding its byte order mark or XML declaration names, as
+/// SABnzbd's XML parser reads it. This never fails: what cannot be read that way is read as
+/// UTF-8 when valid, else as Latin-1.
+fn text(xml: &[u8]) -> Cow<'_, str> {
+    // A byte order mark, or the zero byte beside a UTF-16 `<`, outranks the declaration.
+    let (encoding, body) = match Encoding::for_bom(xml) {
+        Some((encoding, bom)) => (Some(encoding), &xml[bom..]),
+        None => match xml {
+            [b'<', 0, ..] => (Some(UTF_16LE), xml),
+            [0, b'<', ..] => (Some(UTF_16BE), xml),
+            _ => (None, xml),
+        },
+    };
+    match encoding {
+        Some(encoding) => decode(encoding, body),
+        None => declared(body),
+    }
+    .unwrap_or_else(|| std::str::from_utf8(body).map_or_else(|_| latin1(body), Cow::Borrowed))
+}
+
+/// The document read as its XML declaration says. Only a declaration that opens the
+/// document counts.
+fn declared(xml: &[u8]) -> Option<Cow<'_, str>> {
+    let head = xml.trim_ascii_start();
+    if !head.starts_with(b"<?xml") {
+        return None;
+    }
+    let end = head.windows(2).position(|w| w == b"?>")?;
+    let head = std::str::from_utf8(&head[..end + 2]).ok()?;
+    let Ok(Event::Decl(declaration)) = Reader::from_str(head).read_event() else {
+        return None;
+    };
+    let label = declaration.encoding()?.ok()?.to_ascii_lowercase();
+    match label.as_str() {
+        // `encoding_rs` follows browsers and reads these as windows-1252.
+        "iso-8859-1" | "iso8859-1" | "iso_8859-1" | "latin1" => Some(latin1(xml)),
+        "windows-1252" | "cp1252" => decode(WINDOWS_1252, xml),
+        // A declaration readable as ASCII that names UTF-16 is wrong. The other labels
+        // read as windows-1252 are ASCII ones, which promise nothing about high bytes.
+        label => Encoding::for_label(label.as_bytes())
+            .filter(|&e| e.is_ascii_compatible() && e != WINDOWS_1252)
+            .and_then(|e| decode(e, xml)),
+    }
+}
+
+/// `None` when `bytes` are not valid in `encoding`.
+fn decode<'a>(encoding: &'static Encoding, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+    encoding.decode_without_bom_handling_and_without_replacement(bytes)
+}
+
+fn latin1(bytes: &[u8]) -> Cow<'_, str> {
+    Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect())
 }
 
 /// Parses NZB XML.
@@ -125,13 +180,9 @@ pub fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
 /// Like SABnzbd: namespaces are ignored, segments with a missing or bad `number` or `bytes`
 /// (or `bytes` outside `1..8 MiB`) are dropped, a repeated part number keeps the first
 /// segment, files without segments are dropped, and only an NZB with no files left fails.
+/// UTF-16 and a declared encoding are honoured, and undecodable input is read as Latin-1.
 pub fn parse(xml: &[u8]) -> Result<Nzb, Error> {
-    // ponytail: non-UTF-8 NZBs are read as Latin-1 instead of honouring the declared
-    // encoding; enable quick-xml's `encoding` feature if other encodings show up.
-    let xml = std::str::from_utf8(xml).map_or_else(
-        |_| Cow::Owned(xml.iter().map(|&b| char::from(b)).collect()),
-        Cow::Borrowed,
-    );
+    let xml = text(xml);
     let mut reader = Reader::from_str(&xml);
     let mut nzb = Nzb::default();
     let mut file: Option<(File, BTreeMap<i64, Segment>)> = None;

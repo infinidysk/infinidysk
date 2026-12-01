@@ -18,8 +18,10 @@ argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.1"
+bzip2 = "0.6.1"
 cmake = "0.1"
 crc32fast = "1.5.2"
+encoding_rs = "0.8.42"
 flate2 = "1.1.10"
 futures-util = { version = "0.3.34", default-features = false }
 hmac = "0.13.0"

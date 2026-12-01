@@ -386,19 +386,18 @@ fn get_config(ctx: &Ctx) -> Value {
     }})
 }
 
-/// SABnzbd's NZB naming: trimmed, no `.gz`, ending in `.nzb`, one path segment.
+/// SABnzbd's NZB naming: trimmed, no `.gz` or `.bz2`, ending in `.nzb`, one path segment.
 pub(crate) fn nzb_file_name(raw: &str) -> Result<String, &'static str> {
     let name = raw.trim();
-    let name = match name.len().checked_sub(3) {
-        Some(cut)
-            if name
-                .get(cut..)
-                .is_some_and(|e| e.eq_ignore_ascii_case(".gz")) =>
-        {
-            &name[..cut]
-        }
-        _ => name,
-    };
+    let name = [".gz", ".bz2"]
+        .into_iter()
+        .find_map(|suffix| {
+            let cut = name.len().checked_sub(suffix.len())?;
+            name.get(cut..)?
+                .eq_ignore_ascii_case(suffix)
+                .then(|| &name[..cut])
+        })
+        .unwrap_or(name);
     let has_ext = name
         .len()
         .checked_sub(4)
