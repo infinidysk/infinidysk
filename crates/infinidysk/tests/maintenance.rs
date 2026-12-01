@@ -345,6 +345,13 @@ async fn removes_only_files_no_library_link_points_to() {
     }
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "held", "{report}");
+    assert_eq!(report["newly_unlinked"], 5);
+    assert!(
+        report["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("newly unlinked")),
+        "{report}"
+    );
     assert_eq!(
         db.unlinked_records().await.unwrap(),
         [],

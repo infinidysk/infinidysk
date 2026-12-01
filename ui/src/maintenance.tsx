@@ -29,7 +29,7 @@ export const jobCopy: Record<Job, { title: string; blurb: string; tip: string; c
   "remove-unlinked": {
     title: "Remove unlinked files",
     blurb: "Deletes files that no symlink or STRM file in your library points to.",
-    tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. If more than 90% of the files it checks are newly unlinked, it waits for you to review the list; confirming starts the 20-hour wait for those files.",
+    tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 10% of the files the last run found linked are newly unlinked; confirming starts the 20-hour wait for those files.",
     confirm: "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
     noun: "file",
   },
@@ -106,7 +106,7 @@ function summary(r: Report): string {
     return `${parts.join(", ")}.`;
   }
   if (r.outcome === "held")
-    return `Found ${plural(r.unlinked, "unlinked file")} out of ${r.checked.toLocaleString()} checked. More than 90% are newly unlinked, so nothing was removed or recorded.`;
+    return `Found ${plural(r.unlinked, "unlinked file")} out of ${r.checked.toLocaleString()} checked, ${r.newly_unlinked.toLocaleString()} of them newly unlinked. Nothing was removed or recorded: ${r.reason ?? "more than 90% are newly unlinked"}.`;
   const waiting = r.deferred ? `${plural(r.deferred, "file")} waiting 20 hours after a run first found ${r.deferred === 1 ? "it" : "them"}` : "";
   if (r.dry_run) {
     if (!r.unlinked) return "Nothing to remove.";

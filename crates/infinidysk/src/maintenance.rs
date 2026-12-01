@@ -52,6 +52,13 @@ const HOLD_PERCENT: u64 = 90;
 const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
 /// A file no run saw unlinked for this long starts over: an old sighting says little now.
 const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
+/// A run that finds more newly unlinked files than this share of the files the last run kept
+/// waits for review, when they are more than [`SHRINK_MIN_FILES`]: part of the library is
+/// probably out of view.
+const SHRINK_PERCENT: u64 = 10;
+const SHRINK_MIN_FILES: u64 = 20;
+/// What the last remove unlinked files run that finished saw, to compare the next one with.
+const UNLINKED_BASELINE_KEY: &str = "maintenance.unlinked_baseline";
 /// A remove dead links run that finds more than this share of the links dead waits for
 /// review.
 const DEAD_HOLD_PERCENT: u64 = 5;
@@ -253,6 +260,8 @@ pub struct MaintenanceReport {
     /// Files no library pointer leads to; for dead links, links whose download is gone.
     unlinked: u64,
     unlinked_bytes: u64,
+    /// Unlinked files no earlier run saw unlinked.
+    newly_unlinked: u64,
     /// Unlinked files left for a later run because no run saw them unlinked at least 20
     /// hours earlier; each file's `removable_ms` says when it can go.
     deferred: u64,
@@ -317,6 +326,15 @@ pub struct MaintenanceRun {
     /// Unlinked files left for a later run, see [`MaintenanceReport`].
     #[serde(default)]
     deferred: u64,
+}
+
+/// What the last finished remove unlinked files run saw.
+#[derive(Serialize, Deserialize)]
+struct UnlinkedBaseline {
+    /// Files outside the download history that a library pointer kept.
+    kept: u64,
+    /// The library folders it walked.
+    library_dirs: Vec<String>,
 }
 
 /// What the window has run so far.
@@ -521,6 +539,7 @@ impl Maintenance {
             checked: 0,
             unlinked: 0,
             unlinked_bytes: 0,
+            newly_unlinked: 0,
             deferred: 0,
             removed: 0,
             removed_bytes: 0,
@@ -718,9 +737,14 @@ impl Maintenance {
             .collect();
         report.unlinked = report.files.len() as u64;
         report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
-        // Files an earlier healthy run or a review already accepted do not count again.
-        if run.only.is_none() && new * 100 > report.checked * HOLD_PERCENT {
-            return Err(Stop::Held);
+        report.newly_unlinked = new;
+        // A review accepts its files; the runs it confirmed held already.
+        if run.only.is_none() {
+            let baseline = self.stored(UNLINKED_BASELINE_KEY).await;
+            if let Some(why) = hold(new, report.checked, baseline.as_ref(), dirs) {
+                report.reason = Some(why);
+                return Err(Stop::Held);
+            }
         }
         let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= at);
         report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
@@ -736,6 +760,10 @@ impl Maintenance {
 
         self.library_settled().await?;
         live.step("Removing files", Some(report.unlinked - report.deferred));
+        let baseline = UnlinkedBaseline {
+            kept: report.checked - all.len() as u64,
+            library_dirs: dirs.iter().map(|d| d.path.clone()).collect(),
+        };
         let mut n = 0;
         for file in report.files.iter_mut().filter(|f| due(f)) {
             if cancel.is_cancelled() {
@@ -778,6 +806,7 @@ impl Maintenance {
             live.done(report.folders_removed);
         }
         self.parts.handoff.sweep(&self.parts.db).await;
+        self.store(UNLINKED_BASELINE_KEY, &baseline).await;
         Ok(())
     }
 
@@ -1280,6 +1309,44 @@ fn window(now: Timestamp, tz: &TimeZone, (start, end): (u16, u16)) -> Option<(i6
     None
 }
 
+/// Why a remove unlinked files run that found `new` newly unlinked files out of `checked`
+/// waits for review, compared with the last finished run, if it does. Files earlier runs
+/// or a review accepted do not count, so a run with nothing new never holds.
+fn hold(
+    new: u64,
+    checked: u64,
+    last: Option<&UnlinkedBaseline>,
+    dirs: &[crate::config::LibraryDir],
+) -> Option<String> {
+    if new == 0 {
+        return None;
+    }
+    if new * 100 > checked * HOLD_PERCENT {
+        return Some(format!(
+            "{new} of the {checked} files checked are newly unlinked, more than \
+             {HOLD_PERCENT}%"
+        ));
+    }
+    let last = last?;
+    if let Some(gone) = last
+        .library_dirs
+        .iter()
+        .find(|old| !dirs.iter().any(|d| &d.path == *old))
+    {
+        return Some(format!(
+            "library folder {gone} was removed since the last run; {new} files are newly \
+             unlinked"
+        ));
+    }
+    (new > SHRINK_MIN_FILES && new * 100 > last.kept * SHRINK_PERCENT).then(|| {
+        format!(
+            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {} the last \
+             run found linked; part of a library folder may be out of view",
+            last.kept
+        )
+    })
+}
+
 /// What the library's symlinks and STRM files lead to.
 #[derive(Default)]
 pub struct Pointers {
@@ -1727,6 +1794,54 @@ mod tests {
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb - 1)), true).is_err());
         assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb)), true).is_ok());
         assert!(check(&stats(gb, 300 * MB), (None, Some(gb)), true).is_err());
+    }
+
+    #[test]
+    fn unlinked_runs_hold_when_the_library_looks_partly_out_of_view() {
+        let dir = |path: &str| crate::config::LibraryDir {
+            path: path.to_owned(),
+            arr_path: String::new(),
+        };
+        let dirs = [dir("/tv"), dir("/movies")];
+        let last = UnlinkedBaseline {
+            kept: 1000,
+            library_dirs: vec!["/tv".to_owned(), "/movies".to_owned()],
+        };
+        let held = |new, checked, last: Option<&UnlinkedBaseline>, dirs: &[_]| {
+            hold(new, checked, last, dirs).is_some()
+        };
+        assert!(
+            !held(0, 10, Some(&last), &dirs[..1]),
+            "nothing new never holds"
+        );
+        assert!(held(91, 100, None, &dirs), "most files checked are new");
+        assert!(!held(90, 100, None, &dirs));
+        assert!(
+            !held(500, 2000, None, &dirs),
+            "no earlier run to compare with"
+        );
+        assert!(
+            held(101, 2000, Some(&last), &dirs),
+            "over 10% of what was linked"
+        );
+        assert!(!held(100, 2000, Some(&last), &dirs));
+        let small = UnlinkedBaseline {
+            kept: 50,
+            library_dirs: last.library_dirs.clone(),
+        };
+        assert!(
+            !held(20, 2000, Some(&small), &dirs),
+            "a few files never hold"
+        );
+        assert!(held(21, 2000, Some(&small), &dirs));
+        let why = hold(1, 2000, Some(&last), &dirs[..1]).expect("a library folder went");
+        assert!(why.contains("/movies"), "{why}");
+        assert!(!held(
+            1,
+            2000,
+            Some(&last),
+            &[dir("/tv"), dir("/movies"), dir("/new")]
+        ));
     }
 
     #[test]

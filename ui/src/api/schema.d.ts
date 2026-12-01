@@ -3067,6 +3067,11 @@ export interface components {
             /** Format: int64 */
             folders_removed: number;
             job: components["schemas"]["MaintenanceJob"];
+            /**
+             * Format: int64
+             * @description Unlinked files no earlier run saw unlinked.
+             */
+            newly_unlinked: number;
             outcome: components["schemas"]["RunOutcome"];
             reason?: string | null;
             /** Format: int64 */
