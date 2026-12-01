@@ -904,6 +904,11 @@ async fn import_with_progress(
     if let Some(legacy) = legacy {
         set.push((WEBDAV_KEY, serde_json::to_string(&legacy)?));
     }
+    // Library links to skipped files look dead. Written with "done", so no maintenance
+    // run sees a finished import without the review.
+    if imported.skipped_count > 0 {
+        set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
+    }
     let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
     // Before "done": a later import never runs again to remove it.
     infinidysk_import::postgres::remove_staged(config)?;
@@ -1805,15 +1810,17 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+    /// A 1.x PostgreSQL install from the fixture with `extra` SQL run after it, on the
+    /// server `INFINIDYSK_TEST_POSTGRES_URL` names: (admin pool, server URL without the
+    /// database, database name, 1.x connection string). `None` without that server.
+    async fn v1_postgres(extra: &str) -> Option<(sqlx::PgPool, String, String, String)> {
         const FIXTURE: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../import/tests/fixtures/v1-postgres.sql"
         ));
         let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
             eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
-            return;
+            return None;
         };
         let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
         let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
@@ -1826,6 +1833,10 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql(FIXTURE).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(extra))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
         let rest = base.strip_prefix("postgres://").unwrap();
         let (credentials, address) = rest.split_once('@').unwrap();
@@ -1835,6 +1846,26 @@ mod tests {
             "Host={host};Port={port};Database={name};Username={user};Password={password};\
              SSL Mode=Disable"
         );
+        Some((admin, base.to_owned(), name, connection))
+    }
+
+    async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
+        for database in names {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE {database} WITH (FORCE)"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+        let Some((admin, base, name, connection)) = v1_postgres("").await else {
+            return;
+        };
 
         let dir = v1_dir();
         // The cache folder this import checks; a 1.x mount at /config/cache does not hold it.
@@ -1862,10 +1893,13 @@ mod tests {
             assert!(stages.contains(&infinidysk_import::Stage::Checking));
             let config: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
             assert_eq!(config[STATE_KEY], "\"done\"");
-            // A fresh import leaves nothing for a later pass: remove dead links acts on
-            // its own.
-            assert!(
-                !config.contains_key("maintenance.dead_links_review"),
+            // The fixture's file has no metadata blob here, so the import skips it and
+            // library links to it wait for review.
+            assert_eq!(
+                config
+                    .get(crate::maintenance::DEAD_LINKS_REVIEW_KEY)
+                    .map(String::as_str),
+                Some("true"),
                 "{config:?}"
             );
             assert!(
@@ -1903,15 +1937,65 @@ mod tests {
             db.close().await;
         }
         std::fs::remove_dir_all(dir).unwrap();
-        for database in [name, target] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE {database} WITH (FORCE)"
-            )))
-            .execute(&admin)
+        drop_databases(admin, &[&name, &target]).await;
+    }
+
+    /// Library links to files an import skipped look dead, so remove dead links holds
+    /// them for review. The review is written with the done state, by a fresh import and
+    /// by one that resumes after an interruption, and only when files were skipped.
+    #[tokio::test]
+    async fn an_import_that_skipped_files_holds_dead_links_for_review() {
+        // The fixture's one file has no metadata blob here: the import skips it.
+        for (extra, skipped) in [
+            ("", true),
+            (r#"DELETE FROM "DavItems" WHERE "Type" = 2;"#, false),
+        ] {
+            let Some((admin, _, name, connection)) = v1_postgres(extra).await else {
+                return;
+            };
+            let dir = v1_dir();
+            let cache = dir.join("cache").display().to_string();
+            let vars = vars(&[
+                ("DATABASE_PROVIDER", "postgres"),
+                ("DATABASE_CONNECTION_STRING", &connection),
+            ]);
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let review = || async {
+                let config: HashMap<String, String> =
+                    db.config().await.unwrap().into_iter().collect();
+                assert_eq!(config[STATE_KEY], "\"done\"");
+                config
+                    .get(crate::maintenance::DEAD_LINKS_REVIEW_KEY)
+                    .cloned()
+            };
+            let expected = skipped.then(|| "true".to_owned());
+
+            import_with_progress(&db, &dir, &vars, &cache, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(review().await, expected, "fresh import, skipped: {skipped}");
+
+            // Interrupted after it wrote the files: the resumed import writes nothing
+            // new, and still skips the same file.
+            db.write_config(
+                &[(STATE_KEY, "\"started\"")],
+                &[crate::maintenance::DEAD_LINKS_REVIEW_KEY],
+            )
             .await
             .unwrap();
+            import_with_progress(&db, &dir, &vars, &cache, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(
+                review().await,
+                expected,
+                "resumed import, skipped: {skipped}"
+            );
+
+            db.close().await;
+            std::fs::remove_dir_all(dir).unwrap();
+            drop_databases(admin, &[&name]).await;
         }
-        admin.close().await;
     }
 
     fn provider(kind: ProviderKind, priority: i64) -> infinidysk_import::Provider {

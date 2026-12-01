@@ -65,10 +65,11 @@ const PAUSE_WAIT: Duration = Duration::from_mins(2);
 /// Config key set once remove dead links was scheduled; turning it off afterwards sticks.
 const DEAD_LINKS_SCHEDULED_KEY: &str = "maintenance.dead_links_scheduled";
 /// Config key set while remove dead links holds every dead link it finds for review.
-/// Migration 0015 sets it on installs whose import from 1.x never finished bringing back
-/// the files it skipped: library links to those files look dead, and removing them would
-/// delete the Arr's records and search for the media again.
-const DEAD_LINKS_REVIEW_KEY: &str = "maintenance.dead_links_review";
+/// An import from 1.x that skips files sets it with its done state, and migration 0015
+/// sets it on installs whose import never finished bringing back the files it skipped:
+/// library links to those files look dead, and removing them would delete the Arr's
+/// records and search for the media again.
+pub(crate) const DEAD_LINKS_REVIEW_KEY: &str = "maintenance.dead_links_review";
 
 /// Schedules remove dead links once on installs that saved their own job list before
 /// it existed; new installs have it by default.

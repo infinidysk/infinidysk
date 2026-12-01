@@ -506,12 +506,8 @@ async fn links_the_1x_import_may_have_skipped_wait_for_review() {
     use sqlx::Connection as _;
 
     let root = std::env::temp_dir().join(format!("infinidysk-review-links-{}", ItemId::new()));
-    let (lib, mount) = (root.join("lib"), root.join("mnt"));
-    let show = lib.join("Show");
-    fs::create_dir_all(&show).unwrap();
-    fs::create_dir_all(mount.join(".ids")).unwrap();
     let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
-
+    fs::create_dir_all(&root).unwrap();
     // The database as the previous release left it: the import finished, the pass that
     // brings back skipped files did not, and migration 0015 has not run.
     let db = Db::connect(&url).await.unwrap();
@@ -534,8 +530,42 @@ async fn links_the_1x_import_may_have_skipped_wait_for_review() {
         .await
         .unwrap();
     raw.close().await.unwrap();
+    dead_links_wait_for_review(&root).await;
+}
 
-    let (addr, server, cancel) = start(&root, &[]).await;
+/// An import from 1.x that skipped files writes the review with its done state, after
+/// migration 0015 ran: the links to those files are held the same way.
+#[tokio::test]
+async fn links_to_files_a_finished_import_skipped_wait_for_review() {
+    let root = std::env::temp_dir().join(format!("infinidysk-review-import-{}", ItemId::new()));
+    fs::create_dir_all(&root).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+    // What a fresh or resumed import that skipped files writes when it finishes.
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(
+        &[
+            ("upgrade.state", "\"done\""),
+            ("upgrade.report", "\"r\""),
+            ("maintenance.dead_links_review", "true"),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    db.close().await;
+    dead_links_wait_for_review(&root).await;
+}
+
+/// Starts the install in `root`, whose import from 1.x is done and whose remove dead
+/// links waits for review, and checks that one dead link in 21 is held until confirmed.
+async fn dead_links_wait_for_review(root: &Path) {
+    let (lib, mount) = (root.join("lib"), root.join("mnt"));
+    let show = lib.join("Show");
+    fs::create_dir_all(&show).unwrap();
+    fs::create_dir_all(mount.join(".ids")).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+
+    let (addr, server, cancel) = start(root, &[]).await;
     let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
     let mut settings = view["settings"].clone();
     settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/tv" }]);
@@ -551,10 +581,7 @@ async fn links_the_1x_import_may_have_skipped_wait_for_review() {
             .iter()
             .any(|(k, _)| k == "maintenance.dead_links_review")
     };
-    assert!(
-        review().await,
-        "the upgrade turns the unfinished pass into a review"
-    );
+    assert!(review().await, "the upgrade leaves the review set");
     let names: Vec<String> = (0..20).map(|n| format!("e{n}.mkv")).collect();
     let names: Vec<&str> = names.iter().map(String::as_str).collect();
     let (_, live) = download(&db, "live", &names).await;
