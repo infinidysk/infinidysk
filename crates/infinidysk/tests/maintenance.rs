@@ -607,10 +607,27 @@ async fn dead_links_wait_for_review(root: &Path) {
     assert!(present("skipped.mkv"), "a held run removes nothing");
     assert!(review().await);
 
+    // A link that went dead after the report is not in the confirmed list: it stays,
+    // and so does the review.
+    std::os::unix::fs::symlink(pointer(ItemId::new()), show.join("late.mkv")).unwrap();
     let confirm = json!({ "at_ms": report["at_ms"] });
     let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
     assert_eq!(report["removed"], 1, "{report}");
     assert!(!present("skipped.mkv"));
+    assert!(
+        present("late.mkv"),
+        "a confirmed run removes only what it listed"
+    );
+    assert!(review().await, "an unreviewed dead link keeps the review");
+
+    let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "held", "{report}");
+    assert_eq!(report["unlinked"], 1, "{report}");
+    assert!(present("late.mkv"), "a held run removes nothing");
+    let confirm = json!({ "at_ms": report["at_ms"] });
+    let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(!present("late.mkv"));
     assert!(!review().await, "a reviewed run ends the review");
 
     // Later runs act on their own again.

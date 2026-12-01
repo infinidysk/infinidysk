@@ -768,17 +768,19 @@ impl Maintenance {
             return Err(Stop::Cancelled);
         }
         let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
-        let dead: Vec<library::Found> = links
+        let (dead, unseen): (Vec<library::Found>, Vec<library::Found>) = links
             .into_iter()
             .filter(|l| !items.contains(&l.item))
-            .filter(|l| run.only.as_ref().is_none_or(|only| only.contains(&l.item)))
-            .collect();
+            .partition(|l| run.only.as_ref().is_none_or(|only| only.contains(&l.item)));
+        // A confirmed run ends the review only when no dead link it did not list is left;
+        // otherwise a later run would remove links no one reviewed.
+        let review_ends = review && unseen.is_empty();
         report.unlinked = dead.len() as u64;
         if dead.is_empty() {
             return if run.dry_run {
                 Ok(())
             } else {
-                self.end_review(review).await
+                self.end_review(review_ends).await
             };
         }
 
@@ -902,11 +904,12 @@ impl Maintenance {
                 }
             }
         }
-        self.end_review(review).await
+        self.end_review(review_ends).await
     }
 
     /// Lets remove dead links act on its own again after a run the admin reviewed, or
-    /// one that found nothing dead. `review` is whether [`DEAD_LINKS_REVIEW_KEY`] was set.
+    /// one that found nothing dead. `review` is whether [`DEAD_LINKS_REVIEW_KEY`] was set
+    /// and no dead link outside the run's list is left.
     async fn end_review(&self, review: bool) -> Result<(), Stop> {
         if review {
             self.parts
