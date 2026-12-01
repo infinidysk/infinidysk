@@ -838,7 +838,7 @@ export function Explorer() {
   // A removal can take the open details item with it; close them when it was at or under the removed path.
   const removed = (path: string) => {
     const open = selected && client.getQueryData<Schemas["FileDetails"]>(["file", selected])?.entry.path;
-    if (!open || open === path || open.startsWith(`${path}/`)) setSelected(undefined);
+    if (open && (open === path || open.startsWith(`${path}/`))) setSelected(undefined);
     void client.invalidateQueries({ queryKey: ["files"] });
     void client.invalidateQueries({ queryKey: ["file"] });
   };
