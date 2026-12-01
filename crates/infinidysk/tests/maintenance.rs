@@ -1,6 +1,6 @@
 //! Maintenance jobs end to end. Remove unlinked files: a dry run lists only files
-//! outside the download history that no library symlink points to, confirming it
-//! removes them, and a real run removes a file whose link went away. Remove dead links:
+//! outside the download history that no library symlink points to, and a file goes only
+//! once two real runs 20 hours apart saw it unlinked. Remove dead links:
 //! only our links to deleted items go, and the fake Sonarr that lists one drops it and
 //! searches.
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
@@ -24,6 +24,7 @@ use tokio_util::sync::CancellationToken;
 
 const JOB: &str = "/api/v1/maintenance/remove-unlinked";
 const DEAD: &str = "/api/v1/maintenance/remove-dead-links";
+const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// Calls the fake Sonarr received that change something: (method and path, body).
 static CALLS: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
@@ -207,38 +208,124 @@ async fn removes_only_files_no_library_link_points_to() {
         std::os::unix::fs::symlink(target, lib.join(&item.name)).unwrap();
     }
     let exists = async |item: &Item| db.item_by_path(&item.path).await.unwrap().is_some();
+    // Stands in for the 20 hours a file waits: forgets every sighting, then records `items`
+    // as first and last seen unlinked 21 hours ago.
+    let age = async |items: &[&Item]| {
+        let ids: Vec<ItemId> = items.iter().map(|i| i.id).collect();
+        db.note_unlinked(&[], &[], 0, 0).await.unwrap();
+        let earlier = infinidysk_db::now_ms() - 21 * HOUR_MS;
+        db.note_unlinked(&ids, &ids, earlier, 0).await.unwrap();
+    };
+    let listed = async || -> Vec<(String, Value)> {
+        let (_, page) = admin(addr, "GET", &format!("{JOB}/report"), "").await;
+        page["files"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|f| {
+                (
+                    f["path"].as_str().unwrap().to_owned(),
+                    f["removable_ms"].clone(),
+                )
+            })
+            .collect()
+    };
 
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": true })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
     assert_eq!(report["checked"], 8);
     assert_eq!(report["unlinked"], 2);
+    assert_eq!(report["deferred"], 2, "no real run saw them unlinked yet");
     assert_eq!(report["removed"], 0);
-    let (_, page) = admin(addr, "GET", &format!("{JOB}/report"), "").await;
-    let listed: Vec<&str> = page["files"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|f| f["path"].as_str().unwrap())
-        .collect();
-    assert_eq!(listed, [gone[0].path.as_str(), old[6].path.as_str()]);
+    assert_eq!(
+        listed().await,
+        [
+            (gone[0].path.clone(), Value::Null),
+            (old[6].path.clone(), Value::Null)
+        ]
+    );
     assert!(
         exists(&old[6]).await && exists(&gone[0]).await,
         "a dry run deletes nothing"
     );
+    assert_eq!(
+        db.unlinked_records().await.unwrap(),
+        [],
+        "a dry run records nothing"
+    );
 
+    // Confirming the report starts the wait for the listed files; it removes nothing yet.
     let confirm = json!({ "at_ms": report["at_ms"] });
     let report = run(addr, &format!("{JOB}/report/confirm"), confirm).await;
     assert_eq!(report["trigger"], "review", "{report}");
-    assert_eq!(report["removed"], 2);
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(0), Some(2))
+    );
+    let due = report["at_ms"].as_i64().unwrap() + 20 * HOUR_MS;
+    assert!(
+        listed()
+            .await
+            .iter()
+            .all(|(_, ms)| ms.as_i64() == Some(due))
+    );
+    // Running again at once still waits.
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(0), Some(2))
+    );
+    assert!(exists(&old[6]).await && exists(&gone[0]).await);
+
+    // A run 20 hours after the first sighting removes them.
+    age(&[&old[6], &gone[0]]).await;
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(2), Some(0))
+    );
     assert_eq!(report["folders_removed"], 1, "gone's folder is empty now");
     assert!(!exists(&old[6]).await && !exists(&gone[0]).await);
     assert!(db.item_by_path("/content/tv/gone").await.unwrap().is_none());
     for item in old[..6].iter().chain(&kept) {
         assert!(exists(item).await, "{} was removed", item.path);
     }
+    assert_eq!(db.unlinked_records().await.unwrap(), []);
 
-    // Unlinking one more file in the library: a real run removes just that one.
-    fs::remove_file(lib.join(&old[5].name)).unwrap();
+    // A link out of view for one run (a library folder briefly away) costs nothing: the
+    // run only records the file, and its link is back before the next one.
+    let link = lib.join(&old[5].name);
+    let away = root.join("away.mkv");
+    fs::rename(&link, &away).unwrap();
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(0), Some(1))
+    );
+    age(&[&old[5]]).await;
+    fs::rename(&away, &link).unwrap();
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(
+        (report["unlinked"].as_u64(), report["removed"].as_u64()),
+        (Some(0), Some(0))
+    );
+    assert!(exists(&old[5]).await);
+    assert_eq!(
+        db.unlinked_records().await.unwrap(),
+        [],
+        "a file linked again loses its sighting"
+    );
+
+    // Unlinked for real later, it waits from its new first sighting, then goes.
+    fs::remove_file(&link).unwrap();
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(0), Some(1))
+    );
+    age(&[&old[5]]).await;
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
     assert_eq!(
@@ -247,6 +334,37 @@ async fn removes_only_files_no_library_link_points_to() {
     );
     assert!(!exists(&old[5]).await);
     assert!(exists(&old[0]).await && exists(&kept[0]).await);
+
+    // Every link gone at once holds for review. Confirming accepts the files: the next
+    // run does not hold again, and the one 20 hours later removes them.
+    for item in &old[..5] {
+        fs::remove_file(lib.join(&item.name)).unwrap();
+        // Links to other items keep enough links in the library to pass the minimum.
+        let elsewhere = format!("{}/{}", mount.display(), ItemId::new().ids_path());
+        std::os::unix::fs::symlink(elsewhere, lib.join(format!("other-{}", item.name))).unwrap();
+    }
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "held", "{report}");
+    assert_eq!(
+        db.unlinked_records().await.unwrap(),
+        [],
+        "a held run records nothing"
+    );
+    let confirm = json!({ "at_ms": report["at_ms"] });
+    let report = run(addr, &format!("{JOB}/report/confirm"), confirm).await;
+    assert_eq!(
+        (report["removed"].as_u64(), report["deferred"].as_u64()),
+        (Some(0), Some(5))
+    );
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["deferred"], 5);
+    let reviewed: Vec<&Item> = old[..5].iter().collect();
+    age(&reviewed).await;
+    let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["removed"], 5);
+    assert!(exists(&kept[0]).await);
 
     // A run with no unlinked files left still removes the empty folders a stopped run left.
     let (empty_job, _) = download(&db, "empty", &[]).await;

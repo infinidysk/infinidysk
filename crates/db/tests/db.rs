@@ -1298,19 +1298,83 @@ async fn unlinked(db: &Db) {
         .filter(|p| p.starts_with("/content/maint/"))
         .collect();
     assert_eq!(paths, std::slice::from_ref(&loose_file.path));
-    assert!(
-        !db.delete_unlinked(kept_file.id, before)
+    let records = async || -> Vec<(ItemId, i64, i64)> {
+        let mut rows: Vec<_> = db
+            .unlinked_records()
             .await
-            .expect("delete")
+            .expect("records")
+            .into_iter()
+            .map(|r| (r.id, r.first_seen_at, r.last_seen_at))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let both = [kept_file.id, loose_file.id];
+    db.note_unlinked(&both, &[loose_file.id, kept_file.id, ItemId::new()], 100, 0)
+        .await
+        .expect("note");
+    let mut expected = vec![(kept_file.id, 100, 100), (loose_file.id, 100, 100)];
+    expected.sort_unstable();
+    assert_eq!(records().await, expected, "a missing item gets no record");
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 200, 50)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 100, 200)],
+        "a file no longer unlinked loses its record; one seen again keeps its first sighting"
+    );
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 300, 250)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 300, 300)],
+        "a record last seen too long ago starts over"
+    );
+    db.note_unlinked(&both, &both, before, 0)
+        .await
+        .expect("note");
+
+    assert!(
+        !db.delete_unlinked(kept_file.id, before, before)
+            .await
+            .expect("delete"),
+        "history keeps a file whatever the cleanup saw"
     );
     assert!(
-        !db.delete_unlinked(loose_file.id, 0).await.expect("delete"),
+        !db.delete_unlinked(loose_file.id, before, 299)
+            .await
+            .expect("delete"),
+        "a file first seen unlinked too recently stays"
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, before + 1, 300)
+            .await
+            .expect("delete"),
+        "a file the deleting run did not see unlinked stays"
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, 0, 300)
+            .await
+            .expect("delete"),
         "files added after the run started stay"
     );
     assert!(
-        db.delete_unlinked(loose_file.id, before)
+        db.delete_unlinked(loose_file.id, before, 300)
             .await
             .expect("delete")
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, before, 300)
+            .await
+            .expect("delete"),
+        "a file already gone is not reported removed again"
+    );
+    assert_eq!(
+        records().await,
+        [(kept_file.id, before, before)],
+        "a removed file's record goes with it"
     );
     assert_eq!(
         db.delete_empty_dirs(before).await.expect("sweep"),
@@ -1787,6 +1851,9 @@ async fn cleanup_survives_a_concurrent_sqlite_writer() {
     .await
     .expect("insert");
     let before = infinidysk_db::now_ms() + 1;
+    db.note_unlinked(&[file.id], &[file.id], before, 0)
+        .await
+        .expect("note");
 
     let d = db.clone();
     assert!(under_contention(&url, async move { d.delete_unowned(unowned.id).await }).await);
@@ -1794,10 +1861,9 @@ async fn cleanup_survives_a_concurrent_sqlite_writer() {
     assert!(under_contention(&url, async move { d.delete_without_files(folder.id).await }).await);
     let d = db.clone();
     assert!(
-        under_contention(
-            &url,
-            async move { d.delete_unlinked(file.id, before).await }
-        )
+        under_contention(&url, async move {
+            d.delete_unlinked(file.id, before, before).await
+        })
         .await
     );
     let d = db.clone();

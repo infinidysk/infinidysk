@@ -72,6 +72,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("accounts", Key::Two("kind", "username")),
     ("handoff_files", Key::One("path")),
     ("library_files", Key::One("source")),
+    ("unlinked_files", Key::One("item_id")),
 ];
 
 /// Tables a foreign key points at. Their deletes run after every upsert.

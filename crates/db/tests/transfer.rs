@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 20] = [
+const ALL: [&str; 21] = [
     "blobs",
     "repair_patches",
     "items",
@@ -36,6 +36,7 @@ const ALL: [&str; 20] = [
     "accounts",
     "handoff_files",
     "library_files",
+    "unlinked_files",
 ];
 
 struct Sqlite {
@@ -271,6 +272,9 @@ async fn seed(s: &Sqlite) -> Seeded {
     }])
     .await
     .expect("handoff");
+    db.note_unlinked(&[file.id], &[file.id], 5, 0)
+        .await
+        .expect("unlinked");
     db.put_conversion(&Conversion {
         source: "/library/x.mkv".into(),
         target: "/library/y.strm".into(),
