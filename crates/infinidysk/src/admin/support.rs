@@ -657,21 +657,33 @@ impl Redactor {
     }
 
     fn redact(&mut self, text: &str) -> String {
-        let mut text = text.to_owned();
-        // The host first: a secret inside it (a username like `socks`) would leave a
-        // partial name the whole-name match no longer finds.
+        // Find matches in the original input so masking one cannot expose part of another.
+        let mut spans = Vec::new();
         if let Some(host) = &self.host {
-            let (replaced, n) = replace_name(&text, host);
-            self.secrets_found += n;
-            text = replaced;
+            find_name(text, host, &mut spans);
         }
         for secret in &self.secrets {
-            let n = text.matches(secret.as_str()).count();
-            if n > 0 {
-                self.secrets_found += n;
-                text = text.replace(secret.as_str(), REDACTED);
+            let mut offset = 0;
+            while let Some(at) = text[offset..].find(secret) {
+                let start = offset + at;
+                spans.push((start, start + secret.len()));
+                // A later occurrence can overlap the one just found.
+                offset = start + secret.chars().next().map_or(1, char::len_utf8);
             }
         }
+        spans.sort_unstable();
+        let mut masked = String::with_capacity(text.len());
+        let mut end = 0;
+        for (start, stop) in spans {
+            if start >= end {
+                masked.push_str(&text[end..start]);
+                masked.push_str(REDACTED);
+                self.secrets_found += 1;
+            }
+            end = end.max(stop);
+        }
+        masked.push_str(&text[end..]);
+        let mut text = masked;
         for (re, with) in CREDENTIALS.iter() {
             let n = re.find_iter(&text).count();
             if n > 0 {
@@ -696,12 +708,9 @@ impl Redactor {
     }
 }
 
-/// Replaces `name` where it is a whole host name, not part of a longer one, with the
-/// number of replacements.
-fn replace_name(text: &str, name: &str) -> (String, usize) {
+/// Collects whole hostname matches, preserving the original byte offsets.
+fn find_name(text: &str, name: &str, spans: &mut Vec<(usize, usize)>) {
     let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
-    let mut out = String::with_capacity(text.len());
-    let (mut last, mut n) = (0, 0);
     for (at, _) in text.to_ascii_lowercase().match_indices(name) {
         let end = at + name.len();
         let before = text[..at].chars().next_back();
@@ -713,13 +722,8 @@ fn replace_name(text: &str, name: &str) -> (String, usize) {
         if before.is_some_and(|c| joined(c) || c == '.') || continues {
             continue;
         }
-        out.push_str(&text[last..at]);
-        out.push_str(REDACTED);
-        last = end;
-        n += 1;
+        spans.push((at, end));
     }
-    out.push_str(&text[last..]);
-    (out, n)
 }
 
 const fn public_v4(ip: Ipv4Addr) -> bool {
@@ -818,6 +822,13 @@ mod tests {
         assert_eq!(
             r.redact("proxy=socks.example.invalid user=socks"),
             "proxy=[REDACTED] user=[REDACTED]"
+        );
+
+        settings.network.provider_proxy.password = Secret("socks.example.invalid/private".into());
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("credential=socks.example.invalid/private"),
+            "credential=[REDACTED]"
         );
 
         // A one-word host is too common to replace.
