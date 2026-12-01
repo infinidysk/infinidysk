@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
@@ -58,11 +58,21 @@ export function ProviderSheet({
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<Provider | null>(provider);
-  const check = useMutation({ mutationFn: (p: Provider) => body(api.POST("/api/v1/providers/check", { body: p })) });
+  // Each check carries the saved proxy route it went through.
+  const check = useMutation({
+    mutationFn: ({ provider: p }: { provider: Provider; route: string }) => body(api.POST("/api/v1/providers/check", { body: p })),
+  });
   const [blocked, setBlocked] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);
-  const proxied = !!useSettings().data?.settings.network.provider_proxy.enabled;
+  const proxy = useSettings().data?.settings.network.provider_proxy;
+  const proxied = !!proxy?.enabled;
+  const route = JSON.stringify(proxy?.enabled ? proxy : null);
+  // The route now, for checks that complete after it changed.
+  const routeNow = useRef(route);
+  useEffect(() => {
+    routeNow.current = route;
+  }, [route]);
   const { reset } = check;
   useEffect(() => {
     setDraft(provider);
@@ -79,8 +89,9 @@ export function ProviderSheet({
   const isNew = provider !== null && !existing;
   const dirty = JSON.stringify(draft) !== JSON.stringify(provider);
 
-  // A result for other login fields is stale.
-  const current = draft && check.variables && loginOf(check.variables) === loginOf(draft) ? check : null;
+  // A result for other login fields, or through another saved proxy route, is stale.
+  const current =
+    draft && check.variables && check.variables.route === route && loginOf(check.variables.provider) === loginOf(draft) ? check : null;
   const failed = current?.error?.message ?? current?.data?.error;
   const showBlocked = !!draft && !!failed && blocked === loginOf(draft);
 
@@ -90,7 +101,7 @@ export function ProviderSheet({
     const verified = current?.isSuccess && !current.data.error;
     if (!draft.enabled || !changed || verified) return onSave(draft);
     setBlocked(loginOf(draft));
-    check.mutate(draft, { onSuccess: (r) => !r.error && onSave(draft) });
+    check.mutate({ provider: draft, route }, { onSuccess: (r, v) => !r.error && v.route === routeNow.current && onSave(draft) });
   };
 
   return (
@@ -265,7 +276,7 @@ export function ProviderSheet({
                 disabled={check.isPending || !draft.hostname}
                 onClick={() => {
                   setBlocked(null);
-                  check.mutate(draft);
+                  check.mutate({ provider: draft, route });
                 }}
               >
                 {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
