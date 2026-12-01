@@ -1403,3 +1403,35 @@ async fn a_provider_proxy_env_address_never_carries_the_saved_password_elsewhere
     );
     drop_db(db, &path).await;
 }
+
+#[tokio::test]
+async fn a_variable_turns_on_a_proxy_whose_host_and_login_are_saved() {
+    let (db, path) = temp_db().await;
+    let mut store = ConfigStore::load(db.clone(), []).await.expect("load");
+    let mut settings = store.settings().clone();
+    settings.network.provider_proxy = infinidysk::config::ProviderProxy {
+        enabled: false,
+        ..proxy_on()
+    };
+    store.save(settings).await.expect("save off");
+
+    let on = (
+        "INFINIDYSK__NETWORK__PROVIDER_PROXY__ENABLED".to_owned(),
+        "true".to_owned(),
+    );
+    let store = ConfigStore::load(db.clone(), [on.clone()])
+        .await
+        .expect("the saved host and login complete it");
+    let proxy = &store.settings().network.provider_proxy;
+    assert!(proxy.enabled);
+    assert_eq!(proxy.host, "socks.example.invalid");
+
+    // With nothing saved, the variable alone is incomplete.
+    db.write_config(&[], &["network"]).await.expect("reset");
+    let error = ConfigStore::load(db.clone(), [on])
+        .await
+        .err()
+        .expect("no host anywhere");
+    assert_eq!(error.path(), Some("network.provider_proxy.host"));
+    drop_db(db, &path).await;
+}

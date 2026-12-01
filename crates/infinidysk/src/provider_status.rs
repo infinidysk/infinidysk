@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use infinidysk_nntp::{Connection, Error as NntpError};
+use infinidysk_nntp::Connection;
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -15,7 +15,7 @@ use crate::admin::{Admin, ApiError, Fail};
 use crate::app;
 use crate::config;
 
-/// A check gives up after this long in total, whatever each step's own timeout.
+/// A check gives up after this long in total: the whole connect, through a proxy too.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, ToSchema)]
@@ -51,10 +51,9 @@ pub async fn post_provider_check(
         .map_err(|error| Fail::Bad(error.to_string()))?;
     let (_, proxy) = admin.live.route();
     let endpoint = app::endpoint(&provider, proxy.as_ref())
-        .map_err(|error| Fail::Bad(error.connect_problem()))?;
-    let result = tokio::time::timeout(CHECK_TIMEOUT, Connection::connect(&endpoint))
-        .await
-        .unwrap_or(Err(NntpError::Timeout));
+        .map_err(|error| Fail::Bad(error.connect_problem()))?
+        .with_timeout(CHECK_TIMEOUT);
+    let result = Connection::connect(&endpoint).await;
     Ok(Json(match result {
         Ok(_) => ProviderCheck { error: None },
         Err(error) => {
@@ -109,6 +108,7 @@ pub async fn post_proxy_check(
     }
     proxy.enabled = true;
     proxy.check_values()?;
+    proxy.validate()?;
     let route = app::provider_proxy(&proxy).map_err(|error| Fail::Bad(error.connect_problem()))?;
     let greeting_only = config::Provider {
         username: String::new(),
@@ -116,10 +116,9 @@ pub async fn post_proxy_check(
         ..provider
     };
     let endpoint = app::endpoint(&greeting_only, route.as_ref())
-        .map_err(|error| Fail::Bad(error.connect_problem()))?;
-    let result = tokio::time::timeout(CHECK_TIMEOUT, Connection::connect(&endpoint))
-        .await
-        .unwrap_or(Err(NntpError::Timeout));
+        .map_err(|error| Fail::Bad(error.connect_problem()))?
+        .with_timeout(CHECK_TIMEOUT);
+    let result = Connection::connect(&endpoint).await;
     Ok(Json(match result {
         Ok(_) => ProviderCheck { error: None },
         Err(error) => {

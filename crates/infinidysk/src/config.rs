@@ -537,7 +537,7 @@ impl ProviderProxy {
         (self.host.trim().to_ascii_lowercase(), self.port)
     }
 
-    /// Trims and checks each field set, on or off; while on, also what the proxy needs.
+    /// Trims and checks each field on its own, on or off.
     pub(crate) fn check_values(&mut self) -> Result<(), Error> {
         self.host = self.host.trim().to_owned();
         self.username = self.username.trim().to_owned();
@@ -566,6 +566,12 @@ impl ProviderProxy {
                 "The proxy password can be at most 255 bytes".to_owned(),
             ));
         }
+        Ok(())
+    }
+
+    /// What the proxy needs while it is on. Runs after [`Self::check_values`], on the
+    /// settings in effect, so a variable that turns it on may rely on a saved host.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
         if !self.enabled {
             return Ok(());
         }
@@ -1512,6 +1518,7 @@ impl Settings {
             ));
         }
         self.rclone_rc.validate()?;
+        self.network.provider_proxy.validate()?;
         self.performance
             .validate(&self.mount.dir, default_cache_dir)?;
         if self.maintenance.window.minutes().is_none() {
@@ -2746,6 +2753,25 @@ mod tests {
     fn supplied(vars: &[(&str, &str)]) -> Result<Settings, Error> {
         let vars = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
         check_supplied(&parse_overrides(vars).unwrap())
+    }
+
+    #[test]
+    fn a_variable_may_turn_on_the_proxy_before_saved_settings_load() {
+        // The host and login may be saved; only per-field checks run this early.
+        let on = supplied(&[("INFINIDYSK__NETWORK__PROVIDER_PROXY__ENABLED", "true")]);
+        assert!(on.is_ok_and(|s| s.network.provider_proxy.enabled));
+        let login = supplied(&[
+            ("INFINIDYSK__NETWORK__PROVIDER_PROXY__ENABLED", "true"),
+            ("INFINIDYSK__NETWORK__PROVIDER_PROXY__USERNAME", "user"),
+        ]);
+        assert!(login.is_ok());
+        let bad = supplied(&[("INFINIDYSK__NETWORK__PROVIDER_PROXY__HOST", "socks5://x")]);
+        assert_eq!(
+            bad.err()
+                .and_then(|e| e.path().map(str::to_owned))
+                .as_deref(),
+            Some("network.provider_proxy.host")
+        );
     }
 
     #[test]

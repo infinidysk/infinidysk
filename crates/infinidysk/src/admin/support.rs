@@ -599,6 +599,8 @@ static IPV6: LazyLock<Regex> =
 struct Redactor {
     /// Longest first, so a secret containing another is replaced whole.
     secrets: Vec<String>,
+    /// The proxy host name, replaced only where it stands alone as a name.
+    host: Option<String>,
     ips: HashMap<IpAddr, usize>,
     secrets_found: usize,
     credentials_found: usize,
@@ -626,11 +628,6 @@ impl Redactor {
             settings.rclone_rc.user.clone(),
             settings.network.provider_proxy.username.clone(),
         ])
-        // Logs name the proxy by host; an IP address gets the alias every public one does.
-        .chain(
-            Some(settings.network.provider_proxy.host.clone())
-                .filter(|host| host.parse::<IpAddr>().is_err()),
-        )
         .filter(|s| s.chars().count() >= 4)
         .flat_map(|s| {
             // As it appears inside JSON strings too.
@@ -646,8 +643,13 @@ impl Redactor {
         .collect();
         secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
+        // Logs name the proxy by host. An IP address gets the alias every public one does,
+        // and a single-label name (`proxy`, `localhost`) is local and too common to replace.
+        let host = Some(settings.network.provider_proxy.host.to_ascii_lowercase())
+            .filter(|host| host.contains('.') && host.parse::<IpAddr>().is_err());
         Self {
             secrets,
+            host,
             ips: HashMap::new(),
             secrets_found: 0,
             credentials_found: 0,
@@ -662,6 +664,11 @@ impl Redactor {
                 self.secrets_found += n;
                 text = text.replace(secret.as_str(), REDACTED);
             }
+        }
+        if let Some(host) = &self.host {
+            let (replaced, n) = replace_name(&text, host);
+            self.secrets_found += n;
+            text = replaced;
         }
         for (re, with) in CREDENTIALS.iter() {
             let n = re.find_iter(&text).count();
@@ -685,6 +692,32 @@ impl Redactor {
         let next = self.ips.len() + 1;
         format!("[IP-{}]", self.ips.entry(ip).or_insert(next))
     }
+}
+
+/// Replaces `name` where it is a whole host name, not part of a longer one, with the
+/// number of replacements.
+fn replace_name(text: &str, name: &str) -> (String, usize) {
+    let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    let mut out = String::with_capacity(text.len());
+    let (mut last, mut n) = (0, 0);
+    for (at, _) in text.match_indices(name) {
+        let end = at + name.len();
+        let before = text[..at].chars().next_back();
+        let mut after = text[end..].chars();
+        let next = after.next();
+        // A dot only continues the name when another label follows it.
+        let continues = next.is_some_and(joined)
+            || (next == Some('.') && after.next().is_some_and(|c| c.is_ascii_alphanumeric()));
+        if before.is_some_and(|c| joined(c) || c == '.') || continues {
+            continue;
+        }
+        out.push_str(&text[last..at]);
+        out.push_str(REDACTED);
+        last = end;
+        n += 1;
+    }
+    out.push_str(&text[last..]);
+    (out, n)
 }
 
 const fn public_v4(ip: Ipv4Addr) -> bool {
@@ -769,6 +802,20 @@ mod tests {
         assert_eq!(
             r.redact("WARN cannot use the SOCKS5 proxy proxy=socks.example.invalid proxy-login proxy-secret"),
             "WARN cannot use the SOCKS5 proxy proxy=[REDACTED] [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            r.redact(
+                "at socks.example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
+            ),
+            "at [REDACTED]. not mysocks.example.invalid or socks.example.invalid.net"
+        );
+
+        // A one-word host is too common to replace.
+        settings.network.provider_proxy.host = "proxy".to_owned();
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("the SOCKS5 proxy works again proxy=proxy"),
+            "the SOCKS5 proxy works again proxy=proxy"
         );
     }
 }

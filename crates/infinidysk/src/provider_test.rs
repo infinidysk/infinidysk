@@ -692,8 +692,15 @@ async fn sample(
                         sample.articles += 1;
                         sample.bytes += body.data.len() as u64;
                     }
+                    // The pool's last connect failure names the proxy when that failed.
                     Err(NntpError::Unavailable) => {
-                        return Err("cannot connect to the provider; the log has the reason".to_owned());
+                        return Err(pool.connect_error().map_or_else(
+                            || "cannot connect to the provider; the log has the reason".to_owned(),
+                            |reason| reason.to_string(),
+                        ));
+                    }
+                    Err(error @ (NntpError::Proxy(_) | NntpError::Tunnel(_))) => {
+                        return Err(error.connect_problem());
                     }
                     Err(error @ NntpError::AuthRejected { .. }) => return Err(error.to_string()),
                     Err(error) => {
