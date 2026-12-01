@@ -293,7 +293,7 @@ async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
             }
         }
         "PUT" => put(&dav.queue, &path, request.into_body()).await,
-        "DELETE" => delete(&dav.vfs, &path).await,
+        "DELETE" => delete(&dav.vfs, &dav.queue, &path).await,
         "MKCOL" => match resolve(&dav.vfs, &path).await {
             Ok(Some(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
             Ok(None) => Ok(StatusCode::FORBIDDEN.into_response()),
@@ -734,12 +734,12 @@ async fn put(queue: &Queue, path: &str, body: Body) -> Result<Response, infinidy
     })
 }
 
-async fn delete(vfs: &Vfs, path: &str) -> Result<Response, infinidysk_vfs::Error> {
+async fn delete(vfs: &Vfs, queue: &Queue, path: &str) -> Result<Response, infinidysk_vfs::Error> {
     if nzb_target(path).is_some() {
         let Some(Node::Nzb(entry)) = vfs.lookup(path).await? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
         };
-        return Ok(if vfs.db().remove_job(entry.id).await? {
+        return Ok(if queue.remove_job(entry.id).await? {
             StatusCode::NO_CONTENT
         } else {
             StatusCode::NOT_FOUND

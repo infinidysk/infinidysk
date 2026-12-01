@@ -17,6 +17,7 @@ use infinidysk_db::{
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
@@ -128,7 +129,7 @@ pub struct Queue {
     client: Arc<Client>,
     wake: Notify,
     /// Jobs importing right now, in start order.
-    active: Mutex<Vec<(JobId, Arc<Progress>)>>,
+    active: Mutex<Vec<(JobId, Running)>>,
     /// Serializes claiming jobs and publishing results, so two jobs never claim the same
     /// row or folder, and a claim never sees a row whose result is being written.
     serial: tokio::sync::Mutex<()>,
@@ -239,6 +240,16 @@ enum Outcome {
     Retry(String),
     /// The watchdog cancelled it.
     Stuck,
+    /// The job was removed from the queue; nothing is recorded.
+    Removed,
+}
+
+/// What an importing job shares with the rest of the queue.
+#[derive(Clone, Default)]
+struct Running {
+    progress: Arc<Progress>,
+    /// Cancelled when the job is removed from the queue, which ends its import.
+    removed: CancellationToken,
 }
 
 /// An NZB a job held in place of its release.
@@ -403,15 +414,26 @@ impl Queue {
         self.lock_active().iter().map(|(id, _)| *id).collect()
     }
 
+    /// Removes a queued job; one importing is cancelled at once, dropping its downloads
+    /// and freeing its slot. `false` when no such job is queued.
+    pub async fn remove_job(&self, id: JobId) -> Result<bool, infinidysk_db::Error> {
+        // The row goes first: an import ending meanwhile finds it gone and discards its result.
+        let removed = self.db.remove_job(id).await?;
+        if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
+            running.removed.cancel();
+        }
+        Ok(removed)
+    }
+
     /// How far each importing job got, in start order.
     pub fn progress(&self) -> Vec<(JobId, Snapshot)> {
         self.lock_active()
             .iter()
-            .map(|(id, p)| (*id, p.snapshot()))
+            .map(|(id, running)| (*id, running.progress.snapshot()))
             .collect()
     }
 
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Running)>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -567,11 +589,11 @@ impl Queue {
         let mut running = JoinSet::new();
         loop {
             while running.len() < self.concurrency.load(Ordering::Relaxed) {
-                let Some((job, progress)) = self.claim().await else {
+                let Some((job, claimed)) = self.claim().await else {
                     break;
                 };
                 let queue = Arc::clone(self);
-                running.spawn(async move { queue.process(job, progress).await });
+                running.spawn(async move { queue.process(job, claimed).await });
             }
             tokio::select! {
                 Some(_) = running.join_next() => {}
@@ -584,8 +606,8 @@ impl Queue {
     /// Imports the next due job; `false` when none is due.
     pub async fn process_next(&self) -> bool {
         match self.claim().await {
-            Some((job, progress)) => {
-                self.process(job, progress).await;
+            Some((job, running)) => {
+                self.process(job, running).await;
                 true
             }
             None => false,
@@ -593,7 +615,7 @@ impl Queue {
     }
 
     /// The next due job not already importing, marked active; none while paused.
-    async fn claim(&self) -> Option<(QueueEntry, Arc<Progress>)> {
+    async fn claim(&self) -> Option<(QueueEntry, Running)> {
         let _serial = self.serial.lock().await;
         if self.is_paused() {
             return None;
@@ -607,19 +629,19 @@ impl Queue {
             }
         };
         let job = jobs.into_iter().find(|j| !active.contains(&j.id))?;
-        let progress = Arc::new(Progress::default());
-        self.lock_active().push((job.id, Arc::clone(&progress)));
-        Some((job, progress))
+        let running = Running::default();
+        self.lock_active().push((job.id, running.clone()));
+        Some((job, running))
     }
 
-    async fn process(&self, job: QueueEntry, progress: Arc<Progress>) {
+    async fn process(&self, job: QueueEntry, running: Running) {
         let claim = Claim {
             queue: self,
             id: job.id,
         };
         let writing = self.db.write_permit().await;
         let started = Instant::now();
-        let recorded = match AssertUnwindSafe(self.import(&job, started, progress))
+        let recorded = match AssertUnwindSafe(self.import(&job, started, running))
             .catch_unwind()
             .await
         {
@@ -652,9 +674,12 @@ impl Queue {
     }
 
     /// `false` when neither the result nor a retry time could be written.
-    async fn import(&self, job: &QueueEntry, started: Instant, progress: Arc<Progress>) -> bool {
+    async fn import(&self, job: &QueueEntry, started: Instant, running: Running) -> bool {
         self.db.notify(Change::Queue);
-        let outcome = match self.attempt(job, &progress).await {
+        let Running { progress, removed } = running;
+        let outcome = match self.attempt(job, &progress, &removed).await {
+            // Removed after the attempt ended: the row is gone, so nothing may be recorded.
+            _ if removed.is_cancelled() => Outcome::Removed,
             Ok(outcome) => outcome,
             Err(error) => Outcome::Retry(error.to_string()),
         };
@@ -691,6 +716,10 @@ impl Queue {
             } => {
                 self.publish(job, started, &outputs, &checks, released, inner)
                     .await
+            }
+            Outcome::Removed => {
+                tracing::info!(job = %job.id, "job removed while importing; import cancelled");
+                Ok(())
             }
         };
         let result = match result {
@@ -814,7 +843,13 @@ impl Queue {
         Ok(())
     }
 
-    async fn attempt(&self, job: &QueueEntry, progress: &Arc<Progress>) -> Result<Outcome, Error> {
+    /// Ends with [`Outcome::Removed`] as soon as `removed` is cancelled while importing.
+    async fn attempt(
+        &self,
+        job: &QueueEntry,
+        progress: &Arc<Progress>,
+        removed: &CancellationToken,
+    ) -> Result<Outcome, Error> {
         let repair_owner = infinidysk_db::repair::Owner::Queue(job.id);
         let par2 = self.par2.load(Ordering::Acquire);
         let prior_success = if par2 {
@@ -882,6 +917,7 @@ impl Queue {
                     source.is_some(),
                 ) => imported,
                 () = self.stalled(progress) => return Ok(Outcome::Stuck),
+                () = removed.cancelled() => return Ok(Outcome::Removed),
             };
             let raw = match imported {
                 Ok(Imported::Files { outputs, checks }) => {
