@@ -77,6 +77,8 @@ function ProxyDialog({
   }, [dirty]);
   const guard = useDiscardGuard(dirty, onClose);
   const fieldLocked = (field: keyof Proxy) => locked(`${PATH}.${field}`);
+  // Frozen while saving: closing on success would drop an edit made meanwhile.
+  const frozen = (field: keyof Proxy) => save.isPending || fieldLocked(field);
   const label = (text: string, field: keyof Proxy) => (
     <>
       {text}
@@ -123,7 +125,7 @@ function ProxyDialog({
               id="proxy-enabled"
               label={label("Use the proxy", "enabled")}
               hint="Off keeps the settings below for later."
-              disabled={fieldLocked("enabled")}
+              disabled={frozen("enabled")}
               checked={draft.enabled}
               onChange={(enabled) => set({ enabled })}
             />
@@ -136,7 +138,7 @@ function ProxyDialog({
                   spellCheck={false}
                   placeholder="socks.example.com"
                   required={draft.enabled}
-                  disabled={fieldLocked("host")}
+                  disabled={frozen("host")}
                   value={draft.host}
                   onChange={(e) => set({ host: e.target.value })}
                 />
@@ -149,7 +151,7 @@ function ProxyDialog({
                   min={1}
                   max={65535}
                   required
-                  disabled={fieldLocked("port")}
+                  disabled={frozen("port")}
                   value={draft.port}
                   onChange={(e) => set({ port: Number(e.target.value) })}
                 />
@@ -162,7 +164,7 @@ function ProxyDialog({
                   autoComplete="off"
                   autoCapitalize="off"
                   spellCheck={false}
-                  disabled={fieldLocked("username")}
+                  disabled={frozen("username")}
                   value={draft.username}
                   onChange={(e) => set({ username: e.target.value })}
                 />
@@ -172,13 +174,13 @@ function ProxyDialog({
                   id="proxy-password"
                   type="password"
                   {...notAPassword}
-                  disabled={fieldLocked("password")}
+                  disabled={frozen("password")}
                   placeholder={draft.password === MASK ? "••••••••" : ""}
                   value={draft.password === MASK ? "" : draft.password}
                   onChange={(e) => set({ password: e.target.value || (saved.password ? MASK : "") })}
                 />
                 {draft.password === MASK && !fieldLocked("password") && (
-                  <Button type="button" variant="link" size="xs" onClick={() => set({ password: "" })}>
+                  <Button type="button" variant="link" size="xs" disabled={save.isPending} onClick={() => set({ password: "" })}>
                     Clear saved password
                   </Button>
                 )}
