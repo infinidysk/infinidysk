@@ -12,7 +12,7 @@ use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
-use infinidysk_testkit::{Article, LoopbackServer, post};
+use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use infinidysk_yenc::crc32;
 
 fn fixture(path: &str) -> Vec<u8> {
@@ -1216,6 +1216,124 @@ async fn an_nzb_listing_a_part_twice_imports() {
     let posted: Vec<_> = c.iter().map(|a| a.message_id.as_str()).collect();
     assert_eq!(ids, posted);
     assert!(f.segments.items.iter().all(|s| s.size == 1000));
+}
+
+/// An `mkv` posted in parts of `sizes`.
+fn split(sizes: &[usize]) -> Vec<Article> {
+    let len: usize = sizes.iter().sum();
+    let data = mkv(len, 1);
+    let mut offset = 0;
+    sizes
+        .iter()
+        .zip(1..)
+        .map(|(&size, part)| {
+            let id = format!("u{part}@test");
+            let payload = &data[offset..offset + size];
+            let article = placed(&id, part, sizes.len(), len, offset, payload);
+            offset += size;
+            article
+        })
+        .collect()
+}
+
+/// Imports `parts` with a repost of the fifth listed right after the first.
+async fn import_with_an_early_repost(sizes: &[usize]) {
+    let c = split(sizes);
+    let mut repost = c[4].clone();
+    "repost@test".clone_into(&mut repost.message_id);
+    let listed = [&c[..1], &[repost.clone()], &c[1..]].concat();
+    let len: usize = sizes.iter().sum();
+    let (server, queue) = setup([c.clone(), vec![repost]].concat()).await;
+    let db = queue.db().clone();
+
+    let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+        panic!("clip imported")
+    };
+    let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
+    let posted: Vec<_> = c.iter().map(|a| a.message_id.as_str()).collect();
+    assert_eq!(ids, posted);
+    let got: Vec<_> = f.segments.items.iter().map(|s| s.size as usize).collect();
+    assert_eq!(got, sizes);
+    assert_eq!(f.segments.size(), len as u64);
+    // Each listed article once, the first article and the ready check, and one request
+    // for another copy of the repost.
+    let bodies = server.body_commands();
+    assert!(bodies <= listed.len() + 3, "{bodies} BODY commands");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_listing_a_repost_early_imports() {
+    import_with_an_early_repost(&[1000; 10]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unevenly_split_nzb_listing_a_repost_early_imports() {
+    import_with_an_early_repost(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repost_listed_early_does_not_hide_a_lacking_part() {
+    let c = split(&[1000, 1500, 500, 2000, 1000, 800, 1200, 2000]);
+    let mut repost = c[4].clone();
+    repost.message_id = "repost@test".to_owned();
+    // The third part is not listed; the numbers do not show it.
+    let listed = [&c[..1], &[repost.clone()], &c[1..2], &c[3..]].concat();
+    let (server, queue) = setup([c.clone(), vec![repost]].concat()).await;
+    let db = queue.db().clone();
+
+    let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let reason = history.fail_message.unwrap();
+    assert!(reason.contains("the NZB lacks segments"), "{reason}");
+    // At most one request per entry on top of reading each once.
+    let bodies = server.body_commands();
+    assert!(bodies <= 2 * listed.len() + 1, "{bodies} BODY commands");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_wrong_article_behind_an_early_repost_falls_over_to_the_next_provider() {
+    let right = post("c", "Clip.mkv", &mkv(10_000, 1), 1000);
+    let other = post("o", "Other.mkv", &mkv(10_000, 9), 1000);
+    let mut repost = right[4].clone();
+    repost.message_id = "repost@test".to_owned();
+    let listed = [&right[..1], &[repost.clone()], &right[1..]].concat();
+    // The second part comes back as another file's part: one claiming a place behind the
+    // walk, one claiming a place ahead of it.
+    for claimed in [0, 7] {
+        let mut wrong = other[claimed].clone();
+        wrong.message_id.clone_from(&right[1].message_id);
+        let mut served = right.clone();
+        served[1] = wrong;
+        served.push(repost.clone());
+        let bad = LoopbackServer::start(served).await.unwrap();
+        let good = LoopbackServer::start(right.clone()).await.unwrap();
+        let queue = queue_on(&[&bad, &good]).await;
+        let db = queue.db().clone();
+
+        let xml = nzb(&[("Clip.mkv", &listed, 11_000, 1000)]);
+        let history = run(&queue, &db, &xml).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{claimed}: {:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+            panic!("clip imported")
+        };
+        let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
+        let posted: Vec<_> = right.iter().map(|a| a.message_id.as_str()).collect();
+        assert_eq!(ids, posted, "{claimed}");
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
