@@ -11,7 +11,9 @@ use axum::http::StatusCode;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use infinidysk_db::Db;
-use infinidysk_nntp::{Downloads, Endpoint, Error as NntpError, Pool, PoolConfig, Proxy, Usage};
+use infinidysk_nntp::{
+    Downloads, Endpoint, Error as NntpError, Pool, PoolConfig, ProviderRoute, Usage,
+};
 use infinidysk_queue::nzb;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -359,7 +361,7 @@ fn start(
         id,
         kind,
         state: RunState::Running,
-        route: if route.1.is_some() {
+        route: if route.1.proxied() {
             Route::Socks5
         } else {
             Route::Direct
@@ -409,7 +411,7 @@ struct Test {
     kind: Kind,
     /// [`Live::route`](crate::app::Live::route) generation when the job started.
     generation: u64,
-    proxy: Option<Arc<Proxy>>,
+    proxy: ProviderRoute,
     cancel: CancellationToken,
 }
 
@@ -438,6 +440,7 @@ async fn run(
                 run.phase.clear();
                 run.error = Some(reason.to_owned());
             }
+            drop(job);
             return;
         }
         ids = admin.tests.manifest() => ids,
@@ -476,14 +479,13 @@ async fn run(
             "waiting for the providers to be idle".clone_into(&mut r.phase);
         });
         let key = provider.id.to_string();
-        let lease = tokio::select! {
+        let result = match tokio::select! {
             biased;
             reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
             lease = admin.client.exclusive(&key, DRAIN) => lease.ok_or_else(|| Stop::Failed(
                 "the providers are busy; try again when nothing is playing or importing".to_owned(),
             )),
-        };
-        let result = match lease {
+        } {
             Err(stop) => Err(stop),
             Ok(lease) => {
                 let progress = |sample: Sample| {
@@ -497,15 +499,7 @@ async fn run(
                 };
                 let phase = |text: String| edit(index, &|r| r.phase.clone_from(&text));
                 let usage = admin.live.quotas().usage(provider.id);
-                let measured = measure(
-                    kind,
-                    provider,
-                    proxy.as_ref(),
-                    usage,
-                    &ids,
-                    &progress,
-                    &phase,
-                );
+                let measured = measure(kind, provider, proxy, usage, &ids, &progress, &phase);
                 tokio::select! {
                     biased;
                     reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
@@ -596,7 +590,7 @@ async fn route_changed(routes: &mut watch::Receiver<u64>, generation: u64) {
 async fn measure(
     kind: Kind,
     provider: &config::Provider,
-    proxy: Option<&Arc<Proxy>>,
+    proxy: &ProviderRoute,
     usage: Arc<Usage>,
     ids: &[String],
     progress: &(dyn Fn(Sample) + Sync),

@@ -307,7 +307,34 @@ pub struct Endpoint {
     timeout: Duration,
     usage: Option<Arc<Usage>>,
     bandwidth: Option<Arc<Bandwidth>>,
+    pub(crate) route: ProviderRoute,
+}
+
+/// The route used to dial providers. Clones share its lifetime across provider edits.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderRoute {
     proxy: Option<Arc<Proxy>>,
+    pub(crate) retired: CancellationToken,
+}
+
+impl ProviderRoute {
+    #[must_use]
+    pub fn new(proxy: Option<Arc<Proxy>>) -> Self {
+        Self {
+            proxy,
+            retired: CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn proxied(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Stop outstanding and future dials on this route, including standalone checks.
+    pub fn retire(&self) {
+        self.retired.cancel();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -333,14 +360,20 @@ impl Endpoint {
     }
 
     pub(crate) fn proxy(&self) -> Option<&Proxy> {
-        self.proxy.as_deref()
+        self.route.proxy.as_deref()
     }
 
     /// Connects through `proxy`, or directly when `None`. TLS still checks the
     /// provider's certificate and name.
     #[must_use]
-    pub fn with_proxy(mut self, proxy: Option<Arc<Proxy>>) -> Self {
-        self.proxy = proxy;
+    pub fn with_proxy(self, proxy: Option<Arc<Proxy>>) -> Self {
+        self.with_route(ProviderRoute::new(proxy))
+    }
+
+    /// Use the same route as other endpoints and standalone checks.
+    #[must_use]
+    pub fn with_route(mut self, route: ProviderRoute) -> Self {
+        self.route = route;
         self
     }
 
@@ -397,7 +430,7 @@ impl Endpoint {
             timeout,
             usage: None,
             bandwidth: None,
-            proxy: None,
+            route: ProviderRoute::default(),
         })
     }
 }
@@ -444,7 +477,7 @@ impl Connection {
     /// [`connect`](Self::connect), with the stage a failure happened in.
     pub(crate) async fn connect_staged(endpoint: &Endpoint) -> Result<Self, (Stage, Error)> {
         let deadline = tokio::time::Instant::now() + endpoint.timeout;
-        Self::connect_staged_until(endpoint, deadline, &CancellationToken::new()).await
+        Self::connect_staged_until(endpoint, deadline, &endpoint.route.retired).await
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
@@ -460,7 +493,7 @@ impl Connection {
         let result = tokio::time::timeout_at(deadline, connect)
             .await
             .unwrap_or(Err(Error::Timeout));
-        result.map_err(|error| match endpoint.proxy {
+        result.map_err(|error| match endpoint.proxy() {
             Some(_) => (stage, proxy_fault(stage, error)),
             None => (stage, error),
         })
@@ -534,7 +567,7 @@ impl Connection {
             peer = ?peer,
             dns_ms = ms(started, resolved),
             tcp_ms = ms(resolved, connected),
-            proxied = endpoint.proxy.is_some(),
+            proxied = endpoint.route.proxied(),
             proxy_ms = ms(connected, tunneled),
             tls_ms = ms(tunneled, secured),
             tls_resumed = resumed,
@@ -556,8 +589,7 @@ impl Connection {
     ) -> Result<(TcpStream, Instant, Instant, Option<std::net::SocketAddr>), Error> {
         // The first hop. A proxy looks up the provider's name itself.
         let (hop, hop_port) = endpoint
-            .proxy
-            .as_deref()
+            .proxy()
             .map_or((endpoint.host.as_str(), endpoint.port), |proxy| {
                 (proxy.host(), proxy.port())
             });
@@ -576,7 +608,7 @@ impl Connection {
                 .with_interval(Duration::from_secs(5))
                 .with_retries(3),
         )?;
-        if let Some(proxy) = &endpoint.proxy {
+        if let Some(proxy) = endpoint.proxy() {
             *stage = Stage::Proxy;
             socks::connect(&mut tcp, proxy, &endpoint.host, endpoint.port, stage).await?;
         }

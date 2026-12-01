@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use infinidysk_nntp::{
-    Client, Connection, Credentials, Downloads, Endpoint, Error, Pool, PoolConfig, Provider, Proxy,
-    TlsMode, Workload,
+    Client, Connection, Credentials, Downloads, Endpoint, Error, Pool, PoolConfig, Provider,
+    ProviderRoute, Proxy, TlsMode, Workload,
 };
 use infinidysk_testkit::{Corpus, LoopbackServer, SocksConfig, SocksProxy};
 
@@ -328,23 +328,28 @@ async fn retiring_a_route_stops_its_dials_and_moves_waiting_requests_to_the_new_
     })
     .await
     .unwrap();
-    let client = Arc::new(Client::new([provider(
-        "p",
-        endpoint(
-            "127.0.0.1",
-            server.addr().port(),
-            TlsMode::Plain,
-            proxy_at(stalled.addr(), None),
-        ),
-    )]));
+    let route = ProviderRoute::new(Some(proxy_at(stalled.addr(), None)));
+    let old =
+        endpoint("127.0.0.1", server.addr().port(), TlsMode::Plain, None).with_route(route.clone());
+    let client = Arc::new(Client::new([provider("p", old.clone())]));
+    let check = tokio::spawn({
+        let old = old.clone();
+        async move { Connection::connect(&old).await }
+    });
     let id = corpus.articles[0].message_id.clone();
     let waiting = tokio::spawn({
         let (client, id) = (Arc::clone(&client), id.clone());
         async move { client.body(&id, Workload::Health, None).await }
     });
-    while stalled.accepted() == 0 {
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    }
+    tokio::time::timeout(TIMEOUT, async {
+        while stalled.accepted() < 2 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    // A provider edit displaced the snapshot that still owns the pending read.
+    client.replace([provider("p", old.clone())]);
     let started = Instant::now();
 
     client.retire([provider(
@@ -352,11 +357,33 @@ async fn retiring_a_route_stops_its_dials_and_moves_waiting_requests_to_the_new_
         endpoint("127.0.0.1", server.addr().port(), TlsMode::Plain, None),
     )]);
 
+    route.retire();
+    assert!(matches!(check.await.unwrap(), Err(Error::Closed)));
+    assert!(matches!(
+        Connection::connect(&old).await,
+        Err(Error::Closed)
+    ));
+
     // The dial on the old route stops at once, and the waiting request is served on
     // the new route instead of failing.
     assert_eq!(waiting.await.unwrap().unwrap().data, corpus.data[..SIZE]);
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert_eq!(stalled.accepted(), 1);
+    assert_eq!(stalled.accepted(), 2);
+}
+
+#[tokio::test]
+async fn a_check_with_a_retired_direct_route_never_contacts_the_provider() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let direct = ProviderRoute::default();
+    let check = endpoint("127.0.0.1", server.addr().port(), TlsMode::Plain, None)
+        .with_route(direct.clone());
+    direct.retire();
+
+    assert!(matches!(
+        Connection::connect(&check).await,
+        Err(Error::Closed)
+    ));
+    assert_eq!(server.peak_connections(), 0);
 }
 
 #[tokio::test]

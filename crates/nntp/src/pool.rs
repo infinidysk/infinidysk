@@ -328,6 +328,7 @@ impl Pool {
         if config.max_connections == 0 || config.pipeline_depth == 0 {
             return Err(Error::InvalidArgument("pool config"));
         }
+        let retired = endpoint.route.retired.child_token();
         Ok(Self {
             endpoint,
             config,
@@ -335,7 +336,7 @@ impl Pool {
             busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
-            retired: CancellationToken::new(),
+            retired,
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
@@ -442,7 +443,7 @@ impl Pool {
 
     /// Closed: it takes no new requests.
     pub(crate) fn is_closing(&self) -> bool {
-        self.lock().closing
+        self.retired.is_cancelled() || self.lock().closing
     }
 
     /// Why the last connect failed while none was open; `None` once one opens.
@@ -659,7 +660,7 @@ impl Pool {
             changed.as_mut().enable();
             let (reserved, live, held) = {
                 let mut state = self.lock();
-                if state.closing {
+                if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
                 }
                 state.workers.retain(|w| !w.tx.is_closed());
@@ -754,6 +755,12 @@ impl Pool {
                 (Some(held), Some(deadline)) => Some(held.min(deadline)),
                 (held, deadline) => held.or(deadline),
             };
+            let changed = async {
+                tokio::select! {
+                    () = changed => {},
+                    () = self.retired.cancelled() => {},
+                }
+            };
             match wake {
                 Some(until) => {
                     let _ = tokio::time::timeout_at(until, changed).await;
@@ -790,7 +797,7 @@ impl Pool {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     let mut state = slot.lock();
-                    if state.closing {
+                    if state.closing || retired.is_cancelled() {
                         return Err(Failure::Request(Error::Closed));
                     }
                     let live = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
@@ -911,7 +918,7 @@ impl Pool {
                 let shared = Arc::clone(&slot.state);
                 let changed = Arc::clone(&slot.changed);
                 let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if !state.closing {
+                if !state.closing && !retired.is_cancelled() {
                     state.route_failed = false;
                     if let Some(backoff) = state.backoff.take() {
                         tracing::info!(

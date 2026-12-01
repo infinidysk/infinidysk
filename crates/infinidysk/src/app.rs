@@ -19,7 +19,7 @@ use infinidysk_health::{
 };
 use infinidysk_nntp::{
     Articles, Bandwidth, Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider,
-    Proxy, TlsMode, Workload,
+    ProviderRoute, Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -194,7 +194,7 @@ pub(crate) enum EndpointCheck {
 /// `providers` must be resolved (see [`config::Provider::resolve`]).
 pub(crate) fn check_endpoints(providers: &[config::Provider]) -> Result<(), EndpointCheck> {
     for (index, provider) in providers.iter().enumerate().filter(|(_, p)| p.enabled) {
-        match endpoint(provider, None) {
+        match endpoint(provider, &ProviderRoute::default()) {
             Ok(_) => {}
             Err(infinidysk_nntp::Error::InvalidArgument(_)) => {
                 return Err(EndpointCheck::Host(config::Error::Input {
@@ -442,7 +442,7 @@ pub async fn serve(
         .context("configuring the provider proxy")?;
     let client = Arc::new(Client::new(providers(
         &settings.providers,
-        proxy.as_ref(),
+        &proxy,
         &quotas,
         &bandwidth,
     )?));
@@ -1103,7 +1103,7 @@ struct Applied {
     providers: Vec<config::Provider>,
     /// The proxy settings while the proxy is on.
     route: Option<config::ProviderProxy>,
-    proxy: Option<Arc<Proxy>>,
+    proxy: ProviderRoute,
     /// Counts route changes, so a measurement taken on an older route is never saved,
     /// even when the route changed back since.
     generation: watch::Sender<u64>,
@@ -1134,15 +1134,11 @@ impl Live {
                 } else {
                     applied.proxy.clone()
                 };
-                let next = providers(
-                    &settings.providers,
-                    proxy.as_ref(),
-                    &self.quotas,
-                    &self.bandwidth,
-                )?;
+                let next = providers(&settings.providers, &proxy, &self.quotas, &self.bandwidth)?;
                 if new_route {
                     // Nothing connects the old way after this.
                     self.client.retire(next);
+                    applied.proxy.retire();
                     applied
                         .generation
                         .send_modify(|generation| *generation += 1);
@@ -1219,7 +1215,7 @@ impl Live {
     }
 
     /// The route provider connections take now, and its generation.
-    pub(crate) fn route(&self) -> (u64, Option<Arc<Proxy>>) {
+    pub(crate) fn route(&self) -> (u64, ProviderRoute) {
         let applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
         (*applied.generation.borrow(), applied.proxy.clone())
     }
@@ -1324,27 +1320,24 @@ pub(crate) fn download_limit(settings: &Settings) -> Option<u64> {
         .map(|mb| u64::from(mb) * MB)
 }
 
-/// The SOCKS5 proxy provider connections take; `None` to connect directly.
+/// Builds the shared route for provider connections, direct when the proxy is disabled.
 pub(crate) fn provider_proxy(
     proxy: &config::ProviderProxy,
-) -> Result<Option<Arc<Proxy>>, infinidysk_nntp::Error> {
+) -> Result<ProviderRoute, infinidysk_nntp::Error> {
     let Some(proxy) = proxy.route() else {
-        return Ok(None);
+        return Ok(ProviderRoute::default());
     };
     let credentials = (!proxy.username.is_empty()).then(|| Credentials {
         username: proxy.username.clone(),
         password: proxy.password.0.clone(),
     });
-    Ok(Some(Arc::new(Proxy::new(
-        proxy.host.clone(),
-        proxy.port,
-        credentials,
-    )?)))
+    let proxy = Proxy::new(proxy.host.clone(), proxy.port, credentials)?;
+    Ok(ProviderRoute::new(Some(Arc::new(proxy))))
 }
 
 pub(crate) fn providers(
     providers: &[config::Provider],
-    proxy: Option<&Arc<Proxy>>,
+    proxy: &ProviderRoute,
     quotas: &Quotas,
     bandwidth: &Arc<Bandwidth>,
 ) -> anyhow::Result<Vec<Provider>> {
@@ -1410,7 +1403,7 @@ fn pipeline_depth(p: &config::Provider) -> usize {
 /// How to reach and log in to `p`, through `proxy` when set.
 pub(crate) fn endpoint(
     p: &config::Provider,
-    proxy: Option<&Arc<Proxy>>,
+    proxy: &ProviderRoute,
 ) -> Result<Endpoint, infinidysk_nntp::Error> {
     let credentials = (!p.username.is_empty()).then(|| Credentials {
         username: p.username.clone(),
@@ -1428,7 +1421,7 @@ pub(crate) fn endpoint(
         credentials,
         PROVIDER_TIMEOUT,
     )?
-    .with_proxy(proxy.cloned()))
+    .with_route(proxy.clone()))
 }
 
 #[cfg(test)]

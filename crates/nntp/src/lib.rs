@@ -25,7 +25,9 @@ use bytes::Bytes;
 pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
 pub use bandwidth::Bandwidth;
 pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
-pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
+pub use connection::{
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Timing, TlsMode,
+};
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};
 pub use socks::Proxy;

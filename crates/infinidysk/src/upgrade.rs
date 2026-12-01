@@ -866,7 +866,7 @@ async fn import_with_progress(
     };
     let client = Client::new(crate::app::providers(
         &upgrade.settings.providers,
-        proxy.as_ref(),
+        &proxy,
         &quotas,
         &Arc::new(Bandwidth::new(crate::app::download_limit(
             &upgrade.settings,

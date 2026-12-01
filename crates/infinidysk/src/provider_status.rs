@@ -50,7 +50,7 @@ pub async fn post_provider_check(
         .resolve("provider")
         .map_err(|error| Fail::Bad(error.to_string()))?;
     let (_, proxy) = admin.live.route();
-    let endpoint = app::endpoint(&provider, proxy.as_ref())
+    let endpoint = app::endpoint(&provider, &proxy)
         .map_err(|error| Fail::Bad(error.connect_problem()))?
         .with_timeout(CHECK_TIMEOUT);
     let result = Connection::connect(&endpoint).await;
@@ -115,7 +115,7 @@ pub async fn post_proxy_check(
         password: config::Secret::default(),
         ..provider
     };
-    let endpoint = app::endpoint(&greeting_only, route.as_ref())
+    let endpoint = app::endpoint(&greeting_only, &route)
         .map_err(|error| Fail::Bad(error.connect_problem()))?
         .with_timeout(CHECK_TIMEOUT);
     let result = Connection::connect(&endpoint).await;
