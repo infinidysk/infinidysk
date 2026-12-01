@@ -541,6 +541,9 @@ impl Health {
         };
         let read = self.meta_generation(&item).await?;
         if !self.save_holes(&item, read, missing, corrupt).await? {
+            // ponytail: after REPORT_ATTEMPTS lost writes the holes are dropped and the item
+            // is still marked suspect. Upgrade: retry later from a fresh read, or keep holes
+            // outside the metadata blob so they need no generation-checked write.
             tracing::warn!(item = %item.id, path = %item.path, reason = "its stored metadata kept changing", "could not record the segments playback found damaged");
         }
         // Read after the holes are saved, which a check may have delayed.
