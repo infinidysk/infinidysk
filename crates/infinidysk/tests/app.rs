@@ -2013,8 +2013,8 @@ async fn rclone_forget_finishes_before_the_owning_arr_is_told() {
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
-    let (sample, unknown) = (JobId::new(), JobId::new());
-    for job in [sample, unknown] {
+    let (sample, unknown, single, pack) = (JobId::new(), JobId::new(), JobId::new(), JobId::new());
+    for job in [sample, unknown, single, pack] {
         let history = HistoryEntry {
             id: job,
             created_at: 1,
@@ -2062,7 +2062,9 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         json!([{ "kind": "download", "title": "release", "messages": ["Unknown Series"] }])
     );
 
-    // A queue longer than one poll reads shows as read in part until a poll reads all of it.
+    // A queue longer than one poll reads shows as read in part until a poll reads all of
+    // it. Meanwhile a download whose entries are all in view is still settled, while a
+    // season pack split at the end of the read waits.
     let other = |id: i64| {
         json!({
             "id": id, "title": "other", "downloadId": format!("other {id}"),
@@ -2070,11 +2072,29 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             "trackedDownloadState": "downloading", "statusMessages": [],
         })
     };
-    *QUEUE.lock().unwrap() = (100..10_101).map(other).collect();
-    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
+    *QUEUE.lock().unwrap() = std::iter::once(record(20, single, "sab 1", "Sample"))
+        .chain((100..10_098).map(other))
+        .chain((30..33).map(|id| record(id, pack, "sab 1", "Sample")))
+        .collect();
+    let removed = |id: i64| {
+        format!(
+            "/sonarr/api/v3/queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false"
+        )
+    };
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    // The second poll after the single download is removed reads one entry of the pack.
+    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
     series_queue_issues(addr, deadline, |issues| *issues == partial).await;
-    QUEUE.lock().unwrap().truncate(3);
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+    QUEUE.lock().unwrap().retain(|r| r["title"] != "other");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    while !REMOVED.lock().unwrap().contains(&removed(30)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the whole pack was not settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
     series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
 }
 

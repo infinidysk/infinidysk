@@ -32,8 +32,8 @@ pub enum ArrQueueIssue {
         messages: Vec<String>,
     },
     /// The queue is longer than one poll reads: stuck downloads past the first `read`
-    /// entries are not settled. `total` is `None` when the Arr does not say how many it
-    /// lists.
+    /// entries, and the one those entries end in, are not settled. `total` is `None` when
+    /// the Arr does not say how many it lists.
     PartialQueue { read: usize, total: Option<usize> },
 }
 
@@ -69,10 +69,11 @@ impl Discovery {
                     (Vec::new(), None)
                 } else {
                     match arr_queue::queue(&self.http, &arr).await {
-                        Ok(queue) => (
-                            self.settle(&db, &arr, &ours, queue.entries).await,
-                            Some(queue.completeness),
-                        ),
+                        Ok(queue) => {
+                            let cut = cut(&queue);
+                            let issues = self.settle(&db, &arr, &ours, queue.entries, cut).await;
+                            (issues, Some(queue.completeness))
+                        }
                         Err(error) => {
                             tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr queue failed");
                             continue;
@@ -90,13 +91,16 @@ impl Discovery {
         }
     }
 
-    /// Acts on the stuck downloads of one queue; returns those left to the user.
+    /// Acts on the stuck downloads of one queue; returns those left to the user. The
+    /// download `cut` may have entries the read did not reach, so it waits for a later
+    /// poll: every decision below needs all of a download's entries.
     async fn settle(
         &self,
         db: &Db,
         arr: &Arr,
         ours: &[String],
         entries: Vec<Entry>,
+        cut: Option<String>,
     ) -> Vec<ArrQueueIssue> {
         let _writing = db.write_permit().await;
         let mut downloads: BTreeMap<String, Vec<Entry>> = BTreeMap::new();
@@ -110,6 +114,13 @@ impl Discovery {
         }
         let mut issues = Vec::new();
         for (download_id, entries) in downloads {
+            if cut.as_ref() == Some(&download_id) {
+                tracing::debug!(
+                    arr = %arr.name, download = %download_id,
+                    "a download at the end of a partly read Arr queue waits for a full read"
+                );
+                continue;
+            }
             if !entries.iter().all(|e| {
                 e.status.eq_ignore_ascii_case("completed")
                     && SETTLED.iter().any(|s| s.eq_ignore_ascii_case(&e.state))
@@ -213,6 +224,17 @@ impl Discovery {
     }
 }
 
+/// The download that may continue past the end of a partly read queue. The Arr lists a
+/// download's entries next to each other (its default order sorts on download-level
+/// fields, and the sort is stable), so only the download of the last entry read can have
+/// entries the read did not reach; every other download in the view is whole.
+fn cut(queue: &arr_queue::Queue) -> Option<String> {
+    if queue.completeness.is_complete() {
+        return None;
+    }
+    queue.entries.last().map(|e| e.download_id.clone())
+}
+
 /// The issue to show while a poll reads only part of `arr`'s queue. Logs one warning when
 /// that starts and one note when a poll reads the whole queue again, nothing in between;
 /// `partial` keeps which of the two the last poll saw.
@@ -235,7 +257,7 @@ fn partial_queue(
         (Some(ArrQueueIssue::PartialQueue { read, total }), false) => tracing::warn!(
             arr = %arr.name, read, total,
             reason = "the queue is longer than one poll reads",
-            "reading only part of the Arr queue; stuck downloads past it are not settled"
+            "reading only part of the Arr queue; stuck downloads past it and the one split at its end are not settled"
         ),
         (None, true) => tracing::info!(arr = %arr.name, "reading the whole Arr queue again"),
         _ => {}
