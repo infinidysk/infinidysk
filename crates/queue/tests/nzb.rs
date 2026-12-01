@@ -198,11 +198,99 @@ fn honours_a_declared_encoding() {
     }
 }
 
+/// Expected text is what Python 3.14's `xml.etree.ElementTree` (SABnzbd's parser) reads
+/// for the same bytes under every label in the row.
+#[test]
+fn declared_labels_read_as_sabnzbd_reads_them() {
+    let rows: [(&[&str], &[u8], &str); 10] = [
+        (
+            &[
+                "latin-1",
+                "Latin-1",
+                "latin1",
+                "latin_1",
+                "latin",
+                "l1",
+                "L1",
+                "iso-8859-1",
+                "ISO-8859-1",
+                "iso8859-1",
+                "iso_8859-1",
+                "iso_8859_1",
+                "ISO_8859-1",
+                "iso-ir-100",
+                "cp819",
+                "ibm819",
+                "csISOLatin1",
+            ],
+            b"\xc3\xa9\x80\x9d",
+            "\u{c3}\u{a9}\u{80}\u{9d}",
+        ),
+        (
+            &["cp1252", "windows-1252", "Windows_1252"],
+            b"\xc3\xa9\x80",
+            "\u{c3}\u{a9}\u{20ac}",
+        ),
+        (
+            &["iso-8859-15", "iso8859_15", "latin9", "l9"],
+            b"\xc3\xa9\xa4",
+            "\u{c3}\u{a9}\u{20ac}",
+        ),
+        (
+            &["iso-8859-2", "iso8859_2", "latin2", "l2"],
+            b"\xc3\xa9",
+            "\u{102}\u{160}",
+        ),
+        (
+            &["iso-8859-9", "latin5", "l5"],
+            b"\xc3\xa9\x80\xd0",
+            "\u{c3}\u{a9}\u{80}\u{11e}",
+        ),
+        (
+            &["windows-1251", "windows_1251", "cp1251"],
+            b"\xc3\xa9",
+            "\u{413}\u{a9}",
+        ),
+        (&["koi8-r", "koi8_r"], b"\xc3\xa9", "\u{446}\u{2558}"),
+        (
+            &["tis-620", "thai", "iso-8859-11"],
+            b"\x80\xa1",
+            "\u{80}\u{e01}",
+        ),
+        (&["cp874", "windows-874"], b"\x80\xa1", "\u{20ac}\u{e01}"),
+        (&["mac-roman", "macintosh"], b"\xc3\xa9", "\u{221a}\u{a9}"),
+    ];
+    for (labels, bytes, name) in rows {
+        for label in labels {
+            let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+            assert_eq!(subject(&one_file(&prolog, bytes)), name, "{label}");
+        }
+    }
+}
+
+#[test]
+fn every_latin1_spelling_gives_the_same_password() {
+    // Python reads C3 A9 as two Latin-1 characters under both labels.
+    for label in ["iso-8859-1", "latin-1"] {
+        let xml = NZB
+            .replacen("utf-8", label, 1)
+            .replacen("p&amp;w", "p\u{c3}\u{a9}", 1);
+        let xml: Vec<u8> = xml.chars().map(|c| u8::try_from(c).unwrap()).collect();
+        let nzb = parse(&xml).unwrap();
+        assert_eq!(
+            nzb.meta("password").collect::<Vec<_>>(),
+            ["p\u{c3}\u{a9}"],
+            "{label}"
+        );
+    }
+}
+
 #[test]
 fn what_cannot_be_decoded_as_declared_is_read_as_utf8_or_latin1() {
     for label in [
         "utf-8",
         "us-ascii",
+        "ASCII",
         "utf-16",
         "no-such-encoding",
         "Shift_JIS",
