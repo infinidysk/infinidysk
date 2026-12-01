@@ -570,6 +570,7 @@ async fn exercise(db: &Db) {
             .await
             .expect("reserve")
     );
+    replacement_cap(db, arr).await;
     assert_eq!(db.queue().await.expect("query"), []);
     assert_eq!(
         db.history_entry(job.id).await.expect("query"),
@@ -1035,6 +1036,108 @@ async fn listing_changes_follow_committed_writes(db: &Db) {
 }
 
 /// A finished job stores its files' first health checks with its output.
+/// The replacement cap: per media and Arr instance, all or nothing for a pack, an
+/// unfinished attempt counted once, a user's grant past it, and successor links.
+async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
+    use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS, Replaced};
+    const W: i64 = REPLACEMENT_WINDOW_MS;
+    let begin = |item: ItemId, ids: &'static [i64], at: i64| {
+        db.begin_replacement(item, "/content/x.mkv", arr, "episode", ids, at)
+    };
+    let allowed = |admission| match admission {
+        Admission::Allowed(attempt) => attempt,
+        Admission::Capped { .. } => panic!("capped"),
+    };
+    let first_file = ItemId::new();
+    let first = allowed(begin(first_file, &[1, 2], 10).await.expect("begin"));
+    assert_eq!(
+        begin(first_file, &[1, 2], 11).await.expect("begin"),
+        Admission::Allowed(first),
+        "an unfinished attempt is used again, not counted twice"
+    );
+    db.requested_replacement(first, 12).await.expect("update");
+    for at in [20, 30] {
+        let attempt = allowed(begin(ItemId::new(), &[1], at).await.expect("begin"));
+        db.requested_replacement(attempt, at).await.expect("update");
+    }
+    assert_eq!(
+        begin(ItemId::new(), &[3, 1], 40).await.expect("begin"),
+        Admission::Capped { until: 10 + W },
+        "episode 1 had 3 attempts; the oldest leaves the window first"
+    );
+    allowed(begin(ItemId::new(), &[3], 40).await.expect("begin"));
+    allowed(
+        db.begin_replacement(
+            ItemId::new(),
+            "/p",
+            uuid::Uuid::now_v7(),
+            "episode",
+            &[1],
+            40,
+        )
+        .await
+        .expect("begin"),
+    );
+    let late = ItemId::new();
+    allowed(begin(late, &[1], 10 + W).await.expect("begin"));
+    assert!(
+        matches!(
+            begin(ItemId::new(), &[1], 11 + W).await.expect("begin"),
+            Admission::Capped { until } if until == 20 + W
+        ),
+        "an unfinished attempt counts"
+    );
+
+    // The user's grant lets the next repair past the cap, once.
+    let granted = ItemId::new();
+    assert!(
+        db.grant_replacement(granted, "/g", 21 + W)
+            .await
+            .expect("grant")
+    );
+    assert!(
+        !db.grant_replacement(granted, "/g", 22 + W)
+            .await
+            .expect("grant")
+    );
+    let grant = allowed(begin(granted, &[1], 23 + W).await.expect("begin"));
+    db.requested_replacement(grant, 23 + W)
+        .await
+        .expect("update");
+    assert!(matches!(
+        begin(granted, &[1], 24 + W).await.expect("begin"),
+        Admission::Capped { .. }
+    ));
+
+    // A new file for episode 1 replaced the attempts still in the window, once.
+    let successor = ItemId::new();
+    let mut linked = db
+        .link_replacement(arr, "episode", &[1, 2], successor, 25 + W)
+        .await
+        .expect("link");
+    linked.sort_by_key(|r| r.attempt);
+    let items: Vec<_> = linked.iter().map(|r| r.item).collect();
+    assert_eq!(items.len(), 3, "the attempts in the window: {items:?}");
+    assert!(items.contains(&late) && items.contains(&granted));
+    assert!(!items.contains(&first_file), "outside the window");
+    assert_eq!(
+        db.link_replacement(arr, "episode", &[1], successor, 26 + W)
+            .await
+            .expect("link"),
+        []
+    );
+    assert!(db.replacement_linked(late).await.expect("query"));
+    let Replaced { attempt, .. } = linked[0].clone();
+    db.reported_replacement(attempt, 27 + W)
+        .await
+        .expect("update");
+    assert_eq!(db.replaced_by(successor).await.expect("query").len(), 2);
+
+    db.prune_replacements(i64::MAX).await.expect("prune");
+    allowed(begin(ItemId::new(), &[1], 28 + W).await.expect("begin"));
+    db.prune_replacements(i64::MAX).await.expect("prune");
+}
+
 async fn first_checks(db: &Db) {
     let content = db
         .item(ItemId::CONTENT)

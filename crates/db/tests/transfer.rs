@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 20] = [
+const ALL: [&str; 22] = [
     "blobs",
     "repair_patches",
     "items",
@@ -30,6 +30,8 @@ const ALL: [&str; 20] = [
     "rejected_articles",
     "arr_refresh",
     "search_reservations",
+    "replacement_attempts",
+    "replacement_media",
     "arr_owners",
     "arr_events",
     "config",
@@ -255,6 +257,9 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("reserve")
     );
+    db.begin_replacement(file.id, &file.path, instance, "movie", &[1], 10)
+        .await
+        .expect("replacement");
     db.record_owner(instance, file.id, Some(7), "/tv/b.mkv", None)
         .await
         .expect("owner");

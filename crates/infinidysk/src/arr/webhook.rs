@@ -10,7 +10,7 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
-use infinidysk_arr::webhook::{self, Event, File, Hook};
+use infinidysk_arr::webhook::{self, Event, File, Hook, Media};
 use infinidysk_arr::{self as arr, Arr, SabClient};
 use infinidysk_core::JobId;
 use infinidysk_db::{Db, OwnedFile, now_ms};
@@ -249,13 +249,15 @@ impl Discovery {
                 download_id,
                 files,
                 replaced,
+                media,
             } => {
                 for file in &replaced {
                     release(db, arr, which(file.id, &file.path)).await?;
                 }
                 let job = download_id.and_then(|d| Uuid::parse_str(&d).ok());
                 if let Some(job) = job {
-                    self.adopt(db, arr, JobId(job), files).await?;
+                    self.adopt(db, arr, JobId(job), files, media.as_ref())
+                        .await?;
                 }
             }
             Event::Deleted(files) => {
@@ -275,8 +277,17 @@ impl Discovery {
         Ok(())
     }
 
-    /// Records `arr` as the owner of the items of job `job` it imported as `files`.
-    async fn adopt(&self, db: &Db, arr: &Arr, job: JobId, files: Vec<File>) -> Result<(), Failure> {
+    /// Records `arr` as the owner of the items of job `job` it imported as `files` for
+    /// `media`, and links them to the files recent automatic replacements of that media
+    /// removed (health policy §7.4).
+    async fn adopt(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        job: JobId,
+        files: Vec<File>,
+        media: Option<&Media>,
+    ) -> Result<(), Failure> {
         let Some(dir) = db.job_dir(job).await? else {
             return Ok(());
         };
@@ -307,6 +318,13 @@ impl Discovery {
             if let Some(item) = item {
                 db.record_owner(arr.id, item.id, file.id, &file.path, Some(job))
                     .await?;
+                if let Some(media) = media {
+                    infinidysk_health::replacement_imported(
+                        db, arr.id, media.kind, &media.ids, item.id,
+                    )
+                    .await
+                    .map_err(|e| Failure::Retry(e.to_string()))?;
+                }
                 self.imported
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)

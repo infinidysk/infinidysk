@@ -24,6 +24,7 @@ pub mod legacy_repairs;
 pub mod metrics;
 pub mod repair;
 pub mod repair_jobs;
+pub mod replacements;
 pub mod transfer;
 
 pub use backup::{FileCheck, check_file, latest_sqlite_schema};
@@ -203,6 +204,8 @@ pub struct Db {
     // ponytail: serializes reservations within this process; one process owns the
     // database. Multiple writers would need a row lock per media.
     searches: Arc<Mutex<()>>,
+    /// Serializes the replacement cap the same way.
+    replacements: Arc<Mutex<()>>,
     /// See [`Db::set_nzb_retention_days`].
     nzb_retention_ms: Arc<AtomicI64>,
     /// See [`Db::write_permit`].
@@ -1168,6 +1171,7 @@ impl Db {
             changes: broadcast::channel(CHANGES).0,
             listings: broadcast::channel(LISTING_EVENTS).0,
             searches: Arc::default(),
+            replacements: Arc::default(),
             nzb_retention_ms: Arc::new(AtomicI64::new(30 * DAY_MS)),
             writes: Arc::default(),
             announcing: Arc::default(),

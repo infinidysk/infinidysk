@@ -16,14 +16,24 @@ pub struct File {
     pub source: Option<String>,
 }
 
+/// The media an import covers, as a repair names it: `kind` is `episode`, `movie`,
+/// `album` or `book`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Media {
+    pub kind: &'static str,
+    pub ids: Vec<i64>,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Event {
     Test,
-    /// `files` were imported from download `download_id`, replacing `replaced`.
+    /// `files` were imported from download `download_id` for `media`, replacing
+    /// `replaced`.
     Imported {
         download_id: Option<String>,
         files: Vec<File>,
         replaced: Vec<File>,
+        media: Option<Media>,
     },
     /// Library files were deleted.
     Deleted(Vec<File>),
@@ -36,6 +46,25 @@ pub enum Event {
     Renamed(Vec<(File, String)>),
     /// Nothing we act on.
     Ignored,
+}
+
+/// The first of the episodes, movie, album or book a delivery names by id.
+fn media(v: &Value) -> Option<Media> {
+    let ids = |of: &Value| -> Vec<i64> {
+        match of {
+            Value::Array(list) => list.iter().filter_map(|e| e["id"].as_i64()).collect(),
+            one => one["id"].as_i64().into_iter().collect(),
+        }
+    };
+    [
+        ("episode", &v["episodes"]),
+        ("movie", &v["movie"]),
+        ("album", &v["album"]),
+        ("book", &v["book"]),
+    ]
+    .into_iter()
+    .map(|(kind, of)| Media { kind, ids: ids(of) })
+    .find(|m| !m.ids.is_empty())
 }
 
 /// Reads a delivery.
@@ -64,6 +93,7 @@ pub fn parse(body: &[u8]) -> Result<Event, serde_json::Error> {
                 "bookFiles",
             ]),
             replaced: files(&["deletedFiles"]),
+            media: media(&v),
         },
         // The file may be back after a mount outage; daily reconciliation catches real removals.
         kind if kind.ends_with("FileDelete")
@@ -235,6 +265,7 @@ mod tests {
         assert_eq!(
             read(json!({
                 "eventType": "Download", "downloadId": "abc",
+                "episodes": [{ "id": 5 }, { "id": 6 }],
                 "episodeFile": { "id": 7, "path": "/tv/a.mkv", "sourcePath": "/dl/tv/j/a.mkv" },
                 "deletedFiles": [{ "path": "/tv/old.mkv" }],
             })),
@@ -242,16 +273,24 @@ mod tests {
                 download_id: Some("abc".to_owned()),
                 files: vec![f(Some(7), "/tv/a.mkv", Some("/dl/tv/j/a.mkv"))],
                 replaced: vec![f(None, "/tv/old.mkv", None)],
+                media: Some(Media {
+                    kind: "episode",
+                    ids: vec![5, 6],
+                }),
             }
         );
         assert_eq!(
             read(
-                json!({ "eventType": "Download", "trackFiles": [{ "id": 1, "path": "/m/1.flac" }] })
+                json!({ "eventType": "Download", "album": { "id": 4 }, "trackFiles": [{ "id": 1, "path": "/m/1.flac" }] })
             ),
             Event::Imported {
                 download_id: None,
                 files: vec![f(Some(1), "/m/1.flac", None)],
                 replaced: vec![],
+                media: Some(Media {
+                    kind: "album",
+                    ids: vec![4],
+                }),
             }
         );
         assert_eq!(
@@ -334,6 +373,7 @@ mod tests {
                 download_id: Some("abc".to_owned()),
                 files: vec![f("/sports/L/a.mkv")],
                 replaced: vec![f("/sports/L/a.mkv")],
+                media: None,
             }
         );
         assert_eq!(

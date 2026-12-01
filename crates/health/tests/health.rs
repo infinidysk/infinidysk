@@ -1712,3 +1712,138 @@ async fn an_inconclusive_requested_check_keeps_its_request() {
     );
     assert!(result.next_check.unwrap() > result.last_check.unwrap());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::significant_drop_tightening)] // False positive: `Arc`s moved into `Queue` and `Health`.
+async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor() {
+    let (a, len) = mkv("first");
+    let (b, _) = mkv("second");
+    let server = LoopbackServer::start([a.clone(), b.clone()].concat())
+        .await
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let queue = Queue::new(db.clone(), client(&server));
+    let mut items = Vec::new();
+    for (name, articles) in [("job.nzb", &a), ("next.nzb", &b)] {
+        let job = Submission {
+            file_name: name,
+            category: "tv",
+            priority: 0,
+            post_processing: 0,
+        };
+        let job = queue
+            .enqueue(&job, &nzb(articles, len, "a.mkv"))
+            .await
+            .unwrap();
+        assert!(queue.process_next().await);
+        let stem = name.trim_end_matches(".nzb");
+        let item = db
+            .item_by_path(&format!("/content/tv/{stem}/{stem}.mkv"))
+            .await
+            .unwrap()
+            .unwrap();
+        items.push((item, job));
+    }
+    let [(broken, job), (successor, _)] = <[_; 2]>::try_from(items).unwrap();
+    db.record_owner(
+        uuid::Uuid::nil(),
+        broken.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let start = || {
+        Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_arr_wait(Duration::ZERO)
+    };
+    let repairing = |db: Db| async move {
+        let (_, mut status) = db.health(broken.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.next_check = Some(0);
+        status.hidden_until = None;
+        status.repair_attempts = 0;
+        db.set_health(broken.id, &status, Recheck::None)
+            .await
+            .unwrap();
+    };
+    let state = |db: Db| async move { db.health(broken.id).await.unwrap().unwrap().1.state };
+    let latest = |db: Db| async move { db.item_checks(broken.id, 1).await.unwrap().remove(0) };
+
+    // The first replacement is requested, and the file the Arr imported passes its check.
+    let health = start();
+    repairing(db.clone()).await;
+    assert!(health.step().await.unwrap());
+    assert_eq!(state(db.clone()).await, HealthState::Hidden);
+    log.1.store(false, Ordering::Relaxed);
+    infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), "episode", &[5], successor.id)
+        .await
+        .unwrap();
+    assert_eq!(
+        latest(db.clone()).await.repair,
+        Repair::ReplacementRequested,
+        "unchecked; nothing to report yet"
+    );
+    assert!(health.step().await.unwrap());
+    let check = latest(db.clone()).await;
+    assert_eq!(
+        (check.result, check.repair),
+        (HealthResult::Healthy, Repair::Replaced)
+    );
+    assert_eq!(
+        check.message.as_deref(),
+        Some("The replacement /content/tv/next/next.mkv passed its sampled health check")
+    );
+
+    // Two more replacements of the episode; the next damage stops at the cap, even after a
+    // restart, although each file had budget left.
+    let now = infinidysk_db::now_ms();
+    for _ in 0..2 {
+        let admission = db
+            .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
+            .await
+            .unwrap();
+        let infinidysk_db::replacements::Admission::Allowed(attempt) = admission else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+    let calls = log.0.lock().unwrap().len();
+    for health in [health, start()] {
+        repairing(db.clone()).await;
+        assert!(health.step().await.unwrap());
+        assert_eq!(state(db.clone()).await, HealthState::ActionNeeded);
+        let message = latest(db.clone()).await.message.unwrap();
+        assert!(
+            message.starts_with("3 automatic replacements in 14 days;"),
+            "{message}"
+        );
+    }
+    assert!(
+        !log.0.lock().unwrap()[calls..]
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "nothing destructive past the cap"
+    );
+
+    // Repair lets one more through.
+    let health = start();
+    assert!(health.request_repair(broken.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    assert_eq!(state(db.clone()).await, HealthState::Hidden);
+    let deletes = log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("DELETE"))
+        .count();
+    assert_eq!(deletes, 2, "the first replacement and the granted one");
+}

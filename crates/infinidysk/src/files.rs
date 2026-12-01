@@ -585,7 +585,8 @@ pub async fn post_check(
 }
 
 /// Starts a repair now, whatever the checks found: the Arr that imported the file is
-/// asked for a replacement and the file is hidden meanwhile. The repair budget applies.
+/// asked for a replacement and the file is hidden meanwhile. The file's repair budget
+/// applies; the per-media replacement limit allows this one request past it.
 #[utoipa::path(post, path = "/api/v1/files/{id}/repair", tag = "files",
     params(("id" = Uuid, Path)),
     responses((status = 202), (status = 400, body = ApiError), (status = 404, body = ApiError)))]

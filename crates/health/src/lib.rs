@@ -21,6 +21,7 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
     Db, Defect, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus, Item, MediaProbe,
     ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
+    replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
 };
 use infinidysk_nntp::{Articles, Client};
 use tokio::sync::{Notify, OwnedRwLockReadGuard, watch};
@@ -372,6 +373,10 @@ impl Health {
         if let Err(error) = self.db.prune_rejected_releases(now).await {
             tracing::warn!(reason = %error, "could not prune rejected releases");
         }
+        let kept = RETENTION_MS.max(REPLACEMENT_WINDOW_MS);
+        if let Err(error) = self.db.prune_replacements(now - kept).await {
+            tracing::warn!(reason = %error, "could not prune replacement attempts");
+        }
     }
 
     /// Does the most urgent due piece of health work; `false` when none is due or an
@@ -464,13 +469,15 @@ impl Health {
         Ok(true)
     }
 
-    /// Starts a repair of `id` now, whatever its checks found; the repair budget still
+    /// Starts a repair of `id` now, whatever its checks found. It may ask the Arr for one
+    /// replacement past the per-media limit (§7.4); the file's repair budget still
     /// applies. `false` if there is no such file.
     pub async fn request_repair(&self, id: ItemId) -> Result<bool, Error> {
-        let Some((_, mut status)) = self.db.health(id).await? else {
+        let Some((item, mut status)) = self.db.health(id).await? else {
             return Ok(false);
         };
         if status.state != HealthState::Hidden {
+            self.db.grant_replacement(id, &item.path, now_ms()).await?;
             status.state = HealthState::Repairing;
             status.next_check = Some(now_ms());
             self.db.set_health(id, &status, Recheck::None).await?;
@@ -689,6 +696,7 @@ impl Health {
                         None
                     }
                     HealthState::Suspect if !probe.structural_hold => {
+                        report_replacement(&self.db, item, HealthResult::Missing).await?;
                         next.state = HealthState::Repairing;
                         next.next_check = Some(now);
                         Some(format!("{message}; confirmed, repairing"))
@@ -769,6 +777,7 @@ impl Health {
                     }
                 }
                 self.record(item, result, Repair::None, &message).await?;
+                report_replacement(&self.db, item, result).await?;
                 if settings.media_probe
                     && self.analyzer.is_some()
                     && media::is_analyzable(&item.name)
@@ -815,6 +824,7 @@ impl Health {
                 (false, Some(message))
             }
             (_, Verdict::Confirm(_)) => {
+                report_replacement(&self.db, item, HealthResult::Damaged).await?;
                 next.state = HealthState::Repairing;
                 next.next_check = Some(now);
                 (false, Some(format!("{message}; confirmed, repairing")))
@@ -954,8 +964,24 @@ impl Health {
                 return self.retry(item, status, &message, transient).await;
             }
         };
-        // Blocklisting makes the Arr search, so the shared search limit applies first.
         let (kind, ids) = owner.searches();
+        // Only a request that blocklists or deletes counts; a file the Arr already
+        // replaced asks for neither.
+        let attempt = if owner.replaced() {
+            None
+        } else {
+            let admission = self
+                .db
+                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+                .await?;
+            match admission {
+                Admission::Allowed(attempt) => Some(attempt),
+                Admission::Capped { until } => {
+                    return self.give_up(item, status, &capped(until)).await;
+                }
+            }
+        };
+        // Blocklisting makes the Arr search, so the shared search limit applies first.
         if !owner.replaced() && !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
             let next = HealthStatus {
@@ -990,6 +1016,9 @@ impl Health {
         }
         match replaced {
             Ok(()) => {
+                if let Some(attempt) = attempt {
+                    self.db.requested_replacement(attempt, now).await?;
+                }
                 self.reject(item, &job_name).await?;
                 self.count(REPAIRED);
                 tracing::info!(path = %item.path, arr = %arr.name, "replacement requested; hiding the file");
@@ -1109,7 +1138,11 @@ impl Health {
         match lookup {
             Lookup::Found { arr, owner, .. } if owner.replaced() => {
                 tracing::info!(path = %item.path, arr = %arr.name, "replacement imported; deleting the broken file");
-                let message = format!("{} imported a replacement", arr.name);
+                let message = if self.db.replacement_linked(item.id).await? {
+                    format!("{} imported a replacement", arr.name)
+                } else {
+                    format!("{} imported a replacement; its health is unknown", arr.name)
+                };
                 self.record(item, HealthResult::Missing, Repair::Replaced, &message)
                     .await?;
                 return Ok(self.db.delete_item(item.id).await?);
@@ -1417,6 +1450,73 @@ impl Health {
         };
         Ok(self.db.record_health_check(&check).await?)
     }
+}
+
+/// Why a repair stopped at the per-media replacement limit; `until` is when the next
+/// automatic attempt is allowed (Unix ms).
+fn capped(until: i64) -> String {
+    let days = REPLACEMENT_WINDOW_MS / DAY_MS;
+    let when = jiff::Timestamp::from_millisecond(until).map_or_else(
+        |_| until.to_string(),
+        |t| t.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+    );
+    format!(
+        "{REPLACEMENT_LIMIT} automatic replacements in {days} days; the next automatic one \
+         is allowed after {when}. Try another replacement allows one more now"
+    )
+}
+
+/// Adds the outcome of `successor`'s health check to the history of each file it replaced
+/// that has none yet. `result` is `Missing` once its damage is confirmed.
+async fn report_replacement(db: &Db, successor: &Item, result: HealthResult) -> Result<(), Error> {
+    let outcome = match result {
+        HealthResult::Healthy => "passed its sampled health check",
+        HealthResult::Degraded => "passed its sampled health check with playable damage",
+        _ => "failed its health check",
+    };
+    let now = now_ms();
+    for replaced in db.replaced_by(successor.id).await? {
+        let check = HealthCheck {
+            created_at: now,
+            item_id: replaced.item,
+            path: replaced.path,
+            result,
+            repair: Repair::Replaced,
+            message: Some(format!("The replacement {} {outcome}", successor.path)),
+        };
+        db.record_health_check(&check).await?;
+        db.reported_replacement(replaced.attempt, now).await?;
+    }
+    Ok(())
+}
+
+/// Links `successor`, which Arr `instance` imported for media `ids` of `kind`, to the
+/// files recent automatic replacements of that media removed, and reports its health
+/// when a check (a 100 % import's) already decided it.
+pub async fn replacement_imported(
+    db: &Db,
+    instance: uuid::Uuid,
+    kind: &str,
+    ids: &[i64],
+    successor: ItemId,
+) -> Result<(), Error> {
+    if db
+        .link_replacement(instance, kind, ids, successor, now_ms())
+        .await?
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let Some((item, status)) = db.health(successor).await? else {
+        return Ok(());
+    };
+    let result = match status.state {
+        HealthState::Healthy => HealthResult::Healthy,
+        HealthState::Degraded => HealthResult::Degraded,
+        HealthState::Repairing | HealthState::Hidden => HealthResult::Missing,
+        _ => return Ok(()),
+    };
+    report_replacement(db, &item, result).await
 }
 
 /// Whether a good file should be analyzed: metadata is missing and no attempt is pending
