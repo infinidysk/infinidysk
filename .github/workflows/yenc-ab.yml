@@ -15,7 +15,9 @@ permissions:
 
 env:
   IMAGE: ghcr.io/infinidysk/yenc-bench:52e90d9b
-  KERNELS: avx2 avx2-sparse avx2-ahead-sparse avx2-ahead-split avx2-reload-sparse avx2-reload-split
+  # A CPU without VBMI2 runs its own best kernel for a `vbmi2` name; the kernel line of
+  # each run says which kernel ran.
+  KERNELS: vbmi2 vbmi2-ahead vbmi2-ahead-split avx2 avx2-ahead-split
   ROUNDS: 5
 
 jobs:
@@ -37,7 +39,9 @@ jobs:
             for kernel in $KERNELS; do
               echo "== $kernel round $round"
               # Exit code 3 is a row below its floor: a result, not a failure of this job.
+              isa=403
+              case "$kernel" in vbmi2*) isa= ;; esac
               docker run --rm --cpuset-cpus 1 -e YENC_DECODE_ONLY=1 -e YENC_KERNEL="$kernel" \
-                -e RAPIDYENC_DECODE_ISA=403 --entrypoint paired "$IMAGE" | grep -E '^\| ' || true
+                ${isa:+-e RAPIDYENC_DECODE_ISA=$isa} --entrypoint paired "$IMAGE" | grep -E '^\| |decode kernel' || true
             done
           done

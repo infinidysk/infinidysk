@@ -44,7 +44,7 @@ product=d9b035e6
 case "${1:-}" in
   perf) echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2 ;;
   full) echo 'This mode times every kernel variant and takes 6 to 60 minutes. Please keep the machine quiet.' >&2 ;;
-  *) echo 'The benchmark runs up to six times, then a short probe, and takes 3 to 15 minutes. Please keep the machine quiet.' >&2 ;;
+  *) echo 'The benchmark runs up to four times, then a short probe, and takes 3 to 10 minutes. Please keep the machine quiet.' >&2 ;;
 esac
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
 echo >&2
@@ -205,8 +205,8 @@ fi
 # kernel lets this container turn it on, every kernel runs again with it on.
 chosen=${kernels%% *}
 case "$chosen" in
-  avx2) names='avx2-ahead-split avx2-reload-split' ;;
-  vbmi2) names='vbmi2-ahead vbmi2-ahead-split' ;;
+  avx2) names='avx2-ahead-split' ;;
+  vbmi2) names='vbmi2-ahead-split' ;;
   *) names="$chosen-ahead" ;;
 esac
 candidates=
