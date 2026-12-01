@@ -62,7 +62,12 @@ function ProxyDialog({
     mutationFn: (proxy: Proxy) => body(api.POST("/api/v1/providers/proxy-check", { body: { proxy } })),
   });
 
-  const set = (patch: Partial<Proxy>) => setDraft((d) => ({ ...d, ...patch }));
+  // An edit makes an earlier save or test error stale.
+  const set = (patch: Partial<Proxy>) => {
+    setDraft((d) => ({ ...d, ...patch }));
+    if (save.isError) save.reset();
+    if (check.isError) check.reset();
+  };
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
   const guard = useDiscardGuard(dirty, onClose);
   const fieldLocked = (field: keyof Proxy) => locked(`${PATH}.${field}`);
