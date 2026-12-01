@@ -129,6 +129,9 @@ pub struct Queue {
     wake: Notify,
     /// Jobs importing right now, in start order.
     active: Mutex<Vec<(JobId, Arc<Progress>)>>,
+    /// Ended attempts whose abandoned requests still hold download slots. Nobody waits
+    /// for their answers.
+    draining: Mutex<Vec<Arc<Progress>>>,
     /// Serializes claiming jobs and publishing results, so two jobs never claim the same
     /// row or folder, and a claim never sees a row whose result is being written.
     serial: tokio::sync::Mutex<()>,
@@ -255,7 +258,17 @@ struct Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.queue.lock_active().retain(|(id, _)| *id != self.id);
+        let mut active = self.queue.lock_active();
+        let ended = active
+            .iter()
+            .position(|(id, _)| *id == self.id)
+            .map(|at| active.remove(at).1);
+        drop(active);
+        // Requests the attempt left behind still hold their download slots.
+        let mut draining = self.queue.lock_draining();
+        draining.retain(|p| p.held() > 0);
+        draining.extend(ended.filter(|p| p.held() > 0));
+        drop(draining);
         self.queue.db.notify(Change::Queue);
     }
 }
@@ -267,6 +280,7 @@ impl Queue {
             client,
             wake: Notify::new(),
             active: Mutex::new(Vec::new()),
+            draining: Mutex::new(Vec::new()),
             serial: tokio::sync::Mutex::new(()),
             submit: tokio::sync::Mutex::new(()),
             concurrency: AtomicUsize::new(CONCURRENCY),
@@ -413,6 +427,10 @@ impl Queue {
 
     fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_draining(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Progress>>> {
+        self.draining.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Like [`enqueue_owned`](Self::enqueue_owned), copying `raw`.
@@ -980,27 +998,74 @@ impl Queue {
         Ok(Outcome::Failed(NESTED_TOO_DEEP.to_owned()))
     }
 
-    /// Returns once `progress` stood still for the stall timeout. Time with every download
-    /// slot taken (playback or other imports first) does not count; that wait is not a stall.
-    // ponytail: a job whose own stuck requests hold every slot is never caught; with the
-    // per-job cap of 16 that needs a provider budget below 17 connections.
+    /// Returns once `progress` stood still for the stall timeout. Time with a download slot
+    /// free counts. Time with every slot taken counts only while imports that answered
+    /// nothing, this one among them, and requests of ended attempts hold every slot: their
+    /// own requests hang. Waiting behind playback, health checks or an import that still
+    /// gets answers is not a stall.
     async fn stalled(&self, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
+        let mut seen = self.answers();
         let mut idle = Duration::ZERO;
         loop {
             tokio::time::sleep(tick).await;
             let now = progress.answered();
+            let before = std::mem::replace(&mut seen, self.answers());
             if now != last {
                 last = now;
                 idle = Duration::ZERO;
-            } else if self.client.free_permits() != Some(0) {
+            } else if self.client.free_permits() != Some(0)
+                || self.held_up(progress, &before, &seen)
+            {
                 idle += tick;
                 if idle >= self.stall {
                     return;
                 }
             }
         }
+    }
+
+    /// Whether `progress` holds a download slot while imports that got no answer since
+    /// `before` and requests of ended attempts hold every slot.
+    fn held_up(
+        &self,
+        progress: &Progress,
+        before: &[(Arc<Progress>, u64)],
+        now: &[(Arc<Progress>, u64)],
+    ) -> bool {
+        progress.held() > 0
+            && self
+                .client
+                .total_permits()
+                .is_some_and(|total| self.held_still(before, now) >= total)
+    }
+
+    /// Download slots held by imports in `now` that got no answer since `before`, and by
+    /// the requests ended attempts left behind.
+    fn held_still(&self, before: &[(Arc<Progress>, u64)], now: &[(Arc<Progress>, u64)]) -> usize {
+        let mut draining = self.lock_draining();
+        draining.retain(|p| p.held() > 0);
+        let abandoned: usize = draining.iter().map(|p| p.held()).sum();
+        drop(draining);
+        let still: usize = now
+            .iter()
+            .filter(|(p, answered)| {
+                before
+                    .iter()
+                    .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
+            })
+            .map(|(p, _)| p.held())
+            .sum();
+        still + abandoned
+    }
+
+    /// Each importing job's progress with its answers so far.
+    fn answers(&self) -> Vec<(Arc<Progress>, u64)> {
+        self.lock_active()
+            .iter()
+            .map(|(_, p)| (Arc::clone(p), p.answered()))
+            .collect()
     }
 
     /// Creates the missing `/content/<category>` folders, so apps checking the folders SAB

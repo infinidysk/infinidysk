@@ -317,6 +317,14 @@ impl Client {
             .map(|e| e.provider.pool.free_permits())
     }
 
+    /// Global download permits in all; `None` without providers.
+    #[must_use]
+    pub fn total_permits(&self) -> Option<usize> {
+        self.snapshot()
+            .first()
+            .map(|e| e.provider.pool.total_permits())
+    }
+
     /// Open connections across providers, and how many have no request on them.
     #[must_use]
     pub fn connections(&self) -> (usize, usize) {

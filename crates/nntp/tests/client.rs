@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1268,6 +1268,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         .await
         .unwrap();
     let downloads = Downloads::new(16);
+    let held = Arc::new(AtomicUsize::new(0));
     let plain = provider(server.addr().port(), 0, None, &downloads);
     let client = Arc::new(Client::new([Provider {
         pool: single_connection(server.addr().port(), 8, &downloads).with_weight_large(true),
@@ -1280,6 +1281,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         segment: 0,
         hedge: false,
         size: 2_097_152,
+        held: Some(Arc::clone(&held)),
     };
     let fetch = tokio::spawn({
         let (client, id) = (Arc::clone(&client), large.articles[0].message_id.clone());
@@ -1296,8 +1298,14 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         8,
         "not ceil(size / 1 MB) = 3"
     );
+    assert_eq!(
+        held.load(Ordering::Relaxed),
+        8,
+        "the probe counts the slots it holds"
+    );
     fetch.await.unwrap().unwrap();
     assert_eq!(downloads.available_permits(), 16);
+    assert_eq!(held.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]
