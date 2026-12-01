@@ -793,7 +793,8 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
-  const [removing, setRemoving] = useState<string>();
+  // A fresh object per opened dialog, so a late close from an earlier dialog for the same item cannot close this one.
+  const [removing, setRemoving] = useState<{ id: string }>();
   const [system, setSystem] = useState(false);
 
   const minBytes = Number.parseFloat(minSize) * 1e9;
@@ -847,7 +848,7 @@ export function Explorer() {
   };
   const actions: Actions = {
     play: setPlaying,
-    remove: (e) => setRemoving(e.item_id ?? undefined),
+    remove: (e) => setRemoving(e.item_id ? { id: e.item_id } : undefined),
     select: (e) => setSelected(e.item_id ?? undefined),
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
@@ -1134,8 +1135,8 @@ export function Explorer() {
       )}
       {removing && (
         <RemoveDialog
-          key={removing}
-          id={removing}
+          key={removing.id}
+          id={removing.id}
           open
           onOpenChange={(open) => !open && setRemoving((current) => (current === removing ? undefined : current))}
           onRemoved={removed}
