@@ -2477,3 +2477,69 @@ async fn a_saved_provider_proxy_carries_every_provider_connection() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
+    let (addr, cancel, server, _) = start().await;
+    let get = async || -> Value {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let patch = async |revision: &Value, proxy: Value| -> (String, Value) {
+        let body = json!({"revision": revision, "changes": {"network": {"provider_proxy": proxy}}});
+        let (code, body) = send(
+            addr,
+            &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+        )
+        .await;
+        (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+    };
+    let proxy = |password: &str| {
+        json!({"enabled": true, "host": "socks.example.invalid", "port": 1080,
+            "username": "proxy-user", "password": password})
+    };
+
+    let opened = get().await;
+    let (code, body) = patch(&opened["revision"], proxy("proxy-secret")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
+    // Another admin changes an unrelated setting; a save from the stale tab is refused.
+    let (code, _) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": {"queue": {"concurrency": 3}}})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let (code, _) = patch(&body["revision"], proxy("********")).await;
+    assert_eq!(code, "HTTP/1.1 409 Conflict");
+
+    // On the current revision a masked password keeps the saved one, and the other
+    // change stays.
+    let now = get().await;
+    let mut off = proxy("********");
+    off["enabled"] = false.into();
+    let (code, body) = patch(&now["revision"], off).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(body["settings"]["queue"]["concurrency"], 3);
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        false
+    );
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}

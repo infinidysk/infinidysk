@@ -1,8 +1,8 @@
 import { type FormEvent, useEffect, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { MASK, notAPassword, type Settings, useSaveSettings } from "../settings";
+import { MASK, notAPassword, type Settings } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -10,6 +10,7 @@ import { Input } from "@/components/ui/input";
 import { Failure, Field, Locked, SettingsPanel, Status, Toggle, useDiscardGuard } from "../ui";
 
 type Proxy = Schemas["ProviderProxy"];
+type View = Schemas["SettingsView"];
 
 const PATH = "network.provider_proxy";
 
@@ -17,9 +18,9 @@ const PATH = "network.provider_proxy";
 const destination = (p: Proxy) => `${p.host.trim().toLowerCase()}:${p.port}`;
 
 /** The SOCKS5 proxy every provider connection takes, and the dialog that edits it. */
-export function ProviderProxy({ settings, locked }: { settings: Settings; locked: (path: string) => boolean }) {
+export function ProviderProxy({ view, locked }: { view: View; locked: (path: string) => boolean }) {
   const [editing, setEditing] = useState(false);
-  const proxy = settings.network.provider_proxy;
+  const proxy = view.settings.network.provider_proxy;
   return (
     <SettingsPanel title="Provider proxy">
       <div className="flex flex-wrap items-center justify-between gap-3">
@@ -41,23 +42,56 @@ export function ProviderProxy({ settings, locked }: { settings: Settings; locked
         </Button>
       </div>
       {/* Mounted while open, so each edit starts from the saved settings. */}
-      {editing && <ProxyDialog settings={settings} locked={locked} onClose={() => setEditing(false)} />}
+      {editing && <ProxyDialog view={view} locked={locked} onClose={() => setEditing(false)} />}
     </SettingsPanel>
   );
 }
 
+/**
+ * Saves only `network.provider_proxy` through the revision-checked PATCH, so a stale tab
+ * never reverts settings someone else changed meanwhile.
+ */
+function useSaveProxy(base: { revision: string; proxy: Proxy }) {
+  const client = useQueryClient();
+  return useMutation({
+    mutationFn: async (proxy: Proxy): Promise<View> => {
+      const send = (revision: string) =>
+        body(api.PATCH("/api/v1/settings", { body: { revision, changes: { network: { provider_proxy: proxy } } } }));
+      try {
+        return await send(base.revision);
+      } catch (error) {
+        if (!(error instanceof HttpError) || error.status !== 409) throw error;
+        // Other settings changed since the dialog opened. Saving on top of them is safe
+        // unless the proxy itself changed.
+        const fresh = await body(api.GET("/api/v1/settings"));
+        client.setQueryData(["settings"], fresh);
+        if (JSON.stringify(fresh.settings.network.provider_proxy) !== JSON.stringify(base.proxy))
+          throw new HttpError(
+            409,
+            "The provider proxy was changed elsewhere since you opened this dialog. Cancel to see the saved proxy, then edit it again.",
+          );
+        return send(fresh.revision);
+      }
+    },
+    onSuccess: (view) => client.setQueryData(["settings"], view),
+  });
+}
+
 function ProxyDialog({
-  settings,
+  view,
   locked,
   onClose,
 }: {
-  settings: Settings;
+  view: View;
   locked: (path: string) => boolean;
   onClose: () => void;
 }) {
-  const saved = settings.network.provider_proxy;
+  const settings: Settings = view.settings;
+  // The revision and proxy the draft started from; a refetch while open does not move them.
+  const [base] = useState(() => ({ revision: view.revision, proxy: view.settings.network.provider_proxy }));
+  const saved = base.proxy;
   const [draft, setDraft] = useState<Proxy>(saved);
-  const save = useSaveSettings();
+  const save = useSaveProxy(base);
   const check = useMutation({
     mutationFn: (proxy: Proxy) => body(api.POST("/api/v1/providers/proxy-check", { body: { proxy } })),
   });
@@ -88,7 +122,7 @@ function ProxyDialog({
   // Only errors for the settings now in the form; an edit while pending makes them stale.
   const same = (proxy: Proxy | undefined) => !!proxy && JSON.stringify(proxy) === JSON.stringify(draft);
   const fieldError = (field: keyof Proxy) =>
-    same(save.variables?.network.provider_proxy) && save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
+    same(save.variables) && save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
       ? save.error.message
       : same(check.variables) && check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
         ? check.error.message
@@ -105,8 +139,7 @@ function ProxyDialog({
   const submit = (event: FormEvent) => {
     event.preventDefault();
     if (moved) return;
-    const doc: Settings = { ...settings, network: { ...settings.network, provider_proxy: draft } };
-    save.mutate(doc, { onSuccess: onClose });
+    save.mutate(draft, { onSuccess: onClose });
   };
 
   return (

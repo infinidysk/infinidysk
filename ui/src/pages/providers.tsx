@@ -331,7 +331,7 @@ export function Providers({ title, description }: { title: string; description: 
         </DndContext>
       )}
       <ProviderProxy
-        settings={view.settings}
+        view={view}
         locked={(path) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`))}
       />
 
