@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
@@ -1041,16 +1041,6 @@ impl Queue {
     // A WARN span so slow-query warnings name the caller even when logs are filtered to warnings.
     #[tracing::instrument(level = "warn", skip_all)]
     async fn free_dir(&self, parent: &Item, name: &str) -> Result<Option<Item>, Error> {
-        // ponytail: reads every sibling name for each import, so the cost grows with the
-        // category's folder count. Upgrade: store a case-folded name and look up only the
-        // candidates.
-        let taken: HashSet<String> = self
-            .db
-            .child_names(parent.id)
-            .await?
-            .into_iter()
-            .map(|n| n.to_lowercase())
-            .collect();
         let handoff = self.handoff.get();
         for n in 1..=MAX_DUPLICATES {
             let name = if n == 1 {
@@ -1058,7 +1048,7 @@ impl Queue {
             } else {
                 format!("{name} ({n})")
             };
-            if taken.contains(&name.to_lowercase()) {
+            if self.db.has_child_named(parent.id, &name).await? {
                 continue;
             }
             if let Some(handoff) = handoff
@@ -1098,7 +1088,7 @@ fn tree(
         };
         let mut parent = 0;
         for depth in 1..=parents.len() {
-            let key: Vec<String> = parents[..depth].iter().map(|p| p.to_lowercase()).collect();
+            let key: Vec<String> = parents[..depth].iter().map(|p| fold(p)).collect();
             parent = if let Some(&at) = dirs.get(&key) {
                 at
             } else {
