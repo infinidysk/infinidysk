@@ -562,7 +562,9 @@ fn write(
 ///
 /// An `X-Api-Key` value is opaque, so it is redacted to its closing quote when quoted
 /// (as in a logged header map) and to the end of the line otherwise, never to the first
-/// comma or semicolon.
+/// comma or semicolon. The header patterns run before the query pattern, so a query
+/// string inside a quoted header value cannot strip the escape from an embedded quote and
+/// leave the tail of the value behind.
 ///
 /// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
 /// `api-key`), since indexers and proxies spell them every way.
@@ -570,17 +572,17 @@ static CREDENTIALS: LazyLock<[(Regex, &str); 5]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
         (
-            re(
-                r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)[^&\s"'#\[]+"#,
-            ),
-            "${1}[REDACTED]",
-        ),
-        (
             re(r#"(?i)\b(x-api-key"?\s*[:=]\s*")(?:[^"\\]|\\.)+"#),
             "${1}[REDACTED]",
         ),
         (
             re(r#"(?i)\b(x-api-key"?\s*[:=][ \t]*)[^"\s][^\r\n]*"#),
+            "${1}[REDACTED]",
+        ),
+        (
+            re(
+                r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)[^&\s"'#\[]+"#,
+            ),
             "${1}[REDACTED]",
         ),
         (
@@ -767,5 +769,15 @@ mod tests {
             assert!(!out.contains(leaked), "{leaked} leaked");
         }
         assert_eq!(r.credentials_found, 3);
+    }
+
+    /// A query string inside a quoted API key header value does not cut the value short at
+    /// an escaped quote.
+    #[test]
+    fn redacts_quoted_api_key_header_holding_a_query_and_escaped_quote() {
+        let mut r = Redactor::new(&Settings::default());
+        let out = r.redact("{\"X-Api-Key\": \"x?key=value\\\"TAILSECRET\"}");
+        assert_eq!(out, "{\"X-Api-Key\": \"[REDACTED]\"}");
+        assert!(!out.contains("TAILSECRET"), "the value tail leaked");
     }
 }
