@@ -83,10 +83,12 @@ function ProxyDialog({
       <Locked locked={fieldLocked(field)} />
     </>
   );
+  // Only errors for the settings now in the form; an edit while pending makes them stale.
+  const same = (proxy: Proxy | undefined) => !!proxy && JSON.stringify(proxy) === JSON.stringify(draft);
   const fieldError = (field: keyof Proxy) =>
-    save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
+    same(save.variables?.network.provider_proxy) && save.error instanceof HttpError && save.error.path === `${PATH}.${field}`
       ? save.error.message
-      : check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
+      : same(check.variables) && check.error instanceof HttpError && check.error.path === `${PATH}.${field}`
         ? check.error.message
         : undefined;
   // A kept password belongs to the saved address; a new address needs its password typed again.
