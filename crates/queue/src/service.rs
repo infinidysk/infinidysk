@@ -130,8 +130,9 @@ pub struct Queue {
     wake: Notify,
     /// Jobs importing right now, in start order.
     active: Mutex<Vec<(JobId, Running)>>,
-    /// Serializes claiming jobs and publishing results, so two jobs never claim the same
-    /// row or folder, and a claim never sees a row whose result is being written.
+    /// Serializes claiming jobs, publishing results and removing jobs, so two jobs never
+    /// claim the same row or folder, a claim never sees a row whose result is being written,
+    /// and a removal never falls between a claim's read and its registration.
     serial: tokio::sync::Mutex<()>,
     /// Serializes the duplicate check with the insert, so the same NZB sent twice at once
     /// queues once.
@@ -417,7 +418,9 @@ impl Queue {
     /// Removes a queued job; one importing is cancelled at once, dropping its downloads
     /// and freeing its slot. `false` when no such job is queued.
     pub async fn remove_job(&self, id: JobId) -> Result<bool, infinidysk_db::Error> {
-        // The row goes first: an import ending meanwhile finds it gone and discards its result.
+        // `serial` keeps the delete out of a claim: a claim that read the row has registered
+        // its token by the time the row goes, and a later claim no longer sees the row.
+        let _serial = self.serial.lock().await;
         let removed = self.db.remove_job(id).await?;
         if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
             running.removed.cancel();
@@ -629,9 +632,15 @@ impl Queue {
             }
         };
         let job = jobs.into_iter().find(|j| !active.contains(&j.id))?;
-        let running = Running::default();
-        self.lock_active().push((job.id, running.clone()));
+        let running = self.activate(job.id);
         Some((job, running))
+    }
+
+    /// Marks `id` active; the caller holds `serial` since it read the job's row.
+    fn activate(&self, id: JobId) -> Running {
+        let running = Running::default();
+        self.lock_active().push((id, running.clone()));
+        running
     }
 
     async fn process(&self, job: QueueEntry, running: Running) {
@@ -850,6 +859,10 @@ impl Queue {
         progress: &Arc<Progress>,
         removed: &CancellationToken,
     ) -> Result<Outcome, Error> {
+        // Removed right after the claim: nothing is loaded or fetched.
+        if removed.is_cancelled() {
+            return Ok(Outcome::Removed);
+        }
         let repair_owner = infinidysk_db::repair::Owner::Queue(job.id);
         let par2 = self.par2.load(Ordering::Acquire);
         let prior_success = if par2 {
@@ -901,6 +914,10 @@ impl Queue {
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
             let password = named.or_else(|| parsed.meta("password").next());
             let imported = tokio::select! {
+                // A removal wins before the import sends its first request.
+                biased;
+                () = removed.cancelled() => return Ok(Outcome::Removed),
+                () = self.stalled(progress) => return Ok(Outcome::Stuck),
                 imported = import::import(
                     &self.client,
                     &parsed,
@@ -916,8 +933,6 @@ impl Queue {
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
                 ) => imported,
-                () = self.stalled(progress) => return Ok(Outcome::Stuck),
-                () = removed.cancelled() => return Ok(Outcome::Removed),
             };
             let raw = match imported {
                 Ok(Imported::Files { outputs, checks }) => {
@@ -1228,6 +1243,99 @@ fn history(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use infinidysk_db::{Db, now_ms};
+    use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    use super::{Queue, Submission};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+        let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
+        let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
+        xml.push_str("<groups><group>a.b</group></groups><segments>");
+        for (i, a) in articles.iter().enumerate() {
+            let number = i + 1;
+            let id = &a.message_id;
+            write!(
+                xml,
+                "<segment bytes=\"1100\" number=\"{number}\">{id}</segment>"
+            )
+            .unwrap();
+        }
+        xml.push_str("</segments></file></nzb>");
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 5,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".to_owned(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-queue-{}.sqlite",
+            infinidysk_core::ItemId::new()
+        ));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let queue = Arc::new(Queue::new(db, Arc::new(client)));
+        let job = Submission {
+            file_name: "job.nzb",
+            category: "tv",
+            priority: 0,
+            post_processing: 0,
+        };
+        let id = queue.enqueue(&job, xml.as_bytes()).await.unwrap();
+
+        // The steps of `claim`, with the removal sent after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        assert_eq!(job.id, id);
+        let removing = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.remove_job(id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!removing.is_finished(), "the removal waits for the claim");
+        let running = queue.activate(job.id);
+        drop(serial);
+        assert!(removing.await.unwrap().unwrap());
+        assert!(running.removed.is_cancelled());
+
+        queue.process(job, running).await;
+        assert!(queue.active().is_empty(), "the slot is free");
+        assert_eq!(server.body_commands(), 0, "no article fetched");
+        assert_eq!(queue.db.queue().await.unwrap().len(), 0, "not queued");
+        assert_eq!(queue.db.history().await.unwrap().len(), 0, "no history");
+        assert!(
+            queue
+                .db
+                .item_by_path("/content/tv/job")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn backoff_doubles_to_fifteen_minutes_then_stays() {
         let minutes: Vec<i64> = [0, 1, 2, 3, 4, 5, u32::MAX]
