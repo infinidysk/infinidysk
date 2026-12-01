@@ -1,4 +1,4 @@
-import { type FormEvent, useState } from "react";
+import { type FormEvent, useEffect, useState } from "react";
 import { useMutation } from "@tanstack/react-query";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -69,6 +69,12 @@ function ProxyDialog({
     if (check.isError) check.reset();
   };
   const dirty = JSON.stringify(draft) !== JSON.stringify(saved);
+  useEffect(() => {
+    if (!dirty) return;
+    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [dirty]);
   const guard = useDiscardGuard(dirty, onClose);
   const fieldLocked = (field: keyof Proxy) => locked(`${PATH}.${field}`);
   const label = (text: string, field: keyof Proxy) => (
@@ -200,7 +206,7 @@ function ProxyDialog({
                 {current &&
                   !current.isPending &&
                   (failed ? (
-                    <p className="text-destructive flex items-start gap-2">
+                    <p role="alert" className="text-destructive flex items-start gap-2">
                       <CircleAlert className="mt-0.5 size-4 shrink-0" />
                       {failed}
                     </p>

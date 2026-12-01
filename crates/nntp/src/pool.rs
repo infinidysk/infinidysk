@@ -878,6 +878,7 @@ impl Pool {
                                 );
                             }
                         } else if state.back_off(started, now) && !route {
+                            // All failed dials need pacing. The proxy reports its own outage.
                             tracing::warn!(
                                 host,
                                 port,

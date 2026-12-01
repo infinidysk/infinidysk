@@ -11,9 +11,7 @@ use axum::http::StatusCode;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use infinidysk_db::Db;
-use infinidysk_nntp::{
-    Downloads, Endpoint, Error as NntpError, Lease, Pool, PoolConfig, Proxy, Usage,
-};
+use infinidysk_nntp::{Downloads, Endpoint, Error as NntpError, Pool, PoolConfig, Proxy, Usage};
 use infinidysk_queue::nzb;
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
@@ -431,8 +429,18 @@ async fn run(
     let edit = |index: usize, f: &dyn Fn(&mut Run)| f(&mut lock(&job).providers[index]);
     edit(0, &|r| "downloading the test NZB".clone_into(&mut r.phase));
     let ids = tokio::select! {
+        biased;
+        reason = test_cancelled(cancel, &mut routes, generation) => {
+            let mut job = lock(&job);
+            job.state = RunState::Cancelled;
+            for run in &mut job.providers {
+                run.state = RunState::Cancelled;
+                run.phase.clear();
+                run.error = Some(reason.to_owned());
+            }
+            return;
+        }
         ids = admin.tests.manifest() => ids,
-        () = cancel.cancelled() => Err("cancelled".to_owned()),
     };
     let ids = match ids {
         Ok(ids) if ids.is_empty() => Err("the test NZB has no articles".to_owned()),
@@ -467,15 +475,17 @@ async fn run(
             r.state = RunState::Running;
             "waiting for the providers to be idle".clone_into(&mut r.phase);
         });
-        let result = match admin
-            .client
-            .exclusive(&provider.id.to_string(), DRAIN)
-            .await
-        {
-            None => Err(Stop::Failed(
+        let key = provider.id.to_string();
+        let lease = tokio::select! {
+            biased;
+            reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+            lease = admin.client.exclusive(&key, DRAIN) => lease.ok_or_else(|| Stop::Failed(
                 "the providers are busy; try again when nothing is playing or importing".to_owned(),
             )),
-            Some(lease) => {
+        };
+        let result = match lease {
+            Err(stop) => Err(stop),
+            Ok(lease) => {
                 let progress = |sample: Sample| {
                     edit(index, &|r| match kind {
                         Kind::Speed => r.sample = Some(sample),
@@ -497,8 +507,10 @@ async fn run(
                     &phase,
                 );
                 tokio::select! {
+                    biased;
+                    reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+                    () = lease.token().cancelled() => Err(Stop::Cancelled("playback started")),
                     result = measured => result.map_err(Stop::Failed),
-                    reason = stopped(cancel, &lease, &mut routes, generation) => Err(reason),
                 }
             }
         };
@@ -563,16 +575,14 @@ enum Measured {
     Inconclusive,
 }
 
-async fn stopped(
+async fn test_cancelled(
     cancel: &CancellationToken,
-    lease: &Lease,
     routes: &mut watch::Receiver<u64>,
     generation: u64,
-) -> Stop {
+) -> &'static str {
     tokio::select! {
-        () = cancel.cancelled() => Stop::Cancelled("cancelled"),
-        () = lease.token().cancelled() => Stop::Cancelled("playback started"),
-        () = route_changed(routes, generation) => Stop::Cancelled("the provider proxy changed"),
+        () = cancel.cancelled() => "cancelled",
+        () = route_changed(routes, generation) => "the provider proxy changed",
     }
 }
 

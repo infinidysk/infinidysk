@@ -149,7 +149,7 @@ function RunView({ job, run }: { job: Job; run: Run }) {
       <p className="text-muted-foreground min-h-4 text-xs" aria-live="polite">
         {run.phase}
       </p>
-      {job.kind === "speed" ? <SpeedResult run={run} route={job.route} /> : <DepthChart run={run} />}
+      {job.kind === "speed" ? <SpeedResult run={run} route={job.route} /> : <DepthChart run={run} route={job.route} />}
       {run.error && <p className="text-destructive text-sm">{run.error}</p>}
     </li>
   );
@@ -174,7 +174,7 @@ function SpeedResult({ run, route }: { run: Run; route: Job["route"] }) {
 
 const DEPTHS = [1, 4, 8, 16];
 
-function DepthChart({ run }: { run: Run }) {
+function DepthChart({ run, route }: { run: Run; route: Job["route"] }) {
   const samples = new Map<number, Sample>(run.depths.map((s) => [s.depth, s]));
   const top = Math.max(1, ...run.depths.map((s) => s.mb_per_s));
   return (
@@ -204,7 +204,7 @@ function DepthChart({ run }: { run: Run }) {
             : `Best depth ${run.recommended_depth}; not saved.`}
         </p>
       )}
-      <p className="text-muted-foreground text-xs">{run.connections} connections while testing</p>
+      <p className="text-muted-foreground text-xs">{route === "socks5" ? "Via SOCKS5" : "Direct"} · {run.connections} connections while testing</p>
     </div>
   );
 }

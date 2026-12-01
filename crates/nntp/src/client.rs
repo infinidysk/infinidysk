@@ -682,7 +682,7 @@ impl Client {
         let mut moved = false;
         loop {
             let (result, retired) = self.cascade(&providers, command, message_id, &base).await;
-            if retired && !moved {
+            if result.is_err() && retired && !moved {
                 let next = self.snapshot();
                 if !Arc::ptr_eq(&providers, &next) {
                     providers = next;

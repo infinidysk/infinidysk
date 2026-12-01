@@ -700,7 +700,7 @@ fn replace_name(text: &str, name: &str) -> (String, usize) {
     let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
     let mut out = String::with_capacity(text.len());
     let (mut last, mut n) = (0, 0);
-    for (at, _) in text.match_indices(name) {
+    for (at, _) in text.to_ascii_lowercase().match_indices(name) {
         let end = at + name.len();
         let before = text[..at].chars().next_back();
         let mut after = text[end..].chars();
@@ -805,7 +805,7 @@ mod tests {
         );
         assert_eq!(
             r.redact(
-                "at socks.example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
+                "at SoCkS.Example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
             ),
             "at [REDACTED]. not mysocks.example.invalid or socks.example.invalid.net"
         );

@@ -147,8 +147,8 @@ where
         _ => return Err(fault("chose a login method infinidysk did not offer")),
     }
 
-    *stage = Stage::Tunnel;
     stream.write_all(&request).await?;
+    *stage = Stage::Tunnel;
     let mut head = [0; 4];
     stream.read_exact(&mut head).await?;
     if head[0] != VERSION {
@@ -168,7 +168,7 @@ where
             ));
         }
     }
-    proxy.reached();
+    *stage = Stage::Proxy;
     // The address the proxy bound for the tunnel: read past it, never used.
     let len = match head[3] {
         IPV4 => 4,
@@ -178,6 +178,7 @@ where
     };
     let mut bound = [0; 255 + 2];
     stream.read_exact(&mut bound[..len + 2]).await?;
+    proxy.reached();
     Ok(())
 }
 
@@ -256,6 +257,22 @@ pub(crate) fn reply_text(code: u8) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn incomplete_success_reply_is_still_the_proxys_responsibility() {
+        let proxy = Proxy::new("proxy.invalid", 1080, None).unwrap();
+        let (mut client, mut server) = tokio::io::duplex(128);
+        // Select anonymous login and send only the success header, without its address.
+        server.write_all(&[5, 0, 5, 0, 0, IPV4]).await.unwrap();
+        let mut stage = Stage::Proxy;
+        {
+            let handshake = connect(&mut client, &proxy, "news.invalid", 119, &mut stage);
+            tokio::pin!(handshake);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(handshake.poll(&mut cx).is_pending());
+        }
+        assert_eq!(stage, Stage::Proxy);
+    }
 
     #[test]
     fn connect_request_sends_names_and_addresses_by_type() {
