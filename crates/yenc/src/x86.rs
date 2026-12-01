@@ -650,8 +650,9 @@ unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
 /// The block loop of the AVX2 and VBMI2 kernels.
 ///
 /// The common block runs in `run`, a loop without calls, so that its state stays in
-/// registers. A block that needs more (the first bytes of a call, a control line, a `.`
-/// that may start the terminator, an escaped `=`, CR or LF) goes through `general_block`.
+/// registers. `run` is called once for many blocks, so it may be a function of its own. A
+/// block that needs more (the first bytes of a call, a control line, a `.` that may start
+/// the terminator, an escaped `=`, CR or LF) goes through `general_block`.
 /// `run(stop, cursor, sparse)` decodes plain blocks up to the one at `stop` and returns
 /// whether it stopped at one that is not plain; with `sparse` it runs the loop that tests
 /// for blocks without `=`, CR or LF. `run` reads the byte before `cur.pos` to find escaped
@@ -977,10 +978,21 @@ unsafe fn dense_leave(cur: &mut Cursor, src: *const u8, block: *const u8, out: *
 /// stores the compressed register: the form that compresses into memory is microcoded on
 /// Zen 4. Returns whether it stopped at a block that is not plain.
 ///
+/// The loop runs one block ahead: each turn loads and tests the next block, and only then
+/// stores the current one. The address of a store depends on how many bytes the blocks
+/// before it kept, so the loads of a block no longer follow directly on stores whose
+/// address is still being computed. On article data that was 14% faster on Emerald
+/// Rapids, 8% on Zen 4 and 3% on Zen 5.
+///
+/// The loop is a function of its own, and so is `plain_run_sparse_vbmi2`. Inside one
+/// function the compiler shares the registers between the two loops, and a change in one
+/// loop changed the code of the other: with the loops apart, the row without escapes ran
+/// 3 to 5% faster on those three CPUs.
+///
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and the CPU supports the enabled features.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
     // As in `plain_run_dense`.
@@ -1010,33 +1022,55 @@ unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -
         let out = _mm256_mask_sub_epi8(out, after, out, v64);
         (rare, !special, out)
     };
-    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
-    // The output is never longer than the input, so every store ends inside the first
-    // `pos + 64` bytes of the output.
+    // Whether the block at `at` is not plain, the bytes to keep of its halves, and its
+    // decoded halves.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, keep_a, out_a) = half(at);
+        let (rare_b, keep_b, out_b) = half(at.add(32));
+        (rare_a | rare_b, keep_a, keep_b, out_a, out_b)
+    };
+    // Stores a block and returns the new end of the output. The second store starts where
+    // the first one's kept bytes end, so it writes over what the first stored past them.
+    //
+    // SAFETY: `out` is writable for 64 bytes.
+    let store = |out: *mut u8, keep_a: u32, keep_b: u32, out_a: __m256i, out_b: __m256i| unsafe {
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
+        let out = out.add(keep_a.count_ones() as usize);
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
+        out.add(keep_b.count_ones() as usize)
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
     unsafe {
         let first = src.add(cur.pos);
         if dense_must_wait(cur, first) {
             return true;
         }
         let end = src.add(stop);
+        if first > end {
+            return false;
+        }
         let mut block = first;
         let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut keep_a, mut keep_b, mut out_a, mut out_b) = look(block);
         let rare = loop {
-            if block > end {
-                break false;
-            }
-            let (rare_a, keep_a, out_a) = half(block);
-            let (rare_b, keep_b, out_b) = half(block.add(32));
-            if rare_a | rare_b != 0 {
+            if rare != 0 {
                 break true;
             }
-            // The second store starts where the first one's kept bytes end, so it writes
-            // over what the first stored past them.
-            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
-            out = out.add(keep_a.count_ones() as usize);
-            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
-            out = out.add(keep_b.count_ones() as usize);
-            block = block.add(BLOCK);
+            let next = block.add(BLOCK);
+            if next > end {
+                out = store(out, keep_a, keep_b, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
+            out = store(out, keep_a, keep_b, out_a, out_b);
+            block = next;
+            (rare, keep_a, keep_b, out_a, out_b) = ahead;
         };
         if block != first {
             dense_leave(cur, src, block, out);
@@ -1087,7 +1121,7 @@ fn stuffed_line_starts_cold(
 ///
 /// SAFETY: `src` is readable from `cur.pos` to `stop + 65`, `cur.out` is writable for the
 /// input still to come, and the CPU supports the enabled features.
-#[inline]
+#[inline(never)] // A function of its own: see `plain_run_dense_vbmi2`.
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn plain_run_sparse_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
     let table = _mm256_broadcastsi128_si256(special_table());
