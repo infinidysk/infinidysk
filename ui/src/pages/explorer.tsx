@@ -497,7 +497,7 @@ function RemoveDialog({
               className="w-full"
               value={scope}
               onValueChange={(v) => {
-                if (!v) return;
+                if (!v || remove.isPending) return;
                 setScope(v as "file" | "folder");
                 remove.reset();
               }}
