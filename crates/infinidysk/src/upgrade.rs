@@ -733,17 +733,15 @@ pub struct LegacyStrm {
     pub last_used_ms: Option<i64>,
 }
 
+/// How often [`legacy_strm`]'s task adds the counted uses to [`LEGACY_STRM_KEY`].
+const LEGACY_STRM_SAVE_EVERY: Duration = Duration::from_secs(60);
+
 /// On an install imported from C#, the counter `/view` bumps for each STRM key in C#'s
-/// earlier form, with a task adding its uses to [`LEGACY_STRM_KEY`] every minute.
-// ponytail: uses in the last minute before a shutdown are not saved; the count only
-// decides when the form retires.
-pub async fn legacy_strm(db: &Db) -> Option<Arc<AtomicU64>> {
-    let stored = |config: Vec<(String, String)>| {
-        config
-            .into_iter()
-            .find(|(k, _)| k == LEGACY_STRM_KEY)
-            .map(|(_, v)| serde_json::from_str::<LegacyStrm>(&v).unwrap_or_default())
-    };
+/// earlier form, with a task adding its uses to [`LEGACY_STRM_KEY`] every minute and once
+/// more at shutdown ([`LegacyStrmSaver::finish`]).
+// ponytail: a crash loses the uses since the last save, at most a minute of them; the
+// count only decides when the form retires.
+pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
     let config = match db.config().await {
         Ok(config) => config,
         Err(error) => {
@@ -751,33 +749,76 @@ pub async fn legacy_strm(db: &Db) -> Option<Arc<AtomicU64>> {
             return None;
         }
     };
-    stored(config)?;
+    stored_legacy_strm(config)?;
     let uses = Arc::new(AtomicU64::new(0));
-    let (counter, db) = (Arc::clone(&uses), db.clone());
-    tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
-        loop {
-            tick.tick().await;
-            let n = counter.swap(0, Ordering::Relaxed);
-            if n == 0 {
-                continue;
+    let stop = CancellationToken::new();
+    let task = {
+        let (counter, db, stop) = (Arc::clone(&uses), db.clone(), stop.clone());
+        tokio::spawn(async move {
+            let start = tokio::time::Instant::now() + LEGACY_STRM_SAVE_EVERY;
+            let mut tick = tokio::time::interval_at(start, LEGACY_STRM_SAVE_EVERY);
+            loop {
+                tokio::select! {
+                    () = stop.cancelled() => break,
+                    _ = tick.tick() => save_legacy_strm(&db, &counter).await,
+                }
             }
-            let writing = db.write_permit().await;
-            let saved = async {
-                let mut state = stored(db.config().await?).unwrap_or_default();
-                state.uses += n;
-                state.last_used_ms = Some(infinidysk_db::now_ms());
-                let value = serde_json::to_string(&state).unwrap_or_default();
-                db.write_config(&[(LEGACY_STRM_KEY, &value)], &[]).await
-            };
-            if let Err(error) = saved.await {
-                counter.fetch_add(n, Ordering::Relaxed);
-                tracing::warn!(reason = %error, "could not save C# STRM key use");
-            }
-            drop(writing);
+            save_legacy_strm(&db, &counter).await;
+        })
+    };
+    Some((uses, LegacyStrmSaver { stop, task }))
+}
+
+/// The task that saves the uses of C#'s earlier STRM key form.
+pub struct LegacyStrmSaver {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl LegacyStrmSaver {
+    /// Saves the uses counted since the last save and stops the task. Call it once no
+    /// request can count a use anymore and before the database closes. Gives up after
+    /// `within`, so shutdown does not hang on the database.
+    pub async fn finish(self, within: Duration) {
+        let Self { stop, mut task } = self;
+        stop.cancel();
+        if tokio::time::timeout(within, &mut task).await.is_err() {
+            task.abort();
+            tracing::warn!(
+                reason = "the database did not answer in time",
+                "C# STRM key uses since the last save are not saved"
+            );
         }
-    });
-    Some(uses)
+    }
+}
+
+/// The saved [`LegacyStrm`] state in `config`; `None` on installs not imported from C#.
+fn stored_legacy_strm(config: Vec<(String, String)>) -> Option<LegacyStrm> {
+    config
+        .into_iter()
+        .find(|(k, _)| k == LEGACY_STRM_KEY)
+        .map(|(_, v)| serde_json::from_str::<LegacyStrm>(&v).unwrap_or_default())
+}
+
+/// Adds the uses in `counter` to [`LEGACY_STRM_KEY`]; on failure they stay in `counter`.
+async fn save_legacy_strm(db: &Db, counter: &AtomicU64) {
+    let n = counter.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let saved = async {
+        let mut state = stored_legacy_strm(db.config().await?).unwrap_or_default();
+        state.uses += n;
+        state.last_used_ms = Some(infinidysk_db::now_ms());
+        let value = serde_json::to_string(&state).unwrap_or_default();
+        db.write_config(&[(LEGACY_STRM_KEY, &value)], &[]).await
+    };
+    if let Err(error) = saved.await {
+        counter.fetch_add(n, Ordering::Relaxed);
+        tracing::warn!(reason = %error, "could not save C# STRM key use");
+    }
+    drop(writing);
 }
 
 /// Imports the C# install whose `/config` is `config` when this database is new, or
@@ -1842,6 +1883,30 @@ mod tests {
             let status: serde_json::Value = serde_json::from_slice(&body).unwrap();
             assert_eq!(status["state"], "none");
         }
+    }
+
+    #[tokio::test]
+    async fn legacy_strm_uses_are_saved_at_shutdown() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let none = serde_json::to_string(&LegacyStrm::default()).unwrap();
+        db.write_config(&[(LEGACY_STRM_KEY, &none)], &[])
+            .await
+            .unwrap();
+        let (uses, saver) = legacy_strm(&db).await.unwrap();
+        uses.fetch_add(3, Ordering::Relaxed);
+        // Long before the first periodic save.
+        saver.finish(Duration::from_secs(5)).await;
+        let state = stored_legacy_strm(db.config().await.unwrap()).unwrap();
+        assert_eq!(state.uses, 3);
+        assert!(state.last_used_ms.is_some());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn legacy_strm_is_not_counted_on_installs_not_imported() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        assert!(legacy_strm(&db).await.is_none());
+        db.close().await;
     }
 
     #[tokio::test]
