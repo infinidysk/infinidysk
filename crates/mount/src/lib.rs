@@ -204,6 +204,10 @@ async fn mount(
     stopping: CancellationToken,
 ) -> std::io::Result<MountHandle> {
     tokio::fs::create_dir_all(&config.mount_dir).await?;
+    // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
+    // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
+    // a `/completed-symlinks` target comes from the item id, so a replaced item changes
+    // it while the kernel still holds the path's inode, and link inodes are not invalidated.
     let mut options = MountOptions::default();
     options
         .fs_name("infinidysk")
