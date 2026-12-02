@@ -749,7 +749,7 @@ async fn delete(vfs: &Vfs, queue: &Queue, path: &str) -> Result<Response, infini
     let Some(node) = resolve(vfs, path).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    Ok(if vfs.delete_link(&node) {
+    Ok(if vfs.delete_link(&node).await {
         StatusCode::NO_CONTENT
     } else {
         StatusCode::FORBIDDEN
