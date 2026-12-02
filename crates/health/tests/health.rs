@@ -1735,6 +1735,14 @@ async fn a_failed_read_while_finishing_a_fallback_spends_no_search() {
     .await;
 }
 
+/// The file's budget is spent and its wait ran out when the Arr cannot say whether the
+/// replacement failed. The repair does not end on a read that failed: the file stays
+/// hidden, and the next look finds the failed replacement and searches again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_at_the_end_of_the_wait_does_not_end_the_repair() {
+    failed_replacement(Scenario::ReadFails).await;
+}
+
 /// The Arr's own search grabbed a known download after the blocklist: only a file from
 /// that download replaces the file, even one another download brought during the wait.
 #[tokio::test(flavor = "multi_thread")]
@@ -1800,6 +1808,9 @@ enum Scenario {
     /// As `Plain`, ending once the file hides with the grab the blocklist brought. Another
     /// download's file is imported during the wait.
     Grabbed,
+    /// As `Plain`, for a file whose budget is spent and whose wait ran out; the Arr's
+    /// commands cannot be read on the first look after the grab failed.
+    ReadFails,
 }
 
 /// The fake Arr of [`failed_replacement`].
@@ -2100,7 +2111,8 @@ async fn failed_replacement(scenario: Scenario) {
     if grows {
         fill_limit(&db, 6).await;
     }
-    if exhausted {
+    let unreadable = matches!(scenario, Scenario::ReadFails);
+    if exhausted || unreadable {
         // The repair budget (3) is spent and the wait ran out a moment ago.
         let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
         status.repair_attempts = 3;
@@ -2111,6 +2123,22 @@ async fn failed_replacement(scenario: Scenario) {
     }
     phase.store(2, Ordering::Relaxed);
     fail_search.store(true, Ordering::Relaxed);
+    if unreadable {
+        fail_read.store(true, Ordering::Relaxed);
+        let status = reconcile().await;
+        let calls = log.0.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"503 GET /api/v3/command".to_owned()),
+            "{calls:?}"
+        );
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        let status = reconcile().await;
+        let calls = log.0.lock().unwrap().clone();
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
+        return;
+    }
     let status = reconcile().await;
     let calls = log.0.lock().unwrap().clone();
     if let Some(expired) = search_fails {
@@ -3425,7 +3453,15 @@ async fn outlasted_wait(late: bool) {
                     && query.contains("eventType=3")
                     && query.contains("episodeId=5") =>
             {
+                // An earlier file had the same path; its record names another file.
                 json!({ "records": [{
+                    "id": 51, "episodeId": 5, "downloadId": "earlier",
+                    "data": {
+                        "droppedPath": "/data/tv/earlier/b.mkv",
+                        "importedPath": "/tv/Show/b.mkv",
+                        "fileId": "6",
+                    },
+                }, {
                     "id": 50, "episodeId": 5, "downloadId": "New",
                     "data": {
                         "droppedPath": "/data/tv/new/b.mkv",
@@ -3638,5 +3674,84 @@ async fn a_repair_whose_search_failed_searches_on_its_own_attempt() {
         (count(&blocklist), count(&delete), count(&search)),
         (1, 1, 1),
         "{calls:?}"
+    );
+}
+
+/// The import of a replacement linked it to the file it replaced, but the report of its
+/// check did not follow (the webhook stopped after the link). The hourly look at the
+/// hidden file reports the outcome before it deletes the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_replacement_reports_before_the_replaced_file_is_deleted() {
+    let (articles, len) = mkv("u");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO);
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+
+    // The replacement arrives after the request and passes its check; it is linked, and
+    // nothing reports.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let successor = Item::child(&content, "new.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+    db.insert(std::slice::from_ref(&successor), &[])
+        .await
+        .unwrap();
+    db.report_replacement(
+        successor.id,
+        HealthResult::Healthy,
+        |_| "unused".to_owned(),
+        infinidysk_db::now_ms(),
+    )
+    .await
+    .unwrap();
+    let linked = db
+        .link_replacement(
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            successor.id,
+            successor.created_at,
+            "new",
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1, "{calls:?}");
+
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(health.step().await.unwrap());
+    assert!(db.item(item.id).await.unwrap().is_none());
+    let messages: Vec<String> = db
+        .item_checks(item.id, 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.repair == Repair::Replaced)
+        .filter_map(|c| c.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "sonarr imported a replacement",
+            "The replacement /content/new.mkv passed its sampled health check"
+        ]
     );
 }

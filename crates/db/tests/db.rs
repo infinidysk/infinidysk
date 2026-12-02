@@ -345,7 +345,7 @@ async fn exercise(db: &Db) {
         [(HealthState::Hidden, 1)]
     );
 
-    db.reject_release("rel", &["a@b", "c@d"], 50)
+    db.reject_release("rel", &["a@b", "c@d"], 0, 50)
         .await
         .expect("reject");
     media_probes(db, &other, &file).await;
@@ -361,10 +361,10 @@ async fn exercise(db: &Db) {
     );
     assert!(listed[0].rejected_at > 0, "stamped from the id");
     // Rejected again, the release is remembered once: more ids, and a later expiry only.
-    db.reject_release("rel", &["e@f"], 40)
+    db.reject_release("rel", &["e@f"], 10, 40)
         .await
         .expect("reject");
-    db.reject_release("rel", &["a@b", "e@f"], 50)
+    db.reject_release("rel", &["a@b", "e@f"], 10, 50)
         .await
         .expect("reject");
     assert!(db.is_rejected("other", &["e@f"], 10).await.expect("query"));
@@ -374,7 +374,17 @@ async fn exercise(db: &Db) {
         !db.is_rejected("rel", &["a@b"], 50).await.expect("query"),
         "expired"
     );
-    db.prune_rejected_releases(50).await.expect("prune");
+    // Rejected again after it expired, the name is a new rejection: the ids of the
+    // expired one stay expired.
+    db.reject_release("rel", &["g@h"], 50, 90)
+        .await
+        .expect("reject");
+    assert!(db.is_rejected("other", &["g@h"], 60).await.expect("query"));
+    assert!(
+        !db.is_rejected("other", &["a@b"], 60).await.expect("query"),
+        "an expired id is not rejected again"
+    );
+    db.prune_rejected_releases(90).await.expect("prune");
     assert!(!db.is_rejected("other", &["c@d"], 0).await.expect("query"));
     assert_eq!(
         db.subtree_stats(dir.id).await.expect("query"),
@@ -2076,6 +2086,29 @@ async fn replacement_charges(db: &Db) {
             .expect("grant"),
         "the grant was used up"
     );
+    // An attempt that has its successor is not continued either. That file vouches for
+    // the media the attempt covered when linked, so a delete that also covers episode
+    // 141 is a new attempt.
+    let done = ItemId::new();
+    let linked = allowed(begin(done, &[140], 19 * DAY).await.expect("begin"));
+    db.requested_replacement(linked, 19 * DAY)
+        .await
+        .expect("update");
+    db.link_replacement(arr, "episode", &[140], ItemId::new(), 19 * DAY + 1, "d")
+        .await
+        .expect("link");
+    assert!(db.replacement_linked(done).await.expect("query"));
+    let Admission::Allowed {
+        attempt: next,
+        new: true,
+        ..
+    } = charge(linked, done, &[140, 141], 19 * DAY + 2)
+        .await
+        .expect("charge")
+    else {
+        panic!("a linked attempt is not continued");
+    };
+    assert_ne!(next, linked);
 
     // An attempt that awaits a known download is linked only by a file from it.
     let awaiting = ItemId::new();

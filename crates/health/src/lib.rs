@@ -1435,6 +1435,20 @@ impl Health {
         Ok(())
     }
 
+    /// Reports to `item` the first check of every file linked as its successor whose
+    /// outcome it has not got yet, where that check ran. Safe to repeat: each outcome is
+    /// claimed once.
+    async fn report_successors(&self, item: &Item) -> Result<(), Error> {
+        for successor in self.db.unreported_successors(item.id).await? {
+            if let Some(result) = self.db.replacement_result(successor).await?
+                && let Some(file) = self.db.item(successor).await?
+            {
+                report_replacement(&self.db, &file, result).await?;
+            }
+        }
+        Ok(())
+    }
+
     /// Stores repair step result `next` without a history row, unless the user asked for
     /// a repair since the step read the file; see [`Self::finish`].
     async fn wait(&self, item: &Item, next: &HealthStatus, handled: Recheck) -> Result<(), Error> {
@@ -1546,8 +1560,10 @@ impl Health {
                 // linked now, so its outcome is known.
                 if let Some(attempt) = self.end_grab_wait(item, &arr, &owner, writing).await? {
                     self.db.requested_replacement(attempt, now).await?;
-                    self.report_linked(attempt).await?;
                 }
+                // Every linked successor reports before the file goes, also one whose
+                // report an earlier step or its webhook did not finish after the link.
+                self.report_successors(item).await?;
                 tracing::info!(path = %item.path, arr = %arr.name, "replacement imported; deleting the broken file");
                 let message = if self.db.replacement_linked(item.id).await? {
                     format!("{} imported a replacement", arr.name)
@@ -1558,10 +1574,10 @@ impl Health {
                     .await?;
                 return Ok(self.db.delete_item(item.id).await?);
             }
-            // An Arr that could not be read is asked again in an hour. So is a fallback
-            // that started: the wait running out does not end the repair under it, as its
-            // delete may have gone through, and giving up would leave the Arr without the
-            // file and without a search.
+            // An Arr that could not be asked is asked again in an hour, whichever call
+            // failed. So is a fallback that started: the wait running out does not end
+            // the repair under it, as its delete may have gone through, and giving up
+            // would leave the Arr without the file and without a search.
             (Again::Pending, _)
             | (
                 _,
@@ -1605,8 +1621,8 @@ impl Health {
     /// When the replacement the Arr accepted for hidden `item` has since failed, deletes
     /// the file in the Arr and searches, the fallback the request would have taken had the
     /// Arr found nothing. The same attempt, so it spends no budget. A fallback whose search
-    /// may not have reached the Arr is finished first, and stays pending while the Arr is
-    /// unavailable or the search limit holds it.
+    /// may not have reached the Arr is finished first, and stays pending while the search
+    /// limit holds it. An Arr call that fails for now is tried again at the next look.
     async fn search_again(
         &self,
         item: &Item,
@@ -1665,7 +1681,7 @@ impl Health {
             Ok(None) => return Ok(Again::No),
             Err(error) => {
                 tracing::debug!(path = %item.path, arr = %arr.name, reason = %error, "could not tell whether the replacement failed");
-                return Ok(Again::No);
+                return Ok(Again::retry(&error));
             }
         };
         let now = now_ms();
@@ -1886,8 +1902,9 @@ impl Health {
             .map(String::as_str)
             .filter(|id| !id.is_empty())
             .collect();
+        let now = now_ms();
         self.db
-            .reject_release(job_name, &ids, now_ms() + REJECT_FOR_MS)
+            .reject_release(job_name, &ids, now, now + REJECT_FOR_MS)
             .await?;
         Ok(())
     }
@@ -1989,16 +2006,18 @@ enum Asked {
 enum Again {
     /// It searched again, and wrote the file's state.
     Searched,
-    /// A fallback that started has not reached the Arr and is tried again: the Arr was
-    /// unavailable, the search limit holds it, or the file is in use. Its delete may have
-    /// gone through, so the file's wait running out does not end the repair meanwhile.
+    /// It could not tell or could not finish, and looks again in an hour: the Arr was
+    /// unavailable for one of its calls, or a fallback that started waits for the search
+    /// limit or for the file to close. The file's wait running out does not end the
+    /// repair meanwhile: the replacement may have failed, or the fallback's delete may
+    /// have gone through.
     Pending,
     /// Nothing to do.
     No,
 }
 
 impl Again {
-    /// After a failed call of a fallback that started: pending while a retry can help.
+    /// After a failed Arr call: pending while a retry can help.
     fn retry(error: &arr::Error) -> Self {
         if error.is_transient() {
             Self::Pending

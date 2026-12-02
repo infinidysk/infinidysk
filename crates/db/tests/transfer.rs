@@ -266,7 +266,7 @@ async fn seed(s: &Sqlite) -> Seeded {
     .await
     .expect("health");
     db.request_media_probe(file.id, 5).await.expect("probe");
-    db.reject_release("release", &["<a@b>", "<c@d>"], i64::MAX / 2)
+    db.reject_release("release", &["<a@b>", "<c@d>"], 0, i64::MAX / 2)
         .await
         .expect("reject");
     s.exec("INSERT INTO arr_refresh (category, generation) VALUES ('movies', 1)")

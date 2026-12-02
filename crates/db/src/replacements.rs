@@ -279,8 +279,9 @@ impl Db {
     /// the user's request for this repair, so it pays instead, room or not: the ids are
     /// charged to `attempt` past the limit and the grant is used up. `attempt` keeps the
     /// charge, so a retry after an unclear Arr call continues it without paying again. An
-    /// attempt pruned meanwhile is started again. `search` is as for
-    /// [`Self::begin_replacement`].
+    /// attempt pruned meanwhile, or one that has its successor, is not continued: the
+    /// call is admitted as a new request, and the returned attempt is the one to use.
+    /// `search` is as for [`Self::begin_replacement`].
     #[allow(clippy::too_many_arguments)] // One admission; the arguments name what it covers.
     pub async fn charge_replacement(
         &self,
@@ -333,10 +334,15 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             // The continued attempt is the Arr's own, never a grant. One pruned meanwhile
             // is started again as a new request: the item's grant or unfinished attempt
-            // is taken, as when nothing is continued.
+            // is taken, as when nothing is continued. So is one that has its successor:
+            // that file vouches only for the media the attempt covered when linked, so
+            // the set must not grow, and another delete is another replacement.
             let continued: Option<Uuid> = match continued {
                 Some(attempt) => {
-                    sqlx::query_scalar("SELECT id FROM replacement_attempts WHERE id = $1")
+                    sqlx::query_scalar(
+                        "SELECT id FROM replacement_attempts \
+                         WHERE id = $1 AND successor IS NULL",
+                    )
                         .bind(attempt)
                         .fetch_optional(&mut *tx)
                         .await?
@@ -906,6 +912,16 @@ impl Db {
             linked
         });
         Ok(linked)
+    }
+
+    /// The files linked as successors of attempts to replace `item` whose outcome `item`
+    /// has not got yet ([`Self::report_replacement`]).
+    pub async fn unreported_successors(&self, item: ItemId) -> Result<Vec<ItemId>, Error> {
+        let sql = "SELECT DISTINCT successor FROM replacement_attempts \
+                   WHERE item_id = $1 AND successor IS NOT NULL AND reported_at IS NULL";
+        let successors: Vec<Uuid> =
+            on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_all(pool).await?);
+        Ok(successors.into_iter().map(ItemId).collect())
     }
 
     /// The file recorded as `attempt`'s successor, if any.

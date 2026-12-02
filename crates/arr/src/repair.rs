@@ -837,9 +837,11 @@ pub async fn replacement_failed<'a>(
 }
 
 /// The download the Arr imported the file it holds now for `owner`'s media from: the
-/// newest import of the media whose history record names that file, by its id or its
-/// path. `None` when the Arr holds no file or its recent history does not tell, so a
-/// caller never takes another download's file for it. Only reads from the Arr.
+/// newest import of the media whose history record names that file. A record that
+/// carries a file id names the file with that id only; its path counts only when it
+/// carries none, as an earlier file may have had the same path. `None` when the Arr holds
+/// no file or its recent history does not tell, so a caller never takes another
+/// download's file for it. Only reads from the Arr.
 pub async fn current_download(
     http: &reqwest::Client,
     arr: &Arr,
@@ -860,7 +862,10 @@ pub async fn current_download(
         .records
         .into_iter()
         .filter_map(Record::into_import)
-        .find(|import| import.file_id == Some(file.id) || import.imported == file.path)
+        .find(|import| match import.file_id {
+            Some(id) => id == file.id,
+            None => import.imported == file.path,
+        })
         .map(|import| import.download_id)
         .filter(|download| !download.is_empty());
     Ok(download)

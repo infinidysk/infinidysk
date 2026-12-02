@@ -2981,22 +2981,27 @@ impl Db {
             .collect()
     }
 
-    /// Remembers a release we asked an Arr to replace until `expires_at`, by name and
-    /// article ids. A name is remembered once: rejecting it again adds the ids to what is
-    /// remembered and only moves its expiry later, so a repair step that runs twice (its
-    /// state write was refused, or its file was repaired again) leaves one release.
+    /// Remembers, at `now`, a release we asked an Arr to replace until `expires_at`, by
+    /// name and article ids. A name is remembered once while it is rejected: rejecting it
+    /// again adds the ids to what is remembered and only moves its expiry later, so a
+    /// repair step that runs twice (its state write was refused, or its file was repaired
+    /// again) leaves one release. A rejection that expired is not used again: its ids
+    /// stay expired, and the name is remembered anew with the ids given now.
     pub async fn reject_release(
         &self,
         name: &str,
         message_ids: &[&str],
+        now: i64,
         expires_at: i64,
     ) -> Result<(), Error> {
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let remembered: Option<Uuid> = sqlx::query_scalar(
-                "SELECT id FROM rejected_releases WHERE name = $1 ORDER BY id DESC LIMIT 1",
+                "SELECT id FROM rejected_releases WHERE name = $1 AND expires_at > $2 \
+                 ORDER BY id DESC LIMIT 1",
             )
             .bind(name)
+            .bind(now)
             .fetch_optional(&mut *tx)
             .await?;
             let id = if let Some(id) = remembered {
