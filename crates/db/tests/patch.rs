@@ -1449,20 +1449,25 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
             .await
             .unwrap();
         let mut status = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
-        status.state = infinidysk_db::HealthState::Healthy;
-        status.blocklisted = Some(infinidysk_db::Blocklisted {
+        let marker = Some(infinidysk_db::Blocklisted {
             arr: uuid::Uuid::now_v7(),
             since: 9,
         });
-        fixture
-            .db
-            .set_health(fixture.file.id, &status, infinidysk_db::Recheck::None)
-            .await
-            .unwrap();
-        let stored = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
+        let id = fixture.file.id;
+        let none = infinidysk_db::Recheck::None;
+        assert!(
+            !fixture.db.set_blocklisted(id, marker).await.unwrap(),
+            "only a repairing file takes a marker"
+        );
+        status.state = infinidysk_db::HealthState::Repairing;
+        fixture.db.set_health(id, &status, none).await.unwrap();
+        assert!(fixture.db.set_blocklisted(id, marker).await.unwrap());
+        // A write from a status read before the marker was stored.
+        fixture.db.set_health(id, &status, none).await.unwrap();
+        status = fixture.db.health(id).await.unwrap().unwrap().1;
         assert_eq!(
-            stored.blocklisted, status.blocklisted,
-            "the marker is stored"
+            status.blocklisted, marker,
+            "a repairing file keeps its marker"
         );
         let before = fixture.db.blob_epoch();
         let evicted = fixture.db.repair_epoch();
@@ -1513,6 +1518,36 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
         assert_ne!(status.recheck, infinidysk_db::Recheck::None);
         assert_eq!(status.blocklisted, None, "new metadata starts a new repair");
         assert_eq!(fixture.db.evict_patch(repair.id).await.unwrap(), []);
+        // A repair that read its status before the eviction writes after it.
+        let id = fixture.file.id;
+        let none = infinidysk_db::Recheck::None;
+        let marker = Some(infinidysk_db::Blocklisted {
+            arr: uuid::Uuid::now_v7(),
+            since: 9,
+        });
+        assert!(
+            !fixture.db.set_blocklisted(id, marker).await.unwrap(),
+            "the reset ended that repair"
+        );
+        let stale = infinidysk_db::HealthStatus {
+            state: infinidysk_db::HealthState::Repairing,
+            blocklisted: marker,
+            ..status
+        };
+        fixture.db.set_health(id, &stale, none).await.unwrap();
+        let stored = fixture.db.health(id).await.unwrap().unwrap().1;
+        assert_eq!(
+            stored.blocklisted, None,
+            "a health write never brings a marker back"
+        );
+        assert!(fixture.db.set_blocklisted(id, marker).await.unwrap());
+        let healthy = infinidysk_db::HealthStatus {
+            state: infinidysk_db::HealthState::Healthy,
+            ..stale
+        };
+        fixture.db.set_health(id, &healthy, none).await.unwrap();
+        let stored = fixture.db.health(id).await.unwrap().unwrap().1;
+        assert_eq!(stored.blocklisted, None, "the end of a repair clears it");
         fixture.close().await;
     }
 }

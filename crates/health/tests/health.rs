@@ -1444,21 +1444,54 @@ async fn resumed_repair(grabbed: bool, restart: bool, crash: bool) {
     }
 }
 
-/// An eviction while the repair looks up its owner clears the marker. The repair read its
-/// status before that, and must not write the marker back.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_reset_during_the_owner_lookup_does_not_restore_the_blocklist_marker() {
-    /// Armed, a call arrived, let it go on.
-    type Gate = Arc<(AtomicBool, Notify, Notify)>;
+async fn a_reset_before_a_failed_owner_lookup_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Lookup).await;
+}
 
-    /// [`slow`], holding the first call after the gate is armed.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_before_a_denied_search_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Limit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_before_a_failed_arr_wait_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Wait).await;
+}
+
+/// How the step that was reset ends: its owner lookup fails, the search limit is reached,
+/// or the Arr is unavailable while the step waits for its search.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Lookup,
+    Limit,
+    Wait,
+}
+
+/// An eviction while the repair looks up its owner clears the marker. The repair read its
+/// status before that, and its last write must not bring the marker back.
+async fn reset_during_the_owner_lookup(end: End) {
+    /// Once `armed`, the next call reports that it `arrived` and waits for `release`; it
+    /// then fails with `fail`.
+    #[derive(Default)]
+    struct Gate {
+        armed: AtomicBool,
+        arrived: Notify,
+        release: Notify,
+        fail: AtomicBool,
+    }
+
+    /// [`slow`] behind the gate.
     async fn held(
-        State((log, phase, gate)): State<(Log, Arc<AtomicU8>, Gate)>,
+        State((log, phase, gate)): State<(Log, Arc<AtomicU8>, Arc<Gate>)>,
         req: Request,
     ) -> Result<Json<Value>, axum::http::StatusCode> {
-        if gate.0.swap(false, Ordering::Relaxed) {
-            gate.1.notify_one();
-            gate.2.notified().await;
+        if gate.armed.swap(false, Ordering::Relaxed) {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+            if gate.fail.load(Ordering::Relaxed) {
+                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            }
         }
         slow(State((log, phase, true)), req).await
     }
@@ -1477,7 +1510,7 @@ async fn a_reset_during_the_owner_lookup_does_not_restore_the_blocklist_marker()
     .unwrap();
     let log: Log = Arc::default();
     let phase: Arc<AtomicU8> = Arc::default();
-    let gate: Gate = Arc::default();
+    let gate: Arc<Gate> = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let app = axum::Router::new().fallback(held).with_state((
@@ -1510,12 +1543,21 @@ async fn a_reset_during_the_owner_lookup_does_not_restore_the_blocklist_marker()
     db.set_health(item.id, &status, Recheck::None)
         .await
         .unwrap();
+    if end == End::Limit {
+        let now = infinidysk_db::now_ms();
+        while db
+            .reserve_searches(uuid::Uuid::nil(), "episode", &[5], now)
+            .await
+            .unwrap()
+        {}
+    }
 
     // The next step has read that status when its owner lookup makes the first Arr call.
     phase.store(1, Ordering::Relaxed);
-    gate.0.store(true, Ordering::Relaxed);
+    gate.fail.store(end == End::Lookup, Ordering::Relaxed);
+    gate.armed.store(true, Ordering::Relaxed);
     let step = tokio::spawn(async move { health.step().await });
-    tokio::time::timeout(Duration::from_secs(15), gate.1.notified())
+    tokio::time::timeout(Duration::from_secs(15), gate.arrived.notified())
         .await
         .expect("the step looks up its owner");
     let source = db
@@ -1531,17 +1573,25 @@ async fn a_reset_during_the_owner_lookup_does_not_restore_the_blocklist_marker()
     );
     assert_eq!(db.evict_patch(patch.id).await.unwrap().len(), 1);
     let (_, reset) = db.health(item.id).await.unwrap().unwrap();
-    assert_eq!(reset.blocklisted, None, "the eviction clears the marker");
+    assert_eq!(
+        (reset.blocklisted, reset.next_check),
+        (None, Some(0)),
+        "the eviction clears the marker"
+    );
 
-    // The Arr is unavailable, so the step ends with a write of the status it read.
-    gate.2.notify_one();
+    gate.release.notify_one();
     assert!(step.await.unwrap().unwrap());
     let calls = log.0.lock().unwrap().clone();
-    assert_eq!((count(blocklist), count(failed)), (1, 1), "{calls:?}");
+    let waited = usize::from(end == End::Wait);
+    assert_eq!((count(blocklist), count(failed)), (1, waited), "{calls:?}");
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert!(
+        status.next_check.is_some_and(|due| due > 0),
+        "the step ended with a write of the status it read"
+    );
     assert_eq!(
         status.blocklisted, None,
-        "a reset after the status read drops the marker"
+        "a write after the reset does not bring the marker back"
     );
 }
 

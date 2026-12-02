@@ -371,8 +371,6 @@ impl Health {
             return Ok(true);
         }
         let settings = *self.settings.borrow();
-        // Read before the status, so a repair sees every reset that follows that read.
-        let repair_epoch = self.db.repair_epoch();
         let Some((item, status)) = self
             .db
             .due_health_work(now_ms(), settings.enabled, 1)
@@ -383,10 +381,7 @@ impl Health {
         };
         let work = async {
             match status.state {
-                HealthState::Repairing => {
-                    self.repair(&item, status, &settings, repair_epoch, &mut writing)
-                        .await
-                }
+                HealthState::Repairing => self.repair(&item, status, &settings, &mut writing).await,
                 HealthState::Hidden => self.reconcile(&item, status, &settings, &mut writing).await,
                 _ if !media::is_checkable(&item.name) => {
                     let ignored = HealthStatus {
@@ -733,7 +728,6 @@ impl Health {
                 };
                 next.state = state;
                 next.repair_attempts = 0;
-                next.blocklisted = None;
                 next.next_check = Some(cadence(item.release_date.unwrap_or(item.created_at), now));
                 // Pending work absorbs new damage. A job that found the release whole or
                 // repaired it before this check began cannot have covered what it found.
@@ -837,14 +831,13 @@ impl Health {
         Ok(if settled { 7 * DAY_MS } else { DAY_MS })
     }
 
-    /// One step of §7.1 for a `repairing` file. `repair_epoch` is the epoch from before
-    /// `status` was read.
+    /// One step of §7.1 for a `repairing` file. `status` may be older than a reset of the
+    /// file, so its blocklist marker is never written back; see [`Db::set_blocklisted`].
     async fn repair(
         &self,
         item: &Item,
         status: HealthStatus,
         settings: &Settings,
-        repair_epoch: u64,
         writing: &mut Writing,
     ) -> Result<(), Error> {
         if !settings.auto_repair {
@@ -958,13 +951,7 @@ impl Health {
         let resume = status
             .blocklisted
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
-        let marked = |since: Option<i64>| HealthStatus {
-            blocklisted: since.map(|since| Blocklisted { arr: arr.id, since }),
-            ..status
-        };
-        // A publish or patch eviction after `status` was read resets the item's repair, so
-        // the marker of this repair must not overwrite that reset.
-        let (mut since, mut stored) = (resume, Ok(()));
+        let mut stored = Ok(false);
         let replaced = self
             .released(writing, async {
                 let replacement = arr::Replacement::open(
@@ -975,34 +962,28 @@ impl Health {
                     self.arr_wait,
                 )
                 .await?;
-                since = match replacement.blocklist(resume).await? {
+                let since = match replacement.blocklist(resume).await? {
                     arr::Blocklist::Replacing => return Ok(()),
                     arr::Blocklist::Blocklisted { since } => Some(since),
                     arr::Blocklist::Search => None,
                 };
                 if since != resume {
                     // Stored before the wait, so a restart during it does not blocklist again.
-                    // The permit is held for this write only; a recheck request stays for the
-                    // write that ends this repair.
+                    // The permit is held for this write only. A publish or patch eviction
+                    // since `status` was read has reset the repair; the write then stores
+                    // nothing, so the reset stands.
+                    let marker = since.map(|since| Blocklisted { arr: arr.id, since });
                     let _writing = self.db.write_permit().await;
-                    if self.db.repair_epoch() == repair_epoch {
-                        stored = self
-                            .db
-                            .set_health(item.id, &marked(since), Recheck::None)
-                            .await;
-                        if stored.is_err() {
-                            // Returned below, before the result counts.
-                            return Ok(());
-                        }
+                    stored = self.db.set_blocklisted(item.id, marker).await;
+                    if stored.is_err() {
+                        // Returned below, before the result counts.
+                        return Ok(());
                     }
                 }
                 replacement.finish(since).await
             })
             .await;
         stored?;
-        // After a reset the later writes of this repair must not restore the marker either.
-        let reset = self.db.repair_epoch() != repair_epoch;
-        let status = marked(since.filter(|_| !reset));
         match replaced {
             Ok(()) => {
                 self.reject(item, &job_name).await?;
@@ -1021,7 +1002,6 @@ impl Health {
                     next_check: Some(now + HOUR_MS),
                     repair_attempts: status.repair_attempts + 1,
                     hidden_until: Some(now + HIDDEN_WAIT_MS),
-                    blocklisted: None,
                     ..status
                 };
                 self.db.set_health(item.id, &next, status.recheck).await?;
@@ -1081,7 +1061,6 @@ impl Health {
             state: HealthState::ActionNeeded,
             next_check: Some(now_ms() + DAY_MS),
             hidden_until: None,
-            blocklisted: None,
             ..status
         };
         self.db.set_health(item.id, &next, status.recheck).await?;

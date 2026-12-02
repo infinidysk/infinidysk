@@ -166,15 +166,20 @@ async fn seed(s: &Sqlite) -> Seeded {
     .expect("insert");
     let repairing = HealthStatus {
         state: HealthState::Repairing,
-        blocklisted: Some(Blocklisted {
-            arr: uuid::Uuid::now_v7(),
-            since: 7,
-        }),
         ..HealthStatus::default()
     };
     db.set_health(inner.id, &repairing, Recheck::None)
         .await
         .expect("health");
+    let marker = Blocklisted {
+        arr: uuid::Uuid::now_v7(),
+        since: 7,
+    };
+    assert!(
+        db.set_blocklisted(inner.id, Some(marker))
+            .await
+            .expect("marker")
+    );
     let source = db
         .repair_source(Owner::Item(file.id))
         .await
