@@ -908,8 +908,10 @@ impl Library {
             job.state = ConversionState::Running;
             job.reason = None;
             job.progress = Progress::default();
+            // With the state, so the pass in flight does not publish over it.
+            job.cancel.cancel();
         }
-        self.interrupt();
+        self.wake.notify_one();
     }
 
     async fn cancel(&self) -> bool {
@@ -922,8 +924,10 @@ impl Library {
             let mut job = self.lock();
             job.state = ConversionState::Cancelled;
             job.reason = None;
+            // With the state, so the pass in flight does not publish over it.
+            job.cancel.cancel();
         }
-        self.interrupt();
+        self.wake.notify_one();
         true
     }
 
@@ -979,12 +983,14 @@ impl Library {
             }
             Err(Stop::Cancelled) => Next::Again,
             Err(Stop::Wait(reason) | Stop::Stalled(reason)) => {
-                if run.is_some() {
+                if run.is_none() {
+                    warn!(%reason, "converting newly imported library files waits");
+                } else if !cancel.is_cancelled() {
+                    // `start` and `cancel` set the state and cancel under this lock: a
+                    // pass they cancelled leaves their state alone.
                     warn!(%reason, "the library conversion waits");
                     job.state = ConversionState::Waiting;
                     job.reason = Some(reason);
-                } else {
-                    warn!(%reason, "converting newly imported library files waits");
                 }
                 drop(job);
                 // Left for the next look; the walk would find them anyway.

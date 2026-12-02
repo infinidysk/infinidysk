@@ -20,7 +20,7 @@ use tokio::sync::{Notify, RwLock};
 use tower::ServiceExt as _;
 
 use super::gate::Gates;
-use super::{ConversionState, Fault, INTENT, Library, Next, Parts, Run, folders};
+use super::{ConversionState, Fault, INTENT, Library, Next, Parts, Run, SWEEP_KEY, Sweep, folders};
 use crate::arr::Discovery;
 use crate::config::{ConfigStore, LibraryDir};
 use crate::sab::Sab;
@@ -389,4 +389,38 @@ async fn a_hung_library_folder_never_reads_as_empty() {
     drop(hung);
     f.library.gates.settled(&f.movies).await;
     assert_eq!(f.library.pointers(&settings).await.unwrap().len(), 1);
+}
+
+/// A run cancelled while its only library folder hangs stays cancelled once the walk
+/// gives up on the folder: the pass does not publish a wait over the cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_during_a_hung_walk_stays_cancelled() {
+    let f = Fixture::new().await;
+    let hung = Hung::new(&f.tv);
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let cancel = {
+        let mut job = f.library.lock();
+        job.cancel = tokio_util::sync::CancellationToken::new();
+        job.cancel.clone()
+    };
+    let pass = tokio::spawn({
+        let library = Arc::clone(&f.library);
+        async move { library.convert(&cancel).await }
+    });
+    tokio::time::timeout(LIMIT, hung.entered())
+        .await
+        .expect("the conversion never walked the library folder");
+    assert!(f.library.cancel().await);
+    tokio::time::timeout(LIMIT, pass)
+        .await
+        .expect("the pass did not give up on the hung folder")
+        .unwrap();
+    assert_eq!(f.job().0, ConversionState::Cancelled);
+    drop(hung);
+    f.library.gates.settled(&f.tv).await;
 }
