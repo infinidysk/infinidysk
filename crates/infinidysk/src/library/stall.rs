@@ -886,6 +886,74 @@ async fn a_run_with_an_unread_file_does_not_start_a_key_retirement() {
     assert!(keys[0].rewritten_ms.is_some());
 }
 
+/// A run that read a STRM signed with a replaced key but could not convert it (a folder
+/// it cannot write to) leaves the key's retirement unstarted: the STRM still uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_a_strm_it_could_not_convert_does_not_start_a_key_retirement() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    let id = ItemId::new();
+    let item = infinidysk_db::Item {
+        id,
+        parent: Some(ItemId::CONTENT),
+        name: "a.mkv".into(),
+        path: "/content/c/j/a.mkv".into(),
+        kind: infinidysk_core::ItemKind::NzbFile,
+        size: Some(1),
+        meta_blob: None,
+        nzb_blob: None,
+        created_at: 0,
+        release_date: None,
+        health_state: infinidysk_db::HealthState::Healthy,
+        encrypted: false,
+    };
+    f.db.insert(&[item], &[]).await.unwrap();
+    let ids = id.ids_path();
+    let strm = f.tv.join("a.mkv.strm");
+    let old = format!(
+        "http://x/view/{ids}?downloadKey={}",
+        infinidysk_webdav::strm_key("old", &ids)
+    );
+    std::fs::write(&strm, &old).unwrap();
+    let replaced = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &replaced).await;
+    std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let probe = f.tv.join(".probe");
+    if std::fs::write(&probe, "").is_ok() {
+        // Root writes anyway; there is nothing to check.
+        let _ = std::fs::remove_file(probe);
+        std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o755)).unwrap();
+        return;
+    }
+    let run = Run {
+        cancelled: false,
+        excluded: Vec::new(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.start(run.clone()).await;
+    f.library.convert(&cancel).await;
+    std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+    assert_eq!(std::fs::read_to_string(&strm).unwrap(), old);
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+
+    f.library.start(run).await;
+    f.library.convert(&cancel).await;
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert!(
+        keys[0].rewritten_ms.is_some(),
+        "the STRM converts once it can"
+    );
+}
+
 /// A preview that could not read a library file does not confirm the saved form, and
 /// says so.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

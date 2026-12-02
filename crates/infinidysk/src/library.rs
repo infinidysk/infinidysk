@@ -1050,6 +1050,7 @@ impl Library {
         let mut waiting = None;
         // Library files the run could not read, and why the first could not be.
         let (mut unread, mut unread_reason) = (0, None);
+        let mut kept = Kept::default();
         let left = self
             .finish_unfinished(settings, &mut waiting, cancel)
             .await?;
@@ -1087,7 +1088,8 @@ impl Library {
                 });
                 let converted = self
                     .convert_found(settings, &target, found, false, &mut arr_files, cancel)
-                    .await;
+                    .await
+                    .map(|k| kept.add(k));
                 defer(converted, &mut waiting)?;
             }
             let strm_dir = &settings.imports.strm_dir;
@@ -1107,7 +1109,8 @@ impl Library {
                     self.progress(|p| p.total += found.len() as u64);
                     let converted = self
                         .convert_found(settings, &target, found, true, &mut arr_files, cancel)
-                        .await;
+                        .await
+                        .map(|k| kept.add(k));
                     defer(converted, &mut waiting)?;
                 }
                 Err(Gated::Stalled(reason)) => {
@@ -1133,7 +1136,8 @@ impl Library {
         for found in stragglers {
             let converted = self
                 .convert_found(settings, &target, found, false, &mut arr_files, cancel)
-                .await;
+                .await
+                .map(|k| kept.add(k));
             defer(converted, &mut waiting)?;
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
@@ -1154,6 +1158,15 @@ impl Library {
                         files = unread,
                         %reason,
                         "could not read some library files, so replaced keys stay accepted"
+                    );
+                }
+            } else if let Some(reason) = kept.reason {
+                // So may a STRM that could not be converted: it still holds what it held.
+                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                    warn!(
+                        files = kept.files,
+                        %reason,
+                        "could not convert some library STRMs, so replaced keys stay accepted"
                     );
                 }
             } else if keys.iter().any(|k| k.rewritten_ms.is_none()) {
@@ -1233,7 +1246,7 @@ impl Library {
     }
 
     /// Applies the plan of each of `found`; `in_place` only rewrites (the completed STRM
-    /// directory, whose STRMs Arrs import later).
+    /// directory, whose STRMs Arrs import later). Returns the STRMs it could not convert.
     async fn convert_found(
         &self,
         settings: &Settings,
@@ -1242,7 +1255,8 @@ impl Library {
         in_place: bool,
         arr_files: &mut ArrFiles,
         cancel: &CancellationToken,
-    ) -> Result<(), Stop> {
+    ) -> Result<Kept, Stop> {
+        let mut kept = Kept::default();
         let mut stems = Stems::new(folders(settings));
         for f in found {
             if cancel.is_cancelled() {
@@ -1293,12 +1307,17 @@ impl Library {
                 Err(Fault::Stalled(reason)) => return Err(Stop::Stalled(reason)),
                 Err(Fault::File(reason)) => {
                     warn!(path = %f.path.display(), %reason, "could not convert a library file");
+                    if matches!(f.pointer, Pointer::Strm(_)) {
+                        kept.files += 1;
+                        kept.reason
+                            .get_or_insert_with(|| format!("{}: {reason}", f.path.display()));
+                    }
                     self.progress(|p| p.problem(&f.path, reason));
                 }
             }
             self.progress(|p| p.done += 1);
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// Keeps a symlink Lidarr or Chaptarr owns, enabled or not: they import symlinks only.
@@ -2819,6 +2838,21 @@ pub(crate) fn folders(settings: &Settings) -> Vec<PathBuf> {
         .map(|d| PathBuf::from(&d.path))
         .chain(std::iter::once(PathBuf::from(&settings.imports.strm_dir)))
         .collect()
+}
+
+/// STRMs a conversion run found but could not convert, and why the first could not be.
+/// Each still holds what it held, which may be signed with a replaced key.
+#[derive(Default)]
+struct Kept {
+    files: usize,
+    reason: Option<String>,
+}
+
+impl Kept {
+    fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.reason = self.reason.take().or(other.reason);
+    }
 }
 
 /// What the write step of a conversion found.
