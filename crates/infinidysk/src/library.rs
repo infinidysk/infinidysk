@@ -1929,7 +1929,18 @@ impl Library {
                                             Err(_) => Action::Skip("database unavailable"),
                                         }
                                     }
-                                    Err(_) => Action::Skip("the library folder did not answer"),
+                                    // Names the folder that did not answer: the library
+                                    // folder or the mount.
+                                    Err(reason) => {
+                                        p.skipped_total += 1;
+                                        if p.skipped.len() < LISTED {
+                                            p.skipped.push(Problem {
+                                                path: f.path.display().to_string(),
+                                                reason,
+                                            });
+                                        }
+                                        continue;
+                                    }
                                 }
                             }
                             Ok(None) => Action::Dangling,
