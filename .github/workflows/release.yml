@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Tester image; never tag it `latest` so nobody lands on it by accident.
+  # 2.x keeps the `infinidysk-next` name; `ghcr.io/infinidysk/infinidysk` is 1.x.
   IMAGE: ghcr.io/infinidysk/infinidysk-next
 
 jobs:
@@ -163,6 +163,11 @@ jobs:
         run: |
           # The server's update check needs every pushed image to carry a new version tag and `sha-<12>`.
           tags=(-t "$IMAGE:edge" -t "$IMAGE:sha-${GITHUB_SHA::12}" -t "$IMAGE:$RELEASE_TAG")
+          # A stable release also moves `latest` and its major version (`2`); a pre-release never does.
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            version="${RELEASE_TAG#v}"
+            tags+=(-t "$IMAGE:latest" -t "$IMAGE:${version%%.*}")
+          fi
           mapfile -t refs < <(sed "s|^|$IMAGE@|" digest-*)
           # GHCR reads these from the multi-arch index, not from the per-platform labels.
           annotations=(
@@ -235,29 +240,40 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Post the release to Discord dev-announcements
+      # A stable release goes to announcements, a pre-release to dev-announcements.
+      - name: Post the release to Discord
         env:
-          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
+          STABLE_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DEV_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            KIND=dev TAG=edge HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
+            SECRET=DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL
+            export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$DEV_WEBHOOK_URL"
+          else
+            KIND=stable TAG=latest HEADING="🚀 **infinidysk $RELEASE_TAG**"
+            SECRET=DISCORD_ANNOUNCEMENTS_WEBHOOK_URL
+            export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$STABLE_WEBHOOK_URL"
+          fi
           if [ -z "${DISCORD_ANNOUNCEMENTS_WEBHOOK_URL}" ]; then
-            echo "DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL secret is not set" >&2
+            echo "$SECRET secret is not set" >&2
             exit 1
           fi
 
           # The release body is the edited release PR notes, not just the generated changelog.
           NOTES=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
-          SUMMARY=$(printf '%s' "$NOTES" | bash .github/scripts/summarize-release-notes.sh --type dev --version "$RELEASE_TAG" || true)
+          SUMMARY=$(printf '%s' "$NOTES" | bash .github/scripts/summarize-release-notes.sh --type "$KIND" --version "$RELEASE_TAG" || true)
           if [ -n "$SUMMARY" ]; then
-            BODY=$(printf '🛠️ **infinidysk 2.x: %s**\nImage: `%s:edge`\n\n%s\n\nRelease notes: %s' \
-              "$RELEASE_TAG" "$IMAGE" "$SUMMARY" "$URL")
+            BODY=$(printf '%s\nImage: `%s:%s`\n\n%s\n\nRelease notes: %s' \
+              "$HEADING" "$IMAGE" "$TAG" "$SUMMARY" "$URL")
           else
-            BODY=$(printf '🛠️ **infinidysk 2.x: %s**\nImage: `%s:edge`\nRelease notes: %s\n\n%s' \
-              "$RELEASE_TAG" "$IMAGE" "$URL" "$NOTES")
+            BODY=$(printf '%s\nImage: `%s:%s`\nRelease notes: %s\n\n%s' \
+              "$HEADING" "$IMAGE" "$TAG" "$URL" "$NOTES")
           fi
           printf '%s' "$BODY" | bash .github/scripts/post-discord-messages.sh
