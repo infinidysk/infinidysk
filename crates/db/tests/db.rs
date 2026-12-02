@@ -1865,11 +1865,13 @@ async fn postgres_probe_writes_race_item_deletes() {
     sqlx::query(drop).execute(&admin).await.expect("drop");
 }
 
-/// History that lands on a file's download folder while the cleanup deletes the file keeps
-/// it once committed; rolled back, the file goes. Needs `INFINIDYSK_TEST_POSTGRES_URL`.
+/// The cleanup never waits on a busy file or folder row: it leaves the file for the next
+/// run. A pending history insert on the download folder keeps the file; once rolled back,
+/// the file goes. A delete holding the last file of a job and then removing the emptied job
+/// folder does not deadlock with it. Needs `INFINIDYSK_TEST_POSTGRES_URL`.
 #[tokio::test]
-async fn postgres_history_races_unlinked_deletes() {
-    use std::time::Duration;
+async fn postgres_unlinked_deletes_skip_busy_rows() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
     let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
         eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
         return;
@@ -1909,10 +1911,6 @@ async fn postgres_history_races_unlinked_deletes() {
             .expect("note");
 
         let mut a = raw.begin().await.expect("begin");
-        let a_pid: i32 = sqlx::query_scalar("SELECT pg_backend_pid()")
-            .fetch_one(&mut *a)
-            .await
-            .expect("pid");
         sqlx::query(
             "INSERT INTO history (id, created_at, file_name, job_name, category, status, \
              total_bytes, download_seconds, download_dir) \
@@ -1923,38 +1921,20 @@ async fn postgres_history_races_unlinked_deletes() {
         .execute(&mut *a)
         .await
         .expect("history");
-
-        let d = db.clone();
-        let id = file.id;
-        let b = tokio::spawn(async move { d.delete_unlinked(id, before, before).await });
-        let blocked = "SELECT EXISTS (SELECT 1 FROM pg_stat_activity \
-                       WHERE datname = current_database() \
-                       AND pg_blocking_pids(pid) @> ARRAY[$1::int])";
-        let waited = tokio::time::timeout(Duration::from_secs(10), async {
-            while !sqlx::query_scalar::<_, bool>(blocked)
-                .bind(a_pid)
-                .fetch_one(&raw)
-                .await
-                .expect("observe")
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await;
-        assert!(
-            waited.is_ok(),
-            "commit={commit}: the delete waits on the history"
-        );
+        let deleted = tokio::time::timeout(WAIT, db.delete_unlinked(file.id, before, before))
+            .await
+            .expect("the cleanup does not wait on the history")
+            .expect("delete");
+        assert!(!deleted, "commit={commit}: pending history keeps the file");
 
         if commit {
             a.commit().await.expect("commit");
         } else {
             a.rollback().await.expect("rollback");
         }
-        let deleted = tokio::time::timeout(Duration::from_secs(10), b)
+        let deleted = db
+            .delete_unlinked(file.id, before, before)
             .await
-            .expect("the delete finishes")
-            .expect("join")
             .expect("delete");
         assert_eq!(deleted, !commit, "commit={commit}");
         assert_eq!(
@@ -1963,6 +1943,36 @@ async fn postgres_history_races_unlinked_deletes() {
             "commit={commit}"
         );
     }
+
+    // Another delete holds the last file of a job and then removes the job folder it
+    // empties. A cleanup that locked the folder and waited on the file would deadlock it.
+    let job = Item::child(&cat, "job-last", ItemKind::Directory).expect("valid");
+    let file = Item::child(&job, "only.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[job.clone(), file.clone()], &[])
+        .await
+        .expect("insert");
+    let before = infinidysk_db::now_ms() + 1;
+    db.note_unlinked(&[file.id], &[file.id], before, 0)
+        .await
+        .expect("note");
+    let mut a = raw.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM items WHERE id = $1 FOR UPDATE")
+        .bind(file.id.0)
+        .execute(&mut *a)
+        .await
+        .expect("lock file");
+    let deleted = tokio::time::timeout(WAIT, db.delete_unlinked(file.id, before, before))
+        .await
+        .expect("the cleanup does not wait on the file")
+        .expect("delete");
+    assert!(!deleted, "a busy file stays for the next run");
+    sqlx::query("DELETE FROM items WHERE id = $1")
+        .bind(job.id.0)
+        .execute(&mut *a)
+        .await
+        .expect("the other delete removes the job folder");
+    a.commit().await.expect("commit");
+    assert!(db.item(job.id).await.expect("query").is_none());
 
     raw.close().await;
     db.close().await;

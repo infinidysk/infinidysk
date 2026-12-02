@@ -2210,13 +2210,17 @@ impl Db {
     ) -> Result<bool, Error> {
         // History keeps a file through its download folder, any folder above it. A history
         // insert's foreign-key check share-locks that folder's row; SQLite has one writer.
-        // READ COMMITTED lets the check below see history committed while the lock waited.
+        // The lock skips busy rows instead of waiting: other deletes lock a file before its
+        // folder (removing the job folder it empties) or a folder before its files (the
+        // cascade), so waiting in either order can deadlock. A file whose file or folder row
+        // is busy stays, and its sighting stays for the next run.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        const LOCK: &str = "WITH RECURSIVE up (id, parent_id, depth) AS ( \
-                SELECT id, parent_id, 0 FROM items WHERE id = $1 \
-                UNION ALL SELECT p.id, p.parent_id, up.depth + 1 FROM items p \
-                JOIN up ON p.id = up.parent_id) \
-            SELECT 1 FROM items WHERE id IN (SELECT id FROM up) ORDER BY path FOR UPDATE";
+        const LOCK: &str = "WITH RECURSIVE up (id, parent_id) AS ( \
+                SELECT id, parent_id FROM items WHERE id = $1 \
+                UNION ALL SELECT p.id, p.parent_id FROM items p JOIN up ON p.id = up.parent_id), \
+            locked AS (SELECT id FROM items WHERE id IN (SELECT id FROM up) \
+                FOR UPDATE SKIP LOCKED) \
+            SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM up)";
         let postgres = matches!(self.pool, Pool::Postgres(_));
         let deleted = on!(self, pool => {
             let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
@@ -2230,7 +2234,10 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if postgres {
                 sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+                let all: bool = sqlx::query_scalar(LOCK).bind(id.0).fetch_one(&mut *tx).await?;
+                if !all {
+                    return Ok(false);
+                }
             }
             let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
                 .bind(id.0)
