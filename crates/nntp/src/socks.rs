@@ -75,14 +75,14 @@ impl Proxy {
     }
 
     /// Reports a connect that failed at the proxy: a warning for the first one of an
-    /// outage, debug for the rest.
+    /// outage, debug for the rest. Logs name the proxy by port only: a support pack masks
+    /// only the proxy saved now, so the name of one used before would stay readable.
     pub(crate) fn failed(&self, provider: &str, reason: &str) {
-        let (proxy, port) = (self.host.as_str(), self.port);
+        let port = self.port;
         if self.down.swap(true, Ordering::Relaxed) {
-            tracing::debug!(proxy, port, provider, reason, "SOCKS5 proxy still fails");
+            tracing::debug!(port, provider, reason, "SOCKS5 proxy still fails");
         } else {
             tracing::warn!(
-                proxy,
                 port,
                 reason,
                 "cannot use the SOCKS5 proxy; new provider connections wait until it works"
@@ -94,11 +94,7 @@ impl Proxy {
     /// outage [`failed`](Self::failed) reported.
     fn reached(&self) {
         if self.down.swap(false, Ordering::Relaxed) {
-            tracing::info!(
-                proxy = self.host.as_str(),
-                port = self.port,
-                "the SOCKS5 proxy works again"
-            );
+            tracing::info!(port = self.port, "the SOCKS5 proxy works again");
         }
     }
 }

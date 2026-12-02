@@ -683,14 +683,11 @@ impl Connection {
         deadline: tokio::time::Instant,
     ) -> Result<(TcpStream, Instant, Instant, Option<std::net::SocketAddr>), Error> {
         // The first hop. A proxy looks up the provider's name itself.
-        let (hop, hop_port) = endpoint
-            .proxy()
-            .map_or((endpoint.host.as_str(), endpoint.port), |proxy| {
-                (proxy.host(), proxy.port())
-            });
-        let addrs = resolve::PROVIDERS
-            .resolve(hop, hop_port, resolve::system)
-            .await?;
+        let (hop, hop_port, lookups) = endpoint.proxy().map_or(
+            (endpoint.host.as_str(), endpoint.port, &resolve::PROVIDERS),
+            |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
+        );
+        let addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
         let resolved = Instant::now();
         *stage = Stage::Tcp;
         let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
