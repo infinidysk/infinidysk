@@ -163,10 +163,9 @@ jobs:
         run: |
           # The server's update check needs every pushed image to carry a new version tag and `sha-<12>`.
           tags=(-t "$IMAGE:edge" -t "$IMAGE:sha-${GITHUB_SHA::12}" -t "$IMAGE:$RELEASE_TAG")
-          # A stable release also moves `latest` and its major version (`2`); a pre-release never does.
+          # Stable releases also move latest and the rolling major and minor tags.
           if [[ "$RELEASE_TAG" != *-* ]]; then
-            version="${RELEASE_TAG#v}"
-            tags+=(-t "$IMAGE:latest" -t "$IMAGE:${version%%.*}")
+            tags+=(-t "$IMAGE:latest" -t "$IMAGE:${RELEASE_TAG%%.*}" -t "$IMAGE:${RELEASE_TAG%.*}")
           fi
           mapfile -t refs < <(sed "s|^|$IMAGE@|" digest-*)
           # GHCR reads these from the multi-arch index, not from the per-platform labels.
