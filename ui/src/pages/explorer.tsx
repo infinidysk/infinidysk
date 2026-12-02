@@ -661,7 +661,7 @@ function Details({
                     <span className="font-mono text-xs">{id}</span>
                   </Fact>
                 </dl>
-                <div className="space-y-4">
+                <div className="min-w-0 space-y-4">
                   {media && <Media media={media} />}
                   {file && <ReadHistory id={id} />}
                   <div>
@@ -671,7 +671,7 @@ function Details({
                     ) : (
                       <ul className="space-y-0.5">
                         {links.map((l) => (
-                          <li key={l} className="truncate font-mono text-xs" title={l}>
+                          <li key={l} className="font-mono text-xs break-all">
                             {l}
                           </li>
                         ))}
@@ -691,7 +691,7 @@ function Details({
                             </span>
                             <span className="min-w-0">
                               <CheckStatus check={c} />
-                              {c.message && <span className="text-muted-foreground block text-xs">{c.message}</span>}
+                              {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
                             </span>
                           </li>
                         ))}
