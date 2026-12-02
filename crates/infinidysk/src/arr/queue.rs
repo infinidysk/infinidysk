@@ -69,11 +69,11 @@ impl Discovery {
                     (Vec::new(), None)
                 } else {
                     match arr_queue::queue(&self.http, &arr).await {
-                        Ok(queue) => {
-                            let cut = cut(&queue);
-                            let issues = self.settle(&db, &arr, &ours, queue.entries, cut).await;
-                            (issues, Some(queue.completeness))
-                        }
+                        Ok(queue) => (
+                            self.settle(&db, &arr, &ours, queue.entries, queue.cut)
+                                .await,
+                            Some(queue.completeness),
+                        ),
                         Err(error) => {
                             tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr queue failed");
                             continue;
@@ -222,17 +222,6 @@ impl Discovery {
             }
         }
     }
-}
-
-/// The download that may continue past the end of a partly read queue. The Arr lists a
-/// download's entries next to each other (its default order sorts on download-level
-/// fields, and the sort is stable), so only the download of the last entry read can have
-/// entries the read did not reach; every other download in the view is whole.
-fn cut(queue: &arr_queue::Queue) -> Option<String> {
-    if queue.completeness.is_complete() {
-        return None;
-    }
-    queue.entries.last().map(|e| e.download_id.clone())
 }
 
 /// The issue to show while a poll reads only part of `arr`'s queue. Logs one warning when

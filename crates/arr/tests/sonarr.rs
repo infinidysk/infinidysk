@@ -241,14 +241,15 @@ async fn a_rejected_api_key_is_not_taken_for_an_older_sonarr() {
     assert_eq!(calls(&log), ["GET /sonarr/api"]);
 }
 
-/// A Sonarr v4 queue of `len` records served by page, every third without a download id
-/// (so it never becomes an entry), and the total each page reports.
+/// A queue of `len` records served by page, those that are `bare` without a download id
+/// (so they never become entries), and the total each page reports.
 fn long_queue(
     len: usize,
+    bare: fn(usize) -> bool,
     total: impl Fn(usize) -> Option<usize> + Clone + Send + Sync + 'static,
 ) -> impl Fn(&str, &str) -> Value + Clone + Send + Sync + 'static {
     move |path, query| {
-        assert_eq!(path, "/api/v3/queue");
+        assert!(path.ends_with("/queue"), "{path}");
         let param = |key: &str| -> usize {
             query
                 .split('&')
@@ -260,7 +261,7 @@ fn long_queue(
         let (page, size) = (param("page="), param("pageSize="));
         let records: Vec<Value> = ((page - 1) * size..(page * size).min(len))
             .map(|n| {
-                if n % 3 == 2 {
+                if bare(n) {
                     json!({ "id": n })
                 } else {
                     json!({ "id": n, "downloadId": format!("d{n}") })
@@ -275,14 +276,21 @@ fn long_queue(
     }
 }
 
+const fn every_third(n: usize) -> bool {
+    n % 3 == 2
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_queue_past_the_request_budget_says_it_was_read_in_part() {
     let http = reqwest::Client::new();
     let read = |len: usize, total: fn(usize, usize) -> Option<usize>| {
         let http = http.clone();
         async move {
-            let (arr, log) =
-                sonarr(Some(v4()), long_queue(len, move |page| total(len, page))).await;
+            let (arr, log) = sonarr(
+                Some(v4()),
+                long_queue(len, every_third, move |page| total(len, page)),
+            )
+            .await;
             let read = queue::queue(&http, &arr).await.unwrap();
             let pages = calls(&log).len() - 1;
             (read, pages)
@@ -356,4 +364,34 @@ async fn a_queue_past_the_request_budget_says_it_was_read_in_part() {
         "a short last page is the end, whatever the first page said"
     );
     assert_eq!(pages, 50);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn only_a_download_that_can_continue_past_a_partly_read_queue_is_cut() {
+    let http = reqwest::Client::new();
+    let cut = |info: Value, len: usize, bare: fn(usize) -> bool| {
+        let http = http.clone();
+        async move {
+            let (arr, _log) = sonarr(Some(info), long_queue(len, bare, move |_| Some(len))).await;
+            queue::queue(&http, &arr).await.unwrap().cut
+        }
+    };
+    let none = |_| false;
+
+    assert_eq!(
+        cut(v4(), 10_001, none).await.as_deref(),
+        Some("d9999"),
+        "Sonarr's v3 API lists one record per episode"
+    );
+    assert_eq!(cut(v4(), 10_000, none).await, None, "a whole queue");
+    assert_eq!(
+        cut(v4(), 10_001, |n| n == 9_999).await,
+        None,
+        "a last record without a download id ends no download"
+    );
+    assert_eq!(
+        cut(v5(), 10_001, none).await,
+        None,
+        "Sonarr's v5 API lists one record per download"
+    );
 }
