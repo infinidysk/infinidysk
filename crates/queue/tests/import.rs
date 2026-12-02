@@ -1384,6 +1384,52 @@ async fn a_stuck_attempt_is_requeued_and_retried() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn removing_an_importing_job_cancels_its_import() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let (server, queue) = setup(c.clone()).await;
+    // The first BODY is never answered, so the import only ends if it is cancelled.
+    let (arrived, _release) = server.hold_article(&c[0].message_id);
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+    let queue = Arc::new(queue);
+    let importing = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.process_next().await }
+    });
+    arrived.await.unwrap();
+    assert_eq!(queue.active(), [id]);
+
+    assert!(queue.remove_job(id).await.unwrap());
+    let processed = tokio::time::timeout(Duration::from_secs(2), importing)
+        .await
+        .expect("the import ended once its job was removed")
+        .unwrap();
+    assert!(processed);
+    assert!(queue.active().is_empty(), "the slot is free");
+    let bodies = server.body_commands();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        server.body_commands(),
+        bodies,
+        "no article fetched after it ended"
+    );
+    let db = queue.db();
+    assert_eq!(db.queue().await.unwrap().len(), 0, "not queued");
+    assert!(db.history_entry(id).await.unwrap().is_none());
+    assert_eq!(db.history().await.unwrap().len(), 0, "no history");
+    assert!(db.item_by_path("/content/tv/job").await.unwrap().is_none());
+    assert!(!queue.remove_job(id).await.unwrap(), "already gone");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn paused_queue_and_paused_jobs_wait_for_resume() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
     let xml = nzb(&[("Clip.mkv", &c, 4000, 1000)]);

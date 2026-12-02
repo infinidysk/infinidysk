@@ -990,7 +990,7 @@ async fn delete_queue_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
-    if admin.queue.db().remove_job(JobId(id)).await? {
+    if admin.queue.remove_job(JobId(id)).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(Fail::NotFound)
