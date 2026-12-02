@@ -534,8 +534,16 @@ fn write(
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut names = Vec::with_capacity(pack.entries.len());
     for (name, body) in pack.entries {
+        let json = std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| ["json", "jsonl", "ndjson"].iter().any(|j| e == *j));
+        let body = if json {
+            redactor.redact_json(&body)
+        } else {
+            redactor.redact(&body)
+        };
         zip.start_file(name.as_str(), options)?;
-        zip.write_all(redactor.redact(&body).as_bytes())?;
+        zip.write_all(body.as_bytes())?;
         names.push(name);
     }
     let manifest = json!({
@@ -578,6 +586,11 @@ static API_KEY_HEADERS: LazyLock<[(Regex, &str); 2]> = LazyLock::new(|| {
         ),
     ]
 });
+
+/// A JSON string literal. Outside its string literals, JSON holds only numbers, `true`,
+/// `false`, `null` and punctuation, so nothing there needs redacting.
+static JSON_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("the pattern is a valid literal"));
 
 /// URL query values, URL logins and `Authorization` values.
 ///
@@ -683,6 +696,36 @@ impl Redactor {
             _ => c[0].to_owned(),
         })
         .into_owned()
+    }
+
+    /// Redacts a JSON or JSON Lines body one decoded string at a time. The patterns then
+    /// see a logged message as it was logged, not with its quotes escaped, and a redaction
+    /// to the end of a line stops at the end of the string, so the JSON stays valid. A
+    /// quoted `X-Api-Key` key and value in the JSON itself are two strings, so they are
+    /// matched in the encoded body first.
+    fn redact_json(&mut self, body: &str) -> String {
+        let body = self.credentials(&API_KEY_HEADERS[..1], body.to_owned());
+        let mut out = String::with_capacity(body.len());
+        let mut last = 0;
+        for literal in JSON_STRING.find_iter(&body) {
+            out.push_str(&body[last..literal.start()]);
+            last = literal.end();
+            let Ok(text) = serde_json::from_str::<String>(literal.as_str()) else {
+                // Not from serde_json; redact it as plain text.
+                out.push_str(&self.redact(literal.as_str()));
+                continue;
+            };
+            let redacted = self.redact(&text);
+            if redacted == text {
+                out.push_str(literal.as_str());
+            } else {
+                out.push_str(
+                    &serde_json::to_string(&redacted).expect("a string always serializes to JSON"),
+                );
+            }
+        }
+        out.push_str(&body[last..]);
+        out
     }
 
     fn credentials(&mut self, patterns: &[(Regex, &str)], mut text: String) -> String {
@@ -803,5 +846,74 @@ mod tests {
         let out = r.redact("X-Api-Key: \"prefix\\\"TAILSECRET\"");
         assert_eq!(out, "X-Api-Key: \"[REDACTED]\"");
         assert!(!out.contains("TAILSECRET"), "the value tail leaked");
+    }
+
+    /// API key headers inside logged messages are redacted in the bundled JSONL, and each
+    /// line stays a JSON object with its other fields.
+    #[test]
+    fn redacts_api_key_headers_inside_bundled_log_lines() {
+        let entry = |message: &str| logs::Entry {
+            time: 1,
+            level: Level::Warn,
+            target: "infinidysk::admin".to_owned(),
+            message: message.to_owned(),
+            fields: "status=401".to_owned(),
+            task: None,
+            run: None,
+        };
+        let mut pack = Pack::default();
+        pack.add(
+            "logs/recent.jsonl",
+            lines(&[
+                entry(r#"headers {"x-api-key": "MAPSECRET,tail", "accept": "*/*"}"#),
+                entry("GET /api X-Api-Key: PLAINSECRET;tail"),
+            ]),
+        );
+        pack.json(
+            "status/request.json",
+            Ok(json!({ "headers": { "X-Api-Key": "PAIRSECRET" } })),
+        );
+        let zip = write(
+            pack,
+            Redactor::new(&Settings::default()),
+            false,
+            Stamp::of(0, 0),
+        )
+        .expect("an in-memory ZIP cannot fail to write");
+        let mut zip = zip::ZipArchive::new(Cursor::new(zip)).expect("the ZIP was just written");
+        let mut read = |name| {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut zip.by_name(name).expect("the entry was added"),
+                &mut body,
+            )
+            .expect("the entry is UTF-8");
+            body
+        };
+        let pair: Value =
+            serde_json::from_str(&read("status/request.json")).expect("the entry stays JSON");
+        assert_eq!(pair["headers"]["X-Api-Key"], REDACTED);
+        let body = read("logs/recent.jsonl");
+        for leaked in ["MAPSECRET", "PLAINSECRET", "tail"] {
+            assert!(!body.contains(leaked), "{leaked} leaked: {body}");
+        }
+        let messages: Vec<String> = body
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).expect("each line stays JSON");
+                assert_eq!(v["fields"], "status=401");
+                v["message"]
+                    .as_str()
+                    .expect("message is a string")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                r#"headers {"x-api-key": "[REDACTED]", "accept": "*/*"}"#,
+                "GET /api X-Api-Key: [REDACTED]",
+            ]
+        );
     }
 }
