@@ -93,18 +93,47 @@ async fn exercise(url: &str) {
     );
     assert_eq!(value(&config, STATE.0), Some(STATE.1));
 
-    // Every pass finished: only their keys go.
+    // Every pass finished and the import skipped nothing: only their keys go.
+    let clean = ("upgrade.report", r#""Imported 2 directories, 3 files\n""#);
     let config = replay(
         url,
         &[
             STATE,
+            clean,
             ("upgrade.download_ids", "true"),
             ("upgrade.unowned_kept", "true"),
             ("upgrade.skipped_retried.5", "true"),
         ],
     )
     .await;
-    assert_eq!(config, [(STATE.0.to_owned(), STATE.1.to_owned())]);
+    let mut expected = vec![
+        (clean.0.to_owned(), clean.1.to_owned()),
+        (STATE.0.to_owned(), STATE.1.to_owned()),
+    ];
+    expected.sort();
+    assert_eq!(config, expected);
+
+    // Imports write the retry key with their done state even when they skip files; the
+    // saved report says they did, so remove dead links holds what it finds for review.
+    let config = replay(
+        url,
+        &[
+            STATE,
+            (
+                "upgrade.report",
+                r#""Imported 2 directories, 3 files\nFiles not carried over: 1\n""#,
+            ),
+            ("upgrade.download_ids", "true"),
+            ("upgrade.unowned_kept", "true"),
+            ("upgrade.skipped_retried.5", "true"),
+        ],
+    )
+    .await;
+    assert_eq!(value(&config, REVIEW), Some("true"), "{config:?}");
+    assert!(
+        RETIRED.iter().all(|k| value(&config, k).is_none()),
+        "{config:?}"
+    );
 
     // Imported before broken unowned files were kept for review: they are now, and the
     // other health settings stay.
