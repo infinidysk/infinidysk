@@ -519,7 +519,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Help icon | `InfoTooltip` | `InfoTip` |
 | Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
-| Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last |
+| Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
 | Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
 | Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |

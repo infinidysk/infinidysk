@@ -2,11 +2,12 @@
 //! directory, written behind the reader and evicted least recently used first.
 
 use std::collections::HashMap;
+use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use infinidysk_core::trace::{Probe, Step};
@@ -37,6 +38,8 @@ const EVICT_TO_PERCENT: u64 = 90;
 /// Left free on the volume no matter the size limit.
 const RESERVE: u64 = 1_000_000_000;
 const SWEEP_EVERY: Duration = Duration::from_secs(600);
+/// Unreadable files warn this often at most; the ones between are counted.
+const WARN_EVERY: Duration = Duration::from_secs(60);
 
 /// The open instance per canonical directory. A second instance would scan away the
 /// first one's unfinished writes and evict files it indexed.
@@ -67,6 +70,68 @@ pub(crate) struct Disk {
     evicted: AtomicU64,
     skipped: AtomicU64,
     failed: AtomicU64,
+    warned: Mutex<Warned>,
+}
+
+/// Limits the warning about unreadable files to one per [`WARN_EVERY`].
+#[derive(Default)]
+struct Warned {
+    at: Option<Instant>,
+    held_back: u64,
+}
+
+impl Warned {
+    /// How many warnings were held back since the last one, if one is due at `now`.
+    fn due(&mut self, now: Instant) -> Option<u64> {
+        if self
+            .at
+            .is_some_and(|at| now.duration_since(at) < WARN_EVERY)
+        {
+            self.held_back += 1;
+            return None;
+        }
+        self.at = Some(now);
+        Some(std::mem::take(&mut self.held_back))
+    }
+}
+
+/// Why a cache file is dropped instead of served.
+#[derive(Debug)]
+enum Unreadable {
+    /// An eviction, or a clean-up by hand, removed the file after the index check.
+    Missing,
+    Read(io::Error),
+    /// Another release wrote the file.
+    Version(u16),
+    Damaged(&'static str),
+}
+
+impl Unreadable {
+    /// Whether normal operation leads here, so it is not worth a warning.
+    const fn expected(&self) -> bool {
+        matches!(self, Self::Missing | Self::Version(_))
+    }
+}
+
+impl From<io::Error> for Unreadable {
+    fn from(error: io::Error) -> Self {
+        if error.kind() == io::ErrorKind::NotFound {
+            Self::Missing
+        } else {
+            Self::Read(error)
+        }
+    }
+}
+
+impl fmt::Display for Unreadable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Missing => f.write_str("file is missing"),
+            Self::Read(error) => write!(f, "read failed: {error}"),
+            Self::Version(version) => write!(f, "format version {version}, not {VERSION}"),
+            Self::Damaged(what) => f.write_str(what),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -162,6 +227,7 @@ impl Disk {
                 evicted: AtomicU64::new(0),
                 skipped: AtomicU64::new(0),
                 failed: AtomicU64::new(0),
+                warned: Mutex::default(),
             });
             owners.retain(|(_, disk)| disk.strong_count() > 0);
             owners.push((dir, Arc::downgrade(&disk)));
@@ -276,12 +342,34 @@ impl Disk {
             probe.step(Step::DiskRead);
         }
         let path = self.path(key);
-        let file = tokio::fs::read(&path).await.ok();
-        let Some(data) = file.and_then(|file| decode(file, message_id)) else {
-            tracing::debug!(path = %path.display(), "dropping unreadable cache file");
-            self.lock().remove(key);
-            let _ = tokio::fs::remove_file(&path).await;
-            return None;
+        let read = async { decode(tokio::fs::read(&path).await?, message_id) };
+        let data = match read.await {
+            Ok(data) => data,
+            Err(reason) => {
+                let suppressed = if reason.expected() {
+                    None
+                } else {
+                    let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+                    warned.due(Instant::now())
+                };
+                if let Some(suppressed) = suppressed {
+                    tracing::warn!(
+                        path = %path.display(),
+                        %reason,
+                        suppressed,
+                        "dropping an unreadable disk cache file"
+                    );
+                } else {
+                    tracing::debug!(
+                        path = %path.display(),
+                        %reason,
+                        "dropping an unreadable disk cache file"
+                    );
+                }
+                self.lock().remove(key);
+                let _ = tokio::fs::remove_file(&path).await;
+                return None;
+            }
         };
         if let Some(entry) = self.lock().entries.get_mut(&key) {
             entry.used = now();
@@ -407,30 +495,47 @@ fn checksum(file: &[u8]) -> u32 {
 
 /// The body in `file` and where it is posted, if it is intact and belongs to
 /// `message_id`. The body shares `file`'s buffer instead of being copied out of it.
-fn decode(file: Vec<u8>, message_id: &str) -> Option<(Bytes, Posted)> {
-    let (header, rest) = file.split_at_checked(HEADER)?;
+fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable> {
+    use Unreadable::Damaged;
+    // Magic and version come first: older versions have a shorter header, so a small
+    // file of one is not truncated.
+    let (Some(magic), Some(&[low, high])) = (file.get(..4), file.get(4..6)) else {
+        return Err(Damaged("truncated"));
+    };
+    if magic != MAGIC {
+        return Err(Damaged("not a cache file"));
+    }
+    let version = u16::from_le_bytes([low, high]);
+    if version != VERSION {
+        return Err(Unreadable::Version(version));
+    }
+    let (header, rest) = file.split_at_checked(HEADER).ok_or(Damaged("truncated"))?;
     let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let u32_at = |at: usize| {
         u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
     };
-    if &header[..4] != MAGIC || u16_at(4) != VERSION {
-        return None;
-    }
     let id_len = usize::from(u16_at(6));
-    let (id, data) = rest.split_at_checked(id_len)?;
+    let (id, data) = rest.split_at_checked(id_len).ok_or(Damaged("truncated"))?;
     let u64_at = |at: usize| {
         let mut bytes = [0; 8];
         bytes.copy_from_slice(&header[at..at + 8]);
         u64::from_le_bytes(bytes)
     };
-    let intact = id == message_id.as_bytes()
-        && u32::try_from(data.len()).ok()? == u32_at(8)
-        && checksum(&file) == u32_at(12);
+    if u32::try_from(data.len()).ok() != Some(u32_at(8)) {
+        return Err(Damaged("length does not match its header"));
+    }
+    if checksum(&file) != u32_at(12) {
+        return Err(Damaged("checksum mismatch"));
+    }
+    // Checked last: with a good checksum, a different id is another article's file.
+    if id != message_id.as_bytes() {
+        return Err(Damaged("holds another article"));
+    }
     let posted = Posted {
         offset: u64_at(16),
         announced: u64_at(24),
     };
-    intact.then(|| (Bytes::from(file).slice(HEADER + id_len..), posted))
+    Ok((Bytes::from(file).slice(HEADER + id_len..), posted))
 }
 
 /// Indexes files left by earlier runs and removes their unfinished writes; `ours` is
@@ -559,23 +664,71 @@ mod tests {
     fn files_round_trip_and_reject_damage() {
         let file = encode("a@b", posted(7, 4), b"body").unwrap();
         assert_eq!(
-            decode(file.clone(), "a@b"),
+            decode(file.clone(), "a@b").ok(),
             Some((Bytes::from_static(b"body"), posted(7, 4)))
         );
+        let reason = |file: Vec<u8>, id| decode(file, id).unwrap_err().to_string();
         for (at, what) in [(16, "posted offset"), (24, "announced length")] {
             let mut damaged = file.clone();
             damaged[at] ^= 1;
-            assert_eq!(decode(damaged, "a@b"), None, "flipped {what}");
+            assert_eq!(
+                reason(damaged, "a@b"),
+                "checksum mismatch",
+                "flipped {what}"
+            );
         }
-        assert_eq!(decode(file.clone(), "other@b"), None, "wrong article");
+        assert_eq!(reason(file.clone(), "other@b"), "holds another article");
         let mut damaged = file.clone();
         *damaged.last_mut().unwrap() ^= 1;
-        assert_eq!(decode(damaged, "a@b"), None, "flipped bit");
+        assert_eq!(reason(damaged, "a@b"), "checksum mismatch", "flipped bit");
         assert_eq!(
-            decode(file[..file.len() - 1].to_vec(), "a@b"),
-            None,
-            "truncated"
+            reason(file[..file.len() - 1].to_vec(), "a@b"),
+            "length does not match its header"
         );
+        assert_eq!(reason(file[..HEADER - 1].to_vec(), "a@b"), "truncated");
+        assert_eq!(reason(Vec::new(), "a@b"), "truncated", "an empty file");
+        let mut foreign = file;
+        foreign[0] ^= 1;
+        assert_eq!(reason(foreign, "a@b"), "not a cache file");
+    }
+
+    #[test]
+    fn only_damage_and_read_errors_are_worth_a_warning() {
+        let mut old = encode("a@b", posted(7, 4), b"body").unwrap();
+        old[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        let old = decode(old, "a@b").unwrap_err();
+        assert_eq!(old.to_string(), "format version 1, not 2");
+        assert!(old.expected(), "an upgrade leaves files of the old version");
+        // Version 1 had a 16-byte header, so its smallest files are shorter than ours.
+        let mut small = b"IDSC".to_vec();
+        small.extend_from_slice(&1_u16.to_le_bytes());
+        small.extend_from_slice(&[0; 10]);
+        small.extend_from_slice(b"a@b");
+        assert!(small.len() < HEADER);
+        let small = decode(small, "a@b").unwrap_err();
+        assert_eq!(small.to_string(), "format version 1, not 2");
+
+        let missing = Unreadable::from(io::Error::from(io::ErrorKind::NotFound));
+        assert_eq!(missing.to_string(), "file is missing");
+        assert!(
+            missing.expected(),
+            "an eviction can remove a file being read"
+        );
+
+        let denied = Unreadable::from(io::Error::from(io::ErrorKind::PermissionDenied));
+        assert_eq!(denied.to_string(), "read failed: permission denied");
+        assert!(!denied.expected());
+        assert!(!decode(Vec::new(), "a@b").unwrap_err().expected());
+    }
+
+    #[test]
+    fn unreadable_files_warn_once_a_minute_and_count_the_rest() {
+        let (mut warned, start) = (Warned::default(), Instant::now());
+        assert_eq!(warned.due(start), Some(0));
+        assert_eq!(warned.due(start + WARN_EVERY / 2), None);
+        assert_eq!(warned.due(start + WARN_EVERY * 9 / 10), None);
+        assert_eq!(warned.due(start + WARN_EVERY), Some(2));
+        assert_eq!(warned.due(start + WARN_EVERY * 2), Some(0));
     }
 
     #[tokio::test]
@@ -629,6 +782,11 @@ mod tests {
         std::fs::write(&path, old).unwrap();
         assert_eq!(disk.get("a@b", None).await, None);
         assert!(!path.exists(), "the old file is removed");
+
+        let path = disk.path(key("c@d"));
+        std::fs::write(&path, b"damaged").unwrap();
+        assert_eq!(disk.get("c@d", None).await, None);
+        assert!(!path.exists(), "the damaged file is removed");
         std::fs::remove_dir_all(dir).unwrap();
     }
 

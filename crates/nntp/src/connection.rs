@@ -1,10 +1,11 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use infinidysk_core::wait::{age, now_ns};
 use infinidysk_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use rustls::pki_types::ServerName;
@@ -17,8 +18,10 @@ use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
+use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
+use crate::socks::{self, Proxy};
 use crate::{Bandwidth, Credentials, Error, Usage, resolve, tls};
 
 /// Socket read buffer; large enough that one TLS record batch fits per fill.
@@ -77,6 +80,33 @@ where
             "could not resolve to any address",
         ))
     }))
+}
+
+/// A failure before the tunnel opened is the proxy's, whatever error it took.
+fn proxy_fault(stage: Stage, error: Error) -> Error {
+    let reason = match (stage, error) {
+        // A provider slow to accept is the provider's, whoever waits for it.
+        (Stage::Tunnel, error @ Error::Timeout)
+        | (Stage::Tls | Stage::Greeting | Stage::Auth, error)
+        // A retired route stopped the dial.
+        | (_, error @ (Error::Proxy(_) | Error::Tunnel(_) | Error::Closed)) => return error,
+        (_, Error::Timeout) => "did not answer in time".to_owned(),
+        (Stage::Tunnel, error) => {
+            format!("closed the connection before the tunnel opened: {}", detail(&error))
+        }
+        (Stage::Resolve, error) => format!("could not be looked up: {}", detail(&error)),
+        (Stage::Tcp, error) => format!("is unreachable: {}", detail(&error)),
+        (Stage::Proxy, error) => format!("ended the handshake: {}", detail(&error)),
+    };
+    Error::Proxy(reason.into())
+}
+
+/// The I/O error itself, without the "connection i/o failed" wrapper.
+fn detail(error: &Error) -> String {
+    match error {
+        Error::Io(io) => io.to_string(),
+        other => other.to_string(),
+    }
 }
 
 /// Counts the NNTP bytes read (after TLS) into the provider's [`Usage`] and the
@@ -147,15 +177,21 @@ impl Phase {
 /// Where a connect failed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Stage {
+    /// Looking up the first hop: the provider, or the SOCKS5 proxy on that route.
     Resolve,
     Tcp,
+    /// SOCKS5 greeting and login, and the rest of a CONNECT reply that said success.
+    Proxy,
+    /// Waiting for the SOCKS5 proxy to connect to the provider.
+    Tunnel,
     Tls,
     Greeting,
     Auth,
 }
 
 impl Stage {
-    /// Whether the server had accepted the TCP connection.
+    /// Whether the server had accepted the TCP connection; through a proxy, whether the
+    /// tunnel to it was open.
     pub(crate) const fn reached(self) -> bool {
         matches!(self, Self::Tls | Self::Greeting | Self::Auth)
     }
@@ -164,6 +200,8 @@ impl Stage {
         match self {
             Self::Resolve => "resolve",
             Self::Tcp => "tcp",
+            Self::Proxy => "proxy",
+            Self::Tunnel => "tunnel",
             Self::Tls => "tls",
             Self::Greeting => "greeting",
             Self::Auth => "auth",
@@ -246,17 +284,111 @@ impl AsyncWrite for Metered {
     }
 }
 
-/// Receives a body's decoded bytes as they arrive, as `(offset, chunk)`, for a reader
-/// that cannot wait for the whole article. Nothing is copied until `wanted` is set; the
-/// first chunk after that starts at offset 0 and holds everything decoded so far. A
-/// retry on another provider starts again at offset 0. Bytes are sent before the
-/// article's CRC is checked.
+/// Shares a body's decoded bytes as they arrive with a reader that cannot wait for the
+/// whole article. Nothing is shared until `wanted` is set. After that, each response
+/// sends its [`Streamed`] body on `tx`, and sends it again each time more bytes are
+/// published. A retry, on this provider or another, is a new response with a new
+/// [`Streamed`]. Bytes are published before the article's CRC is checked.
 #[derive(Clone, Debug)]
 pub struct Progress {
-    pub tx: tokio::sync::mpsc::UnboundedSender<(usize, Vec<u8>)>,
+    pub tx: tokio::sync::mpsc::UnboundedSender<Arc<Streamed>>,
     /// Set by the reader once it may read this body before the whole article is in.
     /// Never cleared.
     pub wanted: Arc<AtomicBool>,
+}
+
+/// One response's decode buffer, shared with a reader while it fills, so the reader
+/// copies streamed bytes straight from it. Only published bytes are visible: bytes of a
+/// misplaced article are never published.
+#[derive(Default)]
+pub struct Streamed(Mutex<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    /// The decode buffer until the article ends.
+    filling: Vec<u8>,
+    /// The whole body once the article ended; `filling` is then empty.
+    done: Option<Bytes>,
+    /// Leading bytes the reader may take.
+    published: usize,
+}
+
+impl Streamed {
+    /// Bytes published so far.
+    pub fn len(&self) -> usize {
+        self.lock().published
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Calls `f` with the bytes published so far. The decoder waits meanwhile, so `f`
+    /// must be short.
+    pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let shared = self.lock();
+        let data = shared.done.as_deref().unwrap_or(&shared.filling);
+        f(&data[..shared.published.min(data.len())])
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streamed")
+            .field("published", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A body's decode buffer: owned until a reader wants it, then shared.
+enum Sink {
+    Owned(Vec<u8>),
+    Shared(Arc<Streamed>),
+}
+
+impl Sink {
+    /// Runs `f` on the decode buffer, under the lock once shared. `f` must not wait.
+    fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        match self {
+            Self::Owned(data) => f(data),
+            Self::Shared(streamed) => f(&mut streamed.lock().filling),
+        }
+    }
+
+    /// Publishes the first `len` bytes and returns the shared body to send.
+    fn publish(&mut self, len: usize) -> Arc<Streamed> {
+        let streamed = match self {
+            Self::Shared(streamed) => Arc::clone(streamed),
+            Self::Owned(data) => {
+                let streamed = Arc::new(Streamed(Mutex::new(Shared {
+                    filling: std::mem::take(data),
+                    done: None,
+                    published: 0,
+                })));
+                *self = Self::Shared(Arc::clone(&streamed));
+                streamed
+            }
+        };
+        streamed.lock().published = len;
+        streamed
+    }
+
+    /// The whole body; a shared one stays readable as it was published.
+    fn finish(self) -> Bytes {
+        match self {
+            Self::Owned(data) => data.into(),
+            Self::Shared(streamed) => {
+                let mut shared = streamed.lock();
+                let body = Bytes::from(std::mem::take(&mut shared.filling));
+                shared.done = Some(body.clone());
+                body
+            }
+        }
+    }
 }
 
 /// How to reach and log in to one provider. Build once and share: TLS sessions are
@@ -270,6 +402,34 @@ pub struct Endpoint {
     timeout: Duration,
     usage: Option<Arc<Usage>>,
     bandwidth: Option<Arc<Bandwidth>>,
+    pub(crate) route: ProviderRoute,
+}
+
+/// The route used to dial providers. Clones share its lifetime across provider edits.
+#[derive(Clone, Debug, Default)]
+pub struct ProviderRoute {
+    proxy: Option<Arc<Proxy>>,
+    pub(crate) retired: CancellationToken,
+}
+
+impl ProviderRoute {
+    #[must_use]
+    pub fn new(proxy: Option<Arc<Proxy>>) -> Self {
+        Self {
+            proxy,
+            retired: CancellationToken::new(),
+        }
+    }
+
+    #[must_use]
+    pub const fn proxied(&self) -> bool {
+        self.proxy.is_some()
+    }
+
+    /// Stop outstanding and future dials on this route, including standalone checks.
+    pub fn retire(&self) {
+        self.retired.cancel();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,8 +454,34 @@ impl Endpoint {
         self.usage.as_ref()
     }
 
+    pub(crate) fn proxy(&self) -> Option<&Proxy> {
+        self.route.proxy.as_deref()
+    }
+
+    /// Connects through `proxy`, or directly when `None`. TLS still checks the
+    /// provider's certificate and name.
+    #[must_use]
+    pub fn with_proxy(self, proxy: Option<Arc<Proxy>>) -> Self {
+        self.with_route(ProviderRoute::new(proxy))
+    }
+
+    /// Use the same route as other endpoints and standalone checks.
+    #[must_use]
+    pub fn with_route(mut self, route: ProviderRoute) -> Self {
+        self.route = route;
+        self
+    }
+
     pub(crate) const fn timeout(&self) -> Duration {
         self.timeout
+    }
+
+    /// Replaces the timeout [`new`](Self::new) took, for a one-off check with a shorter
+    /// limit.
+    #[must_use]
+    pub const fn with_timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = timeout;
+        self
     }
 
     /// Counts every byte read on connections from this endpoint into `usage`.
@@ -339,6 +525,7 @@ impl Endpoint {
             timeout,
             usage: None,
             bandwidth: None,
+            route: ProviderRoute::default(),
         })
     }
 }
@@ -384,45 +571,44 @@ impl Connection {
 
     /// [`connect`](Self::connect), with the stage a failure happened in.
     pub(crate) async fn connect_staged(endpoint: &Endpoint) -> Result<Self, (Stage, Error)> {
-        Self::connect_staged_until(endpoint, tokio::time::Instant::now() + endpoint.timeout).await
+        let deadline = tokio::time::Instant::now() + endpoint.timeout;
+        Self::connect_staged_until(endpoint, deadline, &endpoint.route.retired).await
     }
 
     /// [`connect_staged`](Self::connect_staged), with all of it ending by `deadline`.
+    /// `retired` stops it with [`Error::Closed`] until the provider is reached: through
+    /// lookup, TCP connect and SOCKS5. A handshake with the provider runs on.
     pub(crate) async fn connect_staged_until(
         endpoint: &Endpoint,
         deadline: tokio::time::Instant,
+        retired: &CancellationToken,
     ) -> Result<Self, (Stage, Error)> {
         let mut stage = Stage::Resolve;
-        match tokio::time::timeout_at(deadline, Self::connect_at(endpoint, &mut stage, deadline))
+        let connect = Self::connect_at(endpoint, &mut stage, deadline, retired);
+        let result = tokio::time::timeout_at(deadline, connect)
             .await
-        {
-            Ok(result) => result.map_err(|error| (stage, error)),
-            Err(_) => Err((stage, Error::Timeout)),
-        }
+            .unwrap_or(Err(Error::Timeout));
+        result.map_err(|error| match endpoint.proxy() {
+            Some(_) => (stage, proxy_fault(stage, error)),
+            None => (stage, error),
+        })
     }
 
     async fn connect_at(
         endpoint: &Endpoint,
         stage: &mut Stage,
         deadline: tokio::time::Instant,
+        retired: &CancellationToken,
     ) -> Result<Self, Error> {
         let timeout_after = endpoint.timeout;
         let started = Instant::now();
-        let addrs = resolve::PROVIDERS
-            .resolve(&endpoint.host, endpoint.port, resolve::system)
-            .await?;
-        let resolved = Instant::now();
-        *stage = Stage::Tcp;
-        let tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
-        let connected = Instant::now();
-        let peer = tcp.peer_addr().ok();
-        tcp.set_nodelay(true)?;
-        SockRef::from(&tcp).set_tcp_keepalive(
-            &TcpKeepalive::new()
-                .with_time(Duration::from_secs(60))
-                .with_interval(Duration::from_secs(5))
-                .with_retries(3),
-        )?;
+        // Checked first, so a retired route never dials.
+        let (tcp, resolved, connected, peer) = tokio::select! {
+            biased;
+            () = retired.cancelled() => return Err(Error::Closed),
+            dialed = Self::dial(endpoint, stage, deadline) => dialed?,
+        };
+        let tunneled = Instant::now();
         *stage = Stage::Tls;
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
@@ -476,7 +662,9 @@ impl Connection {
             peer = ?peer,
             dns_ms = ms(started, resolved),
             tcp_ms = ms(resolved, connected),
-            tls_ms = ms(connected, secured),
+            proxied = endpoint.route.proxied(),
+            proxy_ms = ms(connected, tunneled),
+            tls_ms = ms(tunneled, secured),
             tls_resumed = resumed,
             greeting_ms = ms(secured, greeted),
             auth_ms = ms(greeted, Instant::now()),
@@ -484,6 +672,39 @@ impl Connection {
             "connection opened"
         );
         Ok(conn)
+    }
+
+    /// Opens TCP to the provider, or to the proxy and through it to the provider. Returns
+    /// when the lookup and the TCP connect finished, and the TCP peer: the proxy on
+    /// that route.
+    async fn dial(
+        endpoint: &Endpoint,
+        stage: &mut Stage,
+        deadline: tokio::time::Instant,
+    ) -> Result<(TcpStream, Instant, Instant, Option<std::net::SocketAddr>), Error> {
+        // The first hop. A proxy looks up the provider's name itself.
+        let (hop, hop_port, lookups) = endpoint.proxy().map_or(
+            (endpoint.host.as_str(), endpoint.port, &resolve::PROVIDERS),
+            |proxy| (proxy.host(), proxy.port(), &resolve::PROXIES),
+        );
+        let addrs = lookups.resolve(hop, hop_port, resolve::system).await?;
+        let resolved = Instant::now();
+        *stage = Stage::Tcp;
+        let mut tcp = connect_addresses(&addrs, deadline, TcpStream::connect).await?;
+        let connected = Instant::now();
+        let peer = tcp.peer_addr().ok();
+        tcp.set_nodelay(true)?;
+        SockRef::from(&tcp).set_tcp_keepalive(
+            &TcpKeepalive::new()
+                .with_time(Duration::from_secs(60))
+                .with_interval(Duration::from_secs(5))
+                .with_retries(3),
+        )?;
+        if let Some(proxy) = endpoint.proxy() {
+            *stage = Stage::Proxy;
+            socks::connect(&mut tcp, proxy, &endpoint.host, endpoint.port, stage).await?;
+        }
+        Ok((tcp, resolved, connected, peer))
     }
 
     /// Requests not yet answered by [`read_body`](Self::read_body).
@@ -669,41 +890,52 @@ impl Connection {
             checked = true;
         }
 
-        let mut data = Vec::with_capacity(expected.min(MAX_DECODED_LEN) + DECODE_SLACK);
+        let mut sink = Sink::Owned(Vec::with_capacity(
+            expected.min(MAX_DECODED_LEN) + DECODE_SLACK,
+        ));
+        // Decoded bytes kept, and of those, published to `progress`.
+        let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
         let mut crc = 0;
-        // Decoded bytes already sent to `progress`.
-        let mut sent = 0;
         // A misplaced article found mid-data: decoded to its end and discarded, so the
         // connection stays in step without draining from inside an encoded line.
         let mut wrong = false;
         loop {
-            if data.len() > MAX_DECODED_LEN {
+            if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
             }
-            if data.capacity() == data.len() {
-                data.reserve(READ_BUFFER_LEN);
-            }
             let buf = self.fill().await?;
-            let decoded = data.len();
             let started = Instant::now();
-            let (used, end) = decode_incremental(buf, &mut data, &mut state);
-            crc = crc32(crc, &data[decoded..]);
+            // A reader of a shared buffer waits for this decode, never for the socket.
+            let (used, end) = sink.with(|data| {
+                if data.capacity() == data.len() {
+                    data.reserve(READ_BUFFER_LEN);
+                }
+                let decoded = data.len();
+                let (used, end) = decode_incremental(buf, data, &mut state);
+                crc = crc32(crc, &data[decoded..]);
+                if !checked && data.len() > decoded {
+                    checked = true;
+                    wrong = misplaced(offset, expected);
+                }
+                // Before anything of it is published: `checked` is set by the first
+                // decoded byte, and nothing is published before that.
+                if wrong {
+                    data.clear();
+                }
+                len = data.len();
+                (used, end)
+            });
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
-            if !checked && data.len() > decoded {
-                checked = true;
-                wrong = misplaced(offset, expected);
-            }
-            if wrong {
-                data.clear();
-            } else if let Some(progress) = progress
-                && data.len() > sent
+            if !wrong
+                && let Some(progress) = progress
+                && len > sent
                 && progress.wanted.load(Ordering::Relaxed)
                 && !progress.tx.is_closed()
             {
-                let _ = progress.tx.send((sent, data[sent..].to_vec()));
-                sent = data.len();
+                let _ = progress.tx.send(sink.publish(len));
+                sent = len;
             }
             match end {
                 DecodeEnd::None => {}
@@ -712,11 +944,11 @@ impl Connection {
                         return Err(placement(offset, expected, None));
                     }
                     // Without `=yend`, only the length shows the article is whole.
-                    if data.len() < expected {
+                    if len < expected {
                         return Err(Error::Yenc("article ended before its announced size"));
                     }
-                    if misplaced(offset, data.len()) {
-                        return Err(placement(offset, expected, Some(data.len())));
+                    if misplaced(offset, len) {
+                        return Err(placement(offset, expected, Some(len)));
                     }
                     break;
                 }
@@ -737,9 +969,11 @@ impl Connection {
                             Some((begin, len)) => {
                                 (offset, expected) = (begin, len);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
-                                if data.is_empty() && data.capacity() > fits {
-                                    data = Vec::with_capacity(fits);
-                                }
+                                sink.with(|data| {
+                                    if data.is_empty() && data.capacity() > fits {
+                                        *data = Vec::with_capacity(fits);
+                                    }
+                                });
                             }
                             None if !checked => {
                                 return self.fail_drained(Error::Yenc("invalid =ypart")).await;
@@ -764,8 +998,8 @@ impl Connection {
                         }
                         // SABnzbd keeps an article whose decoded length differs from its
                         // headers; only a caller's layout makes that length wrong.
-                        if misplaced(offset, data.len()) {
-                            return Err(placement(offset, expected, Some(data.len())));
+                        if misplaced(offset, len) {
+                            return Err(placement(offset, expected, Some(len)));
                         }
                         break;
                     }
@@ -773,7 +1007,7 @@ impl Connection {
             }
         }
         Ok(Body {
-            data: data.into(),
+            data: sink.finish(),
             offset,
             file_size,
             part,
@@ -949,6 +1183,21 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[test]
+    fn a_connect_failing_at_the_proxy_never_counts_as_reaching_the_provider() {
+        // `reached` limits the pool as if the provider turned a connect away.
+        assert!(!Stage::Proxy.reached());
+        assert!(!Stage::Tunnel.reached());
+        assert!(Stage::Tls.reached());
+        let fault = proxy_fault(Stage::Tunnel, Error::Timeout);
+        assert!(
+            matches!(fault, Error::Timeout),
+            "the provider was slow: {fault:?}"
+        );
+        let fault = proxy_fault(Stage::Proxy, Error::Timeout);
+        assert!(matches!(fault, Error::Proxy(_)), "{fault:?}");
     }
 
     #[tokio::test]

@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { useMutation } from "@tanstack/react-query";
+import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
-import { MASK, uuid } from "../settings";
+import { MASK, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -58,14 +58,24 @@ export function ProviderSheet({
   onClose: () => void;
 }) {
   const [draft, setDraft] = useState<Provider | null>(provider);
-  const check = useMutation({ mutationFn: (p: Provider) => body(api.POST("/api/v1/providers/check", { body: p })) });
+  // The settings revision also changes when a masked proxy password is rotated.
+  const check = useMutation({
+    mutationFn: ({ provider: p }: { provider: Provider; revision: string }) => body(api.POST("/api/v1/providers/check", { body: p })),
+  });
   const [blocked, setBlocked] = useState<string | null>(null);
+  // The login whose passing check was set aside because the settings changed meanwhile.
+  const [superseded, setSuperseded] = useState<string | null>(null);
   // A new provider starts with nothing picked, so the catalog comes before a custom server.
   const [picked, setPicked] = useState(existing);
+  const settings = useSettings().data;
+  const proxied = !!settings?.settings.network.provider_proxy.enabled;
+  const revision = settings?.revision;
+  const queryClient = useQueryClient();
   const { reset } = check;
   useEffect(() => {
     setDraft(provider);
     setBlocked(null);
+    setSuperseded(null);
     setPicked(existing);
     reset();
   }, [provider, existing, reset]);
@@ -78,18 +88,27 @@ export function ProviderSheet({
   const isNew = provider !== null && !existing;
   const dirty = JSON.stringify(draft) !== JSON.stringify(provider);
 
-  // A result for other login fields is stale.
-  const current = draft && check.variables && loginOf(check.variables) === loginOf(draft) ? check : null;
+  // A result for other login fields, or through another saved proxy route, is stale.
+  const current =
+    draft && check.variables && check.variables.revision === revision && loginOf(check.variables.provider) === loginOf(draft) ? check : null;
   const failed = current?.error?.message ?? current?.data?.error;
   const showBlocked = !!draft && !!failed && blocked === loginOf(draft);
 
   const submit = () => {
-    if (!draft) return;
+    if (!draft || !revision) return;
     const changed = isNew || !provider || loginOf(draft) !== loginOf(provider);
     const verified = current?.isSuccess && !current.data.error;
+    setSuperseded(null);
     if (!draft.enabled || !changed || verified) return onSave(draft);
     setBlocked(loginOf(draft));
-    check.mutate(draft, { onSuccess: (r) => !r.error && onSave(draft) });
+    check.mutate({ provider: draft, revision }, {
+      onSuccess: (result, sent) => {
+        if (result.error) return;
+        const latest = queryClient.getQueryData<Schemas["SettingsView"]>(["settings"]);
+        if (sent.revision === latest?.revision) onSave(draft);
+        else setSuperseded(loginOf(sent.provider));
+      },
+    });
   };
 
   return (
@@ -101,16 +120,26 @@ export function ProviderSheet({
       saving={saving || check.isPending}
       error={error}
       notice={
-        showBlocked && (
+        draft && superseded === loginOf(draft) && !showBlocked ? (
           <Alert variant="destructive">
             <CircleAlert />
             <AlertDescription>
-              <p>Could not log in with these settings. {failed}</p>
-              <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
-                {isNew ? "Add anyway" : "Save anyway"}
-              </Button>
+              Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the
+              current settings.
             </AlertDescription>
           </Alert>
+        ) : (
+          showBlocked && (
+            <Alert variant="destructive">
+              <CircleAlert />
+              <AlertDescription>
+                <p>Could not log in with these settings. {failed}</p>
+                <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
+                  {isNew ? "Add anyway" : "Save anyway"}
+                </Button>
+              </AlertDescription>
+            </Alert>
+          )
         )
       }
       submit={isNew ? "Add provider" : "Save changes"}
@@ -261,10 +290,10 @@ export function ProviderSheet({
               <Button
                 type="button"
                 variant="outline"
-                disabled={check.isPending || !draft.hostname}
+                disabled={check.isPending || !draft.hostname || !revision}
                 onClick={() => {
                   setBlocked(null);
-                  check.mutate(draft);
+                  if (revision) check.mutate({ provider: draft, revision });
                 }}
               >
                 {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
@@ -280,6 +309,7 @@ export function ProviderSheet({
                   <Status tone="success">Logged in</Status>
                 ))}
             </div>
+            {proxied && <p className="text-muted-foreground text-xs">The test goes through the saved SOCKS5 proxy.</p>}
           </FieldGroup>
 
           <FieldGroup title="Connections">

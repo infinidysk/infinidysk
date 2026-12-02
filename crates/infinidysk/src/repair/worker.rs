@@ -194,6 +194,7 @@ impl Progress {
             segment: 0,
             hedge: false,
             size: 0,
+            held: None,
         }
     }
 

@@ -39,7 +39,7 @@ Policies, plans, research, benchmark results and the maintainer workflow live in
 
 ## Scope rule
 
-Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, and a one-time importer from C# `/config`.
+Nothing that talks to a Usenet provider ships until everything that talks to a provider is Rust. Rust v1 covers: streaming engine with a memory and on-disk segment cache, queue (NZB, stored RAR4/RAR5/7z members, multipart, PAR2 verify + repair), one SOCKS5 proxy for all provider connections, health + repair, SAB API, symlink and STRM import, Arr queue management, webhooks and reconciliation, WebDAV (with rclone RC notifications for external rclone mounts), FUSE, SQLite + PostgreSQL, a metrics database, auth, and a one-time importer from C# `/config`.
 
 **Out of v1** (do not build unless asked): Stremio/addon routes, Watchtower, search, search profiles, indexers, Prowlarr, Preflight, Warden, transfer connections (connection management likely returns to a single shared provider pool; final design follows prior-art research). The README's Status section is the user-facing version of both lists; change them together.
 
@@ -54,7 +54,7 @@ Nothing that talks to a Usenet provider ships until everything that talks to a p
 - **Data and throughput use decimal bytes.** KB, MB, GB and TB are 10³, 10⁶, 10⁹ and 10¹² bytes, and speeds are shown in MB/s (bytes, not bits; 1000 MB/s ≈ 8 Gbit/s). Never show MiB/GiB or Mb/Mbit in the UI, logs or user-facing settings. API fields that carry a unit say so (`_bytes`, `_mb`, `_mb_per_s`, `_bps` for bytes/s). Exceptions: SAB API fields keep the meaning SABnzbd gives them, and internal buffer sizes in code may be powers of two.
 - **Unowned and unlinked, never "orphan".** An *unowned* file is one no Arr instance imported; an *unlinked* file is one no symlink or STRM file in a library folder points to and that is no longer in the download history. Use these words in code, config, API, UI and docs; "orphan" is ambiguous and is not used (C# config keys the importer reads keep their names).
 - **Cascade routing is always on; priority levels are pools.** No toggle. Each provider has a priority number; providers with the same priority form one pool, and the next level is tried only after a level misses. The UI edits this with a drag-and-drop priority editor that moves providers between levels.
-- **The UI follows [`DESIGN.md`](DESIGN.md).** It is the style source of truth for `ui/` (React + Vite, shadcn/ui on Tailwind): tokens, colors, typography, components and patterns. Read it before adding or changing UI, and amend it in the same commit when the design changes. Keep every page usable on mobile.
+- **The UI follows [`DESIGN.md`](DESIGN.md).** It is the style source of truth for `ui/` (React + Vite, shadcn/ui on Tailwind): tokens, colors, typography, components and patterns. The daisyUI skill is for the C# `v1` branch only. Skip it for all 2.x UI work. Read `DESIGN.md` before adding or changing UI, and amend it in the same commit when the design changes. Keep every page usable on mobile.
 
 ## Explaining code and systems
 

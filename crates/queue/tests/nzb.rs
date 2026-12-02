@@ -1,6 +1,8 @@
+#![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
+
 use std::io::Write;
 
-use infinidysk_queue::nzb::{Error, Segment, decompress, parse};
+use infinidysk_queue::nzb::{Error, MAX_NZB, Segment, decompress, parse};
 
 const NZB: &str = r#"<?xml version="1.0" encoding="utf-8"?>
 <!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
@@ -115,4 +117,243 @@ fn sample_nzbs_parse() {
             Err(e) => println!("#{i}: {e}"),
         }
     }
+}
+
+fn bzip2(data: &[u8]) -> Vec<u8> {
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+    bz.write_all(data).unwrap();
+    bz.finish().unwrap()
+}
+
+/// A one-file NZB after `prolog`, its subject given as bytes in the document's encoding.
+fn one_file(prolog: &str, subject: &[u8]) -> Vec<u8> {
+    [
+        prolog.as_bytes(),
+        b"<nzb><file subject=\"",
+        subject,
+        b"\"><segments><segment bytes=\"1\" number=\"1\">a@x</segment></segments></file></nzb>",
+    ]
+    .concat()
+}
+
+fn subject(xml: &[u8]) -> String {
+    parse(xml).unwrap().files.remove(0).subject
+}
+
+#[test]
+fn reads_bzip2_including_concatenated_streams() {
+    let bz = bzip2(NZB.as_bytes());
+    assert_eq!(decompress(&bz).unwrap(), NZB.as_bytes());
+
+    let (head, tail) = NZB.as_bytes().split_at(NZB.len() / 2);
+    let streams = [bzip2(head), bzip2(tail)].concat();
+    assert_eq!(decompress(&streams).unwrap(), NZB.as_bytes());
+
+    assert!(matches!(
+        decompress(&bz[..bz.len() / 2]),
+        Err(Error::Decompress(_))
+    ));
+}
+
+#[test]
+fn bzip2_output_is_capped() {
+    // Concatenated copies of one stream: past the cap without compressing 256 MB.
+    let megabyte = bzip2(&vec![b' '; 1_000_000]);
+    let bomb = megabyte.repeat(usize::try_from(MAX_NZB / 1_000_000).unwrap() + 1);
+    assert!(matches!(decompress(&bomb), Err(Error::TooLarge)));
+}
+
+#[test]
+fn reads_utf16_with_and_without_a_byte_order_mark() {
+    let name = "caf\u{e9} \u{4e2d} \u{1f600}.mkv";
+    for prolog in [
+        "",
+        r#"<?xml version="1.0" encoding="UTF-16"?>"#,
+        // Leading whitespace with no declaration: the zero bytes still name the order.
+        "\n",
+        " \r\n\t",
+    ] {
+        let units: Vec<u16> = String::from_utf8(one_file(prolog, name.as_bytes()))
+            .unwrap()
+            .encode_utf16()
+            .collect();
+        let le: Vec<u8> = units.iter().flat_map(|u| u.to_le_bytes()).collect();
+        let be: Vec<u8> = units.iter().flat_map(|u| u.to_be_bytes()).collect();
+        for (bom, body) in [([0xff, 0xfe], &le), ([0xfe, 0xff], &be)] {
+            assert_eq!(subject(&[&bom[..], body].concat()), name);
+            assert_eq!(subject(body), name);
+        }
+    }
+}
+
+#[test]
+fn honours_a_declared_encoding() {
+    for (label, bytes, name) in [
+        (
+            "windows-1251",
+            &b"\xf4\xe0\xe9\xeb"[..],
+            "\u{444}\u{430}\u{439}\u{43b}",
+        ),
+        ("Shift_JIS", b"\x93\xfa\x96\x7b", "\u{65e5}\u{672c}"),
+        ("windows-1252", b"\x80", "\u{20ac}"),
+        // Latin-1 proper, even for bytes that also happen to be valid UTF-8.
+        ("ISO-8859-1", b"\xc3\xa9\x80", "\u{c3}\u{a9}\u{80}"),
+    ] {
+        let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+        assert_eq!(subject(&one_file(&prolog, bytes)), name, "{label}");
+    }
+}
+
+/// Expected text is what Python 3.14's `xml.etree.ElementTree` (SABnzbd's parser) reads
+/// for the same bytes under every label in the row.
+#[test]
+fn declared_labels_read_as_sabnzbd_reads_them() {
+    let rows: [(&[&str], &[u8], &str); 10] = [
+        (
+            &[
+                "latin-1",
+                "Latin-1",
+                "latin1",
+                "latin_1",
+                "latin",
+                "l1",
+                "L1",
+                "iso-8859-1",
+                "ISO-8859-1",
+                "iso8859-1",
+                "iso_8859-1",
+                "iso_8859_1",
+                "ISO_8859-1",
+                "iso-ir-100",
+                "cp819",
+                "ibm819",
+                "csISOLatin1",
+            ],
+            b"\xc3\xa9\x80\x9d",
+            "\u{c3}\u{a9}\u{80}\u{9d}",
+        ),
+        (
+            &["cp1252", "windows-1252", "Windows_1252"],
+            b"\xc3\xa9\x80",
+            "\u{c3}\u{a9}\u{20ac}",
+        ),
+        (
+            &["iso-8859-15", "iso8859_15", "latin9", "l9"],
+            b"\xc3\xa9\xa4",
+            "\u{c3}\u{a9}\u{20ac}",
+        ),
+        (
+            &["iso-8859-2", "iso8859_2", "latin2", "l2"],
+            b"\xc3\xa9",
+            "\u{102}\u{160}",
+        ),
+        (
+            &["iso-8859-9", "latin5", "l5"],
+            b"\xc3\xa9\x80\xd0",
+            "\u{c3}\u{a9}\u{80}\u{11e}",
+        ),
+        (
+            &["windows-1251", "windows_1251", "cp1251"],
+            b"\xc3\xa9",
+            "\u{413}\u{a9}",
+        ),
+        (&["koi8-r", "koi8_r"], b"\xc3\xa9", "\u{446}\u{2558}"),
+        (
+            &["tis-620", "thai", "iso-8859-11"],
+            b"\x80\xa1",
+            "\u{80}\u{e01}",
+        ),
+        (&["cp874", "windows-874"], b"\x80\xa1", "\u{20ac}\u{e01}"),
+        (&["mac-roman", "macintosh"], b"\xc3\xa9", "\u{221a}\u{a9}"),
+    ];
+    for (labels, bytes, name) in rows {
+        for label in labels {
+            let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+            assert_eq!(subject(&one_file(&prolog, bytes)), name, "{label}");
+        }
+    }
+}
+
+#[test]
+fn every_latin1_spelling_gives_the_same_password() {
+    // Python reads C3 A9 as two Latin-1 characters under both labels.
+    for label in ["iso-8859-1", "latin-1"] {
+        let xml = NZB
+            .replacen("utf-8", label, 1)
+            .replacen("p&amp;w", "p\u{c3}\u{a9}", 1);
+        let xml: Vec<u8> = xml.chars().map(|c| u8::try_from(c).unwrap()).collect();
+        let nzb = parse(&xml).unwrap();
+        assert_eq!(
+            nzb.meta("password").collect::<Vec<_>>(),
+            ["p\u{c3}\u{a9}"],
+            "{label}"
+        );
+    }
+}
+
+#[test]
+fn what_cannot_be_decoded_as_declared_is_read_as_utf8_or_latin1() {
+    for label in [
+        "utf-8",
+        "us-ascii",
+        "ASCII",
+        "utf-16",
+        "no-such-encoding",
+        "Shift_JIS",
+    ] {
+        let prolog = format!("<?xml version=\"1.0\" encoding=\"{label}\"?>\n");
+        // 0xE9 before a quote is neither UTF-8 nor Shift_JIS.
+        assert_eq!(
+            subject(&one_file(&prolog, b"caf\xe9")),
+            "caf\u{e9}",
+            "{label}"
+        );
+        if label != "Shift_JIS" {
+            let utf8 = "caf\u{e9}";
+            assert_eq!(
+                subject(&one_file(&prolog, utf8.as_bytes())),
+                utf8,
+                "{label}"
+            );
+        }
+    }
+}
+
+/// Expected text is what Python 3.14's `xml.etree.ElementTree` reads for the same bytes.
+#[test]
+fn a_utf8_byte_order_mark_does_not_outrank_the_declaration() {
+    let bom = "\u{feff}";
+    let declared = format!("{bom}<?xml version=\"1.0\" encoding=\"windows-1251\"?>");
+    // Valid UTF-8 is still read as windows-1251.
+    assert_eq!(
+        subject(&one_file(&declared, "caf\u{e9}".as_bytes())),
+        "caf\u{413}\u{a9}"
+    );
+    // Byte CF is П in windows-1251, not Ï as in Latin-1.
+    let xml = NZB.replacen("utf-8", "windows-1251", 1);
+    let (head, tail) = xml.split_once("p&amp;w").unwrap();
+    let xml = [bom.as_bytes(), head.as_bytes(), b"p\xcf", tail.as_bytes()].concat();
+    let nzb = parse(&xml).unwrap();
+    assert_eq!(nzb.meta("password").collect::<Vec<_>>(), ["p\u{41f}"]);
+
+    // Without a declaration the mark means UTF-8, and undecodable bytes fall back to Latin-1.
+    for prolog in [bom.to_owned(), format!("{bom}<?xml version=\"1.0\"?>")] {
+        let utf8 = "caf\u{e9}";
+        assert_eq!(subject(&one_file(&prolog, utf8.as_bytes())), utf8);
+        assert_eq!(subject(&one_file(&prolog, b"caf\xe9")), "caf\u{e9}");
+    }
+}
+
+#[test]
+fn only_the_declaration_that_opens_the_document_counts() {
+    // Far enough apart that a streaming decoder would have moved past its first buffer.
+    let gap = " ".repeat(20_000);
+    let later = r#"<?xml version="1.0" encoding="koi8-r"?>"#;
+    let first = r#"<?xml version="1.0" encoding="windows-1251"?>"#;
+    let xml = one_file(&format!("{first}{gap}{later}"), b"\xf4");
+    assert_eq!(subject(&xml), "\u{444}");
+
+    let plain = r#"<?xml version="1.0"?>"#;
+    let xml = one_file(&format!("{plain}{gap}{later}"), b"\xf4");
+    assert_eq!(subject(&xml), "\u{f4}");
 }

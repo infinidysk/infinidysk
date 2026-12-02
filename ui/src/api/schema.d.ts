@@ -1172,10 +1172,32 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Opens one connection with a provider's settings, saved or not, and logs in. A masked
-         *     password is the saved password of the provider with the same id.
+         * Opens one connection with a provider's settings, saved or not, and logs in, through
+         *     the saved provider proxy when it is on. A masked password is the saved password of
+         *     the provider with the same id.
          */
         post: operations["post_provider_check"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/providers/proxy-check": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
+         *     its greeting with that provider's TLS setting. Stops before the provider login, so
+         *     the proxy tried never gets the provider's username or password. Changes nothing.
+         */
+        post: operations["post_proxy_check"];
         delete?: never;
         options?: never;
         head?: never;
@@ -2490,7 +2512,7 @@ export interface components {
             name?: string | null;
             /**
              * Format: binary
-             * @description Plain or gzip, with the size limit of a queue upload.
+             * @description Plain, gzip or bzip2, with the size limit of a queue upload.
              */
             nzb: string;
             /**
@@ -2553,6 +2575,8 @@ export interface components {
             id: string;
             kind: components["schemas"]["Kind"];
             providers: components["schemas"]["Run"][];
+            /** @description The route every provider in the job is tested on: the one in effect at the start. */
+            route: components["schemas"]["Route"];
             state: components["schemas"]["RunState"];
         };
         /** @enum {string} */
@@ -3023,6 +3047,12 @@ export interface components {
              */
             id: string;
             path: string;
+            /**
+             * Format: int64
+             * @description Unlinked files: from when a run can remove it, Unix milliseconds; absent until a
+             *     real run sees it unlinked.
+             */
+            removable_ms?: number | null;
             removed: boolean;
             /** Format: int64 */
             size_bytes: number;
@@ -3059,13 +3089,25 @@ export interface components {
             checked: number;
             /** @description Compact database: each database it looked at, in order. */
             databases: components["schemas"]["DatabaseCompaction"][];
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run because no run saw them unlinked at least 20
+             *     hours earlier; each file's `removable_ms` says when it can go.
+             */
+            deferred: number;
             dry_run: boolean;
             /** Format: int64 */
             finished_ms: number;
             /** Format: int64 */
             folders_removed: number;
             job: components["schemas"]["MaintenanceJob"];
+            /**
+             * Format: int64
+             * @description Unlinked files no earlier run saw unlinked.
+             */
+            newly_unlinked: number;
             outcome: components["schemas"]["RunOutcome"];
+            /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
             /** Format: int64 */
             removed: number;
@@ -3100,6 +3142,11 @@ export interface components {
              * @description Bytes removed, found or reclaimed, like `files`.
              */
             bytes: number;
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run, see [`MaintenanceReport`].
+             */
+            deferred?: number;
             dry_run: boolean;
             /**
              * Format: int64
@@ -3322,6 +3369,17 @@ export interface components {
              * @default null
              */
             download_limit_mb_per_s: number | null;
+            /**
+             * @description SOCKS5 proxy for every Usenet provider connection.
+             * @default {
+             *       "enabled": false,
+             *       "host": "",
+             *       "password": "",
+             *       "port": 1080,
+             *       "username": ""
+             *     }
+             */
+            provider_proxy: components["schemas"]["ProviderProxy"];
             /**
              * @description URL Arrs and browsers use to reach this app, such as the reverse-proxy address;
              *     empty when not set.
@@ -3849,6 +3907,32 @@ export interface components {
              */
             trips: number;
         };
+        /**
+         * @description The SOCKS5 proxy every Usenet provider connection goes through while `enabled`, at
+         *     every priority level. It looks up provider names itself. Other traffic, such as Arr
+         *     and webhook calls, never uses it. A configured proxy that fails is never bypassed.
+         */
+        ProviderProxy: {
+            /** @default false */
+            enabled: boolean;
+            /**
+             * @description Host name or IP address of the proxy.
+             * @default
+             */
+            host: string;
+            /** @default  */
+            password: components["schemas"]["Secret"];
+            /**
+             * Format: int32
+             * @default 1080
+             */
+            port: number;
+            /**
+             * @description Proxy login; empty for none. SOCKS5 sends it to the proxy unencrypted.
+             * @default
+             */
+            username: string;
+        };
         ProviderScore: {
             /**
              * Format: int64
@@ -3933,6 +4017,18 @@ export interface components {
              * @description Bytes read from the provider this period.
              */
             used: number;
+        };
+        ProxyCheckRequest: {
+            /**
+             * Format: uuid
+             * @description Saved provider to reach through the proxy; the first enabled one when absent.
+             */
+            provider_id?: string | null;
+            /**
+             * @description Proxy settings to try, saved or not; tried even while `enabled` is off. A masked
+             *     password is the saved one, and only while the host and port are the saved ones.
+             */
+            proxy: components["schemas"]["ProviderProxy"];
         };
         /**
          * @description One pressure line: percent of wall time stalled, averaged by the kernel over 10, 60 and
@@ -4190,6 +4286,11 @@ export interface components {
             directories: number;
             /** Format: int64 */
             files: number;
+            /**
+             * Format: uuid
+             * @description For a file in a folder below a category: that folder, which may be removed instead.
+             */
+            folder?: string | null;
             job?: components["schemas"]["JobView"] | null;
             kept?: components["schemas"]["Kept"] | null;
             /** @description Mount paths that stop working; library links pointing at them break. */
@@ -4301,6 +4402,11 @@ export interface components {
         RevealedKey: {
             value: string;
         };
+        /**
+         * @description How a test reached the provider.
+         * @enum {string}
+         */
+        Route: "direct" | "socks5";
         /** @description One provider's part of a job. */
         Run: {
             /** @description Whether `recommended_depth` was saved. */
@@ -4488,6 +4594,13 @@ export interface components {
             /**
              * @default {
              *       "download_limit_mb_per_s": null,
+             *       "provider_proxy": {
+             *         "enabled": false,
+             *         "host": "",
+             *         "password": "",
+             *         "port": 1080,
+             *         "username": ""
+             *       },
              *       "public_url": "",
              *       "trusted_proxies": [
              *         "127.0.0.0/8",
@@ -4602,6 +4715,7 @@ export interface components {
             at: number;
             /** Format: double */
             mb_per_s: number;
+            route?: components["schemas"]["Route"] | null;
         };
         Started: {
             /** Format: uuid */
@@ -5097,6 +5211,15 @@ export interface operations {
             };
             /** @description Password sign-in is turned off */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too many failed sign-ins, a sign-in is already running for this client, or the sign-in table is full; `Retry-After` says when to try again */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -5852,6 +5975,11 @@ export interface operations {
             query?: {
                 /** @description Also forget the download in history. */
                 forget_history?: boolean;
+                /**
+                 * @description The file count the caller confirmed. When set, the item is removed only if it still
+                 *     holds that many files; otherwise the request fails with 409.
+                 */
+                files?: number;
             };
             header?: never;
             path: {
@@ -5876,6 +6004,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -7094,6 +7230,37 @@ export interface operations {
         requestBody: {
             content: {
                 "application/json": components["schemas"]["Provider"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderCheck"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_proxy_check: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ProxyCheckRequest"];
             };
         };
         responses: {

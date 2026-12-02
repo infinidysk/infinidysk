@@ -243,10 +243,21 @@ fn partial_queue(
         }
     };
     match (&issue, *partial) {
-        (Some(ArrQueueIssue::PartialQueue { read, total }), false) => tracing::warn!(
+        (
+            Some(ArrQueueIssue::PartialQueue {
+                read,
+                total: Some(total),
+            }),
+            false,
+        ) => tracing::warn!(
             arr = %arr.name, read, total,
             reason = "the queue is longer than one poll reads",
             "reading only part of the Arr queue; stuck downloads past it and the one split at its end are not settled"
+        ),
+        (Some(ArrQueueIssue::PartialQueue { read, total: None }), false) => tracing::warn!(
+            arr = %arr.name, read,
+            reason = "the queue may be longer than one poll reads",
+            "the Arr queue may be read only in part; stuck downloads past it may not be settled, and the one split at its end waits"
         ),
         (None, true) => tracing::info!(arr = %arr.name, "reading the whole Arr queue again"),
         _ => {}

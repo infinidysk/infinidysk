@@ -25,7 +25,7 @@ import {
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, body, type Schemas } from "../api/client";
+import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
 import { ago, bytes, duration, stamp } from "../format";
 import { cn } from "@/lib/utils";
@@ -94,6 +94,7 @@ type Actions = {
   play: (entry: Entry) => void;
   select: (entry: Entry) => void;
   check: (id: string) => void;
+  remove: (entry: Entry) => void;
 };
 
 function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
@@ -107,6 +108,14 @@ function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
         !!id && entry.path !== "/content" && { label: "Details", icon: <Info />, onSelect: () => actions.select(entry) },
         file && { label: "Download", icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
         !!id && file && { label: "Re-check health", icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        // Only library items; the same items under `/.ids` and the symlink folders are views of them.
+        !!id &&
+          entry.path.startsWith("/content/") && {
+            label: "Remove",
+            icon: <Trash2 />,
+            destructive: true,
+            onSelect: () => actions.remove(entry),
+          },
       ]}
     />
   );
@@ -411,88 +420,187 @@ function ReadHistory({ id }: { id: string }) {
   );
 }
 
-function Remove({ id, onRemoved }: { id: string; onRemoved: () => void }) {
-  const [open, setOpen] = useState(false);
+function removalPreview(id: string) {
+  return body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } }));
+}
+
+/**
+ * Confirms removing one library item, with a preview of what goes. For a file in a folder below a category, it
+ * offers removing that whole folder instead.
+ */
+function RemoveDialog({
+  id,
+  open,
+  onOpenChange,
+  onRemoved,
+}: {
+  id: string;
+  open: boolean;
+  onOpenChange: (open: boolean) => void;
+  /** Gets the removed item IDs (the dialog's item and the removed target, which is its folder for a whole-folder
+   * removal) and the removed path. */
+  onRemoved: (ids: string[], path: string) => void;
+}) {
   const [forget, setForget] = useState(false);
-  const preview = useQuery({
-    queryKey: ["removal", id],
-    queryFn: () => body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } })),
-    enabled: open,
+  const [scope, setScope] = useState<"file" | "folder">("file");
+  const [typed, setTyped] = useState("");
+  const item = useQuery({ queryKey: ["removal", id], queryFn: () => removalPreview(id), enabled: open });
+  const folderId = item.data?.folder ?? undefined;
+  const folder = useQuery({
+    queryKey: ["removal", folderId],
+    queryFn: () => removalPreview(folderId!),
+    enabled: open && !!folderId && scope === "folder",
   });
+  const whole = !!folderId && scope === "folder";
+  const preview = whole ? folder : item;
+  const target = whole ? folderId : id;
+  // Each time the dialog is open is one session, and closing it ends the session. A removal remembers the session it
+  // started in. When it finishes, it always reports the removed path, but it only closes the dialog if its session is
+  // still the current one. A request that outlives its dialog (closed, or closed and opened again for the same or
+  // another item) cannot close or reset a newer one. Unmounting ends the session too.
+  const session = useRef(0);
+  useEffect(
+    () => () => {
+      session.current += 1;
+    },
+    [],
+  );
+  const client = useQueryClient();
+  // Event handlers can run before React renders the pending mutation state.
+  const pendingSession = useRef<number | null>(null);
   const remove = useMutation({
-    mutationFn: () => body(api.DELETE("/api/v1/files/{id}", { params: { path: { id }, query: { forget_history: forget } } })),
-    onSuccess: () => {
+    // `files` is the count the user confirmed; the server refuses with 409 if the item holds a different number now.
+    mutationFn: async (v: { id: string; path: string; files: number; forget: boolean; session: number }) => {
+      await body(
+        api.DELETE("/api/v1/files/{id}", {
+          params: { path: { id: v.id }, query: { forget_history: v.forget, files: v.files } },
+        }),
+      );
+      return v;
+    },
+    onSuccess: ({ id: target, path, session: started }) => {
       toast.success("Removed");
-      setOpen(false);
-      onRemoved();
+      if (started === session.current) close();
+      onRemoved([id, target], path);
+    },
+    onError: (error, { path, session: started }) => {
+      // The dialog that would show this failure is gone, so report it here.
+      if (started !== session.current) {
+        toast.error(`Could not remove ${path}: ${error.message}`);
+        return;
+      }
+      // What the item holds changed since the preview: count again and ask for the new count.
+      if (error instanceof HttpError && error.status === 409) {
+        setTyped("");
+        void client.invalidateQueries({ queryKey: ["removal"] });
+      }
+    },
+    onSettled: (_result, _error, request) => {
+      if (pendingSession.current === request.session) pendingSession.current = null;
     },
   });
+  function close() {
+    session.current += 1;
+    onOpenChange(false);
+    remove.reset();
+    setScope("file");
+    setForget(false);
+    setTyped("");
+  }
   const p = preview.data;
-  const deletable = !!p && !p.kept;
+  // Removing several files at once is a bulk delete, so it asks for the file count to be typed first. This covers a
+  // folder opened directly as well as the whole-folder choice for a file.
+  const bulk = !!p && p.files > 1;
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typed.trim() === String(p.files));
   return (
-    <>
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        <Trash2 />
-        Remove
-      </Button>
-      <Dialog
-        open={open}
-        onOpenChange={(next) => {
-          setOpen(next);
-          if (!next) remove.reset();
-        }}
-      >
-        <DialogContent>
-          <DialogHeader>
-            <DialogTitle>Remove from the library?</DialogTitle>
-            <DialogDescription>
-              {preview.isPending
-                ? "Counting what this removes…"
-                : preview.isError
-                  ? "Could not count what this removes."
-                  : p!.kept === "configured"
-                    ? <>
-                        This category is still offered to download clients, so the folder would come back. Remove it
-                        under{" "}
-                        <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
-                          Download client
-                        </Link>{" "}
-                        first.
-                      </>
-                    : p!.kept === "not_empty"
-                      ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
-                      : p!.kept === "root"
-                        ? "This folder is part of the library layout and stays."
-                        : p!.files === 0
-                          ? "There are no files in this folder."
-                          : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
-            </DialogDescription>
-          </DialogHeader>
-          {preview.isError && <Failure error={preview.error} />}
-          {p && !p.kept && (
-            <div className="min-w-0 space-y-3">
-              <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
-              {p.job && (
-                <div className="flex items-center gap-2">
-                  <Switch id="forget" checked={forget} onCheckedChange={setForget} />
-                  <Label htmlFor="forget">Also remove it from the download history</Label>
-                </div>
-              )}
-            </div>
+    <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>Remove from the library?</DialogTitle>
+          {folderId && (
+            <ToggleGroup
+              type="single"
+              variant="outline"
+              aria-label="What to remove"
+              className="w-full"
+              value={scope}
+              onValueChange={(v) => {
+                if (!v || pendingSession.current === session.current) return;
+                setScope(v as "file" | "folder");
+                setTyped("");
+                remove.reset();
+              }}
+            >
+              <ToggleGroupItem value="file" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                Only this file
+              </ToggleGroupItem>
+              <ToggleGroupItem value="folder" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
+                Whole folder
+              </ToggleGroupItem>
+            </ToggleGroup>
           )}
-          {remove.isError && <Failure error={remove.error} />}
-          <DialogFooter>
-            <Button variant="outline" onClick={() => setOpen(false)}>
-              Cancel
-            </Button>
-            <Button variant="destructive" disabled={!deletable || remove.isPending} onClick={() => remove.mutate()}>
-              {remove.isPending && <Loader2 className="animate-spin" />}
-              Remove
-            </Button>
-          </DialogFooter>
-        </DialogContent>
-      </Dialog>
-    </>
+          <DialogDescription>
+            {preview.isPending
+              ? "Counting what this removes…"
+              : preview.isError
+                ? "Could not count what this removes."
+                : p!.kept === "configured"
+                  ? <>
+                      This category is still offered to download clients, so the folder would come back. Remove it
+                      under{" "}
+                      <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
+                        Download client
+                      </Link>{" "}
+                      first.
+                    </>
+                  : p!.kept === "not_empty"
+                    ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
+                    : p!.kept === "root"
+                      ? "This folder is part of the library layout and stays."
+                      : p!.files === 0
+                        ? "There are no files in this folder."
+                        : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
+          </DialogDescription>
+        </DialogHeader>
+        {preview.isError && <Failure error={preview.error} />}
+        {p && !p.kept && (
+          <div className="min-w-0 space-y-3">
+            <p className="text-muted-foreground font-mono text-xs break-all">{p.path}</p>
+            {p.job && (
+              <div className="flex items-center gap-2">
+                <Switch id="forget" checked={forget} onCheckedChange={setForget} />
+                <Label htmlFor="forget">Also remove it from the download history</Label>
+              </div>
+            )}
+            {bulk && (
+              <div className="space-y-1.5">
+                <Label htmlFor="remove-count">
+                  Type <span className="font-mono">{p.files}</span> to confirm
+                </Label>
+                <Input id="remove-count" value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
+              </div>
+            )}
+          </div>
+        )}
+        {remove.isError && <Failure error={remove.error} />}
+        <DialogFooter>
+          <Button variant="outline" onClick={close}>
+            Cancel
+          </Button>
+          <Button variant="destructive" disabled={!deletable || remove.isPending}
+            onClick={() => {
+              const started = session.current;
+              if (!deletable || pendingSession.current === started) return;
+              pendingSession.current = started;
+              remove.mutate({ id: target, path: p.path, files: p.files, forget, session: started });
+            }}
+          >
+            {remove.isPending && <Loader2 className="animate-spin" />}
+            {folderId ? (whole ? "Remove folder" : "Remove file") : "Remove"}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
   );
 }
 
@@ -500,12 +608,16 @@ function Details({
   id,
   actions,
   onClose,
-  onRemoved,
+  onRemove,
 }: {
   id: string;
   actions: Actions;
   onClose: () => void;
-  onRemoved: () => void;
+  /**
+   * Opens the removal dialog. Explorer owns it, so a removal that closes these details cannot take a newer
+   * confirmation with them.
+   */
+  onRemove: (id: string) => void;
 }) {
   const client = useQueryClient();
   const details = useQuery({
@@ -530,6 +642,11 @@ function Details({
     },
     onError: (e) => toast.error(e.message),
   });
+  // The item is gone, for example removed with its folder while these details were still loading.
+  const gone = details.error instanceof HttpError && details.error.status === 404;
+  useEffect(() => {
+    if (gone) onClose();
+  }, [gone, onClose]);
   const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
     card.current?.scrollIntoView({
@@ -543,7 +660,12 @@ function Details({
       {details.isPending ? (
         <Loading />
       ) : details.isError ? (
-        <Failure error={details.error} />
+        <div className="flex items-start gap-3">
+          <Failure error={details.error} className="min-w-0 flex-1" />
+          <IconButton label="Close details" onClick={onClose}>
+            <X />
+          </IconButton>
+        </div>
       ) : (
         (() => {
           const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
@@ -618,7 +740,10 @@ function Details({
                     {media.info || media.outcome ? "Re-analyze" : "Analyze"}
                   </Button>
                 )}
-                <Remove id={id} onRemoved={onRemoved} />
+                <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                  <Trash2 />
+                  Remove
+                </Button>
               </div>
               {file && <Par2Actions id={id} hasNzb={has_nzb} />}
               <div className="grid gap-6 lg:grid-cols-2">
@@ -661,7 +786,7 @@ function Details({
                     <span className="font-mono text-xs">{id}</span>
                   </Fact>
                 </dl>
-                <div className="space-y-4">
+                <div className="min-w-0 space-y-4">
                   {media && <Media media={media} />}
                   {file && <ReadHistory id={id} />}
                   <div>
@@ -671,7 +796,7 @@ function Details({
                     ) : (
                       <ul className="space-y-0.5">
                         {links.map((l) => (
-                          <li key={l} className="truncate font-mono text-xs" title={l}>
+                          <li key={l} className="font-mono text-xs break-all">
                             {l}
                           </li>
                         ))}
@@ -691,7 +816,7 @@ function Details({
                             </span>
                             <span className="min-w-0">
                               <CheckStatus check={c} />
-                              {c.message && <span className="text-muted-foreground block text-xs">{c.message}</span>}
+                              {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
                             </span>
                           </li>
                         ))}
@@ -727,6 +852,7 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
+  const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
   const minBytes = Number.parseFloat(minSize) * 1e9;
@@ -768,8 +894,23 @@ export function Explorer() {
     set(v);
     setOffset(0);
   };
+  // A removal can take the open details item with it; close them when they show a removed item, or when their path is
+  // at or under the removed path. Details still loading have no cached path; the refetch below gets a 404 for those,
+  // and Details closes itself.
+  const removed = (ids: string[], path: string) => {
+    // Read the current selection, not the one from the render where the removal started.
+    setSelected((current) => {
+      if (current && ids.includes(current)) return undefined;
+      const open = current && client.getQueryData<Schemas["FileDetails"]>(["file", current])?.entry.path;
+      return open && (open === path || open.startsWith(`${path}/`)) ? undefined : current;
+    });
+    void client.invalidateQueries({ queryKey: ["files"] });
+    void client.invalidateQueries({ queryKey: ["file"] });
+    void client.invalidateQueries({ queryKey: ["removal"] });
+  };
   const actions: Actions = {
     play: setPlaying,
+    remove: (e) => setRemoving(e.item_id ?? undefined),
     select: (e) => setSelected(e.item_id ?? undefined),
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
@@ -1051,10 +1192,16 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemoved={() => {
-            setSelected(undefined);
-            void client.invalidateQueries({ queryKey: ["files"] });
-          }}
+          onRemove={setRemoving}
+        />
+      )}
+      {removing && (
+        <RemoveDialog
+          key={`remove-${removing}`}
+          id={removing}
+          open
+          onOpenChange={(open) => !open && setRemoving(undefined)}
+          onRemoved={removed}
         />
       )}
       {playing && <Player entry={playing} onClose={() => setPlaying(undefined)} />}
