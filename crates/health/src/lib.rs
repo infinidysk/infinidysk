@@ -371,6 +371,8 @@ impl Health {
             return Ok(true);
         }
         let settings = *self.settings.borrow();
+        // Read before the status, so a repair sees every reset that follows that read.
+        let repair_epoch = self.db.repair_epoch();
         let Some((item, status)) = self
             .db
             .due_health_work(now_ms(), settings.enabled, 1)
@@ -381,7 +383,10 @@ impl Health {
         };
         let work = async {
             match status.state {
-                HealthState::Repairing => self.repair(&item, status, &settings, &mut writing).await,
+                HealthState::Repairing => {
+                    self.repair(&item, status, &settings, repair_epoch, &mut writing)
+                        .await
+                }
                 HealthState::Hidden => self.reconcile(&item, status, &settings, &mut writing).await,
                 _ if !media::is_checkable(&item.name) => {
                     let ignored = HealthStatus {
@@ -832,12 +837,14 @@ impl Health {
         Ok(if settled { 7 * DAY_MS } else { DAY_MS })
     }
 
-    /// One step of §7.1 for a `repairing` file.
+    /// One step of §7.1 for a `repairing` file. `repair_epoch` is the epoch from before
+    /// `status` was read.
     async fn repair(
         &self,
         item: &Item,
         status: HealthStatus,
         settings: &Settings,
+        repair_epoch: u64,
         writing: &mut Writing,
     ) -> Result<(), Error> {
         if !settings.auto_repair {
@@ -955,9 +962,8 @@ impl Health {
             blocklisted: since.map(|since| Blocklisted { arr: arr.id, since }),
             ..status
         };
-        // A publish or patch eviction during the Arr call resets the item's repair, so
+        // A publish or patch eviction after `status` was read resets the item's repair, so
         // the marker of this repair must not overwrite that reset.
-        let repair_epoch = self.db.repair_epoch();
         let (mut since, mut stored) = (resume, Ok(()));
         let replaced = self
             .released(writing, async {
