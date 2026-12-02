@@ -3,7 +3,7 @@
 //! STRM key, the public URL, the mount directory), tells the Arrs, and retires C#'s
 //! earlier STRM key form and replaced keys once nothing uses them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -526,6 +526,12 @@ pub struct Library {
     wake: Notify,
     /// Every filesystem call goes through these.
     gates: Gates,
+    /// Targets this process wrote for a conversion whose journal row is still open. Only
+    /// these are taken back: a target that was already there, or one an earlier process
+    /// may have written, could be the only pointer left.
+    // ponytail: kept in memory, so after a restart no target is taken back and a stray
+    // pointer can stay beside a replaced source; a journal column would carry it across.
+    wrote: Arc<Mutex<HashSet<PathBuf>>>,
 }
 
 impl Library {
@@ -539,6 +545,7 @@ impl Library {
             job: Mutex::default(),
             wake: Notify::new(),
             gates: Gates::new(gate::STALL),
+            wrote: Arc::default(),
         };
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
@@ -1521,8 +1528,8 @@ impl Library {
     /// Runs the journal steps of `c` from its state. Returns whether it converted; when
     /// the source changed meanwhile, what was done is undone. `resumed`: after a restart,
     /// a source missing after the move was removed by us, and a target in the new form
-    /// beside a replaced source may be the late write of an earlier attempt. Source and
-    /// target share a folder, which lies in one of `folders`.
+    /// may be the late write of an earlier attempt. Source and target share a folder, which
+    /// lies in one of `folders`.
     async fn steps(
         &self,
         mut c: Conversion,
@@ -1539,7 +1546,7 @@ impl Library {
             // The pointers and folders the write takes; `to` and `folders` stay for undoing.
             let written = {
                 let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
-                let (item, folders) = (c.item, folders.to_vec());
+                let (item, folders, wrote) = (c.item, folders.to_vec(), Arc::clone(&self.wrote));
                 let folder = folder_of(&folders, &s);
                 self.gates
                     .run(&folder, move |_| {
@@ -1566,6 +1573,10 @@ impl Library {
                             }
                         }
                         put(&root, &t, &to, owner)?;
+                        wrote
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(t);
                         Ok(Write::Done)
                     })
                     .await
@@ -1574,16 +1585,17 @@ impl Library {
                 Ok(Write::Done) => {}
                 Ok(conflict) => {
                     // The source was replaced after an earlier attempt, whose write may
-                    // have landed after it gave up: that target is taken back too. A
-                    // source that is gone may have been moved to the target by an Arr
-                    // or a user while we were down. Who wrote the target is unknown
-                    // then, and it may be the only pointer left, so it stays.
-                    if resumed && matches!(conflict, Write::SourceChanged) {
+                    // have landed after it gave up: that target is taken back too, when
+                    // this process wrote it. A source that is gone may have been moved to
+                    // the target by an Arr or a user while we were down, so its target
+                    // stays.
+                    if matches!(conflict, Write::SourceChanged) {
                         self.take_back(&c, &to, folders).await?;
                     }
                     self.writing(db.forget_conversion(&c.source))
                         .await
                         .map_err(|e| Fault::Wait(e.to_string()))?;
+                    self.forget_wrote(&target);
                     return match conflict {
                         Write::Taken(reason) => Err(Fault::File(reason)),
                         _ => Ok(false),
@@ -1651,12 +1663,13 @@ impl Library {
                     .await
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             }
+            self.forget_wrote(&target);
         }
         Ok(true)
     }
 
-    /// Removes the target if it still holds what we wrote and gives the owners their
-    /// source path back. When the target cannot be reached, the journal and owners stay
+    /// Removes the target if this process wrote it and it still holds what we wrote, and
+    /// gives the owners their source path back. When the target cannot be reached, the journal and owners stay
     /// for a later run.
     async fn undo(
         &self,
@@ -1674,28 +1687,46 @@ impl Library {
         }
         self.writing(db.forget_conversion(&c.source))
             .await
-            .map_err(|e| Fault::Wait(e.to_string()))
+            .map_err(|e| Fault::Wait(e.to_string()))?;
+        self.forget_wrote(Path::new(&c.target));
+        Ok(())
     }
 
-    /// Removes the target of `c` if it holds `to`, the pointer the conversion writes.
+    /// Removes the target of `c` if this process wrote it and it still holds `to`, the
+    /// pointer the conversion writes. Any other target stays: who wrote it is unknown, and
+    /// it may be the only pointer left.
     async fn take_back(
         &self,
         c: &Conversion,
         to: &Pointer,
         folders: &[PathBuf],
     ) -> Result<(), Fault> {
-        let (t, to, folders) = (PathBuf::from(&c.target), to.clone(), folders.to_vec());
-        let folder = folder_of(&folders, &t);
+        let t = PathBuf::from(&c.target);
+        if !self.wrote().contains(&t) {
+            return Ok(());
+        }
+        let (at, to, folders) = (t.clone(), to.clone(), folders.to_vec());
+        let folder = folder_of(&folders, &at);
         self.gates
             .run(&folder, move |_| {
-                let root = Root::below(&folders, &t)?;
-                if holds(&root, &t, &to)? == Some(true) {
-                    root.remove(&t, usize::MAX)?;
+                let root = Root::below(&folders, &at)?;
+                if holds(&root, &at, &to)? == Some(true) {
+                    root.remove(&at, usize::MAX)?;
                 }
                 Ok(())
             })
             .await?;
+        self.forget_wrote(&t);
         Ok(())
+    }
+
+    fn wrote(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        self.wrote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The journal row of a target is done with; it is no longer one to take back.
+    fn forget_wrote(&self, target: &Path) {
+        self.wrote().remove(target);
     }
 
     /// Asks each Arr to rescan what was converted, then gives its re-imported files the
