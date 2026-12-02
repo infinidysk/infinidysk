@@ -1147,7 +1147,7 @@ impl Library {
         if let Some(reason) = waiting {
             return Err(Stop::Wait(reason));
         }
-        if run.is_some() {
+        if let Some(run) = run {
             self.writing(self.forget(RUN_KEY)).await;
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             if let Some(reason) = unread_reason {
@@ -1167,6 +1167,15 @@ impl Library {
                         files = kept.files,
                         %reason,
                         "could not convert some library STRMs, so replaced keys stay accepted"
+                    );
+                }
+            } else if !run.excluded.is_empty() {
+                // So may a STRM in a folder the run left out, until a run includes it.
+                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                    warn!(
+                        folders = run.excluded.len(),
+                        reason = "library folders were left out of the conversion",
+                        "replaced keys stay accepted until a conversion includes every folder"
                     );
                 }
             } else if keys.iter().any(|k| k.rewritten_ms.is_none()) {

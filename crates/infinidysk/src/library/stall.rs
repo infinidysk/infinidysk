@@ -886,13 +886,9 @@ async fn a_run_with_an_unread_file_does_not_start_a_key_retirement() {
     assert!(keys[0].rewritten_ms.is_some());
 }
 
-/// A run that read a STRM signed with a replaced key but could not convert it (a folder
-/// it cannot write to) leaves the key's retirement unstarted: the STRM still uses it.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_run_with_a_strm_it_could_not_convert_does_not_start_a_key_retirement() {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    let f = Fixture::new().await;
+/// A STRM in the TV folder for an item, signed with the replaced key `old`, and the
+/// STRM's text.
+async fn seed_old_strm(f: &Fixture) -> (PathBuf, String) {
     let id = ItemId::new();
     let item = infinidysk_db::Item {
         id,
@@ -924,6 +920,43 @@ async fn a_run_with_a_strm_it_could_not_convert_does_not_start_a_key_retirement(
         rewritten_ms: None,
     }];
     f.library.store(KEYS_KEY, &replaced).await;
+    (strm, old)
+}
+
+/// A run that left a folder out (the preview found it unusable) leaves a replaced key's
+/// retirement unstarted: STRMs in that folder may still use it. A later run that
+/// includes the folder converts them and starts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn key_retirement_waits_for_an_excluded_folder() {
+    let f = Fixture::new().await;
+    let (strm, old) = seed_old_strm(&f).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library
+        .start(Run {
+            excluded: vec![f.tv.display().to_string()],
+            ..Run::default()
+        })
+        .await;
+    f.library.convert(&cancel).await;
+    assert_eq!(std::fs::read_to_string(&strm).unwrap(), old);
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+
+    f.library.start(Run::default()).await;
+    f.library.convert(&cancel).await;
+    assert!(f.tv.join("a.mkv").is_symlink());
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert!(keys[0].rewritten_ms.is_some());
+}
+
+/// A run that read a STRM signed with a replaced key but could not convert it (a folder
+/// it cannot write to) leaves the key's retirement unstarted: the STRM still uses it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_a_strm_it_could_not_convert_does_not_start_a_key_retirement() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    let (strm, old) = seed_old_strm(&f).await;
     std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o555)).unwrap();
     let probe = f.tv.join(".probe");
     if std::fs::write(&probe, "").is_ok() {
