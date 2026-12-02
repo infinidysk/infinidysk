@@ -532,6 +532,10 @@ pub struct Library {
     // ponytail: kept in memory, so after a restart no target is taken back and a stray
     // pointer can stay beside a replaced source; a journal column would carry it across.
     wrote: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Held while the saved run is written. `start` and `cancel` save under it and then
+    /// cancel the pass in flight, so a finishing pass that finds its pass not cancelled
+    /// under it clears only the run it ran.
+    saving: tokio::sync::Mutex<()>,
 }
 
 impl Library {
@@ -546,6 +550,7 @@ impl Library {
             wake: Notify::new(),
             gates: Gates::new(gate::STALL),
             wrote: Arc::default(),
+            saving: tokio::sync::Mutex::new(()),
         };
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
@@ -916,6 +921,7 @@ impl Library {
     }
 
     async fn start(&self, run: Run) {
+        let _saving = self.saving.lock().await;
         self.store(RUN_KEY, &run).await;
         {
             let mut job = self.lock();
@@ -929,6 +935,7 @@ impl Library {
     }
 
     async fn cancel(&self) -> bool {
+        let _saving = self.saving.lock().await;
         let Some(mut run) = self.stored::<Run>(RUN_KEY).await else {
             return false;
         };
@@ -1148,7 +1155,18 @@ impl Library {
             return Err(Stop::Wait(reason));
         }
         if let Some(run) = run {
-            self.writing(self.forget(RUN_KEY)).await;
+            {
+                // The write permit first: `start` and `cancel` save without one, so they
+                // never wait behind a write pause.
+                let _writing = self.parts.db.write_permit().await;
+                let _saving = self.saving.lock().await;
+                // A run saved after this pass started cancelled it; that run stays for
+                // the next pass, which converts again.
+                if cancel.is_cancelled() {
+                    return Err(Stop::Cancelled);
+                }
+                self.forget(RUN_KEY).await;
+            }
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             if let Some(reason) = unread_reason {
                 // A STRM that could not be read may still be signed with a replaced key,

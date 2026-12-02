@@ -342,6 +342,48 @@ async fn a_hung_library_folder_does_not_stop_downloads_being_added() {
     );
 }
 
+/// A run started while a pass waits to clear the run it finished, past its last look at
+/// its cancellation, stays saved: the next pass converts for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_started_while_a_pass_finishes_stays_saved() {
+    let f = Fixture::new().await;
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.lock().cancel = cancel.clone();
+    // The pass reaches its last step, then waits for a write permit.
+    let paused = f.db.pause_writes().await;
+    let pass = tokio::spawn({
+        let library = Arc::clone(&f.library);
+        async move { library.convert(&cancel).await }
+    });
+    tokio::time::timeout(LIMIT, async {
+        while f.library.lock().remapped_ms == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the pass did not reach its rescan step");
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!pass.is_finished(), "the pass waits for the write permit");
+
+    f.library.start(Run::default()).await;
+    drop(paused);
+    tokio::time::timeout(LIMIT, pass)
+        .await
+        .expect("the pass did not finish")
+        .unwrap();
+    assert!(
+        f.library.stored::<Run>(super::RUN_KEY).await.is_some(),
+        "the new run stays saved"
+    );
+    assert_eq!(f.job().0, ConversionState::Running);
+
+    f.library
+        .convert(&tokio_util::sync::CancellationToken::new())
+        .await;
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+}
+
 /// One library folder hangs during a conversion run: the other is converted, the run
 /// waits instead of finishing, and finishes once the folder answers again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
