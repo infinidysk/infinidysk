@@ -1029,6 +1029,35 @@ mod tests {
         drop(held);
     }
 
+    #[tokio::test]
+    async fn a_read_waiting_for_a_slot_moves_to_the_new_route() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        // The old route's only slot stays held for the whole test.
+        let old = Downloads::new(1);
+        let held = old.acquire(false, 1).await;
+        let client = Arc::new(Client::new([provider(&server, &old)]));
+        let waiting = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(!waiting.is_finished(), "the read waits for the held slot");
+
+        client.retire([provider(&server, &Downloads::new(4))]);
+        let body = tokio::time::timeout(Duration::from_secs(2), waiting)
+            .await
+            .expect("the read leaves the old queue before its slot frees")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert!(!client.snapshot()[0].breaker.is_open());
+        drop(held);
+    }
+
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
     fn timed(
         server: &LoopbackServer,

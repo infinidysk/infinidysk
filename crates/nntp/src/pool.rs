@@ -583,10 +583,16 @@ impl Pool {
         loop {
             let admitted = tokio::time::Instant::now();
             let deadline = stream.then(|| admitted + budget);
-            let acquire = self.downloads.acquire(
-                stream,
-                self.weight(tag.probe.as_ref().map(|probe| probe.size)),
-            );
+            let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            // A route change retires this pool while the request waits for a slot in its
+            // old queue; it leaves at once so the client moves it to the new pools.
+            let acquire = async {
+                tokio::select! {
+                    biased;
+                    () = self.retired.cancelled() => None,
+                    permit = self.downloads.acquire(stream, weight) => permit,
+                }
+            };
             let download = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                     .await
