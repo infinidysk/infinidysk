@@ -132,7 +132,7 @@ pub fn action(messages: &[String]) -> Option<Action> {
 pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
     let s = Session::open(http, arr).await?;
     let mut entries = Vec::new();
-    let (mut read, mut total, mut end) = (0, None, false);
+    let (mut read, mut total, mut fresh, mut end) = (0, None, false, false);
     for page in 1..=MAX_PAGES {
         let body: Value = fetch(call(&s, Method::GET, "queue").query(&[
             ("page", page.to_string().as_str()),
@@ -147,10 +147,13 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
             .as_array()
             .ok_or(Error::Unexpected("queue without records"))?;
         // The first page's total tells early how long the queue is; a later page's
-        // replaces it, since the queue can change while it is read.
-        if let Some(t) = body["totalRecords"].as_u64() {
-            total = usize::try_from(t).ok();
-        }
+        // replaces it, since the queue can change while it is read. `fresh` keeps whether
+        // the page just read gave it.
+        let reported = body["totalRecords"]
+            .as_u64()
+            .and_then(|t| usize::try_from(t).ok());
+        fresh = reported.is_some();
+        total = reported.or(total);
         read += records.len();
         entries.extend(records.iter().filter_map(entry));
         if records.len() < PAGE {
@@ -159,11 +162,13 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
         }
     }
     // The pages read are the final evidence: a short page is the end, whatever the total.
+    // After a full last page, only that page's total can say the read reached the end; an
+    // earlier page's total is stale if the queue grew since.
     let completeness = match total {
         _ if end => Completeness::Complete,
-        Some(total) if total <= read => Completeness::Complete,
-        Some(total) => Completeness::Incomplete { total, read },
-        None => Completeness::PossiblyIncomplete { read },
+        Some(total) if total > read => Completeness::Incomplete { total, read },
+        Some(_) if fresh => Completeness::Complete,
+        _ => Completeness::PossiblyIncomplete { read },
     };
     Ok(Queue {
         entries,
