@@ -1625,6 +1625,54 @@ async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_behind_another_jobs_hung_request_is_not_stuck() {
+    let c = post("c", "Clip One.mkv", &mkv(1000, 1), 1000);
+    let d = post("d", "Clip Two.mkv", &mkv(1000, 2), 1000);
+    let server = LoopbackServer::start([c.clone(), d.clone()].concat())
+        .await
+        .unwrap();
+    server.stall_article(&c[0].message_id, 1, Duration::from_millis(1500));
+    // One download slot. The first job's hung request keeps it after that job ends.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let submission = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let first = queue
+        .enqueue(
+            &submission("one.nzb"),
+            &nzb(&[("Clip One.mkv", &c, 1000, 1000)]),
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    assert_eq!(queue.db().queue().await.unwrap()[0].stuck_count, 1);
+    assert_eq!(
+        client.free_permits(),
+        Some(0),
+        "the hung request holds the slot"
+    );
+    assert!(queue.remove_job(first).await.unwrap());
+    let second = queue
+        .enqueue(
+            &submission("two.nzb"),
+            &nzb(&[("Clip Two.mkv", &d, 1000, 1000)]),
+        )
+        .await
+        .unwrap();
+
+    // The second job waits for the slot; the first job's hang is not its stall.
+    assert!(queue.process_next().await);
+    let done = queue.db().history_entry(second).await.unwrap();
+    let done = done.expect("finished, not requeued");
+    assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn two_jobs_whose_hung_requests_share_every_slot_are_requeued() {
     // One article each, so each job's first request takes one of the two slots.
     let c = post("c", "Clip One.mkv", &mkv(1000, 1), 1000);

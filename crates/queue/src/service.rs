@@ -130,9 +130,9 @@ pub struct Queue {
     wake: Notify,
     /// Jobs importing right now, in start order.
     active: Mutex<Vec<(JobId, Running)>>,
-    /// Ended attempts whose abandoned requests still hold download slots. Nobody waits
-    /// for their answers.
-    draining: Mutex<Vec<Arc<Progress>>>,
+    /// Ended attempts, by job, whose abandoned requests still hold download slots. Nobody
+    /// waits for their answers.
+    draining: Mutex<Vec<(JobId, Arc<Progress>)>>,
     /// Serializes claiming jobs, publishing results and removing jobs, so two jobs never
     /// claim the same row or folder, a claim never sees a row whose result is being written,
     /// and a removal never falls between a claim's read and its registration.
@@ -290,8 +290,8 @@ impl Drop for Claim<'_> {
         drop(active);
         // Requests the attempt left behind still hold their download slots.
         let mut draining = self.queue.lock_draining();
-        draining.retain(|p| p.held() > 0);
-        draining.extend(ended.filter(|p| p.held() > 0));
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.extend(ended.filter(|p| p.held() > 0).map(|p| (self.id, p)));
         drop(draining);
         self.queue.db.notify(Change::Queue);
     }
@@ -466,7 +466,7 @@ impl Queue {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    fn lock_draining(&self) -> std::sync::MutexGuard<'_, Vec<Arc<Progress>>> {
+    fn lock_draining(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
         self.draining.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -947,7 +947,7 @@ impl Queue {
                 // A removal wins before the import sends its first request.
                 biased;
                 () = removed.cancelled() => return Ok(Outcome::Removed),
-                () = self.stalled(progress) => return Ok(Outcome::Stuck),
+                () = self.stalled(job.id, progress) => return Ok(Outcome::Stuck),
                 imported = import::import(
                     &self.client,
                     &parsed,
@@ -1063,10 +1063,10 @@ impl Queue {
 
     /// Returns once `progress` stood still for the stall timeout. Time with a download slot
     /// free counts. Time with every slot taken counts only while hung requests hold every
-    /// slot: either requests of ended attempts alone, or those together with imports that
-    /// answered nothing, this one among them. Waiting behind playback, health checks or an
-    /// import that still gets answers is not a stall.
-    async fn stalled(&self, progress: &Progress) {
+    /// slot and some of them are job `id`'s own, from this attempt or an earlier one.
+    /// Waiting behind playback, health checks, another job's hung requests or an import
+    /// that still gets answers is not a stall.
+    async fn stalled(&self, id: JobId, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
         let mut seen = self.answers();
@@ -1079,7 +1079,7 @@ impl Queue {
                 last = now;
                 idle = Duration::ZERO;
             } else if self.client.free_permits() != Some(0)
-                || self.held_up(progress, &before, &seen)
+                || self.held_up(id, progress, &before, &seen)
             {
                 idle += tick;
                 if idle >= self.stall {
@@ -1089,12 +1089,14 @@ impl Queue {
         }
     }
 
-    /// Whether hung requests hold every download slot while `progress` waits. Requests of
-    /// ended attempts count for every import. Imports that got no answer since `before`
-    /// count only while `progress` holds a slot itself, so a job that only waits behind
-    /// another import never counts that import's hang as its own.
+    /// Whether hung requests hold every download slot while job `id` waits: requests of
+    /// ended attempts, and of imports that got no answer since `before`. It counts only
+    /// while some are the job's own (`progress` holds a slot, or an earlier attempt of the
+    /// job left requests behind), so a job that only waits behind another job's hang never
+    /// counts that hang as its own.
     fn held_up(
         &self,
+        id: JobId,
         progress: &Progress,
         before: &[(Arc<Progress>, u64)],
         now: &[(Arc<Progress>, u64)],
@@ -1102,15 +1104,19 @@ impl Queue {
         let Some(total) = self.client.total_permits() else {
             return false;
         };
-        let abandoned = self.abandoned();
-        abandoned >= total || (progress.held() > 0 && abandoned + held_still(before, now) >= total)
+        let (abandoned, own) = self.abandoned(id);
+        (progress.held() > 0 || own > 0) && abandoned + held_still(before, now) >= total
     }
 
-    /// Download slots held by the requests ended attempts left behind.
-    fn abandoned(&self) -> usize {
+    /// Download slots held by the requests ended attempts left behind: by every job, and
+    /// by job `id`'s earlier attempts.
+    fn abandoned(&self, id: JobId) -> (usize, usize) {
         let mut draining = self.lock_draining();
-        draining.retain(|p| p.held() > 0);
-        draining.iter().map(|p| p.held()).sum()
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.iter().fold((0, 0), |(all, own), (job, p)| {
+            let held = p.held();
+            (all + held, if *job == id { own + held } else { own })
+        })
     }
 
     /// Each importing job's progress with its answers so far.
