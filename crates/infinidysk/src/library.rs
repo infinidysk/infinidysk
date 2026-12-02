@@ -180,6 +180,8 @@ struct Known {
     /// Folders a walk does not enter: the mount and the completed STRM directory, which
     /// may sit inside a library folder.
     skip: Vec<PathBuf>,
+    /// A walk fails on a link or STRM file it cannot read instead of skipping it.
+    strict: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -635,12 +637,21 @@ impl Library {
                 .collect(),
             legacy: self.legacy_accepted(),
             skip,
+            strict: false,
         }
     }
 
     /// Our pointers in the library folders, in path order; any unreadable folder fails.
-    pub(crate) async fn pointers(&self, settings: &Settings) -> Result<Vec<Found>, String> {
-        let known = self.known(settings).await;
+    /// With `strict`, so does any link or STRM file that cannot be read.
+    pub(crate) async fn pointers(
+        &self,
+        settings: &Settings,
+        strict: bool,
+    ) -> Result<Vec<Found>, String> {
+        let known = Known {
+            strict,
+            ..self.known(settings).await
+        };
         let mut all = Vec::new();
         for dir in &settings.imports.library_dirs {
             let found = walk_root(&dir.path, &known)
@@ -2238,37 +2249,60 @@ pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
 /// One of our pointers at `path`, if it is one. With [`Known::any`], any link into a
 /// `.ids` folder and any STRM naming an item count.
 fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> Option<Found> {
-    let name = path.file_name()?.to_string_lossy();
+    read_pointer(path, meta, known).ok().flatten()
+}
+
+/// Like [`classify`], but a link or STRM file that cannot be read is an error, not
+/// "not ours". A STRM file that is not UTF-8 is not ours.
+fn read_pointer(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Option<Found>> {
+    let Some(name) = path.file_name() else {
+        return Ok(None);
+    };
+    let name = name.to_string_lossy();
     if name.starts_with('.') && name.ends_with(".partial") {
-        return None;
+        return Ok(None);
     }
     if meta.file_type().is_symlink() {
-        let text = fs::read_link(path).ok()?.to_string_lossy().into_owned();
-        let resolved = normalize(&path.parent()?.join(&text));
-        let item = if known.mount_dirs.is_empty() {
-            let s = resolved.to_string_lossy();
-            let (_, ids) = s.rsplit_once("/.ids/")?;
-            ItemId::from_ids_path(&format!(".ids/{ids}"))?
-        } else {
-            known.mount_dirs.iter().find_map(|m| {
-                let rest = resolved.strip_prefix(m).ok()?;
-                ItemId::from_ids_path(rest.to_str()?)
-            })?
-        };
-        return Some(Found {
+        let text = fs::read_link(path)?.to_string_lossy().into_owned();
+        return Ok(link_item(path, &text, known).map(|item| Found {
             path: path.to_path_buf(),
             item,
             pointer: Pointer::Link(text),
             legacy: false,
-        });
+        }));
     }
     let is_strm = name
         .rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case("strm"));
     if !meta.is_file() || !is_strm || meta.len() > MAX_STRM_BYTES {
-        return None;
+        return Ok(None);
     }
-    let text = fs::read_to_string(path).ok()?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    Ok(strm_found(path, text, known))
+}
+
+/// The item a symlink at `path` with target `text` names, if it points into the mount.
+fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
+    let resolved = normalize(&path.parent()?.join(text));
+    if known.mount_dirs.is_empty() {
+        let s = resolved.to_string_lossy();
+        let (_, ids) = s.rsplit_once("/.ids/")?;
+        ItemId::from_ids_path(&format!(".ids/{ids}"))
+    } else {
+        known.mount_dirs.iter().find_map(|m| {
+            let rest = resolved.strip_prefix(m).ok()?;
+            ItemId::from_ids_path(rest.to_str()?)
+        })
+    }
+}
+
+/// The pointer a STRM file at `path` holding `text` is, if it names an item with a key
+/// `known` accepts.
+fn strm_found(path: &Path, text: String, known: &Known) -> Option<Found> {
     let (item, ids, got) = parse_strm(&text)?;
     let any = known.keys.is_empty() && known.mount_dirs.is_empty();
     let current = || {
@@ -2406,8 +2440,13 @@ fn walk(dir: &Path, known: &Known, found: &mut Vec<Found>) -> io::Result<()> {
             if !known.skip.contains(&path) {
                 walk(&path, known, found)?;
             }
-        } else if let Some(f) = classify(&path, &meta, known) {
-            found.push(f);
+        } else if known.strict {
+            let read = read_pointer(&path, &meta, known).map_err(|e| {
+                io::Error::new(e.kind(), format!("could not read {}: {e}", path.display()))
+            })?;
+            found.extend(read);
+        } else {
+            found.extend(classify(&path, &meta, known));
         }
     }
     Ok(())
@@ -2695,6 +2734,7 @@ mod tests {
             keys: vec!["key".to_owned()],
             legacy: true,
             skip: Vec::new(),
+            strict: false,
         };
         let ids = item.ids_path();
         let link = |name: &str, text: &str| {
@@ -2795,6 +2835,34 @@ mod tests {
         walk(&library, &known, &mut found).unwrap();
         let paths: Vec<_> = found.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, [library.join("a.mkv")]);
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn strict_walks_fail_on_a_strm_file_they_cannot_read() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let library = temp();
+        // Not UTF-8, so not a STRM file we wrote: skipped either way.
+        fs::write(library.join("a.strm"), b"\xff\xfe").unwrap();
+        let strict = Known {
+            strict: true,
+            ..Known::default()
+        };
+        let mut found = Vec::new();
+        walk(&library, &strict, &mut found).unwrap();
+        assert!(found.is_empty());
+
+        let locked = library.join("b.strm");
+        fs::write(&locked, "x").unwrap();
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads it anyway.
+        if fs::read(&locked).is_err() {
+            walk(&library, &Known::default(), &mut found).unwrap();
+            assert!(found.is_empty(), "a lenient walk skips it");
+            let error = walk(&library, &strict, &mut found).unwrap_err();
+            assert!(error.to_string().contains("b.strm"), "{error}");
+        }
         fs::remove_dir_all(library).unwrap();
     }
 

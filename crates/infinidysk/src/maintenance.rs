@@ -286,6 +286,10 @@ pub struct MaintenanceFile {
     /// The download's item; for dead links, the missing item the link names.
     id: Uuid,
     path: String,
+    /// `path` as the filesystem has it; `path` may have replaced bytes that are not
+    /// UTF-8. Review runs match on this.
+    #[serde(skip)]
+    exact: PathBuf,
     size_bytes: u64,
     /// Unix milliseconds.
     created_ms: i64,
@@ -324,7 +328,7 @@ struct Order {
     trigger: RunTrigger,
     /// Review runs remove only these `(item, path)` pairs, so a file or link the report
     /// did not list stays, even when it shares an item with one it did.
-    only: Option<HashSet<(ItemId, String)>>,
+    only: Option<HashSet<(ItemId, PathBuf)>>,
 }
 
 pub enum Stop {
@@ -673,10 +677,11 @@ impl Maintenance {
             .filter(|f| {
                 run.only
                     .as_ref()
-                    .is_none_or(|only| only.contains(&(f.id, f.path.clone())))
+                    .is_none_or(|only| only.contains(&(f.id, PathBuf::from(&f.path))))
             })
             .map(|f| MaintenanceFile {
                 id: f.id.0,
+                exact: PathBuf::from(&f.path),
                 path: f.path,
                 size_bytes: f.size.unwrap_or(0),
                 created_ms: f.created_at,
@@ -772,7 +777,9 @@ impl Maintenance {
         let links = self
             .parts
             .library
-            .pointers(&settings)
+            // A pointer skipped while dead links wait for review could end the review
+            // and come back unreviewed once it reads again.
+            .pointers(&settings, review)
             .await
             .map_err(Stop::Reason)?;
         report.checked = links.len() as u64;
@@ -786,7 +793,7 @@ impl Maintenance {
             .partition(|l| {
                 run.only
                     .as_ref()
-                    .is_none_or(|only| only.contains(&(l.item, l.path.display().to_string())))
+                    .is_none_or(|only| only.contains(&(l.item, l.path.clone())))
             });
         // A confirmed run ends the review only when no dead link it did not list is left;
         // otherwise a later run would remove links no one reviewed.
@@ -822,6 +829,7 @@ impl Maintenance {
             .map(|l| MaintenanceFile {
                 id: l.item.0,
                 path: l.path.display().to_string(),
+                exact: l.path.clone(),
                 size_bytes: 0,
                 created_ms: 0,
                 removed: false,
@@ -1604,7 +1612,7 @@ pub async fn post_confirm(
     let only = report
         .files
         .iter()
-        .map(|f| (ItemId(f.id), f.path.clone()))
+        .map(|f| (ItemId(f.id), f.exact.clone()))
         .collect();
     admin.maintenance.start(Order {
         job,

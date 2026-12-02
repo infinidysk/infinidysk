@@ -7,6 +7,8 @@
 
 use std::fs;
 use std::net::SocketAddr;
+use std::os::unix::ffi::OsStrExt as _;
+use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -636,6 +638,23 @@ async fn dead_links_wait_for_review(root: &Path) {
     fs::remove_dir(&lib).unwrap();
     fs::rename(&away, &lib).unwrap();
 
+    // A STRM file that cannot be read may be a dead link no one reviewed: the run stops
+    // instead of skipping it, so the review stays.
+    let locked = show.join("locked.strm");
+    fs::write(&locked, "x").unwrap();
+    fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root reads it anyway.
+    if fs::read(&locked).is_err() {
+        let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+        assert_eq!(report["outcome"], "stopped", "{report}");
+        assert!(
+            report["reason"].as_str().unwrap().contains("locked.strm"),
+            "{report}"
+        );
+        assert!(review().await, "an unreadable STRM file keeps the review");
+    }
+    fs::remove_file(&locked).unwrap();
+
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "held", "{report}");
     assert_eq!(report["unlinked"], 2, "{report}");
@@ -653,6 +672,29 @@ async fn dead_links_wait_for_review(root: &Path) {
     assert_eq!(report["removed"], 1, "{report}");
     assert!(!present("gone.mkv"));
     assert!(names.iter().all(|n| present(n)));
+
+    // Two names that differ only in bytes that are not UTF-8 show as the same text, yet
+    // confirming removes only the one the report listed. Linux allows such names; macOS
+    // does not, so the check runs only where they can be made.
+    let odd = |byte: u8| {
+        show.join(std::ffi::OsStr::from_bytes(&[
+            b'o', byte, b'.', b'm', b'k', b'v',
+        ]))
+    };
+    let twin = ItemId::new();
+    if std::os::unix::fs::symlink(pointer(twin), odd(0xff)).is_ok() {
+        let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": true })).await;
+        assert_eq!(report["unlinked"], 1, "{report}");
+        std::os::unix::fs::symlink(pointer(twin), odd(0xfe)).unwrap();
+        let confirm = json!({ "at_ms": report["at_ms"] });
+        let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
+        assert_eq!(report["removed"], 1, "{report}");
+        assert!(fs::symlink_metadata(odd(0xff)).is_err());
+        assert!(
+            fs::symlink_metadata(odd(0xfe)).is_ok(),
+            "a confirmed run removed a link whose name only looks the same"
+        );
+    }
 
     db.close().await;
     cancel.cancel();
