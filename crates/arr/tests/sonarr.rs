@@ -341,6 +341,14 @@ async fn a_queue_past_the_request_budget_says_it_was_read_in_part() {
         Completeness::PossiblyIncomplete { read: 10_000 },
         "the queue grew past a total only the first page gave"
     );
+    assert_eq!(
+        read(10_000, |_, page| (page == 1).then_some(10_500))
+            .await
+            .0
+            .completeness,
+        Completeness::PossiblyIncomplete { read: 10_000 },
+        "the queue shrank below a total only the first page gave"
+    );
     let (shrunk, pages) = read(9_950, |_, page| (page == 1).then_some(10_500)).await;
     assert_eq!(
         shrunk.completeness,
