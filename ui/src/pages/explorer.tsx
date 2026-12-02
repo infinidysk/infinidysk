@@ -642,6 +642,11 @@ function Details({
     },
     onError: (e) => toast.error(e.message),
   });
+  // The item is gone, for example removed with its folder while these details were still loading.
+  const gone = details.error instanceof HttpError && details.error.status === 404;
+  useEffect(() => {
+    if (gone) onClose();
+  }, [gone, onClose]);
   const card = useRef<HTMLDivElement>(null);
   useEffect(() => {
     card.current?.scrollIntoView({
@@ -655,7 +660,12 @@ function Details({
       {details.isPending ? (
         <Loading />
       ) : details.isError ? (
-        <Failure error={details.error} />
+        <div className="flex items-start gap-3">
+          <Failure error={details.error} className="min-w-0 flex-1" />
+          <IconButton label="Close details" onClick={onClose}>
+            <X />
+          </IconButton>
+        </div>
       ) : (
         (() => {
           const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
@@ -885,7 +895,8 @@ export function Explorer() {
     setOffset(0);
   };
   // A removal can take the open details item with it; close them when they show a removed item, or when their path is
-  // at or under the removed path. Details still loading have no cached path, so the ID check catches those.
+  // at or under the removed path. Details still loading have no cached path; the refetch below gets a 404 for those,
+  // and Details closes itself.
   const removed = (ids: string[], path: string) => {
     // Read the current selection, not the one from the render where the removal started.
     setSelected((current) => {
