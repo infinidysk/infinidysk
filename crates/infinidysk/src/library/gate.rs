@@ -111,7 +111,15 @@ impl Gates {
                         return Err(stalled());
                     }
                     let now = gate.progress.load(Ordering::SeqCst);
-                    if now == seen {
+                    let current = gate.current();
+                    // A call that took the gate during the window has not had a whole
+                    // window of its own yet.
+                    let same = match (&ahead, &current) {
+                        (Some(ahead), Some(current)) => Arc::ptr_eq(ahead, current),
+                        (None, None) => true,
+                        _ => false,
+                    };
+                    if now == seen && same {
                         // The call ahead stopped moving; if its own caller is gone, no one
                         // else marks the folder stalled for the callers after this one.
                         if let Some(ahead) = ahead.take() && gate.give_up_on(&ahead) {
@@ -120,7 +128,7 @@ impl Gates {
                         return Err(stalled());
                     }
                     seen = now;
-                    ahead = gate.current();
+                    ahead = current;
                 }
             }
         };
@@ -369,6 +377,57 @@ mod tests {
         assert!(matches!(second, Err(Gated::Stalled(_))), "{second:?}");
         assert!(matches!(first.await.unwrap(), Err(Gated::Stalled(_))));
         drop(release);
+    }
+
+    /// The call ahead returns within the window and the next queued call takes the gate
+    /// without moving the progress count: the waiter behind it watches the new call for a
+    /// whole window before it gives up.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_waiter_watches_a_call_that_took_the_gate_for_a_whole_window() {
+        const STALL: Duration = Duration::from_secs(1);
+        let gates = Arc::new(Gates::new(STALL));
+        let started = Instant::now();
+        let (release_first, first_work) = hang();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move {
+                gates
+                    .run(Path::new("/lib"), move |progress| {
+                        let _ = started_tx.send(());
+                        first_work(progress)
+                    })
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+        let (release_second, second_work) = hang();
+        let second = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move { gates.run(Path::new("/lib"), second_work).await }
+        });
+        // The gate's lock is fair: the second caller queues before the third.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let third = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move { gates.run(Path::new("/lib"), |_| Ok("third")).await }
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // The first call returns halfway through the third caller's window; the second
+        // call takes the gate and is still running when that window ends.
+        tokio::time::sleep_until((started + STALL / 2).into()).await;
+        drop(release_first);
+        tokio::time::sleep_until((started + STALL * 5 / 4).into()).await;
+        assert!(
+            !third.is_finished(),
+            "the third caller gave up on a call that had the gate for less than a window"
+        );
+        drop(release_second);
+
+        assert_eq!(first.await.unwrap(), Ok(()));
+        assert_eq!(second.await.unwrap(), Ok(()));
+        assert_eq!(third.await.unwrap(), Ok("third"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
