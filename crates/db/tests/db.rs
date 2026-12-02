@@ -1,6 +1,6 @@
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
-    ArrOwner, Db, Defect, Error, FileQuery, FileSort, FirstCheck, Handoff, HealthCheck,
+    ArrOwner, Db, Defect, Error, FileQuery, FileSort, Finish, FirstCheck, Handoff, HealthCheck,
     HealthFilter, HealthResult, HealthState, HealthStatus, HistoryEntry, HistoryQuery, Item,
     JobStatus, ListingChange, MediaProbe, OwnedFile, ProbeAttempt, ProbeOutcome, QueueEntry,
     Recheck, Repair, SubtreeStats,
@@ -572,6 +572,7 @@ async fn exercise(db: &Db) {
     replacement_cap(db, arr).await;
     replacement_charges(db).await;
     repair_requests(db).await;
+    takeovers_and_late_records(db).await;
     assert_eq!(db.queue().await.expect("query"), []);
     assert_eq!(
         db.history_entry(job.id).await.expect("query"),
@@ -1058,11 +1059,11 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS};
     const W: i64 = REPLACEMENT_WINDOW_MS;
     let begin = |item: ItemId, ids: &'static [i64], at: i64| {
-        db.begin_replacement(item, "/content/x.mkv", arr, "episode", ids, at)
+        db.begin_replacement(item, "/content/x.mkv", arr, "episode", ids, false, at)
     };
     let allowed = |admission| match admission {
         Admission::Allowed { attempt, .. } => attempt,
-        Admission::Capped { .. } => panic!("capped"),
+        other => panic!("{other:?}"),
     };
     let first_file = ItemId::new();
     let first = allowed(begin(first_file, &[1, 2], 10).await.expect("begin"));
@@ -1085,8 +1086,6 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         Admission::Capped { until: 10 + W },
         "episode 1 had 3 attempts; the oldest leaves the window first"
     );
-    let dropped = allowed(begin(ItemId::new(), &[3], 40).await.expect("begin"));
-    db.discard_replacement(dropped).await.expect("discard");
     allowed(
         db.begin_replacement(
             ItemId::new(),
@@ -1094,6 +1093,7 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
             uuid::Uuid::now_v7(),
             "episode",
             &[1],
+            false,
             40,
         )
         .await
@@ -1109,9 +1109,17 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     ));
     assert!(
         matches!(
-            db.begin_replacement(resumed, "/p", uuid::Uuid::now_v7(), "episode", &[3], 43)
-                .await
-                .expect("begin"),
+            db.begin_replacement(
+                resumed,
+                "/p",
+                uuid::Uuid::now_v7(),
+                "episode",
+                &[3],
+                false,
+                43
+            )
+            .await
+            .expect("begin"),
             Admission::Allowed { new: true, .. }
         ),
         "another Arr starts its own attempt"
@@ -1159,17 +1167,6 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     else {
         panic!("the grant is used");
     };
-    // A grant given back is unused again and charges nothing.
-    db.release_grant(grant, 23 + W).await.expect("release");
-    assert!(
-        !db.grant_replacement(granted, "/g", 23 + W)
-            .await
-            .expect("grant")
-    );
-    assert!(matches!(
-        begin(granted, &[1], 23 + W).await.expect("begin"),
-        Admission::Allowed { attempt, granted: true, .. } if attempt == grant
-    ));
     db.requested_replacement(grant, 23 + W)
         .await
         .expect("update");
@@ -1182,7 +1179,7 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     // pack of episodes 1 and 3 waits for a file that covers both.
     let pack = ItemId::new();
     let pack_attempt = allowed(
-        db.begin_replacement(pack, "/pack", arr, "episode", &[3, 4], 24 + W)
+        db.begin_replacement(pack, "/pack", arr, "episode", &[3, 4], false, 24 + W)
             .await
             .expect("begin"),
     );
@@ -1219,14 +1216,13 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         new: true,
         ..
     } = db
-        .begin_replacement(pack, "/pack", arr, "episode", &[3, 4, 5], 26 + W)
+        .begin_replacement(pack, "/pack", arr, "episode", &[3, 4, 5], false, 26 + W)
         .await
         .expect("begin")
     else {
         panic!("a linked attempt is not used again");
     };
     assert_ne!(after_link, pack_attempt);
-    db.discard_replacement(after_link).await.expect("discard");
 
     // An import delivered again later links only attempts that started before its file
     // was created; a newer attempt waits for its own successor.
@@ -1296,7 +1292,7 @@ async fn requested_file(db: &Db, name: &str, arr: uuid::Uuid, at: i64) -> Item {
     for n in 0..REPLACEMENT_LIMIT {
         let item = if n == 0 { file.id } else { ItemId::new() };
         let admission = db
-            .begin_replacement(item, "/q", arr, "episode", &[31], at)
+            .begin_replacement(item, "/q", arr, "episode", &[31], false, at)
             .await
             .expect("begin");
         let Admission::Allowed { attempt, .. } = admission else {
@@ -1337,8 +1333,11 @@ async fn repair_requests(db: &Db) {
             &healthy,
             Recheck::None,
             Recheck::None,
-            Some(&row("stale")),
-            true,
+            Finish {
+                check: Some(&row("stale")),
+                ends_repair: true,
+                verdict: None,
+            },
         )
         .await
         .expect("finish");
@@ -1363,8 +1362,11 @@ async fn repair_requests(db: &Db) {
             &given_up,
             Recheck::None,
             Recheck::None,
-            Some(&row("ended")),
-            true,
+            Finish {
+                check: Some(&row("ended")),
+                ends_repair: true,
+                verdict: None,
+            },
         )
         .await
         .expect("finish")
@@ -1374,12 +1376,239 @@ async fn repair_requests(db: &Db) {
     assert_eq!(db.item_checks(file.id, 5).await.expect("query").len(), 1);
     assert!(
         matches!(
-            db.begin_replacement(file.id, "/q", arr, "episode", &[31], at + 1)
+            db.begin_replacement(file.id, "/q", arr, "episode", &[31], false, at + 1)
                 .await
                 .expect("begin"),
             Admission::Capped { .. }
         ),
         "no grant is left, the attempt is closed, and its charge counts"
+    );
+    db.delete_item(file.id).await.expect("delete");
+}
+
+/// A request the Arr accepts closes the attempts it replaced; an import recorded before
+/// the wait it ends still links it; a file reports to a predecessor once per successor; a
+/// search limit stops an admission before it charges anything; and a check's verdict is
+/// kept with its result.
+async fn takeovers_and_late_records(db: &Db) {
+    use infinidysk_db::replacements::{Admission, REPLACEMENT_LIMIT};
+    let arr = uuid::Uuid::now_v7();
+    let at = 2_000;
+    let begin = |item: ItemId, ids: &'static [i64], search: bool, at: i64| {
+        db.begin_replacement(item, "/t", arr, "episode", ids, search, at)
+    };
+
+    // The user's grant took over from an unfinished attempt; the request it paid for
+    // closes that attempt too, so a later automatic repair cannot continue its charge.
+    let file = requested_file(db, "takeover.mkv", arr, at).await;
+    assert!(
+        db.grant_replacement(file.id, &file.path, at)
+            .await
+            .expect("grant")
+    );
+    let Admission::Allowed {
+        attempt: taken,
+        granted: true,
+        ..
+    } = begin(file.id, &[31], false, at + 1).await.expect("begin")
+    else {
+        panic!("the grant pays");
+    };
+    let (_, status) = db.health(file.id).await.expect("query").expect("file");
+    let hidden = HealthStatus {
+        state: HealthState::Hidden,
+        ..status
+    };
+    db.set_health_replaced(file.id, &hidden, Recheck::None, taken, at + 1)
+        .await
+        .expect("hide");
+    assert_eq!(
+        db.hiding_replacement(file.id, arr, at + 1)
+            .await
+            .expect("query"),
+        Some(taken)
+    );
+    assert!(
+        matches!(
+            begin(file.id, &[31], false, at + 2).await.expect("begin"),
+            Admission::Capped { .. }
+        ),
+        "the attempt the request replaced is closed, and its charge counts"
+    );
+    db.delete_item(file.id).await.expect("delete");
+
+    // The import of the download the Arr queued arrives before the wait is recorded.
+    let early = ItemId::new();
+    let link = |ids: &'static [i64], successor, imported_at, download| {
+        db.link_replacement(arr, "episode", ids, successor, imported_at, download)
+    };
+    assert_eq!(
+        link(&[32], early, at + 10, "Download-1")
+            .await
+            .expect("link"),
+        []
+    );
+    let waiting = db
+        .track_replacement(
+            ItemId::new(),
+            "/w",
+            arr,
+            "episode",
+            &[32],
+            Some("download-1"),
+            at + 11,
+        )
+        .await
+        .expect("track");
+    assert_eq!(
+        db.replacement_successor(waiting).await.expect("query"),
+        Some(early)
+    );
+    // With several downloads queued, a file created after the wait started.
+    let later = ItemId::new();
+    link(&[33], later, at + 13, "d").await.expect("link");
+    let timed = db
+        .track_replacement(ItemId::new(), "/t", arr, "episode", &[33], None, at + 12)
+        .await
+        .expect("track");
+    assert_eq!(
+        db.replacement_successor(timed).await.expect("query"),
+        Some(later)
+    );
+    // An unfinished attempt resumed to wait for a download already imported.
+    let resumed = ItemId::new();
+    let unfinished = begin(resumed, &[34], false, at + 14).await.expect("begin");
+    let imported = ItemId::new();
+    assert_eq!(
+        link(&[34], imported, at + 13, "dl-2").await.expect("link"),
+        []
+    );
+    let resumed = db
+        .resume_replacement(resumed, arr, "episode", &[34], Some("DL-2"), at + 15)
+        .await
+        .expect("resume");
+    assert!(matches!(unfinished, Admission::Allowed { attempt, .. } if Some(attempt) == resumed));
+    assert_eq!(
+        db.replacement_successor(resumed.expect("resumed"))
+            .await
+            .expect("query"),
+        Some(imported)
+    );
+
+    // A second attempt linked to the same successor reports nothing again.
+    let pair = ItemId::new();
+    let successor = ItemId::new();
+    begin(pair, &[35], false, at + 20).await.expect("begin");
+    assert_eq!(
+        link(&[35], successor, at + 21, "d5")
+            .await
+            .expect("link")
+            .len(),
+        1
+    );
+    let report = || {
+        db.report_replacement(
+            successor,
+            HealthResult::Healthy,
+            |_| "passed".to_owned(),
+            at + 22,
+        )
+    };
+    assert_eq!(report().await.expect("report"), 1);
+    let again = db
+        .track_replacement(pair, "/p", arr, "episode", &[35], Some("d5"), at + 23)
+        .await
+        .expect("track");
+    assert_eq!(
+        db.replacement_successor(again).await.expect("query"),
+        Some(successor)
+    );
+    assert_eq!(
+        link(&[35], successor, at + 21, "d5").await.expect("link"),
+        []
+    );
+    assert_eq!(report().await.expect("report"), 0);
+    assert_eq!(db.item_checks(pair, 5).await.expect("query").len(), 1);
+
+    // At the search limit, an admission charges nothing and leaves a grant unused.
+    for _ in 0..infinidysk_db::SEARCH_LIMIT {
+        assert!(
+            db.reserve_searches(arr, "episode", &[36], at + 30)
+                .await
+                .expect("reserve")
+        );
+    }
+    let granted = ItemId::new();
+    assert!(
+        db.grant_replacement(granted, "/g", at + 30)
+            .await
+            .expect("grant")
+    );
+    for item in [ItemId::new(), granted] {
+        assert_eq!(
+            begin(item, &[36], true, at + 30).await.expect("begin"),
+            Admission::SearchLimited
+        );
+    }
+    assert!(
+        !db.grant_replacement(granted, "/g", at + 30)
+            .await
+            .expect("grant"),
+        "the grant is still unused"
+    );
+    for _ in 0..REPLACEMENT_LIMIT {
+        assert!(matches!(
+            begin(ItemId::new(), &[36], false, at + 31)
+                .await
+                .expect("begin"),
+            Admission::Allowed { .. }
+        ));
+    }
+
+    // A check's verdict is kept with its result, and not when a request superseded it.
+    let file = requested_file(db, "verdict.mkv", uuid::Uuid::now_v7(), at).await;
+    let (_, read) = db.health(file.id).await.expect("query").expect("file");
+    let healthy = HealthStatus {
+        state: HealthState::Healthy,
+        ..read
+    };
+    let finish = |verdict| Finish {
+        verdict: Some(verdict),
+        ends_repair: true,
+        ..Finish::default()
+    };
+    assert!(db.request_repair(file.id, at).await.expect("request"));
+    let stale = db
+        .finish_health(
+            file.id,
+            &healthy,
+            Recheck::None,
+            Recheck::None,
+            finish(HealthResult::Damaged),
+        )
+        .await
+        .expect("finish");
+    assert!(!stale);
+    assert_eq!(db.replacement_result(file.id).await.expect("query"), None);
+    let (_, current) = db.health(file.id).await.expect("query").expect("file");
+    let healthy = HealthStatus {
+        state: HealthState::Healthy,
+        ..current
+    };
+    assert!(
+        db.finish_health(
+            file.id,
+            &healthy,
+            Recheck::None,
+            Recheck::None,
+            finish(HealthResult::Healthy),
+        )
+        .await
+        .expect("finish")
+    );
+    assert_eq!(
+        db.replacement_result(file.id).await.expect("query"),
+        Some(HealthResult::Healthy)
     );
     db.delete_item(file.id).await.expect("delete");
 }
@@ -1390,14 +1619,23 @@ async fn replacement_charges(db: &Db) {
     const DAY: i64 = 86_400_000;
     let arr = uuid::Uuid::now_v7();
     let begin = |item: ItemId, ids: &'static [i64], at: i64| {
-        db.begin_replacement(item, "/content/y.mkv", arr, "episode", ids, at)
+        db.begin_replacement(item, "/content/y.mkv", arr, "episode", ids, false, at)
     };
     let charge = |attempt, item: ItemId, ids: &'static [i64], at: i64| {
-        db.charge_replacement(attempt, item, "/content/y.mkv", arr, "episode", ids, at)
+        db.charge_replacement(
+            attempt,
+            item,
+            "/content/y.mkv",
+            arr,
+            "episode",
+            ids,
+            false,
+            at,
+        )
     };
     let allowed = |admission| match admission {
         Admission::Allowed { attempt, .. } => attempt,
-        Admission::Capped { .. } => panic!("capped"),
+        other => panic!("{other:?}"),
     };
     let fill = |id: &'static [i64], times: usize, at: i64| async move {
         for _ in 0..times {
@@ -1442,28 +1680,6 @@ async fn replacement_charges(db: &Db) {
             .expect("charge"),
         Admission::Capped { .. }
     ));
-    // A charge given back frees its slot; what the attempt charged before stays.
-    fill(&[8], 2, 15 * DAY).await;
-    allowed(
-        charge(hid, hidden, &[7, 8], 15 * DAY + 2)
-            .await
-            .expect("charge"),
-    );
-    assert!(matches!(
-        begin(ItemId::new(), &[8], 15 * DAY + 3)
-            .await
-            .expect("begin"),
-        Admission::Capped { .. }
-    ));
-    db.uncharge_replacement(hid, 15 * DAY + 2)
-        .await
-        .expect("uncharge");
-    let fourth = allowed(
-        begin(ItemId::new(), &[8], 15 * DAY + 3)
-            .await
-            .expect("begin"),
-    );
-    db.discard_replacement(fourth).await.expect("discard");
     fill(&[7], 2, 15 * DAY).await;
     assert!(
         matches!(
@@ -1492,8 +1708,8 @@ async fn replacement_charges(db: &Db) {
     let tracked = track().await.expect("track");
     assert_eq!(track().await.expect("track"), tracked, "tracked once");
     fill(&[9], 3, 16 * DAY).await;
-    let early = ItemId::new();
-    let link = |download| db.link_replacement(arr, "episode", &[9], early, 16 * DAY - 1, download);
+    let link =
+        |download| db.link_replacement(arr, "episode", &[9], ItemId::new(), 16 * DAY - 1, download);
     assert_eq!(link("other").await.expect("link"), []);
     let linked = link("queued-1").await.expect("link");
     assert_eq!(linked.iter().map(|r| r.item).collect::<Vec<_>>(), [queued]);
@@ -1616,33 +1832,6 @@ async fn replacement_charges(db: &Db) {
         fallback(19 * DAY + 2).await.expect("charge"),
         Admission::Allowed { attempt, granted: false, .. } if attempt == tracked
     ));
-    // Given back when the search limit stops it: the charge, and the grant again. The
-    // awaited download is kept, so an unrelated import still does not claim the file.
-    db.release_grant(tracked, 19 * DAY + 1)
-        .await
-        .expect("release");
-    assert!(
-        !db.grant_replacement(unclear, "/c", 19 * DAY + 3)
-            .await
-            .expect("grant"),
-        "the grant is unused again"
-    );
-    let linked = db
-        .link_replacement(
-            arr,
-            "episode",
-            &[24],
-            ItemId::new(),
-            19 * DAY + 3,
-            "unrelated",
-        )
-        .await
-        .expect("link");
-    assert!(!linked.iter().any(|r| r.item == unclear), "{linked:?}");
-    assert!(matches!(
-        fallback(19 * DAY + 4).await.expect("charge"),
-        Admission::Allowed { granted: true, .. }
-    ));
 
     // A fallback search's successor is a file created from when it started, stored
     // before its call: one created during the wait before it does not claim the file,
@@ -1744,7 +1933,7 @@ async fn replacement_charges(db: &Db) {
     let replaced = ItemId::new();
     let at = file.created_at - 1;
     let attempt = db
-        .begin_replacement(replaced, "/r", arr, "episode", &[22], at)
+        .begin_replacement(replaced, "/r", arr, "episode", &[22], false, at)
         .await
         .expect("begin");
     db.requested_replacement(allowed(attempt), at)
@@ -2366,7 +2555,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
     db.close().await;
     let pool = sqlx::SqlitePool::connect(&url).await.expect("open");
     sqlx::raw_sql(
-        "DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
+        "DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
          DROP INDEX items_parent_folded; DROP INDEX items_unfolded; \
          DROP INDEX history_unfolded; DROP INDEX health_checks_unfolded; \
          ALTER TABLE items DROP COLUMN name_folded; ALTER TABLE items DROP COLUMN path_folded; \
@@ -3097,8 +3286,11 @@ async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
         &given_up,
         Recheck::None,
         Recheck::None,
-        Some(&check),
-        true,
+        Finish {
+            check: Some(&check),
+            ends_repair: true,
+            verdict: None,
+        },
     )
     .await
     .expect_err("the history row fails");
@@ -3106,7 +3298,7 @@ async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
     assert_eq!(after.state, HealthState::Repairing);
     assert!(
         matches!(
-            db.begin_replacement(file.id, "/q", arr, "episode", &[31], 1_002)
+            db.begin_replacement(file.id, "/q", arr, "episode", &[31], false, 1_002)
                 .await
                 .expect("begin"),
             Admission::Allowed { new: false, .. }

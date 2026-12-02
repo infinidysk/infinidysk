@@ -6,9 +6,11 @@
 //! charged, so media a later request adds has a window of its own. An attempt that did not
 //! finish (a timeout, a restart) stays open, and the next repair of the same file through
 //! the same Arr uses it again instead of starting a new one, so it counts once. An attempt
-//! that only tracks a replacement the Arr queued by itself charges nothing.
+//! that only tracks a replacement the Arr queued by itself charges nothing. A request
+//! the Arr accepts closes every other unfinished attempt of the file, so a repair the user
+//! took over leaves no charge a later automatic repair could continue.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use infinidysk_core::ItemId;
 use uuid::Uuid;
@@ -22,9 +24,8 @@ pub const REPLACEMENT_WINDOW_MS: i64 = 14 * DAY_MS;
 /// Whether a repair may ask an Arr to replace a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
-    /// Go ahead as `attempt`. `new` when this call started it, so it may be dropped with
-    /// [`Db::discard_replacement`] if the Arr turns out to need nothing; `granted` when it
-    /// took an unused grant, which [`Db::release_grant`] gives back in that case.
+    /// Go ahead as `attempt`. `new` when this call started it; `granted` when the user's
+    /// unused grant paid for it.
     Allowed {
         attempt: Uuid,
         new: bool,
@@ -33,6 +34,9 @@ pub enum Admission {
     /// Some piece of media the file covers had [`REPLACEMENT_LIMIT`] attempts in the
     /// window; the earliest the next one is allowed (Unix ms).
     Capped { until: i64 },
+    /// The replacement limit had room, but some piece of media had
+    /// [`crate::SEARCH_LIMIT`] searches in the search window. Nothing was charged.
+    SearchLimited,
 }
 
 /// A replaced file.
@@ -72,6 +76,82 @@ const CHARGE: &str = "INSERT INTO replacement_media (attempt_id, media_id, charg
                       DO UPDATE SET charged_at = excluded.charged_at \
                       WHERE replacement_media.charged_at IS NULL";
 
+/// Keeps `$2` as the first conclusive health check result of item `$1`, checked at `$3`,
+/// if it was created after `$4` and none is kept yet.
+pub(crate) const KEEP_RESULT: &str = "INSERT INTO replacement_results (item_id, result, checked_at) \
+                                      SELECT id, $2, $3 FROM items WHERE id = $1 AND created_at > $4 \
+                                      ON CONFLICT (item_id) DO NOTHING";
+
+/// Pairs of an attempt and a recorded import that replaces it ([`Db::link_replacement`]),
+/// per media the attempt covers, with whether that import covers it too: attempt `$1` (or
+/// any), import of `$2` (or any).
+const IMPORTED: &str = "SELECT a.id, a.item_id, a.path, i.successor, \
+                        EXISTS (SELECT 1 FROM replacement_imports j \
+                        WHERE j.successor = i.successor AND j.instance_id = a.instance_id \
+                        AND j.kind = a.kind AND j.media_id = m.media_id) \
+                        FROM replacement_attempts a \
+                        JOIN replacement_media m ON m.attempt_id = a.id \
+                        JOIN (SELECT DISTINCT successor, instance_id, kind, download, imported_at \
+                        FROM replacement_imports) i \
+                        ON i.instance_id = a.instance_id AND i.kind = a.kind \
+                        WHERE a.successor IS NULL AND a.item_id <> i.successor \
+                        AND COALESCE(a.eligible_from, a.created_at) > i.imported_at - $3 \
+                        AND (a.awaited = i.download OR (a.awaited IS NULL \
+                        AND COALESCE(a.eligible_from, a.created_at) <= i.imported_at)) \
+                        AND ($1 IS NULL OR a.id = $1) AND ($2 IS NULL OR i.successor = $2) \
+                        ORDER BY i.imported_at, i.successor, a.id";
+
+/// Links, on transaction `$tx`, attempt `$attempt` (or every attempt) to the recorded
+/// import of successor `$successor` (or of any file) that replaces it, as
+/// [`Db::link_replacement`] describes; evaluates to the files it linked. The earliest
+/// import wins when several qualify.
+macro_rules! link_imports {
+    ($tx:expr, $attempt:expr, $successor:expr) => {{
+        let rows: Vec<(Uuid, Uuid, String, Uuid, bool)> = sqlx::query_as(IMPORTED)
+            .bind($attempt)
+            .bind($successor)
+            .bind(REPLACEMENT_WINDOW_MS)
+            .fetch_all(&mut *$tx)
+            .await?;
+        // In query order, with whether the import covers all of the attempt's media.
+        let mut pairs: Vec<((Uuid, Uuid), Replaced, bool)> = Vec::new();
+        for (attempt, item, path, successor, covers) in rows {
+            match pairs
+                .iter_mut()
+                .find(|(key, ..)| *key == (attempt, successor))
+            {
+                Some((_, _, covered)) => *covered &= covers,
+                None => {
+                    let replaced = Replaced {
+                        attempt,
+                        item: ItemId(item),
+                        path,
+                    };
+                    pairs.push(((attempt, successor), replaced, covers));
+                }
+            }
+        }
+        let mut linked = Vec::new();
+        for ((attempt, successor), replaced, covered) in pairs {
+            if covered
+                && sqlx::query(
+                    "UPDATE replacement_attempts SET successor = $2 \
+                     WHERE id = $1 AND successor IS NULL",
+                )
+                .bind(attempt)
+                .bind(successor)
+                .execute(&mut *$tx)
+                .await?
+                .rows_affected()
+                    == 1
+            {
+                linked.push(replaced);
+            }
+        }
+        linked
+    }};
+}
+
 impl Db {
     /// Starts or resumes the attempt to have Arr `instance` replace `item` (at `path`),
     /// which covers media `ids` of `kind` (`episode`, `movie`, `album`, `book`).
@@ -81,6 +161,11 @@ impl Db {
     /// charge yet need room. Otherwise every id needs room under the limit, and a new
     /// attempt is recorded for all of them or for none. A grant counts from the time a
     /// repair takes it, the moment before its first destructive call.
+    ///
+    /// With `search`, the call also makes the Arr search, so every id also needs a search
+    /// under [`crate::SEARCH_LIMIT`]: the charge and the searches are reserved together, or
+    /// neither is ([`Admission::SearchLimited`]).
+    #[allow(clippy::too_many_arguments)] // One admission; the arguments name what it covers.
     pub async fn begin_replacement(
         &self,
         item: ItemId,
@@ -88,9 +173,11 @@ impl Db {
         instance: Uuid,
         kind: &str,
         ids: &[i64],
+        search: bool,
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, now, None).await
+        self.admit(item, path, instance, kind, ids, search, now, None)
+            .await
     }
 
     /// Continues `attempt`, which asked for or tracked `item`'s replacement, for another
@@ -98,9 +185,9 @@ impl Db {
     /// under the limit, as with [`Self::begin_replacement`]. An unused grant of `item` is
     /// the user's request for this repair, so it pays instead, room or not: the ids are
     /// charged to `attempt` past the limit and the grant is used up. `attempt` keeps the
-    /// charge, so a retry after an unclear Arr call continues it without paying again.
-    /// [`Self::release_grant`] gives both back. An attempt pruned meanwhile is started
-    /// again.
+    /// charge, so a retry after an unclear Arr call continues it without paying again. An
+    /// attempt pruned meanwhile is started again. `search` is as for
+    /// [`Self::begin_replacement`].
     #[allow(clippy::too_many_arguments)] // One admission; the arguments name what it covers.
     pub async fn charge_replacement(
         &self,
@@ -110,9 +197,10 @@ impl Db {
         instance: Uuid,
         kind: &str,
         ids: &[i64],
+        search: bool,
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, now, Some(attempt))
+        self.admit(item, path, instance, kind, ids, search, now, Some(attempt))
             .await
     }
 
@@ -124,12 +212,19 @@ impl Db {
         instance: Uuid,
         kind: &str,
         ids: &[i64],
+        search: bool,
         now: i64,
         continued: Option<Uuid>,
     ) -> Result<Admission, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
         let _serial = self.replacements.lock().await;
+        // Always taken after `replacements`, never before it.
+        let _searches = if search {
+            Some(self.searches.lock().await)
+        } else {
+            None
+        };
         let admission = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             // The continued attempt is the Arr's own, never a grant.
@@ -202,6 +297,10 @@ impl Db {
             if let Some(until) = until {
                 tx.commit().await?;
                 Admission::Capped { until }
+            } else if search && !crate::reserve_in!(tx, instance, kind, &ids, now) {
+                // The grant taken above stays unused.
+                tx.rollback().await?;
+                Admission::SearchLimited
             } else {
                 let (attempt, new) = if let Some(attempt) = open {
                     if granted && continued.is_none() {
@@ -261,7 +360,9 @@ impl Db {
     /// is the only one; a file from it replaces `item` even if it arrived first. Repeated
     /// for the same wait (the same `awaited`), it uses the record it made. It never uses an
     /// attempt that charged something: that charge paid for another request, and must
-    /// not admit a delete after this download fails.
+    /// not admit a delete after this download fails. A file whose import was recorded
+    /// before this replaces `item` as if it arrived after; see
+    /// [`Self::replacement_successor`].
     #[allow(clippy::too_many_arguments)] // The arguments name what the record covers.
     pub async fn track_replacement(
         &self,
@@ -324,31 +425,18 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             }
+            // Its successor's import may have been recorded first.
+            link_imports!(tx, Some(attempt), None::<Uuid>);
             tx.commit().await?;
             attempt
         });
         Ok(attempt)
     }
 
-    /// Takes back what [`Self::begin_replacement`] or [`Self::charge_replacement`] charged
-    /// to existing `attempt` at `charged_at`, for a request that asked the Arr for nothing.
-    /// Media it charged before stays charged.
-    pub async fn uncharge_replacement(&self, attempt: Uuid, charged_at: i64) -> Result<(), Error> {
-        let sql = "UPDATE replacement_media SET charged_at = NULL \
-                   WHERE attempt_id = $1 AND charged_at = $2";
-        let _serial = self.replacements.lock().await;
-        on!(self, pool => sqlx::query(sql)
-            .bind(attempt)
-            .bind(charged_at)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        Ok(())
-    }
-
     /// Marks `attempt` finished: the Arr accepted the request. The next repair of the same
     /// file is a new attempt. [`Self::set_health_replaced`] does this together with the
-    /// file's state; this alone is for callers without one.
+    /// file's state, and closes the file's other unfinished attempts; this alone is for
+    /// callers without one.
     pub async fn requested_replacement(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
         let sql = "UPDATE replacement_attempts SET requested_at = $2 WHERE id = $1";
         on!(self, pool => sqlx::query(sql)
@@ -361,7 +449,8 @@ impl Db {
     }
 
     /// The attempt through Arr `instance` that asked for or tracked `item`'s replacement at
-    /// or after `since` (Unix ms), if one did.
+    /// or after `since` (Unix ms), if one did. Attempts the request closed with it keep
+    /// their own earlier time; of several at one time, the newest started.
     pub async fn hiding_replacement(
         &self,
         item: ItemId,
@@ -370,68 +459,13 @@ impl Db {
     ) -> Result<Option<Uuid>, Error> {
         let sql = "SELECT id FROM replacement_attempts \
                    WHERE item_id = $1 AND instance_id = $2 AND requested_at >= $3 \
-                   ORDER BY requested_at DESC LIMIT 1";
+                   ORDER BY requested_at DESC, created_at DESC LIMIT 1";
         Ok(on!(self, pool => sqlx::query_scalar(sql)
             .bind(item.0)
             .bind(instance)
             .bind(since)
             .fetch_optional(pool)
             .await?))
-    }
-
-    /// Drops unfinished `attempt`, which asked the Arr for nothing.
-    pub async fn discard_replacement(&self, attempt: Uuid) -> Result<(), Error> {
-        let sql = "DELETE FROM replacement_attempts WHERE id = $1 AND requested_at IS NULL";
-        on!(self, pool => sqlx::query(sql).bind(attempt).execute(pool).await?.rows_affected());
-        Ok(())
-    }
-
-    /// Gives back grant `attempt`, which [`Self::begin_replacement`] took for a repair that
-    /// asked the Arr for nothing: it is unused again and counts against no media. It stays
-    /// open for a window from when the repair took it.
-    ///
-    /// A grant [`Self::charge_replacement`] used up for `attempt` at `charged_at` is given
-    /// back the same way: what it charged then is uncharged, and the item has an unused
-    /// grant again.
-    pub async fn release_grant(&self, attempt: Uuid, charged_at: i64) -> Result<(), Error> {
-        let _serial = self.replacements.lock().await;
-        on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            let released = sqlx::query(
-                "UPDATE replacement_attempts SET instance_id = NULL, kind = NULL \
-                 WHERE id = $1 AND requested_at IS NULL",
-            )
-            .bind(attempt)
-            .execute(&mut *tx)
-            .await?
-            .rows_affected();
-            if released == 1 {
-                sqlx::query("DELETE FROM replacement_media WHERE attempt_id = $1")
-                    .bind(attempt)
-                    .execute(&mut *tx)
-                    .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE replacement_media SET charged_at = NULL \
-                     WHERE attempt_id = $1 AND charged_at = $2",
-                )
-                .bind(attempt)
-                .bind(charged_at)
-                .execute(&mut *tx)
-                .await?;
-                sqlx::query(
-                    "INSERT INTO replacement_attempts (id, item_id, path, created_at) \
-                     SELECT $2, item_id, path, $3 FROM replacement_attempts WHERE id = $1",
-                )
-                .bind(attempt)
-                .bind(Uuid::now_v7())
-                .bind(charged_at)
-                .execute(&mut *tx)
-                .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
     }
 
     /// Starts the fallback search of `attempt` at `now`, after both limits admitted it and
@@ -455,7 +489,8 @@ impl Db {
     /// finds it when the Arr turns out to have a replacement queued. Its request may have
     /// reached the Arr even when the reply was lost, so the caller finishes it. Media `ids` it does not cover yet is
     /// added uncharged: no destructive call covered it. Records `awaited`, the download
-    /// the Arr has queued, when known. `None` when there is no such attempt.
+    /// the Arr has queued, when known, and links a file whose import was recorded before,
+    /// as [`Self::track_replacement`] does. `None` when there is no such attempt.
     #[allow(clippy::too_many_arguments)] // The arguments name what the attempt covers.
     pub async fn resume_replacement(
         &self,
@@ -502,6 +537,8 @@ impl Db {
                     .execute(&mut *tx)
                     .await?;
                 }
+                // Its successor's import may have been recorded first.
+                link_imports!(tx, Some(attempt), None::<Uuid>);
             }
             tx.commit().await?;
             attempt
@@ -624,6 +661,9 @@ impl Db {
     /// awaits a known download is linked only by a file from that download (`download` is
     /// the one `successor` came from), and then even if the file arrived first: the Arr
     /// had queued it already.
+    ///
+    /// The import itself is recorded too, so an attempt that [`Self::track_replacement`]
+    /// or [`Self::resume_replacement`] records after it is linked by the same rule.
     #[allow(clippy::too_many_arguments)] // The arguments name what the import covers.
     pub async fn link_replacement(
         &self,
@@ -635,64 +675,48 @@ impl Db {
         download: &str,
     ) -> Result<Vec<Replaced>, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
-        let since = imported_at.saturating_sub(REPLACEMENT_WINDOW_MS);
         let download = download.to_ascii_lowercase();
-        let candidates = "SELECT a.id, a.item_id, a.path, m.media_id \
-                          FROM replacement_attempts a \
-                          JOIN replacement_media m ON m.attempt_id = a.id \
-                          WHERE a.successor IS NULL AND a.item_id <> $1 \
-                          AND a.instance_id = $2 AND a.kind = $3 \
-                          AND COALESCE(a.eligible_from, a.created_at) > $4 \
-                          AND (a.awaited = $6 OR (a.awaited IS NULL \
-                          AND COALESCE(a.eligible_from, a.created_at) <= $5))";
-        let link = "UPDATE replacement_attempts SET successor = $2 \
-                    WHERE id = $1 AND successor IS NULL";
+        let record = "INSERT INTO replacement_imports \
+                      (id, successor, instance_id, kind, media_id, download, imported_at) \
+                      VALUES ($1, $2, $3, $4, $5, $6, $7) \
+                      ON CONFLICT (successor, instance_id, kind, media_id) DO NOTHING";
         // The media an attempt covers changes only under this lock; the link must see one set.
         let _serial = self.replacements.lock().await;
         let linked = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let rows: Vec<(Uuid, Uuid, String, i64)> = sqlx::query_as(candidates)
-                .bind(successor.0)
-                .bind(instance)
-                .bind(kind)
-                .bind(since)
-                .bind(imported_at)
-                .bind(&download)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut attempts: BTreeMap<Uuid, (Replaced, bool)> = BTreeMap::new();
-            for (attempt, item, path, media) in rows {
-                let entry = attempts.entry(attempt).or_insert_with(|| {
-                    let replaced = Replaced { attempt, item: ItemId(item), path };
-                    (replaced, true)
-                });
-                entry.1 &= ids.contains(&media);
+            for &id in &ids {
+                sqlx::query(record)
+                    .bind(Uuid::now_v7())
+                    .bind(successor.0)
+                    .bind(instance)
+                    .bind(kind)
+                    .bind(id)
+                    .bind(&download)
+                    .bind(imported_at)
+                    .execute(&mut *tx)
+                    .await?;
             }
-            let mut linked = Vec::new();
-            for (replaced, covered) in attempts.into_values() {
-                if covered
-                    && sqlx::query(link)
-                        .bind(replaced.attempt)
-                        .bind(successor.0)
-                        .execute(&mut *tx)
-                        .await?
-                        .rows_affected()
-                        == 1
-                {
-                    linked.push(replaced);
-                }
-            }
+            let linked = link_imports!(tx, None::<Uuid>, Some(successor.0));
             tx.commit().await?;
             linked
         });
         Ok(linked)
     }
 
+    /// The file recorded as `attempt`'s successor, if any.
+    pub async fn replacement_successor(&self, attempt: Uuid) -> Result<Option<ItemId>, Error> {
+        let sql = "SELECT successor FROM replacement_attempts WHERE id = $1";
+        let successor: Option<Option<Uuid>> =
+            on!(self, pool => sqlx::query_scalar(sql).bind(attempt).fetch_optional(pool).await?);
+        Ok(successor.flatten().map(ItemId))
+    }
+
     /// Adds the outcome of `successor`'s health check to the history of each file it
     /// replaced that has no reported outcome yet, as a `replaced` row with `message` of
     /// the outcome. Claiming an outcome and writing its row commit together, so a retry
-    /// or a concurrent report writes each row once; a file with several attempts gets one
-    /// row. Returns how many rows were written.
+    /// or a concurrent report writes each row once. A file gets one row per successor,
+    /// even when several of its attempts are linked to it, or one is linked after another
+    /// was reported. Returns how many rows were written.
     ///
     /// The first result of a file created in the window is kept, for an import that
     /// links it later; see [`Self::replacement_result`]. The outcome reported is that kept
@@ -712,12 +736,11 @@ impl Db {
         let history = "INSERT INTO health_checks \
                        (id, created_at, item_id, path, result, repair, message, path_folded) \
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
-        let kept = "INSERT INTO replacement_results (item_id, result, checked_at) \
-                    SELECT id, $2, $3 FROM items WHERE id = $1 AND created_at > $4 \
-                    ON CONFLICT (item_id) DO NOTHING";
+        let told = "SELECT DISTINCT item_id FROM replacement_attempts \
+                    WHERE successor = $1 AND reported_at IS NOT NULL";
         let written = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query(kept)
+            sqlx::query(KEEP_RESULT)
                 .bind(successor.0)
                 .bind(result as i16)
                 .bind(now)
@@ -737,7 +760,12 @@ impl Db {
                 .fetch_all(&mut *tx)
                 .await?;
             let mut written = 0;
-            let mut told = BTreeSet::new();
+            let mut told: BTreeSet<Uuid> = sqlx::query_scalar(told)
+                .bind(successor.0)
+                .fetch_all(&mut *tx)
+                .await?
+                .into_iter()
+                .collect();
             for (attempt, item, path) in rows {
                 let claimed = sqlx::query(claim)
                     .bind(attempt)
@@ -786,16 +814,18 @@ impl Db {
     }
 
     /// Forgets attempts started before `before` whose latest request also started before
-    /// it and that charged nothing since, and results checked before it.
+    /// it and that charged nothing since, and results checked and imports made before it.
     pub async fn prune_replacements(&self, before: i64) -> Result<(), Error> {
         let attempts = "DELETE FROM replacement_attempts \
                         WHERE COALESCE(eligible_from, created_at) < $1 \
                         AND NOT EXISTS (SELECT 1 FROM replacement_media m \
                         WHERE m.attempt_id = replacement_attempts.id AND m.charged_at >= $1)";
         let results = "DELETE FROM replacement_results WHERE checked_at < $1";
+        let imports = "DELETE FROM replacement_imports WHERE imported_at < $1";
         on!(self, pool => {
             sqlx::query(attempts).bind(before).execute(pool).await?;
             sqlx::query(results).bind(before).execute(pool).await?;
+            sqlx::query(imports).bind(before).execute(pool).await?;
         });
         Ok(())
     }

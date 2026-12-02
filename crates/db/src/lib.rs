@@ -253,6 +253,48 @@ pub enum ListingChange {
 }
 
 /// Runs `$body` with `$pool` bound to the native pool of whichever backend is active.
+/// Reserves, on transaction `$tx`, one search on Arr `$instance` for every `$kind` media
+/// id in `$ids` (a set) at `$now`, as [`Db::reserve_searches`] describes; evaluates to
+/// whether it did. The caller holds the `searches` lock.
+macro_rules! reserve_in {
+    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr) => {{
+        sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
+            .bind($now.saturating_sub($crate::SEARCH_WINDOW_MS))
+            .execute(&mut *$tx)
+            .await?;
+        let mut room = true;
+        for &id in $ids {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM search_reservations \
+                 WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
+            )
+            .bind($instance)
+            .bind($kind)
+            .bind(id)
+            .fetch_one(&mut *$tx)
+            .await?;
+            room &= used < $crate::SEARCH_LIMIT;
+        }
+        if room {
+            for &id in $ids {
+                sqlx::query(
+                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind($instance)
+                .bind($kind)
+                .bind(id)
+                .bind($now)
+                .execute(&mut *$tx)
+                .await?;
+            }
+        }
+        room
+    }};
+}
+
+pub(crate) use reserve_in;
+
 macro_rules! on {
     ($db:expr, $pool:ident => $body:expr) => {
         match &$db.pool {
@@ -427,10 +469,16 @@ pub struct HealthStatus {
     pub repair_request: i64,
 }
 
-/// What [`Db::finish_health`] writes besides the status.
-struct Finish<'a> {
-    check: Option<&'a HealthCheck>,
-    ends_repair: bool,
+/// What [`Db::finish_health`] writes with a health step's status.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Finish<'a> {
+    /// The step's history row.
+    pub check: Option<&'a HealthCheck>,
+    /// The step ends the file's repair: a check found it whole, or the repair gave up.
+    pub ends_repair: bool,
+    /// The step's conclusive check result, kept as the file's first for the files it
+    /// replaced; see [`Db::report_replacement`].
+    pub verdict: Option<HealthResult>,
 }
 
 /// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
@@ -2712,6 +2760,8 @@ impl Db {
             .await
     }
 
+    /// [`Self::set_health`] that leaves `pending` as the recheck request once `handled`
+    /// is cleared.
     pub async fn set_health_recheck(
         &self,
         id: ItemId,
@@ -2726,7 +2776,10 @@ impl Db {
 
     /// [`Self::set_health`] and [`Self::requested_replacement`] of `attempt` at `now` in
     /// one transaction, so a restart cannot leave the file repairing with its attempt
-    /// finished.
+    /// finished. The file's other unfinished attempts are closed with it: this request
+    /// replaced them, so no later repair continues their charge without room. Each keeps
+    /// the time its own request started, so [`Self::hiding_replacement`] still finds
+    /// `attempt`.
     pub async fn set_health_replaced(
         &self,
         id: ItemId,
@@ -2747,26 +2800,25 @@ impl Db {
         .map(drop)
     }
 
-    /// Stores a health step's result as [`Self::set_health_recheck`] does, with the history
-    /// row `check`, only while no repair request arrived since the step read `status`
+    /// Stores a health step's result as [`Self::set_health_recheck`] does, with what
+    /// `finish` names, only while no repair request arrived since the step read `status`
     /// (the stored [`HealthStatus::repair_request`] is still the one it read). `false` when
     /// one did: nothing is written, and the requested repair runs next.
     ///
-    /// With `ends_repair`, the result ends the file's repair: a check found it whole, or
-    /// the repair gave up. Its unused grant is retired, so no later automatic repair uses
-    /// it, and its unfinished attempts are closed, so none is continued without room; the
-    /// media they charged stays counted in the window. Everything commits together, so a
-    /// failed write leaves the repair as it was.
+    /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
+    /// automatic repair uses it, and its unfinished attempts are closed, so none is
+    /// continued without room; the media they charged stays counted in the window. A
+    /// [`Finish::verdict`] is kept as the file's first conclusive result if the file is
+    /// recent and none is kept yet. Everything commits together, so a failed write leaves
+    /// the file as it was.
     pub async fn finish_health(
         &self,
         id: ItemId,
         status: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-        check: Option<&HealthCheck>,
-        ends_repair: bool,
+        finish: Finish<'_>,
     ) -> Result<bool, Error> {
-        let finish = Finish { check, ends_repair };
         self.write_health(id, status, handled, pending, None, Some(finish))
             .await
     }
@@ -2793,6 +2845,9 @@ impl Db {
                       WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
         let attempts = "UPDATE replacement_attempts SET requested_at = $2 \
                         WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
+        let superseded = "UPDATE replacement_attempts \
+                          SET requested_at = COALESCE(eligible_from, created_at) \
+                          WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -2803,7 +2858,7 @@ impl Db {
         };
         let ends_repair = finish.as_ref().is_some_and(|f| f.ends_repair);
         // Grants and attempts change under this lock; see `replacements`.
-        let _serial = if ends_repair {
+        let _serial = if ends_repair || requested.is_some() {
             Some(self.replacements.lock().await)
         } else {
             None
@@ -2842,6 +2897,7 @@ impl Db {
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                sqlx::query(superseded).bind(id.0).execute(&mut *tx).await?;
             }
             if ends_repair {
                 sqlx::query(grants).bind(id.0).execute(&mut *tx).await?;
@@ -2853,6 +2909,15 @@ impl Db {
             }
             if let Some(check) = finish.as_ref().and_then(|f| f.check) {
                 bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(verdict) = finish.as_ref().and_then(|f| f.verdict) {
+                sqlx::query(replacements::KEEP_RESULT)
+                    .bind(id.0)
+                    .bind(verdict as i16)
+                    .bind(now)
+                    .bind(now.saturating_sub(replacements::REPLACEMENT_WINDOW_MS))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -3110,44 +3175,14 @@ impl Db {
         now: i64,
     ) -> Result<bool, Error> {
         let ids: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
-        let since = now.saturating_sub(SEARCH_WINDOW_MS);
         let _serial = self.searches.lock().await;
-        on!(self, pool => {
+        let reserved = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
-                .bind(since)
-                .execute(&mut *tx)
-                .await?;
-            for &id in &ids {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM search_reservations \
-                     WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                if used >= SEARCH_LIMIT {
-                    tx.commit().await?;
-                    return Ok(false);
-                }
-            }
-            for &id in &ids {
-                sqlx::query(
-                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
+            let reserved = reserve_in!(tx, instance, kind, &ids, now);
             tx.commit().await?;
+            reserved
         });
-        Ok(true)
+        Ok(reserved)
     }
 
     /// The path of the download directory job `job` created, while it exists.

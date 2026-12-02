@@ -19,8 +19,8 @@ use futures_util::future::BoxFuture;
 use infinidysk_arr as arr;
 use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
-    Blocklisted, Db, Defect, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus,
-    Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
+    Blocklisted, Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult, HealthState,
+    HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
     replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
 };
 use infinidysk_nntp::{Articles, Client};
@@ -659,8 +659,10 @@ impl Health {
         };
         let probe = self.db.media_probe(item.id).await?;
         let mut pending = Recheck::None;
-        // A passing result, reported to the files this one replaced once it is saved.
-        let mut passed = None;
+        // The conclusive result, kept with the step's write and reported to the files this
+        // one replaced once it is saved.
+        let mut kept = None;
+        let mut passed = false;
         let mut history = None;
         let now = now_ms();
         let mut next = HealthStatus {
@@ -702,10 +704,8 @@ impl Health {
                 let confirm_at = status.suspect_since.unwrap_or(0) + SUSPECT_RECHECK_MS;
                 let message = match status.state {
                     HealthState::ActionNeeded => {
-                        self.record(item, HealthResult::Missing, Repair::None, &message)
-                            .await?;
                         next.next_check = Some(now + self.action_needed_interval(item).await?);
-                        None
+                        Some(message)
                     }
                     HealthState::Suspect if !probe.structural_hold && now < confirm_at => {
                         tracing::debug!(path = %item.path, "miss confirmed too soon after the first; confirming again later");
@@ -713,7 +713,7 @@ impl Health {
                         None
                     }
                     HealthState::Suspect if !probe.structural_hold => {
-                        report_replacement(&self.db, item, HealthResult::Missing).await?;
+                        kept = Some(HealthResult::Missing);
                         next.state = HealthState::Repairing;
                         next.next_check = Some(now);
                         Some(format!("{message}; confirmed, repairing"))
@@ -731,10 +731,9 @@ impl Health {
                         Some(format!("{message}; re-checking in 15 minutes"))
                     }
                 };
-                if let Some(message) = message {
-                    self.record(item, HealthResult::Missing, Repair::None, &message)
-                        .await?;
-                }
+                // Written with the state, so a superseded step publishes no message.
+                history =
+                    message.map(|m| history_row(item, HealthResult::Missing, Repair::None, &m));
             }
             Outcome::Healthy | Outcome::Degraded(_) => {
                 let found = self
@@ -758,11 +757,16 @@ impl Health {
                         }
                         verdict => verdict,
                     };
-                if self
+                if let Some(decided) = self
                     .structural(item, status, &mut next, verdict, now)
                     .await?
                 {
-                    self.finish(item, &next, status.recheck, Recheck::None, None, false)
+                    let finish = Finish {
+                        check: decided.check.as_ref(),
+                        verdict: decided.verdict,
+                        ..Finish::default()
+                    };
+                    self.finish(item, &next, status.recheck, Recheck::None, finish)
                         .await?;
                     return Ok(());
                 }
@@ -795,7 +799,8 @@ impl Health {
                     }
                 }
                 history = Some(history_row(item, result, Repair::None, &message));
-                passed = Some(result);
+                kept = Some(result);
+                passed = true;
                 if settings.media_probe
                     && self.analyzer.is_some()
                     && media::is_analyzable(&item.name)
@@ -807,48 +812,45 @@ impl Health {
         }
         // A file that passes needs no repair, so the repair it had (none was asked for
         // since this check read the file) has ended.
-        let written = self
-            .finish(
-                item,
-                &next,
-                status.recheck,
-                pending,
-                history.as_ref(),
-                passed.is_some(),
-            )
+        let finish = Finish {
+            check: history.as_ref(),
+            ends_repair: passed,
+            verdict: kept,
+        };
+        self.finish(item, &next, status.recheck, pending, finish)
             .await?;
-        // A successor linked before this is reported here; one linked after it reads the
-        // result `report_replacement` keeps, in `replacement_imported`.
-        if let Some(result) = passed.filter(|_| written) {
-            report_replacement(&self.db, item, result).await?;
-        }
         Ok(())
     }
 
-    /// Stores a step's result `next` with its history row `check` unless the user asked
-    /// for a repair since the step read the file; see [`Db::finish_health`]. `false` when
-    /// they did, and the requested repair runs instead.
+    /// Stores a step's result `next` with what `finish` names unless the user asked for a
+    /// repair since the step read the file; see [`Db::finish_health`]. `false` when they
+    /// did, and the requested repair runs instead. A verdict kept with it is then reported
+    /// to the files this one replaced. A successor linked after this reads the kept verdict
+    /// in [`replacement_imported`]; a report that fails here is repeated by the next
+    /// conclusive check or a repeated import webhook.
     async fn finish(
         &self,
         item: &Item,
         next: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-        check: Option<&HealthCheck>,
-        ends_repair: bool,
+        finish: Finish<'_>,
     ) -> Result<bool, Error> {
         let written = self
             .db
-            .finish_health(item.id, next, handled, pending, check, ends_repair)
+            .finish_health(item.id, next, handled, pending, finish)
             .await?;
         if !written {
             tracing::debug!(path = %item.path, "a repair was requested during the step; it runs next");
         }
+        if let Some(verdict) = finish.verdict.filter(|_| written) {
+            report_replacement(&self.db, item, verdict).await?;
+        }
         Ok(written)
     }
 
-    /// Applies container evidence to a file whose articles are fine; `true` when the
-    /// evidence decided `next`.
+    /// Applies container evidence to a file whose articles are fine; `Some` when the
+    /// evidence decided `next`, with what to write with it.
     async fn structural(
         &self,
         item: &Item,
@@ -856,29 +858,30 @@ impl Health {
         next: &mut HealthStatus,
         verdict: Verdict,
         now: i64,
-    ) -> Result<bool, Error> {
+    ) -> Result<Option<Decided>, Error> {
         let defect = match verdict {
-            Verdict::Nothing => return Ok(false),
+            Verdict::Nothing => return Ok(None),
             Verdict::Clear => {
                 self.db.set_structural(item.id, None, false).await?;
-                return Ok(false);
+                return Ok(None);
             }
             Verdict::Keep(_) => {
                 self.count(INCONCLUSIVE);
                 next.next_check = Some(now + INCONCLUSIVE_RECHECK_MS);
-                return Ok(true);
+                return Ok(Some(Decided::default()));
             }
             Verdict::First(d) | Verdict::Wait(d) | Verdict::Confirm(d) => d,
         };
         self.count(UNHEALTHY);
         let message = broken(&defect);
+        let mut decided = Decided::default();
         let (hold, message) = match (status.state, &verdict) {
             (HealthState::ActionNeeded, _) => {
                 next.next_check = Some(now + self.action_needed_interval(item).await?);
                 (false, Some(message))
             }
             (_, Verdict::Confirm(_)) => {
-                report_replacement(&self.db, item, HealthResult::Damaged).await?;
+                decided.verdict = Some(HealthResult::Damaged);
                 next.state = HealthState::Repairing;
                 next.next_check = Some(now);
                 (false, Some(format!("{message}; confirmed, repairing")))
@@ -897,11 +900,8 @@ impl Health {
             }
         };
         self.db.set_structural(item.id, Some(&defect), hold).await?;
-        if let Some(message) = message {
-            self.record(item, HealthResult::Damaged, Repair::None, &message)
-                .await?;
-        }
-        Ok(true)
+        decided.check = message.map(|m| history_row(item, HealthResult::Damaged, Repair::None, &m));
+        Ok(Some(decided))
     }
 
     /// Daily, weekly once the last few results were identical.
@@ -937,7 +937,7 @@ impl Health {
                 next_check: Some(now + SUSPECT_RECHECK_MS),
                 ..status
             };
-            self.db.set_health(item.id, &next, status.recheck).await?;
+            self.wait(item, &next, status.recheck).await?;
             return Ok(());
         }
         if self.db.item_remap_pending(item.id).await? {
@@ -963,8 +963,8 @@ impl Health {
                         next_check: Some(now),
                         ..status
                     };
-                    self.db
-                        .set_health_recheck(item.id, &next, status.recheck, Recheck::User)
+                    let finish = Finish::default();
+                    self.finish(item, &next, status.recheck, Recheck::User, finish)
                         .await?;
                     return Ok(());
                 }
@@ -987,7 +987,7 @@ impl Health {
                     next_check: Some(now + MINUTE_MS),
                     ..status
                 };
-                self.db.set_health(item.id, &next, status.recheck).await?;
+                self.wait(item, &next, status.recheck).await?;
                 return Ok(());
             }
         }
@@ -1054,9 +1054,9 @@ impl Health {
             Ok((replacement, Next::Ask(plan))) => (replacement, plan),
             Ok((_, Next::Underway(underway))) => {
                 let attempt = self.awaiting(item, &arr, kind, ids, &underway, now).await?;
-                return self
-                    .hide(item, status, &arr, &job_name, Some(attempt), now)
-                    .await;
+                self.hide(item, status, &arr, &job_name, Some(attempt), now)
+                    .await?;
+                return self.report_linked(attempt).await;
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
@@ -1065,32 +1065,31 @@ impl Health {
                     .await;
             }
         };
-        // The request blocklists or deletes, so it counts against the replacement limit.
-        let (attempt, new, granted) = match self
+        // The request starts now, after the reads: a file created before it is not its
+        // successor.
+        let now = now_ms();
+        // The request blocklists or deletes, so it counts against the replacement limit;
+        // either makes the Arr search, so the shared search limit applies in the same
+        // decision.
+        let attempt = match self
             .db
-            .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+            .begin_replacement(item.id, &item.path, arr.id, kind, ids, true, now)
             .await?
         {
-            Admission::Allowed {
-                attempt,
-                new,
-                granted,
-            } => (attempt, new, granted),
+            Admission::Allowed { attempt, .. } => attempt,
             Admission::Capped { until } => {
                 return self.give_up(item, status, &capped(until)).await;
             }
+            Admission::SearchLimited => {
+                tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
+                let next = HealthStatus {
+                    next_check: Some(now + SEARCH_WAIT_MS),
+                    ..status
+                };
+                self.wait(item, &next, status.recheck).await?;
+                return Ok(());
+            }
         };
-        // Blocklisting makes the Arr search, so the shared search limit applies first.
-        if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
-            tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
-            self.give_back(attempt, new, granted, now).await?;
-            let next = HealthStatus {
-                next_check: Some(now + SEARCH_WAIT_MS),
-                ..status
-            };
-            self.db.set_health(item.id, &next, status.recheck).await?;
-            return Ok(());
-        }
         let mut stored = Ok(false);
         let replaced: Result<(), arr::Error> = self
             .released(writing, async {
@@ -1199,8 +1198,32 @@ impl Health {
         Ok(())
     }
 
+    /// Reports the first check of the file linked as `attempt`'s successor, if one is
+    /// linked and its check ran: it may have been imported before `attempt` was recorded.
+    async fn report_linked(&self, attempt: uuid::Uuid) -> Result<(), Error> {
+        let Some(successor) = self.db.replacement_successor(attempt).await? else {
+            return Ok(());
+        };
+        if let Some(result) = self.db.replacement_result(successor).await?
+            && let Some(file) = self.db.item(successor).await?
+        {
+            report_replacement(&self.db, &file, result).await?;
+        }
+        Ok(())
+    }
+
+    /// Stores repair step result `next` without a history row, unless the user asked for
+    /// a repair since the step read the file; see [`Self::finish`].
+    async fn wait(&self, item: &Item, next: &HealthStatus, handled: Recheck) -> Result<(), Error> {
+        let finish = Finish::default();
+        self.finish(item, next, handled, Recheck::None, finish)
+            .await?;
+        Ok(())
+    }
+
     /// After an Arr failure: a transient one retries in an hour for free, others spend
-    /// budget and back off.
+    /// budget and back off. Nothing is written if the user asked for a repair since
+    /// `status` was read; that repair runs next instead.
     async fn retry(
         &self,
         item: &Item,
@@ -1210,50 +1233,37 @@ impl Health {
     ) -> Result<(), Error> {
         let now = now_ms();
         let mut next = status;
+        let mut check = None;
         if transient {
             tracing::warn!(path = %item.path, reason = %message, "Arr unavailable for repair; retrying in an hour");
             next.next_check = Some(now + ARR_RETRY_MS);
         } else {
             next.repair_attempts += 1;
-            if next.repair_attempts >= REPAIR_BUDGET {
-                if self.par2 {
-                    // Kept in history; the PAR2 fallback may replace the current reason.
-                    tracing::warn!(path = %item.path, reason = %message, "repair request failed; trying PAR2");
-                    self.record(item, HealthResult::Missing, Repair::None, message)
-                        .await?;
-                    next.next_check = Some(now);
-                    self.db.set_health(item.id, &next, status.recheck).await?;
-                    return Ok(());
-                }
+            if next.repair_attempts >= REPAIR_BUDGET && !self.par2 {
                 return self.give_up(item, next, message).await;
             }
-            let backoff = (HOUR_MS << (next.repair_attempts - 1)).min(DAY_MS);
-            tracing::warn!(path = %item.path, reason = %message, "repair request failed");
-            self.record(item, HealthResult::Missing, Repair::None, message)
-                .await?;
-            next.next_check = Some(now + backoff);
+            if next.repair_attempts >= REPAIR_BUDGET {
+                // Kept in history; the PAR2 fallback may replace the current reason.
+                tracing::warn!(path = %item.path, reason = %message, "repair request failed; trying PAR2");
+                next.next_check = Some(now);
+            } else {
+                let backoff = (HOUR_MS << (next.repair_attempts - 1)).min(DAY_MS);
+                tracing::warn!(path = %item.path, reason = %message, "repair request failed");
+                next.next_check = Some(now + backoff);
+            }
+            check = Some(history_row(
+                item,
+                HealthResult::Missing,
+                Repair::None,
+                message,
+            ));
         }
-        self.db.set_health(item.id, &next, status.recheck).await?;
-        Ok(())
-    }
-
-    /// Gives back what admission at `now` charged for a request that asked the Arr for
-    /// nothing: an attempt it started is dropped, a grant it took is unused again, and
-    /// media it added to an existing attempt is no longer charged.
-    async fn give_back(
-        &self,
-        attempt: uuid::Uuid,
-        new: bool,
-        granted: bool,
-        now: i64,
-    ) -> Result<(), Error> {
-        if new {
-            self.db.discard_replacement(attempt).await?;
-        } else if granted {
-            self.db.release_grant(attempt, now).await?;
-        } else {
-            self.db.uncharge_replacement(attempt, now).await?;
-        }
+        let finish = Finish {
+            check: check.as_ref(),
+            ..Finish::default()
+        };
+        self.finish(item, &next, status.recheck, Recheck::None, finish)
+            .await?;
         Ok(())
     }
 
@@ -1267,15 +1277,13 @@ impl Health {
             ..status
         };
         let check = history_row(item, HealthResult::Missing, Repair::ActionNeeded, reason);
+        let finish = Finish {
+            check: Some(&check),
+            ends_repair: true,
+            verdict: None,
+        };
         if self
-            .finish(
-                item,
-                &next,
-                status.recheck,
-                Recheck::None,
-                Some(&check),
-                true,
-            )
+            .finish(item, &next, status.recheck, Recheck::None, finish)
             .await?
         {
             tracing::warn!(path = %item.path, reason = %reason, "broken file needs attention");
@@ -1400,38 +1408,31 @@ impl Health {
         // file covers that the attempt has not charged needs room first (§7.4), or the
         // user's unused grant.
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
-        let admission = match self
-            .db
-            .hiding_replacement(item.id, arr.id, requested)
-            .await?
-        {
+        // The search limit is part of the same decision.
+        let (path, id) = (&item.path, item.id);
+        let admission = match self.db.hiding_replacement(id, arr.id, requested).await? {
             Some(attempt) => {
                 self.db
-                    .charge_replacement(attempt, item.id, &item.path, arr.id, kind, ids, now)
+                    .charge_replacement(attempt, id, path, arr.id, kind, ids, true, now)
                     .await?
             }
             None => {
                 self.db
-                    .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+                    .begin_replacement(id, path, arr.id, kind, ids, true, now)
                     .await?
             }
         };
-        let (attempt, new, granted) = match admission {
-            Admission::Allowed {
-                attempt,
-                new,
-                granted,
-            } => (attempt, new, granted),
+        let attempt = match admission {
+            Admission::Allowed { attempt, .. } => attempt,
             Admission::Capped { .. } => {
                 tracing::info!(path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
                 return Ok(false);
             }
+            Admission::SearchLimited => {
+                tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; searching again waits");
+                return Ok(false);
+            }
         };
-        if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
-            tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; searching again waits");
-            self.give_back(attempt, new, granted, now).await?;
-            return Ok(false);
-        }
         // Both limits admitted it: the fallback starts before its first call.
         self.db.start_fallback(attempt, now).await?;
         if let Err(error) = self.released(writing, failed.search_again()).await {
@@ -1667,6 +1668,13 @@ fn history_row(item: &Item, result: HealthResult, repair: Repair, message: &str)
         repair,
         message: (!message.is_empty()).then(|| message.to_owned()),
     }
+}
+
+/// What container evidence decided, to write with the file's state.
+#[derive(Default)]
+struct Decided {
+    check: Option<HealthCheck>,
+    verdict: Option<HealthResult>,
 }
 
 /// What a repair does after its reads: ask the Arr as planned, or wait for the

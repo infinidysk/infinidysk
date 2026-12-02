@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 24] = [
+const ALL: [&str; 25] = [
     "blobs",
     "repair_patches",
     "items",
@@ -33,6 +33,7 @@ const ALL: [&str; 24] = [
     "replacement_attempts",
     "replacement_media",
     "replacement_results",
+    "replacement_imports",
     "arr_owners",
     "arr_events",
     "config",
@@ -275,9 +276,12 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("reserve")
     );
-    db.begin_replacement(file.id, &file.path, instance, "movie", &[1], 10)
+    db.begin_replacement(file.id, &file.path, instance, "movie", &[1], false, 10)
         .await
         .expect("replacement");
+    db.link_replacement(instance, "movie", &[1], file.id, 11, "job")
+        .await
+        .expect("import");
     // The first check of a recent file is kept for a late import.
     db.report_replacement(
         file.id,

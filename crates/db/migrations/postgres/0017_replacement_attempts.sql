@@ -43,6 +43,21 @@ CREATE TABLE replacement_results (
 );
 CREATE INDEX replacement_results_checked ON replacement_results (checked_at);
 
+-- The media each imported file covers, by the Arr and download that brought it, so a
+-- replacement recorded after its successor's import webhook still finds that file.
+CREATE TABLE replacement_imports (
+    id UUID PRIMARY KEY NOT NULL,
+    successor UUID NOT NULL,
+    instance_id UUID NOT NULL,
+    kind TEXT NOT NULL,
+    media_id BIGINT NOT NULL,
+    download TEXT NOT NULL,
+    imported_at BIGINT NOT NULL,
+    UNIQUE (successor, instance_id, kind, media_id)
+);
+CREATE INDEX replacement_imports_media ON replacement_imports (instance_id, kind, media_id);
+CREATE INDEX replacement_imports_imported ON replacement_imports (imported_at);
+
 -- How many times the user asked to repair the item. A health step reads it with the
 -- item's state and writes its result only while it is unchanged, so a request made
 -- during the step is not undone by the step's older result.
