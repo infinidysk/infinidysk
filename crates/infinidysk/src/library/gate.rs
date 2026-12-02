@@ -49,6 +49,9 @@ struct Gate {
     progress: AtomicUsize,
     /// A caller gave up on the call in flight; cleared once it returns.
     stalled: AtomicBool,
+    /// The call in flight, so a caller waiting behind it can give up on it even when its
+    /// own caller is gone.
+    current: Mutex<Option<Arc<Mutex<Call>>>>,
 }
 
 impl Gates {
@@ -89,21 +92,35 @@ impl Gates {
         let lock = Arc::clone(&gate.busy).lock_owned();
         tokio::pin!(lock);
         let mut seen = gate.progress.load(Ordering::SeqCst);
+        let mut ahead = gate.current();
         let call = Arc::new(Mutex::new(Call::default()));
         let answered = loop {
             tokio::select! {
-                held = &mut lock => break Answered {
-                    gate: Arc::clone(&gate),
-                    folder: folder.to_owned(),
-                    call: Arc::clone(&call),
-                    _held: held,
-                },
+                held = &mut lock => {
+                    *gate.current.lock().unwrap_or_else(PoisonError::into_inner) =
+                        Some(Arc::clone(&call));
+                    break Answered {
+                        gate: Arc::clone(&gate),
+                        folder: folder.to_owned(),
+                        call: Arc::clone(&call),
+                        _held: held,
+                    };
+                }
                 () = tokio::time::sleep(self.stall) => {
+                    if gate.stalled.load(Ordering::SeqCst) {
+                        return Err(stalled());
+                    }
                     let now = gate.progress.load(Ordering::SeqCst);
-                    if now == seen || gate.stalled.load(Ordering::SeqCst) {
+                    if now == seen {
+                        // The call ahead stopped moving; if its own caller is gone, no one
+                        // else marks the folder stalled for the callers after this one.
+                        if let Some(ahead) = ahead.take() && gate.give_up_on(&ahead) {
+                            warn_stalled(folder);
+                        }
                         return Err(stalled());
                     }
                     seen = now;
+                    ahead = gate.current();
                 }
             }
         };
@@ -130,25 +147,16 @@ impl Gates {
                 }
             }
         }
-        // Under the lock of the call, so the worker either already returned or clears the
-        // flag once it does; a worker that returned (or panicked) never leaves it set.
-        let gave_up = {
-            let mut call = call.lock().unwrap_or_else(PoisonError::into_inner);
-            if !call.returned {
-                call.gave_up = true;
-                gate.stalled.store(true, Ordering::SeqCst);
-            }
-            call.gave_up
-        };
+        // A caller waiting behind this call may have given up on it first, and warned.
+        let marked = gate.give_up_on(&call);
+        let gave_up = call.lock().unwrap_or_else(PoisonError::into_inner).gave_up;
         match rx.try_recv() {
             Ok(result) => result.map_err(|e| Gated::Failed(e.to_string())),
             Err(_) if !gave_up => Err(Gated::Failed("the filesystem call crashed".to_owned())),
             Err(_) => {
-                warn!(
-                    folder = %folder.display(),
-                    reason = "no answer from the filesystem",
-                    "a library folder stopped answering; its library work waits until it answers again"
-                );
+                if marked {
+                    warn_stalled(folder);
+                }
                 Err(stalled())
             }
         }
@@ -159,6 +167,38 @@ impl Gates {
     pub(super) async fn settled(&self, folder: &Path) {
         drop(self.gate(folder).busy.lock().await);
     }
+}
+
+impl Gate {
+    fn current(&self) -> Option<Arc<Mutex<Call>>> {
+        self.current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Marks the folder stalled behind `call` unless it already returned; whether this
+    /// marked it. Under the lock of the call, so the worker either already returned or
+    /// clears the flag once it does; a worker that returned (or panicked) never leaves it
+    /// set, and a later call is never marked for this one.
+    fn give_up_on(&self, call: &Mutex<Call>) -> bool {
+        let mut call = call.lock().unwrap_or_else(PoisonError::into_inner);
+        let marked = !call.returned && !call.gave_up;
+        if marked {
+            call.gave_up = true;
+            self.stalled.store(true, Ordering::SeqCst);
+        }
+        drop(call);
+        marked
+    }
+}
+
+fn warn_stalled(folder: &Path) {
+    warn!(
+        folder = %folder.display(),
+        reason = "no answer from the filesystem",
+        "a library folder stopped answering; its library work waits until it answers again"
+    );
 }
 
 /// What the caller and the worker of one call know of each other.
@@ -181,6 +221,11 @@ struct Answered {
 
 impl Drop for Answered {
     fn drop(&mut self) {
+        *self
+            .gate
+            .current
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = None;
         let mut call = self.call.lock().unwrap_or_else(PoisonError::into_inner);
         call.returned = true;
         if call.gave_up {
@@ -326,6 +371,41 @@ mod tests {
         assert!(matches!(second, Err(Gated::Stalled(_))), "{second:?}");
         assert!(matches!(first.await.unwrap(), Err(Gated::Stalled(_))));
         drop(release);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_hung_call_whose_caller_left_still_turns_callers_away() {
+        let gates = Arc::new(Gates::new(SHORT));
+        let (release, work) = hang();
+        let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn({
+            let gates = Arc::clone(&gates);
+            async move {
+                gates
+                    .run(Path::new("/lib"), move |progress| {
+                        let _ = started_tx.send(());
+                        work(progress)
+                    })
+                    .await
+            }
+        });
+        started_rx.await.unwrap();
+        // The caller leaves before it gives up; its worker still hangs.
+        first.abort();
+        let _ = first.await;
+        let second = gates.run(Path::new("/lib"), |_| Ok(())).await;
+        assert!(matches!(second, Err(Gated::Stalled(_))), "{second:?}");
+
+        let third = std::pin::pin!(gates.run(Path::new("/lib"), |_| Ok(())));
+        let third = third.poll(&mut Context::from_waker(Waker::noop()));
+        assert!(
+            matches!(third, Poll::Ready(Err(Gated::Stalled(_)))),
+            "the waiter that gave up marked the folder stalled: {third:?}"
+        );
+
+        drop(release);
+        gates.settled(Path::new("/lib")).await;
+        assert_eq!(gates.run(Path::new("/lib"), |_| Ok(2)).await, Ok(2));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
