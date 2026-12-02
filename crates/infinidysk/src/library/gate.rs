@@ -61,6 +61,9 @@ impl Gates {
 
     fn gate(&self, folder: &Path) -> Arc<Gate> {
         let mut gates = self.gates.lock().unwrap_or_else(PoisonError::into_inner);
+        // A gate only the map holds has no call in flight and no caller: it is a fresh
+        // one, so folders a preview looked at once do not pile up.
+        gates.retain(|_, gate| Arc::strong_count(gate) > 1);
         Arc::clone(gates.entry(folder.to_owned()).or_default())
     }
 
@@ -381,6 +384,28 @@ mod tests {
         drop(release);
         gates.settled(Path::new("/lib")).await;
         assert_eq!(gates.run(Path::new("/lib"), |_| Ok(1)).await, Ok(1));
+    }
+
+    #[tokio::test]
+    async fn a_gate_nobody_holds_is_dropped() {
+        let gates = Gates::new(SHORT);
+        let (release, work) = hang();
+        let hung = gates.run(Path::new("/hung"), work).await;
+        assert!(matches!(hung, Err(Gated::Stalled(_))), "{hung:?}");
+        for n in 0..5 {
+            let folder = PathBuf::from(format!("/preview/{n}"));
+            assert_eq!(gates.run(&folder, move |_| Ok(n)).await, Ok(n));
+            gates.settled(&folder).await;
+        }
+        let other = gates.gate(Path::new("/other"));
+        let mut kept: Vec<_> = gates.gates.lock().unwrap().keys().cloned().collect();
+        kept.sort();
+        assert_eq!(
+            kept,
+            [PathBuf::from("/hung"), PathBuf::from("/other")],
+            "a gate a worker or caller holds stays"
+        );
+        drop((other, release));
     }
 
     #[test]
