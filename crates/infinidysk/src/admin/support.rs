@@ -389,7 +389,8 @@ async fn build(
         })
 }
 
-/// Settings with secrets, usernames and the rclone RC destination masked.
+/// Settings with secrets, usernames, the rclone RC destination and the provider proxy
+/// address masked.
 fn masked_copy(settings: &Settings) -> Settings {
     let mut settings = settings.masked();
     for p in &mut settings.providers {
@@ -398,6 +399,10 @@ fn masked_copy(settings: &Settings) -> Settings {
     mask(&mut settings.webdav.user);
     let rc = &mut settings.rclone_rc;
     for value in [&mut rc.user, &mut rc.url, &mut rc.fs] {
+        mask(value);
+    }
+    let proxy = &mut settings.network.provider_proxy;
+    for value in [&mut proxy.host, &mut proxy.username] {
         mask(value);
     }
     settings
@@ -603,27 +608,18 @@ static JSON_API_KEY: LazyLock<[(Regex, &str); 1]> = LazyLock::new(|| {
 static JSON_STRING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("the pattern is a valid literal"));
 
-/// URL query values, URL logins and `Authorization` values.
+/// URL query values, URL logins and `Authorization` values; group 2 is the part to mask.
 ///
 /// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
 /// `api-key`), since indexers and proxies spell them every way.
-static CREDENTIALS: LazyLock<[(Regex, &str); 3]> = LazyLock::new(|| {
+static CREDENTIALS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
-        (
-            re(
-                r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)[^&\s"'#\[]+"#,
-            ),
-            "${1}[REDACTED]",
+        re(
+            r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)([^&\s"'#\[]+)"#,
         ),
-        (
-            re(r#"(?i)\b([a-z][a-z0-9+.-]*://)[^/\s"'@\[]+@"#),
-            "${1}[REDACTED]@",
-        ),
-        (
-            re(r"(?i)\b(basic|bearer)\s+[A-Za-z0-9._~+/=-]{8,}"),
-            "$1 [REDACTED]",
-        ),
+        re(r#"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s"'@\[]+)@"#),
+        re(r"(?i)\b(basic|bearer)\s+([A-Za-z0-9._~+/=-]{8,})"),
     ]
 });
 
@@ -642,6 +638,8 @@ static IPV6: LazyLock<Regex> =
 struct Redactor {
     /// Longest first, so a secret containing another is replaced whole.
     secrets: Vec<String>,
+    /// The proxy host name, replaced only where it stands alone as a name.
+    host: Option<String>,
     ips: HashMap<IpAddr, usize>,
     secrets_found: usize,
     credentials_found: usize,
@@ -657,6 +655,7 @@ impl Redactor {
             &settings.webdav.password,
             &settings.webdav.download_key,
             &settings.rclone_rc.password,
+            &settings.network.provider_proxy.password,
             &settings.imports.strm_key,
         ]
         .into_iter()
@@ -664,7 +663,10 @@ impl Redactor {
         .chain(settings.arr_instances.iter().map(|a| &a.api_key))
         .map(|s| s.0.clone())
         .chain(settings.providers.iter().map(|p| p.username.clone()))
-        .chain([settings.rclone_rc.user.clone()])
+        .chain([
+            settings.rclone_rc.user.clone(),
+            settings.network.provider_proxy.username.clone(),
+        ])
         .filter(|s| s.chars().count() >= 4)
         .flat_map(|s| {
             // As it appears inside JSON strings too.
@@ -680,8 +682,13 @@ impl Redactor {
         .collect();
         secrets.sort_unstable_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
         secrets.dedup();
+        // Logs name the proxy by host. An IP address gets the alias every public one does,
+        // and a single-label name (`proxy`, `localhost`) is local and too common to replace.
+        let host = Some(settings.network.provider_proxy.host.to_ascii_lowercase())
+            .filter(|host| host.contains('.') && host.parse::<IpAddr>().is_err());
         Self {
             secrets,
+            host,
             ips: HashMap::new(),
             secrets_found: 0,
             credentials_found: 0,
@@ -689,15 +696,48 @@ impl Redactor {
     }
 
     fn redact(&mut self, text: &str) -> String {
-        let mut text = self.credentials(&*API_KEY_HEADERS, text.to_owned());
+        // API key headers first: neither a secret ending in `\` nor a query string inside a
+        // quoted value may strip the escape from an embedded quote.
+        let headed = self.credentials(&*API_KEY_HEADERS, text.to_owned());
+        let text = headed.as_str();
+        // Find every match in the same input so masking one cannot expose part of another.
+        // On the same start a secret sorts first, so it is the one counted.
+        let mut spans = Vec::new();
+        if let Some(host) = &self.host {
+            find_name(text, host, &mut spans);
+        }
         for secret in &self.secrets {
-            let n = text.matches(secret.as_str()).count();
-            if n > 0 {
-                self.secrets_found += n;
-                text = text.replace(secret.as_str(), REDACTED);
+            let mut offset = 0;
+            while let Some(at) = text[offset..].find(secret) {
+                let start = offset + at;
+                spans.push((start, start + secret.len(), Found::Secret));
+                // A later occurrence can overlap the one just found.
+                offset = start + secret.chars().next().map_or(1, char::len_utf8);
             }
         }
-        let text = self.credentials(&*CREDENTIALS, text);
+        for re in CREDENTIALS.iter() {
+            for c in re.captures_iter(text) {
+                if let Some(value) = c.get(2) {
+                    spans.push((value.start(), value.end(), Found::Credential));
+                }
+            }
+        }
+        spans.sort_unstable();
+        let mut masked = String::with_capacity(text.len());
+        let mut end = 0;
+        for (start, stop, found) in spans {
+            if start >= end {
+                masked.push_str(&text[end..start]);
+                masked.push_str(REDACTED);
+                match found {
+                    Found::Secret => self.secrets_found += 1,
+                    Found::Credential => self.credentials_found += 1,
+                }
+            }
+            end = end.max(stop);
+        }
+        masked.push_str(&text[end..]);
+        let text = masked;
         let text = IPV4.replace_all(&text, |c: &Captures| match c[2].parse::<Ipv4Addr>() {
             Ok(ip) if c.get(1).is_none() && public_v4(ip) => self.alias(ip.into()),
             _ => c[0].to_owned(),
@@ -753,6 +793,31 @@ impl Redactor {
     fn alias(&mut self, ip: IpAddr) -> String {
         let next = self.ips.len() + 1;
         format!("[IP-{}]", self.ips.entry(ip).or_insert(next))
+    }
+}
+
+/// What a masked span was, for the pack's counts.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Found {
+    Secret,
+    Credential,
+}
+
+/// Collects whole hostname matches, preserving the original byte offsets.
+fn find_name(text: &str, name: &str, spans: &mut Vec<(usize, usize, Found)>) {
+    let joined = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    for (at, _) in text.to_ascii_lowercase().match_indices(name) {
+        let end = at + name.len();
+        let before = text[..at].chars().next_back();
+        let mut after = text[end..].chars();
+        let next = after.next();
+        // A dot only continues the name when another label follows it.
+        let continues = next.is_some_and(joined)
+            || (next == Some('.') && after.next().is_some_and(|c| c.is_ascii_alphanumeric()));
+        if before.is_some_and(|c| joined(c) || c == '.') || continues {
+            continue;
+        }
+        spans.push((at, end, Found::Secret));
     }
 }
 
@@ -927,6 +992,67 @@ mod tests {
                 "GET /api X-Api-Key: [REDACTED]",
                 "GET /api X-Api-Key: ",
             ]
+        );
+    }
+
+    #[test]
+    fn redacts_the_provider_proxy_address_and_login() {
+        let mut settings = Settings::default();
+        settings.network.provider_proxy = crate::config::ProviderProxy {
+            enabled: true,
+            host: "socks.example.invalid".to_owned(),
+            port: 1080,
+            username: "proxy-login".to_owned(),
+            password: Secret("proxy-secret".to_owned()),
+        };
+        let copy = masked_copy(&settings).network.provider_proxy;
+        assert_eq!(
+            (
+                copy.host.as_str(),
+                copy.username.as_str(),
+                copy.password.0.as_str()
+            ),
+            (MASK, MASK, MASK)
+        );
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("WARN cannot use the SOCKS5 proxy proxy=socks.example.invalid proxy-login proxy-secret"),
+            "WARN cannot use the SOCKS5 proxy proxy=[REDACTED] [REDACTED] [REDACTED]"
+        );
+        assert_eq!(
+            r.redact(
+                "at SoCkS.Example.invalid. not mysocks.example.invalid or socks.example.invalid.net"
+            ),
+            "at [REDACTED]. not mysocks.example.invalid or socks.example.invalid.net"
+        );
+
+        // A query value that starts with the host or holds a secret is masked whole.
+        assert_eq!(
+            r.redact("url /x?token=socks.example.invalid_rest&apikey=abc-proxy-secret-def&a=1"),
+            "url /x?token=[REDACTED]&apikey=[REDACTED]&a=1"
+        );
+
+        // A login that is part of the host does not keep the rest of the host visible.
+        settings.network.provider_proxy.username = "socks".to_owned();
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("proxy=socks.example.invalid user=socks"),
+            "proxy=[REDACTED] user=[REDACTED]"
+        );
+
+        settings.network.provider_proxy.password = Secret("socks.example.invalid/private".into());
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("credential=socks.example.invalid/private"),
+            "credential=[REDACTED]"
+        );
+
+        // A one-word host is too common to replace.
+        settings.network.provider_proxy.host = "proxy".to_owned();
+        let mut r = Redactor::new(&settings);
+        assert_eq!(
+            r.redact("the SOCKS5 proxy works again proxy=proxy"),
+            "the SOCKS5 proxy works again proxy=proxy"
         );
     }
 }

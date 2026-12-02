@@ -2418,3 +2418,175 @@ async fn an_nzb_inspection_reports_files_stores_nothing_and_runs_one_at_a_time()
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn a_saved_provider_proxy_carries_every_provider_connection() {
+    use infinidysk_testkit::{LoopbackServer, SocksProxy, post};
+
+    let articles = post("p", "Clip.mkv", &[7u8; 2000], 1000);
+    let nzb = format!(
+        "<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">\
+         <groups><group>a.b</group></groups><segments>\
+         <segment bytes=\"1021\" number=\"1\">{}</segment>\
+         <segment bytes=\"1021\" number=\"2\">{}</segment></segments></file></nzb>",
+        articles[0].message_id, articles[1].message_id
+    );
+    let provider = LoopbackServer::start(articles).await.unwrap();
+    // Only the proxy knows this provider name.
+    let socks = SocksProxy::routing("news.invalid", 119, provider.addr())
+        .await
+        .unwrap();
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
+    assert_eq!(settings["network"]["provider_proxy"]["enabled"], false);
+    settings["providers"] = json!([{ "hostname": "news.invalid", "port": 119, "tls": false }]);
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+
+    // A draft proxy is tried without saving it, up to the provider's greeting.
+    let draft = json!({ "enabled": false, "host": "127.0.0.1", "port": socks.addr().port() });
+    let check = |proxy: &Value| {
+        admin_request(
+            "POST",
+            "/api/v1/providers/proxy-check",
+            &json!({ "proxy": proxy }).to_string(),
+        )
+    };
+    let (code, body) = send(addr, &check(&draft)).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null
+    );
+    assert_eq!(socks.connects(), ["news.invalid:119"]);
+    // Bound but not listening, so the port refuses connections and no one else can take it.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
+    let (_, body) = send(
+        addr,
+        &check(&json!({ "host": "127.0.0.1", "port": closed.port() })),
+    )
+    .await;
+    let error = serde_json::from_str::<Value>(&body).unwrap()["error"].take();
+    assert!(error.as_str().unwrap().contains("SOCKS5 proxy"), "{error}");
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let saved = serde_json::from_str::<Value>(&body).unwrap();
+    assert_eq!(saved["settings"]["network"]["provider_proxy"]["host"], "");
+
+    // Saved and on, it takes every provider connection at once.
+    let mut settings = saved["settings"].clone();
+    settings["network"]["provider_proxy"] = json!({
+        "enabled": true, "host": "127.0.0.1", "port": socks.addr().port(),
+    });
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+    let request = inspect_request(ADMIN_KEY, &[("nzb", Some("job.nzb"), &nzb)]);
+    let (code, body) = send(addr, &request).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["diagnostics"]["failure"], Value::Null, "{report}");
+    assert_eq!(report["files"][0]["size_bytes"], 2000);
+    let provider_check = admin_request(
+        "POST",
+        "/api/v1/providers/check",
+        &settings["providers"][0].to_string(),
+    );
+    let (_, body) = send(addr, &provider_check).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null,
+        "{body}"
+    );
+    assert!(socks.connects().len() >= 3, "{:?}", socks.connects());
+    assert!(socks.connects().iter().all(|c| c == "news.invalid:119"));
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
+    let (addr, cancel, server, _) = start().await;
+    let get = async || -> Value {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let patch = async |revision: &Value, proxy: Value| -> (String, Value) {
+        let body = json!({"revision": revision, "changes": {"network": {"provider_proxy": proxy}}});
+        let (code, body) = send(
+            addr,
+            &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+        )
+        .await;
+        (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+    };
+    let proxy = |password: &str| {
+        json!({"enabled": true, "host": "socks.example.invalid", "port": 1080,
+            "username": "proxy-user", "password": password})
+    };
+
+    let opened = get().await;
+    let (code, body) = patch(&opened["revision"], proxy("proxy-secret")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
+    // The provider list saves on its own and leaves the proxy on.
+    let list = json!({"providers": [{"id": "0190f6c4-0000-7000-8000-0000000000f1",
+        "name": "p", "hostname": "news.example", "enabled": false}]});
+    let (code, listed) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": list}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{listed}");
+    let body: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        true
+    );
+
+    // Another admin changes an unrelated setting; a save from the stale tab is refused.
+    let (code, _) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": {"queue": {"concurrency": 3}}})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let (code, _) = patch(&body["revision"], proxy("********")).await;
+    assert_eq!(code, "HTTP/1.1 409 Conflict");
+
+    // On the current revision a masked password keeps the saved one, and the other
+    // change stays.
+    let now = get().await;
+    let mut off = proxy("********");
+    off["enabled"] = false.into();
+    let (code, body) = patch(&now["revision"], off).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(body["settings"]["queue"]["concurrency"], 3);
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        false
+    );
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}

@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
-import { copyText, MASK, notAPassword, type Settings as Doc, useRestart, useSaveSettings, useSettings } from "../settings";
+import { copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewRequest, previewTitle } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -80,6 +80,20 @@ function rebase(draft: unknown, base: unknown, next: unknown): unknown {
   if (same(draft, base)) return next;
   if (!isObject(draft) || !isObject(base) || !isObject(next)) return draft;
   return Object.fromEntries(Object.keys(next).map((k) => [k, rebase(draft[k], base[k], next[k])]));
+}
+
+/**
+ * What `draft` changed from `base`, shaped for a settings PATCH: objects keep only their
+ * changed keys, and any other changed value is sent whole, as the server replaces lists.
+ */
+function changed(draft: Record<string, unknown>, base: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(draft)) {
+    const was = base[key];
+    if (same(value, was)) continue;
+    out[key] = isObject(value) && isObject(was) ? changed(value, was) : value;
+  }
+  return out;
 }
 
 const categories = [
@@ -544,7 +558,7 @@ export function Settings() {
   const { category: slug } = useParams();
   const category = categories.find((c) => c.slug === slug);
   const settings = useSettings();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const auth = useAuth();
   const status = useQuery({
     queryKey: ["status"],
@@ -617,7 +631,9 @@ export function Settings() {
       toast.error(passwordOffRefusal);
       return;
     }
-    save.mutate(draft, {
+    // Only what this page changed, on the revision it was read at: a stale page must not
+    // revert the provider proxy or any other setting saved elsewhere.
+    save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
       onSuccess: (view) => {
         reset(view.settings);
         toast.success("Settings saved");
