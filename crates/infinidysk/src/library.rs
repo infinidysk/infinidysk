@@ -1944,15 +1944,24 @@ impl Library {
                                         }
                                     }
                                 }
-                                if taken(&self.gates, &stems.folders, &path, f.item).await {
+                                let conflict =
+                                    match taken(&self.gates, &stems.folders, &path, f.item).await {
+                                        Ok(false) => None,
+                                        Ok(true) => Some(format!(
+                                            "name conflict: {} exists",
+                                            path.display()
+                                        )),
+                                        Err(reason) => Some(format!(
+                                            "could not check whether {} exists: {reason}",
+                                            path.display()
+                                        )),
+                                    };
+                                if let Some(reason) = conflict {
                                     p.skipped_total += 1;
                                     if p.skipped.len() < LISTED {
                                         p.skipped.push(Problem {
                                             path: f.path.display().to_string(),
-                                            reason: format!(
-                                                "name conflict: {} exists",
-                                                path.display()
-                                            ),
+                                            reason,
                                         });
                                     }
                                 }
@@ -2357,17 +2366,25 @@ async fn kept_link(gates: &Gates, f: &Found, target: &Target, reason: &'static s
     }
 }
 
-/// Whether something other than a pointer to `item` is at `path`, in one of `folders`.
-async fn taken(gates: &Gates, folders: &[PathBuf], path: &Path, item: ItemId) -> bool {
+/// Whether something other than a pointer to `item` is at `path`, in one of `folders`;
+/// an error when that could not be checked.
+async fn taken(
+    gates: &Gates,
+    folders: &[PathBuf],
+    path: &Path,
+    item: ItemId,
+) -> Result<bool, Gated> {
     let at = path.to_owned();
     gates
-        .run(&folder_of(folders, path), move |_| {
-            Ok(fs::symlink_metadata(&at).is_ok_and(|meta| {
-                classify(&at, &meta, &Known::any()).is_none_or(|f| f.item != item)
-            }))
-        })
+        .run(
+            &folder_of(folders, path),
+            move |_| match fs::symlink_metadata(&at) {
+                Ok(meta) => Ok(classify(&at, &meta, &Known::any()).is_none_or(|f| f.item != item)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            },
+        )
         .await
-        .unwrap_or_default()
 }
 
 /// The local path of the Arr-side `path`, inside a library folder.
