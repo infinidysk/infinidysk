@@ -21,8 +21,8 @@ use tower::ServiceExt as _;
 
 use super::gate::Gates;
 use super::{
-    ConversionState, Fault, INTENT, KEYS_KEY, Library, Next, Parts, PreviousKey, Run, SWEEP_KEY,
-    Sweep, folders,
+    ConversionState, Fault, INTENT, KEYS_KEY, Library, Next, Parts, PreviewRequest, PreviousKey,
+    Run, SWEEP_KEY, Sweep, folders,
 };
 use crate::arr::Discovery;
 use crate::config::{ConfigStore, LibraryDir};
@@ -605,4 +605,32 @@ async fn a_run_with_an_unread_file_does_not_start_a_key_retirement() {
     f.library.convert(&cancel).await;
     let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
     assert!(keys[0].rewritten_ms.is_some());
+}
+
+/// A preview that could not read a library file does not confirm the saved form, and
+/// says so.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_preview_with_an_unread_file_is_not_complete() {
+    let f = Fixture::new().await;
+    let unread = f.tv.join("a.mkv.strm");
+    if !Fixture::unreadable(&unread, &Fixture::legacy_strm("old")) {
+        return;
+    }
+    let settings = f.library.settings().await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let (preview, complete) = f
+        .library
+        .preview_of(&settings, &settings, &PreviewRequest::default(), &cancel)
+        .await;
+    Fixture::readable(&unread);
+    assert!(!complete);
+    assert!(
+        preview.warnings.iter().any(|w| w.contains("a.mkv.strm")),
+        "{:?}",
+        preview.warnings
+    );
+    assert!(
+        preview.folders.iter().all(|c| c.ok),
+        "the folder is still counted"
+    );
 }

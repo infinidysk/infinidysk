@@ -1874,8 +1874,8 @@ impl Library {
         }
     }
 
-    /// The preview, and whether the completed STRM directory was read: it has no folder
-    /// check of its own, so an unread one must not pass for an empty one.
+    /// The preview, and whether the completed STRM directory and every file the walks
+    /// met were read: an unread directory or file must not pass for an empty one.
     async fn preview_of(
         &self,
         settings: &Settings,
@@ -1912,6 +1912,8 @@ impl Library {
         };
         let mut per_arr: BTreeMap<Uuid, u64> = BTreeMap::new();
         let mut stems = Stems::new(folders(next));
+        // Files the walks could not read; the rest of their folders is still counted.
+        let (mut unread, mut unread_reason) = (0, None);
         for dir in &next.imports.library_dirs {
             if cancel.is_cancelled() {
                 break;
@@ -1944,7 +1946,7 @@ impl Library {
             )
             .await;
             let found = match probe {
-                Ok(()) => walk_root(&self.gates, &dir.path, &known)
+                Ok(()) => walked(&self.gates, &dir.path, &known)
                     .await
                     .map_err(|e| e.to_string()),
                 Err(reason) => Err(reason),
@@ -1954,8 +1956,10 @@ impl Library {
                     check.ok = false;
                     check.reason = Some(reason);
                 }
-                Ok(found) => {
-                    for f in &found {
+                Ok(walked) => {
+                    unread += walked.unread;
+                    unread_reason = unread_reason.or(walked.reason);
+                    for f in &walked.found {
                         let action = match self.parts.db.item(f.item).await {
                             Ok(Some(item)) => {
                                 match planned(&self.gates, f, &item, &target, &mut stems).await {
@@ -2045,13 +2049,15 @@ impl Library {
         }
         let strm_dir = &next.imports.strm_dir;
         let found = match dir_exists(&self.gates, strm_dir).await {
-            Ok(false) => Ok(Vec::new()),
-            Ok(true) => walk_root(&self.gates, strm_dir, &known).await,
+            Ok(false) => Ok(Walked::default()),
+            Ok(true) => walked(&self.gates, strm_dir, &known).await,
             Err(gated) => Err(gated),
         };
         let complete = match found {
-            Ok(found) => {
-                for f in &found {
+            Ok(walked) => {
+                unread += walked.unread;
+                unread_reason = unread_reason.or(walked.reason);
+                for f in &walked.found {
                     if let (Pointer::Strm(text), Ok(Some(item))) =
                         (&f.pointer, self.parts.db.item(f.item).await)
                         && text.trim() != target.strm(item.id, &item.name).text()
@@ -2067,6 +2073,16 @@ impl Library {
                 ));
                 false
             }
+        };
+        // An unread file may still be in an earlier form, so the saved form is not confirmed.
+        let complete = match unread_reason {
+            Some(reason) => {
+                p.warnings.push(format!(
+                    "{unread} library files could not be read, so they are not counted: {reason}"
+                ));
+                false
+            }
+            None => complete,
         };
         p.arrs = per_arr
             .into_iter()
