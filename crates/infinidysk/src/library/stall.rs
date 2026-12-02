@@ -634,3 +634,36 @@ async fn a_preview_with_an_unread_file_is_not_complete() {
         "the folder is still counted"
     );
 }
+
+/// A sweep stopped after a folder with a file it could not read keeps no position for
+/// that folder, so a later pass does not pass over the file once it reads.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_folder_with_an_unread_file_keeps_no_sweep_position() {
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let unread = f.tv.join("a.mkv.strm");
+    if !Fixture::unreadable(&unread, &Fixture::legacy_strm("old")) {
+        return;
+    }
+    let accepted = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &accepted).await;
+    std::fs::write(f.movies.join("b.mkv.strm"), Fixture::legacy_strm("old")).unwrap();
+    // Stops at the legacy STRM in `movies`, after `tv` was walked to its end.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    f.library.sweep(&cancel).await;
+    Fixture::readable(&unread);
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.next_ms, 0, "the sweep stopped at the legacy STRM");
+    assert!(
+        !swept.positions.contains_key(&f.tv.display().to_string()),
+        "{:?}",
+        swept.positions
+    );
+}

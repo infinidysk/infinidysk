@@ -2141,6 +2141,12 @@ impl Library {
                 self.writing(self.store(SWEEP_KEY, &state)).await;
                 return;
             };
+            // A folder with a file it could not read keeps no position, so a later pass
+            // walks all of it again instead of passing over that file once it reads.
+            let checked = walked.unread == 0;
+            if !checked {
+                state.positions.remove(root);
+            }
             unread += walked.unread;
             reason = reason.or(walked.reason);
             let after = state.positions.get(root).cloned().unwrap_or_default();
@@ -2186,12 +2192,16 @@ impl Library {
                         warn!(path = %f.path.display(), %reason, "could not rewrite a STRM in C#'s earlier key form");
                     }
                 }
-                state
-                    .positions
-                    .insert(root.clone(), f.path.to_string_lossy().into_owned());
+                if checked {
+                    state
+                        .positions
+                        .insert(root.clone(), f.path.to_string_lossy().into_owned());
+                }
                 tokio::time::sleep(SWEEP_PACE).await;
             }
-            state.positions.insert(root.clone(), char::MAX.to_string());
+            if checked {
+                state.positions.insert(root.clone(), char::MAX.to_string());
+            }
         }
         if state.found > 0 {
             info!(
