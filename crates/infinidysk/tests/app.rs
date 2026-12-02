@@ -2042,8 +2042,8 @@ async fn rclone_forget_finishes_before_the_owning_arr_is_told() {
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
-    let (sample, unknown) = (JobId::new(), JobId::new());
-    for job in [sample, unknown] {
+    let (sample, unknown, single, pack) = (JobId::new(), JobId::new(), JobId::new(), JobId::new());
+    for job in [sample, unknown, single, pack] {
         let history = HistoryEntry {
             id: job,
             created_at: 1,
@@ -2091,7 +2091,9 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         json!([{ "kind": "download", "title": "release", "messages": ["Unknown Series"] }])
     );
 
-    // A queue longer than one poll reads shows as read in part until a poll reads all of it.
+    // A queue longer than one poll reads shows as read in part until a poll reads all of
+    // it. Meanwhile a download whose entries are all in view is still settled, and one
+    // split at the end of the read is shown if it needs the user but otherwise waits.
     let other = |id: i64| {
         json!({
             "id": id, "title": "other", "downloadId": format!("other {id}"),
@@ -2099,12 +2101,45 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             "trackedDownloadState": "downloading", "statusMessages": [],
         })
     };
-    *QUEUE.lock().unwrap() = (100..10_101).map(other).collect();
-    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-    series_queue_issues(addr, deadline, |issues| *issues == partial).await;
-    QUEUE.lock().unwrap().truncate(3);
-    series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
+    *QUEUE.lock().unwrap() = std::iter::once(record(20, single, "sab 1", "Sample"))
+        .chain((100..10_098).map(other))
+        .chain((30..33).map(|id| record(id, pack, "sab 1", "Sample")))
+        .collect();
+    let removed = |id: i64| {
+        format!(
+            "/sonarr/api/v3/queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false"
+        )
+    };
+    // Each step waits for up to two polls of 50 pages each, 10 s apart.
+    let step = || std::time::Instant::now() + std::time::Duration::from_secs(45);
+    // The first poll removes the single download and reads one entry of the pack; the next
+    // reads two entries of the pack and reports the 10,001 left.
+    let partial = |total: usize| json!({ "kind": "partial_queue", "read": 10_000, "total": total });
+    series_queue_issues(addr, step(), |issues| *issues == json!([partial(10_001)])).await;
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
+    // A download split at the end that needs the user is shown.
+    QUEUE.lock().unwrap().splice(
+        9_998..9_998,
+        (40..42).map(|id| record(id, unknown, "sab 1", "Unknown Series")),
+    );
+    let user = json!({ "kind": "download", "title": "release", "messages": ["Unknown Series"] });
+    series_queue_issues(addr, step(), |issues| {
+        *issues == json!([user, partial(10_003)])
+    })
+    .await;
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
+    QUEUE.lock().unwrap().retain(|r| r["title"] != "other");
+    let deadline = step();
+    while !REMOVED.lock().unwrap().contains(&removed(30)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the whole pack was not settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    series_queue_issues(addr, deadline, |issues| *issues == json!([user])).await;
 }
 
 /// The `queue_issues` of the Arr named `series` once `done` accepts them.

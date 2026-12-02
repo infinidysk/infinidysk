@@ -38,6 +38,10 @@ pub struct Queue {
     /// In the Arr's order.
     pub entries: Vec<Entry>,
     pub completeness: Completeness,
+    /// The download that may have entries past the end of a partly read queue; every
+    /// other download in `entries` is whole. Only APIs that list one download as several
+    /// records (Sonarr's v3 API and the Arrs built like it) cut one.
+    pub cut: Option<String>,
 }
 
 /// How much of the queue one read saw. Counts are raw records, including those without
@@ -133,10 +137,15 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
     let s = Session::open(http, arr).await?;
     let mut entries = Vec::new();
     let (mut read, mut total, mut fresh, mut end) = (0, None, false, false);
+    let mut last = None;
     for page in 1..=MAX_PAGES {
         let body: Value = fetch(call(&s, Method::GET, "queue").query(&[
             ("page", page.to_string().as_str()),
             ("pageSize", PAGE.to_string().as_str()),
+            // `cut` relies on this order; it is the Arr's default, asked for so an
+            // implementation with another default still keeps a download together.
+            ("sortKey", "timeleft"),
+            ("sortDirection", "ascending"),
             ("includeUnknownSeriesItems", "true"),
             ("includeUnknownMovieItems", "true"),
             ("includeUnknownArtistItems", "true"),
@@ -155,6 +164,9 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
         fresh = reported.is_some();
         total = reported.or(total);
         read += records.len();
+        if let Some(record) = records.last() {
+            last = record["downloadId"].as_str().map(str::to_owned);
+        }
         entries.extend(records.iter().filter_map(entry));
         if records.len() < PAGE {
             end = true;
@@ -174,7 +186,27 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
     Ok(Queue {
         entries,
         completeness,
+        cut: cut(s.api, s.arr.profile, completeness, last),
     })
+}
+
+/// The download of the last record read (`last`), when the read stopped short and the
+/// API can list one download as several records. The queue is read sorted by time left,
+/// which every record of a download shares (as it does the progress the Arr sorts on
+/// next), and the sort is stable, so a download's records sit next to each other and
+/// only that download can continue past the read. A last record without a
+/// download id ends no download we track. Radarr and Sonarr's v5 API list one record per
+/// download, so nothing is cut there.
+fn cut(
+    api: Api,
+    profile: Profile,
+    completeness: Completeness,
+    last: Option<String>,
+) -> Option<String> {
+    let splits = api == Api::Classic && profile != Profile::Radarr;
+    (splits && !completeness.is_complete())
+        .then_some(last)
+        .flatten()
 }
 
 /// Removes entry `id` and the download from our client (which keeps its content). With a
@@ -287,6 +319,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn cuts_only_where_one_download_can_take_several_records() {
+        let short = Completeness::Incomplete {
+            total: 10_001,
+            read: 10_000,
+        };
+        let cut = |api, profile, completeness| cut(api, profile, completeness, Some("d".into()));
+        for profile in [
+            Profile::Sonarr,
+            Profile::Lidarr,
+            Profile::Chaptarr,
+            Profile::Whisparr,
+            Profile::Sportarr,
+        ] {
+            assert_eq!(
+                cut(Api::Classic, profile, short).as_deref(),
+                Some("d"),
+                "{profile:?}"
+            );
+        }
+        assert_eq!(cut(Api::Classic, Profile::Radarr, short), None);
+        assert_eq!(cut(Api::V5, Profile::Sonarr, short), None);
+        assert_eq!(
+            cut(Api::Classic, Profile::Sonarr, Completeness::Complete),
+            None
+        );
+    }
 
     #[test]
     fn judges_messages() {
