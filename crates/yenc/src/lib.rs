@@ -7,6 +7,8 @@
 
 mod block;
 #[cfg(target_arch = "aarch64")]
+mod crc;
+#[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
 mod parity;
@@ -68,6 +70,10 @@ pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
 ///
 /// Pass `0` as `crc` for the first chunk.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(crc) = crc::one_chain(crc, data) {
+        return crc;
+    }
     let mut hasher = crc32fast::Hasher::new_with_initial(crc);
     hasher.update(data);
     hasher.finalize()
