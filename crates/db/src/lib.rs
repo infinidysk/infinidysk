@@ -658,7 +658,8 @@ pub struct Handoff {
     pub path: String,
     /// The item it points at or copies.
     pub item: ItemId,
-    /// The job it was handed off with; absent for files carried over from C#.
+    /// The job it was handed off with; absent when C# recorded none or its history row
+    /// was not imported.
     pub job: Option<JobId>,
     /// Set for copies, which hold the item's bytes.
     pub size: Option<u64>,
@@ -1612,6 +1613,31 @@ impl Db {
             tx.commit().await?;
         });
         Ok(())
+    }
+
+    /// Sets the job of recorded handoffs that have none, where the recorded path and item
+    /// both match and the job's history row exists. A handoff without a job is skipped.
+    /// Returns how many rows changed.
+    pub async fn fill_handoff_jobs(&self, files: &[Handoff]) -> Result<u64, Error> {
+        let sql = "UPDATE handoff_files SET job_id = $3 \
+                   WHERE path = $1 AND item_id = $2 AND job_id IS NULL \
+                   AND EXISTS (SELECT 1 FROM history WHERE id = $3)";
+        let mut filled = 0;
+        on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            for f in files {
+                let Some(job) = f.job else { continue };
+                let done = sqlx::query(sql)
+                    .bind(&f.path)
+                    .bind(f.item.0)
+                    .bind(job.0)
+                    .execute(&mut *tx)
+                    .await?;
+                filled += done.rows_affected();
+            }
+            tx.commit().await?;
+        });
+        Ok(filled)
     }
 
     /// The item a handoff file at `path` points at.
