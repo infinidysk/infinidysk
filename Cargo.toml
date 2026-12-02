@@ -18,14 +18,16 @@ argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
 bytes = "1.12.1"
+bzip2 = "0.6.1"
 cmake = "0.1"
 crc32fast = "1.5.2"
+encoding_rs = "0.8.42"
 flate2 = "1.1.10"
 futures-util = { version = "0.3.34", default-features = false }
 hmac = "0.13.0"
 http-body-util = "0.1.5"
 httpdate = "1.0.3"
-infinidysk-fuse = { version = "0.11.0", features = ["tokio-runtime", "unprivileged"] }
+infinidysk-fuse = { version = "0.12.0", features = ["tokio-runtime", "unprivileged"] }
 ipnet = "2.12.2"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 lzma-rs = { version = "0.3.0", default-features = false }

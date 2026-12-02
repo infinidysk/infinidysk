@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use infinidysk_core::repair::Omitted;
@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
+use crate::downloads::Downloads;
 use crate::missing::Missing;
 use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -64,6 +65,9 @@ pub struct Client {
     preempt: Arc<Mutex<Option<CancellationToken>>>,
     /// Requests admitted and not yet finished.
     admitted: Arc<AtomicUsize>,
+    /// Download budgets a [`Client::replace`] swapped out. Requests admitted under them can
+    /// still hold their slots, which the current budget does not count.
+    retired: Mutex<Vec<Weak<Downloads>>>,
 }
 
 /// Exclusive use of the providers for a diagnostic: background requests wait at
@@ -129,6 +133,7 @@ impl Client {
             gate: Arc::default(),
             preempt: Arc::default(),
             admitted: Arc::default(),
+            retired: Mutex::default(),
         };
         client.replace(providers);
         client
@@ -174,15 +179,27 @@ impl Client {
                         breaker: Breaker::new(),
                     }
                 })
-                .collect()
+                .collect::<Arc<[Entry]>>()
         };
-        std::mem::replace(
+        let previous = std::mem::replace(
             &mut *self
                 .providers
                 .write()
                 .unwrap_or_else(PoisonError::into_inner),
-            next,
-        )
+            Arc::clone(&next),
+        );
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        for old in previous.iter().map(|e| e.provider.pool.downloads()) {
+            let kept = next
+                .iter()
+                .any(|e| Arc::ptr_eq(e.provider.pool.downloads(), old));
+            let known = retired.iter().any(|r| r.as_ptr() == Arc::as_ptr(old));
+            if !kept && !known {
+                retired.push(Arc::downgrade(old));
+            }
+        }
+        drop(retired);
+        previous
     }
 
     /// Sets the [`BodySink`]; only the first call takes effect.
@@ -331,6 +348,25 @@ impl Client {
         self.snapshot()
             .first()
             .map(|e| e.provider.pool.free_permits())
+    }
+
+    /// Global download permits in all. `None` without providers, and while requests
+    /// admitted before a [`Client::replace`] still hold slots of the replaced budget:
+    /// those slots count against neither budget, so held and total do not compare.
+    #[must_use]
+    pub fn total_permits(&self) -> Option<usize> {
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|r| {
+            r.upgrade()
+                .is_some_and(|d| d.available_permits() < d.total_permits())
+        });
+        if !retired.is_empty() {
+            return None;
+        }
+        drop(retired);
+        self.snapshot()
+            .first()
+            .map(|e| e.provider.pool.total_permits())
     }
 
     /// Open connections across providers, and how many have no request on them.

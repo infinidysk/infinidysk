@@ -26,7 +26,8 @@ pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
 pub use bandwidth::Bandwidth;
 pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
 pub use connection::{
-    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Timing, TlsMode,
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
+    TlsMode,
 };
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};

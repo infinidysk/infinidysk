@@ -1,9 +1,9 @@
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Defect, Error, FileQuery, FileSort, FirstCheck, Handoff, HealthCheck,
-    HealthResult, HealthState, HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus,
-    ListingChange, MediaProbe, OwnedFile, ProbeAttempt, ProbeOutcome, QueueEntry, Recheck, Repair,
-    SubtreeStats,
+    HealthFilter, HealthResult, HealthState, HealthStatus, HistoryEntry, HistoryQuery, Item,
+    JobStatus, ListingChange, MediaProbe, OwnedFile, ProbeAttempt, ProbeOutcome, QueueEntry,
+    Recheck, Repair, SubtreeStats,
 };
 
 /// Exercises the tree, blob and config paths that must behave the same on both backends.
@@ -51,9 +51,8 @@ async fn exercise(db: &Db) {
         .map(|i| i.name)
         .collect();
     assert_eq!(names, ["a.mkv", "b.mkv"]);
-    let mut names = db.child_names(dir.id).await.expect("query");
-    names.sort();
-    assert_eq!(names, ["a.mkv", "b.mkv"]);
+    assert!(db.has_child_named(dir.id, "A.MKV").await.expect("query"));
+    assert!(!db.has_child_named(dir.id, "c.mkv").await.expect("query"));
     let ids = |items: Vec<Item>| items.into_iter().map(|i| i.id).collect::<Vec<_>>();
     assert_eq!(
         ids(db.files_in_id_range(dir.id, None).await.expect("query")),
@@ -795,6 +794,22 @@ async fn exercise(db: &Db) {
         "no such item"
     );
 
+    // A removal confirmed for one file count goes only while the folder holds that many.
+    let held = Item::child(&content, "held", ItemKind::Directory).expect("valid");
+    let inner = Item::child(&held, "d", ItemKind::Directory).expect("valid");
+    let one = Item::child(&inner, "1.mkv", ItemKind::NzbFile).expect("valid");
+    let two = Item::child(&held, "2.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[held.clone(), inner, one, two], &[])
+        .await
+        .expect("insert");
+    assert!(
+        !db.delete_item_holding(held.id, 1).await.expect("delete"),
+        "it holds two files"
+    );
+    assert!(db.item(held.id).await.expect("query").is_some());
+    assert!(db.delete_item_holding(held.id, 2).await.expect("delete"));
+    assert_eq!(db.item(held.id).await.expect("query"), None);
+
     db.push_arr_event(a, b"1").await.expect("push");
     db.push_arr_event(b, b"2").await.expect("push");
     let (id, arr, body) = db.next_arr_event().await.expect("query").expect("stored");
@@ -865,7 +880,6 @@ async fn exercise(db: &Db) {
     );
     assert!(db.item(content.id).await.expect("query").is_some());
     unlinked(db).await;
-    restored_nzb_links(db).await;
     first_checks(db).await;
     listing_changes_follow_committed_writes(db).await;
 }
@@ -1298,19 +1312,100 @@ async fn unlinked(db: &Db) {
         .filter(|p| p.starts_with("/content/maint/"))
         .collect();
     assert_eq!(paths, std::slice::from_ref(&loose_file.path));
-    assert!(
-        !db.delete_unlinked(kept_file.id, before)
+    let records = async || -> Vec<(ItemId, i64, i64)> {
+        let mut rows: Vec<_> = db
+            .unlinked_records()
             .await
-            .expect("delete")
+            .expect("records")
+            .into_iter()
+            .map(|r| (r.id, r.first_seen_at, r.last_seen_at))
+            .collect();
+        rows.sort_unstable();
+        rows
+    };
+    let both = [kept_file.id, loose_file.id];
+    db.note_unlinked(&both, &[loose_file.id, kept_file.id, ItemId::new()], 100, 0)
+        .await
+        .expect("note");
+    let mut expected = vec![(kept_file.id, 100, 100), (loose_file.id, 100, 100)];
+    expected.sort_unstable();
+    assert_eq!(records().await, expected, "a missing item gets no record");
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 200, 50)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 100, 200)],
+        "a file no longer unlinked loses its record; one seen again keeps its first sighting"
+    );
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 300, 250)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 300, 300)],
+        "a record last seen too long ago starts over"
+    );
+    db.note_unlinked(&both, &[], 400, 250).await.expect("note");
+    assert_eq!(
+        records().await,
+        [(loose_file.id, 300, 300)],
+        "an unlinked file the run did not see keeps a fresh record"
+    );
+    db.note_unlinked(&both, &[], 400, i64::MAX)
+        .await
+        .expect("note");
+    assert_eq!(
+        records().await,
+        [],
+        "an unlinked file the run did not see loses a stale record"
+    );
+    db.note_unlinked(&[loose_file.id], &[loose_file.id], 300, 0)
+        .await
+        .expect("note");
+    db.note_unlinked(&both, &both, before, 0)
+        .await
+        .expect("note");
+
+    assert!(
+        !db.delete_unlinked(kept_file.id, before, before)
+            .await
+            .expect("delete"),
+        "history keeps a file whatever the cleanup saw"
     );
     assert!(
-        !db.delete_unlinked(loose_file.id, 0).await.expect("delete"),
+        !db.delete_unlinked(loose_file.id, before, 299)
+            .await
+            .expect("delete"),
+        "a file first seen unlinked too recently stays"
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, before + 1, 300)
+            .await
+            .expect("delete"),
+        "a file the deleting run did not see unlinked stays"
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, 0, 300)
+            .await
+            .expect("delete"),
         "files added after the run started stay"
     );
     assert!(
-        db.delete_unlinked(loose_file.id, before)
+        db.delete_unlinked(loose_file.id, before, 300)
             .await
             .expect("delete")
+    );
+    assert!(
+        !db.delete_unlinked(loose_file.id, before, 300)
+            .await
+            .expect("delete"),
+        "a file already gone is not reported removed again"
+    );
+    assert_eq!(
+        records().await,
+        [(kept_file.id, before, before)],
+        "a removed file's record goes with it"
     );
     assert_eq!(
         db.delete_empty_dirs(before).await.expect("sweep"),
@@ -1339,87 +1434,6 @@ async fn unlinked(db: &Db) {
     assert_eq!(db.children(cat.id).await.expect("remaining").len(), 2);
     assert_eq!(db.delete_empty_dirs(before).await.expect("second batch"), 1);
     assert_eq!(db.delete_empty_dirs(before).await.expect("finished"), 0);
-}
-
-async fn restored_nzb_links(db: &Db) {
-    let content = db
-        .item(ItemId::CONTENT)
-        .await
-        .expect("NZB recovery fixture")
-        .expect("NZB recovery fixture");
-    let item = Item::child(&content, "restored", ItemKind::NzbFile).expect("NZB recovery fixture");
-    let download = BlobId::new();
-    db.insert(std::slice::from_ref(&item), &[(download, b"nzb")])
-        .await
-        .expect("NZB recovery fixture");
-    let history = HistoryEntry {
-        id: JobId::new(),
-        created_at: 1,
-        file_name: "restored.nzb".into(),
-        job_name: "restored".into(),
-        category: String::new(),
-        status: JobStatus::Completed,
-        total_bytes: 0,
-        download_seconds: 0,
-        fail_message: None,
-        download_dir: None,
-        nzb_blob: None,
-        storage: None,
-    };
-    db.import_history(std::slice::from_ref(&history))
-        .await
-        .expect("NZB recovery fixture");
-    let (items, histories) = db.missing_nzb_links().await.expect("NZB recovery fixture");
-    assert!(items.contains(&item.id));
-    assert!(histories.contains(&history.id));
-    let missing = BlobId::new();
-    assert_eq!(
-        db.restore_nzb_links(&[(item.id, missing)], &[(history.id, missing)])
-            .await
-            .expect("NZB recovery fixture"),
-        0
-    );
-    assert_eq!(
-        db.restore_nzb_links(&[(item.id, download)], &[(history.id, download)])
-            .await
-            .expect("NZB recovery fixture"),
-        2
-    );
-    let other = BlobId::new();
-    db.insert(&[], &[(other, b"other")])
-        .await
-        .expect("NZB recovery fixture");
-    assert_eq!(
-        db.restore_nzb_links(&[(item.id, other)], &[(history.id, other)])
-            .await
-            .expect("NZB recovery fixture"),
-        0
-    );
-    assert_eq!(
-        db.item(item.id)
-            .await
-            .expect("NZB recovery fixture")
-            .expect("NZB recovery fixture")
-            .nzb_blob,
-        Some(download)
-    );
-    assert_eq!(
-        db.history_entry(history.id)
-            .await
-            .expect("NZB recovery fixture")
-            .expect("NZB recovery fixture")
-            .nzb_blob,
-        Some(download)
-    );
-    assert_eq!(
-        db.restore_nzb_links(&[(ItemId::new(), download)], &[(JobId::new(), download)])
-            .await
-            .expect("NZB recovery fixture"),
-        0
-    );
-    let (items, histories) = db.missing_nzb_links().await.expect("NZB recovery fixture");
-    assert!(!items.contains(&item.id));
-    assert!(!histories.contains(&history.id));
 }
 
 /// An owner insert still in progress when cleanup checks the item keeps the item.
@@ -1500,6 +1514,149 @@ async fn adoption_during_cleanup_keeps_the_item(db: &Db, url: &str) {
     assert_eq!(db.owner_instances(id).await.expect("query"), [arr]);
 }
 
+/// A job folder, a file in it, its health check and its history entry, all named with
+/// upper-case letters beyond ASCII.
+struct UnicodeNames {
+    category: ItemId,
+    file: ItemId,
+    job: JobId,
+}
+
+async fn unicode_names(db: &Db) -> UnicodeNames {
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let category = Item::child(&content, "fold", ItemKind::Directory).expect("valid");
+    let dir = Item::child(&category, "Été Über", ItemKind::Directory).expect("valid");
+    let file = Item::child(&dir, "ÉPISODE.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[category.clone(), dir.clone(), file.clone()], &[])
+        .await
+        .expect("insert");
+    db.record_health_check(&HealthCheck {
+        created_at: 9,
+        item_id: file.id,
+        path: file.path.clone(),
+        result: HealthResult::Healthy,
+        repair: Repair::None,
+        message: None,
+    })
+    .await
+    .expect("record");
+    let job = JobId::new();
+    db.add_history(
+        &HistoryEntry {
+            id: job,
+            created_at: 9,
+            file_name: "ÜBERSICHT.nzb".into(),
+            job_name: "Été Über".into(),
+            category: "fold".into(),
+            status: JobStatus::Completed,
+            total_bytes: 1,
+            download_seconds: 1,
+            fail_message: None,
+            download_dir: Some(dir.id),
+            nzb_blob: None,
+            storage: None,
+        },
+        &[],
+        &[],
+    )
+    .await
+    .expect("history");
+    UnicodeNames {
+        category: category.id,
+        file: file.id,
+        job,
+    }
+}
+
+/// Searches find non-ASCII names whatever the case of the query, and a sibling that
+/// differs only in case is taken, the same on both backends.
+async fn unicode_names_match(db: &Db, names: &UnicodeNames) {
+    for name in ["Été Über", "été über", "ÉTÉ ÜBER"] {
+        assert!(
+            db.has_child_named(names.category, name)
+                .await
+                .expect("query"),
+            "{name}"
+        );
+    }
+    assert!(
+        !db.has_child_named(names.category, "Ete Uber")
+            .await
+            .expect("query")
+    );
+    assert!(
+        !db.has_child_named(ItemId::CONTENT, "été über")
+            .await
+            .expect("query"),
+        "only siblings count"
+    );
+    for search in ["ÉPISODE", "épisode", "ÉTÉ ÜB"] {
+        let (rows, total) = db
+            .files(&FileQuery {
+                search: Some(search),
+                files_only: true,
+                limit: 10,
+                ..FileQuery::default()
+            })
+            .await
+            .expect("query");
+        let ids: Vec<ItemId> = rows.into_iter().map(|r| r.item.id).collect();
+        assert_eq!((ids, total), (vec![names.file], 1), "{search}");
+    }
+    for search in ["ÉPISODE", "épisode"] {
+        let filter = HealthFilter {
+            search: Some(search),
+            result: None,
+        };
+        let checks = db.health_checks(filter, 10).await.expect("query");
+        let ids: Vec<ItemId> = checks.into_iter().map(|(c, _)| c.item_id).collect();
+        assert_eq!(ids, [names.file], "{search}");
+    }
+    for search in ["ÉTÉ", "été über", "übersicht"] {
+        let q = HistoryQuery {
+            search: Some(search),
+            ..HistoryQuery::default()
+        };
+        assert_eq!(history_ids(db, q).await, (vec![names.job], 1), "{search}");
+    }
+}
+
+/// Rows written before the folded columns existed are folded in Rust when the migration
+/// adds them, so searches and sibling checks find them too.
+#[tokio::test]
+async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
+    let path = temp_sqlite();
+    let url = format!("sqlite:{}", path.display());
+    let db = Db::connect(&url).await.expect("connect");
+    let names = unicode_names(&db).await;
+    db.close().await;
+    let pool = sqlx::SqlitePool::connect(&url).await.expect("open");
+    sqlx::raw_sql(
+        "DROP TABLE unlinked_files; \
+         DROP INDEX items_parent_folded; DROP INDEX items_unfolded; \
+         DROP INDEX history_unfolded; DROP INDEX health_checks_unfolded; \
+         ALTER TABLE items DROP COLUMN name_folded; ALTER TABLE items DROP COLUMN path_folded; \
+         ALTER TABLE history DROP COLUMN job_name_folded; \
+         ALTER TABLE history DROP COLUMN file_name_folded; \
+         ALTER TABLE health_checks DROP COLUMN path_folded; \
+         ALTER TABLE items DROP COLUMN blocklist_arr; \
+         ALTER TABLE items DROP COLUMN blocklist_since; \
+         DELETE FROM _sqlx_migrations WHERE version >= 13;",
+    )
+    .execute(&pool)
+    .await
+    .expect("old schema");
+    pool.close().await;
+    let db = Db::connect(&url).await.expect("upgrade");
+    unicode_names_match(&db, &names).await;
+    db.close().await;
+    remove_set(&path);
+}
+
 #[tokio::test]
 async fn sqlite_storage_round_trips() {
     let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
@@ -1507,6 +1664,8 @@ async fn sqlite_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
+    let names = unicode_names(&db).await;
+    unicode_names_match(&db, &names).await;
     db.close().await;
     for suffix in ["", "-wal", "-shm"] {
         let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
@@ -1590,6 +1749,8 @@ async fn postgres_storage_round_trips() {
     let db = Db::connect(&url).await.expect("connect");
     exercise(&db).await;
     adoption_during_cleanup_keeps_the_item(&db, &url).await;
+    let names = unicode_names(&db).await;
+    unicode_names_match(&db, &names).await;
     db.close().await;
     let drop = sqlx::AssertSqlSafe(format!("DROP DATABASE {name}"));
     sqlx::query(drop).execute(&admin).await.expect("drop");
@@ -1787,6 +1948,9 @@ async fn cleanup_survives_a_concurrent_sqlite_writer() {
     .await
     .expect("insert");
     let before = infinidysk_db::now_ms() + 1;
+    db.note_unlinked(&[file.id], &[file.id], before, 0)
+        .await
+        .expect("note");
 
     let d = db.clone();
     assert!(under_contention(&url, async move { d.delete_unowned(unowned.id).await }).await);
@@ -1794,10 +1958,9 @@ async fn cleanup_survives_a_concurrent_sqlite_writer() {
     assert!(under_contention(&url, async move { d.delete_without_files(folder.id).await }).await);
     let d = db.clone();
     assert!(
-        under_contention(
-            &url,
-            async move { d.delete_unlinked(file.id, before).await }
-        )
+        under_contention(&url, async move {
+            d.delete_unlinked(file.id, before, before).await
+        })
         .await
     );
     let d = db.clone();
@@ -1992,6 +2155,8 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         "playback.mkv",
         "later.mkv",
         "postponed.mkv",
+        "confirm.mkv",
+        "later-confirm.mkv",
     ];
     let mut files = Vec::new();
     let mut blobs = Vec::new();
@@ -2010,6 +2175,8 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         (4, HealthState::Suspect, 1, Recheck::Playback),
         (5, HealthState::Hidden, 1_000, Recheck::None),
         (6, HealthState::Unchecked, 2_000, Recheck::None),
+        (7, HealthState::Suspect, 10, Recheck::None),
+        (8, HealthState::Suspect, 11, Recheck::None),
     ] {
         let status = HealthStatus {
             state,
@@ -2032,6 +2199,9 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
     let due = ids(db.due_health_work(10, true, 10).await.expect("due"));
     let schedule = ids(db.health_schedule(10, true, 10).await.expect("schedule"));
 
-    assert_eq!(due, [4, 1, 2, 0, 3].map(|index| files[index].id));
-    assert_eq!(schedule, [4, 1, 2, 0, 3, 5, 6].map(|index| files[index].id));
+    assert_eq!(due, [4, 1, 2, 7, 0, 3].map(|index| files[index].id));
+    assert_eq!(
+        schedule,
+        [4, 1, 2, 7, 0, 3, 8, 5, 6].map(|index| files[index].id)
+    );
 }

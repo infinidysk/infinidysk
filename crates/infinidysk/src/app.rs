@@ -412,7 +412,7 @@ pub async fn serve(
         db.close().await;
         return Ok(Exit::Stopped);
     }
-    crate::upgrade::stamp_migrated(&db, &boot.config_dir).await;
+    crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;
@@ -420,7 +420,6 @@ pub async fn serve(
         .generate_missing_secrets()
         .await
         .context("storing generated secrets")?;
-    crate::upgrade::keep_unowned_migrated(&db, &mut store).await;
     crate::maintenance::schedule_dead_links(&db, &mut store).await;
     let settings = store.settings().clone();
     infinidysk_core::enable_experiments(&settings.experiments);
@@ -594,13 +593,6 @@ pub async fn serve(
         let health = Arc::clone(&health);
         tokio::spawn(async move { health.run().await })
     };
-    tokio::spawn(crate::upgrade::retry_skipped(
-        db.clone(),
-        boot.config_dir.clone(),
-        Arc::clone(&client),
-        settings.clone(),
-        cancel.clone(),
-    ));
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
     tokio::spawn({
         let health = Arc::clone(&health);
@@ -716,7 +708,7 @@ pub async fn serve(
         tokio::spawn(async move { metrics.run(cancel).await })
     };
 
-    let legacy_strm = crate::upgrade::legacy_strm(&db).await;
+    let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
     let dav = Arc::new(WebDav {
         vfs: Arc::clone(&vfs),
         queue: Arc::clone(&queue),
@@ -952,6 +944,10 @@ pub async fn serve(
     warm_task.abort();
     optimize_task.abort();
     database.stop().await;
+    // The server has stopped, so no request counts another use.
+    if let Some(saver) = legacy_strm_saver {
+        saver.finish(DRAIN).await;
+    }
     let _ = metrics_task.await;
     let _ = quota_task.await;
     #[cfg(target_os = "linux")]

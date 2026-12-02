@@ -721,7 +721,10 @@ export function TextConfirmDialog({
   );
 }
 
-/** One table-row action; `href` downloads, `confirm` asks first and marks the action destructive. */
+/**
+ * One table-row action; `href` downloads, `confirm` asks first and marks the action destructive. `destructive` marks
+ * an action that opens its own confirmation dialog.
+ */
 export type RowAction = {
   label: string;
   icon: ReactNode;
@@ -729,6 +732,7 @@ export type RowAction = {
   href?: string;
   disabled?: boolean;
   confirm?: { title: string; message: ReactNode; confirm: string };
+  destructive?: boolean;
 };
 
 /**
@@ -740,8 +744,9 @@ export function RowActions({ name, actions }: { name: string; actions: (RowActio
   const list = actions.filter((a): a is RowAction => !!a);
   const inline = list.length <= 2 ? list : list.slice(0, 1);
   const rest = list.slice(inline.length);
-  const safe = rest.filter((a) => !a.confirm);
-  const destructive = rest.filter((a) => a.confirm);
+  const isDestructive = (a: RowAction) => !!a.confirm || !!a.destructive;
+  const safe = rest.filter((a) => !isDestructive(a));
+  const destructive = rest.filter(isDestructive);
   const run = (a: RowAction) => (a.confirm ? setConfirming(a) : a.onSelect?.());
   const item = (a: RowAction) =>
     a.href ? (
@@ -752,7 +757,7 @@ export function RowActions({ name, actions }: { name: string; actions: (RowActio
         </a>
       </DropdownMenuItem>
     ) : (
-      <DropdownMenuItem key={a.label} variant={a.confirm ? "destructive" : "default"} disabled={a.disabled} onSelect={() => run(a)}>
+      <DropdownMenuItem key={a.label} variant={isDestructive(a) ? "destructive" : "default"} disabled={a.disabled} onSelect={() => run(a)}>
         {a.icon}
         {a.label}
       </DropdownMenuItem>

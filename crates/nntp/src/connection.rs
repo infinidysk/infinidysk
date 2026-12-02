@@ -1,10 +1,11 @@
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
+use bytes::Bytes;
 use infinidysk_core::wait::{age, now_ns};
 use infinidysk_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use rustls::pki_types::ServerName;
@@ -283,17 +284,111 @@ impl AsyncWrite for Metered {
     }
 }
 
-/// Receives a body's decoded bytes as they arrive, as `(offset, chunk)`, for a reader
-/// that cannot wait for the whole article. Nothing is copied until `wanted` is set; the
-/// first chunk after that starts at offset 0 and holds everything decoded so far. A
-/// retry on another provider starts again at offset 0. Bytes are sent before the
-/// article's CRC is checked.
+/// Shares a body's decoded bytes as they arrive with a reader that cannot wait for the
+/// whole article. Nothing is shared until `wanted` is set. After that, each response
+/// sends its [`Streamed`] body on `tx`, and sends it again each time more bytes are
+/// published. A retry, on this provider or another, is a new response with a new
+/// [`Streamed`]. Bytes are published before the article's CRC is checked.
 #[derive(Clone, Debug)]
 pub struct Progress {
-    pub tx: tokio::sync::mpsc::UnboundedSender<(usize, Vec<u8>)>,
+    pub tx: tokio::sync::mpsc::UnboundedSender<Arc<Streamed>>,
     /// Set by the reader once it may read this body before the whole article is in.
     /// Never cleared.
     pub wanted: Arc<AtomicBool>,
+}
+
+/// One response's decode buffer, shared with a reader while it fills, so the reader
+/// copies streamed bytes straight from it. Only published bytes are visible: bytes of a
+/// misplaced article are never published.
+#[derive(Default)]
+pub struct Streamed(Mutex<Shared>);
+
+#[derive(Default)]
+struct Shared {
+    /// The decode buffer until the article ends.
+    filling: Vec<u8>,
+    /// The whole body once the article ended; `filling` is then empty.
+    done: Option<Bytes>,
+    /// Leading bytes the reader may take.
+    published: usize,
+}
+
+impl Streamed {
+    /// Bytes published so far.
+    pub fn len(&self) -> usize {
+        self.lock().published
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Calls `f` with the bytes published so far. The decoder waits meanwhile, so `f`
+    /// must be short.
+    pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
+        let shared = self.lock();
+        let data = shared.done.as_deref().unwrap_or(&shared.filling);
+        f(&data[..shared.published.min(data.len())])
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Shared> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl std::fmt::Debug for Streamed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Streamed")
+            .field("published", &self.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// A body's decode buffer: owned until a reader wants it, then shared.
+enum Sink {
+    Owned(Vec<u8>),
+    Shared(Arc<Streamed>),
+}
+
+impl Sink {
+    /// Runs `f` on the decode buffer, under the lock once shared. `f` must not wait.
+    fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        match self {
+            Self::Owned(data) => f(data),
+            Self::Shared(streamed) => f(&mut streamed.lock().filling),
+        }
+    }
+
+    /// Publishes the first `len` bytes and returns the shared body to send.
+    fn publish(&mut self, len: usize) -> Arc<Streamed> {
+        let streamed = match self {
+            Self::Shared(streamed) => Arc::clone(streamed),
+            Self::Owned(data) => {
+                let streamed = Arc::new(Streamed(Mutex::new(Shared {
+                    filling: std::mem::take(data),
+                    done: None,
+                    published: 0,
+                })));
+                *self = Self::Shared(Arc::clone(&streamed));
+                streamed
+            }
+        };
+        streamed.lock().published = len;
+        streamed
+    }
+
+    /// The whole body; a shared one stays readable as it was published.
+    fn finish(self) -> Bytes {
+        match self {
+            Self::Owned(data) => data.into(),
+            Self::Shared(streamed) => {
+                let mut shared = streamed.lock();
+                let body = Bytes::from(std::mem::take(&mut shared.filling));
+                shared.done = Some(body.clone());
+                body
+            }
+        }
+    }
 }
 
 /// How to reach and log in to one provider. Build once and share: TLS sessions are
@@ -798,41 +893,52 @@ impl Connection {
             checked = true;
         }
 
-        let mut data = Vec::with_capacity(expected.min(MAX_DECODED_LEN) + DECODE_SLACK);
+        let mut sink = Sink::Owned(Vec::with_capacity(
+            expected.min(MAX_DECODED_LEN) + DECODE_SLACK,
+        ));
+        // Decoded bytes kept, and of those, published to `progress`.
+        let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
         let mut crc = 0;
-        // Decoded bytes already sent to `progress`.
-        let mut sent = 0;
         // A misplaced article found mid-data: decoded to its end and discarded, so the
         // connection stays in step without draining from inside an encoded line.
         let mut wrong = false;
         loop {
-            if data.len() > MAX_DECODED_LEN {
+            if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
             }
-            if data.capacity() == data.len() {
-                data.reserve(READ_BUFFER_LEN);
-            }
             let buf = self.fill().await?;
-            let decoded = data.len();
             let started = Instant::now();
-            let (used, end) = decode_incremental(buf, &mut data, &mut state);
-            crc = crc32(crc, &data[decoded..]);
+            // A reader of a shared buffer waits for this decode, never for the socket.
+            let (used, end) = sink.with(|data| {
+                if data.capacity() == data.len() {
+                    data.reserve(READ_BUFFER_LEN);
+                }
+                let decoded = data.len();
+                let (used, end) = decode_incremental(buf, data, &mut state);
+                crc = crc32(crc, &data[decoded..]);
+                if !checked && data.len() > decoded {
+                    checked = true;
+                    wrong = misplaced(offset, expected);
+                }
+                // Before anything of it is published: `checked` is set by the first
+                // decoded byte, and nothing is published before that.
+                if wrong {
+                    data.clear();
+                }
+                len = data.len();
+                (used, end)
+            });
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
-            if !checked && data.len() > decoded {
-                checked = true;
-                wrong = misplaced(offset, expected);
-            }
-            if wrong {
-                data.clear();
-            } else if let Some(progress) = progress
-                && data.len() > sent
+            if !wrong
+                && let Some(progress) = progress
+                && len > sent
                 && progress.wanted.load(Ordering::Relaxed)
                 && !progress.tx.is_closed()
             {
-                let _ = progress.tx.send((sent, data[sent..].to_vec()));
-                sent = data.len();
+                let _ = progress.tx.send(sink.publish(len));
+                sent = len;
             }
             match end {
                 DecodeEnd::None => {}
@@ -841,11 +947,11 @@ impl Connection {
                         return Err(placement(offset, expected, None));
                     }
                     // Without `=yend`, only the length shows the article is whole.
-                    if data.len() < expected {
+                    if len < expected {
                         return Err(Error::Yenc("article ended before its announced size"));
                     }
-                    if misplaced(offset, data.len()) {
-                        return Err(placement(offset, expected, Some(data.len())));
+                    if misplaced(offset, len) {
+                        return Err(placement(offset, expected, Some(len)));
                     }
                     break;
                 }
@@ -866,9 +972,11 @@ impl Connection {
                             Some((begin, len)) => {
                                 (offset, expected) = (begin, len);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
-                                if data.is_empty() && data.capacity() > fits {
-                                    data = Vec::with_capacity(fits);
-                                }
+                                sink.with(|data| {
+                                    if data.is_empty() && data.capacity() > fits {
+                                        *data = Vec::with_capacity(fits);
+                                    }
+                                });
                             }
                             None if !checked => {
                                 return self.fail_drained(Error::Yenc("invalid =ypart")).await;
@@ -893,8 +1001,8 @@ impl Connection {
                         }
                         // SABnzbd keeps an article whose decoded length differs from its
                         // headers; only a caller's layout makes that length wrong.
-                        if misplaced(offset, data.len()) {
-                            return Err(placement(offset, expected, Some(data.len())));
+                        if misplaced(offset, len) {
+                            return Err(placement(offset, expected, Some(len)));
                         }
                         break;
                     }
@@ -902,7 +1010,7 @@ impl Connection {
             }
         }
         Ok(Body {
-            data: data.into(),
+            data: sink.finish(),
             offset,
             file_size,
             part,

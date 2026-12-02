@@ -539,8 +539,16 @@ fn write(
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let mut names = Vec::with_capacity(pack.entries.len());
     for (name, body) in pack.entries {
+        let json = std::path::Path::new(&name)
+            .extension()
+            .is_some_and(|e| ["json", "jsonl", "ndjson"].iter().any(|j| e == *j));
+        let body = if json {
+            redactor.redact_json(&body)
+        } else {
+            redactor.redact(&body)
+        };
         zip.start_file(name.as_str(), options)?;
-        zip.write_all(redactor.redact(&body).as_bytes())?;
+        zip.write_all(body.as_bytes())?;
         names.push(name);
     }
     let manifest = json!({
@@ -563,12 +571,52 @@ fn write(
     Ok(zip.finish()?.into_inner())
 }
 
+/// API key header values.
+///
+/// An `X-Api-Key` value is opaque, so it is redacted to its closing quote when quoted
+/// (as in a logged header map) and to the end of the line otherwise, never to the first
+/// comma or semicolon. These patterns run before configured secrets and [`CREDENTIALS`],
+/// so neither a secret ending in `\` nor a query string inside a quoted value can strip
+/// the escape from an embedded quote and leave the tail of the value behind.
+static API_KEY_HEADERS: LazyLock<[(Regex, &str); 2]> = LazyLock::new(|| {
+    let re = |p| Regex::new(p).expect("the pattern is a valid literal");
+    [
+        (
+            re(r#"(?i)\b(x-api-key"?\s*[:=]\s*")(?:[^"\\]|\\.)+"#),
+            "${1}[REDACTED]",
+        ),
+        (
+            re(r#"(?i)\b(x-api-key"?\s*[:=][ \t]*)[^"\s][^\r\n]*"#),
+            "${1}[REDACTED]",
+        ),
+    ]
+});
+
+/// An `X-Api-Key` property and its string value in an encoded JSON body. The key must be
+/// a whole JSON string followed by `:`, so a logged message that ends in `X-Api-Key: `
+/// cannot take its own closing quote as the start of a value and eat the next delimiter.
+static JSON_API_KEY: LazyLock<[(Regex, &str); 1]> = LazyLock::new(|| {
+    [(
+        Regex::new(r#"(?i)("x-api-key"\s*:\s*")(?:[^"\\]|\\.)+"#)
+            .expect("the pattern is a valid literal"),
+        "${1}[REDACTED]",
+    )]
+});
+
+/// A JSON string literal. Outside its string literals, JSON holds only numbers, `true`,
+/// `false`, `null` and punctuation, so nothing there needs redacting.
+static JSON_STRING: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r#""(?:[^"\\]|\\.)*""#).expect("the pattern is a valid literal"));
+
 /// URL query values, URL logins and `Authorization` values; group 2 is the part to mask.
+///
+/// Query names match with or without `-` or `_` between their words (`apikey`, `api_key`,
+/// `api-key`), since indexers and proxies spell them every way.
 static CREDENTIALS: LazyLock<[Regex; 3]> = LazyLock::new(|| {
     let re = |p| Regex::new(p).expect("the pattern is a valid literal");
     [
         re(
-            r#"(?i)([?&](?:apikey|api_key|access_token|token|pass|password|auth|downloadkey|key)=)([^&\s"'#\[]+)"#,
+            r#"(?i)([?&](?:api[-_]?key|access[-_]?token|refresh[-_]?token|client[-_]?secret|secret|token|pass|password|passwd|auth|download[-_]?key|key|sig|signature)=)([^&\s"'#\[]+)"#,
         ),
         re(r#"(?i)\b([a-z][a-z0-9+.-]*://)([^/\s"'@\[]+)@"#),
         re(r"(?i)\b(basic|bearer)\s+([A-Za-z0-9._~+/=-]{8,})"),
@@ -648,7 +696,11 @@ impl Redactor {
     }
 
     fn redact(&mut self, text: &str) -> String {
-        // Find every match in the original input so masking one cannot expose part of another.
+        // API key headers first: neither a secret ending in `\` nor a query string inside a
+        // quoted value may strip the escape from an embedded quote.
+        let headed = self.credentials(&*API_KEY_HEADERS, text.to_owned());
+        let text = headed.as_str();
+        // Find every match in the same input so masking one cannot expose part of another.
         // On the same start a secret sorts first, so it is the one counted.
         let mut spans = Vec::new();
         if let Some(host) = &self.host {
@@ -695,6 +747,47 @@ impl Redactor {
             _ => c[0].to_owned(),
         })
         .into_owned()
+    }
+
+    /// Redacts a JSON or JSON Lines body one decoded string at a time. The patterns then
+    /// see a logged message as it was logged, not with its quotes escaped, and a redaction
+    /// to the end of a line stops at the end of the string, so the JSON stays valid. A
+    /// quoted `X-Api-Key` key and value in the JSON itself are two strings, so they are
+    /// matched in the encoded body first.
+    fn redact_json(&mut self, body: &str) -> String {
+        let body = self.credentials(&*JSON_API_KEY, body.to_owned());
+        let mut out = String::with_capacity(body.len());
+        let mut last = 0;
+        for literal in JSON_STRING.find_iter(&body) {
+            out.push_str(&body[last..literal.start()]);
+            last = literal.end();
+            let Ok(text) = serde_json::from_str::<String>(literal.as_str()) else {
+                // Not from serde_json; redact it as plain text.
+                out.push_str(&self.redact(literal.as_str()));
+                continue;
+            };
+            let redacted = self.redact(&text);
+            if redacted == text {
+                out.push_str(literal.as_str());
+            } else {
+                out.push_str(
+                    &serde_json::to_string(&redacted).expect("a string always serializes to JSON"),
+                );
+            }
+        }
+        out.push_str(&body[last..]);
+        out
+    }
+
+    fn credentials(&mut self, patterns: &[(Regex, &str)], mut text: String) -> String {
+        for (re, with) in patterns {
+            let n = re.find_iter(&text).count();
+            if n > 0 {
+                self.credentials_found += n;
+                text = re.replace_all(&text, *with).into_owned();
+            }
+        }
+        text
     }
 
     fn alias(&mut self, ip: IpAddr) -> String {
@@ -778,13 +871,128 @@ mod tests {
         );
         let mut r = Redactor::new(&settings);
         let out = r.redact(
-            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
+            r#"login provider-login pw {"p":"pa\"ss-word"} rc rc-login rc-secret url http://u:p@h/x?apikey=abc123&a=1 https://h/api?t=search&api-key=abc123&Client_Secret=xyz&sig=s1 Bearer abcdefghijkl from 8.8.8.8 and 8.8.8.8, 192.168.1.2, 2001:4860::8888, ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#,
         );
         assert_eq!(
             out,
-            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
+            r#"login [REDACTED] pw {"p":"[REDACTED]"} rc [REDACTED] [REDACTED] url http://[REDACTED]@h/x?apikey=[REDACTED]&a=1 https://h/api?t=search&api-key=[REDACTED]&Client_Secret=[REDACTED]&sig=[REDACTED] Bearer [REDACTED] from [IP-1] and [IP-1], 192.168.1.2, [IP-2], ::1 ua Chrome/120.0.0.0 at infinidysk::admin 12:03:04"#
         );
-        assert_eq!((r.secrets_found, r.credentials_found), (4, 3));
+        assert_eq!((r.secrets_found, r.credentials_found), (4, 6));
+    }
+
+    /// An API key header value the config does not know is redacted whole, even when it
+    /// contains a comma or a semicolon.
+    #[test]
+    fn redacts_whole_api_key_header_values() {
+        let mut r = Redactor::new(&Settings::default());
+        let out = r.redact(
+            "X-Api-Key: part1,part2;part3\n\
+             headers {\"x-api-key\": \"a,b;c\\\"d\", \"accept\": \"*/*\"}\n\
+             x-api-key=e,f g",
+        );
+        assert_eq!(
+            out,
+            "X-Api-Key: [REDACTED]\n\
+             headers {\"x-api-key\": \"[REDACTED]\", \"accept\": \"*/*\"}\n\
+             x-api-key=[REDACTED]"
+        );
+        for leaked in ["part2", "part3", "b;c", "d\\\"", ",f"] {
+            assert!(!out.contains(leaked), "{leaked} leaked");
+        }
+        assert_eq!(r.credentials_found, 3);
+    }
+
+    /// A query string inside a quoted API key header value does not cut the value short at
+    /// an escaped quote.
+    #[test]
+    fn redacts_quoted_api_key_header_holding_a_query_and_escaped_quote() {
+        let mut r = Redactor::new(&Settings::default());
+        let out = r.redact("{\"X-Api-Key\": \"x?key=value\\\"TAILSECRET\"}");
+        assert_eq!(out, "{\"X-Api-Key\": \"[REDACTED]\"}");
+        assert!(!out.contains("TAILSECRET"), "the value tail leaked");
+    }
+
+    /// A configured secret ending in `\` does not strip the escape from a quote inside a
+    /// quoted API key header value.
+    #[test]
+    fn redacts_quoted_api_key_header_after_a_secret_ending_in_a_backslash() {
+        let mut settings = Settings::default();
+        settings.webdav.password = Secret("prefix\\".to_owned());
+        let mut r = Redactor::new(&settings);
+        let out = r.redact("X-Api-Key: \"prefix\\\"TAILSECRET\"");
+        assert_eq!(out, "X-Api-Key: \"[REDACTED]\"");
+        assert!(!out.contains("TAILSECRET"), "the value tail leaked");
+    }
+
+    /// API key headers inside logged messages are redacted in the bundled JSONL, and each
+    /// line stays a JSON object with its other fields.
+    #[test]
+    fn redacts_api_key_headers_inside_bundled_log_lines() {
+        let entry = |message: &str| logs::Entry {
+            time: 1,
+            level: Level::Warn,
+            target: "infinidysk::admin".to_owned(),
+            message: message.to_owned(),
+            fields: "status=401".to_owned(),
+            task: None,
+            run: None,
+        };
+        let mut pack = Pack::default();
+        pack.add(
+            "logs/recent.jsonl",
+            lines(&[
+                entry(r#"headers {"x-api-key": "MAPSECRET,tail", "accept": "*/*"}"#),
+                entry("GET /api X-Api-Key: PLAINSECRET;tail"),
+                entry("GET /api X-Api-Key: "),
+            ]),
+        );
+        pack.json(
+            "status/request.json",
+            Ok(json!({ "headers": { "X-Api-Key": "PAIRSECRET" } })),
+        );
+        let zip = write(
+            pack,
+            Redactor::new(&Settings::default()),
+            false,
+            Stamp::of(0, 0),
+        )
+        .expect("an in-memory ZIP cannot fail to write");
+        let mut zip = zip::ZipArchive::new(Cursor::new(zip)).expect("the ZIP was just written");
+        let mut read = |name| {
+            let mut body = String::new();
+            std::io::Read::read_to_string(
+                &mut zip.by_name(name).expect("the entry was added"),
+                &mut body,
+            )
+            .expect("the entry is UTF-8");
+            body
+        };
+        let pair: Value =
+            serde_json::from_str(&read("status/request.json")).expect("the entry stays JSON");
+        assert_eq!(pair["headers"]["X-Api-Key"], REDACTED);
+        let body = read("logs/recent.jsonl");
+        for leaked in ["MAPSECRET", "PLAINSECRET", "tail"] {
+            assert!(!body.contains(leaked), "{leaked} leaked: {body}");
+        }
+        let messages: Vec<String> = body
+            .lines()
+            .map(|l| {
+                let v: Value = serde_json::from_str(l).expect("each line stays JSON");
+                assert_eq!(v["fields"], "status=401");
+                v["message"]
+                    .as_str()
+                    .expect("message is a string")
+                    .to_owned()
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [
+                r#"headers {"x-api-key": "[REDACTED]", "accept": "*/*"}"#,
+                "GET /api X-Api-Key: [REDACTED]",
+                "GET /api X-Api-Key: ",
+            ]
+        );
     }
 
     #[test]

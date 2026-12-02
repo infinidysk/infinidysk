@@ -17,7 +17,7 @@ use bytes::Bytes;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Expect, Placement, Progress, RepairKey, Workload};
+use infinidysk_nntp::{Client, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -342,12 +342,16 @@ struct Fetch {
 }
 
 struct Partial {
-    rx: mpsc::UnboundedReceiver<(usize, Vec<u8>)>,
-    data: Vec<u8>,
+    rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
+    /// The response the reader takes bytes from: its decode buffer, not a copy.
+    body: Option<Arc<Streamed>>,
+    /// Bytes of `body` published when last polled. The decoder publishes more
+    /// meanwhile; a cancel goes by what the reader saw arrive.
+    polled: usize,
     /// The fetch's [`Progress::wanted`], set once it is among the first
     /// [`STREAMED_FETCHES`] of the window.
     wanted: Arc<AtomicBool>,
-    /// Ranges of `data` the reader has taken, sorted and merged; a seek can start one
+    /// Ranges of `body` the reader has taken, sorted and merged; a seek can start one
     /// anywhere in the segment.
     served: Vec<std::ops::Range<usize>>,
     /// A new response began after the reader took bytes of an earlier one, so nothing
@@ -356,34 +360,39 @@ struct Partial {
 }
 
 impl Partial {
+    fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
+        Self {
+            rx,
+            body: None,
+            polled: 0,
+            wanted,
+            served: Vec::new(),
+            stopped: false,
+        }
+    }
+
     /// Bytes received so far that may be served.
-    fn poll(&mut self, cx: &mut Context<'_>) -> &[u8] {
-        while let Poll::Ready(Some((at, chunk))) = self.rx.poll_recv(cx) {
-            // A retry, on this provider or another, resends from offset 0. Its bytes
-            // may differ from the response that failed.
-            if at == 0 && !self.data.is_empty() && !self.stopped {
-                match self.served.last() {
-                    None => self.data.clear(),
-                    Some(last) => {
-                        self.stopped = true;
-                        self.data.truncate(last.end);
-                    }
-                }
-            }
-            if self.stopped {
-                continue;
-            }
-            if let Some(new) = self
-                .data
-                .len()
-                .checked_sub(at)
-                .and_then(|seen| chunk.get(seen..))
-            {
-                self.data.extend_from_slice(new);
+    fn poll(&mut self, cx: &mut Context<'_>) -> usize {
+        while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
+            match &self.body {
+                Some(body) if Arc::ptr_eq(body, &streamed) => {}
+                // A retry, on this provider or another. Its bytes may differ from the
+                // response that failed, which stays for the comparison.
+                Some(_) if !self.served.is_empty() => self.stopped = true,
+                _ => self.body = Some(streamed),
             }
         }
+        self.polled = self.body.as_ref().map_or(0, |body| body.len());
+        self.received()
+    }
+
+    /// Bytes received so far that may be served, as last polled.
+    fn received(&self) -> usize {
         // Bytes the reader has not taken came from a copy that may have failed.
-        if self.stopped { &[] } else { &self.data }
+        if self.stopped {
+            return 0;
+        }
+        self.polled
     }
 
     /// Records that the reader took `range` of the streamed bytes.
@@ -401,9 +410,17 @@ impl Partial {
 
     /// Whether `body`, the whole article, holds every byte already served.
     fn served_from(&self, body: &[u8]) -> bool {
-        self.served
-            .iter()
-            .all(|range| body.get(range.clone()) == self.data.get(range.clone()))
+        let Some(streamed) = &self.body else {
+            return true;
+        };
+        streamed.with(|data| {
+            // The response that streamed is the body itself, not a copy of it.
+            (std::ptr::eq(data.as_ptr(), body.as_ptr()) && data.len() <= body.len())
+                || self
+                    .served
+                    .iter()
+                    .all(|range| body.get(range.clone()) == data.get(range.clone()))
+        })
     }
 }
 
@@ -649,6 +666,7 @@ impl SegmentReader {
             segment: segment_id(index),
             hedge,
             size: u32::try_from(self.layout.segments[index].size).unwrap_or(u32::MAX),
+            held: None,
         }
     }
 
@@ -684,7 +702,7 @@ impl SegmentReader {
     /// that one finishes in the background so a CRC failure is still reported.
     fn cancel(&self, fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        if fetch.partial.is_none_or(|p| p.data.len() < size) {
+        if fetch.partial.is_none_or(|p| p.received() < size) {
             fetch.task.abort();
         }
     }
@@ -801,14 +819,7 @@ impl SegmentReader {
                     tx,
                     wanted: Arc::clone(&wanted),
                 };
-                let partial = Partial {
-                    rx,
-                    data: Vec::new(),
-                    wanted,
-                    served: Vec::new(),
-                    stopped: false,
-                };
-                (Some(progress), Some(partial))
+                (Some(progress), Some(Partial::new(rx, wanted)))
             };
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
@@ -945,13 +956,7 @@ impl SegmentReader {
             task,
             started: Instant::now(),
             waited: true,
-            partial: Some(Partial {
-                rx,
-                data: Vec::new(),
-                wanted,
-                served: Vec::new(),
-                stopped: false,
-            }),
+            partial: Some(Partial::new(rx, wanted)),
             urgent: None,
             wait,
         };
@@ -1193,18 +1198,26 @@ impl SegmentReader {
         let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
             return false;
         };
-        let data = partial.poll(cx);
+        let received = partial.poll(cx);
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let offset = usize::try_from(self.pos - self.layout.start(index))
             .expect("offset lies within a segment held in memory");
         // The last byte waits for the whole article, so the reader cannot finish a
         // segment whose copy may still fail and be replaced.
-        let available = data.len().min(size.saturating_sub(1));
-        if available <= offset {
+        let available = received.min(size.saturating_sub(1));
+        let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
+            return false;
+        };
+        let n = buf.remaining().min(available - offset);
+        // Published bytes only grow, so the range polled above is still there.
+        let copied = body.with(|data| {
+            data.get(offset..offset + n)
+                .map(|bytes| buf.put_slice(bytes))
+                .is_some()
+        });
+        if !copied {
             return false;
         }
-        let n = buf.remaining().min(available - offset);
-        buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
         partial.serve(offset..offset + n);
         true
@@ -1615,5 +1628,94 @@ mod tests {
         assert_eq!(m2ts[..4], [0; 4]);
         assert_eq!(m2ts[4..8], TS_NULL_HEADER);
         assert_eq!(m2ts[196..200], TS_NULL_HEADER);
+    }
+
+    /// Bytes the head fetch's decoder has published, read without polling the reader.
+    fn published(reader: &SegmentReader) -> usize {
+        let partial = reader.pending.front().and_then(|f| f.partial.as_ref());
+        partial.and_then(|p| p.body.as_ref()).map_or(0, |b| b.len())
+    }
+
+    #[tokio::test]
+    async fn closing_a_reader_mid_segment_releases_the_memory_of_its_fetch() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 256 * 1024;
+        let corpus = Corpus::generate(1025, 2, SIZE);
+        // Half the first article, a pause for the reader to see only that much, then the
+        // rest of its data lines. Its trailer is held.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        let (arrival, _release) = server.hold_trailer(&corpus.articles[0].message_id);
+        // Longer than the test, so a fetch left running keeps its lease.
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                })
+                .collect(),
+        );
+        let budget = Budget::new(4 * SIZE);
+        let mut reader =
+            SegmentReader::new(Arc::new(client), Arc::new(layout), 1).with_budget(budget.clone());
+
+        let mut head = vec![0; 1000];
+        reader.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, corpus.data[..1000]);
+        // Every data line is decoded and published, but the reader never polled for it.
+        arrival.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while published(&reader) < SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            published(&reader),
+            SIZE,
+            "the decoder published every data line"
+        );
+        drop(reader);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            budget.available(),
+            4 * SIZE,
+            "the abandoned fetch still holds memory"
+        );
     }
 }
