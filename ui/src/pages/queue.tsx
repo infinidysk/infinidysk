@@ -235,7 +235,7 @@ function AddNzbs() {
       <input
         ref={input}
         type="file"
-        accept=".nzb,.gz,application/x-nzb,application/gzip,application/octet-stream"
+        accept=".nzb,.gz,.bz2,application/x-nzb,application/gzip,application/x-bzip2,application/octet-stream"
         multiple
         hidden
         onChange={(e) => {

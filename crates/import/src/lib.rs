@@ -24,7 +24,7 @@ use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
-pub use crate::apply::{Imported, Progress, Stage, apply, apply_with_progress};
+pub use crate::apply::{Imported, Progress, Stage, apply, apply_with_progress, fill_handoff_jobs};
 use crate::csharp::{LongRange, decode};
 pub use crate::password::{is_legacy, legacy_hash, verify_legacy};
 pub use crate::settings::{ArrInstance, ArrKind, Config, Provider, ProviderKind};

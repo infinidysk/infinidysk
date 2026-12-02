@@ -206,6 +206,10 @@ async fn lists_1x_data_left_after_the_import() {
     assert_eq!(view["imported"], true);
     assert_eq!(view["present"], true);
     assert!(view["scan"].is_null());
+
+    db.write_config(&[("upgrade.handoff_jobs", "true")], &[])
+        .await
+        .unwrap();
     db.close().await;
     let scan = admin_request("POST", "/api/v1/upgrade/leftovers/scan", "");
     let (code, body) = send(addr, &scan).await;
