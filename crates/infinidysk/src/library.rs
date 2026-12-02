@@ -1172,7 +1172,7 @@ impl Library {
                         .filter_map(|p| {
                             progress.fetch_add(1, Ordering::Relaxed);
                             let meta = fs::symlink_metadata(p).ok()?;
-                            classify(p, &meta, &known)
+                            classify(p, &meta, &known).ok()?
                         })
                         .collect::<Vec<_>>())
                 })
@@ -1512,7 +1512,7 @@ impl Library {
                     Err(e) => return Err(e),
                     Ok(meta) => {
                         let same = holds(&root, &t, &to)? == Some(true)
-                            || classify(&t, &meta, &Known::any()).is_some_and(|f| f.item == item);
+                            || classify(&t, &meta, &Known::any())?.is_some_and(|f| f.item == item);
                         if !same {
                             return Ok(Err(Some(format!(
                                 "{} already exists and is not ours",
@@ -2396,7 +2396,7 @@ async fn taken(
         .run(
             &folder_of(folders, path),
             move |_| match fs::symlink_metadata(&at) {
-                Ok(meta) => Ok(classify(&at, &meta, &Known::any()).is_none_or(|f| f.item != item)),
+                Ok(meta) => Ok(classify(&at, &meta, &Known::any())?.is_none_or(|f| f.item != item)),
                 Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
                 Err(e) => Err(e),
             },
@@ -2458,44 +2458,67 @@ pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
     } else {
         Known::any()
     };
-    classify(path, &meta, &known).map(|f| f.item)
+    classify(path, &meta, &known).ok()?.map(|f| f.item)
 }
 
 /// One of our pointers at `path`, if it is one. With [`Known::any`], any link into a
-/// `.ids` folder and any STRM naming an item count.
-fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> Option<Found> {
-    let name = path.file_name()?.to_string_lossy();
+/// `.ids` folder and any STRM naming an item count. A link or STRM that could not be read
+/// is an error, never "not ours": a walk that skipped it would count as a clean one.
+fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Option<Found>> {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
+        return Ok(None);
+    };
     if name.starts_with('.') && name.ends_with(".partial") {
-        return None;
+        return Ok(None);
     }
     if meta.file_type().is_symlink() {
-        let text = fs::read_link(path).ok()?.to_string_lossy().into_owned();
-        let resolved = normalize(&path.parent()?.join(&text));
-        let item = if known.mount_dirs.is_empty() {
-            let s = resolved.to_string_lossy();
-            let (_, ids) = s.rsplit_once("/.ids/")?;
-            ItemId::from_ids_path(&format!(".ids/{ids}"))?
-        } else {
-            known.mount_dirs.iter().find_map(|m| {
-                let rest = resolved.strip_prefix(m).ok()?;
-                ItemId::from_ids_path(rest.to_str()?)
-            })?
-        };
-        return Some(Found {
+        let text = fs::read_link(path)?.to_string_lossy().into_owned();
+        return Ok(link_item(path, &text, known).map(|item| Found {
             path: path.to_path_buf(),
             item,
             pointer: Pointer::Link(text),
             legacy: false,
-        });
+        }));
     }
     let is_strm = name
         .rsplit_once('.')
         .is_some_and(|(_, e)| e.eq_ignore_ascii_case("strm"));
     if !meta.is_file() || !is_strm || meta.len() > MAX_STRM_BYTES {
-        return None;
+        return Ok(None);
     }
-    let text = fs::read_to_string(path).ok()?;
-    let (item, ids, got) = parse_strm(&text)?;
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        // Not UTF-8, so not a STRM we wrote.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    Ok(strm_item(&text, known).map(|(item, legacy)| Found {
+        path: path.to_path_buf(),
+        item,
+        pointer: Pointer::Strm(text),
+        legacy,
+    }))
+}
+
+/// The item a link at `path` reading `text` points to, when it points into a known `.ids`.
+fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
+    let resolved = normalize(&path.parent()?.join(text));
+    if known.mount_dirs.is_empty() {
+        let s = resolved.to_string_lossy();
+        let (_, ids) = s.rsplit_once("/.ids/")?;
+        ItemId::from_ids_path(&format!(".ids/{ids}"))
+    } else {
+        known.mount_dirs.iter().find_map(|m| {
+            let rest = resolved.strip_prefix(m).ok()?;
+            ItemId::from_ids_path(rest.to_str()?)
+        })
+    }
+}
+
+/// The item a STRM reading `text` names and whether its key is in C#'s earlier form,
+/// when its key is one we accept.
+fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool)> {
+    let (item, ids, got) = parse_strm(text)?;
     let any = known.keys.is_empty() && known.mount_dirs.is_empty();
     let current = || {
         known
@@ -2513,12 +2536,7 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> Option<Found> {
     {
         return None;
     }
-    Some(Found {
-        path: path.to_path_buf(),
-        item,
-        pointer: Pointer::Strm(text),
-        legacy,
-    })
+    Some((item, legacy))
 }
 
 /// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
@@ -2642,7 +2660,7 @@ fn walk(
             if !known.skip.contains(&path) {
                 walk(&path, known, found, progress)?;
             }
-        } else if let Some(f) = classify(&path, &meta, known) {
+        } else if let Some(f) = classify(&path, &meta, known)? {
             found.push(f);
         }
     }
@@ -2965,7 +2983,9 @@ mod tests {
         };
         let check = |path: &Path| {
             let meta = fs::symlink_metadata(path).unwrap();
-            classify(path, &meta, &known).map(|f| (f.item, f.legacy))
+            classify(path, &meta, &known)
+                .unwrap()
+                .map(|f| (f.item, f.legacy))
         };
         assert_eq!(
             check(&link("a.mkv", &format!("/mnt/old/{ids}"))),
@@ -3051,6 +3071,39 @@ mod tests {
         walk(&library, &known, &mut found, &AtomicUsize::new(0)).unwrap();
         let paths: Vec<_> = found.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, [library.join("a.mkv")]);
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_strm_fails_the_walk_instead_of_passing_as_clean() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let library = temp();
+        let item = ItemId::new();
+        let strm = library.join("a.mkv.strm");
+        fs::write(
+            &strm,
+            format!("http://x/view/{}?downloadKey=old", item.ids_path()),
+        )
+        .unwrap();
+        fs::write(library.join("b.mkv.strm"), [0xff, 0xfe]).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt".to_owned()],
+            keys: vec!["key".to_owned()],
+            legacy: true,
+            skip: Vec::new(),
+        };
+        let gates = Gates::new(gate::STALL);
+        let root = library.display().to_string();
+        // A STRM that is not UTF-8 is not ours; the walk passes it by.
+        assert!(walk_root(&gates, &root, &known).await.is_ok());
+        fs::set_permissions(&strm, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode 000 file; there is nothing to check then.
+        if fs::read(&strm).is_err() {
+            let walked = walk_root(&gates, &root, &known).await;
+            assert!(matches!(walked, Err(Gated::Failed(_))), "{walked:?}");
+        }
+        fs::set_permissions(&strm, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(library).unwrap();
     }
 
