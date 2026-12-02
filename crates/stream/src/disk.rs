@@ -497,17 +497,23 @@ fn checksum(file: &[u8]) -> u32 {
 /// `message_id`. The body shares `file`'s buffer instead of being copied out of it.
 fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable> {
     use Unreadable::Damaged;
+    // Magic and version come first: older versions have a shorter header, so a small
+    // file of one is not truncated.
+    let (Some(magic), Some(&[low, high])) = (file.get(..4), file.get(4..6)) else {
+        return Err(Damaged("truncated"));
+    };
+    if magic != MAGIC {
+        return Err(Damaged("not a cache file"));
+    }
+    let version = u16::from_le_bytes([low, high]);
+    if version != VERSION {
+        return Err(Unreadable::Version(version));
+    }
     let (header, rest) = file.split_at_checked(HEADER).ok_or(Damaged("truncated"))?;
     let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
     let u32_at = |at: usize| {
         u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
     };
-    if &header[..4] != MAGIC {
-        return Err(Damaged("not a cache file"));
-    }
-    if u16_at(4) != VERSION {
-        return Err(Unreadable::Version(u16_at(4)));
-    }
     let id_len = usize::from(u16_at(6));
     let (id, data) = rest.split_at_checked(id_len).ok_or(Damaged("truncated"))?;
     let u64_at = |at: usize| {
@@ -693,6 +699,14 @@ mod tests {
         let old = decode(old, "a@b").unwrap_err();
         assert_eq!(old.to_string(), "format version 1, not 2");
         assert!(old.expected(), "an upgrade leaves files of the old version");
+        // Version 1 had a 16-byte header, so its smallest files are shorter than ours.
+        let mut small = b"IDSC".to_vec();
+        small.extend_from_slice(&1_u16.to_le_bytes());
+        small.extend_from_slice(&[0; 10]);
+        small.extend_from_slice(b"a@b");
+        assert!(small.len() < HEADER);
+        let small = decode(small, "a@b").unwrap_err();
+        assert_eq!(small.to_string(), "format version 1, not 2");
 
         let missing = Unreadable::from(io::Error::from(io::ErrorKind::NotFound));
         assert_eq!(missing.to_string(), "file is missing");
