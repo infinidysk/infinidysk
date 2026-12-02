@@ -2115,6 +2115,9 @@ impl Library {
         if now < state.next_ms {
             return;
         }
+        // A pass that goes on from saved positions passes over files an earlier pass saw,
+        // and one may have changed since, so only a pass from the start can be clean.
+        let resumed = !state.positions.is_empty();
         let settings = self.settings().await;
         let known = self.known(&settings).await;
         let target = Target::of(&settings);
@@ -2235,7 +2238,12 @@ impl Library {
                 %reason,
                 "could not read some library files, so C#'s earlier STRM key form stays accepted"
             );
-        } else if state.found == 0 {
+        } else if state.found > 0 || resumed {
+            // An earlier-form STRM was found (one that could not be rewritten still needs
+            // the earlier form), or not every file was looked at: the quiet period starts
+            // again from a later pass that finds none.
+            state.clean_ms = None;
+        } else {
             state.clean_ms.get_or_insert(now);
         }
         state.found = 0;

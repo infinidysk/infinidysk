@@ -826,3 +826,67 @@ async fn a_sweep_stopped_at_a_legacy_strm_is_not_clean() {
     let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
     assert_eq!(swept.clean_ms, None);
 }
+
+/// A legacy STRM sweep that finds an earlier-form STRM is not clean, even when an older
+/// pass was: a STRM it could not rewrite still needs the earlier form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_that_finds_a_legacy_strm_is_not_clean() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let accepted = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &accepted).await;
+    let clean = Sweep {
+        clean_ms: Some(1),
+        ..Sweep::default()
+    };
+    f.library.store(SWEEP_KEY, &clean).await;
+    std::fs::write(f.movies.join("b.mkv.strm"), Fixture::legacy_strm("old")).unwrap();
+    // A folder the sweep can read but not write to, so the rewrite fails.
+    std::fs::set_permissions(&f.movies, std::fs::Permissions::from_mode(0o555)).unwrap();
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    std::fs::set_permissions(&f.movies, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert!(swept.next_ms > 0, "the pass ran to its end");
+    assert_eq!(swept.clean_ms, None);
+}
+
+/// A legacy STRM sweep that goes on from saved positions is not clean: a STRM in the
+/// earlier form may have been added where an earlier pass already looked. The next pass
+/// from the start is.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_sweep_is_not_clean() {
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let resumed = Sweep {
+        positions: [(f.tv.display().to_string(), char::MAX.to_string())].into(),
+        ..Sweep::default()
+    };
+    f.library.store(SWEEP_KEY, &resumed).await;
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert!(swept.next_ms > 0, "the pass ran to its end");
+    assert_eq!(swept.clean_ms, None);
+
+    let due = Sweep {
+        next_ms: 0,
+        ..swept
+    };
+    f.library.store(SWEEP_KEY, &due).await;
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert!(swept.clean_ms.is_some(), "a pass from the start found none");
+}
