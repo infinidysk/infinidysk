@@ -610,7 +610,33 @@ impl Library {
 
     async fn known(&self, settings: &Settings) -> Known {
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-        let mut mount_dirs = mount_dirs(&self.parts.db, settings).await;
+        let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
+        self.known_from(settings, keys, confirmed).await
+    }
+
+    /// Like [`Self::known`], but a saved key or former mount folder that cannot be read
+    /// fails instead of reading as none: without it, some of our pointers would not
+    /// count as ours.
+    async fn known_strictly(&self, settings: &Settings) -> Result<Known, String> {
+        let keys: Vec<PreviousKey> = try_stored(&self.parts.db, KEYS_KEY)
+            .await?
+            .unwrap_or_default();
+        let confirmed: Confirmed = try_stored(&self.parts.db, FORM_KEY)
+            .await?
+            .unwrap_or_default();
+        Ok(Known {
+            strict: true,
+            ..self.known_from(settings, keys, confirmed).await
+        })
+    }
+
+    async fn known_from(
+        &self,
+        settings: &Settings,
+        keys: Vec<PreviousKey>,
+        confirmed: Confirmed,
+    ) -> Known {
+        let mut mount_dirs = mount_dirs_of(confirmed, settings);
         mount_dirs.push(self.parts.mount_dir.trim_end_matches('/').to_owned());
         mount_dirs.sort();
         mount_dirs.dedup();
@@ -648,9 +674,10 @@ impl Library {
         settings: &Settings,
         strict: bool,
     ) -> Result<Vec<Found>, String> {
-        let known = Known {
-            strict,
-            ..self.known(settings).await
+        let known = if strict {
+            self.known_strictly(settings).await?
+        } else {
+            self.known(settings).await
         };
         let mut all = Vec::new();
         for dir in &settings.imports.library_dirs {
@@ -2221,9 +2248,33 @@ async fn stored<T: serde::de::DeserializeOwned>(db: &Db, key: &str) -> Option<T>
     }
 }
 
+/// The saved value of `key`; `None` when it was never saved. Read and decode failures
+/// are errors.
+async fn try_stored<T: serde::de::DeserializeOwned>(
+    db: &Db,
+    key: &str,
+) -> Result<Option<T>, String> {
+    let config = db
+        .config()
+        .await
+        .map_err(|e| format!("could not read the library state: {e}"))?;
+    config
+        .into_iter()
+        .find(|(k, _)| k == key)
+        .map(|(_, v)| {
+            serde_json::from_str(&v)
+                .map_err(|e| format!("the saved library state {key} is unreadable: {e}"))
+        })
+        .transpose()
+}
+
 /// The mount folders our links may lead into: the current one and every former one.
 pub(crate) async fn mount_dirs(db: &Db, settings: &Settings) -> Vec<String> {
     let confirmed: Confirmed = stored(db, FORM_KEY).await.unwrap_or_default();
+    mount_dirs_of(confirmed, settings)
+}
+
+fn mount_dirs_of(confirmed: Confirmed, settings: &Settings) -> Vec<String> {
     let mut dirs = confirmed.mount_dirs;
     dirs.push(settings.mount.dir.trim_end_matches('/').to_owned());
     dirs.sort();

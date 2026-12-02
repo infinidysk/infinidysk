@@ -876,6 +876,31 @@ async fn dead_links_wait_for_review(root: &Path) {
     }
     fs::remove_file(&locked).unwrap();
 
+    // Without the saved STRM keys, links that use an older key would not count as ours
+    // and could end the review unseen: a run that cannot read them stops instead.
+    const KEYS: &str = "library.previous_keys";
+    let saved = db
+        .config()
+        .await
+        .unwrap()
+        .into_iter()
+        .find(|(k, _)| k == KEYS);
+    db.write_config(&[(KEYS, "{")], &[]).await.unwrap();
+    let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "stopped", "{report}");
+    assert!(
+        report["reason"].as_str().unwrap().contains(KEYS),
+        "{report}"
+    );
+    assert!(review().await, "unreadable library state keeps the review");
+    match &saved {
+        Some((_, value)) => db
+            .write_config(&[(KEYS, value.as_str())], &[])
+            .await
+            .unwrap(),
+        None => db.write_config(&[], &[KEYS]).await.unwrap(),
+    }
+
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "held", "{report}");
     assert_eq!(report["unlinked"], 2, "{report}");
@@ -896,14 +921,19 @@ async fn dead_links_wait_for_review(root: &Path) {
 
     // Two names that differ only in bytes that are not UTF-8 show as the same text, yet
     // confirming removes only the one the report listed. Linux allows such names; macOS
-    // does not, so the check runs only where they can be made.
+    // does not, so the check runs only where they can be made, and always on Linux.
     let odd = |byte: u8| {
         show.join(std::ffi::OsStr::from_bytes(&[
             b'o', byte, b'.', b'm', b'k', b'v',
         ]))
     };
     let twin = ItemId::new();
-    if std::os::unix::fs::symlink(pointer(twin), odd(0xff)).is_ok() {
+    let made = std::os::unix::fs::symlink(pointer(twin), odd(0xff));
+    assert!(
+        made.is_ok() || !cfg!(target_os = "linux"),
+        "Linux must allow a name that is not UTF-8: {made:?}"
+    );
+    if made.is_ok() {
         let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": true })).await;
         assert_eq!(report["unlinked"], 1, "{report}");
         std::os::unix::fs::symlink(pointer(twin), odd(0xfe)).unwrap();
