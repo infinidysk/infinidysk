@@ -994,68 +994,16 @@ impl Health {
         };
         let (kind, ids) = owner.searches();
         let job_id = job.map(|j| j.to_string());
-        // Only a request that blocklists or deletes counts; a file the Arr already
-        // replaced asks for neither.
-        let attempt = if owner.replaced() {
-            None
-        } else {
-            let admission = self
-                .db
-                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
-                .await?;
-            match admission {
-                Admission::Allowed {
-                    attempt,
-                    new,
-                    granted,
-                } => Some((attempt, new, granted)),
-                Admission::Capped { until } => {
-                    // A replacement the Arr already has needs no request, so the limit
-                    // does not keep the file visible while it arrives. Only reads.
-                    let underway = self
-                        .released(writing, async {
-                            arr::Replacement::open(
-                                &self.http,
-                                &arr,
-                                job_id.as_deref(),
-                                &owner,
-                                self.arr_wait,
-                            )
-                            .await?
-                            .underway()
-                            .await
-                        })
-                        .await;
-                    return match underway {
-                        Ok(true) => self.hide(item, status, &arr, &job_name, None, now).await,
-                        Ok(false) => self.give_up(item, status, &capped(until)).await,
-                        Err(error) => {
-                            let message = format!("{}: {error}", arr.name);
-                            self.retry(item, status, &message, error.is_transient())
-                                .await
-                        }
-                    };
-                }
-            }
-        };
-        // Blocklisting makes the Arr search, so the shared search limit applies first.
-        if !owner.replaced() && !self.db.reserve_searches(arr.id, kind, ids, now).await? {
-            tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
-            if let Some((attempt, new, granted)) = attempt {
-                self.give_back(attempt, new, granted).await?;
-            }
-            let next = HealthStatus {
-                next_check: Some(now + SEARCH_WAIT_MS),
-                ..status
-            };
-            self.db.set_health(item.id, &next, status.recheck).await?;
-            return Ok(());
-        }
         let resume = status
             .blocklisted
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
-        let mut stored = Ok(false);
-        let replaced: Result<arr::Requested, arr::Error> = self
+        // A file the Arr already replaced asks for nothing and counts against no limit.
+        if owner.replaced() {
+            return self.hide(item, status, &arr, &job_name, None, now).await;
+        }
+        // Neither limit keeps the file visible while a replacement the Arr already has
+        // arrives (health policy §7.1 step 1). Only reads.
+        let checked = self
             .released(writing, async {
                 let replacement = arr::Replacement::open(
                     &self.http,
@@ -1065,8 +1013,58 @@ impl Health {
                     self.arr_wait,
                 )
                 .await?;
+                let underway = replacement.underway().await?;
+                Ok::<_, arr::Error>((replacement, underway))
+            })
+            .await;
+        let replacement = match checked {
+            Ok((replacement, false)) => replacement,
+            Ok((_, true)) => {
+                // A blocklist this repair already sent may have caused it; that attempt
+                // is finished.
+                let attempt = match resume {
+                    Some(_) => self.resumed_attempt(item, &arr, kind, ids, now).await?,
+                    None => None,
+                };
+                return self.hide(item, status, &arr, &job_name, attempt, now).await;
+            }
+            Err(error) => {
+                let message = format!("{}: {error}", arr.name);
+                return self
+                    .retry(item, status, &message, error.is_transient())
+                    .await;
+            }
+        };
+        // The request blocklists or deletes, so it counts against the replacement limit.
+        let (attempt, new, granted) = match self
+            .db
+            .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+            .await?
+        {
+            Admission::Allowed {
+                attempt,
+                new,
+                granted,
+            } => (attempt, new, granted),
+            Admission::Capped { until } => {
+                return self.give_up(item, status, &capped(until)).await;
+            }
+        };
+        // Blocklisting makes the Arr search, so the shared search limit applies first.
+        if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
+            tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
+            self.give_back(attempt, new, granted).await?;
+            let next = HealthStatus {
+                next_check: Some(now + SEARCH_WAIT_MS),
+                ..status
+            };
+            self.db.set_health(item.id, &next, status.recheck).await?;
+            return Ok(());
+        }
+        let mut stored = Ok(false);
+        let replaced: Result<(), arr::Error> = self
+            .released(writing, async {
                 let since = match replacement.blocklist(resume).await? {
-                    arr::Blocklist::Replacing(requested) => return Ok(requested),
                     arr::Blocklist::Blocklisted { since } => Some(since),
                     arr::Blocklist::Search => None,
                 };
@@ -1080,26 +1078,17 @@ impl Health {
                     stored = self.db.set_blocklisted(item.id, marker).await;
                     if stored.is_err() {
                         // Returned below, before the result counts.
-                        return Ok(arr::Requested::Asked);
+                        return Ok(());
                     }
                 }
-                replacement.finish(since).await?;
-                Ok(arr::Requested::Asked)
+                replacement.finish(since).await
             })
             .await;
         stored?;
         match replaced {
-            Ok(requested) => {
-                // A replacement the Arr already had queued is not one we asked for; an
-                // attempt this repair resumed may have caused it, so that one stays.
-                let attempt = match (requested, attempt) {
-                    (arr::Requested::Underway, Some((attempt, new, granted))) if new || granted => {
-                        self.give_back(attempt, new, granted).await?;
-                        None
-                    }
-                    (_, attempt) => attempt.map(|(attempt, ..)| attempt),
-                };
-                self.hide(item, status, &arr, &job_name, attempt, now).await
+            Ok(()) => {
+                self.hide(item, status, &arr, &job_name, Some(attempt), now)
+                    .await
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
@@ -1107,6 +1096,26 @@ impl Health {
                     .await
             }
         }
+    }
+
+    /// The attempt of a repair that already blocklisted through `arr`, which counts as
+    /// having asked, as when [`arr::Replacement::blocklist`] resumes it.
+    async fn resumed_attempt(
+        &self,
+        item: &Item,
+        arr: &Arr,
+        kind: &str,
+        ids: &[i64],
+        now: i64,
+    ) -> Result<Option<uuid::Uuid>, Error> {
+        let admission = self
+            .db
+            .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+            .await?;
+        Ok(match admission {
+            Admission::Allowed { attempt, .. } => Some(attempt),
+            Admission::Capped { .. } => None,
+        })
     }
 
     /// Hides `item` while `arr` brings its replacement, and finishes `attempt`, the
@@ -1626,13 +1635,18 @@ pub async fn replacement_imported(
     if matches!(kind, "album" | "book") {
         return Ok(());
     }
-    let Some((item, status)) = db.health(successor).await? else {
+    let Some(item) = db.item(successor).await? else {
         return Ok(());
     };
     // The file's own creation time, not this delivery's: a webhook delivered again later
     // must not link attempts that started after the file arrived.
     db.link_replacement(instance, kind, ids, successor, item.created_at)
         .await?;
+    // Read after the link commits: a check that passed before it found nothing to report
+    // to, so this reports it. Each outcome is claimed once, so both may try.
+    let Some((item, status)) = db.health(successor).await? else {
+        return Ok(());
+    };
     // Only a passing check is evidence here. A file repairing or hidden may be there by
     // the user's request; confirmed damage is reported by the check that confirms it.
     let result = match status.state {

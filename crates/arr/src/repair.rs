@@ -554,8 +554,8 @@ pub enum Requested {
     Asked,
 }
 
-/// Gets `owner` a replacement for download `job`: [`Replacement::blocklist`], then
-/// [`Replacement::finish`]. `resume` is the `since` of an earlier blocklist, and holds the
+/// Gets `owner` a replacement for download `job`: [`Replacement::underway`], then
+/// [`Replacement::blocklist`] and [`Replacement::finish`]. `resume` is the `since` of an earlier blocklist, and holds the
 /// new one once the blocklist succeeds.
 pub async fn replace(
     http: &reqwest::Client,
@@ -566,8 +566,14 @@ pub async fn replace(
     resume: &mut Option<i64>,
 ) -> Result<Requested, Error> {
     let replacement = Replacement::open(http, arr, job, owner, wait).await?;
+    if replacement.underway().await? {
+        return Ok(if resume.is_some() {
+            Requested::Asked
+        } else {
+            Requested::Underway
+        });
+    }
     let since = match replacement.blocklist(*resume).await? {
-        Blocklist::Replacing(requested) => return Ok(requested),
         Blocklist::Blocklisted { since } => Some(since),
         Blocklist::Search => None,
     };
@@ -579,8 +585,6 @@ pub async fn replace(
 /// What [`Replacement::blocklist`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Blocklist {
-    /// A replacement is already imported or queued; nothing is left to do.
-    Replacing(Requested),
     /// The release is blocklisted, now or before. A grab the Arr's search makes has an id
     /// larger than `since`.
     Blocklisted { since: i64 },
@@ -621,19 +625,13 @@ impl<'a> Replacement<'a> {
         Ok(self.owner.replaced() || replacing(&self.s, self.job, self.owner).await?)
     }
 
-    /// Blocklists the release, which makes the Arr search the media. Given `resume`, the
-    /// `since` of an earlier blocklist, the release is already blocklisted and this only
-    /// checks for a replacement. With no wait it always blocklists (which still keeps the
-    /// Arr from grabbing the broken release again) and returns [`Blocklist::Search`].
+    /// Blocklists the release, which makes the Arr search the media; call it once
+    /// [`Self::underway`] found no replacement. Given `resume`, the `since` of an earlier
+    /// blocklist, the release is already blocklisted and this blocklists nothing. With no
+    /// wait it always blocklists (which still keeps the Arr from grabbing the broken
+    /// release again) and returns [`Blocklist::Search`].
     pub async fn blocklist(&self, resume: Option<i64>) -> Result<Blocklist, Error> {
         let (s, owner) = (&self.s, self.owner);
-        if self.underway().await? {
-            return Ok(Blocklist::Replacing(if resume.is_some() {
-                Requested::Asked
-            } else {
-                Requested::Underway
-            }));
-        }
         let Some(job) = self.job else {
             return Ok(Blocklist::Search);
         };

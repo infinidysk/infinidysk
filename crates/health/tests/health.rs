@@ -1597,26 +1597,40 @@ async fn reset_during_the_owner_lookup(end: End) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_is_searched_again_when_its_replacement_fails() {
-    failed_replacement(false, false, false).await;
+    failed_replacement(false, false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_waits_while_another_replacement_is_queued() {
-    failed_replacement(true, false, false).await;
+    failed_replacement(true, false, None).await;
 }
 
 /// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
 /// after other repairs filled the limit, the file stays hidden until its wait expires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
-    failed_replacement(false, true, false).await;
+    failed_replacement(false, true, None).await;
 }
 
 /// Other repairs filled the limit before this one, and the Arr queued a replacement by
 /// itself: the file hides while it arrives, and nothing is asked of the Arr.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_limit_still_hides_a_file_whose_replacement_is_queued() {
-    failed_replacement(false, true, true).await;
+    failed_replacement(false, true, Some(Limit::Replacements)).await;
+}
+
+/// Other repairs used the episode's searches, and the Arr queued a replacement by itself:
+/// the file hides while it arrives, and nothing is asked of the Arr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_search_limit_still_hides_a_file_whose_replacement_is_queued() {
+    failed_replacement(false, true, Some(Limit::Searches)).await;
+}
+
+/// A limit that is full before a repair starts.
+#[derive(Clone, Copy)]
+enum Limit {
+    Replacements,
+    Searches,
 }
 
 /// Fills the replacement limit of the episode with attempts of other files.
@@ -1634,7 +1648,7 @@ async fn fill_limit(db: &Db) {
     }
 }
 
-async fn failed_replacement(queued: bool, uncharged_at_limit: bool, full_at_start: bool) {
+async fn failed_replacement(queued: bool, uncharged_at_limit: bool, full_at_start: Option<Limit>) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
     async fn arr(
         State((log, phase, queued, grabbed_at)): State<(Log, Arc<AtomicU8>, bool, String)>,
@@ -1724,8 +1738,17 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool, full_at_star
         db.health(item.id).await.unwrap().unwrap().1
     };
 
-    if full_at_start {
-        fill_limit(&db).await;
+    match full_at_start {
+        Some(Limit::Replacements) => fill_limit(&db).await,
+        Some(Limit::Searches) => {
+            let now = infinidysk_db::now_ms();
+            while db
+                .reserve_searches(uuid::Uuid::nil(), "episode", &[5], now)
+                .await
+                .unwrap()
+            {}
+        }
+        None => {}
     }
     // Start an automatic repair with no manual grant past the limit.
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
@@ -1736,7 +1759,7 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool, full_at_star
         .unwrap();
     assert!(health.step().await.unwrap());
     let hidden = db.health(item.id).await.unwrap().unwrap().1;
-    if full_at_start {
+    if full_at_start.is_some() {
         let calls = log.0.lock().unwrap().clone();
         assert_eq!(hidden.state, HealthState::Hidden, "{calls:?}");
         assert_eq!(
