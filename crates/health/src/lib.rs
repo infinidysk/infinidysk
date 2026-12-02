@@ -1100,8 +1100,9 @@ impl Health {
 
     /// The attempt that waits for the replacement Arr `arr` already has for `item`. A
     /// blocklist this repair sent earlier (`resume`) may have caused it, so its unfinished
-    /// attempt is finished. Otherwise the replacement is tracked without a charge, so the
-    /// file it brings still reports to `item`.
+    /// attempt is finished; media the file covers since is added uncharged, as no call
+    /// covered it. Otherwise the replacement is tracked without a charge, so the file it
+    /// brings still reports to `item`. Neither charges anything.
     #[allow(clippy::too_many_arguments)] // One decision; the arguments name what it covers.
     async fn awaiting(
         &self,
@@ -1113,25 +1114,18 @@ impl Health {
         underway: &arr::Underway,
         now: i64,
     ) -> Result<uuid::Uuid, Error> {
-        if resume.is_some()
-            && let Admission::Allowed {
-                attempt,
-                new,
-                granted,
-            } = self
-                .db
-                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
-                .await?
-        {
-            if !new && !granted {
-                return Ok(attempt);
-            }
-            self.give_back(attempt, new, granted, now).await?;
-        }
         let download = match underway {
             arr::Underway::Queued { download } => download.as_deref(),
             arr::Underway::Imported => None,
         };
+        if resume.is_some()
+            && let Some(attempt) = self
+                .db
+                .resume_replacement(item.id, arr.id, kind, ids, download, now)
+                .await?
+        {
+            return Ok(attempt);
+        }
         Ok(self
             .db
             .track_replacement(item.id, &item.path, arr.id, kind, ids, download, now)
@@ -1229,7 +1223,7 @@ impl Health {
         if new {
             self.db.discard_replacement(attempt).await?;
         } else if granted {
-            self.db.release_grant(attempt).await?;
+            self.db.release_grant(attempt, now).await?;
         } else {
             self.db.uncharge_replacement(attempt, now).await?;
         }
@@ -1418,7 +1412,7 @@ impl Health {
             ..status
         };
         self.db
-            .set_health_replaced(item.id, &next, Recheck::None, attempt, now)
+            .set_health_searched_again(item.id, &next, Recheck::None, attempt, now)
             .await?;
         Ok(true)
     }

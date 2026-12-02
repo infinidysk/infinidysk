@@ -1159,7 +1159,7 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
         panic!("the grant is used");
     };
     // A grant given back is unused again and charges nothing.
-    db.release_grant(grant).await.expect("release");
+    db.release_grant(grant, 23 + W).await.expect("release");
     assert!(
         !db.grant_replacement(granted, "/g", 23 + W)
             .await
@@ -1462,6 +1462,82 @@ async fn replacement_charges(db: &Db) {
         linked.iter().map(|r| r.item).collect::<Vec<_>>(),
         [awaiting]
     );
+
+    // The user's grant belongs to the repair they asked for: the fallback it pays for
+    // uses it up even with room, so a later automatic repair finds the limit.
+    let asked = ItemId::new();
+    let grant = |at| db.grant_replacement(asked, "/u", at);
+    assert!(grant(19 * DAY).await.expect("grant"));
+    let waited = db
+        .track_replacement(asked, "/u", arr, "episode", &[23], Some("d"), 19 * DAY)
+        .await
+        .expect("track");
+    let fallback = |at| charge(waited, asked, &[23], at);
+    assert!(matches!(
+        fallback(19 * DAY + 1).await.expect("charge"),
+        Admission::Allowed { attempt, granted: true, .. } if attempt == waited
+    ));
+    db.requested_replacement(waited, 19 * DAY + 1)
+        .await
+        .expect("update");
+    fill(&[23], 2, 19 * DAY + 2).await;
+    assert!(
+        matches!(
+            begin(asked, &[23], 19 * DAY + 3).await.expect("begin"),
+            Admission::Capped { .. }
+        ),
+        "the grant was used"
+    );
+
+    // At the limit, a granted fallback whose Arr call ended unclearly is retried on the
+    // same charge.
+    let unclear = ItemId::new();
+    fill(&[24], 3, 19 * DAY).await;
+    assert!(
+        db.grant_replacement(unclear, "/c", 19 * DAY)
+            .await
+            .expect("grant")
+    );
+    let tracked = db
+        .track_replacement(unclear, "/c", arr, "episode", &[24], Some("want"), 19 * DAY)
+        .await
+        .expect("track");
+    let fallback = |at| charge(tracked, unclear, &[24], at);
+    assert!(matches!(
+        fallback(19 * DAY + 1).await.expect("charge"),
+        Admission::Allowed { granted: true, .. }
+    ));
+    assert!(matches!(
+        fallback(19 * DAY + 2).await.expect("charge"),
+        Admission::Allowed { attempt, granted: false, .. } if attempt == tracked
+    ));
+    // Given back when the search limit stops it: the charge, and the grant again. The
+    // awaited download is kept, so an unrelated import still does not claim the file.
+    db.release_grant(tracked, 19 * DAY + 1)
+        .await
+        .expect("release");
+    assert!(
+        !db.grant_replacement(unclear, "/c", 19 * DAY + 3)
+            .await
+            .expect("grant"),
+        "the grant is unused again"
+    );
+    let linked = db
+        .link_replacement(
+            arr,
+            "episode",
+            &[24],
+            ItemId::new(),
+            19 * DAY + 3,
+            "unrelated",
+        )
+        .await
+        .expect("link");
+    assert!(!linked.iter().any(|r| r.item == unclear), "{linked:?}");
+    assert!(matches!(
+        fallback(19 * DAY + 4).await.expect("charge"),
+        Admission::Allowed { granted: true, .. }
+    ));
 
     // The first conclusive check of a recent file is kept.
     let content = db

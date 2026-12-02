@@ -2411,3 +2411,88 @@ async fn a_replacement_the_arr_queued_reports_to_the_file_it_replaced() {
         (HealthResult::Damaged, Repair::Replaced)
     );
 }
+
+/// After a restart, a repair that already blocklisted finds the Arr has queued a
+/// replacement. The file now also covers episode 6, which no call covered, so episode 6
+/// is not charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_repair_does_not_charge_media_no_call_covered() {
+    async fn arr(State(log): State<Log>, req: Request) -> Json<Value> {
+        let query = req.uri().query().unwrap_or_default().to_owned();
+        if query.contains("eventType=3") {
+            return Json(json!({ "records": [
+                { "id": 21, "episodeId": 5, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+                { "id": 22, "episodeId": 6, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+            ]}));
+        }
+        if req.uri().path() == "/api/v3/queue/details" {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return Json(json!([{ "downloadId": "queued-1" }]));
+        }
+        sonarr(State(log), req).await
+    }
+    let (articles, len) = mkv("s");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    // Before the restart, the repair charged episode 5 and blocklisted.
+    let now = infinidysk_db::now_ms();
+    let admission = db
+        .begin_replacement(item.id, &item.path, uuid::Uuid::nil(), "episode", &[5], now)
+        .await
+        .unwrap();
+    assert!(matches!(
+        admission,
+        infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+    ));
+    let marker = infinidysk_db::Blocklisted {
+        arr: uuid::Uuid::nil(),
+        since: 11,
+    };
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(db.set_blocklisted(item.id, Some(marker)).await.unwrap());
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    assert!(health.step().await.unwrap());
+    let status = db.health(item.id).await.unwrap().unwrap().1;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "{calls:?}"
+    );
+    // Three other files still fit under episode 6's limit.
+    fill_limit(&db, 6).await;
+}

@@ -94,9 +94,11 @@ impl Db {
 
     /// Continues `attempt`, which asked for or tracked `item`'s replacement, for another
     /// destructive call that covers media `ids`: the ids it did not charge yet need room
-    /// under the limit, as with [`Self::begin_replacement`]. Without room, an unused grant
-    /// of `item` is taken instead, as the user asked. The download the attempt awaited
-    /// has failed, so it awaits none after this. An attempt pruned meanwhile is started
+    /// under the limit, as with [`Self::begin_replacement`]. An unused grant of `item` is
+    /// the user's request for this repair, so it pays instead, room or not: the ids are
+    /// charged to `attempt` past the limit and the grant is used up. `attempt` keeps the
+    /// charge, so a retry after an unclear Arr call continues it without paying again.
+    /// [`Self::release_grant`] gives both back. An attempt pruned meanwhile is started
     /// again.
     #[allow(clippy::too_many_arguments)] // One admission; the arguments name what it covers.
     pub async fn charge_replacement(
@@ -178,33 +180,30 @@ impl Db {
                     }
                 }
             }
-            // The user's grant covers the first destructive call past the limit.
-            let (open, granted, until) = match (until, continued) {
-                (Some(until), Some(_)) => {
-                    let grant: Option<Uuid> = sqlx::query_scalar(GRANT)
-                        .bind(item.0)
-                        .bind(since)
-                        .fetch_optional(&mut *tx)
+            // The user's grant pays for a continued attempt's call, so it is used up here.
+            let mut granted = granted;
+            if let Some(continued) = open.filter(|_| continued.is_some()) {
+                let grant: Option<Uuid> = sqlx::query_scalar(GRANT)
+                    .bind(item.0)
+                    .bind(since)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if let Some(grant) = grant {
+                    sqlx::query("DELETE FROM replacement_attempts WHERE id = $1")
+                        .bind(grant)
+                        .execute(&mut *tx)
                         .await?;
-                    match grant {
-                        Some(grant) => (Some(grant), true, None),
-                        None => (open, granted, Some(until)),
-                    }
+                    granted = true;
+                    until = None;
+                    debug_assert_ne!(grant, continued);
                 }
-                _ => (open, granted, until),
-            };
+            }
             if let Some(until) = until {
                 tx.commit().await?;
                 Admission::Capped { until }
             } else {
-                if let Some(continued) = continued {
-                    sqlx::query("UPDATE replacement_attempts SET awaited = NULL WHERE id = $1")
-                        .bind(continued)
-                        .execute(&mut *tx)
-                        .await?;
-                }
                 let (attempt, new) = if let Some(attempt) = open {
-                    if granted {
+                    if granted && continued.is_none() {
                         sqlx::query(
                             "UPDATE replacement_attempts \
                              SET instance_id = $2, kind = $3, created_at = $4 \
@@ -236,7 +235,7 @@ impl Db {
                     (attempt, true)
                 };
                 // A grant taken here starts with nothing charged.
-                for &id in ids.iter().filter(|id| granted || !charged.contains(id)) {
+                for &id in ids.difference(&charged) {
                     sqlx::query(CHARGE)
                         .bind(attempt)
                         .bind(id)
@@ -389,7 +388,11 @@ impl Db {
     /// Gives back grant `attempt`, which [`Self::begin_replacement`] took for a repair that
     /// asked the Arr for nothing: it is unused again and counts against no media. It stays
     /// open for a window from when the repair took it.
-    pub async fn release_grant(&self, attempt: Uuid) -> Result<(), Error> {
+    ///
+    /// A grant [`Self::charge_replacement`] used up for `attempt` at `charged_at` is given
+    /// back the same way: what it charged then is uncharged, and the item has an unused
+    /// grant again.
+    pub async fn release_grant(&self, attempt: Uuid, charged_at: i64) -> Result<(), Error> {
         let _serial = self.replacements.lock().await;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -406,10 +409,84 @@ impl Db {
                     .bind(attempt)
                     .execute(&mut *tx)
                     .await?;
+            } else {
+                sqlx::query(
+                    "UPDATE replacement_media SET charged_at = NULL \
+                     WHERE attempt_id = $1 AND charged_at = $2",
+                )
+                .bind(attempt)
+                .bind(charged_at)
+                .execute(&mut *tx)
+                .await?;
+                sqlx::query(
+                    "INSERT INTO replacement_attempts (id, item_id, path, created_at) \
+                     SELECT $2, item_id, path, $3 FROM replacement_attempts WHERE id = $1",
+                )
+                .bind(attempt)
+                .bind(Uuid::now_v7())
+                .bind(charged_at)
+                .execute(&mut *tx)
+                .await?;
             }
             tx.commit().await?;
         });
         Ok(())
+    }
+
+    /// The unfinished attempt of `item` through Arr `instance` for `kind`, as a repair that
+    /// already blocklisted finds it on its next step. Media `ids` it does not cover yet is
+    /// added uncharged: no destructive call covered it. Records `awaited`, the download
+    /// the Arr has queued, when known. `None` when there is no such attempt.
+    #[allow(clippy::too_many_arguments)] // The arguments name what the attempt covers.
+    pub async fn resume_replacement(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+        kind: &str,
+        ids: &[i64],
+        awaited: Option<&str>,
+        now: i64,
+    ) -> Result<Option<Uuid>, Error> {
+        let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
+        let awaited = awaited.map(str::to_ascii_lowercase);
+        let _serial = self.replacements.lock().await;
+        let attempt = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let attempt: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM replacement_attempts \
+                 WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
+                 AND requested_at IS NULL AND successor IS NULL AND created_at > $4 \
+                 ORDER BY created_at DESC LIMIT 1",
+            )
+            .bind(item.0)
+            .bind(instance)
+            .bind(kind)
+            .bind(since)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some(attempt) = attempt {
+                sqlx::query(
+                    "UPDATE replacement_attempts SET awaited = COALESCE($2, awaited) WHERE id = $1",
+                )
+                .bind(attempt)
+                .bind(awaited.as_deref())
+                .execute(&mut *tx)
+                .await?;
+                for &id in ids {
+                    sqlx::query(
+                        "INSERT INTO replacement_media (attempt_id, media_id) VALUES ($1, $2) \
+                         ON CONFLICT DO NOTHING",
+                    )
+                    .bind(attempt)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+            tx.commit().await?;
+            attempt
+        });
+        Ok(attempt)
     }
 
     /// Lets the next repair of `item` (at `path`) ask for a replacement past the limit,
