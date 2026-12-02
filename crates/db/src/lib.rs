@@ -2279,6 +2279,48 @@ impl Db {
         Ok(deleted)
     }
 
+    /// Deletes `id` like [`Db::delete_item`] if its subtree still holds exactly `files`
+    /// files, checked in the same transaction. Returns whether it went.
+    pub async fn delete_item_holding(&self, id: ItemId, files: u64) -> Result<bool, Error> {
+        // A child insert's foreign-key check share-locks its parent row, so locking every
+        // folder in the subtree holds new files out; SQLite has one writer. READ COMMITTED
+        // lets the count below see files committed while the lock waited.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const LOCK: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT id FROM items WHERE id IN (SELECT id FROM sub) FOR UPDATE";
+        const COUNT: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CAST(COUNT(*) AS BIGINT) FROM items \
+            WHERE id IN (SELECT id FROM sub) AND kind <> $2";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let deleted = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+            }
+            let held: i64 = sqlx::query_scalar(COUNT)
+                .bind(id.0)
+                .bind(ItemKind::Directory as i16)
+                .fetch_one(&mut *tx)
+                .await?;
+            let matches = held.cast_unsigned() == files;
+            if matches {
+                delete_subtree!(self, tx, id.0);
+                tx.commit().await?;
+            }
+            matches
+        });
+        if deleted {
+            self.listing_changed(|| ListingChange::Tree);
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
     /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it, checked in the
     /// same transaction. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {

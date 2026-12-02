@@ -794,6 +794,22 @@ async fn exercise(db: &Db) {
         "no such item"
     );
 
+    // A removal confirmed for one file count goes only while the folder holds that many.
+    let held = Item::child(&content, "held", ItemKind::Directory).expect("valid");
+    let inner = Item::child(&held, "d", ItemKind::Directory).expect("valid");
+    let one = Item::child(&inner, "1.mkv", ItemKind::NzbFile).expect("valid");
+    let two = Item::child(&held, "2.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[held.clone(), inner, one, two], &[])
+        .await
+        .expect("insert");
+    assert!(
+        !db.delete_item_holding(held.id, 1).await.expect("delete"),
+        "it holds two files"
+    );
+    assert!(db.item(held.id).await.expect("query").is_some());
+    assert!(db.delete_item_holding(held.id, 2).await.expect("delete"));
+    assert_eq!(db.item(held.id).await.expect("query"), None);
+
     db.push_arr_event(a, b"1").await.expect("push");
     db.push_arr_event(b, b"2").await.expect("push");
     let (id, arr, body) = db.next_arr_event().await.expect("query").expect("stored");

@@ -4203,6 +4203,11 @@ export interface components {
             directories: number;
             /** Format: int64 */
             files: number;
+            /**
+             * Format: uuid
+             * @description For a file in a folder below a category: that folder, which may be removed instead.
+             */
+            folder?: string | null;
             job?: components["schemas"]["JobView"] | null;
             kept?: components["schemas"]["Kept"] | null;
             /** @description Mount paths that stop working; library links pointing at them break. */
@@ -5874,6 +5879,11 @@ export interface operations {
             query?: {
                 /** @description Also forget the download in history. */
                 forget_history?: boolean;
+                /**
+                 * @description The file count the caller confirmed. When set, the item is removed only if it still
+                 *     holds that many files; otherwise the request fails with 409.
+                 */
+                files?: number;
             };
             header?: never;
             path: {
@@ -5898,6 +5908,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

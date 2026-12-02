@@ -1346,10 +1346,37 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let job = Item::child(&emptied, "job", ItemKind::Directory).unwrap();
     let full = Item::child(&content, "kept", ItemKind::Directory).unwrap();
     let file = Item::child(&full, "e.mkv", ItemKind::NzbFile).unwrap();
-    db.insert(&[emptied.clone(), job, full.clone(), file], &[])
-        .await
-        .unwrap();
+    let release = Item::child(&full, "release", ItemKind::Directory).unwrap();
+    let inner = Item::child(&release, "e.mkv", ItemKind::NzbFile).unwrap();
+    db.insert(
+        &[
+            emptied.clone(),
+            job,
+            full.clone(),
+            file.clone(),
+            release.clone(),
+            inner.clone(),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
     db.close().await;
+    // A file below a category's folder offers that folder; one directly in a category, or a
+    // folder, offers none.
+    for (id, folder) in [
+        (inner.id, json!(release.id.0)),
+        (file.id, Value::Null),
+        (release.id, Value::Null),
+    ] {
+        let removal = admin_request("GET", &format!("/api/v1/files/{id}/removal"), "");
+        let (_, body) = send(addr, &removal).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["folder"],
+            folder,
+            "{id}"
+        );
+    }
     let refused = "HTTP/1.1 400 Bad Request";
     for (id, kept, removed) in [
         (content.id, json!("root"), refused),
@@ -1362,6 +1389,16 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kept"], kept);
         let remove = admin_request("DELETE", &format!("/api/v1/files/{id}"), "");
         assert_eq!(status(addr, &remove).await, removed, "{id}");
+    }
+    // A removal that names the confirmed file count goes only while the folder still holds
+    // that many files.
+    for (files, removed) in [(2, "HTTP/1.1 409 Conflict"), (1, "HTTP/1.1 204 No Content")] {
+        let remove = admin_request(
+            "DELETE",
+            &format!("/api/v1/files/{}?files={files}", release.id),
+            "",
+        );
+        assert_eq!(status(addr, &remove).await, removed, "{files}");
     }
 
     // A signed link opens its one path without the download key.
