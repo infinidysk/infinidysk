@@ -1099,7 +1099,7 @@ impl Library {
                 }
                 Err(Gated::Failed(e)) => {
                     // The run waits, but what the library folders converted is rescanned.
-                    waiting.get_or_insert(format!("STRM directory {strm_dir}: {e}"));
+                    waiting.get_or_insert_with(|| format!("STRM directory {strm_dir}: {e}"));
                 }
             }
         }
