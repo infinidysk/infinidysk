@@ -590,7 +590,8 @@ async fn dead_links_wait_for_review(root: &Path) {
         std::os::unix::fs::symlink(pointer(file.id), show.join(&file.name)).unwrap();
     }
     // Points at a 1.x id this install never got: a file the import skipped.
-    std::os::unix::fs::symlink(pointer(ItemId::new()), show.join("skipped.mkv")).unwrap();
+    let skipped = ItemId::new();
+    std::os::unix::fs::symlink(pointer(skipped), show.join("skipped.mkv")).unwrap();
     let present = |name: &str| fs::symlink_metadata(show.join(name)).is_ok();
 
     // One dead link in 21 is below the usual hold share, yet the run waits.
@@ -607,27 +608,42 @@ async fn dead_links_wait_for_review(root: &Path) {
     assert!(present("skipped.mkv"), "a held run removes nothing");
     assert!(review().await);
 
-    // A link that went dead after the report is not in the confirmed list: it stays,
-    // and so does the review.
+    // Links that went dead after the report are not in the confirmed list, even one to
+    // the same file as a listed link: they stay, and so does the review.
     std::os::unix::fs::symlink(pointer(ItemId::new()), show.join("late.mkv")).unwrap();
+    std::os::unix::fs::symlink(pointer(skipped), show.join("skipped copy.mkv")).unwrap();
     let confirm = json!({ "at_ms": report["at_ms"] });
     let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
     assert_eq!(report["removed"], 1, "{report}");
     assert!(!present("skipped.mkv"));
-    assert!(
-        present("late.mkv"),
-        "a confirmed run removes only what it listed"
-    );
+    for name in ["late.mkv", "skipped copy.mkv"] {
+        assert!(present(name), "a confirmed run removed unlisted {name}");
+    }
     assert!(review().await, "an unreviewed dead link keeps the review");
+
+    // An unmounted library volume can leave an empty folder: finding no links there
+    // does not end the review.
+    let away = root.join("lib-away");
+    fs::rename(&lib, &away).unwrap();
+    fs::create_dir(&lib).unwrap();
+    let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "stopped", "{report}");
+    assert!(
+        report["reason"].as_str().unwrap().contains("is empty"),
+        "{report}"
+    );
+    assert!(review().await, "an empty library folder keeps the review");
+    fs::remove_dir(&lib).unwrap();
+    fs::rename(&away, &lib).unwrap();
 
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "held", "{report}");
-    assert_eq!(report["unlinked"], 1, "{report}");
+    assert_eq!(report["unlinked"], 2, "{report}");
     assert!(present("late.mkv"), "a held run removes nothing");
     let confirm = json!({ "at_ms": report["at_ms"] });
     let report = run(addr, &format!("{DEAD}/report/confirm"), confirm).await;
-    assert_eq!(report["removed"], 1, "{report}");
-    assert!(!present("late.mkv"));
+    assert_eq!(report["removed"], 2, "{report}");
+    assert!(!present("late.mkv") && !present("skipped copy.mkv"));
     assert!(!review().await, "a reviewed run ends the review");
 
     // Later runs act on their own again.
