@@ -1572,7 +1572,24 @@ impl Library {
                                 return Ok(Write::Done);
                             }
                         }
-                        put(&root, &t, &to, owner)?;
+                        let put = put(&root, &t, &to, owner);
+                        #[cfg(test)]
+                        let put = put.and_then(|()| stall::fail_point(&t));
+                        match put {
+                            Ok(()) => {}
+                            // The rename may have published the target before a later
+                            // step failed (the folder's sync).
+                            Err(error) => match holds(&root, &t, &to) {
+                                Ok(Some(false) | None) => return Err(error),
+                                Ok(Some(true)) | Err(_) => {
+                                    wrote
+                                        .lock()
+                                        .unwrap_or_else(PoisonError::into_inner)
+                                        .insert(t);
+                                    return Ok(Write::Published(error.to_string()));
+                                }
+                            },
+                        }
                         wrote
                             .lock()
                             .unwrap_or_else(PoisonError::into_inner)
@@ -1583,6 +1600,9 @@ impl Library {
             };
             match written.map_err(Fault::from) {
                 Ok(Write::Done) => {}
+                // The target may be in place: the row stays at its intent, so the next run
+                // looks at what the target holds before it goes on.
+                Ok(Write::Published(reason)) => return Err(Fault::File(reason)),
                 Ok(conflict) => {
                     // The source was replaced after an earlier attempt, whose write may
                     // have landed after it gave up: that target is taken back too, when
@@ -2810,6 +2830,8 @@ enum Write {
     SourceChanged,
     /// The source is not there.
     SourceGone,
+    /// Writing failed after the target may have appeared.
+    Published(String),
     /// The target holds something that is not ours.
     Taken(String),
 }

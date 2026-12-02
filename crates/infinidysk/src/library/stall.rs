@@ -103,6 +103,22 @@ pub(super) fn stall_point(path: &Path) {
     drop(released);
 }
 
+/// Paths whose write fails after it landed, as when the folder's sync fails.
+static FAILS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// The seam: a write to a path in [`FAILS`] fails after it landed.
+pub(super) fn fail_point(path: &Path) -> std::io::Result<()> {
+    if FAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .any(|p| p == path)
+    {
+        return Err(std::io::Error::other("the folder could not be synced"));
+    }
+    Ok(())
+}
+
 const NZB: &str = r#"<?xml version="1.0"?><nzb><file poster="p" date="0" subject="a.mkv"><groups><group>a.b</group></groups><segments><segment bytes="100" number="1">a@b</segment></segments></file></nzb>"#;
 
 struct Fixture {
@@ -621,6 +637,59 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
             .to_string_lossy()
             .contains(&replaced.ids_path()),
         "the new source stays"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+/// A write that fails after its target landed (the folder's sync failed) keeps its row
+/// at the intent, so the next run finds the target and finishes the move.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    FAILS.lock().unwrap().push(target.clone());
+    let stepped = f
+        .library
+        .steps(c, Vec::new(), false, &folders(&settings))
+        .await;
+    FAILS.lock().unwrap().retain(|p| *p != target);
+    assert!(matches!(stepped, Err(Fault::File(_))));
+    assert!(target.exists(), "the write landed");
+    let rows = f.db.conversions().await.unwrap();
+    assert_eq!(rows.len(), 1, "the row stays");
+    assert_eq!(rows[0].state, INTENT);
+
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the next run finishes the move");
+    assert!(target.exists());
+    assert!(
+        std::fs::symlink_metadata(&source).is_err(),
+        "the source is removed"
     );
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
