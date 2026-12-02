@@ -317,12 +317,31 @@ fn what_cannot_be_decoded_as_declared_is_read_as_utf8_or_latin1() {
             );
         }
     }
-    // A UTF-8 byte order mark outranks the declaration.
-    let prolog = "\u{feff}<?xml version=\"1.0\" encoding=\"windows-1251\"?>";
+}
+
+/// Expected text is what Python 3.14's `xml.etree.ElementTree` reads for the same bytes.
+#[test]
+fn a_utf8_byte_order_mark_does_not_outrank_the_declaration() {
+    let bom = "\u{feff}";
+    let declared = format!("{bom}<?xml version=\"1.0\" encoding=\"windows-1251\"?>");
+    // Valid UTF-8 is still read as windows-1251.
     assert_eq!(
-        subject(&one_file(prolog, "caf\u{e9}".as_bytes())),
-        "caf\u{e9}"
+        subject(&one_file(&declared, "caf\u{e9}".as_bytes())),
+        "caf\u{413}\u{a9}"
     );
+    // Byte CF is П in windows-1251, not Ï as in Latin-1.
+    let xml = NZB.replacen("utf-8", "windows-1251", 1);
+    let (head, tail) = xml.split_once("p&amp;w").unwrap();
+    let xml = [bom.as_bytes(), head.as_bytes(), b"p\xcf", tail.as_bytes()].concat();
+    let nzb = parse(&xml).unwrap();
+    assert_eq!(nzb.meta("password").collect::<Vec<_>>(), ["p\u{41f}"]);
+
+    // Without a declaration the mark means UTF-8, and undecodable bytes fall back to Latin-1.
+    for prolog in [bom.to_owned(), format!("{bom}<?xml version=\"1.0\"?>")] {
+        let utf8 = "caf\u{e9}";
+        assert_eq!(subject(&one_file(&prolog, utf8.as_bytes())), utf8);
+        assert_eq!(subject(&one_file(&prolog, b"caf\xe9")), "caf\u{e9}");
+    }
 }
 
 #[test]

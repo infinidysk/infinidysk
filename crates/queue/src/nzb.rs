@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::LazyLock;
 
-use encoding_rs::{Encoding, UTF_16BE, UTF_16LE};
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use regex::Regex;
@@ -125,10 +125,12 @@ fn inflate(decoder: impl Read) -> Result<Cow<'static, [u8]>, Error> {
 /// SABnzbd's XML parser reads it. This never fails: what cannot be read that way is read as
 /// UTF-8 when valid, else as Latin-1.
 fn text(xml: &[u8]) -> Cow<'_, str> {
-    // A byte order mark, or a zero byte in the first two, outranks the declaration. As in
-    // Expat, a document opens with an ASCII character (`<` or whitespace), so a leading
-    // zero byte means UTF-16BE and a zero second byte means UTF-16LE.
+    // A UTF-16 byte order mark, or a zero byte in the first two, outranks the declaration.
+    // As in Expat, a document opens with an ASCII character (`<` or whitespace), so a
+    // leading zero byte means UTF-16BE and a zero second byte means UTF-16LE. A UTF-8 byte
+    // order mark does not: Python still reads the document as its declaration says.
     let (encoding, body) = match Encoding::for_bom(xml) {
+        Some((encoding, bom)) if encoding == UTF_8 => (None, &xml[bom..]),
         Some((encoding, bom)) => (Some(encoding), &xml[bom..]),
         None => match xml {
             [0, _, ..] => (Some(UTF_16BE), xml),
