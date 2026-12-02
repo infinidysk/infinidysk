@@ -345,6 +345,9 @@ struct Partial {
     rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
     /// The response the reader takes bytes from: its decode buffer, not a copy.
     body: Option<Arc<Streamed>>,
+    /// Bytes of `body` published when last polled. The decoder publishes more
+    /// meanwhile; a cancel goes by what the reader saw arrive.
+    polled: usize,
     /// The fetch's [`Progress::wanted`], set once it is among the first
     /// [`STREAMED_FETCHES`] of the window.
     wanted: Arc<AtomicBool>,
@@ -361,6 +364,7 @@ impl Partial {
         Self {
             rx,
             body: None,
+            polled: 0,
             wanted,
             served: Vec::new(),
             stopped: false,
@@ -378,6 +382,7 @@ impl Partial {
                 _ => self.body = Some(streamed),
             }
         }
+        self.polled = self.body.as_ref().map_or(0, |body| body.len());
         self.received()
     }
 
@@ -387,7 +392,7 @@ impl Partial {
         if self.stopped {
             return 0;
         }
-        self.body.as_ref().map_or(0, |body| body.len())
+        self.polled
     }
 
     /// Records that the reader took `range` of the streamed bytes.

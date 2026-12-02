@@ -976,6 +976,44 @@ async fn readers_seeking_into_one_streaming_fetch_read_the_right_bytes() {
 }
 
 #[tokio::test]
+async fn closing_a_reader_mid_segment_releases_the_memory_of_its_fetch() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    // Half the first article, a pause for the reader to see only that much, then the
+    // rest of its data lines. Its trailer is held.
+    let server = LoopbackServer::start_stalling_midway(
+        corpus.articles.clone(),
+        0,
+        Duration::from_millis(300),
+    )
+    .await
+    .unwrap();
+    let (arrival, _release) = server.hold_trailer(&corpus.articles[0].message_id);
+    // Longer than the test, so a fetch left running keeps its lease.
+    let (client, layout) = setup_timed(&corpus, &[&server], Duration::from_secs(60));
+    let budget = Budget::new(4 * SIZE);
+    let mut reader = SegmentReader::new(client, layout, 1).with_budget(budget.clone());
+
+    let mut head = vec![0; 1000];
+    reader.read_exact(&mut head).await.unwrap();
+    assert_eq!(head, corpus.data[..1000]);
+    // The rest of the segment is decoded meanwhile, but the reader never saw it.
+    arrival.await.unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    drop(reader);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        budget.available(),
+        4 * SIZE,
+        "the abandoned fetch still holds memory"
+    );
+}
+
+#[tokio::test]
 async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     const SIZE: usize = 256 * 1024;
     let corpus = Corpus::generate(1025, 3, SIZE);
