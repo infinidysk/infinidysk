@@ -32,8 +32,9 @@ pub enum ArrQueueIssue {
         messages: Vec<String>,
     },
     /// The queue is longer than one poll reads: stuck downloads past the first `read`
-    /// entries, and the one those entries end in, are not settled. `total` is `None` when
-    /// the Arr does not say how many it lists.
+    /// entries are not settled, nor is a download split across their end (only on APIs
+    /// that list one download as several records). `total` is `None` when the Arr does
+    /// not say how many it lists.
     PartialQueue { read: usize, total: Option<usize> },
 }
 
@@ -92,8 +93,10 @@ impl Discovery {
     }
 
     /// Acts on the stuck downloads of one queue; returns those left to the user. The
-    /// download `cut` may have entries the read did not reach, so it waits for a later
-    /// poll: every decision below needs all of a download's entries.
+    /// download `cut` may have entries the read did not reach, so nothing is done to it
+    /// until a later poll reads all of them: removing it, blocklisting it or taking it for
+    /// a ghost needs every entry. It is still shown when the entries read already leave
+    /// it to the user: a message without a rule does that whatever the other entries say.
     async fn settle(
         &self,
         db: &Db,
@@ -114,13 +117,7 @@ impl Discovery {
         }
         let mut issues = Vec::new();
         for (download_id, entries) in downloads {
-            if cut.as_ref() == Some(&download_id) {
-                tracing::debug!(
-                    arr = %arr.name, download = %download_id,
-                    "a download at the end of a partly read Arr queue waits for a full read"
-                );
-                continue;
-            }
+            let whole = cut.as_ref() != Some(&download_id);
             if !entries.iter().all(|e| {
                 e.status.eq_ignore_ascii_case("completed")
                     && SETTLED.iter().any(|s| s.eq_ignore_ascii_case(&e.state))
@@ -147,13 +144,15 @@ impl Discovery {
                 }
             }
             let action = if messages.is_empty() {
-                self.ghost(arr, &download_id)
-                    .await
-                    .then_some(Action::Remove)
+                (whole && self.ghost(arr, &download_id).await).then_some(Action::Remove)
             } else {
                 arr_queue::action(&messages)
             };
             match action {
+                Some(_) if !whole => tracing::debug!(
+                    arr = %arr.name, download = %download_id,
+                    "a download at the end of a partly read Arr queue waits for a full read"
+                ),
                 Some(action) => self.act(db, arr, &entries, action).await,
                 None if !messages.is_empty() => issues.push(ArrQueueIssue::Download {
                     title: entries[0].title.clone(),
@@ -252,12 +251,12 @@ fn partial_queue(
         ) => tracing::warn!(
             arr = %arr.name, read, total,
             reason = "the queue is longer than one poll reads",
-            "reading only part of the Arr queue; stuck downloads past it and the one split at its end are not settled"
+            "reading only part of the Arr queue; stuck downloads past it, and any download split at its end, are not settled"
         ),
         (Some(ArrQueueIssue::PartialQueue { read, total: None }), false) => tracing::warn!(
             arr = %arr.name, read,
             reason = "the queue may be longer than one poll reads",
-            "the Arr queue may be read only in part; stuck downloads past it may not be settled, and the one split at its end waits"
+            "the Arr queue may be read only in part; stuck downloads past it, and any download split at its end, may not be settled"
         ),
         (None, true) => tracing::info!(arr = %arr.name, "reading the whole Arr queue again"),
         _ => {}

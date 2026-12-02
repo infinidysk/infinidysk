@@ -2092,8 +2092,8 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
     );
 
     // A queue longer than one poll reads shows as read in part until a poll reads all of
-    // it. Meanwhile a download whose entries are all in view is still settled, while a
-    // season pack split at the end of the read waits.
+    // it. Meanwhile a download whose entries are all in view is still settled, and one
+    // split at the end of the read is shown if it needs the user but otherwise waits.
     let other = |id: i64| {
         json!({
             "id": id, "title": "other", "downloadId": format!("other {id}"),
@@ -2110,13 +2110,28 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             "/sonarr/api/v3/queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false"
         )
     };
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-    // The second poll after the single download is removed reads one entry of the pack.
-    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
-    series_queue_issues(addr, deadline, |issues| *issues == partial).await;
+    // Each step waits for up to two polls of 50 pages each, 10 s apart.
+    let step = || std::time::Instant::now() + std::time::Duration::from_secs(45);
+    // The first poll removes the single download and reads one entry of the pack; the next
+    // reads two entries of the pack and reports the 10,001 left.
+    let partial = |total: usize| json!({ "kind": "partial_queue", "read": 10_000, "total": total });
+    series_queue_issues(addr, step(), |issues| *issues == json!([partial(10_001)])).await;
     assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
+    // A download split at the end that needs the user is shown.
+    QUEUE.lock().unwrap().splice(
+        9_998..9_998,
+        (40..42).map(|id| record(id, unknown, "sab 1", "Unknown Series")),
+    );
+    let user = json!({ "kind": "download", "title": "release", "messages": ["Unknown Series"] });
+    series_queue_issues(addr, step(), |issues| {
+        *issues == json!([user, partial(10_003)])
+    })
+    .await;
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
     QUEUE.lock().unwrap().retain(|r| r["title"] != "other");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    let deadline = step();
     while !REMOVED.lock().unwrap().contains(&removed(30)) {
         assert!(
             std::time::Instant::now() < deadline,
@@ -2124,7 +2139,7 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
+    series_queue_issues(addr, deadline, |issues| *issues == json!([user])).await;
 }
 
 /// The `queue_issues` of the Arr named `series` once `done` accepts them.

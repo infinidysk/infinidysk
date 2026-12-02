@@ -276,7 +276,7 @@ function ArrIssues() {
                 {p.arr}: reads the first {p.read.toLocaleString()} {p.total != null ? `of ${p.total.toLocaleString()} entries` : "entries, and there may be more"}
               </div>
             ))}
-            <div>Stuck downloads past them, and a download split at the end, wait until the queue is shorter.</div>
+            <div>Stuck downloads past them wait until the queue is shorter, as does a download split across the end, if there is one.</div>
           </AlertDescription>
         </Alert>
       )}
