@@ -618,6 +618,27 @@ async fn a_resumed_row_keeps_a_target_whose_source_is_gone() {
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
+/// Remove dead links reads the library through `pointers`: a file it could not read fails
+/// the read, so a dead link in it does not pass for one that is not there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pointers_fail_on_a_file_they_could_not_read() {
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("live.mkv"));
+    let unread = f.movies.join("dead.mkv.strm");
+    if !Fixture::unreadable(&unread, &Fixture::legacy_strm("old")) {
+        return;
+    }
+    let settings = f.library.settings().await;
+    let read = f.library.pointers(&settings).await;
+    Fixture::readable(&unread);
+    assert!(
+        read.as_ref()
+            .is_err_and(|e| e.contains("could not be read") && e.contains("dead.mkv.strm")),
+        "{:?}",
+        read.map(|p| p.len())
+    );
+}
+
 /// A run that could not read a library file leaves the grace period of a replaced key
 /// unstarted; a run that reads every file starts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

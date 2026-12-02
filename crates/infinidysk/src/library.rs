@@ -655,19 +655,26 @@ impl Library {
         }
     }
 
-    /// Our pointers in the library folders, in path order; any unreadable folder, or one
-    /// that stops answering, fails.
+    /// Our pointers in the library folders, in path order; any unreadable folder or file,
+    /// or a folder that stops answering, fails. A pointer left unread would pass for one
+    /// that is not there.
     pub(crate) async fn pointers(&self, settings: &Settings) -> Result<Vec<Found>, String> {
         let known = self.known(settings).await;
         let mut all = Vec::new();
         for dir in &settings.imports.library_dirs {
-            let found = walk_root(&self.gates, &dir.path, &known)
+            let walked = walked(&self.gates, &dir.path, &known)
                 .await
                 .map_err(|e| match e {
                     Gated::Failed(e) => format!("library folder {}: {e}", dir.path),
                     Gated::Stalled(reason) => reason,
                 })?;
-            all.extend(found);
+            if let Some(reason) = walked.reason {
+                return Err(format!(
+                    "library folder {}: {} files could not be read: {reason}",
+                    dir.path, walked.unread
+                ));
+            }
+            all.extend(walked.found);
         }
         Ok(all)
     }
@@ -2787,13 +2794,9 @@ struct Walked {
     reason: Option<String>,
 }
 
-/// Our pointers below `root`, in path order. Directory symlinks are not followed. A walk
-/// that did not finish is an error, never an empty folder.
-async fn walk_root(gates: &Gates, root: &str, known: &Known) -> Result<Vec<Found>, Gated> {
-    walked(gates, root, known).await.map(|w| w.found)
-}
-
-/// [`walk_root`], with the files it could not read.
+/// Our pointers below `root`, in path order, and the files it could not read. Directory
+/// symlinks are not followed. A walk that did not finish is an error, never an empty
+/// folder.
 async fn walked(gates: &Gates, root: &str, known: &Known) -> Result<Walked, Gated> {
     let (dir, known) = (PathBuf::from(root), known.clone());
     gates
