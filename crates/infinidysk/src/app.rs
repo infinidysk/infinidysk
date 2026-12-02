@@ -413,6 +413,7 @@ pub async fn serve(
         return Ok(Exit::Stopped);
     }
     crate::upgrade::stamp_migrated(&db, &boot.config_dir).await;
+    crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;
@@ -713,7 +714,7 @@ pub async fn serve(
         tokio::spawn(async move { metrics.run(cancel).await })
     };
 
-    let legacy_strm = crate::upgrade::legacy_strm(&db).await;
+    let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
     let dav = Arc::new(WebDav {
         vfs: Arc::clone(&vfs),
         queue: Arc::clone(&queue),
@@ -944,6 +945,10 @@ pub async fn serve(
     warm_task.abort();
     optimize_task.abort();
     database.stop().await;
+    // The server has stopped, so no request counts another use.
+    if let Some(saver) = legacy_strm_saver {
+        saver.finish(DRAIN).await;
+    }
     let _ = metrics_task.await;
     let _ = quota_task.await;
     #[cfg(target_os = "linux")]

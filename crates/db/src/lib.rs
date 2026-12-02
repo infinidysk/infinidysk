@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
 use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
@@ -20,6 +20,7 @@ use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, br
 use uuid::Uuid;
 
 mod backup;
+mod fold;
 pub mod legacy_repairs;
 pub mod metrics;
 pub mod repair;
@@ -414,6 +415,20 @@ pub struct HealthStatus {
     pub recheck: Recheck,
     /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
     pub suspect_since: Option<i64>,
+    /// Set while a repair waits for the Arr's grab after blocklisting the release. Read
+    /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
+    /// while the file stays `repairing` and clears it otherwise.
+    pub blocklisted: Option<Blocklisted>,
+}
+
+/// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
+/// instead of blocklisting again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocklisted {
+    /// The Arr instance.
+    pub arr: Uuid,
+    /// The newest grab id read before the blocklist; the Arr's grab has a larger one.
+    pub since: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -426,6 +441,8 @@ struct HealthWorkRow {
     hidden_until: Option<i64>,
     recheck_requested: i16,
     suspect_since: Option<i64>,
+    blocklist_arr: Option<Uuid>,
+    blocklist_since: Option<i64>,
 }
 
 impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
@@ -447,6 +464,10 @@ impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
                 _ => return Err(Error::Corrupt("unknown recheck reason")),
             },
             suspect_since: r.suspect_since,
+            blocklisted: r
+                .blocklist_arr
+                .zip(r.blocklist_since)
+                .map(|(arr, since)| Blocklisted { arr, since }),
         };
         Ok((item, status))
     }
@@ -630,8 +651,8 @@ macro_rules! history_filter {
         concat!(
             "FROM history h LEFT JOIN items i ON i.id = h.download_dir \
              WHERE ($1 IS NULL OR h.category = $1) \
-             AND ($2 IS NULL OR LOWER(h.job_name) LIKE $2 ESCAPE '\\' \
-                  OR LOWER(h.file_name) LIKE $2 ESCAPE '\\') \
+             AND ($2 IS NULL OR h.job_name_folded LIKE $2 ESCAPE '\\' \
+                  OR h.file_name_folded LIKE $2 ESCAPE '\\') \
              AND ($3 IS NULL \
                   OR (CASE WHEN h.status = 1 AND i.id IS NOT NULL THEN 1 ELSE 2 END) = $3) \
              AND ($4 IS NULL OR h.created_at >= $4 OR h.status <> 2)",
@@ -657,7 +678,8 @@ pub struct Handoff {
     pub path: String,
     /// The item it points at or copies.
     pub item: ItemId,
-    /// The job it was handed off with; absent for files carried over from C#.
+    /// The job it was handed off with; absent when C# recorded none or its history row
+    /// was not imported.
     pub job: Option<JobId>,
     /// Set for copies, which hold the item's bytes.
     pub size: Option<u64>,
@@ -760,8 +782,8 @@ macro_rules! insert_rows {
         for item in $items {
             sqlx::query(
                 "INSERT INTO items (id, parent_id, name, path, kind, size, meta_blob, nzb_blob, \
-                 created_at, release_date, health_state, encrypted) \
-                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+                 created_at, release_date, health_state, encrypted, name_folded, path_folded) \
+                 VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
             )
             .bind(item.id.0)
             .bind(item.parent.map(|p| p.0))
@@ -775,6 +797,8 @@ macro_rules! insert_rows {
             .bind(item.release_date)
             .bind(item.health_state as i16)
             .bind(i16::from(item.encrypted))
+            .bind(fold(&item.name))
+            .bind(fold(&item.path))
             .execute(&mut *$tx)
             .await?;
         }
@@ -803,8 +827,9 @@ macro_rules! insert_history_row {
     ($tx:expr, $h:expr) => {
         sqlx::query(
             "INSERT INTO history (id, created_at, file_name, job_name, category, status, \
-             total_bytes, download_seconds, fail_message, download_dir, nzb_blob, storage) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)",
+             total_bytes, download_seconds, fail_message, download_dir, nzb_blob, storage, \
+             job_name_folded, file_name_folded) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind($h.id.0)
         .bind($h.created_at)
@@ -818,6 +843,8 @@ macro_rules! insert_history_row {
         .bind($h.download_dir.map(|d| d.0))
         .bind($h.nzb_blob.map(|b| b.0))
         .bind(&$h.storage)
+        .bind(fold(&$h.job_name))
+        .bind(fold(&$h.file_name))
         .execute(&mut *$tx)
         .await?;
         if let Some(dir) = $h.download_dir {
@@ -850,7 +877,7 @@ macro_rules! select_health {
             "SELECT ",
             item_columns!(),
             ", last_health_check, next_health_check, repair_attempts, hidden_until, \
-             recheck_requested, suspect_since FROM items ",
+             recheck_requested, suspect_since, blocklist_arr, blocklist_since FROM items ",
             $filter
         )
     };
@@ -878,7 +905,7 @@ macro_rules! file_filter {
              AND ($1 IS NULL OR i.parent_id = $1) \
              AND (NOT $2 OR i.kind <> 1) \
              AND ($3 IS NULL OR i.kind = $3) \
-             AND ($4 IS NULL OR LOWER(i.path) LIKE $4 ESCAPE '\\') \
+             AND ($4 IS NULL OR i.path_folded LIKE $4 ESCAPE '\\') \
              AND ($5 IS NULL OR i.path LIKE $5 ESCAPE '\\') \
              AND ($6 IS NULL OR i.size >= $6) AND ($7 IS NULL OR i.size <= $7) \
              AND ($8 IS NULL OR i.created_at >= $8) AND ($9 IS NULL OR i.created_at < $9) \
@@ -1158,6 +1185,7 @@ impl Db {
             Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
             Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
         })?;
+        fold::backfill(&pool).await?;
         let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
         let repair_present: bool = match &pool {
             Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
@@ -1372,10 +1400,15 @@ impl Db {
         rows.into_iter().map(Item::try_from).collect()
     }
 
-    /// Names of the children of `parent`, in no particular order.
-    pub async fn child_names(&self, parent: ItemId) -> Result<Vec<String>, Error> {
-        let sql = "SELECT name FROM items WHERE parent_id = $1";
-        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(parent.0).fetch_all(pool).await?))
+    /// Whether `parent` has a child named `name`, compared case-insensitively with
+    /// [`fold`] as Windows clients do.
+    pub async fn has_child_named(&self, parent: ItemId, name: &str) -> Result<bool, Error> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM items WHERE parent_id = $1 AND name_folded = $2)";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(parent.0)
+            .bind(fold(name))
+            .fetch_one(pool)
+            .await?))
     }
 
     /// Files (not directories) with ids in `start..end`, ordered by id.
@@ -1525,8 +1558,9 @@ impl Db {
                 sqlx::query(
                     "INSERT INTO items (id, parent_id, name, path, kind, size, meta_blob, \
                      nzb_blob, created_at, release_date, health_state, last_health_check, \
-                     next_health_check, encrypted) \
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                     next_health_check, encrypted, name_folded, path_folded) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, \
+                     $16)",
                 )
                 .bind(item.id.0)
                 .bind(item.parent.map(|p| p.0))
@@ -1542,6 +1576,8 @@ impl Db {
                 .bind(h.last_check)
                 .bind(h.next_check)
                 .bind(i16::from(item.encrypted))
+                .bind(fold(&item.name))
+                .bind(fold(&item.path))
                 .execute(&mut *tx)
                 .await?;
             }
@@ -1597,6 +1633,31 @@ impl Db {
             tx.commit().await?;
         });
         Ok(())
+    }
+
+    /// Sets the job of recorded handoffs that have none, where the recorded path and item
+    /// both match and the job's history row exists. A handoff without a job is skipped.
+    /// Returns how many rows changed.
+    pub async fn fill_handoff_jobs(&self, files: &[Handoff]) -> Result<u64, Error> {
+        let sql = "UPDATE handoff_files SET job_id = $3 \
+                   WHERE path = $1 AND item_id = $2 AND job_id IS NULL \
+                   AND EXISTS (SELECT 1 FROM history WHERE id = $3)";
+        let mut filled = 0;
+        on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            for f in files {
+                let Some(job) = f.job else { continue };
+                let done = sqlx::query(sql)
+                    .bind(&f.path)
+                    .bind(f.item.0)
+                    .bind(job.0)
+                    .execute(&mut *tx)
+                    .await?;
+                filled += done.rows_affected();
+            }
+            tx.commit().await?;
+        });
+        Ok(filled)
     }
 
     /// The item a handoff file at `path` points at.
@@ -1853,9 +1914,9 @@ impl Db {
                     .execute(&mut *tx)
                     .await?;
                     sqlx::query(
-                        "INSERT INTO health_checks (id, created_at, item_id, path, result, \
-                         repair, message) SELECT $1, $2, id, path, $3, $4, $5 FROM items \
-                         WHERE id = $6",
+                        "INSERT INTO health_checks (id, created_at, item_id, path, path_folded, \
+                         result, repair, message) SELECT $1, $2, id, path, path_folded, $3, $4, \
+                         $5 FROM items WHERE id = $6",
                     )
                     .bind(Uuid::now_v7())
                     .bind(at)
@@ -1971,10 +2032,7 @@ impl Db {
                 )
             };
         }
-        // ponytail: `LOWER` folds ASCII only on SQLite; release names are ASCII.
-        let search = q
-            .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
+        let search = q.search.map(|s| format!("%{}%", like_escape(&fold(s))));
         let status = q.status.map(|s| s as i16);
         let limit = q.limit.unwrap_or(usize::MAX);
         let (rows, total) = if let Some(ids) = q.ids {
@@ -2383,9 +2441,10 @@ impl Db {
     }
 
     /// Up to `limit` items with health work due at `now`, most urgent first: playback
-    /// reports, due repairs and hidden follow-ups, never checked, user rechecks, then by
-    /// schedule (newest release on ties). Without `routine` only rechecks, confirming
-    /// re-checks of `suspect` files and pending repairs are returned.
+    /// reports; due confirming re-checks of `suspect` files, repairs and hidden
+    /// follow-ups; never checked; user rechecks; then by schedule (newest release on
+    /// ties). Without `routine` only rechecks, confirming re-checks of `suspect` files
+    /// and pending repairs are returned.
     pub async fn due_health_work(
         &self,
         now: i64,
@@ -2424,7 +2483,9 @@ impl Db {
                     AND (recheck_requested = -1 OR health_state IN (3, 4, 5) OR ($3 AND health_state <> 7)))) \
              ORDER BY CASE WHEN COALESCE(next_health_check, 0) > $5 \
                     AND (recheck_requested <= 0 OR health_state IN (4, 5)) THEN 5 \
-                WHEN recheck_requested = 2 THEN 0 WHEN health_state IN (4, 5) THEN 1 \
+                WHEN recheck_requested = 2 THEN 0 \
+                WHEN health_state IN (4, 5) \
+                    OR (health_state = 3 AND COALESCE(next_health_check, 0) <= $5) THEN 1 \
                 WHEN health_state = 0 THEN 2 WHEN recheck_requested = 1 THEN 3 ELSE 4 END, \
                 COALESCE(next_health_check, 0), COALESCE(release_date, created_at) DESC \
              LIMIT $4"
@@ -2448,8 +2509,31 @@ impl Db {
         row.map(TryInto::try_into).transpose()
     }
 
+    /// Stores or clears the blocklist marker of `id` while the file is `repairing`. `false`
+    /// when it is not: a reset or the end of the repair has cleared the marker, and this
+    /// write must not bring it back.
+    pub async fn set_blocklisted(
+        &self,
+        id: ItemId,
+        marker: Option<Blocklisted>,
+    ) -> Result<bool, Error> {
+        let sql = "UPDATE items SET blocklist_arr = $2, blocklist_since = $3 \
+                   WHERE id = $1 AND health_state = $4";
+        let stored = on!(self, pool => sqlx::query(sql)
+            .bind(id.0)
+            .bind(marker.map(|b| b.arr))
+            .bind(marker.map(|b| b.since))
+            .bind(HealthState::Repairing as i16)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(stored > 0)
+    }
+
     /// Stores `status`. The recheck request is cleared only while it is still `handled`, so
-    /// one that arrived meanwhile survives.
+    /// one that arrived meanwhile survives. The blocklist marker is not taken from `status`,
+    /// which may be older than a reset: a `repairing` file keeps its stored marker, and
+    /// every other state clears it.
     pub async fn set_health(
         &self,
         id: ItemId,
@@ -2472,7 +2556,9 @@ impl Db {
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
                    next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
-                   ELSE recheck_requested END, suspect_since = $8 WHERE id = $1";
+                   ELSE recheck_requested END, suspect_since = $8, \
+                   blocklist_arr = CASE WHEN $10 THEN blocklist_arr END, \
+                   blocklist_since = CASE WHEN $10 THEN blocklist_since END WHERE id = $1";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -2497,6 +2583,7 @@ impl Db {
                 .bind(handled as i16)
                 .bind(suspect_since)
                 .bind(pending as i16)
+                .bind(status.state == HealthState::Repairing)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
@@ -2651,8 +2738,8 @@ impl Db {
     }
 
     pub async fn record_health_check(&self, check: &HealthCheck) -> Result<(), Error> {
-        let sql = "INSERT INTO health_checks (id, created_at, item_id, path, result, repair, message) \
-                   VALUES ($1, $2, $3, $4, $5, $6, $7)";
+        let sql = "INSERT INTO health_checks (id, created_at, item_id, path, result, repair, message, \
+                   path_folded) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
         on!(self, pool => sqlx::query(sql)
             .bind(Uuid::now_v7())
             .bind(check.created_at)
@@ -2661,6 +2748,7 @@ impl Db {
             .bind(check.result as i16)
             .bind(check.repair as i16)
             .bind(check.message.as_deref())
+            .bind(fold(&check.path))
             .execute(pool)
             .await?
             .rows_affected());
@@ -2678,13 +2766,12 @@ impl Db {
         type Row = (i64, Uuid, String, i16, i16, Option<String>, bool);
         let sql = "SELECT c.created_at, c.item_id, c.path, c.result, c.repair, c.message, \
                    i.id IS NOT NULL FROM health_checks c LEFT JOIN items i ON i.id = c.item_id \
-                   WHERE ($1 IS NULL OR LOWER(c.path) LIKE $1 ESCAPE '\\') \
+                   WHERE ($1 IS NULL OR c.path_folded LIKE $1 ESCAPE '\\') \
                    AND ($2 IS NULL OR c.result = $2) \
                    ORDER BY c.created_at DESC, c.id DESC LIMIT $3";
-        // ponytail: `LOWER` folds ASCII only on SQLite; release names are ASCII.
         let search = filter
             .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
+            .map(|s| format!("%{}%", like_escape(&fold(s))));
         let result = filter.result.map(|r| r as i16);
         let rows: Vec<Row> = on!(self, pool => sqlx::query_as(sql)
             .bind(search.as_deref())
@@ -3174,7 +3261,7 @@ impl Db {
                      h.repair AS h_repair, h.message AS h_message FROM (\
                      SELECT i.id, i.parent_id, i.name, i.path, i.kind, i.size, i.meta_blob, \
                      i.nzb_blob, i.created_at, i.release_date, i.health_state, i.encrypted, \
-                     i.last_health_check, i.next_health_check ",
+                     i.last_health_check, i.next_health_check, i.name_folded ",
                     file_filter!(),
                     " ORDER BY CASE WHEN i.kind = 1 THEN 0 ELSE 1 END, ",
                     $order,
@@ -3186,16 +3273,14 @@ impl Db {
             };
         }
         let sql = match (q.sort, q.descending) {
-            (FileSort::Name, false) => sql!("LOWER(i.name), i.id"),
-            (FileSort::Name, true) => sql!("LOWER(i.name) DESC, i.id DESC"),
+            (FileSort::Name, false) => sql!("i.name_folded, i.id"),
+            (FileSort::Name, true) => sql!("i.name_folded DESC, i.id DESC"),
             (FileSort::Size, false) => sql!("COALESCE(i.size, 0), i.id"),
             (FileSort::Size, true) => sql!("COALESCE(i.size, 0) DESC, i.id DESC"),
             (FileSort::Added, false) => sql!("i.created_at, i.id"),
             (FileSort::Added, true) => sql!("i.created_at DESC, i.id DESC"),
         };
-        let search = q
-            .search
-            .map(|s| format!("%{}%", like_escape(&s.to_lowercase())));
+        let search = q.search.map(|s| format!("%{}%", like_escape(&fold(s))));
         let category = q.category.map(|c| format!("/content/{}/%", like_escape(c)));
         let count_sql = concat!("SELECT COUNT(*) ", file_filter!());
         let (rows, total): (Vec<FileRowRaw>, i64) = on!(self, pool => {

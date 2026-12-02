@@ -18,7 +18,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher, Crypt};
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments,
-    media, repair::Omitted,
+    media, name::fold, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
 use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
@@ -250,7 +250,7 @@ pub enum Imported {
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
     },
-    /// The job holds this NZB file in place of a release, as posted (plain or gzip).
+    /// The job holds this NZB file in place of a release, as posted (plain, gzip or bzip2).
     Nzb(Vec<u8>),
 }
 
@@ -1186,13 +1186,12 @@ async fn layout(
     ))
 }
 
-/// Sizes of unevenly split files, read from every segment's yEnc header. Entries whose
-/// bytes earlier ones already hold (reposts, extra entries), found or missing, are
-/// dropped: SABnzbd writes articles by offset and ignores them too.
+/// Sizes of unevenly split files, read from every segment's yEnc header and ordered by the
+/// decoded offsets, not by the listing. Entries whose bytes others already hold (reposts,
+/// extra entries), found or missing, are dropped: SABnzbd writes articles by offset and
+/// ignores them too.
 // ponytail: downloads every body of an unevenly split file once at import; read only the
 // yEnc headers (or probe lazily while streaming) if such posts turn out to be common.
-// ponytail: a surplus entry listed before the part it repeats still fails; sort by offset
-// if such NZBs show up.
 async fn measure(
     job: &Arc<Job>,
     name: &str,
@@ -1203,6 +1202,7 @@ async fn measure(
     if short {
         return Err(lacks(name));
     }
+    // Where each entry's article decodes to; `None` when no provider has a usable one.
     let bodies = join_all(ids.iter().map(|id| {
         let (job, id) = (Arc::clone(job), id.clone());
         async move {
@@ -1211,36 +1211,88 @@ async fn measure(
                 .map(|b| b.map(|b| (b.offset, b.data.len() as u64)))
         }
     }))
-    .await;
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    // The unused entries by decoded offset.
+    let mut unused: HashMap<u64, BTreeSet<usize>> = HashMap::new();
+    for (i, body) in bodies.iter().enumerate() {
+        if let Some((offset, _)) = *body {
+            unused.entry(offset).or_default().insert(i);
+        }
+    }
+    // Whether an unused entry reaches past `end`: bytes before it are lacking.
+    let beyond = |unused: &HashMap<u64, BTreeSet<usize>>, end: u64| {
+        unused.iter().any(|(&offset, at)| {
+            at.iter()
+                .any(|&i| bodies[i].is_some_and(|(_, len)| offset + len > end))
+        })
+    };
     let mut sizes = Vec::with_capacity(ids.len());
-    let mut end = 0;
-    let mut lost = false;
-    let fail = |lost| if lost { missing(name) } else { lacks(name) };
-    for (id, body) in ids.iter().zip(bodies) {
-        let Some((mut offset, mut len)) = body? else {
-            lost = true;
-            continue;
+    let (mut end, mut next) = (0, 0);
+    loop {
+        // Unused entries from the one listed after the last used, wrapping around.
+        let listed = || {
+            (next..ids.len()).chain(0..next).filter_map(|i| {
+                let (offset, len) = bodies[i]?;
+                unused[&offset].contains(&i).then_some((i, offset, len))
+            })
         };
-        if offset != end {
-            // A provider served another part under this id; the others may hold the right one.
-            if let Some(b) = fetch(job, id, Some(end)).await? {
-                (offset, len) = (b.offset, b.data.len() as u64);
+        // The only entry claiming a later place: most likely right where it is.
+        let alone = |offset: u64| offset >= end && unused[&offset].len() == 1;
+        // An entry that holds these bytes, preferring the one listed next.
+        let mut found = unused
+            .get(&end)
+            .and_then(|at| at.range(next..).next().or_else(|| at.first()))
+            .and_then(|&i| bodies[i].map(|(_, len)| (i, len)));
+        // Else a provider served another part under some id; the others may hold the
+        // right one. Asked in listed order: every entry whose place is in doubt, and of
+        // those claiming a later place alone, only the first. A miss rules an entry out
+        // at this place only; it may still hold the bytes of a later one. At the file's
+        // end nothing is asked unless an unused entry reaches past it.
+        if found.is_none() && (!complete(end) || beyond(&unused, end)) {
+            let mut spare = true;
+            for (i, offset, _) in listed() {
+                if alone(offset) && !std::mem::take(&mut spare) {
+                    continue;
+                }
+                if let Some(len) = copy_at(job, &ids[i], end).await? {
+                    found = Some((i, len));
+                    break;
+                }
             }
         }
-        if offset != end && offset + len <= end {
-            tracing::debug!(file = name, "dropped a segment that repeats earlier bytes");
-            continue;
-        }
-        if offset != end {
-            return Err(fail(lost));
+        let Some((i, len)) = found else {
+            break;
+        };
+        if let Some(at) = bodies[i].and_then(|(offset, _)| unused.get_mut(&offset)) {
+            at.remove(&i);
         }
         end += len;
-        sizes.push((id.clone(), len));
+        next = i + 1;
+        sizes.push((ids[i].clone(), len));
     }
-    if !complete(end) {
-        return Err(fail(lost));
+    if beyond(&unused, end) || !complete(end) {
+        let lost = bodies.iter().any(Option::is_none);
+        return Err(if lost { missing(name) } else { lacks(name) });
+    }
+    let repeats: usize = unused.values().map(BTreeSet::len).sum();
+    if repeats > 0 {
+        tracing::debug!(
+            file = name,
+            segments = repeats,
+            "dropped segments that repeat other bytes"
+        );
     }
     Ok(sizes)
+}
+
+/// The length of a copy of article `id` posted at `offset`, from any provider.
+async fn copy_at(job: &Job, id: &str, offset: u64) -> Result<Option<u64>, Error> {
+    Ok(fetch(job, id, Some(offset))
+        .await?
+        .filter(|b| b.offset == offset)
+        .map(|b| b.data.len() as u64))
 }
 
 impl Volume {
@@ -2317,7 +2369,7 @@ async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> 
         let base = output.path.last().cloned().unwrap_or_default();
         let mut n = 1;
         // Case-insensitive, as Windows clients see the tree.
-        while !taken.insert(output.path.join("/").to_lowercase()) {
+        while !taken.insert(fold(&output.path.join("/"))) {
             tokio::task::consume_budget().await;
             n += 1;
             let renamed = match base.rsplit_once('.') {

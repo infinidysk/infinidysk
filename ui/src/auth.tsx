@@ -276,7 +276,9 @@ function credentialsError(error: Error, setup: boolean): string {
   if (error.status === 401 && !setup) return "Wrong username or password. The username is case-sensitive.";
   if (error.status === 409) return "An admin account already exists. Reload the page to sign in.";
   const message = error.message.charAt(0).toUpperCase() + error.message.slice(1);
-  return error.status === 400 || error.status === 403 ? `${message}.` : `${message}. Check the server log for details.`;
+  return error.status === 400 || error.status === 403 || error.status === 429
+    ? `${message}.`
+    : `${message}. Check the server log for details.`;
 }
 
 function Credentials({ setup, status }: { setup: boolean; status?: Schemas["AuthStatus"] }) {

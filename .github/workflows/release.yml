@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  # Tester image; never tag it `latest` so nobody lands on it by accident.
+  # 2.x keeps the `infinidysk-next` name; `ghcr.io/infinidysk/infinidysk` is 1.x.
   IMAGE: ghcr.io/infinidysk/infinidysk-next
 
 jobs:
@@ -25,7 +25,7 @@ jobs:
       tag_name: ${{ steps.release.outputs.tag_name }}
     steps:
       - id: release
-        uses: googleapis/release-please-action@v5
+        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
@@ -51,17 +51,18 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           submodules: true
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - id: build
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -73,7 +74,7 @@ jobs:
           cache-to: type=gha,scope=${{ matrix.platform }},mode=max
       # Reuses the image build's cache (same context and COMMIT); keep it before any step that writes to the checkout.
       - name: Export the binary for the release archive
-        uses: docker/build-push-action@v7
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: .
           platforms: ${{ matrix.platform }}
@@ -127,14 +128,14 @@ jobs:
           # Root-owned entries, so extracting as root does not hand the files to the runner's uid.
           tar -czf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$RUNNER_TEMP" --owner=0 --group=0 --numeric-owner "$ARCHIVE"
           tar -tvzf "$RUNNER_TEMP/$ARCHIVE.tar.gz"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.arch }}
           path: ${{ runner.temp }}/${{ env.ARCHIVE }}.tar.gz
           if-no-files-found: error
           retention-days: 1
       - run: echo "${{ steps.build.outputs.digest }}" > "digest-${{ strategy.job-index }}"
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
           path: digest-${{ strategy.job-index }}
@@ -147,12 +148,12 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@v4
-      - uses: docker/login-action@v4
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
           username: ${{ github.actor }}
@@ -162,6 +163,10 @@ jobs:
         run: |
           # The server's update check needs every pushed image to carry a new version tag and `sha-<12>`.
           tags=(-t "$IMAGE:edge" -t "$IMAGE:sha-${GITHUB_SHA::12}" -t "$IMAGE:$RELEASE_TAG")
+          # Stable releases also move latest and the rolling major and minor tags.
+          if [[ "$RELEASE_TAG" != *-* ]]; then
+            tags+=(-t "$IMAGE:latest" -t "$IMAGE:${RELEASE_TAG%%.*}" -t "$IMAGE:${RELEASE_TAG%.*}")
+          fi
           mapfile -t refs < <(sed "s|^|$IMAGE@|" digest-*)
           # GHCR reads these from the multi-arch index, not from the per-platform labels.
           annotations=(
@@ -180,7 +185,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archive-*
           merge-multiple: true
@@ -198,10 +203,10 @@ jobs:
       contents: read
       packages: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: azure/setup-helm@v5
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
           version: v4.3.2
       - name: Package the chart for the published image
@@ -231,32 +236,43 @@ jobs:
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Post the release to Discord dev-announcements
+      # A stable release goes to announcements, a pre-release to dev-announcements.
+      - name: Post the release to Discord
         env:
-          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
+          STABLE_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
+          DEV_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
           OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
           OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
         run: |
           set -euo pipefail
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            KIND=dev TAG=edge HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
+            SECRET=DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL
+            export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$DEV_WEBHOOK_URL"
+          else
+            KIND=stable TAG=latest HEADING="🚀 **infinidysk $RELEASE_TAG**"
+            SECRET=DISCORD_ANNOUNCEMENTS_WEBHOOK_URL
+            export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$STABLE_WEBHOOK_URL"
+          fi
           if [ -z "${DISCORD_ANNOUNCEMENTS_WEBHOOK_URL}" ]; then
-            echo "DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL secret is not set" >&2
+            echo "$SECRET secret is not set" >&2
             exit 1
           fi
 
           # The release body is the edited release PR notes, not just the generated changelog.
           NOTES=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
-          SUMMARY=$(printf '%s' "$NOTES" | bash .github/scripts/summarize-release-notes.sh --type dev --version "$RELEASE_TAG" || true)
+          SUMMARY=$(printf '%s' "$NOTES" | bash .github/scripts/summarize-release-notes.sh --type "$KIND" --version "$RELEASE_TAG" || true)
           if [ -n "$SUMMARY" ]; then
-            BODY=$(printf '🛠️ **infinidysk 2.x: %s**\nImage: `%s:edge`\n\n%s\n\nRelease notes: %s' \
-              "$RELEASE_TAG" "$IMAGE" "$SUMMARY" "$URL")
+            BODY=$(printf '%s\nImage: `%s:%s`\n\n%s\n\nRelease notes: %s' \
+              "$HEADING" "$IMAGE" "$TAG" "$SUMMARY" "$URL")
           else
-            BODY=$(printf '🛠️ **infinidysk 2.x: %s**\nImage: `%s:edge`\nRelease notes: %s\n\n%s' \
-              "$RELEASE_TAG" "$IMAGE" "$URL" "$NOTES")
+            BODY=$(printf '%s\nImage: `%s:%s`\nRelease notes: %s\n\n%s' \
+              "$HEADING" "$IMAGE" "$TAG" "$URL" "$NOTES")
           fi
           printf '%s' "$BODY" | bash .github/scripts/post-discord-messages.sh

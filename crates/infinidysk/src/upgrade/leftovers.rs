@@ -14,7 +14,7 @@ use infinidysk_import::Source;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{DOWNLOAD_IDS_KEY, SKIPPED_RETRIED_KEY, STATE_KEY};
+use super::{DOWNLOAD_IDS_KEY, HANDOFF_JOBS_KEY, SKIPPED_RETRIED_KEY, STATE_KEY};
 use crate::admin::{Admin, Fail};
 
 /// Config key, set once the admin has dismissed the Overview notice.
@@ -384,6 +384,12 @@ fn in_use(has: impl Fn(&str) -> bool) -> Option<String> {
     if !has(DOWNLOAD_IDS_KEY) {
         why.push("Finding the downloads of 1.x folders has not finished; it runs again at the next start.");
     }
+    if !has(HANDOFF_JOBS_KEY) {
+        why.push(
+            "Tying 1.x STRM files and symlinks to their downloads has not finished; it runs \
+             again at the next start.",
+        );
+    }
     if !has(SKIPPED_RETRIED_KEY) {
         why.push(
             "Bringing back files the 1.x import skipped has not finished; it runs again at each \
@@ -667,8 +673,10 @@ mod tests {
         let why = in_use(|k| k != SKIPPED_RETRIED_KEY).unwrap();
         assert!(why.contains("skipped"));
         assert!(!why.contains("downloads"));
+        let why = in_use(|k| k != HANDOFF_JOBS_KEY).unwrap();
+        assert!(why.contains("STRM") && !why.contains("skipped"));
         let why = in_use(|_| false).unwrap();
-        assert!(why.contains("downloads") && why.contains("skipped"));
+        assert!(why.contains("downloads") && why.contains("skipped") && why.contains("STRM"));
     }
 
     #[test]
