@@ -2699,12 +2699,15 @@ fn walk(dir: &Path, known: &Known, walked: &mut Walked, progress: &AtomicUsize) 
     entries.sort_by_key(fs::DirEntry::file_name);
     for entry in entries {
         let path = entry.path();
+        // Before its metadata: a skipped folder may be another mount that does not
+        // answer, and it has its own gate.
+        if known.skip.contains(&path) {
+            continue;
+        }
         let meta = fs::symlink_metadata(&path)?;
         progress.fetch_add(1, Ordering::Relaxed);
         if meta.is_dir() {
-            if !known.skip.contains(&path) {
-                walk(&path, known, walked, progress)?;
-            }
+            walk(&path, known, walked, progress)?;
         } else {
             match classify(&path, &meta, known) {
                 Ok(Some(f)) => walked.found.push(f),
