@@ -420,19 +420,6 @@ function ReadHistory({ id }: { id: string }) {
   );
 }
 
-function Remove({ id, onRemoved }: { id: string; onRemoved: (path: string) => void }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <>
-      <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
-        <Trash2 />
-        Remove
-      </Button>
-      <RemoveDialog id={id} open={open} onOpenChange={setOpen} onRemoved={onRemoved} />
-    </>
-  );
-}
-
 function removalPreview(id: string) {
   return body(api.GET("/api/v1/files/{id}/removal", { params: { path: { id } } }));
 }
@@ -582,12 +569,16 @@ function Details({
   id,
   actions,
   onClose,
-  onRemoved,
+  onRemove,
 }: {
   id: string;
   actions: Actions;
   onClose: () => void;
-  onRemoved: (path: string) => void;
+  /**
+   * Opens the removal dialog. Explorer owns it, so a removal that closes these details cannot take a newer
+   * confirmation with them.
+   */
+  onRemove: (id: string) => void;
 }) {
   const client = useQueryClient();
   const details = useQuery({
@@ -700,7 +691,10 @@ function Details({
                     {media.info || media.outcome ? "Re-analyze" : "Analyze"}
                   </Button>
                 )}
-                <Remove id={id} onRemoved={onRemoved} />
+                <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                  <Trash2 />
+                  Remove
+                </Button>
               </div>
               {file && <Par2Actions id={id} hasNzb={has_nzb} />}
               <div className="grid gap-6 lg:grid-cols-2">
@@ -1146,7 +1140,7 @@ export function Explorer() {
           id={selected}
           actions={actions}
           onClose={() => setSelected(undefined)}
-          onRemoved={removed}
+          onRemove={setRemoving}
         />
       )}
       {removing && (
