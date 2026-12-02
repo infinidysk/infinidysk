@@ -248,49 +248,73 @@ function AddNzbs() {
   );
 }
 
-/** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr. */
+/** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
 function ArrIssues() {
   const status = useQuery({
     queryKey: ["arr-status"],
     queryFn: () => body(api.GET("/api/v1/arr/status")),
     refetchInterval: 10000,
   });
-  const instances = status.data?.instances.filter((i) => i.queue_issues.length > 0) ?? [];
-  const issues = instances.flatMap((i) => i.queue_issues.map((issue) => ({ arr: i.name, ...issue })));
-  if (issues.length === 0) return null;
+  const all = status.data?.instances ?? [];
+  const instances = all
+    .map((i) => ({ name: i.name, downloads: i.queue_issues.flatMap((issue) => (issue.kind === "download" ? [issue] : [])) }))
+    .filter((i) => i.downloads.length > 0);
+  const issues = instances.flatMap((i) => i.downloads.map((issue) => ({ arr: i.name, ...issue })));
+  const partial = all.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ arr: i.name, ...issue }] : [])));
   return (
-    <Alert className="mb-6">
-      <TriangleAlert className="text-warning-text" />
-      <AlertTitle>
-        {issues.length === 1 ? "1 download needs" : `${issues.length} downloads need`} you in the Arr before it can import
-      </AlertTitle>
-      <AlertDescription>
-        <div>{instances.map((i) => `${i.queue_issues.length} in ${i.name}`).join(" · ")}</div>
-        <Collapsible className="group/issues w-full">
-          <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
-            <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/issues:rotate-90" />
-            Downloads
-          </CollapsibleTrigger>
-          <CollapsibleContent>
-            <ul className="w-full divide-y">
-              {issues.map((issue, i) => (
-                <li key={i} className="min-w-0 py-2">
-                  <div className="text-foreground truncate" title={issue.title}>
-                    <ReleaseName name={issue.title} />
-                    <span className="text-muted-foreground"> · {issue.arr}</span>
-                  </div>
-                  {issue.messages.map((m, j) => (
-                    <div key={j} className="truncate text-xs" title={m}>
-                      {m}
-                    </div>
+    <>
+      {partial.length > 0 && (
+        <Alert className="mb-6">
+          <TriangleAlert className="text-warning-text" />
+          <AlertTitle>
+            {partial.length === 1 ? `The ${partial[0]?.arr} queue` : "Some Arr queues"}{" "}
+            {partial.some((p) => p.total == null) ? "may be" : partial.length === 1 ? "is" : "are"} too long to read in full
+          </AlertTitle>
+          <AlertDescription>
+            {partial.map((p) => (
+              <div key={p.arr}>
+                {p.arr}: reads the first {p.read.toLocaleString()} {p.total != null ? `of ${p.total.toLocaleString()} entries` : "entries, and there may be more"}
+              </div>
+            ))}
+            <div>Stuck downloads past them wait until the queue is shorter.</div>
+          </AlertDescription>
+        </Alert>
+      )}
+      {issues.length > 0 && (
+        <Alert className="mb-6">
+          <TriangleAlert className="text-warning-text" />
+          <AlertTitle>
+            {issues.length === 1 ? "1 download needs" : `${issues.length} downloads need`} you in the Arr before it can import
+          </AlertTitle>
+          <AlertDescription>
+            <div>{instances.map((i) => `${i.downloads.length} in ${i.name}`).join(" · ")}</div>
+            <Collapsible className="group/issues w-full">
+              <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
+                <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/issues:rotate-90" />
+                Downloads
+              </CollapsibleTrigger>
+              <CollapsibleContent>
+                <ul className="w-full divide-y">
+                  {issues.map((issue, i) => (
+                    <li key={i} className="min-w-0 py-2">
+                      <div className="text-foreground truncate" title={issue.title}>
+                        <ReleaseName name={issue.title} />
+                        <span className="text-muted-foreground"> · {issue.arr}</span>
+                      </div>
+                      {issue.messages.map((m, j) => (
+                        <div key={j} className="truncate text-xs" title={m}>
+                          {m}
+                        </div>
+                      ))}
+                    </li>
                   ))}
-                </li>
-              ))}
-            </ul>
-          </CollapsibleContent>
-        </Collapsible>
-      </AlertDescription>
-    </Alert>
+                </ul>
+              </CollapsibleContent>
+            </Collapsible>
+          </AlertDescription>
+        </Alert>
+      )}
+    </>
   );
 }
 
