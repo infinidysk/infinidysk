@@ -1574,6 +1574,9 @@ impl Library {
                 // The write may still land: the row stays at its intent, and the next run
                 // looks at what the target holds before it goes on.
                 Err(Fault::Stalled(reason)) => return Err(Fault::Stalled(reason)),
+                // So may an earlier attempt's: the row stays until the source can be read,
+                // and its folder is reported as a problem on each run until then.
+                Err(error) if resumed => return Err(error),
                 Err(error) => {
                     self.writing(db.forget_conversion(&c.source))
                         .await

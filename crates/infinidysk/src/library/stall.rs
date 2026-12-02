@@ -667,3 +667,38 @@ async fn a_folder_with_an_unread_file_keeps_no_sweep_position() {
         swept.positions
     );
 }
+
+/// A resumed row whose source cannot be read stays for a later run: an earlier attempt's
+/// write may have landed, and only the row can take it back.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_row_with_an_unreadable_source_stays() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv.strm");
+    let text = format!("http://x/view/{}?downloadKey=k", ItemId::new().ids_path());
+    if !Fixture::unreadable(&source, &text) {
+        return;
+    }
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: f.movies.join("a.mkv").display().to_string(),
+        item: ItemId::new(),
+        state: INTENT,
+        from_link: false,
+        to_link: true,
+        original: text,
+        written: "/mnt/.ids/x".to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    Fixture::readable(&source);
+    assert!(matches!(left, Ok(true)), "the row is left for a later run");
+    assert_eq!(f.db.conversions().await.unwrap().len(), 1);
+}
