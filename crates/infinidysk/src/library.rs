@@ -1034,6 +1034,8 @@ impl Library {
         }
         // A folder that does not answer waits; the others go on, and the run stays.
         let mut waiting = None;
+        // Library files the run could not read, and why the first could not be.
+        let (mut unread, mut unread_reason) = (0, None);
         let left = self
             .finish_unfinished(settings, &mut waiting, cancel)
             .await?;
@@ -1049,8 +1051,12 @@ impl Library {
                     "walking".clone_into(&mut p.phase);
                     p.folder = Some(dir.path.clone());
                 });
-                let found = match walk_root(&self.gates, &dir.path, &known).await {
-                    Ok(found) => found,
+                let found = match walked(&self.gates, &dir.path, &known).await {
+                    Ok(walked) => {
+                        unread += walked.unread;
+                        unread_reason = unread_reason.or(walked.reason);
+                        walked.found
+                    }
                     Err(Gated::Stalled(reason)) => {
                         waiting.get_or_insert(reason);
                         continue;
@@ -1070,15 +1076,18 @@ impl Library {
             }
             let strm_dir = &settings.imports.strm_dir;
             let found = match dir_exists(&self.gates, strm_dir).await {
-                Ok(false) => Ok(Vec::new()),
+                Ok(false) => Ok(Walked::default()),
                 Ok(true) => {
                     self.progress(|p| p.folder = Some(strm_dir.clone()));
-                    walk_root(&self.gates, strm_dir, &known).await
+                    walked(&self.gates, strm_dir, &known).await
                 }
                 Err(gated) => Err(gated),
             };
             match found {
-                Ok(found) => {
+                Ok(walked) => {
+                    unread += walked.unread;
+                    unread_reason = unread_reason.or(walked.reason);
+                    let found = walked.found;
                     self.progress(|p| p.total += found.len() as u64);
                     let converted = self
                         .convert_found(settings, &target, found, true, &mut arr_files, cancel)
@@ -1120,7 +1129,17 @@ impl Library {
         if run.is_some() {
             self.writing(self.forget(RUN_KEY)).await;
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-            if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+            if let Some(reason) = unread_reason {
+                // A STRM that could not be read may still be signed with a replaced key,
+                // so their retirement waits for a run that reads every file.
+                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                    warn!(
+                        files = unread,
+                        %reason,
+                        "could not read some library files, so replaced keys stay accepted"
+                    );
+                }
+            } else if keys.iter().any(|k| k.rewritten_ms.is_none()) {
                 let now = now_ms();
                 for k in &mut keys {
                     k.rewritten_ms.get_or_insert(now);

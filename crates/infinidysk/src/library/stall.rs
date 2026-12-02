@@ -20,7 +20,10 @@ use tokio::sync::{Notify, RwLock};
 use tower::ServiceExt as _;
 
 use super::gate::Gates;
-use super::{ConversionState, Fault, INTENT, Library, Next, Parts, Run, SWEEP_KEY, Sweep, folders};
+use super::{
+    ConversionState, Fault, INTENT, KEYS_KEY, Library, Next, Parts, PreviousKey, Run, SWEEP_KEY,
+    Sweep, folders,
+};
 use crate::arr::Discovery;
 use crate::config::{ConfigStore, LibraryDir};
 use crate::sab::Sab;
@@ -215,6 +218,29 @@ impl Fixture {
         let target = format!("{}/{}", self.mount.display(), id.ids_path());
         std::os::unix::fs::symlink(target, path).unwrap();
         id
+    }
+
+    /// A STRM in C#'s earlier key form, signed with `key`.
+    fn legacy_strm(key: &str) -> String {
+        let ids = ItemId::new().ids_path();
+        let legacy = infinidysk_webdav::legacy_strm_key(key, &ids);
+        format!("http://x/view/{ids}?downloadKey={legacy}")
+    }
+
+    /// Writes a STRM at `path` that cannot be read; `false` when it can be anyway, as
+    /// it can for root, and there is nothing to check.
+    fn unreadable(path: &Path, text: &str) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(path, text).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        std::fs::read(path).is_err()
+    }
+
+    fn readable(path: &Path) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
 
     fn job(&self) -> (ConversionState, Option<String>, u64) {
@@ -543,4 +569,40 @@ async fn a_late_write_for_a_changed_source_is_taken_back() {
         "the new source stays"
     );
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+/// A run that could not read a library file leaves the grace period of a replaced key
+/// unstarted; a run that reads every file starts it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_with_an_unread_file_does_not_start_a_key_retirement() {
+    let f = Fixture::new().await;
+    let unread = f.tv.join("a.mkv.strm");
+    if !Fixture::unreadable(&unread, &Fixture::legacy_strm("old")) {
+        return;
+    }
+    let replaced = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &replaced).await;
+    let run = Run {
+        cancelled: false,
+        excluded: Vec::new(),
+    };
+    let cancel = tokio_util::sync::CancellationToken::new();
+    f.library.start(run.clone()).await;
+    f.library.convert(&cancel).await;
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert_eq!(keys[0].rewritten_ms, None);
+
+    Fixture::readable(&unread);
+    std::fs::remove_file(&unread).unwrap();
+    f.library.start(run).await;
+    f.library.convert(&cancel).await;
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert!(keys[0].rewritten_ms.is_some());
 }
