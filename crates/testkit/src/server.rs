@@ -76,6 +76,8 @@ type Stalls = Arc<Mutex<HashMap<String, (usize, Duration, usize)>>>;
 struct HeldBody {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
+    /// Hold only the `=yend` trailer, after every data line is sent.
+    trailer: bool,
 }
 
 type Holds = Arc<Mutex<HashMap<String, HeldBody>>>;
@@ -329,6 +331,20 @@ impl LoopbackServer {
 
     /// Holds the next BODY reply until released; returns its arrival and release signals.
     pub fn hold_article(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, false)
+    }
+
+    /// Sends every data line of the next BODY reply, then holds its `=yend` trailer
+    /// until released; returns the signals as [`hold_article`](Self::hold_article) does.
+    pub fn hold_trailer(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, true)
+    }
+
+    fn hold(
+        &self,
+        message_id: &str,
+        trailer: bool,
+    ) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         let (arrived, arrival) = oneshot::channel();
         let (release, released) = oneshot::channel();
         self.acceptor
@@ -340,6 +356,7 @@ impl LoopbackServer {
                 HeldBody {
                     arrived,
                     release: released,
+                    trailer,
                 },
             );
         (arrival, release)
@@ -468,6 +485,10 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     .lock()
                     .unwrap_or_else(PoisonError::into_inner)
                     .remove(id);
+                let (hold, trailer_hold) = match hold {
+                    Some(hold) if hold.trailer => (None, Some(hold)),
+                    hold => (hold, None),
+                };
                 if let Some(hold) = hold {
                     let _ = hold.arrived.send(());
                     let _ = hold.release.await;
@@ -497,6 +518,18 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                         write.flush().await?;
                         delay(duration).await;
                         wire = tail;
+                    }
+                    if let Some(hold) = trailer_hold {
+                        let at = wire
+                            .windows(5)
+                            .rposition(|w| w == b"=yend")
+                            .unwrap_or(wire.len());
+                        let (data, trailer) = wire.split_at(at);
+                        write.write_all(data).await?;
+                        write.flush().await?;
+                        let _ = hold.arrived.send(());
+                        let _ = hold.release.await;
+                        wire = trailer;
                     }
                     match impairment.bandwidth {
                         None => write.write_all(wire).await?,

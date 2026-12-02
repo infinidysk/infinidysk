@@ -5,6 +5,7 @@ use std::collections::BTreeMap;
 use std::io::Read;
 use std::sync::LazyLock;
 
+use encoding_rs::{Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use quick_xml::Reader;
 use quick_xml::events::{BytesStart, Event};
 use regex::Regex;
@@ -100,24 +101,175 @@ impl File {
     }
 }
 
-/// Undoes gzip compression (detected by magic, like SABnzbd), capped at [`MAX_NZB`].
+/// Undoes gzip or bzip2 compression (detected by magic, like SABnzbd), capped at
+/// [`MAX_NZB`].
 pub fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
-    if !raw.starts_with(&[0x1f, 0x8b]) {
-        // ponytail: bzip2 NZBs are not handled; add a bz2 decoder here if indexers serve them.
-        return if raw.len() as u64 > MAX_NZB {
-            Err(Error::TooLarge)
-        } else {
-            Ok(Cow::Borrowed(raw))
-        };
+    match raw {
+        [0x1f, 0x8b, ..] => inflate(flate2::read::MultiGzDecoder::new(raw)),
+        [b'B', b'Z', b'h', b'1'..=b'9', ..] => inflate(bzip2::read::MultiBzDecoder::new(raw)),
+        _ if raw.len() as u64 > MAX_NZB => Err(Error::TooLarge),
+        _ => Ok(Cow::Borrowed(raw)),
     }
+}
+
+fn inflate(decoder: impl Read) -> Result<Cow<'static, [u8]>, Error> {
     let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(raw)
-        .take(MAX_NZB + 1)
-        .read_to_end(&mut out)?;
+    decoder.take(MAX_NZB + 1).read_to_end(&mut out)?;
     if out.len() as u64 > MAX_NZB {
         return Err(Error::TooLarge);
     }
     Ok(Cow::Owned(out))
+}
+
+/// The document as text, in the encoding its byte order mark or XML declaration names, as
+/// SABnzbd's XML parser reads it. This never fails: what cannot be read that way is read as
+/// UTF-8 when valid, else as Latin-1.
+fn text(xml: &[u8]) -> Cow<'_, str> {
+    // A UTF-16 byte order mark, or a zero byte in the first two, outranks the declaration.
+    // As in Expat, a document opens with an ASCII character (`<` or whitespace), so a
+    // leading zero byte means UTF-16BE and a zero second byte means UTF-16LE. A UTF-8 byte
+    // order mark does not: Python still reads the document as its declaration says.
+    let (encoding, body) = match Encoding::for_bom(xml) {
+        Some((encoding, bom)) if encoding == UTF_8 => (None, &xml[bom..]),
+        Some((encoding, bom)) => (Some(encoding), &xml[bom..]),
+        None => match xml {
+            [0, _, ..] => (Some(UTF_16BE), xml),
+            [_, 0, ..] => (Some(UTF_16LE), xml),
+            _ => (None, xml),
+        },
+    };
+    match encoding {
+        Some(encoding) => decode(encoding, body),
+        None => declared(body),
+    }
+    .unwrap_or_else(|| std::str::from_utf8(body).map_or_else(|_| latin1(body), Cow::Borrowed))
+}
+
+/// The document read as its XML declaration says. Only a declaration that opens the
+/// document counts.
+fn declared(xml: &[u8]) -> Option<Cow<'_, str>> {
+    let head = xml.trim_ascii_start();
+    if !head.starts_with(b"<?xml") {
+        return None;
+    }
+    let end = head.windows(2).position(|w| w == b"?>")?;
+    let head = std::str::from_utf8(&head[..end + 2]).ok()?;
+    let Ok(Event::Decl(declaration)) = Reader::from_str(head).read_event() else {
+        return None;
+    };
+    let label = declaration.encoding()?.ok()?;
+    let (encoding, c1) = label_encoding(&label)?;
+    if c1 {
+        decode_c1(encoding, xml)
+    } else {
+        decode(encoding, xml)
+    }
+}
+
+/// The encoding a declared `label` names in SABnzbd's parser, and whether bytes
+/// `0x80..=0x9F` are C1 controls in it. `None` when the label promises nothing about
+/// bytes above `0x7F`.
+///
+/// Python's expat reads a declared label through Python's codec registry, which ignores
+/// case and punctuation (`latin-1`, `Latin_1` and `latin1` are one name) and reads each
+/// name as itself. `encoding_rs` follows WHATWG instead, which knows fewer spellings and
+/// reads ISO 8859-1, -9 and -11 as the Windows code page that adds printable characters
+/// in `0x80..=0x9F`. So labels Python knows resolve through Python's alias table; the
+/// rest (which SABnzbd rejects) keep the WHATWG reading.
+fn label_encoding(label: &str) -> Option<(&'static Encoding, bool)> {
+    let key: String = label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    if PYTHON_ASCII.contains(&key.as_str()) {
+        return None;
+    }
+    let (encoding, c1) = PYTHON_CODECS
+        .iter()
+        .find(|(keys, ..)| keys.contains(&key.as_str()))
+        .map_or_else(
+            || (Encoding::for_label(label.as_bytes()), false),
+            |&(_, whatwg, c1)| (Encoding::for_label(whatwg.as_bytes()), c1),
+        );
+    // A declaration readable as ASCII that names UTF-16 is wrong.
+    Some((encoding.filter(|e| e.is_ascii_compatible())?, c1))
+}
+
+/// Python's names for ASCII (`encodings.aliases`, case and punctuation removed). Python
+/// rejects bytes above `0x7F` in them.
+#[rustfmt::skip] // Generated from Python; kept compact.
+const PYTHON_ASCII: &[&str] = &[
+    "646", "ansix341968", "ansix341986", "ascii", "cp367", "csascii", "ibm367", "iso646irv1991",
+    "iso646us", "isoir6", "us", "usascii",
+];
+
+/// Python's names (`encodings.aliases` and codec names, case and punctuation removed) for
+/// the single-byte codecs `encoding_rs` implements, each with the WHATWG label that
+/// decodes the same bytes the same way, and whether `0x80..=0x9F` are C1 controls on top
+/// of that label. Generated with Python 3.14 and checked byte for byte against
+/// `xml.etree.ElementTree`.
+#[rustfmt::skip] // Generated: one line per Python codec.
+const PYTHON_CODECS: &[(&[&str], &str, bool)] = &[
+    (&["866", "cp866", "csibm866", "ibm866"], "ibm866", false),
+    (&["csisolatin6", "iso885910", "iso8859101992", "isoir157", "l6", "latin6"], "iso-8859-10", false),
+    (&["iso885913", "l7", "latin7"], "iso-8859-13", false),
+    (&["iso885914", "iso8859141998", "isoceltic", "isoir199", "l8", "latin8"], "iso-8859-14", false),
+    (&["iso885915", "l9", "latin9"], "iso-8859-15", false),
+    (&["iso885916", "iso8859162001", "isoir226", "l10", "latin10"], "iso-8859-16", false),
+    (&["csisolatin2", "iso88592", "iso885921987", "isoir101", "l2", "latin2"], "iso-8859-2", false),
+    (&["csisolatin3", "iso88593", "iso885931988", "isoir109", "l3", "latin3"], "iso-8859-3", false),
+    (&["csisolatin4", "iso88594", "iso885941988", "isoir110", "l4", "latin4"], "iso-8859-4", false),
+    (&["csisolatincyrillic", "cyrillic", "iso88595", "iso885951988", "isoir144"], "iso-8859-5", false),
+    (&["arabic", "asmo708", "csisolatinarabic", "ecma114", "iso88596", "iso885961987", "isoir127"], "iso-8859-6", false),
+    (&["csisolatingreek", "ecma118", "elot928", "greek", "greek8", "iso88597", "iso885971987", "isoir126"], "iso-8859-7", false),
+    (&["csisolatinhebrew", "hebrew", "iso88598", "iso885981988", "iso88598e", "iso88598i", "isoir138"], "iso-8859-8", false),
+    (&["cskoi8r", "koi8r"], "koi8-r", false),
+    (&["koi8u"], "koi8-u", false),
+    (&["macintosh", "macroman"], "macintosh", false),
+    (&["1250", "cp1250", "windows1250"], "windows-1250", false),
+    (&["1251", "cp1251", "windows1251"], "windows-1251", false),
+    (&["1252", "cp1252", "windows1252"], "windows-1252", false),
+    (&["8859", "cp819", "csisolatin1", "ibm819", "iso8859", "iso88591", "iso885911987", "isoir100", "l1", "latin", "latin1"], "windows-1252", true),
+    (&["1253", "cp1253", "windows1253"], "windows-1253", false),
+    (&["1254", "cp1254", "windows1254"], "windows-1254", false),
+    (&["csisolatin5", "iso88599", "iso885991989", "isoir148", "l5", "latin5"], "windows-1254", true),
+    (&["1255", "cp1255", "windows1255"], "windows-1255", false),
+    (&["1256", "cp1256", "windows1256"], "windows-1256", false),
+    (&["1257", "cp1257", "windows1257"], "windows-1257", false),
+    (&["1258", "cp1258", "windows1258"], "windows-1258", false),
+    (&["874", "cp874", "ms874", "windows874"], "windows-874", false),
+    (&["iso885911", "iso8859112001", "isoir166", "thai", "tis620", "tis6200", "tis62025290", "tis62025291"], "windows-874", true),
+    (&["maccyrillic"], "x-mac-cyrillic", false),
+];
+
+/// [`decode`] with `0x80..=0x9F` as C1 controls: the ISO 8859 part a Windows code page
+/// extends. `encoding` is single-byte, so the runs between those bytes decode alone.
+fn decode_c1<'a>(encoding: &'static Encoding, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+    let is_c1 = |b: &u8| (0x80..=0x9F).contains(b);
+    if !bytes.iter().any(is_c1) {
+        return decode(encoding, bytes);
+    }
+    let mut out = String::with_capacity(bytes.len());
+    for run in bytes.split_inclusive(is_c1) {
+        match run.split_last() {
+            Some((&c1, text)) if is_c1(&c1) => {
+                out.push_str(&decode(encoding, text)?);
+                out.push(char::from(c1));
+            }
+            _ => out.push_str(&decode(encoding, run)?),
+        }
+    }
+    Some(Cow::Owned(out))
+}
+
+/// `None` when `bytes` are not valid in `encoding`.
+fn decode<'a>(encoding: &'static Encoding, bytes: &'a [u8]) -> Option<Cow<'a, str>> {
+    encoding.decode_without_bom_handling_and_without_replacement(bytes)
+}
+
+fn latin1(bytes: &[u8]) -> Cow<'_, str> {
+    Cow::Owned(bytes.iter().map(|&b| char::from(b)).collect())
 }
 
 /// Parses NZB XML.
@@ -125,13 +277,9 @@ pub fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
 /// Like SABnzbd: namespaces are ignored, segments with a missing or bad `number` or `bytes`
 /// (or `bytes` outside `1..8 MiB`) are dropped, a repeated part number keeps the first
 /// segment, files without segments are dropped, and only an NZB with no files left fails.
+/// UTF-16 and a declared encoding are honoured, and undecodable input is read as Latin-1.
 pub fn parse(xml: &[u8]) -> Result<Nzb, Error> {
-    // ponytail: non-UTF-8 NZBs are read as Latin-1 instead of honouring the declared
-    // encoding; enable quick-xml's `encoding` feature if other encodings show up.
-    let xml = std::str::from_utf8(xml).map_or_else(
-        |_| Cow::Owned(xml.iter().map(|&b| char::from(b)).collect()),
-        Cow::Borrowed,
-    );
+    let xml = text(xml);
     let mut reader = Reader::from_str(&xml);
     let mut nzb = Nzb::default();
     let mut file: Option<(File, BTreeMap<i64, Segment>)> = None;
@@ -291,6 +439,17 @@ mod tests {
         );
         assert_eq!(subject_name("a.b.mkv yEnc (1/50)"), "a.b.mkv");
         assert_eq!(subject_name("0123abcdef"), "0123abcdef");
+    }
+
+    #[test]
+    fn every_python_codec_has_a_single_byte_whatwg_encoding() {
+        for (keys, whatwg, _) in PYTHON_CODECS {
+            let encoding = Encoding::for_label(whatwg.as_bytes());
+            assert!(encoding.is_some_and(Encoding::is_single_byte), "{whatwg}");
+            for key in *keys {
+                assert!(!PYTHON_ASCII.contains(key), "{key}");
+            }
+        }
     }
 
     #[test]

@@ -554,13 +554,9 @@ pub enum Requested {
     Asked,
 }
 
-/// Gets `owner` a replacement for download `job`: blocklist the release, wait up to `wait`
-/// while the Arr searches the media, else delete our file and search. Once the blocklist
-/// succeeds, `resume` holds the newest grab id read before it; given one, the release is
-/// already blocklisted, so this goes straight to the wait. With no download known, or no
-/// grab of it in the Arr's history, nothing gets blocklisted and so nothing triggers the
-/// Arr's search; it deletes and searches at once. Returns at once if a replacement is
-/// already imported or queued.
+/// Gets `owner` a replacement for download `job`: [`Replacement::blocklist`], then
+/// [`Replacement::finish`]. `resume` is the `since` of an earlier blocklist, and holds the
+/// new one once the blocklist succeeds.
 pub async fn replace(
     http: &reqwest::Client,
     arr: &Arr,
@@ -569,61 +565,123 @@ pub async fn replace(
     wait: Duration,
     resume: &mut Option<i64>,
 ) -> Result<Requested, Error> {
-    if owner.replaced() {
-        return Ok(Requested::Underway);
-    }
-    let s = Session::open(http, arr).await?;
-    let call = |method, path: String| s.call(method, &path);
-    if replacing(&s, job, owner).await? {
-        // A queued replacement after our own blocklist is what we asked for.
-        return Ok(if resume.is_some() {
-            Requested::Asked
-        } else {
-            Requested::Underway
-        });
-    }
-    if let Some(job) = job {
-        if resume.is_none() || wait.is_zero() {
-            let grabbed: Page = fetch(call(Method::GET, "history".to_owned()).query(&[
-                ("downloadId", job),
-                ("eventType", GRABBED),
-                ("pageSize", "1"),
-            ]))
-            .await?;
-            if let Some(grab) = grabbed.records.first() {
-                // Read before the blocklist, so a grab its search makes has a larger id.
-                let since = if wait.is_zero() {
-                    None
-                } else {
-                    Some(
-                        newest_grabs(&s, owner)
-                            .await?
-                            .iter()
-                            .map(|grab| grab.id)
-                            .max()
-                            .unwrap_or(0),
-                    )
-                };
-                send(call(Method::POST, format!("history/failed/{}", grab.id)).json(&json!({})))
-                    .await?;
-                *resume = since;
-            } else {
-                tracing::warn!(
-                    arr = %arr.name,
-                    reason = "no grab in its history",
-                    "could not blocklist the broken release; deleting the file and searching now"
-                );
-            }
-        }
-        if !wait.is_zero()
-            && let Some(since) = *resume
-            && own_search(&s, job, owner, since, wait).await?
-        {
-            return Ok(Requested::Asked);
-        }
-    }
-    delete_and_search(&s, owner).await?;
+    let replacement = Replacement::open(http, arr, job, owner, wait).await?;
+    let since = match replacement.blocklist(*resume).await? {
+        Blocklist::Replacing(requested) => return Ok(requested),
+        Blocklist::Blocklisted { since } => Some(since),
+        Blocklist::Search => None,
+    };
+    *resume = since;
+    replacement.finish(since).await?;
     Ok(Requested::Asked)
+}
+
+/// What [`Replacement::blocklist`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blocklist {
+    /// A replacement is already imported or queued; nothing is left to do.
+    Replacing(Requested),
+    /// The release is blocklisted, now or before. A grab the Arr's search makes has an id
+    /// larger than `since`.
+    Blocklisted { since: i64 },
+    /// Nothing to wait for: no download known, no grab of it in the Arr's history, or no
+    /// wait. [`Replacement::finish`] deletes the file and searches at once.
+    Search,
+}
+
+/// One replacement of `owner`'s file for download `job`, on one Arr session. The steps are
+/// split so the caller can store the blocklist before the wait: a restart during the wait
+/// then resumes it instead of blocklisting again.
+pub struct Replacement<'a> {
+    s: Session<'a>,
+    job: Option<&'a str>,
+    owner: &'a Owner,
+    wait: Duration,
+}
+
+impl<'a> Replacement<'a> {
+    pub async fn open(
+        http: &'a reqwest::Client,
+        arr: &'a Arr,
+        job: Option<&'a str>,
+        owner: &'a Owner,
+        wait: Duration,
+    ) -> Result<Self, Error> {
+        Ok(Self {
+            s: Session::open(http, arr).await?,
+            job,
+            owner,
+            wait,
+        })
+    }
+
+    /// Blocklists the release, which makes the Arr search the media. Given `resume`, the
+    /// `since` of an earlier blocklist, the release is already blocklisted and this only
+    /// checks for a replacement. With no wait it always blocklists (which still keeps the
+    /// Arr from grabbing the broken release again) and returns [`Blocklist::Search`].
+    pub async fn blocklist(&self, resume: Option<i64>) -> Result<Blocklist, Error> {
+        let (s, owner) = (&self.s, self.owner);
+        if owner.replaced() || replacing(s, self.job, owner).await? {
+            return Ok(Blocklist::Replacing(if resume.is_some() {
+                Requested::Asked
+            } else {
+                Requested::Underway
+            }));
+        }
+        let Some(job) = self.job else {
+            return Ok(Blocklist::Search);
+        };
+        if !self.wait.is_zero()
+            && let Some(since) = resume
+        {
+            return Ok(Blocklist::Blocklisted { since });
+        }
+        let grabbed: Page = fetch(s.call(Method::GET, "history").query(&[
+            ("downloadId", job),
+            ("eventType", GRABBED),
+            ("pageSize", "1"),
+        ]))
+        .await?;
+        let Some(grab) = grabbed.records.first() else {
+            tracing::warn!(
+                arr = %s.arr.name,
+                reason = "no grab in its history",
+                "could not blocklist the broken release; deleting the file and searching now"
+            );
+            return Ok(Blocklist::Search);
+        };
+        // Read before the blocklist, so a grab its search makes has a larger id.
+        let since = if self.wait.is_zero() {
+            None
+        } else {
+            Some(
+                newest_grabs(s, owner)
+                    .await?
+                    .iter()
+                    .map(|grab| grab.id)
+                    .max()
+                    .unwrap_or(0),
+            )
+        };
+        send(
+            s.call(Method::POST, &format!("history/failed/{}", grab.id))
+                .json(&json!({})),
+        )
+        .await?;
+        Ok(since.map_or(Blocklist::Search, |since| Blocklist::Blocklisted { since }))
+    }
+
+    /// Waits up to the wait for the Arr's own search to grab a replacement after `since`,
+    /// else deletes our file and searches. With no `since`, it deletes and searches at once.
+    pub async fn finish(&self, since: Option<i64>) -> Result<(), Error> {
+        if !self.wait.is_zero()
+            && let (Some(job), Some(since)) = (self.job, since)
+            && own_search(&self.s, job, self.owner, since, self.wait).await?
+        {
+            return Ok(());
+        }
+        delete_and_search(&self.s, self.owner).await
+    }
 }
 
 /// Whether the replacement the Arr grabbed for `owner` after `since_ms` (Unix ms) has

@@ -363,8 +363,8 @@ impl Db {
         let claim = "UPDATE replacement_attempts SET reported_at = $2 \
                      WHERE id = $1 AND reported_at IS NULL";
         let history = "INSERT INTO health_checks \
-                       (id, created_at, item_id, path, result, repair, message) \
-                       VALUES ($1, $2, $3, $4, $5, $6, $7)";
+                       (id, created_at, item_id, path, result, repair, message, path_folded) \
+                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
         let written = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(pending)
@@ -388,6 +388,7 @@ impl Db {
                         .bind(result as i16)
                         .bind(Repair::Replaced as i16)
                         .bind(message)
+                        .bind(crate::fold(&path))
                         .execute(&mut *tx)
                         .await?;
                     written += 1;

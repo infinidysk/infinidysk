@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.0.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.12...v2.0.0) (2026-12-01)
+
+
+### Build System
+
+* 2.0.0 is the first stable 2.x release, with latest and 2 image tags ([#2000](https://github.com/infinidysk/infinidysk/issues/2000)) ([9c78d88](https://github.com/infinidysk/infinidysk/commit/9c78d88e2aef085daa8a8a67fabdcef04f9f84ee))
+
 ## [2.0.0-beta.12](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.11...v2.0.0-beta.12) (2026-11-30)
 
 

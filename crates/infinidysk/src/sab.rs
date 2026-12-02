@@ -13,7 +13,7 @@ use axum::extract::{DefaultBodyLimit, FromRequest, Multipart, Query, Request, St
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Form, Json};
-use infinidysk_core::JobId;
+use infinidysk_core::{JobId, name::fold};
 use infinidysk_db::{HistoryEntry, HistoryQuery, JobStatus, QueueEntry, now_ms};
 use infinidysk_queue::import::Snapshot;
 use infinidysk_queue::{Queue, Submission, service};
@@ -195,7 +195,7 @@ impl Params {
         self.get("search")
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_lowercase)
+            .map(fold)
     }
 
     fn start(&self) -> Result<usize, Fail> {
@@ -386,19 +386,18 @@ fn get_config(ctx: &Ctx) -> Value {
     }})
 }
 
-/// SABnzbd's NZB naming: trimmed, no `.gz`, ending in `.nzb`, one path segment.
+/// SABnzbd's NZB naming: trimmed, no `.gz` or `.bz2`, ending in `.nzb`, one path segment.
 pub(crate) fn nzb_file_name(raw: &str) -> Result<String, &'static str> {
     let name = raw.trim();
-    let name = match name.len().checked_sub(3) {
-        Some(cut)
-            if name
-                .get(cut..)
-                .is_some_and(|e| e.eq_ignore_ascii_case(".gz")) =>
-        {
-            &name[..cut]
-        }
-        _ => name,
-    };
+    let name = [".gz", ".bz2"]
+        .into_iter()
+        .find_map(|suffix| {
+            let cut = name.len().checked_sub(suffix.len())?;
+            name.get(cut..)?
+                .eq_ignore_ascii_case(suffix)
+                .then(|| &name[..cut])
+        })
+        .unwrap_or(name);
     let has_ext = name
         .len()
         .checked_sub(4)
@@ -531,8 +530,7 @@ fn mib(bytes: u64) -> String {
 }
 
 fn matches_search(search: Option<&str>, job_name: &str, file_name: &str) -> bool {
-    search
-        .is_none_or(|s| job_name.to_lowercase().contains(s) || file_name.to_lowercase().contains(s))
+    search.is_none_or(|s| fold(job_name).contains(s) || fold(file_name).contains(s))
 }
 
 fn page<T>(items: Vec<T>, start: usize, limit: Option<usize>) -> impl Iterator<Item = T> {
@@ -652,10 +650,8 @@ async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
     } else {
         job_ids(p.values())
     };
-    // ponytail: removing the job being imported drops its result with a warning when the
-    // import finishes; add cancellation once imports are long enough to matter.
     for id in ids {
-        db.remove_job(id).await?;
+        state.queue.remove_job(id).await?;
     }
     Ok(json!({ "status": true, "error": null }))
 }

@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media, name::fold};
 use infinidysk_db::{
     FileQuery, FileRow, FileSort, HealthState, HistoryEntry, Item, JobStatus, ProbeOutcome,
 };
@@ -298,7 +298,7 @@ async fn list_vfs(
     let Some(node) = node.filter(|n| n.kind() == Kind::Dir) else {
         return Err(Fail::NotFound);
     };
-    let search = q.search.as_deref().map(|s| s.trim().to_lowercase());
+    let search = q.search.as_deref().map(|s| fold(s.trim()));
     let mut nodes: Vec<Node> = admin
         .vfs
         .list(&node)
@@ -308,10 +308,10 @@ async fn list_vfs(
         .filter(|n| {
             search
                 .as_deref()
-                .is_none_or(|s| n.name().to_lowercase().contains(s))
+                .is_none_or(|s| fold(&n.name()).contains(s))
         })
         .collect();
-    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, n.name().to_lowercase()));
+    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, fold(&n.name())));
     if q.order == Some(SortOrder::Desc) {
         nodes.reverse();
     }
@@ -698,6 +698,8 @@ pub struct RemovalPreview {
     job: Option<JobView>,
     /// Why it may not be removed; `null` when it may.
     kept: Option<Kept>,
+    /// For a file in a folder below a category: that folder, which may be removed instead.
+    folder: Option<Uuid>,
 }
 
 /// Why a folder stays.
@@ -743,8 +745,17 @@ pub async fn get_removal(
         links: links(&admin, &item, job.as_ref()),
         job: job.map(Into::into),
         kept,
+        folder: containing_folder(&item),
         path: item.path,
     }))
+}
+
+/// The folder a file sits in, when that folder is below a category (`/content/<category>/<folder>/…`).
+fn containing_folder(item: &Item) -> Option<Uuid> {
+    let below_category = item.path.split('/').filter(|p| !p.is_empty()).count() >= 4;
+    item.parent
+        .filter(|_| item.kind != ItemKind::Directory && below_category)
+        .map(|parent| parent.0)
 }
 
 /// `/content/<category>`.
@@ -779,12 +790,16 @@ pub struct RemoveQuery {
     /// Also forget the download in history.
     #[serde(default)]
     forget_history: bool,
+    /// The file count the caller confirmed. When set, the item is removed only if it still
+    /// holds that many files; otherwise the request fails with 409.
+    files: Option<u64>,
 }
 
 /// Removes an item and everything under it.
 #[utoipa::path(delete, path = "/api/v1/files/{id}", tag = "files",
     params(("id" = Uuid, Path), RemoveQuery),
-    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError)))]
+    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError),
+        (status = 409, body = ApiError)))]
 pub async fn delete_file(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -803,6 +818,12 @@ pub async fn delete_file(
     if is_category(&item) {
         if !db.delete_without_files(item.id).await? {
             return Err(Fail::Bad(Kept::NotEmpty.reason().to_owned()));
+        }
+    } else if let Some(files) = q.files {
+        if !db.delete_item_holding(item.id, files).await? {
+            return Err(Fail::Conflict(
+                "the number of files changed; check what this removes and confirm again".to_owned(),
+            ));
         }
     } else {
         db.delete_item(item.id).await?;

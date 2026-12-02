@@ -1295,17 +1295,38 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
         fixture.db.close().await;
         let old_schema = "DROP TABLE replacement_media;
             DROP TABLE replacement_attempts;
+            DROP TABLE unlinked_files;
+            DROP INDEX items_parent_folded;
+            DROP INDEX items_unfolded;
+            DROP INDEX history_unfolded;
+            DROP INDEX health_checks_unfolded;
+            ALTER TABLE items DROP COLUMN name_folded;
+            ALTER TABLE items DROP COLUMN path_folded;
+            ALTER TABLE history DROP COLUMN job_name_folded;
+            ALTER TABLE history DROP COLUMN file_name_folded;
+            ALTER TABLE health_checks DROP COLUMN path_folded;
             DROP TABLE repair_coverage;
             DROP TABLE repair_jobs;
             DROP TABLE legacy_repair_articles;
             DROP TABLE repair_patches;
             ALTER TABLE blobs DROP COLUMN generation;
+            ALTER TABLE items DROP COLUMN blocklist_arr;
+            ALTER TABLE items DROP COLUMN blocklist_since;
             DELETE FROM _sqlx_migrations WHERE version >= 10;";
         fixture.execute(old_schema, old_schema).await;
         fixture.db = Db::connect(&fixture.url).await.unwrap();
         assert_eq!(
             fixture.db.item(fixture.file.id).await.unwrap(),
             Some(fixture.file.clone())
+        );
+        let parent = fixture.file.parent.unwrap();
+        assert!(
+            fixture
+                .db
+                .has_child_named(parent, &fixture.file.name.to_uppercase())
+                .await
+                .unwrap(),
+            "the upgrade folds names written before it"
         );
         assert_eq!(fixture.db.blob(fixture.nzb).await.unwrap().unwrap(), b"nzb");
         assert_eq!(
@@ -1431,12 +1452,26 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
             .await
             .unwrap();
         let mut status = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
-        status.state = infinidysk_db::HealthState::Healthy;
-        fixture
-            .db
-            .set_health(fixture.file.id, &status, infinidysk_db::Recheck::None)
-            .await
-            .unwrap();
+        let marker = Some(infinidysk_db::Blocklisted {
+            arr: uuid::Uuid::now_v7(),
+            since: 9,
+        });
+        let id = fixture.file.id;
+        let none = infinidysk_db::Recheck::None;
+        assert!(
+            !fixture.db.set_blocklisted(id, marker).await.unwrap(),
+            "only a repairing file takes a marker"
+        );
+        status.state = infinidysk_db::HealthState::Repairing;
+        fixture.db.set_health(id, &status, none).await.unwrap();
+        assert!(fixture.db.set_blocklisted(id, marker).await.unwrap());
+        // A write from a status read before the marker was stored.
+        fixture.db.set_health(id, &status, none).await.unwrap();
+        status = fixture.db.health(id).await.unwrap().unwrap().1;
+        assert_eq!(
+            status.blocklisted, marker,
+            "a repairing file keeps its marker"
+        );
         let before = fixture.db.blob_epoch();
         let evicted = fixture.db.repair_epoch();
         let observation = fixture.db.repair_observation(evicted).unwrap();
@@ -1484,7 +1519,38 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
         let status = fixture.db.health(fixture.file.id).await.unwrap().unwrap().1;
         assert_eq!(status.state, infinidysk_db::HealthState::Unchecked);
         assert_ne!(status.recheck, infinidysk_db::Recheck::None);
+        assert_eq!(status.blocklisted, None, "new metadata starts a new repair");
         assert_eq!(fixture.db.evict_patch(repair.id).await.unwrap(), []);
+        // A repair that read its status before the eviction writes after it.
+        let id = fixture.file.id;
+        let none = infinidysk_db::Recheck::None;
+        let marker = Some(infinidysk_db::Blocklisted {
+            arr: uuid::Uuid::now_v7(),
+            since: 9,
+        });
+        assert!(
+            !fixture.db.set_blocklisted(id, marker).await.unwrap(),
+            "the reset ended that repair"
+        );
+        let stale = infinidysk_db::HealthStatus {
+            state: infinidysk_db::HealthState::Repairing,
+            blocklisted: marker,
+            ..status
+        };
+        fixture.db.set_health(id, &stale, none).await.unwrap();
+        let stored = fixture.db.health(id).await.unwrap().unwrap().1;
+        assert_eq!(
+            stored.blocklisted, None,
+            "a health write never brings a marker back"
+        );
+        assert!(fixture.db.set_blocklisted(id, marker).await.unwrap());
+        let healthy = infinidysk_db::HealthStatus {
+            state: infinidysk_db::HealthState::Healthy,
+            ..stale
+        };
+        fixture.db.set_health(id, &healthy, none).await.unwrap();
+        let stored = fixture.db.health(id).await.unwrap().unwrap().1;
+        assert_eq!(stored.blocklisted, None, "the end of a repair clears it");
         fixture.close().await;
     }
 }
