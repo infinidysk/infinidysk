@@ -415,6 +415,20 @@ pub struct HealthStatus {
     pub recheck: Recheck,
     /// Unix milliseconds of the first confirmed article miss; stored only while `suspect`.
     pub suspect_since: Option<i64>,
+    /// Set while a repair waits for the Arr's grab after blocklisting the release. Read
+    /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
+    /// while the file stays `repairing` and clears it otherwise.
+    pub blocklisted: Option<Blocklisted>,
+}
+
+/// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
+/// instead of blocklisting again.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Blocklisted {
+    /// The Arr instance.
+    pub arr: Uuid,
+    /// The newest grab id read before the blocklist; the Arr's grab has a larger one.
+    pub since: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -427,6 +441,8 @@ struct HealthWorkRow {
     hidden_until: Option<i64>,
     recheck_requested: i16,
     suspect_since: Option<i64>,
+    blocklist_arr: Option<Uuid>,
+    blocklist_since: Option<i64>,
 }
 
 impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
@@ -448,6 +464,10 @@ impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
                 _ => return Err(Error::Corrupt("unknown recheck reason")),
             },
             suspect_since: r.suspect_since,
+            blocklisted: r
+                .blocklist_arr
+                .zip(r.blocklist_since)
+                .map(|(arr, since)| Blocklisted { arr, since }),
         };
         Ok((item, status))
     }
@@ -857,7 +877,7 @@ macro_rules! select_health {
             "SELECT ",
             item_columns!(),
             ", last_health_check, next_health_check, repair_attempts, hidden_until, \
-             recheck_requested, suspect_since FROM items ",
+             recheck_requested, suspect_since, blocklist_arr, blocklist_since FROM items ",
             $filter
         )
     };
@@ -2489,8 +2509,31 @@ impl Db {
         row.map(TryInto::try_into).transpose()
     }
 
+    /// Stores or clears the blocklist marker of `id` while the file is `repairing`. `false`
+    /// when it is not: a reset or the end of the repair has cleared the marker, and this
+    /// write must not bring it back.
+    pub async fn set_blocklisted(
+        &self,
+        id: ItemId,
+        marker: Option<Blocklisted>,
+    ) -> Result<bool, Error> {
+        let sql = "UPDATE items SET blocklist_arr = $2, blocklist_since = $3 \
+                   WHERE id = $1 AND health_state = $4";
+        let stored = on!(self, pool => sqlx::query(sql)
+            .bind(id.0)
+            .bind(marker.map(|b| b.arr))
+            .bind(marker.map(|b| b.since))
+            .bind(HealthState::Repairing as i16)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(stored > 0)
+    }
+
     /// Stores `status`. The recheck request is cleared only while it is still `handled`, so
-    /// one that arrived meanwhile survives.
+    /// one that arrived meanwhile survives. The blocklist marker is not taken from `status`,
+    /// which may be older than a reset: a `repairing` file keeps its stored marker, and
+    /// every other state clears it.
     pub async fn set_health(
         &self,
         id: ItemId,
@@ -2513,7 +2556,9 @@ impl Db {
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
                    next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
-                   ELSE recheck_requested END, suspect_since = $8 WHERE id = $1";
+                   ELSE recheck_requested END, suspect_since = $8, \
+                   blocklist_arr = CASE WHEN $10 THEN blocklist_arr END, \
+                   blocklist_since = CASE WHEN $10 THEN blocklist_since END WHERE id = $1";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -2538,6 +2583,7 @@ impl Db {
                 .bind(handled as i16)
                 .bind(suspect_since)
                 .bind(pending as i16)
+                .bind(status.state == HealthState::Repairing)
                 .execute(&mut *tx)
                 .await?;
             tx.commit().await?;
