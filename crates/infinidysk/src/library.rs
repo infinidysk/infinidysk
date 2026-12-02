@@ -1098,7 +1098,8 @@ impl Library {
                     waiting.get_or_insert(reason);
                 }
                 Err(Gated::Failed(e)) => {
-                    return Err(Stop::Wait(format!("STRM directory {strm_dir}: {e}")));
+                    // The run waits, but what the library folders converted is rescanned.
+                    waiting.get_or_insert(format!("STRM directory {strm_dir}: {e}"));
                 }
             }
         }

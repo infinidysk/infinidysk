@@ -729,3 +729,38 @@ async fn a_resumed_row_with_an_unreadable_source_stays() {
     assert!(matches!(left, Ok(true)), "the row is left for a later run");
     assert_eq!(f.db.conversions().await.unwrap().len(), 1);
 }
+
+/// A run that cannot read the completed STRM directory waits and keeps its run, but
+/// still rescans what the library folders converted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_strm_directory_still_reaches_the_rescan() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    let strm_dir = f.root.join("strm");
+    std::fs::create_dir(&strm_dir).unwrap();
+    std::fs::set_permissions(&strm_dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&strm_dir).is_ok() {
+        return;
+    }
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let next = f.library.convert(&cancel).await;
+    std::fs::set_permissions(&strm_dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(next, Next::Later);
+    let (state, reason, _) = f.job();
+    assert_eq!(state, ConversionState::Waiting);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("STRM directory")),
+        "{reason:?}"
+    );
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_some());
+    assert!(f.library.lock().remapped_ms > 0, "the rescan step ran");
+}
