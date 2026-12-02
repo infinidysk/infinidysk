@@ -702,6 +702,9 @@ impl Maintenance {
 
         live.step("Reading library folders", None);
         let pointers = self.read_library(&settings, cancel).await?;
+        // A file is seen unlinked when the walk ends, not when the run started, so a slow
+        // walk does not shorten the wait.
+        let seen_at = now_ms();
         if pointers.len() < MIN_POINTERS {
             return Err(Stop::Reason(format!(
                 "found {} links or STRM files in your library folders; expected at least \
@@ -795,7 +798,7 @@ impl Maintenance {
         }
         // Only a run that passed every check records what it saw.
         for file in report.files.iter_mut().filter(|f| f.removable_ms.is_none()) {
-            file.removable_ms = Some(at + UNLINKED_GRACE_MS);
+            file.removable_ms = Some(seen_at + UNLINKED_GRACE_MS);
         }
         let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
         let stale_before = if changed.is_some() {
@@ -806,7 +809,7 @@ impl Maintenance {
         let seen: Vec<ItemId> = report.files.iter().map(|f| ItemId(f.id)).collect();
         self.parts
             .db
-            .note_unlinked(&all, &seen, at, stale_before)
+            .note_unlinked(&all, &seen, seen_at, stale_before)
             .await?;
 
         live.step("Removing files", Some(report.unlinked - report.deferred));
