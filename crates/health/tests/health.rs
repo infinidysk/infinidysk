@@ -1855,6 +1855,13 @@ async fn failed_replacement(
         return;
     }
     assert_eq!(count(&delete), 1, "{calls:?}");
+    // Every read is done before the charge; the calls that change something follow it.
+    let deleted = calls.iter().position(|c| delete(c)).unwrap();
+    assert_ne!(
+        calls[deleted - 1],
+        "GET /api",
+        "a session opened after the charge: {calls:?}"
+    );
     let command = json!({ "name": "EpisodeSearch", "episodeIds": [5] });
     assert!(
         calls.contains(&format!("POST /api/v3/command {command}")),
@@ -2382,7 +2389,7 @@ async fn a_replacement_the_arr_queued_reports_to_the_file_it_replaced() {
     db.report_replacement(
         successor.id,
         HealthResult::Damaged,
-        "unused",
+        |_| "unused".to_owned(),
         infinidysk_db::now_ms(),
     )
     .await

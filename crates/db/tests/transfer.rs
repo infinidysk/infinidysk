@@ -279,9 +279,14 @@ async fn seed(s: &Sqlite) -> Seeded {
         .await
         .expect("replacement");
     // The first check of a recent file is kept for a late import.
-    db.report_replacement(file.id, HealthResult::Healthy, "passed", file.created_at)
-        .await
-        .expect("replacement result");
+    db.report_replacement(
+        file.id,
+        HealthResult::Healthy,
+        |_| "passed".to_owned(),
+        file.created_at,
+    )
+    .await
+    .expect("replacement result");
     db.record_owner(instance, file.id, Some(7), "/tv/b.mkv", None)
         .await
         .expect("owner");

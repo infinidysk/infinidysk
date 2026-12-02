@@ -1247,7 +1247,14 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     );
 
     // Each outcome is written once, however often it is reported.
-    let report = |at| db.report_replacement(successor, HealthResult::Healthy, "passed", at);
+    let report = |at| {
+        db.report_replacement(
+            successor,
+            HealthResult::Healthy,
+            |_| "passed".to_owned(),
+            at,
+        )
+    };
     assert_eq!(report(27 + W).await.expect("report"), 4);
     assert_eq!(report(28 + W).await.expect("report"), 0);
     let filter = HealthFilter {
@@ -1386,6 +1393,76 @@ async fn replacement_charges(db: &Db) {
     let linked = link("queued-1").await.expect("link");
     assert_eq!(linked.iter().map(|r| r.item).collect::<Vec<_>>(), [queued]);
 
+    // A queued download the Arr found later does not inherit the charge of the request
+    // before it: it is tracked apart, and the delete after it fails needs room.
+    let spent = ItemId::new();
+    let paid = allowed(begin(spent, &[20], 17 * DAY).await.expect("begin"));
+    db.requested_replacement(paid, 17 * DAY)
+        .await
+        .expect("update");
+    fill(&[20], 2, 17 * DAY).await;
+    let track_spent = |download| {
+        db.track_replacement(
+            spent,
+            "/s",
+            arr,
+            "episode",
+            &[20],
+            Some(download),
+            17 * DAY + 1,
+        )
+    };
+    let other = track_spent("d2").await.expect("track");
+    assert_ne!(other, paid);
+    assert_eq!(
+        track_spent("D2").await.expect("track"),
+        other,
+        "the same wait"
+    );
+    assert_ne!(
+        track_spent("d3").await.expect("track"),
+        other,
+        "another download"
+    );
+    let fallback = || charge(other, spent, &[20], 17 * DAY + 2);
+    assert!(matches!(
+        fallback().await.expect("charge"),
+        Admission::Capped { .. }
+    ));
+    // The user's unused grant admits that first destructive call.
+    assert!(
+        db.grant_replacement(spent, "/s", 17 * DAY + 2)
+            .await
+            .expect("grant")
+    );
+    assert!(matches!(
+        fallback().await.expect("charge"),
+        Admission::Allowed { granted: true, .. }
+    ));
+
+    // An attempt that awaits a known download is linked only by a file from it.
+    let awaiting = ItemId::new();
+    db.track_replacement(
+        awaiting,
+        "/a",
+        arr,
+        "episode",
+        &[21],
+        Some("want"),
+        18 * DAY,
+    )
+    .await
+    .expect("track");
+    let link = |download| {
+        db.link_replacement(arr, "episode", &[21], ItemId::new(), 18 * DAY + 1, download)
+    };
+    assert_eq!(link("unrelated").await.expect("link"), []);
+    let linked = link("want").await.expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.item).collect::<Vec<_>>(),
+        [awaiting]
+    );
+
     // The first conclusive check of a recent file is kept.
     let content = db
         .item(ItemId::CONTENT)
@@ -1396,12 +1473,41 @@ async fn replacement_charges(db: &Db) {
     db.insert(std::slice::from_ref(&file), &[])
         .await
         .expect("insert");
-    let report = |result| db.report_replacement(file.id, result, "checked", file.created_at);
+    let report =
+        |result| db.report_replacement(file.id, result, |_| "checked".to_owned(), file.created_at);
     report(HealthResult::Damaged).await.expect("report");
     report(HealthResult::Healthy).await.expect("report");
     assert_eq!(
         db.replacement_result(file.id).await.expect("query"),
         Some(HealthResult::Damaged)
+    );
+    // A file linked after its first check reports that check, whatever a later one says.
+    let replaced = ItemId::new();
+    let at = file.created_at - 1;
+    let attempt = db
+        .begin_replacement(replaced, "/r", arr, "episode", &[22], at)
+        .await
+        .expect("begin");
+    db.requested_replacement(allowed(attempt), at)
+        .await
+        .expect("update");
+    db.link_replacement(arr, "episode", &[22], file.id, file.created_at, "job")
+        .await
+        .expect("link");
+    let written = db
+        .report_replacement(
+            file.id,
+            HealthResult::Healthy,
+            |r| format!("{r:?}"),
+            file.created_at,
+        )
+        .await
+        .expect("report");
+    assert_eq!(written, 1);
+    let rows = db.item_checks(replaced, 5).await.expect("query");
+    assert_eq!(
+        (rows[0].result, rows[0].message.as_deref()),
+        (HealthResult::Damaged, Some("Damaged"))
     );
     db.prune_replacements(i64::MAX).await.expect("prune");
     assert_eq!(db.replacement_result(file.id).await.expect("query"), None);
@@ -1499,6 +1605,12 @@ async fn first_checks(db: &Db) {
         };
         assert_eq!(db.item_checks(item.id, 5).await.expect("query"), [recorded]);
     }
+    // A passing import check is kept for the import webhook; first evidence is not.
+    assert_eq!(
+        db.replacement_result(good.id).await.expect("query"),
+        Some(HealthResult::Healthy)
+    );
+    assert_eq!(db.replacement_result(broken.id).await.expect("query"), None);
     let probe = db.media_probe(good.id).await.expect("query");
     assert_eq!(
         (probe.requested_at, probe.structural_hold),

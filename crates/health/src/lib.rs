@@ -1350,20 +1350,22 @@ impl Health {
             .saturating_sub(wait_ms)
             .saturating_sub(GRAB_SLACK_MS);
         let job = job.map(|j| j.to_string());
+        // Every read, the session's included, is done before anything is charged.
         let failed = arr::replacement_failed(&self.http, arr, job.as_deref(), owner, since);
-        match self.released(writing, failed).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(false),
+        let failed = match self.released(writing, failed).await {
+            Ok(Some(failed)) => failed,
+            Ok(None) => return Ok(false),
             Err(error) => {
                 tracing::debug!(path = %item.path, arr = %arr.name, reason = %error, "could not tell whether the replacement failed");
                 return Ok(false);
             }
-        }
+        };
         let now = now_ms();
         let (kind, ids) = owner.searches();
         // Deleting is destructive. It continues the attempt that hid the file, which
         // charged nothing when the Arr had queued that replacement by itself; media the
-        // file covers that the attempt has not charged needs room first (§7.4).
+        // file covers that the attempt has not charged needs room first (§7.4), or the
+        // user's unused grant.
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
         let admission = match self
             .db
@@ -1397,8 +1399,7 @@ impl Health {
             self.give_back(attempt, new, granted, now).await?;
             return Ok(false);
         }
-        let asked = arr::search_again(&self.http, arr, owner);
-        if let Err(error) = self.released(writing, asked).await {
+        if let Err(error) = self.released(writing, failed.search_again()).await {
             tracing::warn!(path = %item.path, arr = %arr.name, reason = %error, "could not search again after a failed replacement");
             return Ok(false);
         }
@@ -1652,13 +1653,15 @@ fn capped(until: i64) -> String {
 /// Adds the outcome of `successor`'s health check to the history of each file it replaced
 /// that has none yet. `result` is `Missing` or `Damaged` once its damage is confirmed.
 async fn report_replacement(db: &Db, successor: &Item, result: HealthResult) -> Result<(), Error> {
-    let outcome = match result {
-        HealthResult::Healthy => "passed its sampled health check",
-        HealthResult::Degraded => "passed its sampled health check with playable damage",
-        _ => "failed its health check",
+    let message = |result| {
+        let outcome = match result {
+            HealthResult::Healthy => "passed its sampled health check",
+            HealthResult::Degraded => "passed its sampled health check with playable damage",
+            _ => "failed its health check",
+        };
+        format!("The replacement {} {outcome}", successor.path)
     };
-    let message = format!("The replacement {} {outcome}", successor.path);
-    db.report_replacement(successor.id, result, &message, now_ms())
+    db.report_replacement(successor.id, result, message, now_ms())
         .await?;
     Ok(())
 }

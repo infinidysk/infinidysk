@@ -722,24 +722,40 @@ impl<'a> Replacement<'a> {
     }
 }
 
-/// Whether the replacement the Arr grabbed for `owner` after `since_ms` (Unix ms) has
+/// A replacement [`replacement_failed`] found failed, on the Arr session that verified
+/// it. [`Self::search_again`] sends only the calls that change something, so every read
+/// is done before the caller charges for them.
+pub struct FailedReplacement<'a> {
+    s: Session<'a>,
+    owner: &'a Owner,
+}
+
+impl FailedReplacement<'_> {
+    /// Deletes the owner's file and searches its media, the step [`replace`] ends with
+    /// when the Arr's own search brings nothing.
+    pub async fn search_again(&self) -> Result<(), Error> {
+        delete_and_search(&self.s, self.owner).await
+    }
+}
+
+/// The replacement the Arr grabbed for `owner` after `since_ms` (Unix ms), if it has
 /// failed with nothing else on its way: the Arr still holds the broken file, no search
 /// of the media runs, nothing for it is queued, and every newest grab after `since_ms`
-/// failed. A grab without a date never counts.
-pub async fn replacement_failed(
-    http: &reqwest::Client,
-    arr: &Arr,
+/// failed. A grab without a date never counts. Only reads from the Arr.
+pub async fn replacement_failed<'a>(
+    http: &'a reqwest::Client,
+    arr: &'a Arr,
     job: Option<&str>,
-    owner: &Owner,
+    owner: &'a Owner,
     since_ms: i64,
-) -> Result<bool, Error> {
+) -> Result<Option<FailedReplacement<'a>>, Error> {
     if owner.current.is_none() || owner.replaced() {
-        return Ok(false);
+        return Ok(None);
     }
     let s = Session::open(http, arr).await?;
     let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
     if commands.iter().any(|c| searching(&owner.media, c)) || replacing(&s, job, owner).await? {
-        return Ok(false);
+        return Ok(None);
     }
     let mut any = false;
     for grab in newest_grabs(&s, owner).await? {
@@ -757,18 +773,11 @@ pub async fn replacement_failed(
             continue;
         }
         if !failed(&s, &grab).await? {
-            return Ok(false);
+            return Ok(None);
         }
         any = true;
     }
-    Ok(any)
-}
-
-/// Deletes the owner's file and searches its media, the step [`replace`] ends with when
-/// the Arr's own search brings nothing.
-pub async fn search_again(http: &reqwest::Client, arr: &Arr, owner: &Owner) -> Result<(), Error> {
-    let s = Session::open(http, arr).await?;
-    delete_and_search(&s, owner).await
+    Ok(any.then_some(FailedReplacement { s, owner }))
 }
 
 async fn delete_and_search(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {

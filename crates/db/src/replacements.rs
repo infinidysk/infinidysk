@@ -94,8 +94,10 @@ impl Db {
 
     /// Continues `attempt`, which asked for or tracked `item`'s replacement, for another
     /// destructive call that covers media `ids`: the ids it did not charge yet need room
-    /// under the limit, as with [`Self::begin_replacement`]. An attempt pruned meanwhile
-    /// is started again.
+    /// under the limit, as with [`Self::begin_replacement`]. Without room, an unused grant
+    /// of `item` is taken instead, as the user asked. The download the attempt awaited
+    /// has failed, so it awaits none after this. An attempt pruned meanwhile is started
+    /// again.
     #[allow(clippy::too_many_arguments)] // One admission; the arguments name what it covers.
     pub async fn charge_replacement(
         &self,
@@ -176,10 +178,31 @@ impl Db {
                     }
                 }
             }
+            // The user's grant covers the first destructive call past the limit.
+            let (open, granted, until) = match (until, continued) {
+                (Some(until), Some(_)) => {
+                    let grant: Option<Uuid> = sqlx::query_scalar(GRANT)
+                        .bind(item.0)
+                        .bind(since)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                    match grant {
+                        Some(grant) => (Some(grant), true, None),
+                        None => (open, granted, Some(until)),
+                    }
+                }
+                _ => (open, granted, until),
+            };
             if let Some(until) = until {
                 tx.commit().await?;
                 Admission::Capped { until }
             } else {
+                if let Some(continued) = continued {
+                    sqlx::query("UPDATE replacement_attempts SET awaited = NULL WHERE id = $1")
+                        .bind(continued)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 let (attempt, new) = if let Some(attempt) = open {
                     if granted {
                         sqlx::query(
@@ -212,7 +235,8 @@ impl Db {
                     .await?;
                     (attempt, true)
                 };
-                for &id in ids.difference(&charged) {
+                // A grant taken here starts with nothing charged.
+                for &id in ids.iter().filter(|id| granted || !charged.contains(id)) {
                     sqlx::query(CHARGE)
                         .bind(attempt)
                         .bind(id)
@@ -234,8 +258,10 @@ impl Db {
     /// Records that Arr `instance` is already bringing a replacement for `item` (at
     /// `path`, covering media `ids` of `kind`) that nobody asked for, so the file it brings
     /// can report to `item`. Charges nothing. `awaited` is the download it queued, when it
-    /// is the only one; a file from it replaces `item` even if it arrived first. Uses the
-    /// newest finished attempt of `item` through `instance` that has no successor yet.
+    /// is the only one; a file from it replaces `item` even if it arrived first. Repeated
+    /// for the same wait (the same `awaited`), it uses the record it made. It never uses an
+    /// attempt that charged something: that charge paid for another request, and must
+    /// not admit a delete after this download fails.
     #[allow(clippy::too_many_arguments)] // The arguments name what the record covers.
     pub async fn track_replacement(
         &self,
@@ -256,22 +282,19 @@ impl Db {
                 "SELECT id FROM replacement_attempts \
                  WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
                  AND requested_at IS NOT NULL AND successor IS NULL AND created_at > $4 \
+                 AND awaited IS NOT DISTINCT FROM $5 \
+                 AND NOT EXISTS (SELECT 1 FROM replacement_media m \
+                 WHERE m.attempt_id = replacement_attempts.id AND m.charged_at IS NOT NULL) \
                  ORDER BY created_at DESC LIMIT 1",
             )
             .bind(item.0)
             .bind(instance)
             .bind(kind)
             .bind(since)
+            .bind(awaited.as_deref())
             .fetch_optional(&mut *tx)
             .await?;
             let attempt = if let Some(attempt) = existing {
-                sqlx::query(
-                    "UPDATE replacement_attempts SET awaited = COALESCE($2, awaited) WHERE id = $1",
-                )
-                .bind(attempt)
-                .bind(awaited.as_deref())
-                .execute(&mut *tx)
-                .await?;
                 attempt
             } else {
                 let attempt = Uuid::now_v7();
@@ -434,8 +457,9 @@ impl Db {
     ///
     /// `imported_at` is when `successor` was created (Unix ms). Only attempts in the window
     /// before it count: an attempt that started later cannot have brought it, even when
-    /// its import is delivered again long after. The exception is an attempt that awaited
-    /// `download`, the download `successor` came from: the Arr had queued it already.
+    /// its import is delivered again long after. An attempt that awaits a known download
+    /// is linked only by a file from that download (`download` is the one `successor` came
+    /// from), and then even if the file arrived first: the Arr had queued it already.
     #[allow(clippy::too_many_arguments)] // The arguments name what the import covers.
     pub async fn link_replacement(
         &self,
@@ -454,7 +478,7 @@ impl Db {
                           JOIN replacement_media m ON m.attempt_id = a.id \
                           WHERE a.successor IS NULL AND a.item_id <> $1 \
                           AND a.instance_id = $2 AND a.kind = $3 AND a.created_at > $4 \
-                          AND (a.created_at <= $5 OR a.awaited = $6)";
+                          AND (a.awaited = $6 OR (a.awaited IS NULL AND a.created_at <= $5))";
         let link = "UPDATE replacement_attempts SET successor = $2 \
                     WHERE id = $1 AND successor IS NULL";
         // The media an attempt covers changes only under this lock; the link must see one set.
@@ -498,18 +522,21 @@ impl Db {
         Ok(linked)
     }
 
-    /// Adds `result` of `successor`'s health check (at `path`) to the history of each file
-    /// it replaced that has no reported outcome yet, as a `replaced` row with `message`.
-    /// Claiming an outcome and writing its row commit together, so a retry or a
-    /// concurrent report writes each row once. Returns how many rows were written.
+    /// Adds the outcome of `successor`'s health check to the history of each file it
+    /// replaced that has no reported outcome yet, as a `replaced` row with `message` of
+    /// the outcome. Claiming an outcome and writing its row commit together, so a retry
+    /// or a concurrent report writes each row once; a file with several attempts gets one
+    /// row. Returns how many rows were written.
     ///
-    /// The first result of a file created in the window is also kept, for an import that
-    /// links it later; see [`Self::replacement_result`].
+    /// The first result of a file created in the window is kept, for an import that
+    /// links it later; see [`Self::replacement_result`]. The outcome reported is that kept
+    /// first result, read in the same transaction, and `result` only when none is kept:
+    /// a later check never rewrites what the first one found.
     pub async fn report_replacement(
         &self,
         successor: ItemId,
         result: HealthResult,
-        message: &str,
+        message: impl Fn(HealthResult) -> String + Send + Sync,
         now: i64,
     ) -> Result<usize, Error> {
         let pending = "SELECT id, item_id, path FROM replacement_attempts \
@@ -531,11 +558,20 @@ impl Db {
                 .bind(now.saturating_sub(REPLACEMENT_WINDOW_MS))
                 .execute(&mut *tx)
                 .await?;
+            let first: Option<i16> = sqlx::query_scalar(
+                "SELECT result FROM replacement_results WHERE item_id = $1",
+            )
+            .bind(successor.0)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let result = first.map(crate::health_result).transpose()?.unwrap_or(result);
+            let message = message(result);
             let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(pending)
                 .bind(successor.0)
                 .fetch_all(&mut *tx)
                 .await?;
             let mut written = 0;
+            let mut told = BTreeSet::new();
             for (attempt, item, path) in rows {
                 let claimed = sqlx::query(claim)
                     .bind(attempt)
@@ -543,7 +579,7 @@ impl Db {
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                if claimed == 1 {
+                if claimed == 1 && told.insert(item) {
                     sqlx::query(history)
                         .bind(Uuid::now_v7())
                         .bind(now)
@@ -551,7 +587,7 @@ impl Db {
                         .bind(&path)
                         .bind(result as i16)
                         .bind(Repair::Replaced as i16)
-                        .bind(message)
+                        .bind(&message)
                         .bind(crate::fold(&path))
                         .execute(&mut *tx)
                         .await?;

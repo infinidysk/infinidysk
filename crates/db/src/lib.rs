@@ -1910,6 +1910,19 @@ impl Db {
                     .bind(id.0)
                     .execute(&mut *tx)
                     .await?;
+                    // A passing import check is conclusive: kept for the Arr's import
+                    // webhook, which links this file to the one it replaced later.
+                    if matches!(check.status.state, HealthState::Healthy | HealthState::Degraded) {
+                        sqlx::query(
+                            "INSERT INTO replacement_results (item_id, result, checked_at) \
+                             VALUES ($1, $2, $3) ON CONFLICT (item_id) DO NOTHING",
+                        )
+                        .bind(id.0)
+                        .bind(check.result as i16)
+                        .bind(at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     if check.defect.is_some() || check.analyze {
                         let defect = check.defect.as_ref();
                         sqlx::query(
