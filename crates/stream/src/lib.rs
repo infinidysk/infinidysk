@@ -649,6 +649,7 @@ impl SegmentReader {
             segment: segment_id(index),
             hedge,
             size: u32::try_from(self.layout.segments[index].size).unwrap_or(u32::MAX),
+            held: None,
         }
     }
 

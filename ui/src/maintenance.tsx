@@ -98,8 +98,10 @@ function summary(r: Report): string {
     return lines.join(" ") || "Nothing to compact.";
   }
   if (r.job === "remove-dead-links") {
-    if (r.outcome === "held")
-      return `Found ${plural(r.unlinked, "dead link")} out of ${plural(r.checked, "link")}. That is more than 5%, so nothing was removed.`;
+    if (r.outcome === "held") {
+      const why = r.reason ?? "That is more than 5%, so nothing was removed.";
+      return `Found ${plural(r.unlinked, "dead link")} out of ${plural(r.checked, "link")}. ${why}`;
+    }
     if (r.dry_run) return r.unlinked ? `Would remove ${plural(r.unlinked, "dead link")}.` : "No dead links.";
     const parts = [r.removed ? `Removed ${plural(r.removed, "dead link")}` : "Removed nothing"];
     if (r.skipped_open) parts.push(`${plural(r.skipped_open, "link")} left for a later run: searched too often lately`);

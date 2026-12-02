@@ -7,8 +7,8 @@ use infinidysk_core::{
 };
 use infinidysk_db::transfer::{self, Capture, PgConnection};
 use infinidysk_db::{
-    Conversion, Db, Handoff, HealthCheck, HealthResult, HistoryEntry, Item, JobStatus, QueueEntry,
-    Repair, repair::Owner,
+    Blocklisted, Conversion, Db, Handoff, HealthCheck, HealthResult, HealthState, HealthStatus,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, repair::Owner,
 };
 use sqlx::{AssertSqlSafe, SqlitePool};
 use std::path::PathBuf;
@@ -165,6 +165,22 @@ async fn seed(s: &Sqlite) -> Seeded {
     )
     .await
     .expect("insert");
+    let repairing = HealthStatus {
+        state: HealthState::Repairing,
+        ..HealthStatus::default()
+    };
+    db.set_health(inner.id, &repairing, Recheck::None)
+        .await
+        .expect("health");
+    let marker = Blocklisted {
+        arr: uuid::Uuid::now_v7(),
+        since: 7,
+    };
+    assert!(
+        db.set_blocklisted(inner.id, Some(marker))
+            .await
+            .expect("marker")
+    );
     let source = db
         .repair_source(Owner::Item(file.id))
         .await
@@ -413,7 +429,7 @@ async fn sorted_ids(db: &Db) -> Vec<ItemId> {
 async fn copy_then_verify_matches() {
     let Some(pg) = Pg::create().await else { return };
     let s = Sqlite::open().await;
-    seed(&s).await;
+    let seeded = seed(&s).await;
     s.db.start_capture().await.expect("capture");
     let mut target = pg.target().await;
     let reports = std::sync::Mutex::new(Vec::new());
@@ -435,6 +451,23 @@ async fn copy_then_verify_matches() {
         s.db.config().await.expect("config")
     );
     assert_eq!(sorted_ids(&copy).await, sorted_ids(&s.db).await);
+    let health = |db: &Db| {
+        let db = db.clone();
+        async move {
+            let (_, status) = db
+                .health(seeded.inner.id)
+                .await
+                .expect("health")
+                .expect("exists");
+            status
+        }
+    };
+    let copied = health(&copy).await;
+    assert!(
+        copied.blocklisted.is_some(),
+        "the blocklist marker is copied"
+    );
+    assert_eq!(copied, health(&s.db).await);
     assert_eq!(
         copy.admin().await.expect("admin"),
         s.db.admin().await.expect("admin")
