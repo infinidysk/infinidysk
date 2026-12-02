@@ -266,14 +266,19 @@ function Imported() {
 /** After the upgrade: the 1.x data still on disk. Measuring it is left to System. */
 function Leftovers() {
   const client = useQueryClient();
-  const view = useQuery({ queryKey: ["upgrade", "leftovers"], queryFn: () => body(api.GET("/api/v1/upgrade/leftovers")) }).data;
+  const view = useQuery({
+    queryKey: ["upgrade", "leftovers"],
+    queryFn: () => body(api.GET("/api/v1/upgrade/leftovers")),
+    // `in_use` clears at a restart, which no live event reports, so poll until it does.
+    refetchInterval: (q) => (q.state.data?.in_use ? 30_000 : false),
+  }).data;
   const report = useQuery({ queryKey: ["upgrade", "report"], queryFn: () => body(api.GET("/api/v1/upgrade/report")) }).data?.report;
   const [open, setOpen] = useState(false);
   const dismiss = useMutation({
     mutationFn: () => body(api.POST("/api/v1/upgrade/leftovers/dismiss")),
     onSuccess: () => client.invalidateQueries({ queryKey: ["upgrade", "leftovers"] }),
   });
-  if (!view?.imported || !view.present || view.dismissed) return null;
+  if (!view?.imported || !view.present || view.in_use || view.dismissed) return null;
   return (
     <Alert className="mb-6">
       <Info />
