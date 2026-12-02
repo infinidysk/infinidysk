@@ -812,8 +812,8 @@ impl Health {
         self.db
             .set_health_recheck(item.id, &next, status.recheck, pending)
             .await?;
-        // After the save: a successor linked before it is reported here, one linked after
-        // it reads the saved state in `replacement_imported`.
+        // A successor linked before this is reported here; one linked after it reads the
+        // result `report_replacement` keeps, in `replacement_imported`.
         if let Some(result) = passed {
             report_replacement(&self.db, item, result).await?;
         }
@@ -1001,8 +1001,9 @@ impl Health {
         if owner.replaced() {
             return self.hide(item, status, &arr, &job_name, None, now).await;
         }
-        // Neither limit keeps the file visible while a replacement the Arr already has
-        // arrives (health policy §7.1 step 1). Only reads.
+        // What the Arr already has and what a request would send are read before anything
+        // is charged, so a failed read costs no slot. Neither limit keeps the file visible
+        // while a replacement the Arr already has arrives (health policy §7.1 step 1).
         let checked = self
             .released(writing, async {
                 let replacement = arr::Replacement::open(
@@ -1013,20 +1014,22 @@ impl Health {
                     self.arr_wait,
                 )
                 .await?;
-                let underway = replacement.underway().await?;
-                Ok::<_, arr::Error>((replacement, underway))
+                let next = match replacement.underway().await? {
+                    Some(underway) => Next::Underway(underway),
+                    None => Next::Ask(replacement.plan(resume).await?),
+                };
+                Ok::<_, arr::Error>((replacement, next))
             })
             .await;
-        let replacement = match checked {
-            Ok((replacement, false)) => replacement,
-            Ok((_, true)) => {
-                // A blocklist this repair already sent may have caused it; that attempt
-                // is finished.
-                let attempt = match resume {
-                    Some(_) => self.resumed_attempt(item, &arr, kind, ids, now).await?,
-                    None => None,
-                };
-                return self.hide(item, status, &arr, &job_name, attempt, now).await;
+        let (replacement, plan) = match checked {
+            Ok((replacement, Next::Ask(plan))) => (replacement, plan),
+            Ok((_, Next::Underway(underway))) => {
+                let attempt = self
+                    .awaiting(item, &arr, kind, ids, resume, &underway, now)
+                    .await?;
+                return self
+                    .hide(item, status, &arr, &job_name, Some(attempt), now)
+                    .await;
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
@@ -1053,7 +1056,7 @@ impl Health {
         // Blocklisting makes the Arr search, so the shared search limit applies first.
         if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; repair waits");
-            self.give_back(attempt, new, granted).await?;
+            self.give_back(attempt, new, granted, now).await?;
             let next = HealthStatus {
                 next_check: Some(now + SEARCH_WAIT_MS),
                 ..status
@@ -1064,10 +1067,7 @@ impl Health {
         let mut stored = Ok(false);
         let replaced: Result<(), arr::Error> = self
             .released(writing, async {
-                let since = match replacement.blocklist(resume).await? {
-                    arr::Blocklist::Blocklisted { since } => Some(since),
-                    arr::Blocklist::Search => None,
-                };
+                let since = replacement.blocklist(plan).await?;
                 if since != resume {
                     // Stored before the wait, so a restart during it does not blocklist again.
                     // The permit is held for this write only. A publish or patch eviction
@@ -1098,24 +1098,44 @@ impl Health {
         }
     }
 
-    /// The attempt of a repair that already blocklisted through `arr`, which counts as
-    /// having asked, as when [`arr::Replacement::blocklist`] resumes it.
-    async fn resumed_attempt(
+    /// The attempt that waits for the replacement Arr `arr` already has for `item`. A
+    /// blocklist this repair sent earlier (`resume`) may have caused it, so its unfinished
+    /// attempt is finished. Otherwise the replacement is tracked without a charge, so the
+    /// file it brings still reports to `item`.
+    #[allow(clippy::too_many_arguments)] // One decision; the arguments name what it covers.
+    async fn awaiting(
         &self,
         item: &Item,
         arr: &Arr,
         kind: &str,
         ids: &[i64],
+        resume: Option<i64>,
+        underway: &arr::Underway,
         now: i64,
-    ) -> Result<Option<uuid::Uuid>, Error> {
-        let admission = self
+    ) -> Result<uuid::Uuid, Error> {
+        if resume.is_some()
+            && let Admission::Allowed {
+                attempt,
+                new,
+                granted,
+            } = self
+                .db
+                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+                .await?
+        {
+            if !new && !granted {
+                return Ok(attempt);
+            }
+            self.give_back(attempt, new, granted, now).await?;
+        }
+        let download = match underway {
+            arr::Underway::Queued { download } => download.as_deref(),
+            arr::Underway::Imported => None,
+        };
+        Ok(self
             .db
-            .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
-            .await?;
-        Ok(match admission {
-            Admission::Allowed { attempt, .. } => Some(attempt),
-            Admission::Capped { .. } => None,
-        })
+            .track_replacement(item.id, &item.path, arr.id, kind, ids, download, now)
+            .await?)
     }
 
     /// Hides `item` while `arr` brings its replacement, and finishes `attempt`, the
@@ -1196,13 +1216,22 @@ impl Health {
         Ok(())
     }
 
-    /// Gives back an attempt that asked the Arr for nothing: one the repair started is
-    /// dropped, a grant it took is unused again. A resumed attempt stays.
-    async fn give_back(&self, attempt: uuid::Uuid, new: bool, granted: bool) -> Result<(), Error> {
+    /// Gives back what admission at `now` charged for a request that asked the Arr for
+    /// nothing: an attempt it started is dropped, a grant it took is unused again, and
+    /// media it added to an existing attempt is no longer charged.
+    async fn give_back(
+        &self,
+        attempt: uuid::Uuid,
+        new: bool,
+        granted: bool,
+        now: i64,
+    ) -> Result<(), Error> {
         if new {
             self.db.discard_replacement(attempt).await?;
         } else if granted {
             self.db.release_grant(attempt).await?;
+        } else {
+            self.db.uncharge_replacement(attempt, now).await?;
         }
         Ok(())
     }
@@ -1332,31 +1361,40 @@ impl Health {
         }
         let now = now_ms();
         let (kind, ids) = owner.searches();
-        // Deleting is destructive: it continues the attempt that hid the file, or, when the
-        // Arr had queued that replacement by itself, needs a slot of its own (§7.4).
+        // Deleting is destructive. It continues the attempt that hid the file, which
+        // charged nothing when the Arr had queued that replacement by itself; media the
+        // file covers that the attempt has not charged needs room first (§7.4).
         let requested = hidden_until.saturating_sub(HIDDEN_WAIT_MS);
-        let (attempt, new, granted) = match self
+        let admission = match self
             .db
-            .charged_replacement(item.id, arr.id, requested)
+            .hiding_replacement(item.id, arr.id, requested)
             .await?
         {
-            Some(attempt) => (attempt, false, false),
-            None => match self
-                .db
-                .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
-                .await?
-            {
-                Admission::Allowed {
-                    attempt,
-                    new,
-                    granted,
-                } => (attempt, new, granted),
-                Admission::Capped { .. } => return Ok(false),
-            },
+            Some(attempt) => {
+                self.db
+                    .charge_replacement(attempt, item.id, &item.path, arr.id, kind, ids, now)
+                    .await?
+            }
+            None => {
+                self.db
+                    .begin_replacement(item.id, &item.path, arr.id, kind, ids, now)
+                    .await?
+            }
+        };
+        let (attempt, new, granted) = match admission {
+            Admission::Allowed {
+                attempt,
+                new,
+                granted,
+            } => (attempt, new, granted),
+            Admission::Capped { .. } => {
+                tracing::info!(path = %item.path, arr = %arr.name, "replacement limit reached; not searching again");
+                return Ok(false);
+            }
         };
         if !self.db.reserve_searches(arr.id, kind, ids, now).await? {
             tracing::info!(path = %item.path, arr = %arr.name, "search limit reached; searching again waits");
-            self.give_back(attempt, new, granted).await?;
+            self.give_back(attempt, new, granted, now).await?;
             return Ok(false);
         }
         let asked = arr::search_again(&self.http, arr, owner);
@@ -1590,6 +1628,13 @@ impl Health {
     }
 }
 
+/// What a repair does after its reads: ask the Arr as planned, or wait for the
+/// replacement it already has.
+enum Next {
+    Ask(arr::Plan),
+    Underway(arr::Underway),
+}
+
 /// Why a repair stopped at the per-media replacement limit; `until` is when the next
 /// automatic attempt is allowed (Unix ms).
 fn capped(until: i64) -> String {
@@ -1618,9 +1663,9 @@ async fn report_replacement(db: &Db, successor: &Item, result: HealthResult) -> 
     Ok(())
 }
 
-/// Links `successor`, which Arr `instance` imported for media `ids` of `kind`, to the
-/// files recent automatic replacements of that media removed, and reports its health
-/// when a check (a 100 % import's) already decided it. Safe to repeat: a retried
+/// Links `successor`, which Arr `instance` imported from `download` for media `ids` of
+/// `kind`, to the files recent automatic replacements of that media removed, and reports
+/// its first conclusive health check if one already ran. Safe to repeat: a retried
 /// delivery finishes a report an earlier one did not.
 pub async fn replacement_imported(
     db: &Db,
@@ -1628,6 +1673,7 @@ pub async fn replacement_imported(
     kind: &str,
     ids: &[i64],
     successor: ItemId,
+    download: &str,
 ) -> Result<(), Error> {
     // ponytail: an album or book has several files and repairs are counted per album or
     // book, so its id cannot tell which file replaced which; their outcome stays unknown.
@@ -1640,21 +1686,15 @@ pub async fn replacement_imported(
     };
     // The file's own creation time, not this delivery's: a webhook delivered again later
     // must not link attempts that started after the file arrived.
-    db.link_replacement(instance, kind, ids, successor, item.created_at)
+    db.link_replacement(instance, kind, ids, successor, item.created_at, download)
         .await?;
-    // Read after the link commits: a check that passed before it found nothing to report
-    // to, so this reports it. Each outcome is claimed once, so both may try.
-    let Some((item, status)) = db.health(successor).await? else {
-        return Ok(());
-    };
-    // Only a passing check is evidence here. A file repairing or hidden may be there by
-    // the user's request; confirmed damage is reported by the check that confirms it.
-    let result = match status.state {
-        HealthState::Healthy => HealthResult::Healthy,
-        HealthState::Degraded => HealthResult::Degraded,
-        _ => return Ok(()),
-    };
-    report_replacement(db, &item, result).await
+    // Read after the link commits: a check that ran before it found nothing to report to.
+    // The kept result is the check's own, never a state the user caused, and each outcome
+    // is claimed once, so both may report.
+    match db.replacement_result(successor).await? {
+        Some(result) => report_replacement(db, &item, result).await,
+        None => Ok(()),
+    }
 }
 
 /// Whether a good file should be analyzed: metadata is missing and no attempt is pending

@@ -17,8 +17,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub use repair::{
-    Blocklist, Import, Owner, Replacement, Requested, all_imports, imports, owner, owner_of_file,
-    replace, replacement_failed, search_again,
+    Import, Owner, Plan, Replacement, Requested, Underway, all_imports, imports, owner,
+    owner_of_file, replace, replacement_failed, search_again,
 };
 
 /// What the Arr shows in place of a stored secret.

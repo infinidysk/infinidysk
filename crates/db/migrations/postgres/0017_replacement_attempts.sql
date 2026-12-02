@@ -1,7 +1,9 @@
 -- Automatic Arr replacements we started, for the per-media replacement cap and the link
 -- from a replaced file to its successor (docs/health-policy.md §7.4). No foreign key to
 -- items: an attempt outlives the file it replaced. `instance_id` and `kind` are unset
--- only on a grant the user made that no repair has used yet.
+-- only on a grant the user made that no repair has used yet. `awaited` is the download
+-- the Arr had already queued when the attempt only tracks a replacement it did not ask
+-- for; only a file from that download replaces it.
 CREATE TABLE replacement_attempts (
     id UUID PRIMARY KEY NOT NULL,
     item_id UUID NOT NULL,
@@ -11,16 +13,29 @@ CREATE TABLE replacement_attempts (
     created_at BIGINT NOT NULL,
     requested_at BIGINT,
     successor UUID,
-    reported_at BIGINT
+    reported_at BIGINT,
+    awaited TEXT
 );
 CREATE INDEX replacement_attempts_item ON replacement_attempts (item_id);
 CREATE INDEX replacement_attempts_successor ON replacement_attempts (successor);
 CREATE INDEX replacement_attempts_created ON replacement_attempts (created_at);
 
--- The episodes, movie, album or book an attempt replaced.
+-- The episodes, movie, album or book an attempt replaced. `charged_at` is when the
+-- media first counted against the replacement limit through this attempt; unset while
+-- the attempt only tracks a replacement the Arr queued by itself.
 CREATE TABLE replacement_media (
     attempt_id UUID NOT NULL REFERENCES replacement_attempts (id) ON DELETE CASCADE,
     media_id BIGINT NOT NULL,
+    charged_at BIGINT,
     PRIMARY KEY (attempt_id, media_id)
 );
 CREATE INDEX replacement_media_media ON replacement_media (media_id);
+
+-- The first conclusive health check of a recent file, so an import webhook that links it
+-- as a successor after the check can still report the outcome.
+CREATE TABLE replacement_results (
+    item_id UUID PRIMARY KEY NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+    result SMALLINT NOT NULL,
+    checked_at BIGINT NOT NULL
+);
+CREATE INDEX replacement_results_checked ON replacement_results (checked_at);

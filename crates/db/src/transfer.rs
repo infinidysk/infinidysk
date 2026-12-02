@@ -68,6 +68,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("search_reservations", Key::None),
     ("replacement_attempts", Key::One("id")),
     ("replacement_media", Key::Two("attempt_id", "media_id")),
+    ("replacement_results", Key::One("item_id")),
     ("arr_owners", Key::Two("instance_id", "item_id")),
     ("arr_events", Key::One("id")),
     ("config", Key::One("key")),

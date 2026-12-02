@@ -323,7 +323,12 @@ impl Discovery {
                     .await?;
                 if let Some(media) = media {
                     infinidysk_health::replacement_imported(
-                        db, arr.id, media.kind, &media.ids, item.id,
+                        db,
+                        arr.id,
+                        media.kind,
+                        &media.ids,
+                        item.id,
+                        &job.to_string(),
                     )
                     .await
                     .map_err(|e| Failure::Retry(e.to_string()))?;
