@@ -191,14 +191,17 @@ function Attention({ live }: { live?: Live }) {
   const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
-  const partialQueues = arr?.instances.filter((i) => i.queue_issues.some((issue) => issue.kind === "partial_queue")) ?? [];
+  const partialQueues =
+    arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { to: string; tone: Tone; text: string }[] = [];
   if (actionNeeded > 0) items.push({ to: "/health", tone: "warning", text: `${count(actionNeeded, "file")} ${actionNeeded === 1 ? "needs" : "need"} action` });
   if (arrIssues > 0) {
     items.push({ to: "/queue", tone: "warning", text: `${count(arrIssues, "download")} ${arrIssues === 1 ? "needs" : "need"} you in the Arr before it can import` });
   }
-  for (const i of partialQueues) items.push({ to: "/queue", tone: "warning", text: `The ${i.name} queue is too long to read in full` });
+  for (const q of partialQueues) {
+    items.push({ to: "/queue", tone: "warning", text: `The ${q.name} queue ${q.total != null ? "is" : "may be"} too long to read in full` });
+  }
   for (const p of down) {
     items.push({ to: "/settings/providers", tone: "destructive", text: `${p.name} is paused for ${Math.ceil((p.open_for_ms ?? 0) / 1000)} s after errors` });
   }

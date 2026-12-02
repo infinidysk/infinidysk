@@ -266,7 +266,10 @@ function ArrIssues() {
       {partial.length > 0 && (
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
-          <AlertTitle>{partial.length === 1 ? `The ${partial[0]?.arr} queue is` : "Some Arr queues are"} too long to read in full</AlertTitle>
+          <AlertTitle>
+            {partial.length === 1 ? `The ${partial[0]?.arr} queue` : "Some Arr queues"}{" "}
+            {partial.some((p) => p.total == null) ? "may be" : partial.length === 1 ? "is" : "are"} too long to read in full
+          </AlertTitle>
           <AlertDescription>
             {partial.map((p) => (
               <div key={p.arr}>
