@@ -148,17 +148,15 @@ impl Gates {
             }
         }
         // A caller waiting behind this call may have given up on it first, and warned.
-        let marked = gate.give_up_on(&call);
+        // Warned even when the result lands meanwhile: the worker then says it answers again.
+        if gate.give_up_on(&call) {
+            warn_stalled(folder);
+        }
         let gave_up = call.lock().unwrap_or_else(PoisonError::into_inner).gave_up;
         match rx.try_recv() {
             Ok(result) => result.map_err(|e| Gated::Failed(e.to_string())),
             Err(_) if !gave_up => Err(Gated::Failed("the filesystem call crashed".to_owned())),
-            Err(_) => {
-                if marked {
-                    warn_stalled(folder);
-                }
-                Err(stalled())
-            }
+            Err(_) => Err(stalled()),
         }
     }
 
