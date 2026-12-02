@@ -501,7 +501,10 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
                     </span>
                     {f.removed && <Badge variant="outline">Removed</Badge>}
                     {!links && !f.removed && (
-                      <span className="text-muted-foreground shrink-0" title={f.removable_ms ? stamp(f.removable_ms) : undefined}>
+                      <span
+                        className="text-muted-foreground shrink-0"
+                        title={f.removable_ms && f.removable_ms > Date.now() ? stamp(f.removable_ms) : undefined}
+                      >
                         {!f.removable_ms
                           ? "Not seen by a run yet"
                           : f.removable_ms > Date.now()
