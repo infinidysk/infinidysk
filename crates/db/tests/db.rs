@@ -572,6 +572,7 @@ async fn exercise(db: &Db) {
     replacement_cap(db, arr).await;
     replacement_charges(db).await;
     repair_requests(db).await;
+    replacement_links(db).await;
     takeovers_and_late_records(db).await;
     assert_eq!(db.queue().await.expect("query"), []);
     assert_eq!(
@@ -1276,6 +1277,169 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
 /// attempt checks what it newly covers, a charge given back frees its slot, an attempt
 /// that tracks a replacement the Arr queued by itself charges nothing, and a recent
 /// file's first check is kept for a late import.
+/// A file created in the same millisecond as a request is not its successor, even when
+/// its import was recorded first; a file whose first check ran past the window reports
+/// that check to a file it is linked to later; a successor reported to a file once
+/// writes one row, however many of its attempts link to it; a known download links only
+/// its own file.
+async fn replacement_links(db: &Db) {
+    use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS};
+    const W: i64 = REPLACEMENT_WINDOW_MS;
+    let arr = uuid::Uuid::now_v7();
+    let allowed = |admission| match admission {
+        Admission::Allowed { attempt, .. } => attempt,
+        other => panic!("{other:?}"),
+    };
+    let begin = |item: ItemId, ids: &'static [i64], at: i64| {
+        db.begin_replacement(item, "/content/z.mkv", arr, "episode", ids, false, at)
+    };
+
+    // The import is recorded first, the request starts in the same millisecond, then the
+    // import is delivered again: the file was there before the request.
+    let tied = ItemId::new();
+    let early = ItemId::new();
+    let link = |ids: &'static [i64], successor, at| {
+        db.link_replacement(arr, "episode", ids, successor, at, "early")
+    };
+    assert_eq!(link(&[41], early, 5_000).await.expect("link"), []);
+    let attempt = allowed(begin(tied, &[41], 5_000).await.expect("begin"));
+    assert_eq!(link(&[41], early, 5_000).await.expect("link"), []);
+    let resumed = db
+        .resume_replacement(tied, arr, "episode", &[41], None, 5_000)
+        .await
+        .expect("resume");
+    assert_eq!(resumed, Some(attempt));
+    assert!(!db.replacement_linked(tied).await.expect("query"));
+    let linked = link(&[41], ItemId::new(), 5_001).await.expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [attempt]
+    );
+
+    // Imports of other media never pair with an attempt, and a pack still needs every
+    // piece covered.
+    let pack = ItemId::new();
+    let pack_attempt = allowed(begin(pack, &[42, 43], 6_000).await.expect("begin"));
+    for episode in 44..60 {
+        let admission = db
+            .begin_replacement(
+                ItemId::new(),
+                "/o",
+                arr,
+                "episode",
+                &[episode],
+                false,
+                6_000,
+            )
+            .await
+            .expect("begin");
+        allowed(admission);
+    }
+    let pack_successor = ItemId::new();
+    assert_eq!(
+        db.link_replacement(arr, "episode", &[42], pack_successor, 6_001, "p")
+            .await
+            .expect("link"),
+        []
+    );
+    let linked = db
+        .link_replacement(arr, "episode", &[42, 43], pack_successor, 6_001, "p")
+        .await
+        .expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [pack_attempt]
+    );
+
+    // An attempt that awaits a known download is replaced only by a file from it.
+    let awaiting = ItemId::new();
+    let awaited = allowed(begin(awaiting, &[61], 7_000).await.expect("begin"));
+    db.await_download(awaited, "Grabbed").await.expect("await");
+    let link = |successor, download| {
+        db.link_replacement(arr, "episode", &[61], successor, 7_001, download)
+    };
+    assert_eq!(link(ItemId::new(), "other").await.expect("link"), []);
+    let linked = link(ItemId::new(), "grabbed").await.expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [awaited]
+    );
+    // Its import recorded first links when the download becomes known.
+    let late = ItemId::new();
+    let late_attempt = allowed(begin(late, &[62], 7_000).await.expect("begin"));
+    db.link_replacement(arr, "episode", &[62], ItemId::new(), 6_999, "known")
+        .await
+        .expect("link");
+    assert!(!db.replacement_linked(late).await.expect("query"));
+    db.await_download(late_attempt, "known")
+        .await
+        .expect("await");
+    assert!(db.replacement_linked(late).await.expect("query"));
+
+    // The successor's first check ran on day 15, past the window of its creation; its
+    // import webhook links it after that, and a later check finds damage.
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let file = Item::child(&content, "day15.mkv", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&file), &[])
+        .await
+        .expect("insert");
+    let day15 = file.created_at + W + 86_400_000;
+    let message = |r: HealthResult| format!("{r:?}");
+    db.report_replacement(file.id, HealthResult::Healthy, message, day15)
+        .await
+        .expect("report");
+    let replaced = ItemId::new();
+    let attempt = allowed(
+        begin(replaced, &[63], file.created_at - 1)
+            .await
+            .expect("begin"),
+    );
+    db.requested_replacement(attempt, file.created_at - 1)
+        .await
+        .expect("update");
+    db.link_replacement(arr, "episode", &[63], file.id, file.created_at, "d")
+        .await
+        .expect("link");
+    let written = db
+        .report_replacement(file.id, HealthResult::Damaged, message, day15 + 1)
+        .await
+        .expect("report");
+    assert_eq!(written, 1);
+    let rows = db.item_checks(replaced, 5).await.expect("query");
+    assert_eq!(
+        (rows[0].result, rows[0].message.as_deref()),
+        (HealthResult::Healthy, Some("Healthy")),
+        "the first check, not the later one"
+    );
+
+    // A second attempt of the same file linked to the same successor writes no second row.
+    let again = allowed(
+        begin(replaced, &[63], file.created_at - 1)
+            .await
+            .expect("begin"),
+    );
+    db.link_replacement(arr, "episode", &[63], file.id, file.created_at, "d")
+        .await
+        .expect("link");
+    assert_eq!(
+        db.replacement_successor(again).await.expect("query"),
+        Some(file.id)
+    );
+    assert_eq!(
+        db.report_replacement(file.id, HealthResult::Healthy, message, day15 + 2)
+            .await
+            .expect("report"),
+        0
+    );
+    assert_eq!(db.item_checks(replaced, 5).await.expect("query").len(), 1);
+    db.prune_replacements(i64::MAX).await.expect("prune");
+    db.delete_item(file.id).await.expect("delete");
+}
+
 /// A file the user asked to repair, with an unfinished attempt that charged episode 31 and
 /// fills its limit through `arr`.
 async fn requested_file(db: &Db, name: &str, arr: uuid::Uuid, at: i64) -> Item {
@@ -2555,7 +2719,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
     db.close().await;
     let pool = sqlx::SqlitePool::connect(&url).await.expect("open");
     sqlx::raw_sql(
-        "DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
+        "DROP TABLE replacement_reports; DROP TABLE replacement_imports; DROP TABLE replacement_results; DROP TABLE replacement_media; DROP TABLE replacement_attempts; DROP TABLE unlinked_files; \
          DROP INDEX items_parent_folded; DROP INDEX items_unfolded; \
          DROP INDEX history_unfolded; DROP INDEX health_checks_unfolded; \
          ALTER TABLE items DROP COLUMN name_folded; ALTER TABLE items DROP COLUMN path_folded; \

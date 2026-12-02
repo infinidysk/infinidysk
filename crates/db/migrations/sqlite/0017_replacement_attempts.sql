@@ -5,7 +5,9 @@
 -- the Arr had already queued when the attempt only tracks a replacement it did not ask
 -- for; only a file from that download replaces it. `eligible_from` is when the latest
 -- request of the attempt started, when it was not the first: its successor is a file
--- created at or after it (otherwise at or after `created_at`).
+-- created after it (otherwise after `created_at`). `fallback_pending` is when a fallback
+-- delete and search started whose search is not known to have reached the Arr; the next
+-- repair finishes it on this attempt instead of starting a new one.
 CREATE TABLE replacement_attempts (
     id BLOB PRIMARY KEY NOT NULL,
     item_id BLOB NOT NULL,
@@ -17,7 +19,8 @@ CREATE TABLE replacement_attempts (
     successor BLOB,
     reported_at BIGINT,
     awaited TEXT,
-    eligible_from BIGINT
+    eligible_from BIGINT,
+    fallback_pending BIGINT
 );
 CREATE INDEX replacement_attempts_item ON replacement_attempts (item_id);
 CREATE INDEX replacement_attempts_successor ON replacement_attempts (successor);
@@ -34,8 +37,8 @@ CREATE TABLE replacement_media (
 );
 CREATE INDEX replacement_media_media ON replacement_media (media_id);
 
--- The first conclusive health check of a recent file, so an import webhook that links it
--- as a successor after the check can still report the outcome.
+-- The first conclusive health check of a file, so an import webhook that links it as a
+-- successor after the check can still report the outcome.
 CREATE TABLE replacement_results (
     item_id BLOB PRIMARY KEY NOT NULL REFERENCES items (id) ON DELETE CASCADE,
     result SMALLINT NOT NULL,
@@ -57,6 +60,15 @@ CREATE TABLE replacement_imports (
 );
 CREATE INDEX replacement_imports_media ON replacement_imports (instance_id, kind, media_id);
 CREATE INDEX replacement_imports_imported ON replacement_imports (imported_at);
+
+-- The outcome of a successor reported to the history of a file it replaced, once per
+-- pair however many of the file's attempts it is linked to.
+CREATE TABLE replacement_reports (
+    item_id BLOB NOT NULL,
+    successor BLOB NOT NULL,
+    reported_at BIGINT NOT NULL,
+    PRIMARY KEY (item_id, successor)
+);
 
 -- How many times the user asked to repair the item. A health step reads it with the
 -- item's state and writes its result only while it is unchanged, so a request made

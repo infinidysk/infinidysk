@@ -106,6 +106,12 @@ impl Owner {
         })
     }
 
+    /// Whether the Arr holds a file for the media, ours or another.
+    #[must_use]
+    pub const fn holds_file(&self) -> bool {
+        self.current.is_some()
+    }
+
     /// The media kind and ids a replacement search covers, for the shared search limit.
     #[must_use]
     pub fn searches(&self) -> (&'static str, &[i64]) {
@@ -709,33 +715,80 @@ impl<'a> Replacement<'a> {
         }
     }
 
-    /// Waits up to the wait for the Arr's own search to grab a replacement after `since`,
-    /// else deletes our file and searches. With no `since`, it deletes and searches at once.
+    /// Waits up to the wait for the Arr's own search to grab a replacement after `since`;
+    /// what it grabbed or queued, if anything. With no `since` or no wait there is nothing
+    /// to wait for. Only reads from the Arr.
+    pub async fn grabbed(&self, since: Option<i64>) -> Result<Option<Grabbed>, Error> {
+        if self.wait.is_zero() {
+            return Ok(None);
+        }
+        let (Some(job), Some(since)) = (self.job, since) else {
+            return Ok(None);
+        };
+        own_search(&self.s, job, self.owner, since, self.wait).await
+    }
+
+    /// Deletes our file and searches its media, the step after [`Self::grabbed`] found
+    /// nothing.
+    pub async fn delete_and_search(&self) -> Result<(), Error> {
+        delete(&self.s, self.owner).await?;
+        search(&self.s, self.owner).await
+    }
+
+    /// [`Self::grabbed`], then [`Self::delete_and_search`] when it found nothing.
     pub async fn finish(&self, since: Option<i64>) -> Result<(), Error> {
-        if !self.wait.is_zero()
-            && let (Some(job), Some(since)) = (self.job, since)
-            && own_search(&self.s, job, self.owner, since, self.wait).await?
-        {
+        if self.grabbed(since).await?.is_some() {
             return Ok(());
         }
-        delete_and_search(&self.s, self.owner).await
+        self.delete_and_search().await
     }
 }
 
+/// A replacement the Arr's own search grabbed or queued, found by [`Replacement::grabbed`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grabbed {
+    /// Its download, when it is the only one.
+    pub download: Option<String>,
+}
+
 /// A replacement [`replacement_failed`] found failed, on the Arr session that verified
-/// it. [`Self::search_again`] sends only the calls that change something, so every read
-/// is done before the caller charges for them.
+/// it. [`Self::delete`] and [`Self::search`] send only the calls that change something, so
+/// every read is done before the caller charges for them.
 pub struct FailedReplacement<'a> {
     s: Session<'a>,
     owner: &'a Owner,
 }
 
 impl FailedReplacement<'_> {
-    /// Deletes the owner's file and searches its media, the step [`replace`] ends with
-    /// when the Arr's own search brings nothing.
-    pub async fn search_again(&self) -> Result<(), Error> {
-        delete_and_search(&self.s, self.owner).await
+    /// Deletes the owner's file, the first half of the step [`replace`] ends with when the
+    /// Arr's own search brings nothing.
+    pub async fn delete(&self) -> Result<(), Error> {
+        delete(&self.s, self.owner).await
     }
+
+    /// Searches the owner's media, the second half.
+    pub async fn search(&self) -> Result<(), Error> {
+        search(&self.s, self.owner).await
+    }
+}
+
+/// Finishes a fallback whose search may not have reached the Arr: deletes the owner's
+/// file if the Arr holds it again (or the delete never arrived), then searches. Sends
+/// nothing while the Arr already searches the media or has a download other than `job`
+/// queued for it.
+pub async fn resume_search(
+    http: &reqwest::Client,
+    arr: &Arr,
+    job: Option<&str>,
+    owner: &Owner,
+) -> Result<(), Error> {
+    let s = Session::open(http, arr).await?;
+    let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
+    if commands.iter().any(|c| searching(&owner.media, c)) || replacing(&s, job, owner).await? {
+        return Ok(());
+    }
+    delete(&s, owner).await?;
+    search(&s, owner).await
 }
 
 /// The replacement the Arr grabbed for `owner` after `since_ms` (Unix ms), if it has
@@ -780,28 +833,30 @@ pub async fn replacement_failed<'a>(
     Ok(any.then_some(FailedReplacement { s, owner }))
 }
 
-async fn delete_and_search(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
-    let call = |method, path: String| s.call(method, &path);
-    let (kind, search) = match &owner.media {
-        Media::Episodes { ids, .. } => (
-            "episodefile",
-            json!({ "name": "EpisodeSearch", "episodeIds": ids }),
-        ),
-        Media::Movie(id) => (
-            "moviefile",
-            json!({ "name": "MoviesSearch", "movieIds": [id] }),
-        ),
-        // Lidarr searches whole albums; one bad track gets the album searched.
-        Media::Album { id, .. } => (
-            "trackfile",
-            json!({ "name": "AlbumSearch", "albumIds": [id] }),
-        ),
-        Media::Book { id, .. } => ("bookfile", json!({ "name": "BookSearch", "bookIds": [id] })),
+/// Deletes the file the Arr holds for the owner's media, if it holds one.
+async fn delete(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
+    let kind = match &owner.media {
+        Media::Episodes { .. } => "episodefile",
+        Media::Movie(_) => "moviefile",
+        Media::Album { .. } => "trackfile",
+        Media::Book { .. } => "bookfile",
     };
     if let Some(file) = &owner.current {
-        send(call(Method::DELETE, format!("{kind}/{}", file.id))).await?;
+        send(s.call(Method::DELETE, &format!("{kind}/{}", file.id))).await?;
     }
-    send(call(Method::POST, "command".to_owned()).json(&search)).await?;
+    Ok(())
+}
+
+/// Makes the Arr search the owner's media.
+async fn search(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
+    let search = match &owner.media {
+        Media::Episodes { ids, .. } => json!({ "name": "EpisodeSearch", "episodeIds": ids }),
+        Media::Movie(id) => json!({ "name": "MoviesSearch", "movieIds": [id] }),
+        // Lidarr searches whole albums; one bad track gets the album searched.
+        Media::Album { id, .. } => json!({ "name": "AlbumSearch", "albumIds": [id] }),
+        Media::Book { id, .. } => json!({ "name": "BookSearch", "bookIds": [id] }),
+    };
+    send(s.call(Method::POST, "command").json(&search)).await?;
     Ok(())
 }
 
@@ -833,37 +888,57 @@ async fn queued(s: &Session<'_>, job: Option<&str>, owner: &Owner) -> Result<Vec
     Ok(downloads)
 }
 
-/// Waits while the Arr searches the owner's media after the blocklist; `true` once a
-/// replacement is queued, or was grabbed after `since` without a later download failure.
-/// A search still queued or running after `wait` is [`Error::Searching`], so the file is
-/// never deleted under it.
+/// Waits while the Arr searches the owner's media after the blocklist; `Some` once a
+/// replacement is queued, or was grabbed after `since` without a later download failure,
+/// with its download when only one qualifies. A search still queued or running after
+/// `wait` is [`Error::Searching`], so the file is never deleted under it.
 async fn own_search(
     s: &Session<'_>,
     job: &str,
     owner: &Owner,
     since: i64,
     wait: Duration,
-) -> Result<bool, Error> {
+) -> Result<Option<Grabbed>, Error> {
     let deadline = tokio::time::Instant::now() + wait;
     loop {
         let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
         if !commands.iter().any(|c| searching(&owner.media, c)) {
             // History precedes queue refresh, but a later failure invalidates its grab.
+            let mut grabbed = Vec::new();
             for grab in newest_grabs(s, owner).await? {
                 if grab.id > since && !failed(s, &grab).await? {
-                    return Ok(true);
+                    // `failed` read the download id, so it is set.
+                    let download = grab.download_id.as_deref().unwrap_or_default().trim();
+                    if !grabbed
+                        .iter()
+                        .any(|d: &String| d.eq_ignore_ascii_case(download))
+                    {
+                        grabbed.push(download.to_owned());
+                    }
                 }
             }
-            return replacing(s, Some(job), owner).await;
+            if !grabbed.is_empty() {
+                return Ok(Some(only(grabbed)));
+            }
+            let queued = queued(s, Some(job), owner).await?;
+            return Ok((!queued.is_empty()).then(|| only(queued)));
         }
-        if replacing(s, Some(job), owner).await? {
-            return Ok(true);
+        let queued = queued(s, Some(job), owner).await?;
+        if !queued.is_empty() {
+            return Ok(Some(only(queued)));
         }
         let now = tokio::time::Instant::now();
         if now >= deadline {
             return Err(Error::Searching);
         }
         tokio::time::sleep(SEARCH_POLL.min(deadline - now)).await;
+    }
+}
+
+/// A replacement from `downloads`, named when it is the only one.
+fn only(mut downloads: Vec<String>) -> Grabbed {
+    Grabbed {
+        download: (downloads.len() == 1).then(|| downloads.remove(0)),
     }
 }
 

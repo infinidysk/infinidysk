@@ -2806,10 +2806,10 @@ impl Db {
     /// one did: nothing is written, and the requested repair runs next.
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
-    /// automatic repair uses it, and its unfinished attempts are closed, so none is
-    /// continued without room; the media they charged stays counted in the window. A
-    /// [`Finish::verdict`] is kept as the file's first conclusive result if the file is
-    /// recent and none is kept yet. Everything commits together, so a failed write leaves
+    /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
+    /// closed, so none is continued without room; the media they charged stays counted in
+    /// the window. A [`Finish::verdict`] is kept as the file's first conclusive result if
+    /// none is kept yet. Everything commits together, so a failed write leaves
     /// the file as it was.
     pub async fn finish_health(
         &self,
@@ -2845,6 +2845,8 @@ impl Db {
                       WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
         let attempts = "UPDATE replacement_attempts SET requested_at = $2 \
                         WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
+        let fallbacks = "UPDATE replacement_attempts SET fallback_pending = NULL \
+                         WHERE item_id = $1 AND fallback_pending IS NOT NULL";
         let superseded = "UPDATE replacement_attempts \
                           SET requested_at = COALESCE(eligible_from, created_at) \
                           WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
@@ -2892,7 +2894,11 @@ impl Db {
                 .execute(&mut *tx)
                 .await?;
             if let Some((attempt, now)) = requested {
-                sqlx::query("UPDATE replacement_attempts SET requested_at = $2 WHERE id = $1")
+                // Its search reached the Arr, so a fallback it started is no longer pending.
+                sqlx::query(
+                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+                     WHERE id = $1",
+                )
                     .bind(attempt)
                     .bind(now)
                     .execute(&mut *tx)
@@ -2906,6 +2912,7 @@ impl Db {
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                sqlx::query(fallbacks).bind(id.0).execute(&mut *tx).await?;
             }
             if let Some(check) = finish.as_ref().and_then(|f| f.check) {
                 bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
@@ -2917,7 +2924,6 @@ impl Db {
                     .bind(id.0)
                     .bind(verdict as i16)
                     .bind(now)
-                    .bind(now.saturating_sub(replacements::REPLACEMENT_WINDOW_MS))
                     .execute(&mut *tx)
                     .await?;
             }
@@ -2935,12 +2941,20 @@ impl Db {
     }
 
     /// Moves `id`'s next health work to `next_check` and drops its recheck request,
-    /// leaving its state alone.
-    pub async fn postpone_health(&self, id: ItemId, next_check: i64) -> Result<(), Error> {
-        let sql = "UPDATE items SET next_health_check = $2, recheck_requested = 0 WHERE id = $1";
+    /// leaving its state alone, unless the user asked for a repair since the step read
+    /// `repair_request` ([`HealthStatus::repair_request`]): that repair stays due.
+    pub async fn postpone_health(
+        &self,
+        id: ItemId,
+        next_check: i64,
+        repair_request: i64,
+    ) -> Result<(), Error> {
+        let sql = "UPDATE items SET next_health_check = $2, recheck_requested = 0 \
+                   WHERE id = $1 AND repair_request = $3";
         on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(next_check)
+            .bind(repair_request)
             .execute(pool)
             .await?
             .rows_affected());

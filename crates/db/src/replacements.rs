@@ -77,75 +77,72 @@ const CHARGE: &str = "INSERT INTO replacement_media (attempt_id, media_id, charg
                       WHERE replacement_media.charged_at IS NULL";
 
 /// Keeps `$2` as the first conclusive health check result of item `$1`, checked at `$3`,
-/// if it was created after `$4` and none is kept yet.
+/// if none is kept yet. The file's age does not matter: a link made later reports the
+/// first check, whenever it ran.
 pub(crate) const KEEP_RESULT: &str = "INSERT INTO replacement_results (item_id, result, checked_at) \
-                                      SELECT id, $2, $3 FROM items WHERE id = $1 AND created_at > $4 \
+                                      SELECT id, $2, $3 FROM items WHERE id = $1 \
                                       ON CONFLICT (item_id) DO NOTHING";
 
-/// Pairs of an attempt and a recorded import that replaces it ([`Db::link_replacement`]),
-/// per media the attempt covers, with whether that import covers it too: attempt `$1` (or
-/// any), import of `$2` (or any).
-const IMPORTED: &str = "SELECT a.id, a.item_id, a.path, i.successor, \
-                        EXISTS (SELECT 1 FROM replacement_imports j \
-                        WHERE j.successor = i.successor AND j.instance_id = a.instance_id \
-                        AND j.kind = a.kind AND j.media_id = m.media_id) \
-                        FROM replacement_attempts a \
-                        JOIN replacement_media m ON m.attempt_id = a.id \
-                        JOIN (SELECT DISTINCT successor, instance_id, kind, download, imported_at \
-                        FROM replacement_imports) i \
-                        ON i.instance_id = a.instance_id AND i.kind = a.kind \
-                        WHERE a.successor IS NULL AND a.item_id <> i.successor \
-                        AND COALESCE(a.eligible_from, a.created_at) > i.imported_at - $3 \
-                        AND (a.awaited = i.download OR (a.awaited IS NULL \
-                        AND COALESCE(a.eligible_from, a.created_at) <= i.imported_at)) \
-                        AND ($1 IS NULL OR a.id = $1) AND ($2 IS NULL OR i.successor = $2) \
-                        ORDER BY i.imported_at, i.successor, a.id";
+/// Pairs of an attempt and a recorded import of a file that replaces it
+/// ([`Db::link_replacement`]), earliest import first. The join starts from the media the
+/// two share, so attempts for other media are never read; the import must then cover
+/// every piece of media the attempt covers. `$1` is the window; `$2` is what `$filter`
+/// names.
+macro_rules! imported {
+    ($filter:literal) => {
+        concat!(
+            "SELECT DISTINCT a.id, a.item_id, a.path, i.successor, i.imported_at \
+             FROM replacement_imports i \
+             JOIN replacement_media m ON m.media_id = i.media_id \
+             JOIN replacement_attempts a ON a.id = m.attempt_id \
+             AND a.instance_id = i.instance_id AND a.kind = i.kind \
+             WHERE ",
+            $filter,
+            " AND a.successor IS NULL AND a.item_id <> i.successor \
+             AND COALESCE(a.eligible_from, a.created_at) > i.imported_at - $1 \
+             AND (a.awaited = i.download OR (a.awaited IS NULL \
+             AND COALESCE(a.eligible_from, a.created_at) < i.imported_at)) \
+             AND NOT EXISTS (SELECT 1 FROM replacement_media n WHERE n.attempt_id = a.id \
+             AND NOT EXISTS (SELECT 1 FROM replacement_imports j \
+             WHERE j.successor = i.successor AND j.instance_id = a.instance_id \
+             AND j.kind = a.kind AND j.media_id = n.media_id)) \
+             ORDER BY i.imported_at, i.successor, a.id"
+        )
+    };
+}
 
-/// Links, on transaction `$tx`, attempt `$attempt` (or every attempt) to the recorded
-/// import of successor `$successor` (or of any file) that replaces it, as
+/// [`imported!`] for attempt `$2`.
+const IMPORTED_FOR: &str = imported!("a.id = $2");
+/// [`imported!`] for the import of successor `$2`.
+const IMPORTED_OF: &str = imported!("i.successor = $2");
+
+/// Links, on transaction `$tx`, the attempts query `$sql` ([`IMPORTED_FOR`] or
+/// [`IMPORTED_OF`]) finds for `$key` to the recorded import that replaces them, as
 /// [`Db::link_replacement`] describes; evaluates to the files it linked. The earliest
 /// import wins when several qualify.
 macro_rules! link_imports {
-    ($tx:expr, $attempt:expr, $successor:expr) => {{
-        let rows: Vec<(Uuid, Uuid, String, Uuid, bool)> = sqlx::query_as(IMPORTED)
-            .bind($attempt)
-            .bind($successor)
+    ($tx:expr, $sql:expr, $key:expr) => {{
+        let rows: Vec<(Uuid, Uuid, String, Uuid, i64)> = sqlx::query_as($sql)
             .bind(REPLACEMENT_WINDOW_MS)
+            .bind($key)
             .fetch_all(&mut *$tx)
             .await?;
-        // In query order, with whether the import covers all of the attempt's media.
-        let mut pairs: Vec<((Uuid, Uuid), Replaced, bool)> = Vec::new();
-        for (attempt, item, path, successor, covers) in rows {
-            match pairs
-                .iter_mut()
-                .find(|(key, ..)| *key == (attempt, successor))
-            {
-                Some((_, _, covered)) => *covered &= covers,
-                None => {
-                    let replaced = Replaced {
-                        attempt,
-                        item: ItemId(item),
-                        path,
-                    };
-                    pairs.push(((attempt, successor), replaced, covers));
-                }
-            }
-        }
         let mut linked = Vec::new();
-        for ((attempt, successor), replaced, covered) in pairs {
-            if covered
-                && sqlx::query(
-                    "UPDATE replacement_attempts SET successor = $2 \
-                     WHERE id = $1 AND successor IS NULL",
-                )
-                .bind(attempt)
-                .bind(successor)
-                .execute(&mut *$tx)
-                .await?
-                .rows_affected()
-                    == 1
-            {
-                linked.push(replaced);
+        for (attempt, item, path, successor, _) in rows {
+            let set = sqlx::query(
+                "UPDATE replacement_attempts SET successor = $2 \
+                 WHERE id = $1 AND successor IS NULL",
+            )
+            .bind(attempt)
+            .bind(successor)
+            .execute(&mut *$tx)
+            .await?;
+            if set.rows_affected() == 1 {
+                linked.push(Replaced {
+                    attempt,
+                    item: ItemId(item),
+                    path,
+                });
             }
         }
         linked
@@ -426,7 +423,7 @@ impl Db {
                 .await?;
             }
             // Its successor's import may have been recorded first.
-            link_imports!(tx, Some(attempt), None::<Uuid>);
+            link_imports!(tx, IMPORTED_FOR, attempt);
             tx.commit().await?;
             attempt
         });
@@ -468,12 +465,15 @@ impl Db {
             .await?))
     }
 
-    /// Starts the fallback search of `attempt` at `now`, after both limits admitted it and
-    /// before its first call: the download it awaited failed, so it awaits none, and its
-    /// successor is a file created from `now` on. Stored before the call, so an import
-    /// webhook that arrives while the call is still in flight links it.
+    /// Starts the fallback delete and search of `attempt` at `now`, after both limits
+    /// admitted it and before its first call: the download it awaited failed, so it awaits
+    /// none, and its successor is a file created after `now`. Stored before the call, so
+    /// an import webhook that arrives while the call is still in flight links it. The
+    /// fallback stays pending ([`Self::pending_fallback`]) until
+    /// [`Db::set_health_replaced`] records that its search reached the Arr.
     pub async fn start_fallback(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
-        let sql = "UPDATE replacement_attempts SET awaited = NULL, eligible_from = $2 \
+        let sql = "UPDATE replacement_attempts \
+                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2 \
                    WHERE id = $1";
         let _serial = self.replacements.lock().await;
         on!(self, pool => sqlx::query(sql)
@@ -482,6 +482,43 @@ impl Db {
             .execute(pool)
             .await?
             .rows_affected());
+        Ok(())
+    }
+
+    /// The attempt through Arr `instance` whose fallback for `item` started
+    /// ([`Self::start_fallback`]) and is not known to have searched: its delete may have
+    /// happened, so the next repair finishes it on this attempt.
+    pub async fn pending_fallback(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+    ) -> Result<Option<Uuid>, Error> {
+        let sql = "SELECT id FROM replacement_attempts \
+                   WHERE item_id = $1 AND instance_id = $2 AND fallback_pending IS NOT NULL \
+                   ORDER BY fallback_pending DESC LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(item.0)
+            .bind(instance)
+            .fetch_optional(pool)
+            .await?))
+    }
+
+    /// Records that `attempt` awaits `download`, the replacement the Arr grabbed after its
+    /// request: only a file from it replaces the attempt's file. Links a file whose import
+    /// was recorded before, as [`Self::resume_replacement`] does.
+    pub async fn await_download(&self, attempt: Uuid, download: &str) -> Result<(), Error> {
+        let download = download.to_ascii_lowercase();
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            sqlx::query("UPDATE replacement_attempts SET awaited = $2 WHERE id = $1")
+                .bind(attempt)
+                .bind(&download)
+                .execute(&mut *tx)
+                .await?;
+            link_imports!(tx, IMPORTED_FOR, attempt);
+            tx.commit().await?;
+        });
         Ok(())
     }
 
@@ -538,7 +575,7 @@ impl Db {
                     .await?;
                 }
                 // Its successor's import may have been recorded first.
-                link_imports!(tx, Some(attempt), None::<Uuid>);
+                link_imports!(tx, IMPORTED_FOR, attempt);
             }
             tx.commit().await?;
             attempt
@@ -655,8 +692,8 @@ impl Db {
     /// in part is left unlinked: one file of several cannot vouch for the rest.
     ///
     /// `imported_at` is when `successor` was created (Unix ms). Only attempts whose latest
-    /// request started in the window before it count: the attempt's start, or its fallback
-    /// search's ([`Self::start_fallback`]). An attempt whose request started later cannot
+    /// request started in the window before it, and strictly before it, count: the
+    /// attempt's start, or its fallback search's ([`Self::start_fallback`]). An attempt whose request started later cannot
     /// have brought it, even when its import is delivered again long after. An attempt that
     /// awaits a known download is linked only by a file from that download (`download` is
     /// the one `successor` came from), and then even if the file arrived first: the Arr
@@ -696,7 +733,7 @@ impl Db {
                     .execute(&mut *tx)
                     .await?;
             }
-            let linked = link_imports!(tx, None::<Uuid>, Some(successor.0));
+            let linked = link_imports!(tx, IMPORTED_OF, successor.0);
             tx.commit().await?;
             linked
         });
@@ -713,15 +750,15 @@ impl Db {
 
     /// Adds the outcome of `successor`'s health check to the history of each file it
     /// replaced that has no reported outcome yet, as a `replaced` row with `message` of
-    /// the outcome. Claiming an outcome and writing its row commit together, so a retry
-    /// or a concurrent report writes each row once. A file gets one row per successor,
-    /// even when several of its attempts are linked to it, or one is linked after another
-    /// was reported. Returns how many rows were written.
+    /// the outcome. A file gets one row per successor, even when several of its attempts
+    /// are linked to it, or one is linked after another was reported: each pair is claimed
+    /// once in `replacement_reports`, in the transaction that writes its row, so a retry
+    /// or a concurrent report writes it once. Returns how many rows were written.
     ///
-    /// The first result of a file created in the window is kept, for an import that
-    /// links it later; see [`Self::replacement_result`]. The outcome reported is that kept
-    /// first result, read in the same transaction, and `result` only when none is kept:
-    /// a later check never rewrites what the first one found.
+    /// The first conclusive result of a file is kept, for an import that links it later;
+    /// see [`Self::replacement_result`]. The outcome reported is that kept first result,
+    /// read in the same transaction, and `result` only when none is kept: a later check
+    /// never rewrites what the first one found.
     pub async fn report_replacement(
         &self,
         successor: ItemId,
@@ -733,18 +770,17 @@ impl Db {
                        WHERE successor = $1 AND reported_at IS NULL ORDER BY created_at";
         let claim = "UPDATE replacement_attempts SET reported_at = $2 \
                      WHERE id = $1 AND reported_at IS NULL";
+        let pair = "INSERT INTO replacement_reports (item_id, successor, reported_at) \
+                    VALUES ($1, $2, $3) ON CONFLICT (item_id, successor) DO NOTHING";
         let history = "INSERT INTO health_checks \
                        (id, created_at, item_id, path, result, repair, message, path_folded) \
                        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
-        let told = "SELECT DISTINCT item_id FROM replacement_attempts \
-                    WHERE successor = $1 AND reported_at IS NOT NULL";
         let written = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             sqlx::query(KEEP_RESULT)
                 .bind(successor.0)
                 .bind(result as i16)
                 .bind(now)
-                .bind(now.saturating_sub(REPLACEMENT_WINDOW_MS))
                 .execute(&mut *tx)
                 .await?;
             let first: Option<i16> = sqlx::query_scalar(
@@ -760,12 +796,6 @@ impl Db {
                 .fetch_all(&mut *tx)
                 .await?;
             let mut written = 0;
-            let mut told: BTreeSet<Uuid> = sqlx::query_scalar(told)
-                .bind(successor.0)
-                .fetch_all(&mut *tx)
-                .await?
-                .into_iter()
-                .collect();
             for (attempt, item, path) in rows {
                 let claimed = sqlx::query(claim)
                     .bind(attempt)
@@ -773,7 +803,18 @@ impl Db {
                     .execute(&mut *tx)
                     .await?
                     .rows_affected();
-                if claimed == 1 && told.insert(item) {
+                if claimed == 0 {
+                    continue;
+                }
+                // Waits for a concurrent report of the same pair, then conflicts with it.
+                let first_of_pair = sqlx::query(pair)
+                    .bind(item)
+                    .bind(successor.0)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?
+                    .rows_affected();
+                if first_of_pair == 1 {
                     sqlx::query(history)
                         .bind(Uuid::now_v7())
                         .bind(now)
@@ -805,7 +846,7 @@ impl Db {
     }
 
     /// The first conclusive health check result of `item`, kept by
-    /// [`Self::report_replacement`] while it is recent.
+    /// [`Self::report_replacement`] and [`Db::finish_health`].
     pub async fn replacement_result(&self, item: ItemId) -> Result<Option<HealthResult>, Error> {
         let sql = "SELECT result FROM replacement_results WHERE item_id = $1";
         let result: Option<i16> =
@@ -814,7 +855,8 @@ impl Db {
     }
 
     /// Forgets attempts started before `before` whose latest request also started before
-    /// it and that charged nothing since, and results checked and imports made before it.
+    /// it and that charged nothing since, results checked and imports made before it, and
+    /// reports made before it whose attempts are gone.
     pub async fn prune_replacements(&self, before: i64) -> Result<(), Error> {
         let attempts = "DELETE FROM replacement_attempts \
                         WHERE COALESCE(eligible_from, created_at) < $1 \
@@ -822,10 +864,15 @@ impl Db {
                         WHERE m.attempt_id = replacement_attempts.id AND m.charged_at >= $1)";
         let results = "DELETE FROM replacement_results WHERE checked_at < $1";
         let imports = "DELETE FROM replacement_imports WHERE imported_at < $1";
+        let reports = "DELETE FROM replacement_reports WHERE reported_at < $1 \
+                       AND NOT EXISTS (SELECT 1 FROM replacement_attempts a \
+                       WHERE a.item_id = replacement_reports.item_id \
+                       AND a.successor = replacement_reports.successor)";
         on!(self, pool => {
             sqlx::query(attempts).bind(before).execute(pool).await?;
             sqlx::query(results).bind(before).execute(pool).await?;
             sqlx::query(imports).bind(before).execute(pool).await?;
+            sqlx::query(reports).bind(before).execute(pool).await?;
         });
         Ok(())
     }
