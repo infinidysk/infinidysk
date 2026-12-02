@@ -149,12 +149,12 @@ where
 
     stream.write_all(&request).await?;
     *stage = Stage::Tunnel;
-    let mut head = [0; 4];
-    stream.read_exact(&mut head).await?;
-    if head[0] != VERSION {
+    let mut reply = [0; 2];
+    stream.read_exact(&mut reply).await?;
+    if reply[0] != VERSION {
         return Err(fault("sent a malformed reply"));
     }
-    match head[1] {
+    match reply[1] {
         0 => {}
         // The provider did not answer the proxy: that provider's fault.
         code @ (HOST_UNREACHABLE | REFUSED | TTL_EXPIRED) => {
@@ -168,9 +168,14 @@ where
             ));
         }
     }
+    // The proxy said the provider accepted: a stall in the rest of its reply is the
+    // proxy's, not the provider's.
     *stage = Stage::Proxy;
-    // The address the proxy bound for the tunnel: read past it, never used.
-    let len = match head[3] {
+    // The reserved byte, then the address the proxy bound for the tunnel: read past
+    // them, never used.
+    let mut rest = [0; 2];
+    stream.read_exact(&mut rest).await?;
+    let len = match rest[1] {
         IPV4 => 4,
         IPV6 => 16,
         DOMAIN => usize::from(stream.read_u8().await?),
@@ -261,17 +266,25 @@ mod tests {
     #[tokio::test]
     async fn incomplete_success_reply_is_still_the_proxys_responsibility() {
         let proxy = Proxy::new("proxy.invalid", 1080, None).unwrap();
-        let (mut client, mut server) = tokio::io::duplex(128);
-        // Select anonymous login and send only the success header, without its address.
-        server.write_all(&[5, 0, 5, 0, 0, IPV4]).await.unwrap();
-        let mut stage = Stage::Proxy;
-        {
-            let handshake = connect(&mut client, &proxy, "news.invalid", 119, &mut stage);
-            tokio::pin!(handshake);
-            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
-            assert!(handshake.poll(&mut cx).is_pending());
+        // Select anonymous login, then stop after the success code, after the address
+        // type, or partway through the bound address.
+        for sent in [
+            &[5, 0, 5, 0][..],
+            &[5, 0, 5, 0, 0][..],
+            &[5, 0, 5, 0, 0, IPV4][..],
+            &[5, 0, 5, 0, 0, IPV4, 127, 0][..],
+        ] {
+            let (mut client, mut server) = tokio::io::duplex(128);
+            server.write_all(sent).await.unwrap();
+            let mut stage = Stage::Resolve;
+            {
+                let handshake = connect(&mut client, &proxy, "news.invalid", 119, &mut stage);
+                tokio::pin!(handshake);
+                let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+                assert!(handshake.poll(&mut cx).is_pending(), "{sent:?}");
+            }
+            assert_eq!(stage, Stage::Proxy, "{sent:?}");
         }
-        assert_eq!(stage, Stage::Proxy);
     }
 
     #[test]

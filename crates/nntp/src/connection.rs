@@ -179,7 +179,7 @@ pub(crate) enum Stage {
     /// Looking up the first hop: the provider, or the SOCKS5 proxy on that route.
     Resolve,
     Tcp,
-    /// SOCKS5 greeting and login.
+    /// SOCKS5 greeting and login, and the rest of a CONNECT reply that said success.
     Proxy,
     /// Waiting for the SOCKS5 proxy to connect to the provider.
     Tunnel,
