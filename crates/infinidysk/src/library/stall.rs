@@ -1028,6 +1028,54 @@ async fn key_retirement_waits_for_an_excluded_folder() {
     assert!(keys[0].rewritten_ms.is_some());
 }
 
+/// Replaced keys revoked while a finished run waits behind a write pause to start their
+/// grace period stay revoked: the run does not save the list it read before the wait.
+/// Revoking does not wait for the pause.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keys_revoked_while_a_run_waits_to_retire_them_stay_revoked() {
+    let f = Fixture::new().await;
+    let replaced = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &replaced).await;
+    f.library.publish_keys(&replaced);
+    let paused = f.db.pause_writes().await;
+    let finishing = tokio::spawn({
+        let library = Arc::clone(&f.library);
+        async move { library.rewritten(&replaced).await }
+    });
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !finishing.is_finished(),
+        "the run waits for the write permit"
+    );
+
+    tokio::time::timeout(LIMIT, f.library.revoke_keys())
+        .await
+        .expect("revoking waited behind the write pause");
+    drop(paused);
+    tokio::time::timeout(LIMIT, finishing)
+        .await
+        .expect("the run did not finish")
+        .unwrap();
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    assert!(keys.is_empty(), "the revoked key is not saved again");
+    let accepted = f
+        .library
+        .parts
+        .dav
+        .access
+        .read()
+        .unwrap()
+        .previous_strm
+        .len();
+    assert_eq!(accepted, 0, "the revoked key is not accepted");
+}
+
 /// A run that read a STRM signed with a replaced key but could not convert it (a folder
 /// it cannot write to) leaves the key's retirement unstarted: the STRM still uses it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

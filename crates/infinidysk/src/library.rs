@@ -536,6 +536,10 @@ pub struct Library {
     /// cancel the pass in flight, so a finishing pass that finds its pass not cancelled
     /// under it clears only the run it ran.
     saving: tokio::sync::Mutex<()>,
+    /// Held while the replaced keys are read, changed and saved, so one change does not
+    /// save over another: keys revoked meanwhile stay revoked. Taken after a write
+    /// permit, never before one, so revoking does not wait behind a write pause.
+    keys: tokio::sync::Mutex<()>,
 }
 
 impl Library {
@@ -551,6 +555,7 @@ impl Library {
             gates: Gates::new(gate::STALL),
             wrote: Arc::default(),
             saving: tokio::sync::Mutex::new(()),
+            keys: tokio::sync::Mutex::new(()),
         };
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
@@ -627,6 +632,38 @@ impl Library {
                 (k.key.clone(), uses)
             })
             .collect();
+    }
+
+    /// Starts the grace period of the replaced keys a run rewrote the library away from:
+    /// those of `seen`, the keys it read when it finished, that are still saved.
+    async fn rewritten(&self, seen: &[PreviousKey]) {
+        // The write permit first: revoking saves without one.
+        let _writing = self.parts.db.write_permit().await;
+        let _saving = self.keys.lock().await;
+        // Read again: the permit may have waited behind a write pause. A key revoked or
+        // retired since stays gone, and one replaced since was not rewritten by this run.
+        let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+        let now = now_ms();
+        let mut changed = false;
+        for k in keys.iter_mut().filter(|k| k.rewritten_ms.is_none()) {
+            if seen
+                .iter()
+                .any(|s| s.key == k.key && s.added_ms == k.added_ms)
+            {
+                k.rewritten_ms = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.store(KEYS_KEY, &keys).await;
+        }
+    }
+
+    /// Stops accepting every replaced key, now and after a restart.
+    async fn revoke_keys(&self) {
+        let _saving = self.keys.lock().await;
+        self.store(KEYS_KEY, &Vec::<PreviousKey>::new()).await;
+        self.publish_keys(&[]);
     }
 
     fn legacy_accepted(&self) -> bool {
@@ -762,6 +799,7 @@ impl Library {
     /// Saves replaced-key use and retires keys and C#'s earlier form when due.
     async fn tick(&self) {
         let now = now_ms();
+        let saving = self.keys.lock().await;
         let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let mut changed = false;
         {
@@ -795,6 +833,7 @@ impl Library {
             self.store(KEYS_KEY, &keys).await;
             self.publish_keys(&keys);
         }
+        drop(saving);
         if let Some(view) = self.legacy_view().await
             && view.retires_ms.is_some_and(|at| at <= now)
         {
@@ -894,6 +933,7 @@ impl Library {
         let now = now_ms();
         let (old, new) = (&before.imports.strm_key.0, &after.imports.strm_key.0);
         if old != new && !old.is_empty() {
+            let _saving = self.keys.lock().await;
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             keys.retain(|k| k.key != *new);
             keys.push(PreviousKey {
@@ -1179,7 +1219,7 @@ impl Library {
                 }
                 self.forget(RUN_KEY).await;
             }
-            let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+            let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             if let Some(reason) = unread_reason {
                 // A STRM that could not be read may still be signed with a replaced key,
                 // so their retirement waits for a run that reads every file.
@@ -1209,11 +1249,7 @@ impl Library {
                     );
                 }
             } else if keys.iter().any(|k| k.rewritten_ms.is_none()) {
-                let now = now_ms();
-                for k in &mut keys {
-                    k.rewritten_ms.get_or_insert(now);
-                }
-                self.writing(self.store(KEYS_KEY, &keys)).await;
+                self.rewritten(&keys).await;
             }
             let p = self.lock().progress.clone();
             info!(
@@ -3238,11 +3274,7 @@ pub async fn post_library_check(
 pub async fn post_library_revoke_keys(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin
-        .library
-        .store(KEYS_KEY, &Vec::<PreviousKey>::new())
-        .await;
-    admin.library.publish_keys(&[]);
+    admin.library.revoke_keys().await;
     info!("revoked every replaced STRM key");
     Ok(Json(admin.library.view().await?))
 }
