@@ -7,7 +7,7 @@ use axum::Json;
 use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob, media, name::fold};
 use infinidysk_db::{
     FileQuery, FileRow, FileSort, HealthState, HistoryEntry, Item, JobStatus, ProbeOutcome,
 };
@@ -298,7 +298,7 @@ async fn list_vfs(
     let Some(node) = node.filter(|n| n.kind() == Kind::Dir) else {
         return Err(Fail::NotFound);
     };
-    let search = q.search.as_deref().map(|s| s.trim().to_lowercase());
+    let search = q.search.as_deref().map(|s| fold(s.trim()));
     let mut nodes: Vec<Node> = admin
         .vfs
         .list(&node)
@@ -308,10 +308,10 @@ async fn list_vfs(
         .filter(|n| {
             search
                 .as_deref()
-                .is_none_or(|s| n.name().to_lowercase().contains(s))
+                .is_none_or(|s| fold(&n.name()).contains(s))
         })
         .collect();
-    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, n.name().to_lowercase()));
+    nodes.sort_by_key(|n| (n.kind() != Kind::Dir, fold(&n.name())));
     if q.order == Some(SortOrder::Desc) {
         nodes.reverse();
     }

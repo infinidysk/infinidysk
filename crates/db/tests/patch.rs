@@ -1293,7 +1293,16 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE repair_coverage;
+        let old_schema = "DROP INDEX items_parent_folded;
+            DROP INDEX items_unfolded;
+            DROP INDEX history_unfolded;
+            DROP INDEX health_checks_unfolded;
+            ALTER TABLE items DROP COLUMN name_folded;
+            ALTER TABLE items DROP COLUMN path_folded;
+            ALTER TABLE history DROP COLUMN job_name_folded;
+            ALTER TABLE history DROP COLUMN file_name_folded;
+            ALTER TABLE health_checks DROP COLUMN path_folded;
+            DROP TABLE repair_coverage;
             DROP TABLE repair_jobs;
             DROP TABLE legacy_repair_articles;
             DROP TABLE repair_patches;
@@ -1304,6 +1313,15 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
         assert_eq!(
             fixture.db.item(fixture.file.id).await.unwrap(),
             Some(fixture.file.clone())
+        );
+        let parent = fixture.file.parent.unwrap();
+        assert!(
+            fixture
+                .db
+                .has_child_named(parent, &fixture.file.name.to_uppercase())
+                .await
+                .unwrap(),
+            "the upgrade folds names written before it"
         );
         assert_eq!(fixture.db.blob(fixture.nzb).await.unwrap().unwrap(), b"nzb");
         assert_eq!(

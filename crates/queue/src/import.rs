@@ -18,7 +18,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher, Crypt};
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments,
-    media, repair::Omitted,
+    media, name::fold, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
 use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
@@ -2307,7 +2307,7 @@ async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> 
         let base = output.path.last().cloned().unwrap_or_default();
         let mut n = 1;
         // Case-insensitive, as Windows clients see the tree.
-        while !taken.insert(output.path.join("/").to_lowercase()) {
+        while !taken.insert(fold(&output.path.join("/"))) {
             tokio::task::consume_budget().await;
             n += 1;
             let renamed = match base.rsplit_once('.') {
