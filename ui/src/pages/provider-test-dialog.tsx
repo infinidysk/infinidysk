@@ -1,8 +1,10 @@
 import { useEffect, useRef } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Loader2 } from "lucide-react";
+import { Info, Loader2 } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { bytes } from "../format";
+import { useSettings } from "../settings";
+import { Alert, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
@@ -62,6 +64,9 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
   const job = ready ? null : (tests.data?.job ?? null);
   const running = job?.state === "running";
   const tune = ready ? target.id === null : job?.kind === "tune";
+  // Before the start, the saved route; then the one the job runs on.
+  const settings = useSettings();
+  const proxied = ready ? !!settings.data?.settings.network.provider_proxy.enabled : job?.route === "socks5";
 
   // Saved depths change the settings; refresh them once the job ends.
   const wasRunning = useRef(false);
@@ -88,6 +93,12 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
             The data counts against a provider's quota; a fast line can use several GB.
           </DialogDescription>
         </DialogHeader>
+        {proxied && (
+          <Alert>
+            <Info />
+            <AlertDescription>This test uses your SOCKS5 proxy. The proxy may affect the measured throughput.</AlertDescription>
+          </Alert>
+        )}
         {tests.isError && <Failure error={tests.error} />}
         {ready ? null : !job ? (
           <div className="text-muted-foreground flex items-center gap-2">
@@ -138,13 +149,13 @@ function RunView({ job, run }: { job: Job; run: Run }) {
       <p className="text-muted-foreground min-h-4 text-xs" aria-live="polite">
         {run.phase}
       </p>
-      {job.kind === "speed" ? <SpeedResult run={run} /> : <DepthChart run={run} />}
+      {job.kind === "speed" ? <SpeedResult run={run} route={job.route} /> : <DepthChart run={run} route={job.route} />}
       {run.error && <p className="text-destructive text-sm">{run.error}</p>}
     </li>
   );
 }
 
-function SpeedResult({ run }: { run: Run }) {
+function SpeedResult({ run, route }: { run: Run; route: Job["route"] }) {
   const s = run.sample;
   if (!s) return null;
   const left = Math.max(0, Math.ceil((s.duration_ms - s.elapsed_ms) / 1000));
@@ -152,7 +163,8 @@ function SpeedResult({ run }: { run: Run }) {
     <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1">
       <span className={cn("font-mono text-lg font-medium tabular-nums", s.warming && "text-muted-foreground")}>{mbps(s.mb_per_s)}</span>
       <span className="text-muted-foreground text-xs tabular-nums">
-        {bytes(s.bytes)} in {(s.elapsed_ms / 1000).toFixed(0)} s · {run.connections} connections · depth {s.depth}
+        {route === "socks5" ? "Via SOCKS5" : "Direct"} · {bytes(s.bytes)} in {(s.elapsed_ms / 1000).toFixed(0)} s ·{" "}
+        {run.connections} connections · depth {s.depth}
         {s.failed > 0 && ` · ${s.failed} failed`}
         {run.state === "running" && (s.warming ? " · warming up" : ` · ${left} s left`)}
       </span>
@@ -162,7 +174,7 @@ function SpeedResult({ run }: { run: Run }) {
 
 const DEPTHS = [1, 4, 8, 16];
 
-function DepthChart({ run }: { run: Run }) {
+function DepthChart({ run, route }: { run: Run; route: Job["route"] }) {
   const samples = new Map<number, Sample>(run.depths.map((s) => [s.depth, s]));
   const top = Math.max(1, ...run.depths.map((s) => s.mb_per_s));
   return (
@@ -192,7 +204,7 @@ function DepthChart({ run }: { run: Run }) {
             : `Best depth ${run.recommended_depth}; not saved.`}
         </p>
       )}
-      <p className="text-muted-foreground text-xs">{run.connections} connections while testing</p>
+      <p className="text-muted-foreground text-xs">{route === "socks5" ? "Via SOCKS5" : "Direct"} · {run.connections} connections while testing</p>
     </div>
   );
 }

@@ -339,3 +339,34 @@ async fn addurl_follows_redirects_and_records_failures() {
         );
     }
 }
+
+#[tokio::test]
+async fn a_bzip2_upload_is_queued_and_stored_like_a_plain_one() {
+    use std::io::Write as _;
+
+    let (app, db) = setup().await;
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    bz.write_all(NZB.as_bytes()).unwrap();
+    let multipart = [
+        &b"--b\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"job.nzb.BZ2\"\r\n\r\n"[..],
+        &bz.finish().unwrap(),
+        b"\r\n--b--\r\n",
+    ]
+    .concat();
+    let req = Request::post("/api?mode=addfile&cat=tv&apikey=key")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+        .body(Body::from(multipart))
+        .unwrap();
+    let (code, body) = send(&app, req).await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+
+    let (_, body) = send(&app, get("mode=queue&cat=tv&apikey=key")).await;
+    assert_eq!(body["queue"]["slots"][0]["filename"], "job");
+    let job = db.queue().await.unwrap().remove(0);
+    assert_eq!(job.file_name, "job.nzb");
+    let stored = db.blob(job.nzb_blob).await.unwrap().unwrap();
+    assert_eq!(
+        infinidysk_core::blob::decode_nzb(&stored).unwrap(),
+        NZB.as_bytes()
+    );
+}

@@ -11,6 +11,7 @@ mod missing;
 pub mod patch;
 mod pool;
 mod resolve;
+mod socks;
 mod stats;
 mod tls;
 mod usage;
@@ -24,9 +25,13 @@ use bytes::Bytes;
 pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
 pub use bandwidth::Bandwidth;
 pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
-pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
+pub use connection::{
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
+    TlsMode,
+};
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};
+pub use socks::Proxy;
 pub use stats::{LATENCY_BUCKETS, ProviderStats, Rescue, Workload, WorkloadStats};
 pub use usage::Usage;
 
@@ -72,6 +77,14 @@ pub enum Error {
     DamagedRepair(usize),
     #[error("tls setup failed")]
     Tls(#[from] rustls::Error),
+    /// The SOCKS5 proxy could not be used. A fault of the shared route, never of the
+    /// provider. The text completes "the SOCKS5 proxy …".
+    #[error("the SOCKS5 proxy {0}")]
+    Proxy(Box<str>),
+    /// The SOCKS5 proxy works, but the provider is unreachable, refused the connection or
+    /// timed out; the proxy's reply code (4, 5 or 6).
+    #[error("the SOCKS5 proxy could not reach the server: {}", socks::reply_text(*.0))]
+    Tunnel(u8),
     #[error("article body exceeds {} bytes", article::MAX_DECODED_LEN)]
     TooLarge,
     #[error("invalid yEnc article: {0}")]
@@ -160,6 +173,11 @@ impl Error {
                 format!("The server refused the connection: {code} {reply}")
             }
             Self::Tls(error) => format!("The TLS handshake failed: {error}"),
+            Self::Proxy(reason) => format!("The SOCKS5 proxy {reason}."),
+            Self::Tunnel(code) => format!(
+                "The SOCKS5 proxy could not reach the server: {}.",
+                socks::reply_text(*code)
+            ),
             Self::Io(error) => match error
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<rustls::Error>())

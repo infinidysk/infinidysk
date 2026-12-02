@@ -29,6 +29,7 @@ toml.workspace = true
 [dev-dependencies]
 infinidysk-testkit.workspace = true
 tokio = { workspace = true, features = ["macros", "rt"] }
+tracing-subscriber.workspace = true
 
 [lints]
 workspace = true

@@ -589,7 +589,7 @@ async fn deleted_completed_links_hide_without_changing_what_is_stored() {
 
     // Moving a link out: the app links the new path, then deletes the old one.
     let link = node("/completed-symlinks/tv/job/a.mkv").await.unwrap();
-    assert!(vfs.delete_link(&link));
+    assert!(vfs.delete_link(&link).await);
     assert_eq!(hidden().as_deref(), Some("/content/tv/job/a.mkv"));
     assert_eq!(hidden(), None);
     assert_eq!(node("/completed-symlinks/tv/job/a.mkv").await, None);
@@ -603,7 +603,7 @@ async fn deleted_completed_links_hide_without_changing_what_is_stored() {
 
     // Then the job folder; everything below it goes with it.
     let folder = node("/completed-symlinks/tv/job").await.unwrap();
-    assert!(vfs.delete_link(&folder));
+    assert!(vfs.delete_link(&folder).await);
     assert_eq!(hidden().as_deref(), Some("/content/tv/job"));
     assert_eq!(node("/completed-symlinks/tv/job").await, None);
     assert_eq!(node("/completed-symlinks/tv/job/b.mkv").await, None);
@@ -618,7 +618,7 @@ async fn deleted_completed_links_hide_without_changing_what_is_stored() {
         "/completed-symlinks",
         "/content/tv/other",
     ] {
-        assert!(!vfs.delete_link(&node(path).await.unwrap()), "{path}");
+        assert!(!vfs.delete_link(&node(path).await.unwrap()).await, "{path}");
     }
     assert_eq!(hidden(), None, "a refused delete hides nothing");
     assert!(node("/completed-symlinks/tv").await.is_some());
@@ -644,5 +644,84 @@ async fn deleted_completed_links_hide_without_changing_what_is_stored() {
             .await
             .unwrap(),
         None
+    );
+}
+
+/// The next deleted completed link or folder that hid or shows again.
+async fn next_link(listings: &mut tokio::sync::broadcast::Receiver<ListingChange>) -> String {
+    loop {
+        match tokio::time::timeout(Duration::from_secs(10), listings.recv()).await {
+            Ok(Ok(ListingChange::Link(path))) => return path,
+            Ok(Ok(_)) => {}
+            other => panic!("no link change: {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn deleted_completed_links_stay_hidden_until_their_history_goes() {
+    let path = std::env::temp_dir().join(format!("infinidysk-vfs-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+    let a = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+    let b = Item::child(&job, "b.mkv", ItemKind::NzbFile).unwrap();
+    let other = Item::child(&tv, "other", ItemKind::Directory).unwrap();
+    let c = Item::child(&other, "c.mkv", ItemKind::NzbFile).unwrap();
+    db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+    db.add_history(&completed(&job), &[job.clone(), a, b], &[])
+        .await
+        .unwrap();
+    let other_history = completed(&other);
+    db.add_history(&other_history, &[other, c], &[])
+        .await
+        .unwrap();
+    let vfs = Vfs::new(
+        db.clone(),
+        Arc::new(Client::new([])),
+        Budget::new(1),
+        0,
+        "/mnt",
+    );
+    let mut listings = db.subscribe_listings();
+    for (link, content) in [
+        ("/completed-symlinks/tv/job/a.mkv", "/content/tv/job/a.mkv"),
+        (
+            "/completed-symlinks/tv/other/c.mkv",
+            "/content/tv/other/c.mkv",
+        ),
+    ] {
+        let node = vfs.lookup(link).await.unwrap().unwrap();
+        assert!(vfs.delete_link(&node).await);
+        assert_eq!(next_link(&mut listings).await, content);
+    }
+
+    // One job's history row goes: only its link shows again. The same check found the
+    // other job still in history, so its link stays hidden however long its import takes.
+    db.delete_history(&[other_history.id]).await.unwrap();
+    assert_eq!(next_link(&mut listings).await, "/content/tv/other/c.mkv");
+    assert_eq!(
+        vfs.lookup("/completed-symlinks/tv/job/a.mkv")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(names(&vfs, "/completed-symlinks/tv/job").await, ["b.mkv"]);
+
+    // The job comes back as a new download into the same folder: its links show again.
+    let again = HistoryEntry {
+        id: JobId::new(),
+        ..completed(&job)
+    };
+    db.add_history(&again, &[], &[]).await.unwrap();
+    assert_eq!(next_link(&mut listings).await, "/content/tv/job/a.mkv");
+    assert!(
+        vfs.lookup("/completed-symlinks/tv/job/a.mkv")
+            .await
+            .unwrap()
+            .is_some()
     );
 }
