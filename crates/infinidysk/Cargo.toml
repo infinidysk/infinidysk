@@ -52,11 +52,12 @@ zip.workspace = true
 infinidysk-mount.workspace = true
 
 [dev-dependencies]
+bzip2.workspace = true
 infinidysk-par2.workspace = true
 http-body-util.workspace = true
 infinidysk-testkit.workspace = true
 sqlx.workspace = true
-tokio = { workspace = true, features = ["io-util", "macros", "rt"] }
+tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util"] }
 tower.workspace = true
 
 [lints]

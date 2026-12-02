@@ -1,8 +1,14 @@
 {{- define "infinidysk.name" -}}
-{{- if not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" .Release.Name) -}}
-{{- fail "release name must start with a lowercase letter and contain only lowercase letters, digits and hyphens, ending in a letter or digit" -}}
+{{- $name := .Release.Name -}}
+{{- $source := "release name" -}}
+{{- if .Values.fullnameOverride -}}
+{{- $name = .Values.fullnameOverride -}}
+{{- $source = "fullnameOverride" -}}
 {{- end -}}
-{{- .Release.Name -}}
+{{- if or (gt (len $name) 63) (not (regexMatch "^[a-z]([-a-z0-9]*[a-z0-9])?$" $name)) -}}
+{{- fail (printf "%s must be at most 63 characters, start with a lowercase letter and contain only lowercase letters, digits and hyphens, ending in a letter or digit" $source) -}}
+{{- end -}}
+{{- $name -}}
 {{- end -}}
 
 {{- define "infinidysk.selector" -}}

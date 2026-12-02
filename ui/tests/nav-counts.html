@@ -17,7 +17,9 @@
   const check = (condition, message) => {
     if (!condition) throw new Error(message);
   };
-  const issue = (title) => ({ title, messages: ["Needs a manual import"] });
+  const issue = (title) => ({ kind: "download", title, messages: ["Needs a manual import"] });
+  // Not a download, so not counted as one.
+  const partial = { kind: "partial_queue", read: 10000, total: 10001 };
   const queueLink = () => document.querySelector('a[href="/queue"]');
 
   try {
@@ -27,7 +29,7 @@
     client.setQueryData(["arr-status"], {
       instances: [
         { name: "first", queue_issues: [issue("one")] },
-        { name: "second", queue_issues: [issue("two"), issue("three")] },
+        { name: "second", queue_issues: [issue("two"), partial, issue("three")] },
       ],
       categories: [],
     });

@@ -8,7 +8,7 @@ use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::media::{self, Exceeded};
 use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segment, Segments, repair::Omitted};
-use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Workload};
+use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Expect, Workload};
 
 const MP4: &[&str] = &["mp4", "m4v", "mov"];
 /// Random sampled segments decoded besides the first.
@@ -44,11 +44,11 @@ impl Articles for Direct<'_> {
         Box::pin(self.client.stat(id, Workload::Health, None))
     }
 
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes> {
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             let body = self
                 .client
-                .body_with(id, Workload::Health, self.meter, None, begin)
+                .body_with(id, Workload::Health, self.meter, None, expect)
                 .await?;
             Ok(body.data)
         })
@@ -104,7 +104,7 @@ pub async fn run(
         segments
             .iter()
             .enumerate()
-            .filter_map(|(i, (s, _, _))| s.id.is_empty().then_some(i)),
+            .filter_map(|(i, (s, _, _, _))| s.id.is_empty().then_some(i)),
     );
     if n > 0 {
         bodies.insert(0);
@@ -180,31 +180,34 @@ pub fn mark(meta: &mut FileMeta, missing: &[usize], corrupt: &[usize]) -> bool {
     changed
 }
 
-/// A segment with its expected `=ypart` offset when sizes are trusted.
-pub(super) type Placed<'a> = (&'a Segment, Option<u64>, Option<&'a Par2Proof>);
+/// A segment, where its layout puts the article, whether its sizes are trusted, and its
+/// file's PAR2 entry.
+pub(super) type Placed<'a> = (&'a Segment, Option<Expect>, bool, Option<&'a Par2Proof>);
 
 /// Every segment in file order, with the recorded missing and corrupt flat indices.
 pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTreeSet<usize>) {
     let starts: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![(0, f.proof.as_ref())],
+        FileMeta::Nzb(f) => vec![(0, 0..f.segments.size(), f.proof.as_ref())],
         FileMeta::Multipart(f) => f
             .parts
             .iter()
-            .map(|p| (p.offset, p.proof.as_ref()))
+            .map(|p| (p.offset, p.data.start..p.data.end, p.proof.as_ref()))
             .collect(),
     };
     let (mut all, mut missing, mut corrupt) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
-    for (part, (start, proof)) in parts(meta).into_iter().zip(starts) {
+    for (part, (start, data, proof)) in parts(meta).into_iter().zip(starts) {
         let base = all.len();
         let flat = |i: &u32| base + usize::try_from(*i).unwrap_or(usize::MAX);
         missing.extend(part.missing.iter().map(flat));
         corrupt.extend(part.corrupt.iter().map(flat));
-        all.extend(part.items.iter().scan(start, |at, s| {
-            let begin = part.sizes_trusted.then_some(*at);
-            // Preserve invalid posted offsets for the strict read to reject.
-            *at = at.saturating_add(u64::from(s.size));
-            Some((s, begin, proof))
-        }));
+        // Invalid posted offsets are kept for the read to reject.
+        let expects = Expect::for_run(part, start, data);
+        all.extend(
+            part.items
+                .iter()
+                .zip(expects)
+                .map(|(s, expect)| (s, expect, part.sizes_trusted, proof)),
+        );
     }
     (all, missing, corrupt)
 }
@@ -245,9 +248,9 @@ async fn probe(
 ) -> (BTreeMap<usize, Probe>, Option<Vec<u8>>) {
     let mut runs = stream::iter(jobs)
         .map(|(i, body)| async move {
-            let (segment, begin, proof) = segments[i];
+            let (segment, expect, trusted, proof) = segments[i];
             if body || segment.id.is_empty() {
-                let (probe, data) = fetch(articles, segment, begin, proof).await;
+                let (probe, data) = fetch(articles, segment, expect, trusted, proof).await;
                 (i, probe, data.filter(|_| i == 0).map(|data| data.to_vec()))
             } else {
                 (i, stat(articles, segment).await, None)
@@ -270,21 +273,34 @@ pub(super) async fn stat(articles: &dyn Articles, segment: &Segment) -> Probe {
     }
 }
 
-/// BODY-reads `segment`; with `begin` (trusted sizes) it must be the part posted there,
-/// as playback requires.
+/// BODY-reads `segment` as playback does: a copy posted where `expect` says is preferred.
+/// With `trusted` sizes it is required, so a copy that fits nowhere is corrupt; without,
+/// the provider's copy is what playback serves, so it is what the check judges.
 pub(super) async fn fetch(
     articles: &dyn Articles,
     segment: &Segment,
-    begin: Option<u64>,
+    expect: Option<Expect>,
+    trusted: bool,
     proof: Option<&Par2Proof>,
 ) -> (Probe, Option<Bytes>) {
-    let probe = match articles.read(segment, begin, proof).await {
-        Ok(data) if begin.is_some() && data.len() != segment.size as usize => Probe::Corrupt,
+    // An untrusted layout's guess is only a preference. Playback plays a copy, or a local
+    // repair, that fits nowhere, so the check reads it again without the guess.
+    let read = match articles.read(segment, expect, proof).await {
+        Err(NntpError::Placement(_) | NntpError::Repair(_)) if !trusted => {
+            articles.read(segment, None, proof).await
+        }
+        read => read,
+    };
+    let probe = match read {
+        Ok(data) if trusted && data.len() != segment.size as usize => Probe::Corrupt,
         Ok(data) => return (Probe::Present, Some(data)),
         Err(NntpError::NotFound) => Probe::Missing,
-        Err(NntpError::CrcMismatch { .. } | NntpError::Yenc(_) | NntpError::TooLarge) => {
-            Probe::Corrupt
-        }
+        Err(
+            NntpError::CrcMismatch { .. }
+            | NntpError::Yenc(_)
+            | NntpError::TooLarge
+            | NntpError::Placement(_),
+        ) => Probe::Corrupt,
         Err(e) => Probe::Inconclusive(e),
     };
     (probe, None)
@@ -376,6 +392,86 @@ mod tests {
     use infinidysk_core::NzbFile;
 
     use super::*;
+
+    /// A provider whose only copy of every article is another post's.
+    struct Misplaced;
+
+    impl Articles for Misplaced {
+        fn stat<'a>(&'a self, _: &'a str) -> ArticleFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
+            Box::pin(async move {
+                match expect {
+                    Some(_) => Err(NntpError::Placement(Box::new(infinidysk_nntp::Placement {
+                        offset: 0,
+                        len: 900,
+                        decoded: None,
+                        file_size: 9000,
+                        part: Some(1),
+                        total: Some(9),
+                        provider: 0,
+                        providers: 1,
+                        agree: true,
+                    }))),
+                    None => Ok(Bytes::from_static(&[1; 900])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_that_fits_nowhere_is_corrupt_only_on_a_trusted_layout() {
+        let segment = Segment {
+            id: "a".into(),
+            size: 1000,
+            fallbacks: Vec::new(),
+        };
+        let expect = Some(Expect::exact(0, 1000));
+        let (probe, _) = fetch(&Misplaced, &segment, expect, true, None).await;
+        assert!(matches!(probe, Probe::Corrupt));
+        // Playback serves the provider's copy of an untrusted layout, so the check does.
+        let (probe, data) = fetch(&Misplaced, &segment, expect, false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap().len(), 900);
+    }
+
+    /// A local repair that is shorter than the layout's guess, and no provider copy.
+    struct ShortRepair;
+
+    impl Articles for ShortRepair {
+        fn stat<'a>(&'a self, _: &'a str) -> ArticleFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+
+        fn body<'a>(&'a self, _: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
+            Box::pin(async move {
+                match expect {
+                    Some(_) => Err(NntpError::Repair(
+                        "posted range differs from the requested article",
+                    )),
+                    None => Ok(Bytes::from_static(&[1; 900])),
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn a_repair_that_misses_an_untrusted_guess_is_still_checked() {
+        let segment = Segment {
+            id: "a".into(),
+            size: 1000,
+            fallbacks: Vec::new(),
+        };
+        let expect = Some(Expect::exact(0, 1000));
+        let (probe, _) = fetch(&ShortRepair, &segment, expect, true, None).await;
+        assert!(matches!(probe, Probe::Inconclusive(NntpError::Repair(_))));
+        // Playback reads an untrusted layout's repair without the guess, so the check does.
+        let (probe, data) = fetch(&ShortRepair, &segment, expect, false, None).await;
+        assert!(matches!(probe, Probe::Present));
+        assert_eq!(data.unwrap().len(), 900);
+    }
 
     fn file(n: usize) -> FileMeta {
         let items = (0..n)

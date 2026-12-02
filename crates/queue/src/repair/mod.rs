@@ -104,7 +104,8 @@ async fn read_parity(
                     infinidysk_nntp::Error::NotFound
                     | infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::CrcMismatch { .. },
+                    | infinidysk_nntp::Error::CrcMismatch { .. }
+                    | infinidysk_nntp::Error::Placement(_),
                 )) => {
                     reader.end_volume();
                     classified |= !head.is_empty();
@@ -912,7 +913,8 @@ async fn observe(
                 Err(Error::Source(
                     infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::CrcMismatch { .. }
-                    | infinidysk_nntp::Error::TooLarge,
+                    | infinidysk_nntp::Error::TooLarge
+                    | infinidysk_nntp::Error::Placement(_),
                 )) => {
                     slots.damage(i, Damage::Corrupt);
                     intact = false;
@@ -971,6 +973,7 @@ mod tests {
             matches!(key, RepairKey::Article(_)).then(|| {
                 Box::pin(async {
                     Ok(Some(Body {
+                        announced: 1,
                         data: bytes::Bytes::from_static(b"x"),
                         offset: 0,
                         file_size: 1,

@@ -91,6 +91,7 @@ pub struct Admin {
         get_key,
         get_catalog,
         provider_status::post_provider_check,
+        provider_status::post_proxy_check,
         provider_status::get_provider_status,
         provider_test::post_speed_test,
         provider_test::post_tune_pipeline,
@@ -229,6 +230,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/providers/check",
             post(provider_status::post_provider_check),
+        )
+        .route(
+            "/api/v1/providers/proxy-check",
+            post(provider_status::post_proxy_check),
         )
         .route(
             "/api/v1/providers/status",
@@ -990,7 +995,7 @@ async fn delete_queue_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
-    if admin.queue.db().remove_job(JobId(id)).await? {
+    if admin.queue.remove_job(JobId(id)).await? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(Fail::NotFound)

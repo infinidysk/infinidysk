@@ -180,9 +180,15 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
         Error::NotFound => return Outcome::NotFound,
         Error::Timeout => Reason::Timeout,
         Error::AuthRejected { .. } => Reason::Auth,
-        Error::Io(_) | Error::Closed | Error::Tls(_) => Reason::Network,
+        Error::Io(_) | Error::Closed | Error::Tls(_) | Error::Proxy(_) | Error::Tunnel(_) => {
+            Reason::Network
+        }
         Error::Protocol | Error::Status { .. } => Reason::Protocol,
-        Error::Yenc(_) | Error::CrcMismatch { .. } | Error::TooLarge => Reason::Corrupt,
+        // ponytail: a misplaced copy counts as corrupt; give it its own reason if the
+        // provider page needs to tell them apart.
+        Error::Yenc(_) | Error::CrcMismatch { .. } | Error::TooLarge | Error::Placement(_) => {
+            Reason::Corrupt
+        }
         Error::Unavailable
         | Error::InvalidArgument(_)
         | Error::Repair(_)

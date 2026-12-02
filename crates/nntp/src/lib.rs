@@ -11,6 +11,7 @@ mod missing;
 pub mod patch;
 mod pool;
 mod resolve;
+mod socks;
 mod stats;
 mod tls;
 mod usage;
@@ -21,12 +22,16 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 
-pub use article::{Body, MAX_DECODED_LEN};
+pub use article::{Body, Expect, MAX_DECODED_LEN, Placement};
 pub use bandwidth::Bandwidth;
 pub use client::{BodySink, Client, Lease, Provider, RepairKey, RepairLookup};
-pub use connection::{Connection, ConnectionStats, Endpoint, Phase, Progress, Timing, TlsMode};
+pub use connection::{
+    Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
+    TlsMode,
+};
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};
+pub use socks::Proxy;
 pub use stats::{LATENCY_BUCKETS, ProviderStats, Rescue, Workload, WorkloadStats};
 pub use usage::Usage;
 
@@ -72,12 +77,27 @@ pub enum Error {
     DamagedRepair(usize),
     #[error("tls setup failed")]
     Tls(#[from] rustls::Error),
+    /// The SOCKS5 proxy could not be used. A fault of the shared route, never of the
+    /// provider. The text completes "the SOCKS5 proxy …".
+    #[error("the SOCKS5 proxy {0}")]
+    Proxy(Box<str>),
+    /// The SOCKS5 proxy works, but the provider is unreachable, refused the connection or
+    /// timed out; the proxy's reply code (4, 5 or 6).
+    #[error("the SOCKS5 proxy could not reach the server: {}", socks::reply_text(*.0))]
+    Tunnel(u8),
     #[error("article body exceeds {} bytes", article::MAX_DECODED_LEN)]
     TooLarge,
     #[error("invalid yEnc article: {0}")]
     Yenc(&'static str),
     #[error("yEnc CRC mismatch (expected {expected:08x}, got {actual:08x})")]
     CrcMismatch { expected: u32, actual: u32 },
+    /// The provider's copy is posted somewhere other than the caller's layout expects.
+    #[error(
+        "article is posted at offset {} with {} bytes, not where the layout expects it",
+        .0.offset,
+        .0.decoded.unwrap_or(.0.len)
+    )]
+    Placement(Box<Placement>),
 }
 
 /// A boxed [`Articles`] request.
@@ -87,8 +107,8 @@ pub type ArticleFuture<'a, T> = Pin<Box<dyn Future<Output = Result<T, Error>> + 
 /// holds, so one check runs the same within an import and on its own.
 pub trait Articles: Send + Sync {
     fn stat<'a>(&'a self, id: &'a str) -> ArticleFuture<'a, ()>;
-    /// The decoded body; `begin` as in [`Client::body_with`].
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes>;
+    /// The decoded body; `expect` as in [`Client::body_with`].
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes>;
     /// Original NZB and generation captured with the metadata or NZB being read.
     fn repair_source(&self) -> Option<(infinidysk_core::BlobId, i64)> {
         None
@@ -106,17 +126,17 @@ pub trait Articles: Send + Sync {
     fn read<'a>(
         &'a self,
         segment: &'a infinidysk_core::Segment,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         proof: Option<&'a infinidysk_core::Par2Proof>,
     ) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             if !segment.id.is_empty() {
-                return self.body(&segment.id, begin).await;
+                return self.body(&segment.id, expect).await;
             }
             let key = infinidysk_core::repair::Omitted::for_segment(
                 self.repair_source(),
                 segment,
-                begin,
+                expect.map(|expect| expect.offset),
                 proof,
             )
             .map_err(|_| Error::Repair("invalid omitted article layout"))?
@@ -153,6 +173,11 @@ impl Error {
                 format!("The server refused the connection: {code} {reply}")
             }
             Self::Tls(error) => format!("The TLS handshake failed: {error}"),
+            Self::Proxy(reason) => format!("The SOCKS5 proxy {reason}."),
+            Self::Tunnel(code) => format!(
+                "The SOCKS5 proxy could not reach the server: {}.",
+                socks::reply_text(*code)
+            ),
             Self::Io(error) => match error
                 .get_ref()
                 .and_then(|inner| inner.downcast_ref::<rustls::Error>())
@@ -177,7 +202,18 @@ impl Error {
                     | Self::InvalidArgument(_)
                     | Self::Yenc(_)
                     | Self::CrcMismatch { .. }
+                    | Self::Placement(_)
             ),
         }
+    }
+
+    /// The provider answered with a copy that cannot be used, so another provider may
+    /// still hold a good one: corrupt, too large, or posted somewhere else.
+    #[must_use]
+    pub const fn is_bad_copy(&self) -> bool {
+        matches!(
+            self,
+            Self::Yenc(_) | Self::CrcMismatch { .. } | Self::TooLarge | Self::Placement(_)
+        )
     }
 }

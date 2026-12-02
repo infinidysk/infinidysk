@@ -472,7 +472,7 @@ impl Job {
 pub enum Level {
     /// What an import would publish from it, or why the import would stop.
     Report(Inspection),
-    /// An NZB file in place of a release, as posted (plain or gzip); an import follows it.
+    /// An NZB file in place of a release, as posted (plain, gzip or bzip2); an import follows it.
     Nzb(Vec<u8>),
 }
 

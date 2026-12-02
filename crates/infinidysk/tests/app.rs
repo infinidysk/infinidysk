@@ -205,24 +205,16 @@ async fn lists_1x_data_left_after_the_import() {
     let view: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(view["imported"], true);
     assert_eq!(view["present"], true);
-    assert!(view["in_use"].as_str().unwrap().contains("skipped"));
     assert!(view["scan"].is_null());
 
-    db.write_config(
-        &[
-            ("upgrade.download_ids", "true"),
-            ("upgrade.skipped_retried.5", "true"),
-        ],
-        &[],
-    )
-    .await
-    .unwrap();
+    db.write_config(&[("upgrade.handoff_jobs", "true")], &[])
+        .await
+        .unwrap();
     db.close().await;
     let scan = admin_request("POST", "/api/v1/upgrade/leftovers/scan", "");
     let (code, body) = send(addr, &scan).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
     let view: Value = serde_json::from_str(&body).unwrap();
-    assert!(view["in_use"].is_null());
     assert_eq!(view["scan"]["gone"], false);
     assert!(view["scan"]["bytes"].as_u64().unwrap() > 0);
 
@@ -1354,10 +1346,37 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     let job = Item::child(&emptied, "job", ItemKind::Directory).unwrap();
     let full = Item::child(&content, "kept", ItemKind::Directory).unwrap();
     let file = Item::child(&full, "e.mkv", ItemKind::NzbFile).unwrap();
-    db.insert(&[emptied.clone(), job, full.clone(), file], &[])
-        .await
-        .unwrap();
+    let release = Item::child(&full, "release", ItemKind::Directory).unwrap();
+    let inner = Item::child(&release, "e.mkv", ItemKind::NzbFile).unwrap();
+    db.insert(
+        &[
+            emptied.clone(),
+            job,
+            full.clone(),
+            file.clone(),
+            release.clone(),
+            inner.clone(),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
     db.close().await;
+    // A file below a category's folder offers that folder; one directly in a category, or a
+    // folder, offers none.
+    for (id, folder) in [
+        (inner.id, json!(release.id.0)),
+        (file.id, Value::Null),
+        (release.id, Value::Null),
+    ] {
+        let removal = admin_request("GET", &format!("/api/v1/files/{id}/removal"), "");
+        let (_, body) = send(addr, &removal).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["folder"],
+            folder,
+            "{id}"
+        );
+    }
     let refused = "HTTP/1.1 400 Bad Request";
     for (id, kept, removed) in [
         (content.id, json!("root"), refused),
@@ -1370,6 +1389,16 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
         assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["kept"], kept);
         let remove = admin_request("DELETE", &format!("/api/v1/files/{id}"), "");
         assert_eq!(status(addr, &remove).await, removed, "{id}");
+    }
+    // A removal that names the confirmed file count goes only while the folder still holds
+    // that many files.
+    for (files, removed) in [(2, "HTTP/1.1 409 Conflict"), (1, "HTTP/1.1 204 No Content")] {
+        let remove = admin_request(
+            "DELETE",
+            &format!("/api/v1/files/{}?files={files}", release.id),
+            "",
+        );
+        assert_eq!(status(addr, &remove).await, removed, "{files}");
     }
 
     // A signed link opens its one path without the download key.
@@ -1575,7 +1604,20 @@ async fn fake_arr(State(app): State<SocketAddr>, req: Request) -> Json<Value> {
                 .push(json!({ "name": "audiobookCategory", "value": "audiobooks" }));
             json!([books, sab(2, "audiobookCategory", "other", "otherkey")])
         }
-        "/sonarr/api/v3/queue" => json!({ "records": QUEUE.lock().unwrap().clone() }),
+        "/sonarr/api/v3/queue" => {
+            let query = req.uri().query().unwrap_or_default();
+            let param = |key: &str| -> usize {
+                let found = query.split('&').find_map(|p| p.strip_prefix(key));
+                found.unwrap().parse().unwrap()
+            };
+            let (page, size) = (param("page="), param("pageSize="));
+            let (total, records): (usize, Vec<Value>) = {
+                let queue = QUEUE.lock().unwrap();
+                let page = queue.iter().skip((page - 1) * size).take(size);
+                (queue.len(), page.cloned().collect())
+            };
+            json!({ "totalRecords": total, "records": records })
+        }
         "/chaptarr/api/v1/queue" => json!({ "records": [] }),
         removed if removed.starts_with("/sonarr/api/v3/queue/") => {
             assert_eq!(req.method(), axum::http::Method::DELETE);
@@ -2043,7 +2085,35 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         *REMOVED.lock().unwrap(),
         ["/sonarr/api/v3/queue/7?removeFromClient=true&blocklist=true&skipRedownload=false"]
     );
-    let issues = loop {
+    let issues = series_queue_issues(addr, deadline, |issues| *issues != json!([])).await;
+    assert_eq!(
+        issues,
+        json!([{ "kind": "download", "title": "release", "messages": ["Unknown Series"] }])
+    );
+
+    // A queue longer than one poll reads shows as read in part until a poll reads all of it.
+    let other = |id: i64| {
+        json!({
+            "id": id, "title": "other", "downloadId": format!("other {id}"),
+            "downloadClient": "sab 2", "status": "downloading",
+            "trackedDownloadState": "downloading", "statusMessages": [],
+        })
+    };
+    *QUEUE.lock().unwrap() = (100..10_101).map(other).collect();
+    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
+    series_queue_issues(addr, deadline, |issues| *issues == partial).await;
+    QUEUE.lock().unwrap().truncate(3);
+    series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
+}
+
+/// The `queue_issues` of the Arr named `series` once `done` accepts them.
+async fn series_queue_issues(
+    addr: SocketAddr,
+    deadline: std::time::Instant,
+    done: impl Fn(&Value) -> bool,
+) -> Value {
+    loop {
         let (_, body) = send(addr, &admin_request("GET", "/api/v1/arr/status", "")).await;
         let found: Value = serde_json::from_str(&body).unwrap();
         let series = found["instances"]
@@ -2053,16 +2123,16 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             .find(|i| i["name"] == "series")
             .unwrap()
             .clone();
-        if series["queue_issues"] != json!([]) {
+        if done(&series["queue_issues"]) {
             break series["queue_issues"].clone();
         }
-        assert!(std::time::Instant::now() < deadline, "no issues shown");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "queue issues stayed {}",
+            series["queue_issues"]
+        );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        issues,
-        json!([{ "title": "release", "messages": ["Unknown Series"] }])
-    );
+    }
 }
 
 /// Our webhook is on each Arr using us, and its deliveries track which items it owns.
@@ -2386,6 +2456,178 @@ async fn an_nzb_inspection_reports_files_stores_nothing_and_runs_one_at_a_time()
         let (_, body) = send(addr, &admin_request("GET", path, "")).await;
         assert_eq!(body, "[]", "{path}");
     }
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_saved_provider_proxy_carries_every_provider_connection() {
+    use infinidysk_testkit::{LoopbackServer, SocksProxy, post};
+
+    let articles = post("p", "Clip.mkv", &[7u8; 2000], 1000);
+    let nzb = format!(
+        "<?xml version=\"1.0\"?><nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">\
+         <groups><group>a.b</group></groups><segments>\
+         <segment bytes=\"1021\" number=\"1\">{}</segment>\
+         <segment bytes=\"1021\" number=\"2\">{}</segment></segments></file></nzb>",
+        articles[0].message_id, articles[1].message_id
+    );
+    let provider = LoopbackServer::start(articles).await.unwrap();
+    // Only the proxy knows this provider name.
+    let socks = SocksProxy::routing("news.invalid", 119, provider.addr())
+        .await
+        .unwrap();
+    let (addr, cancel, server, _) = start().await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
+    assert_eq!(settings["network"]["provider_proxy"]["enabled"], false);
+    settings["providers"] = json!([{ "hostname": "news.invalid", "port": 119, "tls": false }]);
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+
+    // A draft proxy is tried without saving it, up to the provider's greeting.
+    let draft = json!({ "enabled": false, "host": "127.0.0.1", "port": socks.addr().port() });
+    let check = |proxy: &Value| {
+        admin_request(
+            "POST",
+            "/api/v1/providers/proxy-check",
+            &json!({ "proxy": proxy }).to_string(),
+        )
+    };
+    let (code, body) = send(addr, &check(&draft)).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null
+    );
+    assert_eq!(socks.connects(), ["news.invalid:119"]);
+    // Bound but not listening, so the port refuses connections and no one else can take it.
+    let reserved = tokio::net::TcpSocket::new_v4().unwrap();
+    reserved.bind("127.0.0.1:0".parse().unwrap()).unwrap();
+    let closed = reserved.local_addr().unwrap();
+    let (_, body) = send(
+        addr,
+        &check(&json!({ "host": "127.0.0.1", "port": closed.port() })),
+    )
+    .await;
+    let error = serde_json::from_str::<Value>(&body).unwrap()["error"].take();
+    assert!(error.as_str().unwrap().contains("SOCKS5 proxy"), "{error}");
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let saved = serde_json::from_str::<Value>(&body).unwrap();
+    assert_eq!(saved["settings"]["network"]["provider_proxy"]["host"], "");
+
+    // Saved and on, it takes every provider connection at once.
+    let mut settings = saved["settings"].clone();
+    settings["network"]["provider_proxy"] = json!({
+        "enabled": true, "host": "127.0.0.1", "port": socks.addr().port(),
+    });
+    let put = admin_request("PUT", "/api/v1/settings", &settings.to_string());
+    assert_eq!(status(addr, &put).await, "HTTP/1.1 200 OK");
+    let request = inspect_request(ADMIN_KEY, &[("nzb", Some("job.nzb"), &nzb)]);
+    let (code, body) = send(addr, &request).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let report: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(report["diagnostics"]["failure"], Value::Null, "{report}");
+    assert_eq!(report["files"][0]["size_bytes"], 2000);
+    let provider_check = admin_request(
+        "POST",
+        "/api/v1/providers/check",
+        &settings["providers"][0].to_string(),
+    );
+    let (_, body) = send(addr, &provider_check).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["error"],
+        Value::Null,
+        "{body}"
+    );
+    assert!(socks.connects().len() >= 3, "{:?}", socks.connects());
+    assert!(socks.connects().iter().all(|c| c == "news.invalid:119"));
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+#[tokio::test]
+async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
+    let (addr, cancel, server, _) = start().await;
+    let get = async || -> Value {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+        serde_json::from_str(&body).unwrap()
+    };
+    let patch = async |revision: &Value, proxy: Value| -> (String, Value) {
+        let body = json!({"revision": revision, "changes": {"network": {"provider_proxy": proxy}}});
+        let (code, body) = send(
+            addr,
+            &admin_request("PATCH", "/api/v1/settings", &body.to_string()),
+        )
+        .await;
+        (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+    };
+    let proxy = |password: &str| {
+        json!({"enabled": true, "host": "socks.example.invalid", "port": 1080,
+            "username": "proxy-user", "password": password})
+    };
+
+    let opened = get().await;
+    let (code, body) = patch(&opened["revision"], proxy("proxy-secret")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
+    // The provider list saves on its own and leaves the proxy on.
+    let list = json!({"providers": [{"id": "0190f6c4-0000-7000-8000-0000000000f1",
+        "name": "p", "hostname": "news.example", "enabled": false}]});
+    let (code, listed) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": list}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{listed}");
+    let body: Value = serde_json::from_str(&listed).unwrap();
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        true
+    );
+
+    // Another admin changes an unrelated setting; a save from the stale tab is refused.
+    let (code, _) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": body["revision"], "changes": {"queue": {"concurrency": 3}}})
+                .to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let (code, _) = patch(&body["revision"], proxy("********")).await;
+    assert_eq!(code, "HTTP/1.1 409 Conflict");
+
+    // On the current revision a masked password keeps the saved one, and the other
+    // change stays.
+    let now = get().await;
+    let mut off = proxy("********");
+    off["enabled"] = false.into();
+    let (code, body) = patch(&now["revision"], off).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    assert_eq!(body["settings"]["queue"]["concurrency"], 3);
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["enabled"],
+        false
+    );
+    assert_eq!(
+        body["settings"]["network"]["provider_proxy"]["password"],
+        "********"
+    );
+
     cancel.cancel();
     server.await.unwrap().unwrap();
 }

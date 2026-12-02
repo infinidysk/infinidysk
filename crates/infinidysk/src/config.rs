@@ -492,6 +492,119 @@ pub struct Network {
     /// Cap on the total download speed from all providers together; `None` for no
     /// limit. Serving files to players is not limited.
     pub download_limit_mb_per_s: Option<u32>,
+    /// SOCKS5 proxy for every Usenet provider connection.
+    pub provider_proxy: ProviderProxy,
+}
+
+/// The SOCKS5 proxy every Usenet provider connection goes through while `enabled`, at
+/// every priority level. It looks up provider names itself. Other traffic, such as Arr
+/// and webhook calls, never uses it. A configured proxy that fails is never bypassed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(default)]
+pub struct ProviderProxy {
+    pub enabled: bool,
+    /// Host name or IP address of the proxy.
+    pub host: String,
+    pub port: u16,
+    /// Proxy login; empty for none. SOCKS5 sends it to the proxy unencrypted.
+    pub username: String,
+    pub password: Secret,
+}
+
+/// The usual SOCKS port.
+const PROXY_DEFAULT_PORT: u16 = 1080;
+
+impl Default for ProviderProxy {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            host: String::new(),
+            port: PROXY_DEFAULT_PORT,
+            username: String::new(),
+            password: Secret::default(),
+        }
+    }
+}
+
+impl ProviderProxy {
+    /// The proxy provider connections take; `None` while it is off.
+    pub(crate) const fn route(&self) -> Option<&Self> {
+        if self.enabled { Some(self) } else { None }
+    }
+
+    /// Where a saved password goes: the host, compared without case, and the port.
+    pub(crate) fn destination(&self) -> (String, u16) {
+        (self.host.trim().to_ascii_lowercase(), self.port)
+    }
+
+    /// Trims and checks each field on its own, on or off.
+    pub(crate) fn check_values(&mut self) -> Result<(), Error> {
+        self.host = self.host.trim().to_owned();
+        self.username = self.username.trim().to_owned();
+        if !self.host.is_empty() && !proxy_host_ok(&self.host) {
+            return Err(invalid(
+                "network.provider_proxy.host",
+                "Enter the proxy's host name or IP address, without a scheme or port".to_owned(),
+            ));
+        }
+        if self.port == 0 {
+            return Err(invalid(
+                "network.provider_proxy.port",
+                "Port must be 1 to 65535".to_owned(),
+            ));
+        }
+        // RFC 1929 sends each with a one-byte length.
+        if self.username.len() > 255 {
+            return Err(invalid(
+                "network.provider_proxy.username",
+                "The proxy username can be at most 255 bytes".to_owned(),
+            ));
+        }
+        if self.password.0 != MASK && self.password.0.len() > 255 {
+            return Err(invalid(
+                "network.provider_proxy.password",
+                "The proxy password can be at most 255 bytes".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// What the proxy needs while it is on. Runs after [`Self::check_values`], on the
+    /// settings in effect, so a variable that turns it on may rely on a saved host.
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        if !self.enabled {
+            return Ok(());
+        }
+        if self.host.is_empty() {
+            return Err(invalid(
+                "network.provider_proxy.host",
+                "Enter the proxy's host name or IP address".to_owned(),
+            ));
+        }
+        if self.username.is_empty() != self.password.0.is_empty() {
+            let path = if self.username.is_empty() {
+                "network.provider_proxy.username"
+            } else {
+                "network.provider_proxy.password"
+            };
+            return Err(invalid(
+                path,
+                "Enter both a proxy username and password, or neither".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// A host name or an IP address, nothing around it. A name may end in one dot.
+fn proxy_host_ok(host: &str) -> bool {
+    let name = host.strip_suffix('.').unwrap_or(host);
+    host.parse::<std::net::IpAddr>().is_ok()
+        || (host.len() <= 253
+            && !name.split('.').any(str::is_empty)
+            && !host.contains(|c: char| {
+                c.is_whitespace() || c.is_control() || matches!(c, '/' | '@' | ':' | '[' | ']')
+            }))
 }
 
 impl Default for Network {
@@ -511,6 +624,7 @@ impl Default for Network {
             .into(),
             public_url: String::new(),
             download_limit_mb_per_s: None,
+            provider_proxy: ProviderProxy::default(),
         }
     }
 }
@@ -1249,6 +1363,7 @@ impl Settings {
         out.webdav.password = out.webdav.password.masked();
         out.webdav.download_key = out.webdav.download_key.masked();
         out.rclone_rc.password = out.rclone_rc.password.masked();
+        out.network.provider_proxy.password = out.network.provider_proxy.password.masked();
         out.imports.strm_key = out.imports.strm_key.masked();
         for p in &mut out.providers {
             p.password = p.password.masked();
@@ -1273,6 +1388,10 @@ impl Settings {
             .download_key
             .restore(&current.webdav.download_key);
         self.rclone_rc.password.restore(&current.rclone_rc.password);
+        self.network
+            .provider_proxy
+            .password
+            .restore(&current.network.provider_proxy.password);
         self.imports.strm_key.restore(&current.imports.strm_key);
         for p in &mut self.providers {
             if let Some(c) = current.providers.iter().find(|c| c.id == p.id) {
@@ -1401,6 +1520,7 @@ impl Settings {
             ));
         }
         self.rclone_rc.validate()?;
+        self.network.provider_proxy.validate()?;
         self.performance
             .validate(&self.mount.dir, default_cache_dir)?;
         if self.maintenance.window.minutes().is_none() {
@@ -1464,6 +1584,7 @@ impl Settings {
         self.performance.check_ranges()?;
         self.auth.oidc.check_values()?;
         self.rclone_rc.check_values()?;
+        self.network.provider_proxy.check_values()?;
         if let Some(dir) = &self.performance.disk_cache_dir
             && !std::path::Path::new(dir).is_absolute()
         {
@@ -2182,6 +2303,9 @@ impl ConfigStore {
             if !next.rclone_rc.password.0.is_empty() {
                 next.rclone_rc.password = Secret(MASK.to_owned());
             }
+            if !next.network.provider_proxy.password.0.is_empty() {
+                next.network.provider_proxy.password = Secret(MASK.to_owned());
+            }
             self.save(next).await?;
         }
         Ok(())
@@ -2192,8 +2316,43 @@ impl ConfigStore {
         self.env.iter().map(|o| o.path.join("."))
     }
 
-    fn env_sets(&self, path: [&str; 2]) -> bool {
+    fn env_sets<const N: usize>(&self, path: [&str; N]) -> bool {
         env_sets(&self.env, path)
+    }
+
+    /// The proxy password about to be stored stays with the proxy it was stored for,
+    /// also when environment variables hide either of them.
+    fn check_stored_proxy(&self, tree: &Value, password_entered: bool) -> Result<(), Error> {
+        let stored = Value::Object(self.stored.clone());
+        let password = |tree: &Value| {
+            lookup(tree, &PROXY_PASSWORD.map(str::to_owned))
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned()
+        };
+        let current = password(tree);
+        let replaced = password_entered && !self.env_sets(PROXY_PASSWORD);
+        if current.is_empty()
+            || replaced
+            || current != password(&stored)
+            || proxy_destination(tree) == proxy_destination(&stored)
+        {
+            return Ok(());
+        }
+        Err(if self.env_sets(PROXY_PASSWORD) {
+            invalid(
+                "network.provider_proxy.host",
+                "INFINIDYSK__NETWORK__PROVIDER_PROXY__PASSWORD hides a saved proxy password \
+                 that belongs to the saved proxy. Keep that address, or remove the variable \
+                 and clear the saved password first"
+                    .to_owned(),
+            )
+        } else {
+            invalid(
+                "network.provider_proxy.password",
+                "The proxy address changed: enter its password, or clear it".to_owned(),
+            )
+        })
     }
 
     /// The RC password about to be stored stays with the server it was stored for, also
@@ -2257,6 +2416,32 @@ impl ConfigStore {
                 )
             });
         }
+        let (proxy, current_proxy) = (
+            &new.network.provider_proxy,
+            &self.settings.network.provider_proxy,
+        );
+        let proxy_password_entered = proxy.password.0 != MASK && !proxy.password.0.is_empty();
+        // A kept or env password goes only to the proxy it was given for.
+        if (proxy.password.0 == MASK || self.env_sets(PROXY_PASSWORD))
+            && !current_proxy.password.0.is_empty()
+            && proxy.destination() != current_proxy.destination()
+        {
+            return Err(if self.env_sets(PROXY_PASSWORD) {
+                invalid(
+                    "network.provider_proxy.host",
+                    "The proxy password comes from \
+                     INFINIDYSK__NETWORK__PROVIDER_PROXY__PASSWORD, so it only goes to the \
+                     current proxy. Set the proxy's host and port variables to point it \
+                     somewhere new"
+                        .to_owned(),
+                )
+            } else {
+                invalid(
+                    "network.provider_proxy.password",
+                    "The proxy address changed: enter its password, or clear it".to_owned(),
+                )
+            });
+        }
         new.restore_secrets(&self.settings);
         new.validate_in(&self.default_cache_dir)?;
         let mut tree = serde_json::to_value(&new)?;
@@ -2278,6 +2463,24 @@ impl ConfigStore {
             set(&mut tree, &path, Value::String(new.rclone_rc.url.clone()));
         }
         self.check_stored_rc(&tree, rc_password_entered)?;
+        // A password entered for an env-set proxy address is stored with that address.
+        if proxy_password_entered
+            && !self.env_sets(PROXY_PASSWORD)
+            && (self.env_sets(PROXY_HOST) || self.env_sets(PROXY_PORT))
+        {
+            let proxy = &new.network.provider_proxy;
+            set(
+                &mut tree,
+                &PROXY_HOST.map(str::to_owned),
+                Value::String(proxy.host.clone()),
+            );
+            set(
+                &mut tree,
+                &PROXY_PORT.map(str::to_owned),
+                Value::from(proxy.port),
+            );
+        }
+        self.check_stored_proxy(&tree, proxy_password_entered)?;
 
         let defaults = serde_json::to_value(Settings::default())?;
         let mut next = Map::new();
@@ -2385,14 +2588,57 @@ fn effective(
     let mut settings: Settings = serde_json::from_value(tree)?;
     settings.validate_in(default_cache_dir)?;
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
+    check_proxy_override(stored, env, &settings.network.provider_proxy)?;
     Ok(settings)
 }
 
 const RC_URL: [&str; 2] = ["rclone_rc", "url"];
 const RC_PASSWORD: [&str; 2] = ["rclone_rc", "password"];
 
-fn env_sets(env: &[Override], path: [&str; 2]) -> bool {
+const PROXY_HOST: [&str; 3] = ["network", "provider_proxy", "host"];
+const PROXY_PORT: [&str; 3] = ["network", "provider_proxy", "port"];
+const PROXY_PASSWORD: [&str; 3] = ["network", "provider_proxy", "password"];
+
+fn env_sets<const N: usize>(env: &[Override], path: [&str; N]) -> bool {
     env.iter().any(|o| o.path == path)
+}
+
+/// The proxy host and port in a settings tree, as saved: an absent value is the default.
+fn proxy_destination(tree: &Value) -> (String, u16) {
+    let host = lookup(tree, &PROXY_HOST.map(str::to_owned))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let port = lookup(tree, &PROXY_PORT.map(str::to_owned))
+        .and_then(Value::as_u64)
+        .and_then(|port| u16::try_from(port).ok())
+        .unwrap_or(PROXY_DEFAULT_PORT);
+    (host, port)
+}
+
+/// The saved proxy password belongs to the saved proxy; an env address for another
+/// proxy stops startup instead of sending it there.
+fn check_proxy_override(
+    stored: &Map<String, Value>,
+    env: &[Override],
+    proxy: &ProviderProxy,
+) -> Result<(), Error> {
+    if !(env_sets(env, PROXY_HOST) || env_sets(env, PROXY_PORT))
+        || env_sets(env, PROXY_PASSWORD)
+        || proxy.password.0.is_empty()
+        || proxy_destination(&Value::Object(stored.clone())) == proxy.destination()
+    {
+        return Ok(());
+    }
+    Err(invalid(
+        "network.provider_proxy.host",
+        "INFINIDYSK__NETWORK__PROVIDER_PROXY__HOST or __PORT points to another proxy than \
+         the saved one, so the saved proxy password is not sent there. Set \
+         INFINIDYSK__NETWORK__PROVIDER_PROXY__PASSWORD too, or remove the variables and \
+         clear the saved password"
+            .to_owned(),
+    ))
 }
 
 /// The saved RC password belongs to the saved RC URL; an env URL for another server
@@ -2509,6 +2755,25 @@ mod tests {
     fn supplied(vars: &[(&str, &str)]) -> Result<Settings, Error> {
         let vars = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));
         check_supplied(&parse_overrides(vars).unwrap())
+    }
+
+    #[test]
+    fn a_variable_may_turn_on_the_proxy_before_saved_settings_load() {
+        // The host and login may be saved; only per-field checks run this early.
+        let on = supplied(&[("INFINIDYSK__NETWORK__PROVIDER_PROXY__ENABLED", "true")]);
+        assert!(on.is_ok_and(|s| s.network.provider_proxy.enabled));
+        let login = supplied(&[
+            ("INFINIDYSK__NETWORK__PROVIDER_PROXY__ENABLED", "true"),
+            ("INFINIDYSK__NETWORK__PROVIDER_PROXY__USERNAME", "user"),
+        ]);
+        assert!(login.is_ok());
+        let bad = supplied(&[("INFINIDYSK__NETWORK__PROVIDER_PROXY__HOST", "socks5://x")]);
+        assert_eq!(
+            bad.err()
+                .and_then(|e| e.path().map(str::to_owned))
+                .as_deref(),
+            Some("network.provider_proxy.host")
+        );
     }
 
     #[test]

@@ -15,6 +15,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | | `yenc` | yEnc decode with SIMD kernels, yEnc encode, CRC-32; the only `unsafe` crate |
 | | `archive` | stored-member headers for RAR4/RAR5/7z, multipart |
 | | `par2` | PAR2 parse, verify, repair |
+| | `allocator` | glibc `malloc_trim` for the idle memory trim; one `unsafe` FFI call, no dependencies |
 | L1 | `nntp` | provider pool, circuit breaker, download permits, lifecycle guards |
 | | `db` | sqlx, SQLite + PostgreSQL, per-backend migrations; one runtime SQL string per query (`$N` placeholders, portable SQL; PostgreSQL-only row locks such as `FOR UPDATE` run behind a backend check) |
 | | `arr` | Arr HTTP client: profiles, system status, SAB download-client discovery, repair calls |

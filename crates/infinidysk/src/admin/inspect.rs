@@ -21,7 +21,7 @@ use crate::sab;
 #[derive(ToSchema)]
 #[allow(dead_code)] // OpenAPI shape only; `post_nzb_inspect` reads the form fields itself.
 pub(super) struct InspectUpload {
-    /// Plain or gzip, with the size limit of a queue upload.
+    /// Plain, gzip or bzip2, with the size limit of a queue upload.
     #[schema(value_type = String, format = Binary)]
     nzb: Vec<u8>,
     /// Archive password for the files this NZB posts. It wins over one in `name` and over

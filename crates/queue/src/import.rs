@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -18,10 +18,10 @@ use infinidysk_core::crypt::{BLOCK, Cipher, Crypt};
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments,
-    media, repair::Omitted,
+    media, name::fold, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
-use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Workload};
+use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
@@ -111,6 +111,8 @@ pub struct Progress {
     started: Instant,
     answered: AtomicU64,
     issued: AtomicU64,
+    /// Global download slots this attempt's requests hold right now.
+    held: Arc<AtomicUsize>,
     expected: AtomicU64,
     step: AtomicU8,
     /// Highest percent reported, so the shown value never goes back.
@@ -123,6 +125,7 @@ impl Default for Progress {
             started: Instant::now(),
             answered: AtomicU64::new(0),
             issued: AtomicU64::new(0),
+            held: Arc::default(),
             expected: AtomicU64::new(0),
             step: AtomicU8::new(Step::Starting as u8),
             shown: AtomicU8::new(0),
@@ -144,6 +147,12 @@ impl Progress {
     /// Provider requests answered so far.
     pub fn answered(&self) -> u64 {
         self.answered.load(Ordering::Relaxed)
+    }
+
+    /// Global download slots held by requests in flight; a request still waiting for a
+    /// slot holds none.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
     }
 
     fn request(&self) {
@@ -241,7 +250,7 @@ pub enum Imported {
         /// First health checks by output index.
         checks: Vec<Option<FirstCheck>>,
     },
-    /// The job holds this NZB file in place of a release, as posted (plain or gzip).
+    /// The job holds this NZB file in place of a release, as posted (plain, gzip or bzip2).
     Nzb(Vec<u8>),
 }
 
@@ -362,6 +371,7 @@ impl Job {
             segment: 0,
             hedge: false,
             size: 0,
+            held: Some(Arc::clone(&self.progress.held)),
         };
         probe.step(trace::Step::Queued);
         let slot = self.requests.acquire().await.ok();
@@ -394,7 +404,7 @@ impl Articles for Job {
         })
     }
 
-    fn body<'a>(&'a self, id: &'a str, begin: Option<u64>) -> ArticleFuture<'a, Bytes> {
+    fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
             let cached = self.bodies().get(id).cloned();
             if let Some(data) = &cached
@@ -407,7 +417,7 @@ impl Articles for Job {
             let (_slot, probe) = self.slot().await;
             self.progress.request();
             let body = async {
-                if let Some(body) = self.client.repaired(id, begin).await? {
+                if let Some(body) = self.client.repaired(id, expect).await? {
                     return Ok(body.data);
                 }
                 if let Some(data) = cached {
@@ -415,11 +425,11 @@ impl Articles for Job {
                 }
                 let body = if self.inspected() {
                     self.client
-                        .body_unremembered(id, Workload::Queue, Some(&probe), begin)
+                        .body_unremembered(id, Workload::Queue, Some(&probe), expect)
                         .await?
                 } else {
                     self.client
-                        .provider_body_with(id, Workload::Queue, Some(&probe), None, begin)
+                        .provider_body_with(id, Workload::Queue, Some(&probe), None, expect)
                         .await?
                 };
                 Ok(body.data)
@@ -893,17 +903,18 @@ where
 /// article for another part of the posted file counts as corrupt.
 async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, Error> {
     use infinidysk_nntp::Error as E;
+    let expect = begin.map(Expect::at);
     let (_slot, probe) = job.slot().await;
     // After the slot: only the requests in flight can pass the budget.
     job.charge()?;
     job.progress.request();
     let body = if job.inspected() {
         job.client
-            .body_unremembered(id, Workload::Queue, Some(&probe), begin)
+            .body_unremembered(id, Workload::Queue, Some(&probe), expect)
             .await
     } else {
         job.client
-            .body_with(id, Workload::Queue, Some(&probe), None, begin)
+            .body_with(id, Workload::Queue, Some(&probe), None, expect)
             .await
     };
     job.progress.answer();
@@ -917,7 +928,13 @@ async fn fetch(job: &Job, id: &str, begin: Option<u64>) -> Result<Option<Body>, 
             job.missed(id);
             Ok(None)
         }
-        Err(E::CrcMismatch { .. } | E::Yenc(_) | E::TooLarge | E::InvalidArgument(_)) => Ok(None),
+        Err(
+            E::CrcMismatch { .. }
+            | E::Yenc(_)
+            | E::TooLarge
+            | E::InvalidArgument(_)
+            | E::Placement(_),
+        ) => Ok(None),
         Err(error) => Err(Error::Retry(error)),
     }
 }
@@ -1169,13 +1186,12 @@ async fn layout(
     ))
 }
 
-/// Sizes of unevenly split files, read from every segment's yEnc header. Entries whose
-/// bytes earlier ones already hold (reposts, extra entries), found or missing, are
-/// dropped: SABnzbd writes articles by offset and ignores them too.
+/// Sizes of unevenly split files, read from every segment's yEnc header and ordered by the
+/// decoded offsets, not by the listing. Entries whose bytes others already hold (reposts,
+/// extra entries), found or missing, are dropped: SABnzbd writes articles by offset and
+/// ignores them too.
 // ponytail: downloads every body of an unevenly split file once at import; read only the
 // yEnc headers (or probe lazily while streaming) if such posts turn out to be common.
-// ponytail: a surplus entry listed before the part it repeats still fails; sort by offset
-// if such NZBs show up.
 async fn measure(
     job: &Arc<Job>,
     name: &str,
@@ -1186,6 +1202,7 @@ async fn measure(
     if short {
         return Err(lacks(name));
     }
+    // Where each entry's article decodes to; `None` when no provider has a usable one.
     let bodies = join_all(ids.iter().map(|id| {
         let (job, id) = (Arc::clone(job), id.clone());
         async move {
@@ -1194,36 +1211,88 @@ async fn measure(
                 .map(|b| b.map(|b| (b.offset, b.data.len() as u64)))
         }
     }))
-    .await;
+    .await
+    .into_iter()
+    .collect::<Result<Vec<_>, _>>()?;
+    // The unused entries by decoded offset.
+    let mut unused: HashMap<u64, BTreeSet<usize>> = HashMap::new();
+    for (i, body) in bodies.iter().enumerate() {
+        if let Some((offset, _)) = *body {
+            unused.entry(offset).or_default().insert(i);
+        }
+    }
+    // Whether an unused entry reaches past `end`: bytes before it are lacking.
+    let beyond = |unused: &HashMap<u64, BTreeSet<usize>>, end: u64| {
+        unused.iter().any(|(&offset, at)| {
+            at.iter()
+                .any(|&i| bodies[i].is_some_and(|(_, len)| offset + len > end))
+        })
+    };
     let mut sizes = Vec::with_capacity(ids.len());
-    let mut end = 0;
-    let mut lost = false;
-    let fail = |lost| if lost { missing(name) } else { lacks(name) };
-    for (id, body) in ids.iter().zip(bodies) {
-        let Some((mut offset, mut len)) = body? else {
-            lost = true;
-            continue;
+    let (mut end, mut next) = (0, 0);
+    loop {
+        // Unused entries from the one listed after the last used, wrapping around.
+        let listed = || {
+            (next..ids.len()).chain(0..next).filter_map(|i| {
+                let (offset, len) = bodies[i]?;
+                unused[&offset].contains(&i).then_some((i, offset, len))
+            })
         };
-        if offset != end {
-            // A provider served another part under this id; the others may hold the right one.
-            if let Some(b) = fetch(job, id, Some(end)).await? {
-                (offset, len) = (b.offset, b.data.len() as u64);
+        // The only entry claiming a later place: most likely right where it is.
+        let alone = |offset: u64| offset >= end && unused[&offset].len() == 1;
+        // An entry that holds these bytes, preferring the one listed next.
+        let mut found = unused
+            .get(&end)
+            .and_then(|at| at.range(next..).next().or_else(|| at.first()))
+            .and_then(|&i| bodies[i].map(|(_, len)| (i, len)));
+        // Else a provider served another part under some id; the others may hold the
+        // right one. Asked in listed order: every entry whose place is in doubt, and of
+        // those claiming a later place alone, only the first. A miss rules an entry out
+        // at this place only; it may still hold the bytes of a later one. At the file's
+        // end nothing is asked unless an unused entry reaches past it.
+        if found.is_none() && (!complete(end) || beyond(&unused, end)) {
+            let mut spare = true;
+            for (i, offset, _) in listed() {
+                if alone(offset) && !std::mem::take(&mut spare) {
+                    continue;
+                }
+                if let Some(len) = copy_at(job, &ids[i], end).await? {
+                    found = Some((i, len));
+                    break;
+                }
             }
         }
-        if offset != end && offset + len <= end {
-            tracing::debug!(file = name, "dropped a segment that repeats earlier bytes");
-            continue;
-        }
-        if offset != end {
-            return Err(fail(lost));
+        let Some((i, len)) = found else {
+            break;
+        };
+        if let Some(at) = bodies[i].and_then(|(offset, _)| unused.get_mut(&offset)) {
+            at.remove(&i);
         }
         end += len;
-        sizes.push((id.clone(), len));
+        next = i + 1;
+        sizes.push((ids[i].clone(), len));
     }
-    if !complete(end) {
-        return Err(fail(lost));
+    if beyond(&unused, end) || !complete(end) {
+        let lost = bodies.iter().any(Option::is_none);
+        return Err(if lost { missing(name) } else { lacks(name) });
+    }
+    let repeats: usize = unused.values().map(BTreeSet::len).sum();
+    if repeats > 0 {
+        tracing::debug!(
+            file = name,
+            segments = repeats,
+            "dropped segments that repeat other bytes"
+        );
     }
     Ok(sizes)
+}
+
+/// The length of a copy of article `id` posted at `offset`, from any provider.
+async fn copy_at(job: &Job, id: &str, offset: u64) -> Result<Option<u64>, Error> {
+    Ok(fetch(job, id, Some(offset))
+        .await?
+        .filter(|b| b.offset == offset)
+        .map(|b| b.data.len() as u64))
 }
 
 impl Volume {
@@ -1373,7 +1442,7 @@ impl Volume {
                 .ok_or_else(|| missing(&self.name))?
                 .data
         } else {
-            job.read(segment, begin, proof)
+            job.read(segment, begin.map(Expect::at), proof)
                 .await
                 .map_err(|error| match error {
                     infinidysk_nntp::Error::NotFound => {
@@ -1383,7 +1452,8 @@ impl Volume {
                     infinidysk_nntp::Error::CrcMismatch { .. }
                     | infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                    | infinidysk_nntp::Error::InvalidArgument(_)
+                    | infinidysk_nntp::Error::Placement(_) => missing(&self.name),
                     error => Error::Retry(error),
                 })?
         };
@@ -2299,7 +2369,7 @@ async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> 
         let base = output.path.last().cloned().unwrap_or_default();
         let mut n = 1;
         // Case-insensitive, as Windows clients see the tree.
-        while !taken.insert(output.path.join("/").to_lowercase()) {
+        while !taken.insert(fold(&output.path.join("/"))) {
             tokio::task::consume_budget().await;
             n += 1;
             let renamed = match base.rsplit_once('.') {
@@ -2393,6 +2463,7 @@ mod tests {
                     return Err(infinidysk_nntp::Error::Repair("stored article is corrupt"));
                 }
                 Ok(Some(Body {
+                    announced: data.len() as u64,
                     data: Bytes::from_static(data),
                     offset,
                     file_size,
@@ -2466,7 +2537,10 @@ mod tests {
             );
         }
         assert_eq!(
-            job.body("named@loopback", Some(0)).await.unwrap().as_ref(),
+            job.body("named@loopback", Some(Expect::at(0)))
+                .await
+                .unwrap()
+                .as_ref(),
             b"new"
         );
         assert_eq!(job.bodies().get("").unwrap().as_ref(), b"bad");

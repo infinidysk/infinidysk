@@ -71,6 +71,24 @@ pub fn post(prefix: &str, name: &str, data: &[u8], article_size: usize) -> Vec<A
         .collect()
 }
 
+/// One article posted with explicit yEnc geometry and a valid CRC: `payload` as part
+/// `part` of `total` of a `file_size`-byte file, at zero-based `offset`. For a provider
+/// that serves another post's article under an id.
+#[must_use]
+pub fn placed(
+    message_id: &str,
+    part: usize,
+    total: usize,
+    file_size: usize,
+    offset: usize,
+    payload: &[u8],
+) -> Article {
+    Article {
+        message_id: message_id.to_owned(),
+        wire: wire("placed.bin", part, total, file_size, offset, payload),
+    }
+}
+
 fn wire_body(
     name: &str,
     index: usize,
@@ -79,8 +97,25 @@ fn wire_body(
     article_size: usize,
     payload: &[u8],
 ) -> Vec<u8> {
-    let part = index + 1;
-    let begin = index * article_size + 1;
+    wire(
+        name,
+        index + 1,
+        total,
+        file_size,
+        index * article_size,
+        payload,
+    )
+}
+
+fn wire(
+    name: &str,
+    part: usize,
+    total: usize,
+    file_size: usize,
+    offset: usize,
+    payload: &[u8],
+) -> Vec<u8> {
+    let begin = offset + 1;
     let end = begin + payload.len() - 1;
     let mut wire = format!(
         "=ybegin part={part} total={total} line=128 size={file_size} name={name}\r\n\

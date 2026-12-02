@@ -1,8 +1,10 @@
 //! Segment cache shared by every reader: decoded bodies by message-id in memory and
 //! optionally on disk, and one fetch in flight per article that concurrent readers join
-//! instead of repeating.
+//! instead of repeating. Each body keeps where it is posted, so a reader whose layout
+//! puts the article elsewhere asks providers instead of taking it.
 
 use std::collections::HashMap;
+use std::convert::Infallible;
 use std::hash::RandomState;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,35 +15,64 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Client, Error, Progress, Workload};
+use infinidysk_nntp::{Body, Client, Error, Expect, Progress, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats};
+use crate::disk::{Disk, DiskStats, Posted};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
-type Body = Result<Bytes, Arc<Error>>;
+type Served = Result<Bytes, Arc<Error>>;
+type Fetched = Result<Entry, Arc<Error>>;
 /// A body, and whether it came from the disk tier.
-type Landed = Result<(Bytes, bool), Arc<Error>>;
+type Landed = Result<(Entry, bool), Arc<Error>>;
 type Flight = Shared<BoxFuture<'static, Landed>>;
+
+/// A decoded body and where it is posted.
+#[derive(Clone, Debug)]
+struct Entry {
+    data: Bytes,
+    posted: Posted,
+}
+
+impl Entry {
+    fn new(body: &Body) -> Self {
+        Self {
+            data: body.data.clone(),
+            posted: Posted {
+                offset: body.offset,
+                announced: body.announced,
+            },
+        }
+    }
+
+    /// Whether a reader expecting `expect` may take this body: as a provider read
+    /// judges it, by the length its headers announce and the length it decoded.
+    fn fits(&self, expect: Option<Expect>) -> bool {
+        let Posted { offset, announced } = self.posted;
+        expect.is_none_or(|expect| {
+            expect.admits(offset, announced) && expect.admits(offset, self.data.len() as u64)
+        })
+    }
+}
 
 #[derive(Clone)]
 struct ByLength;
 
-impl Weighter<Arc<str>, Bytes> for ByLength {
-    fn weight(&self, _: &Arc<str>, data: &Bytes) -> u64 {
-        (data.len() as u64).max(1)
+impl Weighter<Arc<str>, Entry> for ByLength {
+    fn weight(&self, _: &Arc<str>, entry: &Entry) -> u64 {
+        (entry.data.len() as u64).max(1)
     }
 }
 
 type Memory = quick_cache::sync::Cache<
     Arc<str>,
-    Bytes,
+    Entry,
     ByLength,
     RandomState,
-    DefaultLifecycle<Arc<str>, Bytes>,
+    DefaultLifecycle<Arc<str>, Entry>,
 >;
 
 pub struct Cache {
@@ -61,6 +92,7 @@ pub struct Cache {
     disk_hits: AtomicU64,
     joined: AtomicU64,
     misses: AtomicU64,
+    bypassed: AtomicU64,
     bytes_served: AtomicU64,
 }
 
@@ -71,12 +103,14 @@ struct Inflight {
     flights: HashMap<Arc<str>, WeakFlight>,
 }
 
-/// A flight's generation, future, leader wait and starting workload.
+/// A flight's generation, future, leader wait, starting workload and the expectation
+/// it fetches with.
 type WeakFlight = (
     u64,
     WeakShared<BoxFuture<'static, Landed>>,
     Option<Arc<Wait>>,
     Workload,
+    Option<Expect>,
 );
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -112,6 +146,9 @@ pub struct CacheStats {
     pub joined: u64,
     /// Segments fetched from providers.
     pub misses: u64,
+    /// Bodies held for an article but posted elsewhere than a reader's layout expects,
+    /// so that reader asked providers.
+    pub bypassed: u64,
     /// Bytes served without a provider request of their own.
     pub bytes_served: u64,
 }
@@ -144,6 +181,7 @@ impl Cache {
             disk_hits: AtomicU64::new(0),
             joined: AtomicU64::new(0),
             misses: AtomicU64::new(0),
+            bypassed: AtomicU64::new(0),
             bytes_served: AtomicU64::new(0),
         }
     }
@@ -209,21 +247,59 @@ impl Cache {
             .clone()
     }
 
-    /// Keeps a decoded body for later readers.
-    pub fn insert(&self, message_id: &str, data: Bytes) {
+    /// Keeps a decoded body for later readers, unless one is held: a body no layout
+    /// checked never replaces one.
+    pub fn insert(&self, message_id: &str, body: &Body) {
+        let entry = Entry::new(body);
         if let Some(disk) = self.disk() {
-            disk.offer(message_id, data.clone());
+            disk.offer(message_id, entry.posted, entry.data.clone());
         }
-        self.remember(message_id, data);
+        self.remember(message_id, entry, false);
     }
 
-    fn remember(&self, message_id: &str, data: Bytes) {
+    /// Keeps `entry` in memory; `replace` drops a body held for the article.
+    fn remember(&self, message_id: &str, entry: Entry, replace: bool) {
         let _toggle = self.toggle.read().unwrap_or_else(PoisonError::into_inner);
         if self.enabled.load(Ordering::Relaxed) {
             #[cfg(test)]
             self.paused();
-            self.memory.insert(message_id.into(), data);
+            if replace {
+                self.memory.insert(message_id.into(), entry);
+            } else {
+                // Insert-if-absent in one step: a checked insert that lands first wins.
+                let key: Arc<str> = message_id.into();
+                let _ = self
+                    .memory
+                    .get_or_insert_with(&key, || Ok::<_, Infallible>(entry));
+            }
         }
+    }
+
+    /// Keeps a body a provider served. One that fit the caller's layout replaces what
+    /// is held, on disk too when the caller found that copy there and passed it over.
+    fn keep(&self, message_id: &str, entry: &Entry, checked: bool, replace_disk: bool) {
+        if let Some(disk) = self.disk() {
+            if checked && replace_disk {
+                disk.replace(message_id, entry.posted, entry.data.clone());
+            } else {
+                disk.offer(message_id, entry.posted, entry.data.clone());
+            }
+        }
+        self.remember(message_id, entry.clone(), checked);
+    }
+
+    /// Counts and traces a held body a reader passed over.
+    fn bypass(&self, message_id: &str, entry: &Entry, expect: Option<Expect>, tier: Tier) {
+        self.bypassed.fetch_add(1, Ordering::Relaxed);
+        tracing::debug!(
+            message_id,
+            ?tier,
+            offset = entry.posted.offset,
+            announced = entry.posted.announced,
+            len = entry.data.len(),
+            ?expect,
+            "passing over a cached copy posted elsewhere"
+        );
     }
 
     #[cfg(test)]
@@ -255,6 +331,7 @@ impl Cache {
             disk_hits: self.disk_hits.load(Ordering::Relaxed),
             joined: self.joined.load(Ordering::Relaxed),
             misses: self.misses.load(Ordering::Relaxed),
+            bypassed: self.bypassed.load(Ordering::Relaxed),
             bytes_served: self.bytes_served.load(Ordering::Relaxed),
         }
     }
@@ -266,46 +343,94 @@ impl Cache {
         client: &Arc<Client>,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> Body {
+    ) -> Served {
         let cached = self
             .enabled
             .load(Ordering::Relaxed)
             .then(|| self.memory.get(message_id))
             .flatten();
-        if let Some(data) = cached {
-            self.served(&self.memory_hits, &data, Tier::Memory, probe);
-            return Ok(data);
+        if let Some(entry) = cached {
+            if entry.fits(expect) {
+                self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
+                return Ok(entry.data);
+            }
+            self.bypass(message_id, &entry, expect, Tier::Memory);
         }
-        let (flight, joined) = self.flight(client, message_id, workload, begin, probe, progress);
-        let (data, from_disk) = flight.await?;
-        if joined {
-            self.served(&self.joined, &data, Tier::Shared, probe);
-        } else if from_disk {
-            self.served(&self.disk_hits, &data, Tier::Disk, probe);
+        let (flight, joined) = self.flight(
+            client,
+            message_id,
+            workload,
+            expect,
+            probe,
+            progress.clone(),
+        );
+        let landed = flight.await;
+        let Some(Joined { expect: theirs }) = joined else {
+            let (entry, from_disk) = landed?;
+            if from_disk {
+                self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
+            }
+            return Ok(entry.data);
+        };
+        // Another reader's fetch checked its own layout, not this one.
+        match landed {
+            Ok((entry, _)) if entry.fits(expect) => {
+                self.served(&self.joined, &entry.data, Tier::Shared, probe);
+                Ok(entry.data)
+            }
+            Ok((entry, _)) => {
+                self.bypass(message_id, &entry, expect, Tier::Shared);
+                let fetched = self
+                    .direct(
+                        client,
+                        message_id,
+                        workload,
+                        expect,
+                        probe,
+                        progress.as_ref(),
+                    )
+                    .await;
+                fetched.map(|entry| entry.data)
+            }
+            // A fetch with another expectation may have rejected a copy that fits this
+            // one, as misplaced or behind a provider that failed after it. Only a miss
+            // everywhere holds for every expectation.
+            Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+                let fetched = self
+                    .direct(
+                        client,
+                        message_id,
+                        workload,
+                        expect,
+                        probe,
+                        progress.as_ref(),
+                    )
+                    .await;
+                fetched.map(|entry| entry.data)
+            }
+            Err(error) => Err(error),
         }
-        Ok(data)
     }
 
     /// Fetches from providers outside any shared flight, keeping the result.
-    pub(crate) async fn direct(
+    async fn direct(
         &self,
         client: &Client,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
-    ) -> Body {
-        self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = client
-            .provider_body_with(message_id, workload, probe, progress, begin)
-            .await;
-        let data = body.map_err(Arc::new)?.data;
-        self.insert(message_id, data.clone());
-        Ok(data)
+    ) -> Fetched {
+        self.provided(message_id, expect, false, async {
+            client
+                .provider_body_with(message_id, workload, probe, progress, expect)
+                .await
+        })
+        .await
     }
 
     /// Races a slow fetch from providers outside any shared flight, keeping the result.
@@ -313,14 +438,30 @@ impl Cache {
         &self,
         client: &Client,
         message_id: &str,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
-    ) -> Body {
+    ) -> Served {
+        let fetched = self
+            .provided(message_id, expect, false, async {
+                client.provider_hedge(message_id, probe, expect).await
+            })
+            .await;
+        fetched.map(|entry| entry.data)
+    }
+
+    /// The body `request` gets from providers, kept for later readers.
+    async fn provided(
+        &self,
+        message_id: &str,
+        expect: Option<Expect>,
+        replace_disk: bool,
+        request: impl Future<Output = Result<Body, Error>>,
+    ) -> Fetched {
         self.misses.fetch_add(1, Ordering::Relaxed);
-        let body = client.provider_hedge(message_id, probe, begin).await;
-        let data = body.map_err(Arc::new)?.data;
-        self.insert(message_id, data.clone());
-        Ok(data)
+        let body = request.await.map_err(Arc::new)?;
+        let entry = Entry::new(&body);
+        self.keep(message_id, &entry, expect.is_some(), replace_disk);
+        Ok(entry)
     }
 
     fn served(&self, counter: &AtomicU64, data: &Bytes, tier: Tier, probe: Option<&Probe>) {
@@ -335,25 +476,26 @@ impl Cache {
         }
     }
 
-    /// The fetch in flight for `message_id`, and whether it was already running.
+    /// The fetch in flight for `message_id`, and the expectation it was started with when
+    /// it was already running.
     fn flight(
         self: &Arc<Self>,
         client: &Arc<Client>,
         message_id: &str,
         workload: Workload,
-        begin: Option<u64>,
+        expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
-    ) -> (Flight, bool) {
+    ) -> (Flight, Option<Joined>) {
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, flight, leader)) = inflight
+        if let Some((generation, flight, leader, theirs)) = inflight
             .flights
             .get(message_id)
-            .filter(|(_, _, _, started)| {
+            .filter(|(_, _, _, started, _)| {
                 workload != Workload::Stream || *started == Workload::Stream
             })
-            .and_then(|(generation, weak, leader, _)| {
-                Some((*generation, weak.upgrade()?, leader.clone()))
+            .and_then(|(generation, weak, leader, _, theirs)| {
+                Some((*generation, weak.upgrade()?, leader.clone(), *theirs))
             })
         {
             drop(inflight);
@@ -363,7 +505,7 @@ impl Cache {
                     wait.follow(leader);
                 }
             }
-            return (flight, true);
+            return (flight, Some(Joined { expect: theirs }));
         }
         inflight.generation += 1;
         let generation = inflight.generation;
@@ -378,21 +520,31 @@ impl Cache {
         };
         let (cache, client, probe) = (Arc::clone(self), Arc::clone(client), probe.cloned());
         let flight = async move {
+            let mut passed_over = false;
             if let Some(disk) = cache.disk()
-                && let Some(data) = disk.get(&landing.key, probe.as_ref()).await
+                && let Some((data, posted)) = disk.get(&landing.key, probe.as_ref()).await
             {
-                cache.remember(&landing.key, data.clone());
-                return Ok((data, true));
+                let entry = Entry { data, posted };
+                if entry.fits(expect) {
+                    // Only a checked hit replaces what a concurrent fetch kept meanwhile.
+                    cache.remember(&landing.key, entry.clone(), expect.is_some());
+                    return Ok((entry, true));
+                }
+                cache.bypass(&landing.key, &entry, expect, Tier::Disk);
+                passed_over = true;
             }
             let body = cache
-                .direct(
-                    &client,
-                    &landing.key,
-                    workload,
-                    begin,
-                    probe.as_ref(),
-                    progress.as_ref(),
-                )
+                .provided(&landing.key, expect, passed_over, async {
+                    client
+                        .provider_body_with(
+                            &landing.key,
+                            workload,
+                            probe.as_ref(),
+                            progress.as_ref(),
+                            expect,
+                        )
+                        .await
+                })
                 .await;
             drop(landing);
             Ok((body?, false))
@@ -400,13 +552,19 @@ impl Cache {
         .boxed()
         .shared();
         if let Some(weak) = flight.downgrade() {
-            inflight
-                .flights
-                .insert(message_id.into(), (generation, weak, leader, workload));
+            inflight.flights.insert(
+                message_id.into(),
+                (generation, weak, leader, workload, expect),
+            );
         }
         drop(inflight);
-        (flight, false)
+        (flight, None)
     }
+}
+
+/// A fetch another reader had already started, and the expectation it fetches with.
+struct Joined {
+    expect: Option<Expect>,
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader
@@ -429,7 +587,7 @@ impl Drop for Landing {
         if inflight
             .flights
             .get(&self.key)
-            .is_some_and(|(generation, _, _, _)| *generation == self.generation)
+            .is_some_and(|(generation, _, _, _, _)| *generation == self.generation)
         {
             inflight.flights.remove(&self.key);
         }
@@ -448,6 +606,16 @@ mod tests {
 
     use super::*;
 
+    fn entry(data: &'static [u8]) -> Entry {
+        Entry {
+            data: Bytes::from_static(data),
+            posted: Posted {
+                offset: 0,
+                announced: data.len() as u64,
+            },
+        }
+    }
+
     #[test]
     fn replacing_background_flights_preserves_sharing_and_cleanup() {
         for background in [Workload::Health, Workload::Queue] {
@@ -456,14 +624,20 @@ mod tests {
             let flight =
                 |workload| cache.flight(&client, "priority@test", workload, None, None, None);
             let (original, joined) = flight(background);
-            assert!(!joined);
+            assert!(joined.is_none());
             let (follower, joined) = flight(background);
-            assert!(joined, "background readers still share");
+            assert!(joined.is_some(), "background readers still share");
             let (playback, joined) = flight(Workload::Stream);
-            assert!(!joined, "playback replaces the background flight");
+            assert!(joined.is_none(), "playback replaces the background flight");
             drop((original, follower));
-            assert!(flight(Workload::Stream).1, "old cleanup preserves playback");
-            assert!(flight(background).1, "background can join playback");
+            assert!(
+                flight(Workload::Stream).1.is_some(),
+                "old cleanup preserves playback"
+            );
+            assert!(
+                flight(background).1.is_some(),
+                "background can join playback"
+            );
             drop(playback);
             assert!(cache.inflight.lock().unwrap().flights.is_empty());
         }
@@ -480,7 +654,7 @@ mod tests {
         });
         let inserting = std::thread::spawn({
             let cache = Arc::clone(&cache);
-            move || cache.remember("<old@test>", Bytes::from_static(b"old"))
+            move || cache.remember("<old@test>", entry(b"old"), false)
         });
         entered.recv_timeout(Duration::from_secs(10)).unwrap();
         assert!(
@@ -496,7 +670,7 @@ mod tests {
 
         cache.set_memory(true, 1 << 20);
         assert!(cache.memory.get("<old@test>").is_none());
-        cache.remember("<new@test>", Bytes::from_static(b"new"));
+        cache.remember("<new@test>", entry(b"new"), false);
         assert!(cache.memory.get("<new@test>").is_some());
     }
 

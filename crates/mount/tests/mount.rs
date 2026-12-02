@@ -72,6 +72,7 @@ async fn reads_the_tree_through_the_kernel() {
                 (
                     article.message_id.clone(),
                     infinidysk_nntp::Body {
+                        announced: data.len() as u64,
                         data: data.into(),
                         offset: start as u64,
                         file_size,
@@ -408,4 +409,55 @@ async fn reads_the_tree_through_the_kernel() {
         vfs.sessions().pending_ops().is_empty(),
         "every metadata call replied"
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse and the FUSE control filesystem"]
+async fn the_smallest_background_limit_reaches_the_kernel() {
+    let tmp = std::env::temp_dir().join(format!("infinidysk-fuse-{}", ItemId::new()));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let db = Db::connect(&format!("sqlite:{}", tmp.join("db.sqlite").display()))
+        .await
+        .unwrap();
+    let mount = tmp.join("mnt");
+    let mount_str = mount.to_str().unwrap().to_owned();
+    let vfs = Arc::new(Vfs::new(
+        db.clone(),
+        Arc::new(Client::new([])),
+        Budget::new(1 << 20),
+        1 << 20,
+        &mount_str,
+    ));
+    let cancel = CancellationToken::new();
+    let (state, mut kernel) = tokio::sync::watch::channel(Err(String::new()));
+    let task = tokio::spawn(run(
+        vfs,
+        Arc::new(infinidysk_mount::Invalidator::default()),
+        Config {
+            mount_dir: mount.clone(),
+            uid: nix::unistd::geteuid().as_raw(),
+            gid: nix::unistd::getegid().as_raw(),
+            max_read: 1 << 20,
+            max_readahead: 5_000_000,
+            max_background: 1,
+            epoch_times: false,
+        },
+        state,
+        cancel.clone(),
+    ));
+    let reported = tokio::time::timeout(Duration::from_secs(10), kernel.wait_for(Result::is_ok))
+        .await
+        .ok()
+        .and_then(|k| (*k.ok()?).clone().ok());
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(10), task)
+        .await
+        .expect("the mount stops after cancellation")
+        .unwrap();
+    db.close().await;
+    std::fs::remove_dir_all(&tmp).ok();
+    let reported = reported.expect("the mount reports its kernel limits");
+    assert_eq!(reported.max_background, Some(1));
+    // Linux ignores a threshold of 0 in INIT and keeps its default of 9.
+    assert_eq!(reported.congestion_threshold, Some(1));
 }

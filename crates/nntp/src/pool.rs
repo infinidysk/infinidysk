@@ -8,8 +8,9 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::trace::{Outcome, Probe, Reason, Step};
 use tokio::sync::{Notify, mpsc, oneshot};
+use tokio_util::sync::CancellationToken;
 
-use crate::article::Body;
+use crate::article::{Body, Expect};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{Downloads, Permit};
@@ -64,6 +65,9 @@ pub struct Pool {
     busy: Arc<AtomicUsize>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
+    /// Cancelled by [`retire`](Self::retire): connects still on their way to the
+    /// provider stop, so a retired route opens no socket after the cutover.
+    retired: CancellationToken,
     /// Counts every failed connect, background ones included.
     stats: Arc<Stats>,
     stream_wait: Duration,
@@ -89,6 +93,8 @@ struct State {
     failed_at: Option<Instant>,
     /// Why that connect failed; cleared once one succeeds.
     connect_error: Option<Arc<str>>,
+    /// That connect failed at the SOCKS5 proxy, not at the provider.
+    route_failed: bool,
     connected: bool,
 }
 
@@ -153,6 +159,9 @@ impl State {
 pub(crate) enum Failure {
     /// No connection could be opened and none was live: the provider is unreachable.
     Connect(Error),
+    /// No connection could be opened and none was live because the SOCKS5 proxy failed.
+    /// Says nothing about the provider.
+    Route(Error),
     Request(Error),
 }
 
@@ -177,8 +186,8 @@ pub(crate) struct Tag {
     pub(crate) stats: Option<Arc<Stats>>,
     pub(crate) probe: Option<Probe>,
     pub(crate) progress: Option<Progress>,
-    /// Expected `=ypart` offset; see [`Connection::read_body_with`].
-    pub(crate) begin: Option<u64>,
+    /// Where the article must be posted; see [`Connection::read_body_with`].
+    pub(crate) expect: Option<Expect>,
     /// Gets bodies whose caller left before they arrived.
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
     /// Waits for a connection with nothing in flight rather than pipeline behind
@@ -195,7 +204,7 @@ impl Tag {
         stats: None,
         probe: None,
         progress: None,
-        begin: None,
+        expect: None,
         sink: None,
         fresh: false,
         remember: true,
@@ -280,9 +289,30 @@ impl Drop for Request {
 
 /// Held for exactly the life of one request; dropping it is the completion.
 struct Ticket {
+    // Before `_download`, so the count drops before the slots go to the next waiter.
+    _held: Option<Held>,
     _download: Permit,
     _load: Load,
     _busy: Load,
+}
+
+/// A permit's slots counted in its requester's [`Probe::held`] for as long as it holds
+/// them, so the count cannot drift from the permits.
+struct Held(Arc<AtomicUsize>, usize);
+
+impl Held {
+    fn count(probe: Option<&Probe>, download: &Permit) -> Option<Self> {
+        let held = probe?.held.as_ref()?;
+        let slots = download.slots();
+        held.fetch_add(slots, Ordering::Relaxed);
+        Some(Self(Arc::clone(held), slots))
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        self.0.fetch_sub(self.1, Ordering::Relaxed);
+    }
 }
 
 pub(crate) struct Load(Arc<AtomicUsize>, Option<Arc<Notify>>);
@@ -319,6 +349,7 @@ impl Pool {
         if config.max_connections == 0 || config.pipeline_depth == 0 {
             return Err(Error::InvalidArgument("pool config"));
         }
+        let retired = endpoint.route.retired.child_token();
         Ok(Self {
             endpoint,
             config,
@@ -326,6 +357,7 @@ impl Pool {
             busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
+            retired,
             stats: Arc::default(),
             stream_wait: STREAM_WAIT,
             weight_large: false,
@@ -355,7 +387,9 @@ impl Pool {
         validate_message_id(message_id)?;
         match self.fetch(Command::Body, message_id, &Tag::UNTRACKED).await {
             Ok(body) => body.ok_or(Error::Protocol),
-            Err(Failure::Connect(error) | Failure::Request(error)) => Err(error),
+            Err(Failure::Connect(error) | Failure::Route(error) | Failure::Request(error)) => {
+                Err(error)
+            }
         }
     }
 
@@ -364,7 +398,9 @@ impl Pool {
         validate_message_id(message_id)?;
         match self.fetch(Command::Stat, message_id, &Tag::UNTRACKED).await {
             Ok(_) => Ok(()),
-            Err(Failure::Connect(error) | Failure::Request(error)) => Err(error),
+            Err(Failure::Connect(error) | Failure::Route(error) | Failure::Request(error)) => {
+                Err(error)
+            }
         }
     }
 
@@ -416,6 +452,25 @@ impl Pool {
         state.workers.clear();
         drop(state);
         self.changed.notify_waiters();
+    }
+
+    /// [`close`](Self::close), and stops connects still resolving, connecting or
+    /// negotiating with a proxy; a handshake that reached the provider finishes and
+    /// says QUIT. For a route that must open no more sockets.
+    pub(crate) fn retire(&self) {
+        self.close();
+        self.retired.cancel();
+    }
+
+    /// Closed: it takes no new requests.
+    pub(crate) fn is_closing(&self) -> bool {
+        self.retired.is_cancelled() || self.lock().closing
+    }
+
+    /// Why the last connect failed while none was open; `None` once one opens.
+    #[must_use]
+    pub fn connect_error(&self) -> Option<Arc<str>> {
+        self.lock().connect_error.clone()
     }
 
     pub(crate) fn occupied(&self) -> usize {
@@ -480,6 +535,16 @@ impl Pool {
     /// Download permits not in use, across every pool sharing them.
     pub(crate) fn free_permits(&self) -> usize {
         self.downloads.available_permits()
+    }
+
+    /// Download permits in all, across every pool sharing them.
+    pub(crate) fn total_permits(&self) -> usize {
+        self.downloads.total_permits()
+    }
+
+    /// The budget this pool shares with the others.
+    pub(crate) const fn downloads(&self) -> &Arc<Downloads> {
+        &self.downloads
     }
 
     /// In-flight requests per mille of capacity.
@@ -549,10 +614,16 @@ impl Pool {
         loop {
             let admitted = tokio::time::Instant::now();
             let deadline = stream.then(|| admitted + budget);
-            let acquire = self.downloads.acquire(
-                stream,
-                self.weight(tag.probe.as_ref().map(|probe| probe.size)),
-            );
+            let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            // A route change retires this pool while the request waits for a slot in its
+            // old queue; it leaves at once so the client moves it to the new pools.
+            let acquire = async {
+                tokio::select! {
+                    biased;
+                    () = self.retired.cancelled() => None,
+                    permit = self.downloads.acquire(stream, weight) => permit,
+                }
+            };
             let download = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                     .await
@@ -560,6 +631,7 @@ impl Pool {
                 None => acquire.await,
             }
             .ok_or(Failure::Request(Error::Closed))?;
+            let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
             let (tx, load, ahead, connection) = self.worker(stream, tag.fresh, deadline).await?;
             budget = budget.saturating_sub(admitted.elapsed());
@@ -569,6 +641,7 @@ impl Pool {
                 connection,
             });
             let ticket = Ticket {
+                _held: held,
                 _download: download,
                 _load: load,
                 _busy: Load::acquire(&self.busy),
@@ -626,7 +699,7 @@ impl Pool {
             changed.as_mut().enable();
             let (reserved, live, held) = {
                 let mut state = self.lock();
-                if state.closing {
+                if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
                 }
                 state.workers.retain(|w| !w.tx.is_closed());
@@ -673,7 +746,11 @@ impl Pool {
                             .failed_at
                             .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF) =>
                     {
-                        return Err(Failure::Connect(Error::Unavailable));
+                        return Err(if state.route_failed {
+                            Failure::Route(Error::Unavailable)
+                        } else {
+                            Failure::Connect(Error::Unavailable)
+                        });
                     }
                     _ if spare => {
                         state.reserve(1);
@@ -717,6 +794,12 @@ impl Pool {
                 (Some(held), Some(deadline)) => Some(held.min(deadline)),
                 (held, deadline) => held.or(deadline),
             };
+            let changed = async {
+                tokio::select! {
+                    () = changed => {},
+                    () = self.retired.cancelled() => {},
+                }
+            };
             match wake {
                 Some(until) => {
                     let _ = tokio::time::timeout_at(until, changed).await;
@@ -741,6 +824,7 @@ impl Pool {
         let (endpoint, config) = (self.endpoint.clone(), self.config);
         let usage = endpoint.usage().cloned();
         let stats = Arc::clone(&self.stats);
+        let retired = self.retired.clone();
         async move {
             if slot.lock().closing {
                 return Err(Failure::Request(Error::Closed));
@@ -748,14 +832,13 @@ impl Pool {
             let started = Instant::now();
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
-            let conn = match Connection::connect_staged_until(&endpoint, until).await {
+            let conn = match Connection::connect_staged_until(&endpoint, until, &retired).await {
                 Ok(conn) => conn,
                 Err((stage, error)) => {
                     let mut state = slot.lock();
-                    if state.closing {
+                    if state.closing || retired.is_cancelled() {
                         return Err(Failure::Request(Error::Closed));
                     }
-                    stats.connect_failed();
                     let live = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
                     // Excludes this handshake's reservation.
                     let others = live + state.connecting - 1;
@@ -763,9 +846,33 @@ impl Pool {
                     let (host, port) = (endpoint.host(), endpoint.port());
                     let reason = error.connect_problem();
                     let stage_label = stage.label();
+                    // The shared proxy failed: it reports the outage once, for every
+                    // provider, and the provider is not blamed.
+                    let route = match (&error, endpoint.proxy()) {
+                        (Error::Proxy(_), Some(proxy)) => {
+                            proxy.failed(host, &reason);
+                            true
+                        }
+                        _ => false,
+                    };
+                    // A proxy outage is not the provider's connect failure.
+                    if !route {
+                        stats.connect_failed();
+                    }
                     let result = if others == 0 {
-                        // Warn once per outage; retries while it lasts are debug.
-                        if state.failed_at.replace(now).is_none() {
+                        // The first provider failure after a proxy outage starts its own.
+                        let first = state.failed_at.replace(now).is_none() || state.route_failed;
+                        state.route_failed = route;
+                        if route {
+                            tracing::debug!(
+                                host,
+                                port,
+                                stage = stage_label,
+                                reason,
+                                "provider connect failed at the SOCKS5 proxy"
+                            );
+                        } else if first {
+                            // Warn once per outage; retries while it lasts are debug.
                             tracing::warn!(
                                 host,
                                 port,
@@ -783,7 +890,11 @@ impl Pool {
                             );
                         }
                         state.connect_error = Some(reason.into());
-                        Err(Failure::Connect(error))
+                        Err(if route {
+                            Failure::Route(error)
+                        } else {
+                            Failure::Connect(error)
+                        })
                     } else {
                         if stage.reached() {
                             // Turned away after accepting: likely the provider's connection
@@ -812,7 +923,8 @@ impl Pool {
                                     "provider still refuses more connections"
                                 );
                             }
-                        } else if state.back_off(started, now) {
+                        } else if state.back_off(started, now) && !route {
+                            // All failed dials need pacing. The proxy reports its own outage.
                             tracing::warn!(
                                 host,
                                 port,
@@ -845,7 +957,8 @@ impl Pool {
                 let shared = Arc::clone(&slot.state);
                 let changed = Arc::clone(&slot.changed);
                 let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
-                if !state.closing {
+                if !state.closing && !retired.is_cancelled() {
+                    state.route_failed = false;
                     if let Some(backoff) = state.backoff.take() {
                         tracing::info!(
                             host = endpoint.host(),
@@ -1076,7 +1189,7 @@ async fn run(
         });
         let result = match request.command {
             Command::Body => conn
-                .read_body_with(request.tag.progress.as_ref(), request.tag.begin, || {
+                .read_body_with(request.tag.progress.as_ref(), request.tag.expect, || {
                     request.tag.step(Step::Receiving { provider });
                 })
                 .await

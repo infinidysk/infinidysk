@@ -5,6 +5,7 @@ pub mod blob;
 pub mod crypt;
 pub mod media;
 mod meta;
+pub mod name;
 pub mod repair;
 pub mod trace;
 pub mod wait;

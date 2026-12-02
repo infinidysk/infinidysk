@@ -379,6 +379,52 @@ class ChartTests(unittest.TestCase):
         )
         self.assertEqual(variables["INFINIDYSK__METRICS__PROMETHEUS"]["value"], "true")
 
+    def test_fullname_override_and_pod_annotations(self):
+        documents = self.render({
+            "fullnameOverride": "media",
+            "podAnnotations": {"fixture.example/backup": "true"},
+            "secretSettings": {"webdav.password": "fixture-password"},
+        }, release_name="fixture")
+        names = {document["kind"]: document["metadata"]["name"] for document in documents}
+        self.assertEqual(names, {
+            "Deployment": "media", "Service": "media",
+            "PersistentVolumeClaim": "media-config", "Secret": "media-settings",
+        })
+        deployment = self.resource(documents, "Deployment")
+        self.assertEqual(
+            deployment["metadata"]["labels"]["app.kubernetes.io/instance"], "fixture"
+        )
+        pod = deployment["spec"]["template"]
+        self.assertEqual(
+            pod["spec"]["volumes"][0]["persistentVolumeClaim"]["claimName"], "media-config"
+        )
+        self.assertEqual(
+            self.container(documents)["envFrom"][0]["secretRef"]["name"], "media-settings"
+        )
+        annotations = pod["metadata"]["annotations"]
+        self.assertEqual(annotations["fixture.example/backup"], "true")
+        self.assertRegex(annotations["checksum/settings"], "^[0-9a-f]{64}$")
+        # The chart's checksum wins over a pod annotation with the same key.
+        overridden = self.render({
+            "podAnnotations": {"checksum/settings": "fixture"},
+            "secretSettings": {"webdav.password": "fixture-password"},
+        })
+        self.assertRegex(
+            self.resource(overridden, "Deployment")["spec"]["template"]["metadata"]
+            ["annotations"]["checksum/settings"],
+            "^[0-9a-f]{64}$",
+        )
+        # A release upgraded with --reuse-values has neither key.
+        self.assertEqual(
+            self.render({"fullnameOverride": None, "podAnnotations": None}),
+            self.render(),
+        )
+        # An override lifts the release name rule; the label keeps the release name.
+        self.render({"fullnameOverride": "media"}, release_name="media.test")
+        self.assertNotIn(
+            "annotations", self.resource(self.render(), "Deployment")["spec"]["template"]["metadata"]
+        )
+
     def test_invalid_values_fail_before_install(self):
         shared = {"enabled": True, "hostMountPath": "/var/lib/infinidysk-fixture"}
         node = {"kubernetes.io/hostname": "fixture-node"}
@@ -408,7 +454,12 @@ class ChartTests(unittest.TestCase):
         with self.subTest(error="release name"):
             self.render(
                 release_name="media.test",
-                error="release name must start with a lowercase letter",
+                error="release name must be at most 63 characters",
+            )
+        with self.subTest(error="fullnameOverride"):
+            self.render(
+                {"fullnameOverride": "Media"},
+                error="fullnameOverride",
             )
         for values, error in cases:
             with self.subTest(error=error):

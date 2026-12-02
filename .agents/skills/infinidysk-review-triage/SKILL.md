@@ -10,7 +10,10 @@ description: How to address CodeRabbit reviews and GitHub Code Quality / code sc
 1. Reply to every comment with what you fixed (with the commit) or why you skipped or declined it.
 2. Resolve **every** CodeRabbit thread, including skipped or declined ones, so CodeRabbit can review again.
 3. Check that no CodeRabbit thread is still open, e.g. the `reviewThreads { isResolved }` GraphQL query and `resolveReviewThread`.
-4. Check the PR review state. Resolving threads does not dismiss a changes-requested review. If it still blocks the PR, request another review by commenting `@coderabbitai full review` (CodeRabbit rejects `@coderabbitai review`), or report the blocker for an authorized maintainer. Never dismiss a review just to bypass protection.
+4. Check the PR review state. Resolving threads does not dismiss a changes-requested review. Incremental reviews are off in this repo, so a push does not review the fixes. The only way to clear the review is `@coderabbitai full review` (CodeRabbit rejects `@coderabbitai review`). A full review reads the whole diff again and often finds new edge cases, so requesting one after every fix never ends.
+5. Request a full review only after you have fixed every finding of the round, and at most twice per PR. If CodeRabbit answers "Review rate limited", do not retry. If the second full review still requests changes, or you are rate limited, stop and report the open findings and the blocker for an authorized maintainer. Never dismiss a review just to bypass protection.
+
+When findings come back as variants of one bug (for example, several races where a late async result changes newer UI state), stop patching each case. Fix the whole class once, name the class in the commit message and in your replies, and list the cases the fix covers.
 
 ## Code Quality and code scanning
 
