@@ -571,6 +571,53 @@ async fn a_late_write_for_a_changed_source_is_taken_back() {
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
+/// A row left at its intent whose source is gone while the target holds the new pointer:
+/// an Arr or a user may have finished the move while we were down. Who wrote the target
+/// is unknown and it may be the only pointer left, so it stays.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_resumed_row_keeps_a_target_whose_source_is_gone() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let written = "http://x/view/a.mkv?downloadKey=k";
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: written.to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    std::fs::remove_file(&source).unwrap();
+    std::fs::write(&target, written).unwrap();
+
+    let settings = f.library.settings().await;
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the row is done");
+    assert_eq!(waiting, None);
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        written,
+        "the target stays"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
 /// A run that could not read a library file leaves the grace period of a replaced key
 /// unstarted; a run that reads every file starts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

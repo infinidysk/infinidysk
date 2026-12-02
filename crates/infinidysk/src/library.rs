@@ -1513,9 +1513,9 @@ impl Library {
 
     /// Runs the journal steps of `c` from its state. Returns whether it converted; when
     /// the source changed meanwhile, what was done is undone. `resumed`: after a restart,
-    /// a missing source was removed by us, and a target in the new form may be the late
-    /// write of an earlier attempt. Source and target share a folder, which lies in one
-    /// of `folders`.
+    /// a source missing after the move was removed by us, and a target in the new form
+    /// beside a replaced source may be the late write of an earlier attempt. Source and
+    /// target share a folder, which lies in one of `folders`.
     async fn steps(
         &self,
         mut c: Conversion,
@@ -1537,8 +1537,10 @@ impl Library {
                 self.gates
                     .run(&folder, move |_| {
                         let root = Root::below(&folders, &s)?;
-                        if holds(&root, &s, &from)? != Some(true) {
-                            return Ok(Err(None));
+                        match holds(&root, &s, &from)? {
+                            Some(true) => {}
+                            Some(false) => return Ok(Write::SourceChanged),
+                            None => return Ok(Write::SourceGone),
                         }
                         match fs::symlink_metadata(&t) {
                             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -1548,31 +1550,37 @@ impl Library {
                                     || classify(&t, &meta, &Known::any())
                                         .is_ok_and(|f| f.is_some_and(|f| f.item == item));
                                 if !same {
-                                    return Ok(Err(Some(format!(
+                                    return Ok(Write::Taken(format!(
                                         "{} already exists and is not ours",
                                         t.display()
-                                    ))));
+                                    )));
                                 }
-                                return Ok(Ok(()));
+                                return Ok(Write::Done);
                             }
                         }
                         put(&root, &t, &to, owner)?;
-                        Ok(Ok(()))
+                        Ok(Write::Done)
                     })
                     .await
             };
             match written.map_err(Fault::from) {
-                Ok(Ok(())) => {}
-                Ok(Err(conflict)) => {
-                    if conflict.is_none() && resumed {
-                        // The source changed after an earlier attempt, whose write may
-                        // have landed after it gave up: that target is taken back too.
+                Ok(Write::Done) => {}
+                Ok(conflict) => {
+                    // The source was replaced after an earlier attempt, whose write may
+                    // have landed after it gave up: that target is taken back too. A
+                    // source that is gone may have been moved to the target by an Arr
+                    // or a user while we were down. Who wrote the target is unknown
+                    // then, and it may be the only pointer left, so it stays.
+                    if resumed && matches!(conflict, Write::SourceChanged) {
                         self.take_back(&c, &to, folders).await?;
                     }
                     self.writing(db.forget_conversion(&c.source))
                         .await
                         .map_err(|e| Fault::Wait(e.to_string()))?;
-                    return conflict.map_or(Ok(false), |reason| Err(Fault::File(reason)));
+                    return match conflict {
+                        Write::Taken(reason) => Err(Fault::File(reason)),
+                        _ => Ok(false),
+                    };
                 }
                 // The write may still land: the row stays at its intent, and the next run
                 // looks at what the target holds before it goes on.
@@ -2754,6 +2762,18 @@ pub(crate) fn folders(settings: &Settings) -> Vec<PathBuf> {
         .map(|d| PathBuf::from(&d.path))
         .chain(std::iter::once(PathBuf::from(&settings.imports.strm_dir)))
         .collect()
+}
+
+/// What the write step of a conversion found.
+enum Write {
+    /// The target holds the new pointer.
+    Done,
+    /// The source holds something other than the pointer the conversion started from.
+    SourceChanged,
+    /// The source is not there.
+    SourceGone,
+    /// The target holds something that is not ours.
+    Taken(String),
 }
 
 /// What a walk found, and the links and STRMs it could not read.
