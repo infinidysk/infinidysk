@@ -508,6 +508,11 @@ impl Pool {
         self.downloads.total_permits()
     }
 
+    /// The budget this pool shares with the others.
+    pub(crate) const fn downloads(&self) -> &Arc<Downloads> {
+        &self.downloads
+    }
+
     /// In-flight requests per mille of capacity.
     pub(crate) fn busy_permille(&self) -> usize {
         let capacity = self.config.max_connections * self.config.pipeline_depth;

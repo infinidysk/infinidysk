@@ -1112,6 +1112,40 @@ async fn a_stalled_stream_read_fails_over_without_retrying() {
     assert_eq!((stalled.body_commands(), backup.body_commands()), (1, 1));
 }
 
+#[tokio::test]
+async fn total_permits_is_unknown_while_a_replaced_budget_still_holds_slots() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let id = corpus.articles[0].message_id.clone();
+    let (arrived, release) = server.hold_article(&id);
+    let port = server.addr().port();
+    let client = Arc::new(Client::new([provider(port, 0, None, &Downloads::new(4))]));
+    assert_eq!(client.total_permits(), Some(4));
+    let fetch = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { body(&client, &id).await.map(drop) }
+    });
+    arrived.await.unwrap();
+
+    client.replace([provider(port, 0, None, &Downloads::new(2))]);
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "a slot of the old budget counts against neither total"
+    );
+    release.send(()).unwrap();
+    fetch.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.total_permits() != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the new budget counts once the old one drains");
+}
+
 /// A provider whose new handshakes hang once one connection is open, that connection
 /// busy with a BODY held for 600 ms, and a healthy backup one level down.
 async fn hung_connects(
