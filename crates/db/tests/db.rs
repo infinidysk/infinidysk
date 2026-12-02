@@ -1594,6 +1594,61 @@ async fn replacement_charges(db: &Db) {
         [fell_back]
     );
 
+    // A fallback search started near the end of its wait's window links a successor
+    // created after that window: the window counts from the search.
+    let late = ItemId::new();
+    let late_wait = db
+        .track_replacement(late, "/l", arr, "episode", &[26], Some("late"), 21 * DAY)
+        .await
+        .expect("track");
+    let searched = 21 * DAY + W - 10;
+    allowed(
+        charge(late_wait, late, &[26], searched)
+            .await
+            .expect("charge"),
+    );
+    db.start_fallback(late_wait, searched).await.expect("start");
+    let after_window = db
+        .link_replacement(arr, "episode", &[26], ItemId::new(), 21 * DAY + W + 5, "f")
+        .await
+        .expect("link");
+    assert_eq!(
+        after_window.iter().map(|r| r.item).collect::<Vec<_>>(),
+        [late]
+    );
+
+    // Ending a repair closes its unfinished attempt, so no later repair continues it
+    // without room; the media it charged stays counted. A grant asked after the repair
+    // began belongs to a newer request and stays.
+    let ended = ItemId::new();
+    allowed(begin(ended, &[27], 22 * DAY).await.expect("begin"));
+    fill(&[27], 2, 22 * DAY).await;
+    db.end_repair(ended, 22 * DAY + 1, 22 * DAY + 2)
+        .await
+        .expect("end");
+    assert_eq!(
+        begin(ended, &[27], 22 * DAY + 3).await.expect("begin"),
+        Admission::Capped {
+            until: 22 * DAY + W
+        },
+        "a closed attempt is not continued"
+    );
+    assert!(
+        db.grant_replacement(ended, "/n", 22 * DAY + 4)
+            .await
+            .expect("grant")
+    );
+    db.end_repair(ended, 22 * DAY + 3, 22 * DAY + 5)
+        .await
+        .expect("end");
+    assert!(
+        matches!(
+            begin(ended, &[27], 22 * DAY + 6).await.expect("begin"),
+            Admission::Allowed { granted: true, .. }
+        ),
+        "a newer grant stays"
+    );
+
     // The first conclusive check of a recent file is kept.
     let content = db
         .item(ItemId::CONTENT)

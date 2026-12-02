@@ -814,9 +814,9 @@ impl Health {
             .await?;
         // A successor linked before this is reported here; one linked after it reads the
         // result `report_replacement` keeps, in `replacement_imported`. A file that passes
-        // needs no repair, so a grant left from one has ended with it.
+        // needs no repair, so the repair asked before this check began has ended.
         if let Some(result) = passed {
-            self.db.retire_grant(item.id).await?;
+            self.db.end_repair(item.id, started, now_ms()).await?;
             report_replacement(&self.db, item, result).await?;
         }
         Ok(())
@@ -898,14 +898,17 @@ impl Health {
         settings: &Settings,
         writing: &mut Writing,
     ) -> Result<(), Error> {
+        // When this step began: if it ends the repair, it ends only what was asked before.
+        let now = now_ms();
         if !settings.auto_repair {
-            return self.give_up(item, status, "automatic repair is off").await;
+            return self
+                .give_up(item, status, "automatic repair is off", now)
+                .await;
         }
         if !self.par2 && status.repair_attempts >= REPAIR_BUDGET {
             let reason = "repeated replacements brought no working copy";
-            return self.give_up(item, status, reason).await;
+            return self.give_up(item, status, reason, now).await;
         }
-        let now = now_ms();
         if (self.in_use)(item.id) {
             tracing::debug!(path = %item.path, "file is open; repair waits");
             let next = HealthStatus {
@@ -917,7 +920,7 @@ impl Health {
         }
         if self.db.item_remap_pending(item.id).await? {
             let reason = "its Arr is rescanning a converted library file";
-            return self.retry(item, status, reason, true).await;
+            return self.retry(item, status, reason, true, now).await;
         }
         let lookup = if status.repair_attempts >= REPAIR_BUDGET {
             Lookup::Unrepairable("repeated replacements brought no working copy".to_owned())
@@ -986,12 +989,14 @@ impl Health {
                         .await?;
                         Ok(self.db.delete_item(item.id).await?)
                     }
-                    UnownedAction::ActionNeeded => self.give_up(item, status, &reason).await,
+                    UnownedAction::ActionNeeded => self.give_up(item, status, &reason, now).await,
                 };
             }
-            Lookup::Unrepairable(reason) => return self.give_up(item, status, &reason).await,
+            Lookup::Unrepairable(reason) => {
+                return self.give_up(item, status, &reason, now).await;
+            }
             Lookup::Failed { message, transient } => {
-                return self.retry(item, status, &message, transient).await;
+                return self.retry(item, status, &message, transient, now).await;
             }
         };
         let (kind, ids) = owner.searches();
@@ -1034,7 +1039,7 @@ impl Health {
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
                 return self
-                    .retry(item, status, &message, error.is_transient())
+                    .retry(item, status, &message, error.is_transient(), now)
                     .await;
             }
         };
@@ -1050,7 +1055,7 @@ impl Health {
                 granted,
             } => (attempt, new, granted),
             Admission::Capped { until } => {
-                return self.give_up(item, status, &capped(until)).await;
+                return self.give_up(item, status, &capped(until), now).await;
             }
         };
         // Blocklisting makes the Arr search, so the shared search limit applies first.
@@ -1092,7 +1097,7 @@ impl Health {
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
-                self.retry(item, status, &message, error.is_transient())
+                self.retry(item, status, &message, error.is_transient(), now)
                     .await
             }
         }
@@ -1180,6 +1185,7 @@ impl Health {
         status: HealthStatus,
         message: &str,
         transient: bool,
+        began: i64,
     ) -> Result<(), Error> {
         let now = now_ms();
         let mut next = status;
@@ -1198,7 +1204,7 @@ impl Health {
                     self.db.set_health(item.id, &next, status.recheck).await?;
                     return Ok(());
                 }
-                return self.give_up(item, next, message).await;
+                return self.give_up(item, next, message, began).await;
             }
             let backoff = (HOUR_MS << (next.repair_attempts - 1)).min(DAY_MS);
             tracing::warn!(path = %item.path, reason = %message, "repair request failed");
@@ -1230,9 +1236,16 @@ impl Health {
         Ok(())
     }
 
-    async fn give_up(&self, item: &Item, status: HealthStatus, reason: &str) -> Result<(), Error> {
-        // The repair ended; a grant the user gave for it must not pay for a later one.
-        self.db.retire_grant(item.id).await?;
+    /// Moves `item` to `action_needed`, ending the repair that the step begun at `began`
+    /// carried; see [`Db::end_repair`].
+    async fn give_up(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        reason: &str,
+        began: i64,
+    ) -> Result<(), Error> {
+        self.db.end_repair(item.id, began, now_ms()).await?;
         tracing::warn!(path = %item.path, reason = %reason, "broken file needs attention");
         self.record(item, HealthResult::Missing, Repair::ActionNeeded, reason)
             .await?;
@@ -1296,6 +1309,7 @@ impl Health {
                             item,
                             status,
                             "no replacement arrived after repeated requests",
+                            now,
                         )
                         .await;
                 }

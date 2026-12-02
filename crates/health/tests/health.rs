@@ -2656,10 +2656,25 @@ async fn a_refused_manual_repair_retires_its_grant() {
     let health = Health::new(db.clone(), client(&server), arr, settings)
         .unwrap()
         .with_arr_wait(Duration::ZERO);
+    // An earlier repair charged an attempt whose Arr reply was lost.
+    let begin =
+        |at| db.begin_replacement(item.id, &item.path, uuid::Uuid::nil(), "episode", &[1], at);
+    let earlier = begin(infinidysk_db::now_ms()).await.unwrap();
+    assert!(matches!(
+        earlier,
+        infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+    ));
     assert!(health.request_repair(item.id).await.unwrap());
     assert!(health.step().await.unwrap());
     let status = db.health(item.id).await.unwrap().unwrap().1;
     assert_eq!(status.state, HealthState::ActionNeeded);
+    assert!(
+        matches!(
+            begin(infinidysk_db::now_ms()).await.unwrap(),
+            infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+        ),
+        "the ended repair's attempt is closed"
+    );
     assert!(
         db.grant_replacement(item.id, &item.path, infinidysk_db::now_ms())
             .await

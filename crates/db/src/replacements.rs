@@ -45,11 +45,12 @@ pub struct Replaced {
 
 /// The open attempt of an item that Arr `$3` may use for kind `$4`: a grant no repair
 /// used yet first, else its own unfinished attempt; newest first. Another Arr's
-/// unfinished attempt does not hide either. An attempt with a successor is closed: the
+/// unfinished attempt does not hide either. The window counts from the latest request's
+/// start, a fallback search's included. An attempt with a successor is closed: the
 /// successor vouches only for the media it covered when linked, so that set must not grow.
 const OPEN: &str = "SELECT id, instance_id FROM replacement_attempts \
                     WHERE item_id = $1 AND requested_at IS NULL AND successor IS NULL \
-                    AND created_at > $2 \
+                    AND COALESCE(eligible_from, created_at) > $2 \
                     AND (instance_id IS NULL OR (instance_id = $3 AND kind = $4)) \
                     ORDER BY CASE WHEN instance_id IS NULL THEN 0 ELSE 1 END, \
                     created_at DESC LIMIT 1";
@@ -450,13 +451,30 @@ impl Db {
         Ok(())
     }
 
-    /// Retires the unused grant of `item`: the repair the user asked for ended without a
-    /// call it would pay for, so no later automatic repair may use it.
-    pub async fn retire_grant(&self, item: ItemId) -> Result<(), Error> {
-        let sql = "DELETE FROM replacement_attempts \
-                   WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
+    /// Ends the repair of `item` that began at or before `began` (Unix ms), at `now`: the
+    /// file needs attention, or a check found it whole. Its unused grant is retired, so
+    /// no later automatic repair uses it, and its unfinished attempt is closed, so none
+    /// continues it without room; the media that attempt charged stays counted in the
+    /// window. A grant or attempt made after `began` belongs to a newer request and stays.
+    pub async fn end_repair(&self, item: ItemId, began: i64, now: i64) -> Result<(), Error> {
+        let grants = "DELETE FROM replacement_attempts \
+                      WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL \
+                      AND created_at <= $2";
+        let attempts = "UPDATE replacement_attempts SET requested_at = $3 \
+                        WHERE item_id = $1 AND instance_id IS NOT NULL \
+                        AND requested_at IS NULL AND created_at <= $2";
         let _serial = self.replacements.lock().await;
-        on!(self, pool => sqlx::query(sql).bind(item.0).execute(pool).await?.rows_affected());
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            sqlx::query(grants).bind(item.0).bind(began).execute(&mut *tx).await?;
+            sqlx::query(attempts)
+                .bind(item.0)
+                .bind(began)
+                .bind(now)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+        });
         Ok(())
     }
 
@@ -483,7 +501,8 @@ impl Db {
             let attempt: Option<Uuid> = sqlx::query_scalar(
                 "SELECT id FROM replacement_attempts \
                  WHERE item_id = $1 AND instance_id = $2 AND kind = $3 \
-                 AND requested_at IS NULL AND successor IS NULL AND created_at > $4 \
+                 AND requested_at IS NULL AND successor IS NULL \
+                 AND COALESCE(eligible_from, created_at) > $4 \
                  ORDER BY created_at DESC LIMIT 1",
             )
             .bind(item.0)
@@ -560,10 +579,10 @@ impl Db {
     /// recorded yet; returns those files. An attempt for media the successor covers only
     /// in part is left unlinked: one file of several cannot vouch for the rest.
     ///
-    /// `imported_at` is when `successor` was created (Unix ms). Only attempts in the window
-    /// before it count: an attempt that started later cannot have brought it, even when
-    /// its import is delivered again long after; after a fallback search, it must be
-    /// created at or after that search started ([`Self::start_fallback`]). An attempt that
+    /// `imported_at` is when `successor` was created (Unix ms). Only attempts whose latest
+    /// request started in the window before it count: the attempt's start, or its fallback
+    /// search's ([`Self::start_fallback`]). An attempt whose request started later cannot
+    /// have brought it, even when its import is delivered again long after. An attempt that
     /// awaits a known download is linked only by a file from that download (`download` is
     /// the one `successor` came from), and then even if the file arrived first: the Arr
     /// had queued it already.
@@ -584,7 +603,8 @@ impl Db {
                           FROM replacement_attempts a \
                           JOIN replacement_media m ON m.attempt_id = a.id \
                           WHERE a.successor IS NULL AND a.item_id <> $1 \
-                          AND a.instance_id = $2 AND a.kind = $3 AND a.created_at > $4 \
+                          AND a.instance_id = $2 AND a.kind = $3 \
+                          AND COALESCE(a.eligible_from, a.created_at) > $4 \
                           AND (a.awaited = $6 OR (a.awaited IS NULL \
                           AND COALESCE(a.eligible_from, a.created_at) <= $5))";
         let link = "UPDATE replacement_attempts SET successor = $2 \
@@ -727,10 +747,11 @@ impl Db {
         result.map(crate::health_result).transpose()
     }
 
-    /// Forgets attempts started before `before` that charged nothing since, and results
-    /// checked before it.
+    /// Forgets attempts started before `before` whose latest request also started before
+    /// it and that charged nothing since, and results checked before it.
     pub async fn prune_replacements(&self, before: i64) -> Result<(), Error> {
-        let attempts = "DELETE FROM replacement_attempts WHERE created_at < $1 \
+        let attempts = "DELETE FROM replacement_attempts \
+                        WHERE COALESCE(eligible_from, created_at) < $1 \
                         AND NOT EXISTS (SELECT 1 FROM replacement_media m \
                         WHERE m.attempt_id = replacement_attempts.id AND m.charged_at >= $1)";
         let results = "DELETE FROM replacement_results WHERE checked_at < $1";
