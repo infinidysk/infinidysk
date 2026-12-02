@@ -1597,33 +1597,33 @@ async fn reset_during_the_owner_lookup(end: End) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_is_searched_again_when_its_replacement_fails() {
-    failed_replacement(false, false, None, false).await;
+    failed_replacement(Scenario::Plain).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_waits_while_another_replacement_is_queued() {
-    failed_replacement(true, false, None, false).await;
+    failed_replacement(Scenario::Requeued).await;
 }
 
 /// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
 /// after other repairs filled the limit, the file stays hidden until its wait expires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
-    failed_replacement(false, true, None, false).await;
+    failed_replacement(Scenario::UnchargedAtLimit).await;
 }
 
 /// Other repairs filled the limit before this one, and the Arr queued a replacement by
 /// itself: the file hides while it arrives, and nothing is asked of the Arr.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_limit_still_hides_a_file_whose_replacement_is_queued() {
-    failed_replacement(false, true, Some(Limit::Replacements), false).await;
+    failed_replacement(Scenario::FullAtStart(Limit::Replacements)).await;
 }
 
 /// Other repairs used the episode's searches, and the Arr queued a replacement by itself:
 /// the file hides while it arrives, and nothing is asked of the Arr.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_search_limit_still_hides_a_file_whose_replacement_is_queued() {
-    failed_replacement(false, true, Some(Limit::Searches), false).await;
+    failed_replacement(Scenario::FullAtStart(Limit::Searches)).await;
 }
 
 /// By the time its replacement fails, the file also covers episode 6, which other repairs
@@ -1631,7 +1631,15 @@ async fn a_full_search_limit_still_hides_a_file_whose_replacement_is_queued() {
 /// deleted or searched.
 #[tokio::test(flavor = "multi_thread")]
 async fn searching_again_checks_the_limit_of_media_the_file_now_covers() {
-    failed_replacement(false, false, None, true).await;
+    failed_replacement(Scenario::Grows).await;
+}
+
+/// The Arr queued a replacement by itself, which failed. The fallback delete and search
+/// starts before its first call, so the import of the fallback's download that arrives
+/// while the call is still in flight links to the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_during_the_fallback_call_links_its_file() {
+    failed_replacement(Scenario::InFlight).await;
 }
 
 /// A limit that is full before a repair starts.
@@ -1663,24 +1671,71 @@ async fn fill_limit(db: &Db, episode: i64) {
     }
 }
 
-async fn failed_replacement(
+/// What a [`failed_replacement`] run sets up.
+#[derive(Clone, Copy)]
+enum Scenario {
+    /// The repair blocklists, and the grab it brings fails.
+    Plain,
+    /// As `Plain`, and the Arr queues another replacement once the first fails.
+    Requeued,
+    /// The Arr queued a replacement by itself, and the limit is full when it fails.
+    UnchargedAtLimit,
+    /// As `UnchargedAtLimit`, with `Limit` full before the repair starts.
+    FullAtStart(Limit),
+    /// As `Plain`; the file also covers episode 6, at its limit, when the grab fails.
+    Grows,
+    /// The Arr queued a replacement by itself, which fails; the fallback's import arrives
+    /// during its delete.
+    InFlight,
+}
+
+/// The fake Arr of [`failed_replacement`].
+#[derive(Clone)]
+struct FakeArr {
+    log: Log,
+    phase: Arc<AtomicU8>,
     queued: bool,
-    uncharged_at_limit: bool,
-    full_at_start: Option<Limit>,
+    grabbed_at: String,
     grows: bool,
-) {
+    /// Imports the fallback's file during the delete.
+    in_flight: Option<Db>,
+}
+
+async fn failed_replacement(scenario: Scenario) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
-    async fn arr(
-        State((log, phase, queued, grabbed_at, grows)): State<(
-            Log,
-            Arc<AtomicU8>,
-            bool,
-            String,
-            bool,
-        )>,
-        req: Request,
-    ) -> Json<Value> {
+    async fn arr(State(fake): State<FakeArr>, req: Request) -> Json<Value> {
+        let FakeArr {
+            log,
+            phase,
+            queued,
+            grabbed_at,
+            grows,
+            in_flight,
+        } = fake;
         let call = format!("{} {}", req.method(), req.uri());
+        // The fallback's download is imported before the delete's reply returns.
+        if let Some(db) = in_flight.filter(|_| call == "DELETE /api/v3/episodefile/7") {
+            let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+            let successor = Item::child(
+                &content,
+                "fallback.mkv",
+                infinidysk_core::ItemKind::Directory,
+            )
+            .unwrap();
+            db.insert(std::slice::from_ref(&successor), &[])
+                .await
+                .unwrap();
+            infinidysk_health::replacement_imported(
+                &db,
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                successor.id,
+                "fallback",
+            )
+            .await
+            .unwrap();
+        }
         if call == "POST /api/v3/command" {
             let body = axum::body::to_bytes(req.into_body(), 1 << 16)
                 .await
@@ -1721,6 +1776,18 @@ async fn failed_replacement(
         Json(answer)
     }
 
+    let queued = matches!(scenario, Scenario::Requeued);
+    let uncharged_at_limit = matches!(
+        scenario,
+        Scenario::UnchargedAtLimit | Scenario::FullAtStart(_)
+    );
+    let full_at_start = match scenario {
+        Scenario::FullAtStart(limit) => Some(limit),
+        _ => None,
+    };
+    let grows = matches!(scenario, Scenario::Grows);
+    let in_flight = matches!(scenario, Scenario::InFlight);
+
     let (articles, len) = mkv("h");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, job) = import(&server, &articles, len).await;
@@ -1735,17 +1802,22 @@ async fn failed_replacement(
     .unwrap();
     let log: Log = Arc::default();
     // Phase 3 starts with a replacement the Arr already queued on its own.
-    let phase = Arc::new(AtomicU8::new(if uncharged_at_limit { 3 } else { 0 }));
+    let phase = Arc::new(AtomicU8::new(if uncharged_at_limit || in_flight {
+        3
+    } else {
+        0
+    }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grabbed_at = jiff::Timestamp::now().to_string();
-    let app = axum::Router::new().fallback(arr).with_state((
-        Arc::clone(&log),
-        Arc::clone(&phase),
+    let app = axum::Router::new().fallback(arr).with_state(FakeArr {
+        log: Arc::clone(&log),
+        phase: Arc::clone(&phase),
         queued,
         grabbed_at,
         grows,
-    ));
+        in_flight: in_flight.then(|| db.clone()),
+    });
     tokio::spawn(async move { axum::serve(listener, app).await });
     let (_arr_tx, arr) = watch::channel(vec![Arr {
         id: uuid::Uuid::nil(),
@@ -1810,7 +1882,7 @@ async fn failed_replacement(
     );
     assert_eq!(
         (count(&blocklist), count(&delete), count(&search)),
-        (usize::from(!uncharged_at_limit), 0, 0)
+        (usize::from(!(uncharged_at_limit || in_flight)), 0, 0)
     );
 
     // While the grab downloads, the file stays hidden.
@@ -1827,6 +1899,14 @@ async fn failed_replacement(
     phase.store(2, Ordering::Relaxed);
     let status = reconcile().await;
     let calls = log.0.lock().unwrap().clone();
+    if in_flight {
+        assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
+        assert!(
+            db.replacement_linked(item.id).await.unwrap(),
+            "the import during the call links: {calls:?}"
+        );
+        return;
+    }
     if grows {
         assert_eq!(count(&blocklist), 1, "{calls:?}");
         assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
@@ -2495,4 +2575,95 @@ async fn a_resumed_repair_does_not_charge_media_no_call_covered() {
     );
     // Three other files still fit under episode 6's limit.
     fill_limit(&db, 6).await;
+}
+
+/// The blocklist reached the Arr, which queued a replacement, but its reply was lost, so
+/// no blocklist marker was stored. Finding the queued replacement finishes the charged
+/// attempt: once the wait expires, the file's next repair needs room like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_blocklist_reply_spends_its_charge() {
+    async fn arr(State(log): State<Log>, req: Request) -> Json<Value> {
+        if req.uri().path() == "/api/v3/queue/details" {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return Json(json!([{ "downloadId": "queued-1" }]));
+        }
+        sonarr(State(log), req).await
+    }
+    use infinidysk_db::replacements::Admission;
+    let (articles, len) = mkv("l");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    // The repair charged episode 5 and sent the blocklist; the reply never came.
+    let now = infinidysk_db::now_ms();
+    let begin =
+        || db.begin_replacement(item.id, &item.path, uuid::Uuid::nil(), "episode", &[5], now);
+    assert!(matches!(
+        begin().await.unwrap(),
+        Admission::Allowed { new: true, .. }
+    ));
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    let status = repair_once(&db, &health, item.id).await;
+    assert_eq!(status.state, HealthState::Hidden);
+    // Two other files fill the limit; the file's own next request is refused.
+    for _ in 0..2 {
+        let other = db
+            .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
+            .await
+            .unwrap();
+        let Admission::Allowed { attempt, .. } = other else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+    assert!(matches!(begin().await.unwrap(), Admission::Capped { .. }));
+}
+
+/// A manual repair that ends without a request retires its grant, so a later automatic
+/// repair of the same file cannot use it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_manual_repair_retires_its_grant() {
+    let (articles, len) = mkv("m");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        ..Settings::default()
+    });
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO);
+    assert!(health.request_repair(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    let status = db.health(item.id).await.unwrap().unwrap().1;
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert!(
+        db.grant_replacement(item.id, &item.path, infinidysk_db::now_ms())
+            .await
+            .unwrap(),
+        "no unused grant is left"
+    );
 }

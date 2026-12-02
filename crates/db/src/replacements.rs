@@ -433,8 +433,36 @@ impl Db {
         Ok(())
     }
 
-    /// The unfinished attempt of `item` through Arr `instance` for `kind`, as a repair that
-    /// already blocklisted finds it on its next step. Media `ids` it does not cover yet is
+    /// Starts the fallback search of `attempt` at `now`, after both limits admitted it and
+    /// before its first call: the download it awaited failed, so it awaits none, and its
+    /// successor is a file created from `now` on. Stored before the call, so an import
+    /// webhook that arrives while the call is still in flight links it.
+    pub async fn start_fallback(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
+        let sql = "UPDATE replacement_attempts SET awaited = NULL, eligible_from = $2 \
+                   WHERE id = $1";
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => sqlx::query(sql)
+            .bind(attempt)
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(())
+    }
+
+    /// Retires the unused grant of `item`: the repair the user asked for ended without a
+    /// call it would pay for, so no later automatic repair may use it.
+    pub async fn retire_grant(&self, item: ItemId) -> Result<(), Error> {
+        let sql = "DELETE FROM replacement_attempts \
+                   WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => sqlx::query(sql).bind(item.0).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+
+    /// The unfinished attempt of `item` through Arr `instance` for `kind`, as the repair
+    /// finds it when the Arr turns out to have a replacement queued. Its request may have
+    /// reached the Arr even when the reply was lost, so the caller finishes it. Media `ids` it does not cover yet is
     /// added uncharged: no destructive call covered it. Records `awaited`, the download
     /// the Arr has queued, when known. `None` when there is no such attempt.
     #[allow(clippy::too_many_arguments)] // The arguments name what the attempt covers.
@@ -534,9 +562,11 @@ impl Db {
     ///
     /// `imported_at` is when `successor` was created (Unix ms). Only attempts in the window
     /// before it count: an attempt that started later cannot have brought it, even when
-    /// its import is delivered again long after. An attempt that awaits a known download
-    /// is linked only by a file from that download (`download` is the one `successor` came
-    /// from), and then even if the file arrived first: the Arr had queued it already.
+    /// its import is delivered again long after; after a fallback search, it must be
+    /// created at or after that search started ([`Self::start_fallback`]). An attempt that
+    /// awaits a known download is linked only by a file from that download (`download` is
+    /// the one `successor` came from), and then even if the file arrived first: the Arr
+    /// had queued it already.
     #[allow(clippy::too_many_arguments)] // The arguments name what the import covers.
     pub async fn link_replacement(
         &self,
@@ -555,7 +585,8 @@ impl Db {
                           JOIN replacement_media m ON m.attempt_id = a.id \
                           WHERE a.successor IS NULL AND a.item_id <> $1 \
                           AND a.instance_id = $2 AND a.kind = $3 AND a.created_at > $4 \
-                          AND (a.awaited = $6 OR (a.awaited IS NULL AND a.created_at <= $5))";
+                          AND (a.awaited = $6 OR (a.awaited IS NULL \
+                          AND COALESCE(a.eligible_from, a.created_at) <= $5))";
         let link = "UPDATE replacement_attempts SET successor = $2 \
                     WHERE id = $1 AND successor IS NULL";
         // The media an attempt covers changes only under this lock; the link must see one set.

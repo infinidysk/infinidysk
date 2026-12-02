@@ -3,7 +3,9 @@
 -- items: an attempt outlives the file it replaced. `instance_id` and `kind` are unset
 -- only on a grant the user made that no repair has used yet. `awaited` is the download
 -- the Arr had already queued when the attempt only tracks a replacement it did not ask
--- for; only a file from that download replaces it.
+-- for; only a file from that download replaces it. `eligible_from` is when the latest
+-- request of the attempt started, when it was not the first: its successor is a file
+-- created at or after it (otherwise at or after `created_at`).
 CREATE TABLE replacement_attempts (
     id UUID PRIMARY KEY NOT NULL,
     item_id UUID NOT NULL,
@@ -14,7 +16,8 @@ CREATE TABLE replacement_attempts (
     requested_at BIGINT,
     successor UUID,
     reported_at BIGINT,
-    awaited TEXT
+    awaited TEXT,
+    eligible_from BIGINT
 );
 CREATE INDEX replacement_attempts_item ON replacement_attempts (item_id);
 CREATE INDEX replacement_attempts_successor ON replacement_attempts (successor);

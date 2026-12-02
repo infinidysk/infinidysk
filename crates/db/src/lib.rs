@@ -2700,35 +2700,8 @@ impl Db {
         attempt: Uuid,
         now: i64,
     ) -> Result<(), Error> {
-        self.write_health(
-            id,
-            status,
-            handled,
-            Recheck::None,
-            Some((attempt, now, false)),
-        )
-        .await
-    }
-
-    /// [`Self::set_health_replaced`] after a delete and search in place of the download
-    /// `attempt` awaited, which failed: the attempt awaits none after it, in the same
-    /// transaction. Until then a file only that download brings replaces the item.
-    pub async fn set_health_searched_again(
-        &self,
-        id: ItemId,
-        status: &HealthStatus,
-        handled: Recheck,
-        attempt: Uuid,
-        now: i64,
-    ) -> Result<(), Error> {
-        self.write_health(
-            id,
-            status,
-            handled,
-            Recheck::None,
-            Some((attempt, now, true)),
-        )
-        .await
+        self.write_health(id, status, handled, Recheck::None, Some((attempt, now)))
+            .await
     }
 
     async fn write_health(
@@ -2737,7 +2710,7 @@ impl Db {
         status: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-        requested: Option<(Uuid, i64, bool)>,
+        requested: Option<(Uuid, i64)>,
     ) -> Result<(), Error> {
         const STORED: &str = "SELECT path, health_state FROM items WHERE id = $1";
         const STORED_LOCKED: &str = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
@@ -2774,16 +2747,12 @@ impl Db {
                 .bind(status.state == HealthState::Repairing)
                 .execute(&mut *tx)
                 .await?;
-            if let Some((attempt, now, searched_again)) = requested {
-                sqlx::query(
-                    "UPDATE replacement_attempts SET requested_at = $2, \
-                     awaited = CASE WHEN $3 THEN NULL ELSE awaited END WHERE id = $1",
-                )
-                .bind(attempt)
-                .bind(now)
-                .bind(searched_again)
-                .execute(&mut *tx)
-                .await?;
+            if let Some((attempt, now)) = requested {
+                sqlx::query("UPDATE replacement_attempts SET requested_at = $2 WHERE id = $1")
+                    .bind(attempt)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
             }
             tx.commit().await?;
             before

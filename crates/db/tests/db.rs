@@ -1539,6 +1539,61 @@ async fn replacement_charges(db: &Db) {
         Admission::Allowed { granted: true, .. }
     ));
 
+    // A fallback search's successor is a file created from when it started, stored
+    // before its call: one created during the wait before it does not claim the file,
+    // and one an import delivers while the call is in flight does.
+    let fell_back = ItemId::new();
+    let waiting = db
+        .track_replacement(
+            fell_back,
+            "/f",
+            arr,
+            "episode",
+            &[25],
+            Some("failed"),
+            20 * DAY,
+        )
+        .await
+        .expect("track");
+    allowed(
+        charge(waiting, fell_back, &[25], 20 * DAY + 10)
+            .await
+            .expect("charge"),
+    );
+    db.start_fallback(waiting, 20 * DAY + 10)
+        .await
+        .expect("start");
+    let during_wait = db
+        .link_replacement(
+            arr,
+            "episode",
+            &[25],
+            ItemId::new(),
+            20 * DAY + 5,
+            "unrelated",
+        )
+        .await
+        .expect("link");
+    assert!(
+        !during_wait.iter().any(|r| r.item == fell_back),
+        "{during_wait:?}"
+    );
+    let in_flight = db
+        .link_replacement(
+            arr,
+            "episode",
+            &[25],
+            ItemId::new(),
+            20 * DAY + 11,
+            "fallback",
+        )
+        .await
+        .expect("link");
+    assert_eq!(
+        in_flight.iter().map(|r| r.item).collect::<Vec<_>>(),
+        [fell_back]
+    );
+
     // The first conclusive check of a recent file is kept.
     let content = db
         .item(ItemId::CONTENT)

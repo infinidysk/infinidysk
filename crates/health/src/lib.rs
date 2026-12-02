@@ -813,8 +813,10 @@ impl Health {
             .set_health_recheck(item.id, &next, status.recheck, pending)
             .await?;
         // A successor linked before this is reported here; one linked after it reads the
-        // result `report_replacement` keeps, in `replacement_imported`.
+        // result `report_replacement` keeps, in `replacement_imported`. A file that passes
+        // needs no repair, so a grant left from one has ended with it.
         if let Some(result) = passed {
+            self.db.retire_grant(item.id).await?;
             report_replacement(&self.db, item, result).await?;
         }
         Ok(())
@@ -1024,9 +1026,7 @@ impl Health {
         let (replacement, plan) = match checked {
             Ok((replacement, Next::Ask(plan))) => (replacement, plan),
             Ok((_, Next::Underway(underway))) => {
-                let attempt = self
-                    .awaiting(item, &arr, kind, ids, resume, &underway, now)
-                    .await?;
+                let attempt = self.awaiting(item, &arr, kind, ids, &underway, now).await?;
                 return self
                     .hide(item, status, &arr, &job_name, Some(attempt), now)
                     .await;
@@ -1099,10 +1099,12 @@ impl Health {
     }
 
     /// The attempt that waits for the replacement Arr `arr` already has for `item`. A
-    /// blocklist this repair sent earlier (`resume`) may have caused it, so its unfinished
-    /// attempt is finished; media the file covers since is added uncharged, as no call
-    /// covered it. Otherwise the replacement is tracked without a charge, so the file it
-    /// brings still reports to `item`. Neither charges anything.
+    /// request this repair sent earlier may have caused it, even one whose reply was lost
+    /// before its blocklist marker was stored, so the repair's unfinished attempt is
+    /// finished: its charge is spent, and no later repair continues it. Media the file
+    /// covers since is added uncharged, as no call covered it. Otherwise the replacement
+    /// is tracked without a charge, so the file it brings still reports to `item`.
+    /// Neither charges anything.
     #[allow(clippy::too_many_arguments)] // One decision; the arguments name what it covers.
     async fn awaiting(
         &self,
@@ -1110,7 +1112,6 @@ impl Health {
         arr: &Arr,
         kind: &str,
         ids: &[i64],
-        resume: Option<i64>,
         underway: &arr::Underway,
         now: i64,
     ) -> Result<uuid::Uuid, Error> {
@@ -1118,11 +1119,10 @@ impl Health {
             arr::Underway::Queued { download } => download.as_deref(),
             arr::Underway::Imported => None,
         };
-        if resume.is_some()
-            && let Some(attempt) = self
-                .db
-                .resume_replacement(item.id, arr.id, kind, ids, download, now)
-                .await?
+        if let Some(attempt) = self
+            .db
+            .resume_replacement(item.id, arr.id, kind, ids, download, now)
+            .await?
         {
             return Ok(attempt);
         }
@@ -1231,6 +1231,8 @@ impl Health {
     }
 
     async fn give_up(&self, item: &Item, status: HealthStatus, reason: &str) -> Result<(), Error> {
+        // The repair ended; a grant the user gave for it must not pay for a later one.
+        self.db.retire_grant(item.id).await?;
         tracing::warn!(path = %item.path, reason = %reason, "broken file needs attention");
         self.record(item, HealthResult::Missing, Repair::ActionNeeded, reason)
             .await?;
@@ -1393,6 +1395,8 @@ impl Health {
             self.give_back(attempt, new, granted, now).await?;
             return Ok(false);
         }
+        // Both limits admitted it: the fallback starts before its first call.
+        self.db.start_fallback(attempt, now).await?;
         if let Err(error) = self.released(writing, failed.search_again()).await {
             tracing::warn!(path = %item.path, arr = %arr.name, reason = %error, "could not search again after a failed replacement");
             return Ok(false);
@@ -1412,7 +1416,7 @@ impl Health {
             ..status
         };
         self.db
-            .set_health_searched_again(item.id, &next, Recheck::None, attempt, now)
+            .set_health_replaced(item.id, &next, Recheck::None, attempt, now)
             .await?;
         Ok(true)
     }
