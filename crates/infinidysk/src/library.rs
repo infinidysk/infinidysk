@@ -1062,7 +1062,9 @@ impl Library {
                         continue;
                     }
                     Err(Gated::Failed(e)) => {
-                        return Err(Stop::Wait(format!("library folder {}: {e}", dir.path)));
+                        // The run waits, but what the other folders converted is rescanned.
+                        waiting.get_or_insert_with(|| format!("library folder {}: {e}", dir.path));
+                        continue;
                     }
                 };
                 self.progress(|p| {

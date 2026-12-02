@@ -765,6 +765,41 @@ async fn an_unreadable_strm_directory_still_reaches_the_rescan() {
     assert!(f.library.lock().remapped_ms > 0, "the rescan step ran");
 }
 
+/// A run that cannot read a library folder waits and keeps its run, but still walks the
+/// folders after it and rescans what they converted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_unreadable_library_folder_still_reaches_the_rescan() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    f.link(&f.movies.join("gone.mkv"));
+    std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o000)).unwrap();
+    if std::fs::read_dir(&f.tv).is_ok() {
+        return;
+    }
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let next = f.library.convert(&cancel).await;
+    std::fs::set_permissions(&f.tv, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert_eq!(next, Next::Later);
+    let (state, reason, dangling) = f.job();
+    assert_eq!(state, ConversionState::Waiting);
+    assert!(
+        reason
+            .as_deref()
+            .is_some_and(|r| r.contains("library folder")),
+        "{reason:?}"
+    );
+    assert_eq!(dangling, 1, "the folder after it was converted");
+    assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_some());
+    assert!(f.library.lock().remapped_ms > 0, "the rescan step ran");
+}
+
 /// A legacy STRM sweep stopped for streaming before it rewrote an earlier-form STRM is
 /// not clean, so the earlier form does not retire on an older clean pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
