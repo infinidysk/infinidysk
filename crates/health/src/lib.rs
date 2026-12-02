@@ -993,6 +993,7 @@ impl Health {
             }
         };
         let (kind, ids) = owner.searches();
+        let job_id = job.map(|j| j.to_string());
         // Only a request that blocklists or deletes counts; a file the Arr already
         // replaced asks for neither.
         let attempt = if owner.replaced() {
@@ -1009,7 +1010,31 @@ impl Health {
                     granted,
                 } => Some((attempt, new, granted)),
                 Admission::Capped { until } => {
-                    return self.give_up(item, status, &capped(until)).await;
+                    // A replacement the Arr already has needs no request, so the limit
+                    // does not keep the file visible while it arrives. Only reads.
+                    let underway = self
+                        .released(writing, async {
+                            arr::Replacement::open(
+                                &self.http,
+                                &arr,
+                                job_id.as_deref(),
+                                &owner,
+                                self.arr_wait,
+                            )
+                            .await?
+                            .underway()
+                            .await
+                        })
+                        .await;
+                    return match underway {
+                        Ok(true) => self.hide(item, status, &arr, &job_name, None, now).await,
+                        Ok(false) => self.give_up(item, status, &capped(until)).await,
+                        Err(error) => {
+                            let message = format!("{}: {error}", arr.name);
+                            self.retry(item, status, &message, error.is_transient())
+                                .await
+                        }
+                    };
                 }
             }
         };
@@ -1026,7 +1051,6 @@ impl Health {
             self.db.set_health(item.id, &next, status.recheck).await?;
             return Ok(());
         }
-        let job_id = job.map(|j| j.to_string());
         let resume = status
             .blocklisted
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
@@ -1075,33 +1099,7 @@ impl Health {
                     }
                     (_, attempt) => attempt.map(|(attempt, ..)| attempt),
                 };
-                self.reject(item, &job_name).await?;
-                self.count(REPAIRED);
-                tracing::info!(path = %item.path, arr = %arr.name, "replacement requested; hiding the file");
-                let message = format!("{} is searching for a replacement", arr.name);
-                self.record(
-                    item,
-                    HealthResult::Missing,
-                    Repair::ReplacementRequested,
-                    &message,
-                )
-                .await?;
-                let next = HealthStatus {
-                    state: HealthState::Hidden,
-                    next_check: Some(now + HOUR_MS),
-                    repair_attempts: status.repair_attempts + 1,
-                    hidden_until: Some(now + HIDDEN_WAIT_MS),
-                    ..status
-                };
-                match attempt {
-                    Some(attempt) => {
-                        self.db
-                            .set_health_replaced(item.id, &next, status.recheck, attempt, now)
-                            .await?;
-                    }
-                    None => self.db.set_health(item.id, &next, status.recheck).await?,
-                }
-                Ok(())
+                self.hide(item, status, &arr, &job_name, attempt, now).await
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
@@ -1109,6 +1107,46 @@ impl Health {
                     .await
             }
         }
+    }
+
+    /// Hides `item` while `arr` brings its replacement, and finishes `attempt`, the
+    /// replacement attempt that asked for it, if one did.
+    async fn hide(
+        &self,
+        item: &Item,
+        status: HealthStatus,
+        arr: &Arr,
+        job_name: &str,
+        attempt: Option<uuid::Uuid>,
+        now: i64,
+    ) -> Result<(), Error> {
+        self.reject(item, job_name).await?;
+        self.count(REPAIRED);
+        tracing::info!(path = %item.path, arr = %arr.name, "replacement requested; hiding the file");
+        let message = format!("{} is searching for a replacement", arr.name);
+        self.record(
+            item,
+            HealthResult::Missing,
+            Repair::ReplacementRequested,
+            &message,
+        )
+        .await?;
+        let next = HealthStatus {
+            state: HealthState::Hidden,
+            next_check: Some(now + HOUR_MS),
+            repair_attempts: status.repair_attempts + 1,
+            hidden_until: Some(now + HIDDEN_WAIT_MS),
+            ..status
+        };
+        match attempt {
+            Some(attempt) => {
+                self.db
+                    .set_health_replaced(item.id, &next, status.recheck, attempt, now)
+                    .await?;
+            }
+            None => self.db.set_health(item.id, &next, status.recheck).await?,
+        }
+        Ok(())
     }
 
     /// After an Arr failure: a transient one retries in an hour for free, others spend
@@ -1588,11 +1626,13 @@ pub async fn replacement_imported(
     if matches!(kind, "album" | "book") {
         return Ok(());
     }
-    db.link_replacement(instance, kind, ids, successor, now_ms())
-        .await?;
     let Some((item, status)) = db.health(successor).await? else {
         return Ok(());
     };
+    // The file's own creation time, not this delivery's: a webhook delivered again later
+    // must not link attempts that started after the file arrived.
+    db.link_replacement(instance, kind, ids, successor, item.created_at)
+        .await?;
     // Only a passing check is evidence here. A file repairing or hidden may be there by
     // the user's request; confirmed damage is reported by the check that confirms it.
     let result = match status.state {

@@ -289,16 +289,20 @@ impl Db {
     /// Arr `instance` whose media of `kind` it covers entirely (`ids`), where none was
     /// recorded yet; returns those files. An attempt for media the successor covers only
     /// in part is left unlinked: one file of several cannot vouch for the rest.
+    ///
+    /// `imported_at` is when `successor` was created (Unix ms). Only attempts in the window
+    /// before it count: an attempt that started later cannot have brought it, even when
+    /// its import is delivered again long after.
     pub async fn link_replacement(
         &self,
         instance: Uuid,
         kind: &str,
         ids: &[i64],
         successor: ItemId,
-        now: i64,
+        imported_at: i64,
     ) -> Result<Vec<Replaced>, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
-        let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
+        let since = imported_at.saturating_sub(REPLACEMENT_WINDOW_MS);
         let candidates = "SELECT a.id, a.item_id, a.path, m.media_id \
                           FROM replacement_attempts a \
                           JOIN replacement_media m ON m.attempt_id = a.id \
@@ -316,7 +320,7 @@ impl Db {
                 .bind(instance)
                 .bind(kind)
                 .bind(since)
-                .bind(now)
+                .bind(imported_at)
                 .fetch_all(&mut *tx)
                 .await?;
             let mut attempts: BTreeMap<Uuid, (Replaced, bool)> = BTreeMap::new();

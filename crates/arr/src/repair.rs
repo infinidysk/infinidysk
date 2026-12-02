@@ -615,13 +615,19 @@ impl<'a> Replacement<'a> {
         })
     }
 
+    /// Whether a replacement is already imported or queued, so nothing needs asking.
+    /// Only reads from the Arr.
+    pub async fn underway(&self) -> Result<bool, Error> {
+        Ok(self.owner.replaced() || replacing(&self.s, self.job, self.owner).await?)
+    }
+
     /// Blocklists the release, which makes the Arr search the media. Given `resume`, the
     /// `since` of an earlier blocklist, the release is already blocklisted and this only
     /// checks for a replacement. With no wait it always blocklists (which still keeps the
     /// Arr from grabbing the broken release again) and returns [`Blocklist::Search`].
     pub async fn blocklist(&self, resume: Option<i64>) -> Result<Blocklist, Error> {
         let (s, owner) = (&self.s, self.owner);
-        if owner.replaced() || replacing(s, self.job, owner).await? {
+        if self.underway().await? {
             return Ok(Blocklist::Replacing(if resume.is_some() {
                 Requested::Asked
             } else {

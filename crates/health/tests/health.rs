@@ -1597,22 +1597,44 @@ async fn reset_during_the_owner_lookup(end: End) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_is_searched_again_when_its_replacement_fails() {
-    failed_replacement(false, false).await;
+    failed_replacement(false, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_waits_while_another_replacement_is_queued() {
-    failed_replacement(true, false).await;
+    failed_replacement(true, false, false).await;
 }
 
 /// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
 /// after other repairs filled the limit, the file stays hidden until its wait expires.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
-    failed_replacement(false, true).await;
+    failed_replacement(false, true, false).await;
 }
 
-async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
+/// Other repairs filled the limit before this one, and the Arr queued a replacement by
+/// itself: the file hides while it arrives, and nothing is asked of the Arr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_limit_still_hides_a_file_whose_replacement_is_queued() {
+    failed_replacement(false, true, true).await;
+}
+
+/// Fills the replacement limit of the episode with attempts of other files.
+async fn fill_limit(db: &Db) {
+    let now = infinidysk_db::now_ms();
+    for _ in 0..infinidysk_db::replacements::REPLACEMENT_LIMIT {
+        let admission = db
+            .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
+            .await
+            .unwrap();
+        let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+}
+
+async fn failed_replacement(queued: bool, uncharged_at_limit: bool, full_at_start: bool) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
     async fn arr(
         State((log, phase, queued, grabbed_at)): State<(Log, Arc<AtomicU8>, bool, String)>,
@@ -1702,6 +1724,9 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
         db.health(item.id).await.unwrap().unwrap().1
     };
 
+    if full_at_start {
+        fill_limit(&db).await;
+    }
     // Start an automatic repair with no manual grant past the limit.
     let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
     status.state = HealthState::Repairing;
@@ -1711,6 +1736,16 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
         .unwrap();
     assert!(health.step().await.unwrap());
     let hidden = db.health(item.id).await.unwrap().unwrap().1;
+    if full_at_start {
+        let calls = log.0.lock().unwrap().clone();
+        assert_eq!(hidden.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!(
+            (count(&blocklist), count(&delete), count(&search)),
+            (0, 0, 0),
+            "{calls:?}"
+        );
+        return;
+    }
     assert_eq!(
         (hidden.state, hidden.repair_attempts),
         (HealthState::Hidden, 1)
@@ -1726,17 +1761,7 @@ async fn failed_replacement(queued: bool, uncharged_at_limit: bool) {
     assert_eq!((count(&delete), count(&search)), (0, 0));
 
     if uncharged_at_limit {
-        let now = infinidysk_db::now_ms();
-        for _ in 0..3 {
-            let admission = db
-                .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
-                .await
-                .unwrap();
-            let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
-                panic!("capped too early");
-            };
-            db.requested_replacement(attempt, now).await.unwrap();
-        }
+        fill_limit(&db).await;
     }
     phase.store(2, Ordering::Relaxed);
     let status = reconcile().await;
@@ -1969,28 +1994,30 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
         .await
         .unwrap();
     let queue = Queue::new(db.clone(), client(&server));
-    let mut items = Vec::new();
-    for (name, articles) in [("job.nzb", &a), ("next.nzb", &b)] {
-        let job = Submission {
-            file_name: name,
-            category: "tv",
-            priority: 0,
-            post_processing: 0,
-        };
-        let job = queue
-            .enqueue(&job, &nzb(articles, len, "a.mkv"))
-            .await
-            .unwrap();
-        assert!(queue.process_next().await);
-        let stem = name.trim_end_matches(".nzb");
-        let item = db
-            .item_by_path(&format!("/content/tv/{stem}/{stem}.mkv"))
-            .await
-            .unwrap()
-            .unwrap();
-        items.push((item, job));
-    }
-    let [(broken, job), (successor, _)] = <[_; 2]>::try_from(items).unwrap();
+    let add = |name: &'static str, articles: Vec<_>| {
+        let (queue, db) = (&queue, &db);
+        async move {
+            let job = Submission {
+                file_name: name,
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            };
+            let job = queue
+                .enqueue(&job, &nzb(&articles, len, "a.mkv"))
+                .await
+                .unwrap();
+            assert!(queue.process_next().await);
+            let stem = name.trim_end_matches(".nzb");
+            let item = db
+                .item_by_path(&format!("/content/tv/{stem}/{stem}.mkv"))
+                .await
+                .unwrap()
+                .unwrap();
+            (item, job)
+        }
+    };
+    let (broken, job) = add("job.nzb", a.clone()).await;
     db.record_owner(
         uuid::Uuid::nil(),
         broken.id,
@@ -2026,6 +2053,8 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     assert!(health.step().await.unwrap());
     assert_eq!(state(db.clone()).await, HealthState::Hidden);
     log.1.store(false, Ordering::Relaxed);
+    // The Arr's grab arrives after the request.
+    let (successor, _) = add("next.nzb", b.clone()).await;
     let imported = |kind| {
         infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), kind, &[5], successor.id)
     };
@@ -2067,15 +2096,26 @@ async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor
     // Two more replacements of the episode; the next damage stops at the cap, even after a
     // restart, although each file had budget left.
     let now = infinidysk_db::now_ms();
+    let mut later = Vec::new();
     for _ in 0..2 {
+        let file = ItemId::new();
         let admission = db
-            .begin_replacement(ItemId::new(), "/p", uuid::Uuid::nil(), "episode", &[5], now)
+            .begin_replacement(file, "/p", uuid::Uuid::nil(), "episode", &[5], now)
             .await
             .unwrap();
         let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
             panic!("capped too early");
         };
         db.requested_replacement(attempt, now).await.unwrap();
+        later.push(file);
+    }
+    // The first successor's import delivered again does not claim them: it arrived before
+    // they started.
+    infinidysk_health::replacement_imported(&db, uuid::Uuid::nil(), "episode", &[5], successor.id)
+        .await
+        .unwrap();
+    for file in later {
+        assert!(!db.replacement_linked(file).await.unwrap());
     }
     let calls = log.0.lock().unwrap().len();
     for health in [health, start()] {

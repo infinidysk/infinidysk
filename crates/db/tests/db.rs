@@ -1226,6 +1226,25 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
     assert_ne!(after_link, pack_attempt);
     db.discard_replacement(after_link).await.expect("discard");
 
+    // An import delivered again later links only attempts that started before its file
+    // was created; a newer attempt waits for its own successor.
+    let replayed = ItemId::new();
+    let newer = allowed(begin(replayed, &[6], 30 + W).await.expect("begin"));
+    assert_eq!(
+        db.link_replacement(arr, "episode", &[6], ItemId::new(), 29 + W)
+            .await
+            .expect("link"),
+        []
+    );
+    let linked = db
+        .link_replacement(arr, "episode", &[6], ItemId::new(), 31 + W)
+        .await
+        .expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [newer]
+    );
+
     // Each outcome is written once, however often it is reported.
     let report = |at| db.report_replacement(successor, HealthResult::Healthy, "passed", at);
     assert_eq!(report(27 + W).await.expect("report"), 4);
