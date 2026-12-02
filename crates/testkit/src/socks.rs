@@ -27,6 +27,8 @@ pub struct SocksConfig {
     pub stall: bool,
     /// Answers the client's greeting with garbage.
     pub malformed: bool,
+    /// Picks no login whenever the client offers it, even with a `login` set.
+    pub anonymous: bool,
 }
 
 /// SOCKS5 proxy on `127.0.0.1` for tests. Opens tunnels to the addresses its routes
@@ -152,12 +154,17 @@ async fn tunnel(
     if config.malformed {
         return client.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").await;
     }
-    let method = if config.login.is_some() { 2 } else { 0 };
+    let anonymous = config.anonymous && methods.contains(&0);
+    let method = if config.login.is_some() && !anonymous {
+        2
+    } else {
+        0
+    };
     if !methods.contains(&method) {
         return client.write_all(&[5, 0xFF]).await;
     }
     client.write_all(&[5, method]).await?;
-    if let Some((user, password)) = &config.login {
+    if let Some((user, password)) = config.login.as_ref().filter(|_| method == 2) {
         let field = |len: usize| vec![0; len];
         let mut version_len = [0; 2];
         client.read_exact(&mut version_len).await?;

@@ -120,8 +120,10 @@ where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let request = connect_request(host, port)?;
+    // With a login set, only the login is offered: a proxy that also takes clients
+    // without one could otherwise pick that, and a wrong password would go unnoticed.
     let offer: &[u8] = if proxy.credentials.is_some() {
-        &[VERSION, 2, NO_LOGIN, PASSWORD]
+        &[VERSION, 1, PASSWORD]
     } else {
         &[VERSION, 1, NO_LOGIN]
     };
@@ -132,13 +134,11 @@ where
         return Err(fault("did not answer as a SOCKS5 proxy"));
     }
     match (choice[1], &proxy.credentials) {
-        (NO_LOGIN, _) => {}
+        (NO_LOGIN, None) => {}
         (PASSWORD, Some(credentials)) => login(stream, credentials).await?,
         (PASSWORD | NO_METHOD, None) => return Err(fault("needs a username and password")),
         (NO_METHOD, Some(_)) => {
-            return Err(fault(
-                "accepts neither no login nor a username and password",
-            ));
+            return Err(fault("does not accept a username and password"));
         }
         _ => return Err(fault("chose a login method infinidysk did not offer")),
     }

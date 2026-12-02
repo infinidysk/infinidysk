@@ -116,6 +116,39 @@ async fn the_proxy_login_is_sent_and_a_wrong_one_fails_at_the_proxy() {
 }
 
 #[tokio::test]
+async fn a_set_login_is_checked_even_where_the_proxy_takes_clients_without_one() {
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let socks = SocksProxy::start(SocksConfig {
+        routes: HashMap::from([("news.invalid:119".to_owned(), server.addr())]),
+        login: Some(("user".to_owned(), "secret".to_owned())),
+        anonymous: true,
+        ..SocksConfig::default()
+    })
+    .await
+    .unwrap();
+    let connect = |password| {
+        let endpoint = endpoint(
+            "news.invalid",
+            119,
+            TlsMode::Plain,
+            proxy_at(socks.addr(), Some(("user", password))),
+        );
+        async move { Connection::connect(&endpoint).await }
+    };
+
+    let wrong = connect("wrong").await.err().unwrap();
+    assert!(
+        matches!(&wrong, Error::Proxy(reason) if reason.contains("username or password")),
+        "{wrong:?}"
+    );
+    assert!(connect("secret").await.is_ok());
+    assert_eq!(server.peak_connections(), 1);
+}
+
+#[tokio::test]
 async fn ip_literals_go_to_the_proxy_as_addresses() {
     let corpus = Corpus::generate(1025, 1, SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())
