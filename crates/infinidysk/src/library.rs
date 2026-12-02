@@ -2772,23 +2772,42 @@ async fn walked(gates: &Gates, root: &str, known: &Known) -> Result<Walked, Gate
 }
 
 fn walk(dir: &Path, known: &Known, walked: &mut Walked, progress: &AtomicUsize) -> io::Result<()> {
-    let mut entries = Vec::new();
+    let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
-        entries.push(entry?);
+        paths.push(entry?.path());
         progress.fetch_add(1, Ordering::Relaxed);
     }
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let path = entry.path();
+    // All share `dir`, so this is file name order.
+    paths.sort();
+    walk_listed(paths, known, walked, progress)
+}
+
+/// Walks the entries a folder listed. An entry removed after the listing (an Arr renamed
+/// or deleted it) is passed by: nothing is left to read, so the walk is still complete.
+/// Every other error still fails the walk.
+fn walk_listed(
+    paths: Vec<PathBuf>,
+    known: &Known,
+    walked: &mut Walked,
+    progress: &AtomicUsize,
+) -> io::Result<()> {
+    for path in paths {
         // Before its metadata: a skipped folder may be another mount that does not
         // answer, and it has its own gate.
         if known.skip.contains(&path) {
             continue;
         }
-        let meta = fs::symlink_metadata(&path)?;
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
         progress.fetch_add(1, Ordering::Relaxed);
         if meta.is_dir() {
-            walk(&path, known, walked, progress)?;
+            match walk(&path, known, walked, progress) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
+            }
         } else {
             match classify(&path, &meta, known) {
                 Ok(Some(f)) => walked.found.push(f),
@@ -3209,6 +3228,33 @@ mod tests {
         walk(&library, &known, &mut walked, &AtomicUsize::new(0)).unwrap();
         let paths: Vec<_> = walked.found.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, [library.join("a.mkv")]);
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn walks_pass_by_entries_removed_after_the_listing() {
+        let library = temp();
+        let ids = ItemId::new().ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/x/{ids}"), library.join("a.mkv")).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt/x".to_owned()],
+            ..Known::default()
+        };
+        // A file and a folder the listing saw, removed before the walk read them.
+        let listed = vec![
+            library.join("a.mkv"),
+            library.join("gone"),
+            library.join("gone.mkv"),
+        ];
+        let mut walked = Walked::default();
+        walk_listed(listed, &known, &mut walked, &AtomicUsize::new(0)).unwrap();
+        let paths: Vec<_> = walked.found.into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, [library.join("a.mkv")]);
+        assert_eq!(walked.unread, 0);
+        // A missing root is still an unfinished walk, never an empty folder.
+        let mut walked = Walked::default();
+        let gone = library.join("gone");
+        assert!(walk(&gone, &known, &mut walked, &AtomicUsize::new(0)).is_err());
         fs::remove_dir_all(library).unwrap();
     }
 
