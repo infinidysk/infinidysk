@@ -2812,19 +2812,27 @@ fn walk_listed(
                 other => other?,
             }
         } else {
-            match classify(&path, &meta, known) {
-                Ok(Some(f)) => walked.found.push(f),
-                Ok(None) => {}
-                Err(error) => {
-                    walked.unread += 1;
-                    walked
-                        .reason
-                        .get_or_insert_with(|| format!("{}: {error}", path.display()));
-                }
-            }
+            read_entry(&path, &meta, known, walked);
         }
     }
     Ok(())
+}
+
+/// Reads the file at `path` into `walked`. A file removed after its metadata (an Arr
+/// renamed or deleted it) is passed by, as one removed before it; any other error counts
+/// it as unread.
+fn read_entry(path: &Path, meta: &fs::Metadata, known: &Known, walked: &mut Walked) {
+    match classify(path, meta, known) {
+        Ok(Some(f)) => walked.found.push(f),
+        Ok(None) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            walked.unread += 1;
+            walked
+                .reason
+                .get_or_insert_with(|| format!("{}: {error}", path.display()));
+        }
+    }
 }
 
 /// Checks a library folder can be converted: it resolves, lies inside neither the mount
@@ -3258,6 +3266,26 @@ mod tests {
         let mut walked = Walked::default();
         let gone = library.join("gone");
         assert!(walk(&gone, &known, &mut walked, &AtomicUsize::new(0)).is_err());
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn walks_pass_by_a_link_removed_after_its_metadata() {
+        let library = temp();
+        let link = library.join("a.mkv");
+        let ids = ItemId::new().ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/x/{ids}"), &link).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt/x".to_owned()],
+            ..Known::default()
+        };
+        let meta = fs::symlink_metadata(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        let mut walked = Walked::default();
+        read_entry(&link, &meta, &known, &mut walked);
+        assert!(walked.found.is_empty());
+        assert_eq!(walked.unread, 0);
+        assert_eq!(walked.reason, None);
         fs::remove_dir_all(library).unwrap();
     }
 
