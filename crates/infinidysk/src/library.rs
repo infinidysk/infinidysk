@@ -1089,20 +1089,27 @@ impl Library {
         let stragglers = self
             .stragglers(settings, imported, &known, &mut waiting)
             .await;
-        if !stragglers.is_empty() {
+        let files: usize = stragglers.iter().map(Vec::len).sum();
+        if files > 0 {
             info!(
-                files = stragglers.len(),
+                files,
                 "converting files an Arr imported in the earlier form"
             );
+        }
+        // One folder at a time, as the walk does: a folder that stalls waits, the next goes on.
+        for found in stragglers {
             let converted = self
-                .convert_found(settings, &target, stragglers, false, &mut arr_files, cancel)
+                .convert_found(settings, &target, found, false, &mut arr_files, cancel)
                 .await;
             defer(converted, &mut waiting)?;
         }
+        // What did convert is rescanned while another folder waits; rows that an earlier
+        // rescan did not pick up are retried only once the run can finish.
+        self.remap(settings, run.is_some() && waiting.is_none(), cancel)
+            .await?;
         if let Some(reason) = waiting {
             return Err(Stop::Wait(reason));
         }
-        self.remap(settings, run.is_some(), cancel).await?;
         if run.is_some() {
             self.writing(self.forget(RUN_KEY)).await;
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
@@ -1134,15 +1141,15 @@ impl Library {
         f(&mut self.lock().progress);
     }
 
-    /// Library pointers at the local paths of `imported` (Arr-side) not in the form. A
-    /// folder that does not answer is noted in `waiting`.
+    /// Library pointers at the local paths of `imported` (Arr-side) not in the form, one
+    /// list per folder. A folder that does not answer is noted in `waiting`.
     async fn stragglers(
         &self,
         settings: &Settings,
         imported: &[String],
         known: &Known,
         waiting: &mut Option<String>,
-    ) -> Vec<Found> {
+    ) -> Vec<Vec<Found>> {
         let folders = folders(settings);
         let mut by_folder: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
         for path in imported
@@ -1171,7 +1178,8 @@ impl Library {
                 })
                 .await;
             match classified {
-                Ok(classified) => found.extend(classified),
+                Ok(classified) if classified.is_empty() => {}
+                Ok(classified) => found.push(classified),
                 Err(Gated::Stalled(reason)) => {
                     waiting.get_or_insert(reason);
                 }
