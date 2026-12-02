@@ -470,6 +470,8 @@ function RemoveDialog({
   // still the current one. A request that outlives its dialog (closed, or closed and opened again for the same or
   // another item) cannot close or reset a newer one.
   const session = useRef(0);
+  // Event handlers can run before React renders the pending mutation state.
+  const pendingSession = useRef<number | null>(null);
   const remove = useMutation({
     mutationFn: async (v: { id: string; path: string; forget: boolean; session: number }) => {
       await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id: v.id }, query: { forget_history: v.forget } } }));
@@ -480,6 +482,9 @@ function RemoveDialog({
       if (started === session.current) close();
       onRemoved(path);
     },
+    onSettled: (_result, _error, request) => {
+      if (pendingSession.current === request.session) pendingSession.current = null;
+    },
   });
   function close() {
     session.current += 1;
@@ -489,7 +494,7 @@ function RemoveDialog({
     setForget(false);
   }
   const p = preview.data;
-  const deletable = !!p && !p.kept;
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching;
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
       <DialogContent>
@@ -503,7 +508,7 @@ function RemoveDialog({
               className="w-full"
               value={scope}
               onValueChange={(v) => {
-                if (!v || remove.isPending) return;
+                if (!v || pendingSession.current === session.current) return;
                 setScope(v as "file" | "folder");
                 remove.reset();
               }}
@@ -557,7 +562,12 @@ function RemoveDialog({
             Cancel
           </Button>
           <Button variant="destructive" disabled={!deletable || remove.isPending}
-            onClick={() => p && remove.mutate({ id: target, path: p.path, forget, session: session.current })}
+            onClick={() => {
+              const started = session.current;
+              if (!deletable || pendingSession.current === started) return;
+              pendingSession.current = started;
+              remove.mutate({ id: target, path: p.path, forget, session: started });
+            }}
           >
             {remove.isPending && <Loader2 className="animate-spin" />}
             {folderId ? (whole ? "Remove folder" : "Remove file") : "Remove"}
@@ -850,6 +860,7 @@ export function Explorer() {
     });
     void client.invalidateQueries({ queryKey: ["files"] });
     void client.invalidateQueries({ queryKey: ["file"] });
+    void client.invalidateQueries({ queryKey: ["removal"] });
   };
   const actions: Actions = {
     play: setPlaying,
@@ -1140,7 +1151,7 @@ export function Explorer() {
       )}
       {removing && (
         <RemoveDialog
-          key={removing}
+          key={`remove-${removing}`}
           id={removing}
           open
           onOpenChange={(open) => !open && setRemoving(undefined)}
