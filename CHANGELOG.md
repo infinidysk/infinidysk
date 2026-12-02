@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.7.3](https://github.com/infinidysk/infinidysk/compare/v1.7.2...v1.7.3) (2026-12-02)
+
+
+### Bug Fixes
+
+* **deps:** Bump github/codeql-action ([#2040](https://github.com/infinidysk/infinidysk/issues/2040)) ([617bc6a](https://github.com/infinidysk/infinidysk/commit/617bc6a514486e8596ecfaa596a11a2a8e670933))
+* **deps:** Bump the npm-patch group in /frontend with 3 updates ([#2035](https://github.com/infinidysk/infinidysk/issues/2035)) ([2c00c19](https://github.com/infinidysk/infinidysk/commit/2c00c19020429bdd347cd8b21bf5c4a263fdcc79))
+* **deps:** Bump the react-router group in /frontend with 5 updates ([#2034](https://github.com/infinidysk/infinidysk/issues/2034)) ([12469ca](https://github.com/infinidysk/infinidysk/commit/12469cad8313a9d3d74223f6082b5d866c72dc97))
+* **deps:** bump ws to 8.23.1 ([#2036](https://github.com/infinidysk/infinidysk/issues/2036)) ([537fba9](https://github.com/infinidysk/infinidysk/commit/537fba9a41fb3521e424d5f6bb3916b6e07e21d9))
+* **ui:** tell 1.x users that 2.0 is out ([5097c5c](https://github.com/infinidysk/infinidysk/commit/5097c5c4a2943967f380412f51217084990a4505))
+
 ## [1.7.2](https://github.com/infinidysk/infinidysk/compare/v1.7.1...v1.7.2) (2026-11-23)
 
 
