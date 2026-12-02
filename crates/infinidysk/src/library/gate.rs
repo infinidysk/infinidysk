@@ -86,12 +86,13 @@ impl Gates {
         let lock = Arc::clone(&gate.busy).lock_owned();
         tokio::pin!(lock);
         let mut seen = gate.progress.load(Ordering::SeqCst);
+        let call = Arc::new(Mutex::new(Call::default()));
         let answered = loop {
             tokio::select! {
                 held = &mut lock => break Answered {
                     gate: Arc::clone(&gate),
                     folder: folder.to_owned(),
-                    late: false,
+                    call: Arc::clone(&call),
                     _held: held,
                 },
                 () = tokio::time::sleep(self.stall) => {
@@ -108,8 +109,9 @@ impl Gates {
             #[cfg(test)]
             super::stall::stall_point(&answered.folder);
             let result = work(&answered.gate.progress);
-            // A caller that gave up has closed `rx`.
-            answered.returned(tx.send(result).is_err());
+            // A caller that gave up has dropped `rx`; `answered` tells it the call returned.
+            let _ = tx.send(result);
+            drop(answered);
         });
         let mut seen = gate.progress.load(Ordering::SeqCst);
         loop {
@@ -125,19 +127,28 @@ impl Gates {
                 }
             }
         }
-        // Set before closing, so a worker that cannot hand its result over clears it.
-        gate.stalled.store(true, Ordering::SeqCst);
-        rx.close();
-        if let Ok(result) = rx.try_recv() {
-            gate.stalled.store(false, Ordering::SeqCst);
-            return result.map_err(|e| Gated::Failed(e.to_string()));
+        // Under the lock of the call, so the worker either already returned or clears the
+        // flag once it does; a worker that returned (or panicked) never leaves it set.
+        let gave_up = {
+            let mut call = call.lock().unwrap_or_else(PoisonError::into_inner);
+            if !call.returned {
+                call.gave_up = true;
+                gate.stalled.store(true, Ordering::SeqCst);
+            }
+            call.gave_up
+        };
+        match rx.try_recv() {
+            Ok(result) => result.map_err(|e| Gated::Failed(e.to_string())),
+            Err(_) if !gave_up => Err(Gated::Failed("the filesystem call crashed".to_owned())),
+            Err(_) => {
+                warn!(
+                    folder = %folder.display(),
+                    reason = "no answer from the filesystem",
+                    "a library folder stopped answering; its library work waits until it answers again"
+                );
+                Err(stalled())
+            }
         }
-        warn!(
-            folder = %folder.display(),
-            reason = "no answer from the filesystem",
-            "a library folder stopped answering; its library work waits until it answers again"
-        );
-        Err(stalled())
     }
 
     /// Waits until no call runs on `folder`.
@@ -147,25 +158,30 @@ impl Gates {
     }
 }
 
+/// What the caller and the worker of one call know of each other.
+#[derive(Default)]
+struct Call {
+    /// The call returned or panicked.
+    returned: bool,
+    /// The caller gave up before the call returned, and marked the folder stalled.
+    gave_up: bool,
+}
+
 /// Owned by the worker of a call: once the call returns or panics, the folder answers
 /// again, then the gate opens.
 struct Answered {
     gate: Arc<Gate>,
     folder: PathBuf,
-    /// The caller gave up before the call returned.
-    late: bool,
+    call: Arc<Mutex<Call>>,
     _held: OwnedMutexGuard<()>,
-}
-
-impl Answered {
-    fn returned(mut self, late: bool) {
-        self.late = late;
-    }
 }
 
 impl Drop for Answered {
     fn drop(&mut self) {
-        if self.gate.stalled.swap(false, Ordering::SeqCst) && self.late {
+        let mut call = self.call.lock().unwrap_or_else(PoisonError::into_inner);
+        call.returned = true;
+        if call.gave_up {
+            self.gate.stalled.store(false, Ordering::SeqCst);
             info!(
                 folder = %self.folder.display(),
                 "a library folder that had stopped answering answers again"
