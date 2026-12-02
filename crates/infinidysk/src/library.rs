@@ -1512,7 +1512,8 @@ impl Library {
                     Err(e) => return Err(e),
                     Ok(meta) => {
                         let same = holds(&root, &t, &to)? == Some(true)
-                            || classify(&t, &meta, &Known::any())?.is_some_and(|f| f.item == item);
+                            || classify(&t, &meta, &Known::any())
+                                .is_ok_and(|f| f.is_some_and(|f| f.item == item));
                         if !same {
                             return Ok(Err(Some(format!(
                                 "{} already exists and is not ours",
@@ -2055,15 +2056,19 @@ impl Library {
                 }
             }
         }
+        let (mut unread, mut reason) = (0, None);
         for root in &roots {
-            let Ok(found) = walk_root(&self.gates, root, &known).await else {
+            let Ok(walked) = walked(&self.gates, root, &known).await else {
                 // An unreadable folder is not a clean one; the next pass tries again.
                 state.next_ms = now + HOUR_MS;
                 self.writing(self.store(SWEEP_KEY, &state)).await;
                 return;
             };
+            unread += walked.unread;
+            reason = reason.or(walked.reason);
             let after = state.positions.get(root).cloned().unwrap_or_default();
-            for f in found
+            for f in walked
+                .found
                 .into_iter()
                 .filter(|f| f.legacy && f.path.to_string_lossy().as_ref() > after.as_str())
             {
@@ -2110,13 +2115,21 @@ impl Library {
             }
             state.positions.insert(root.clone(), char::MAX.to_string());
         }
-        if state.found == 0 {
-            state.clean_ms.get_or_insert(now);
-        } else {
+        if state.found > 0 {
             info!(
                 files = state.found,
                 "rewrote STRMs in C#'s earlier key form"
             );
+        }
+        if let Some(reason) = reason {
+            // A STRM that could not be read may still use the earlier form.
+            warn!(
+                files = unread,
+                %reason,
+                "could not read some library files, so C#'s earlier STRM key form stays accepted"
+            );
+        } else if state.found == 0 {
+            state.clean_ms.get_or_insert(now);
         }
         state.found = 0;
         state.positions.clear();
@@ -2463,7 +2476,7 @@ pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
 
 /// One of our pointers at `path`, if it is one. With [`Known::any`], any link into a
 /// `.ids` folder and any STRM naming an item count. A link or STRM that could not be read
-/// is an error, never "not ours": a walk that skipped it would count as a clean one.
+/// is an error, so a caller can tell it from one that is not ours.
 fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Option<Found>> {
     let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return Ok(None);
@@ -2628,24 +2641,35 @@ pub(crate) fn folders(settings: &Settings) -> Vec<PathBuf> {
         .collect()
 }
 
+/// What a walk found, and the links and STRMs it could not read.
+#[derive(Debug, Default)]
+struct Walked {
+    found: Vec<Found>,
+    /// Files that could not be read are skipped, so one of them does not hold up its
+    /// whole folder; the legacy sweep does not count a pass with any as a clean one.
+    unread: usize,
+    /// Why the first of them could not be read.
+    reason: Option<String>,
+}
+
 /// Our pointers below `root`, in path order. Directory symlinks are not followed. A walk
 /// that did not finish is an error, never an empty folder.
 async fn walk_root(gates: &Gates, root: &str, known: &Known) -> Result<Vec<Found>, Gated> {
+    walked(gates, root, known).await.map(|w| w.found)
+}
+
+/// [`walk_root`], with the files it could not read.
+async fn walked(gates: &Gates, root: &str, known: &Known) -> Result<Walked, Gated> {
     let (dir, known) = (PathBuf::from(root), known.clone());
     gates
         .run(Path::new(root), move |progress| {
-            let mut found = Vec::new();
-            walk(&dir, &known, &mut found, progress).map(|()| found)
+            let mut walked = Walked::default();
+            walk(&dir, &known, &mut walked, progress).map(|()| walked)
         })
         .await
 }
 
-fn walk(
-    dir: &Path,
-    known: &Known,
-    found: &mut Vec<Found>,
-    progress: &AtomicUsize,
-) -> io::Result<()> {
+fn walk(dir: &Path, known: &Known, walked: &mut Walked, progress: &AtomicUsize) -> io::Result<()> {
     let mut entries = Vec::new();
     for entry in fs::read_dir(dir)? {
         entries.push(entry?);
@@ -2658,10 +2682,19 @@ fn walk(
         progress.fetch_add(1, Ordering::Relaxed);
         if meta.is_dir() {
             if !known.skip.contains(&path) {
-                walk(&path, known, found, progress)?;
+                walk(&path, known, walked, progress)?;
             }
-        } else if let Some(f) = classify(&path, &meta, known)? {
-            found.push(f);
+        } else {
+            match classify(&path, &meta, known) {
+                Ok(Some(f)) => walked.found.push(f),
+                Ok(None) => {}
+                Err(error) => {
+                    walked.unread += 1;
+                    walked
+                        .reason
+                        .get_or_insert_with(|| format!("{}: {error}", path.display()));
+                }
+            }
         }
     }
     Ok(())
@@ -3067,25 +3100,22 @@ mod tests {
             skip: vec![strm_dir],
             ..Known::default()
         };
-        let mut found = Vec::new();
-        walk(&library, &known, &mut found, &AtomicUsize::new(0)).unwrap();
-        let paths: Vec<_> = found.into_iter().map(|f| f.path).collect();
+        let mut walked = Walked::default();
+        walk(&library, &known, &mut walked, &AtomicUsize::new(0)).unwrap();
+        let paths: Vec<_> = walked.found.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, [library.join("a.mkv")]);
         fs::remove_dir_all(library).unwrap();
     }
 
     #[tokio::test]
-    async fn an_unreadable_strm_fails_the_walk_instead_of_passing_as_clean() {
+    async fn an_unreadable_strm_is_counted_instead_of_passing_as_clean() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let library = temp();
         let item = ItemId::new();
-        let strm = library.join("a.mkv.strm");
-        fs::write(
-            &strm,
-            format!("http://x/view/{}?downloadKey=old", item.ids_path()),
-        )
-        .unwrap();
+        let (strm, ids) = (library.join("a.mkv.strm"), item.ids_path());
+        let legacy = infinidysk_webdav::legacy_strm_key("key", &ids);
+        fs::write(&strm, format!("http://x/view/{ids}?downloadKey={legacy}")).unwrap();
         fs::write(library.join("b.mkv.strm"), [0xff, 0xfe]).unwrap();
         let known = Known {
             mount_dirs: vec!["/mnt".to_owned()],
@@ -3096,12 +3126,16 @@ mod tests {
         let gates = Gates::new(gate::STALL);
         let root = library.display().to_string();
         // A STRM that is not UTF-8 is not ours; the walk passes it by.
-        assert!(walk_root(&gates, &root, &known).await.is_ok());
+        let read = walked(&gates, &root, &known).await.unwrap();
+        assert_eq!((read.found.len(), read.unread), (1, 0));
+        assert!(read.found[0].legacy);
         fs::set_permissions(&strm, fs::Permissions::from_mode(0o000)).unwrap();
         // Root reads a mode 000 file; there is nothing to check then.
         if fs::read(&strm).is_err() {
-            let walked = walk_root(&gates, &root, &known).await;
-            assert!(matches!(walked, Err(Gated::Failed(_))), "{walked:?}");
+            // The rest of the folder is still walked; the sweep sees the unread file.
+            let read = walked(&gates, &root, &known).await.unwrap();
+            assert_eq!((read.found.len(), read.unread), (0, 1));
+            assert!(read.reason.is_some_and(|r| r.contains("a.mkv.strm")));
         }
         fs::set_permissions(&strm, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(library).unwrap();
