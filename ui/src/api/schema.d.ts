@@ -3013,6 +3013,12 @@ export interface components {
              */
             id: string;
             path: string;
+            /**
+             * Format: int64
+             * @description Unlinked files: from when a run can remove it, Unix milliseconds; absent until a
+             *     real run sees it unlinked.
+             */
+            removable_ms?: number | null;
             removed: boolean;
             /** Format: int64 */
             size_bytes: number;
@@ -3049,6 +3055,12 @@ export interface components {
             checked: number;
             /** @description Compact database: each database it looked at, in order. */
             databases: components["schemas"]["DatabaseCompaction"][];
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run because no run saw them unlinked at least 20
+             *     hours earlier; each file's `removable_ms` says when it can go.
+             */
+            deferred: number;
             dry_run: boolean;
             /** Format: int64 */
             finished_ms: number;
@@ -3091,6 +3103,11 @@ export interface components {
              * @description Bytes removed, found or reclaimed, like `files`.
              */
             bytes: number;
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run, see [`MaintenanceReport`].
+             */
+            deferred?: number;
             dry_run: boolean;
             /**
              * Format: int64

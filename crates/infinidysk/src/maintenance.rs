@@ -44,8 +44,14 @@ const RUNS_KEPT: usize = 20;
 const TICK: Duration = Duration::from_secs(30);
 /// Fewer distinct pointers than this means the library folders are probably wrong.
 const MIN_POINTERS: usize = 5;
-/// A run that would remove more than this share of the files it checked waits for review.
+/// A run that finds more than this share of the files it checked newly unlinked waits for
+/// review.
 const HOLD_PERCENT: u64 = 90;
+/// A file goes only once two runs at least this far apart saw it unlinked. Under a day, so a
+/// daily window that starts its run a little earlier still removes it the next day.
+const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
+/// A file no run saw unlinked for this long starts over: an old sighting says little now.
+const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 /// A remove dead links run that finds more than this share of the links dead waits for
 /// review.
 const DEAD_HOLD_PERCENT: u64 = 5;
@@ -254,6 +260,9 @@ pub struct MaintenanceReport {
     /// Files no library pointer leads to; for dead links, links whose download is gone.
     unlinked: u64,
     unlinked_bytes: u64,
+    /// Unlinked files left for a later run because no run saw them unlinked at least 20
+    /// hours earlier; each file's `removable_ms` says when it can go.
+    deferred: u64,
     removed: u64,
     removed_bytes: u64,
     /// Left for the next run: open by a reader, or for dead links, the Arr searched the
@@ -290,6 +299,9 @@ pub struct MaintenanceFile {
     /// Unix milliseconds.
     created_ms: i64,
     removed: bool,
+    /// Unlinked files: from when a run can remove it, Unix milliseconds; absent until a
+    /// real run sees it unlinked.
+    removable_ms: Option<i64>,
     /// Dead links: the Arrs that list the link as a library file.
     arrs: Vec<String>,
 }
@@ -309,6 +321,9 @@ pub struct MaintenanceRun {
     files: u64,
     /// Bytes removed, found or reclaimed, like `files`.
     bytes: u64,
+    /// Unlinked files left for a later run, see [`MaintenanceReport`].
+    #[serde(default)]
+    deferred: u64,
 }
 
 /// What the window has run so far.
@@ -325,6 +340,9 @@ struct Order {
     /// Review runs remove only these `(item, path)` pairs, so a file or link the report
     /// did not list stays, even when it shares an item with one it did.
     only: Option<HashSet<(ItemId, String)>>,
+    /// Review runs remove only files that were due at the reviewed report's time, so the
+    /// count the review showed is what goes; the rest keep waiting.
+    due_by: Option<i64>,
 }
 
 pub enum Stop {
@@ -406,6 +424,7 @@ impl Maintenance {
             dry_run: false,
             trigger: RunTrigger::Window,
             only: None,
+            due_by: None,
         };
         // A manual run holds the slot; try again on the next tick.
         let Ok((slot, cancel)) = self.begin(&run) else {
@@ -464,6 +483,7 @@ impl Maintenance {
             dry_run: false,
             trigger: RunTrigger::Manual,
             only: None,
+            due_by: None,
         })?;
         self.parts.live.step(step, None);
         Ok(claimed)
@@ -514,6 +534,7 @@ impl Maintenance {
             checked: 0,
             unlinked: 0,
             unlinked_bytes: 0,
+            deferred: 0,
             removed: 0,
             removed_bytes: 0,
             skipped_open: 0,
@@ -592,6 +613,7 @@ impl Maintenance {
                 outcome = ?outcome,
                 files,
                 bytes,
+                deferred = report.deferred,
                 duration_ms,
                 "maintenance job ended"
             ),
@@ -606,6 +628,7 @@ impl Maintenance {
             reason: report.reason.clone(),
             files,
             bytes,
+            deferred: report.deferred,
         };
         let outcome = report.outcome;
         let runs = {
@@ -660,6 +683,9 @@ impl Maintenance {
 
         live.step("Reading library folders", None);
         let pointers = self.read_library(&settings, cancel).await?;
+        // A file is seen unlinked when the walk ends, not when the run started, so a slow
+        // walk does not shorten the wait.
+        let seen_at = now_ms();
         if pointers.len() < MIN_POINTERS {
             return Err(Stop::Reason(format!(
                 "found {} links or STRM files in your library folders; expected at least \
@@ -667,9 +693,26 @@ impl Maintenance {
                 pointers.len()
             )));
         }
-        report.files = files
+        let at = report.at_ms;
+        let sightings: HashMap<ItemId, i64> = self
+            .parts
+            .db
+            .unlinked_records()
+            .await?
+            .into_iter()
+            .filter(|r| r.last_seen_at >= at - UNLINKED_EXPIRE_MS)
+            .map(|r| (r.id, r.first_seen_at))
+            .collect();
+        let mut unlinked: Vec<_> = files
             .into_iter()
             .filter(|f| !pointers.keep(f.id, &f.path))
+            .collect();
+        let new = unlinked
+            .iter()
+            .filter(|f| !sightings.contains_key(&f.id))
+            .count() as u64;
+        report.files = unlinked
+            .iter()
             .filter(|f| {
                 run.only
                     .as_ref()
@@ -677,29 +720,64 @@ impl Maintenance {
             })
             .map(|f| MaintenanceFile {
                 id: f.id.0,
-                path: f.path,
+                path: f.path.clone(),
                 size_bytes: f.size.unwrap_or(0),
                 created_ms: f.created_at,
                 removed: false,
+                removable_ms: sightings.get(&f.id).map(|first| first + UNLINKED_GRACE_MS),
                 arrs: Vec::new(),
             })
             .collect();
-        report.unlinked = report.files.len() as u64;
-        report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
-        if run.only.is_none() && report.unlinked * 100 > report.checked * HOLD_PERCENT {
+        let due_at = run.due_by.map_or(at, |by| by.min(at));
+        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= due_at);
+        let count = |report: &mut MaintenanceReport| {
+            report.unlinked = report.files.len() as u64;
+            report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
+            report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
+        };
+        count(report);
+        // Files an earlier healthy run or a review already accepted do not count again.
+        if run.only.is_none() && new * 100 > report.checked * HOLD_PERCENT {
             return Err(Stop::Held);
         }
         // With no files left, a stopped run's empty folders still go.
         if run.dry_run {
             return Ok(());
         }
-
         self.library_settled().await?;
-        live.step("Removing files", Some(report.unlinked));
-        for (n, file) in (1..).zip(report.files.iter_mut()) {
+
+        // Files old enough to go are checked against a second walk, so a link put back
+        // since the first one keeps its file and loses its sighting. The second walk only
+        // keeps files: one that sees fewer links than the first changes nothing.
+        if report.files.iter().any(due) {
+            live.step("Reading library folders again", None);
+            let again = self.read_library(&settings, cancel).await?;
+            unlinked.retain(|f| !again.keep(f.id, &f.path));
+            report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
+            count(report);
+            self.library_settled().await?;
+        }
+        if cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        // Only a run that passed every check records what it saw.
+        for file in report.files.iter_mut().filter(|f| f.removable_ms.is_none()) {
+            file.removable_ms = Some(seen_at + UNLINKED_GRACE_MS);
+        }
+        let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
+        let seen: Vec<ItemId> = report.files.iter().map(|f| ItemId(f.id)).collect();
+        self.parts
+            .db
+            .note_unlinked(&all, &seen, seen_at, at - UNLINKED_EXPIRE_MS)
+            .await?;
+
+        live.step("Removing files", Some(report.unlinked - report.deferred));
+        let mut n = 0;
+        for file in report.files.iter_mut().filter(|f| due(f)) {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
             }
+            n += 1;
             let id = ItemId(file.id);
             if self
                 .parts
@@ -710,7 +788,12 @@ impl Maintenance {
                 .any(|s| s.item == id)
             {
                 report.skipped_open += 1;
-            } else if self.parts.db.delete_unlinked(id, report.at_ms).await? {
+            } else if self
+                .parts
+                .db
+                .delete_unlinked(id, at, due_at - UNLINKED_GRACE_MS)
+                .await?
+            {
                 info!(path = %file.path, "removed an unlinked file");
                 file.removed = true;
                 report.removed += 1;
@@ -825,6 +908,7 @@ impl Maintenance {
                 size_bytes: 0,
                 created_ms: 0,
                 removed: false,
+                removable_ms: None,
                 arrs: listed
                     .get(&l.path)
                     .into_iter()
@@ -1533,6 +1617,7 @@ pub async fn post_run(
         dry_run: body.dry_run,
         trigger: RunTrigger::Manual,
         only: None,
+        due_by: None,
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1611,6 +1696,7 @@ pub async fn post_confirm(
         dry_run: false,
         trigger: RunTrigger::Review,
         only: Some(only),
+        due_by: Some(report.at_ms),
     })?;
     Ok(Json(admin.maintenance.view().await))
 }
@@ -1641,6 +1727,7 @@ mod tests {
             dry_run: true,
             trigger: super::RunTrigger::Manual,
             only: None,
+            due_by: None,
         };
         assert_eq!(sample(&mut generation), (false, false));
         tracker.start(&dry_run);
