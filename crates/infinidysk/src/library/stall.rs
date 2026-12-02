@@ -115,6 +115,11 @@ struct Fixture {
 
 impl Fixture {
     async fn new() -> Self {
+        Self::with_stall(STALL).await
+    }
+
+    /// A fixture whose library waits `stall` on a folder that does not move on.
+    async fn with_stall(stall: Duration) -> Self {
         let root = std::env::temp_dir().join(format!("infinidysk-stall-{}", ItemId::new()));
         let mount = root.join("mnt");
         let (tv, movies) = (root.join("tv"), root.join("movies"));
@@ -174,7 +179,7 @@ impl Fixture {
             busy: Box::new(|| false),
         })
         .await;
-        library.gates = Gates::new(STALL);
+        library.gates = Gates::new(stall);
         let library = Arc::new(library);
         Self {
             root,
@@ -230,10 +235,12 @@ const LIMIT: Duration = Duration::from_secs(10);
 const STALL: Duration = Duration::from_millis(300);
 
 /// A conversion walking a hung library folder, a repair publication pausing writes, and
-/// an Arr adding a download: the pause and the download both go through.
+/// an Arr adding a download: the pause and the download both go through. The library
+/// waits on the folder longer than the test does, so neither gets through only because
+/// the conversion gave up on the folder.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_hung_library_folder_does_not_stop_downloads_being_added() {
-    let f = Fixture::new().await;
+    let f = Fixture::with_stall(LIMIT * 3).await;
     let hung = Hung::new(&f.tv);
     f.library
         .start(Run {
