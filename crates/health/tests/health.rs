@@ -3366,12 +3366,23 @@ async fn a_repair_requested_during_the_arr_calls_is_not_hidden_away() {
         checks.iter().filter(asked).count()
     };
     assert_eq!(requests(db.clone()).await, 0, "nothing is recorded yet");
+    // The Arr was asked, so its release is refused already.
+    let rejected = |db: Db| async move {
+        let now = infinidysk_db::now_ms();
+        db.rejected_releases(now).await.unwrap().len()
+    };
+    assert_eq!(rejected(db.clone()).await, 1);
 
     // The requested repair runs next and finds the file the Arr replaced.
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Hidden);
     assert_eq!(requests(db.clone()).await, 1, "recorded once");
+    assert_eq!(
+        rejected(db.clone()).await,
+        1,
+        "the second hide remembers the release once"
+    );
     let deletes = |c: &&String| c.starts_with("DELETE ");
     assert_eq!(
         log.0.lock().unwrap().iter().filter(deletes).count(),

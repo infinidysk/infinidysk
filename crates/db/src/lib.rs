@@ -2982,7 +2982,9 @@ impl Db {
     }
 
     /// Remembers a release we asked an Arr to replace until `expires_at`, by name and
-    /// article ids.
+    /// article ids. A name is remembered once: rejecting it again adds the ids to what is
+    /// remembered and only moves its expiry later, so a repair step that runs twice (its
+    /// state write was refused, or its file was repaired again) leaves one release.
     pub async fn reject_release(
         &self,
         name: &str,
@@ -2990,14 +2992,35 @@ impl Db {
         expires_at: i64,
     ) -> Result<(), Error> {
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let id = Uuid::now_v7();
-            sqlx::query("INSERT INTO rejected_releases (id, name, expires_at) VALUES ($1, $2, $3)")
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let remembered: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM rejected_releases WHERE name = $1 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(name)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let id = if let Some(id) = remembered {
+                sqlx::query(
+                    "UPDATE rejected_releases SET expires_at = $2 \
+                     WHERE id = $1 AND expires_at < $2",
+                )
+                .bind(id)
+                .bind(expires_at)
+                .execute(&mut *tx)
+                .await?;
+                id
+            } else {
+                let id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO rejected_releases (id, name, expires_at) VALUES ($1, $2, $3)",
+                )
                 .bind(id)
                 .bind(name)
                 .bind(expires_at)
                 .execute(&mut *tx)
                 .await?;
+                id
+            };
             for message_id in message_ids {
                 sqlx::query(
                     "INSERT INTO rejected_articles (message_id, release_id) VALUES ($1, $2) \

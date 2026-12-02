@@ -1339,12 +1339,13 @@ impl Health {
     /// Hides `item` while `arr` brings its replacement, and finishes `attempt`, the
     /// replacement attempt that asked for it, if one did.
     ///
-    /// Nothing is written when the user asked for a repair since `status` was read, which
-    /// the Arr calls before this can outlast: the request keeps its state and due time,
-    /// and its repair runs next. That repair finds what this step left at the Arr (a
-    /// queued or imported replacement, a deleted file) and goes on from there; `attempt`
-    /// stays unfinished for it, as after a restart. The history row commits with the
-    /// state, so it is written once.
+    /// The state is not written when the user asked for a repair since `status` was read,
+    /// which the Arr calls before this can outlast: the request keeps its state and due
+    /// time, and its repair runs next. That repair finds what this step left at the Arr
+    /// (a queued or imported replacement, a deleted file) and goes on from there;
+    /// `attempt` stays unfinished for it, as after a restart. The history row commits
+    /// with the state, so it is written once, and the release is remembered once however
+    /// often it is rejected ([`Db::reject_release`]).
     async fn hide(
         &self,
         item: &Item,
@@ -1354,17 +1355,7 @@ impl Health {
         attempt: Option<uuid::Uuid>,
         now: i64,
     ) -> Result<(), Error> {
-        // Read first, so a request made during the Arr calls does not remember the
-        // release a second time when its own repair hides the file.
-        let requested = self
-            .db
-            .health(item.id)
-            .await?
-            .is_some_and(|(_, stored)| stored.repair_request != status.repair_request);
-        if requested {
-            tracing::info!(path = %item.path, arr = %arr.name, "a repair was requested while the Arr was asked for a replacement; it runs next");
-            return Ok(());
-        }
+        // The Arr was asked, so the release is refused from now on, whoever hides the file.
         self.reject(item, job_name).await?;
         let message = format!("{} is searching for a replacement", arr.name);
         let check = history_row(
@@ -1391,6 +1382,8 @@ impl Health {
         {
             self.count(REPAIRED);
             tracing::info!(path = %item.path, arr = %arr.name, "replacement requested; hiding the file");
+        } else {
+            tracing::info!(path = %item.path, arr = %arr.name, "a repair was requested while the Arr was asked for a replacement; it runs next");
         }
         Ok(())
     }

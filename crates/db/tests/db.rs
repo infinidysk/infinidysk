@@ -360,6 +360,15 @@ async fn exercise(db: &Db) {
         [("rel", 50)]
     );
     assert!(listed[0].rejected_at > 0, "stamped from the id");
+    // Rejected again, the release is remembered once: more ids, and a later expiry only.
+    db.reject_release("rel", &["e@f"], 40)
+        .await
+        .expect("reject");
+    db.reject_release("rel", &["a@b", "e@f"], 50)
+        .await
+        .expect("reject");
+    assert!(db.is_rejected("other", &["e@f"], 10).await.expect("query"));
+    assert_eq!(db.rejected_releases(10).await.expect("query"), listed);
     assert_eq!(db.rejected_releases(50).await.expect("query"), []);
     assert!(
         !db.is_rejected("rel", &["a@b"], 50).await.expect("query"),
