@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { ago } from "../format";
-import { MASK, notAPassword, useSaveSettings, useSettings, uuid } from "../settings";
+import { MASK, notAPassword, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -41,7 +41,7 @@ const typeName = (p: Schemas["ArrProfile"]) => p[0]!.toUpperCase() + p.slice(1);
 /** The Arr list; each change saves at once, like Providers. */
 export function ArrInstances({ title, description }: { title: string; description: string }) {
   const settings = useSettings();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [editing, setEditing] = useState<Arr | null>(null);
   const status = useQuery({
     queryKey: ["arr-status"],
@@ -60,8 +60,10 @@ export function ArrInstances({ title, description }: { title: string; descriptio
   const locked = view.locked.some((l) => l === "arr_instances" || l.startsWith("arr_instances."));
   const arr = view.settings.arr_instances;
   const existing = editing !== null && arr.some((a) => a.id === editing.id);
+  // Only the list, on the revision it was read at: a stale page must not revert the
+  // provider proxy or any other setting saved elsewhere.
   const store = (next: Arr[], after?: () => void) =>
-    save.mutate({ ...view.settings, arr_instances: next }, { onSuccess: after });
+    save.mutate({ revision: view.revision, changes: { arr_instances: next } }, { onSuccess: after });
   const add = () => {
     save.reset();
     setEditing({ id: uuid(), name: "", profile: "sonarr", url: "", api_key: "", enabled: true });

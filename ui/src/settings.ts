@@ -15,18 +15,6 @@ export function useCatalog() {
   });
 }
 
-/** Saves the whole settings document; masked secrets sent back unchanged are kept. */
-export function useSaveSettings() {
-  const client = useQueryClient();
-  return useMutation({
-    mutationFn: (settings: Settings) => body(api.PUT("/api/v1/settings", { body: settings })),
-    onSuccess: (view) => {
-      client.setQueryData(["settings"], view);
-      void client.invalidateQueries({ queryKey: ["auth"] });
-    },
-  });
-}
-
 /**
  * Changes only the given settings, on top of the `revision` they were read at, so a stale
  * page never reverts what someone else saved meanwhile. A conflict reloads the settings.
