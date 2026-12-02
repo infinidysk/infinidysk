@@ -57,7 +57,9 @@ pub fn unsynced(error: impl Into<io::Error>) -> io::Error {
 
 /// Whether a failed [`Root::write`] or [`Root::link`] is in place anyway.
 pub fn landed(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|e| e.is::<Unsynced>())
+    error
+        .get_ref()
+        .is_some_and(|e| e.downcast_ref::<Unsynced>().is_some())
 }
 
 pub struct Root {
