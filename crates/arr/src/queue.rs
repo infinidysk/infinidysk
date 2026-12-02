@@ -39,7 +39,8 @@ pub struct Queue {
     pub entries: Vec<Entry>,
     pub completeness: Completeness,
     /// The download that may have entries past the end of a partly read queue; every
-    /// other download in `entries` is whole. See [`cut`].
+    /// other download in `entries` is whole. Only APIs that list one download as several
+    /// records (Sonarr's v3 API and the Arrs built like it) cut one.
     pub cut: Option<String>,
 }
 
@@ -141,6 +142,10 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
         let body: Value = fetch(call(&s, Method::GET, "queue").query(&[
             ("page", page.to_string().as_str()),
             ("pageSize", PAGE.to_string().as_str()),
+            // `cut` relies on this order; it is the Arr's default, asked for so an
+            // implementation with another default still keeps a download together.
+            ("sortKey", "timeleft"),
+            ("sortDirection", "ascending"),
             ("includeUnknownSeriesItems", "true"),
             ("includeUnknownMovieItems", "true"),
             ("includeUnknownArtistItems", "true"),
@@ -186,9 +191,10 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
 }
 
 /// The download of the last record read (`last`), when the read stopped short and the
-/// API can list one download as several records. The Arr lists a download's records next
-/// to each other (its default order sorts on download-level fields, and the sort is
-/// stable), so only that download can continue past the read. A last record without a
+/// API can list one download as several records. The queue is read sorted by time left,
+/// which every record of a download shares (as it does the progress the Arr sorts on
+/// next), and the sort is stable, so a download's records sit next to each other and
+/// only that download can continue past the read. A last record without a
 /// download id ends no download we track. Radarr and Sonarr's v5 API list one record per
 /// download, so nothing is cut there.
 fn cut(

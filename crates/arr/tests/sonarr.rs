@@ -135,7 +135,8 @@ async fn sonarr_v5_is_spoken_to_through_its_v5_api() {
     webhook::register(&http, &arr, &hook).await.unwrap();
 
     let calls = calls(&log);
-    let page = "page=1&pageSize=200&includeUnknownSeriesItems=true\
+    let page = "page=1&pageSize=200&sortKey=timeleft&sortDirection=ascending\
+                &includeUnknownSeriesItems=true\
                 &includeUnknownMovieItems=true&includeUnknownArtistItems=true\
                 &includeUnknownAuthorItems=true";
     assert_eq!(
