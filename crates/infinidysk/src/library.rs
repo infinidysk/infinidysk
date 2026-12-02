@@ -2164,6 +2164,8 @@ impl Library {
                 .filter(|f| f.legacy && f.path.to_string_lossy().as_ref() > after.as_str())
             {
                 if cancel.is_cancelled() || (self.parts.busy)() {
+                    // An earlier-form STRM is left, so the pass is not a clean one.
+                    state.clean_ms = None;
                     self.writing(self.store(SWEEP_KEY, &state)).await;
                     return;
                 }

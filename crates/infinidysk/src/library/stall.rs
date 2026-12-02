@@ -764,3 +764,30 @@ async fn an_unreadable_strm_directory_still_reaches_the_rescan() {
     assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_some());
     assert!(f.library.lock().remapped_ms > 0, "the rescan step ran");
 }
+
+/// A legacy STRM sweep stopped for streaming before it rewrote an earlier-form STRM is
+/// not clean, so the earlier form does not retire on an older clean pass.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_stopped_at_a_legacy_strm_is_not_clean() {
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let accepted = vec![PreviousKey {
+        key: "old".to_owned(),
+        added_ms: 1,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    }];
+    f.library.store(KEYS_KEY, &accepted).await;
+    let clean = Sweep {
+        clean_ms: Some(1),
+        ..Sweep::default()
+    };
+    f.library.store(SWEEP_KEY, &clean).await;
+    std::fs::write(f.movies.join("b.mkv.strm"), Fixture::legacy_strm("old")).unwrap();
+    let cancel = tokio_util::sync::CancellationToken::new();
+    cancel.cancel();
+    f.library.sweep(&cancel).await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.clean_ms, None);
+}
