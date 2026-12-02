@@ -1491,8 +1491,9 @@ impl Library {
 
     /// Runs the journal steps of `c` from its state. Returns whether it converted; when
     /// the source changed meanwhile, what was done is undone. `resumed`: after a restart,
-    /// a missing source was removed by us. Source and target share a folder, which lies
-    /// in one of `folders`.
+    /// a missing source was removed by us, and a target in the new form may be the late
+    /// write of an earlier attempt. Source and target share a folder, which lies in one
+    /// of `folders`.
     async fn steps(
         &self,
         mut c: Conversion,
@@ -1506,36 +1507,46 @@ impl Library {
         let to = Pointer::new(c.to_link, c.written.clone());
         let owner = self.parts.handoff.owner();
         if c.state == INTENT {
-            let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
-            let (item, folders) = (c.item, folders.to_vec());
-            let folder = folder_of(&folders, &s);
-            let written = self.gates.run(&folder, move |_| {
-                let root = Root::below(&folders, &s)?;
-                if holds(&root, &s, &from)? != Some(true) {
-                    return Ok(Err(None));
-                }
-                match fs::symlink_metadata(&t) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                    Ok(meta) => {
-                        let same = holds(&root, &t, &to)? == Some(true)
-                            || classify(&t, &meta, &Known::any())
-                                .is_ok_and(|f| f.is_some_and(|f| f.item == item));
-                        if !same {
-                            return Ok(Err(Some(format!(
-                                "{} already exists and is not ours",
-                                t.display()
-                            ))));
+            // The pointers and folders the write takes; `to` and `folders` stay for undoing.
+            let written = {
+                let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
+                let (item, folders) = (c.item, folders.to_vec());
+                let folder = folder_of(&folders, &s);
+                self.gates
+                    .run(&folder, move |_| {
+                        let root = Root::below(&folders, &s)?;
+                        if holds(&root, &s, &from)? != Some(true) {
+                            return Ok(Err(None));
                         }
-                        return Ok(Ok(()));
-                    }
-                }
-                put(&root, &t, &to, owner)?;
-                Ok(Ok(()))
-            });
-            match written.await.map_err(Fault::from) {
+                        match fs::symlink_metadata(&t) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                            Ok(meta) => {
+                                let same = holds(&root, &t, &to)? == Some(true)
+                                    || classify(&t, &meta, &Known::any())
+                                        .is_ok_and(|f| f.is_some_and(|f| f.item == item));
+                                if !same {
+                                    return Ok(Err(Some(format!(
+                                        "{} already exists and is not ours",
+                                        t.display()
+                                    ))));
+                                }
+                                return Ok(Ok(()));
+                            }
+                        }
+                        put(&root, &t, &to, owner)?;
+                        Ok(Ok(()))
+                    })
+                    .await
+            };
+            match written.map_err(Fault::from) {
                 Ok(Ok(())) => {}
                 Ok(Err(conflict)) => {
+                    if conflict.is_none() && resumed {
+                        // The source changed after an earlier attempt, whose write may
+                        // have landed after it gave up: that target is taken back too.
+                        self.take_back(&c, &to, folders).await?;
+                    }
                     self.writing(db.forget_conversion(&c.source))
                         .await
                         .map_err(|e| Fault::Wait(e.to_string()))?;
@@ -1614,6 +1625,25 @@ impl Library {
         to: &Pointer,
         folders: &[PathBuf],
     ) -> Result<(), Fault> {
+        self.take_back(c, to, folders).await?;
+        let db = &self.parts.db;
+        for o in owned {
+            self.writing(db.move_owner(o.instance, c.item, &o.to, &o.from, false))
+                .await
+                .map_err(|e| Fault::Wait(e.to_string()))?;
+        }
+        self.writing(db.forget_conversion(&c.source))
+            .await
+            .map_err(|e| Fault::Wait(e.to_string()))
+    }
+
+    /// Removes the target of `c` if it holds `to`, the pointer the conversion writes.
+    async fn take_back(
+        &self,
+        c: &Conversion,
+        to: &Pointer,
+        folders: &[PathBuf],
+    ) -> Result<(), Fault> {
         let (t, to, folders) = (PathBuf::from(&c.target), to.clone(), folders.to_vec());
         let folder = folder_of(&folders, &t);
         self.gates
@@ -1625,15 +1655,7 @@ impl Library {
                 Ok(())
             })
             .await?;
-        let db = &self.parts.db;
-        for o in owned {
-            self.writing(db.move_owner(o.instance, c.item, &o.to, &o.from, false))
-                .await
-                .map_err(|e| Fault::Wait(e.to_string()))?;
-        }
-        self.writing(db.forget_conversion(&c.source))
-            .await
-            .map_err(|e| Fault::Wait(e.to_string()))
+        Ok(())
     }
 
     /// Asks each Arr to rescan what was converted, then gives its re-imported files the

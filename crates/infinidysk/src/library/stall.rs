@@ -480,3 +480,67 @@ async fn a_run_cancelled_late_in_its_pass_stays_cancelled() {
         .unwrap();
     assert_eq!(f.job().0, ConversionState::Cancelled);
 }
+
+/// The source changed after a write that landed late: the next run takes the written
+/// target back with the journal row instead of leaving it beside the new source.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_write_for_a_changed_source_is_taken_back() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    let hung = Hung::new(&f.movies);
+    let stepped = f
+        .library
+        .steps(c, Vec::new(), false, &folders(&settings))
+        .await;
+    assert!(matches!(stepped, Err(Fault::Stalled(_))));
+    drop(hung);
+    f.library.gates.settled(&f.movies).await;
+    assert!(
+        target.exists(),
+        "the write landed after the converter gave up"
+    );
+
+    // An Arr replaces the source meanwhile.
+    std::fs::remove_file(&source).unwrap();
+    let replaced = f.link(&source);
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the row is undone");
+    assert_eq!(waiting, None);
+    assert!(
+        std::fs::symlink_metadata(&target).is_err(),
+        "the late target is taken back"
+    );
+    assert!(
+        std::fs::read_link(&source)
+            .unwrap()
+            .to_string_lossy()
+            .contains(&replaced.ids_path()),
+        "the new source stays"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
