@@ -2032,7 +2032,7 @@ impl Library {
                 Err(_) => {
                     // A folder that does not answer is not a clean one either.
                     state.next_ms = now + HOUR_MS;
-                    self.store(SWEEP_KEY, &state).await;
+                    self.writing(self.store(SWEEP_KEY, &state)).await;
                     return;
                 }
             }
@@ -2041,7 +2041,7 @@ impl Library {
             let Ok(found) = walk_root(&self.gates, root, &known).await else {
                 // An unreadable folder is not a clean one; the next pass tries again.
                 state.next_ms = now + HOUR_MS;
-                self.store(SWEEP_KEY, &state).await;
+                self.writing(self.store(SWEEP_KEY, &state)).await;
                 return;
             };
             let after = state.positions.get(root).cloned().unwrap_or_default();
@@ -2050,7 +2050,7 @@ impl Library {
                 .filter(|f| f.legacy && f.path.to_string_lossy().as_ref() > after.as_str())
             {
                 if cancel.is_cancelled() || (self.parts.busy)() {
-                    self.store(SWEEP_KEY, &state).await;
+                    self.writing(self.store(SWEEP_KEY, &state)).await;
                     return;
                 }
                 state.found += 1;
@@ -2078,7 +2078,7 @@ impl Library {
                     Err(Gated::Stalled(_)) => {
                         // The gate warned once; the folder waits for a later pass.
                         state.next_ms = now + HOUR_MS;
-                        self.store(SWEEP_KEY, &state).await;
+                        self.writing(self.store(SWEEP_KEY, &state)).await;
                         return;
                     }
                     Err(Gated::Failed(reason)) => {
@@ -2103,7 +2103,7 @@ impl Library {
         state.found = 0;
         state.positions.clear();
         state.next_ms = now + 24 * HOUR_MS;
-        self.store(SWEEP_KEY, &state).await;
+        self.writing(self.store(SWEEP_KEY, &state)).await;
     }
 }
 
