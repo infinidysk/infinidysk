@@ -25,7 +25,7 @@ import {
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
-import { api, body, type Schemas } from "../api/client";
+import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
 import { ago, bytes, duration, stamp } from "../format";
 import { cn } from "@/lib/utils";
@@ -457,19 +457,43 @@ function RemoveDialog({
   // Each time the dialog is open is one session, and closing it ends the session. A removal remembers the session it
   // started in. When it finishes, it always reports the removed path, but it only closes the dialog if its session is
   // still the current one. A request that outlives its dialog (closed, or closed and opened again for the same or
-  // another item) cannot close or reset a newer one.
+  // another item) cannot close or reset a newer one. Unmounting ends the session too.
   const session = useRef(0);
+  useEffect(
+    () => () => {
+      session.current += 1;
+    },
+    [],
+  );
+  const client = useQueryClient();
   // Event handlers can run before React renders the pending mutation state.
   const pendingSession = useRef<number | null>(null);
   const remove = useMutation({
-    mutationFn: async (v: { id: string; path: string; forget: boolean; session: number }) => {
-      await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id: v.id }, query: { forget_history: v.forget } } }));
+    // `files` is the count the user confirmed; the server refuses with 409 if the item holds a different number now.
+    mutationFn: async (v: { id: string; path: string; files: number; forget: boolean; session: number }) => {
+      await body(
+        api.DELETE("/api/v1/files/{id}", {
+          params: { path: { id: v.id }, query: { forget_history: v.forget, files: v.files } },
+        }),
+      );
       return v;
     },
     onSuccess: ({ id: target, path, session: started }) => {
       toast.success("Removed");
       if (started === session.current) close();
       onRemoved([id, target], path);
+    },
+    onError: (error, { path, session: started }) => {
+      // The dialog that would show this failure is gone, so report it here.
+      if (started !== session.current) {
+        toast.error(`Could not remove ${path}: ${error.message}`);
+        return;
+      }
+      // What the item holds changed since the preview: count again and ask for the new count.
+      if (error instanceof HttpError && error.status === 409) {
+        setTyped("");
+        void client.invalidateQueries({ queryKey: ["removal"] });
+      }
     },
     onSettled: (_result, _error, request) => {
       if (pendingSession.current === request.session) pendingSession.current = null;
@@ -568,7 +592,7 @@ function RemoveDialog({
               const started = session.current;
               if (!deletable || pendingSession.current === started) return;
               pendingSession.current = started;
-              remove.mutate({ id: target, path: p.path, forget, session: started });
+              remove.mutate({ id: target, path: p.path, files: p.files, forget, session: started });
             }}
           >
             {remove.isPending && <Loader2 className="animate-spin" />}

@@ -789,12 +789,16 @@ pub struct RemoveQuery {
     /// Also forget the download in history.
     #[serde(default)]
     forget_history: bool,
+    /// The file count the caller confirmed. When set, the item is removed only if it still
+    /// holds that many files; otherwise the request fails with 409.
+    files: Option<u64>,
 }
 
 /// Removes an item and everything under it.
 #[utoipa::path(delete, path = "/api/v1/files/{id}", tag = "files",
     params(("id" = Uuid, Path), RemoveQuery),
-    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError)))]
+    responses((status = 204), (status = 400, body = ApiError), (status = 404, body = ApiError),
+        (status = 409, body = ApiError)))]
 pub async fn delete_file(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
@@ -813,6 +817,12 @@ pub async fn delete_file(
     if is_category(&item) {
         if !db.delete_without_files(item.id).await? {
             return Err(Fail::Bad(Kept::NotEmpty.reason().to_owned()));
+        }
+    } else if let Some(files) = q.files {
+        if !db.delete_item_holding(item.id, files).await? {
+            return Err(Fail::Conflict(
+                "the number of files changed; check what this removes and confirm again".to_owned(),
+            ));
         }
     } else {
         db.delete_item(item.id).await?;

@@ -5857,6 +5857,11 @@ export interface operations {
             query?: {
                 /** @description Also forget the download in history. */
                 forget_history?: boolean;
+                /**
+                 * @description The file count the caller confirmed. When set, the item is removed only if it still
+                 *     holds that many files; otherwise the request fails with 409.
+                 */
+                files?: number;
             };
             header?: never;
             path: {
@@ -5881,6 +5886,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

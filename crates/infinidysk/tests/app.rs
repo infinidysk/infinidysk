@@ -1390,6 +1390,16 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
         let remove = admin_request("DELETE", &format!("/api/v1/files/{id}"), "");
         assert_eq!(status(addr, &remove).await, removed, "{id}");
     }
+    // A removal that names the confirmed file count goes only while the folder still holds
+    // that many files.
+    for (files, removed) in [(2, "HTTP/1.1 409 Conflict"), (1, "HTTP/1.1 204 No Content")] {
+        let remove = admin_request(
+            "DELETE",
+            &format!("/api/v1/files/{}?files={files}", release.id),
+            "",
+        );
+        assert_eq!(status(addr, &remove).await, removed, "{files}");
+    }
 
     // A signed link opens its one path without the download key.
     let link = admin_request("POST", "/api/v1/links", r#"{"path":"/README"}"#);
