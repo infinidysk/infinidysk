@@ -206,11 +206,22 @@ pub(super) fn folder_of(folders: &[PathBuf], path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use std::sync::mpsc;
+    use std::task::{Context, Poll, Waker};
     use std::time::Instant;
 
     use super::*;
 
     const SHORT: Duration = Duration::from_millis(200);
+
+    /// A walk that reads an entry about every millisecond for `3 * SHORT`: each step is
+    /// far below the stall window, while the whole walk outlasts several of them.
+    fn walk_slowly(progress: &AtomicUsize) {
+        let started = Instant::now();
+        while started.elapsed() < SHORT * 3 {
+            std::thread::sleep(Duration::from_millis(1));
+            progress.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 
     /// Blocks until the returned sender sends or drops.
     fn hang() -> (
@@ -229,12 +240,7 @@ mod tests {
         let gates = Gates::new(SHORT);
         let walked = gates
             .run(Path::new("/lib"), |progress| {
-                for n in 0..10 {
-                    // Each entry takes a while; the whole walk outlasts several stalls.
-                    std::thread::sleep(SHORT / 3);
-                    progress.fetch_add(1, Ordering::SeqCst);
-                    let _ = n;
-                }
+                walk_slowly(progress);
                 Ok(10)
             })
             .await;
@@ -251,10 +257,7 @@ mod tests {
                 gates
                     .run(Path::new("/lib"), move |progress| {
                         let _ = started_tx.send(());
-                        for _ in 0..10 {
-                            std::thread::sleep(SHORT / 3);
-                            progress.fetch_add(1, Ordering::SeqCst);
-                        }
+                        walk_slowly(progress);
                         Ok("first")
                     })
                     .await
@@ -278,20 +281,17 @@ mod tests {
         assert!(matches!(hung, Err(Gated::Stalled(_))), "{hung:?}");
 
         let ran = Arc::new(AtomicBool::new(false));
-        let started = Instant::now();
-        let again = gates
-            .run(Path::new("/hung"), {
-                let ran = Arc::clone(&ran);
-                move |_| {
-                    ran.store(true, Ordering::SeqCst);
-                    Ok(())
-                }
-            })
-            .await;
-        assert!(matches!(again, Err(Gated::Stalled(_))), "{again:?}");
+        let again = std::pin::pin!(gates.run(Path::new("/hung"), {
+            let ran = Arc::clone(&ran);
+            move |_| {
+                ran.store(true, Ordering::SeqCst);
+                Ok(())
+            }
+        }));
+        let again = again.poll(&mut Context::from_waker(Waker::noop()));
         assert!(
-            started.elapsed() < SHORT,
-            "a stalled folder is turned away at once"
+            matches!(again, Poll::Ready(Err(Gated::Stalled(_)))),
+            "a stalled folder is turned away at once: {again:?}"
         );
         assert!(
             !ran.load(Ordering::SeqCst),
