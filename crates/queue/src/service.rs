@@ -160,7 +160,7 @@ impl Drop for InspectionSlot<'_> {
 }
 
 impl InspectionSlot<'_> {
-    /// Reports what an import of the NZB `raw` (plain or gzip) submitted as `file_name`
+    /// Reports what an import of the NZB `raw` (plain, gzip or bzip2) submitted as `file_name`
     /// would publish, following an NZB file it holds as an import does. Nothing is stored,
     /// queued or published. `password` wins over one in `file_name` or in the NZB, and like
     /// the one in `file_name` opens only what `raw` posts. An NZB that does not parse is
@@ -445,8 +445,8 @@ impl Queue {
         self.enqueue_owned(job, raw.to_vec()).await
     }
 
-    /// Validates and stores an NZB (plain or gzip) and queues it; an identical stored NZB
-    /// is reused. The same content already
+    /// Validates and stores an NZB (plain, gzip or bzip2) and queues it; an identical stored
+    /// NZB is reused. The same content already
     /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
     /// error; a release health rejected is recorded as failed and returns that job.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {

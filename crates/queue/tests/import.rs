@@ -1806,7 +1806,7 @@ async fn an_nzb_inside_a_stored_archive_is_followed() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn an_nzb_inside_a_rar_or_gzipped_is_followed() {
+async fn an_nzb_inside_a_rar_or_compressed_is_followed() {
     use std::io::Write as _;
 
     let clip = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
@@ -1825,10 +1825,13 @@ async fn an_nzb_inside_a_rar_or_gzipped_is_followed() {
     gz.write_all(&release).unwrap();
     let mut articles = [clip, packed].concat();
     let gzipped = wrap("g", &gz.finish().unwrap(), &mut articles);
+    let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::default());
+    bz.write_all(&release).unwrap();
+    let bzipped = wrap("b", &bz.finish().unwrap(), &mut articles);
     let (_server, queue) = setup(articles).await;
     let db = queue.db().clone();
 
-    for outer in [in_rar, gzipped] {
+    for outer in [in_rar, gzipped, bzipped] {
         let history = run(&queue, &db, &outer).await;
         assert_eq!(
             history.status,
