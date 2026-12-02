@@ -451,15 +451,20 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     };
     let (priority, post_processing, category) = options(ctx, p)?;
     let given = p.get("nzbname").filter(|n| !n.trim().is_empty());
+    let given = given.map(nzb_file_name).transpose().map_err(bad)?;
     let fetched = state.fetcher.fetch(url).await;
-    // ponytail: with no name anywhere the job is named by time; reading the NZB's own
-    // `<meta type="name">` would do better if unnamed URLs turn up.
-    let fallback = format!("Unnamed NZB {}", now_ms());
-    let name = given
-        .map(str::to_owned)
-        .or_else(|| fetched.as_ref().ok().and_then(|f| f.file_name.clone()))
-        .unwrap_or(fallback);
-    let file_name = nzb_file_name(&name).map_err(bad)?;
+    // An explicit `nzbname` wins; then the first name the response suggests that is
+    // valid. An invalid suggestion is skipped, never an error. SABnzbd falls back to the
+    // URL's file name; we name the job by time instead (see `fetch::names`).
+    let file_name = given
+        .or_else(|| {
+            let names = fetched.as_ref().ok().map(|f| f.names.as_slice());
+            names
+                .unwrap_or_default()
+                .iter()
+                .find_map(|name| nzb_file_name(name).ok())
+        })
+        .unwrap_or_else(|| format!("Unnamed NZB {}.nzb", now_ms()));
     let job = Submission {
         file_name: &file_name,
         category: &category,
