@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use infinidysk_queue::nzb::MAX_NZB;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, LOCATION};
+use reqwest::header::{CONTENT_DISPOSITION, HeaderMap, HeaderValue, LOCATION};
 use reqwest::{Client, Url, redirect};
 
 /// Covers DNS, every redirect and the whole body.
@@ -156,35 +156,32 @@ fn reason(error: &reqwest::Error) -> String {
 
 /// Job names the response suggests, best first: `X-DNZB-Name`, the `Content-Disposition`
 /// file name, then an NZB file name in the last path segment of the URL asked for and
-/// of the URL redirected to. A `.gz` or `.bz2` suffix is dropped, as for uploads. The
-/// caller takes the first that is a valid NZB name.
+/// of the URL redirected to. Names stay raw: the caller runs each through
+/// `sab::nzb_file_name`, which drops a `.gz` or `.bz2` suffix once, as for uploads, and
+/// takes the first valid one.
 ///
 /// Two departures from SABnzbd, both on purpose: a last path segment that does not name
 /// an NZB file is never used (an opaque `/api` or an id would give many jobs one name),
 /// and nothing comes from the query string, which can carry an indexer API key.
 fn names(headers: &HeaderMap, asked: &Url, served: &Url) -> Vec<String> {
-    let header = |name: &str| {
-        headers
-            .get(name)
-            .and_then(|v| std::str::from_utf8(v.as_bytes()).ok())
-    };
-    let dnzb = header(DNZB_NAME).map(str::to_owned);
-    let disposition = header(CONTENT_DISPOSITION.as_str()).and_then(disposition_name);
+    let header = |name: &str| headers.get(name).map(header_text);
+    let dnzb = header(DNZB_NAME);
+    let disposition = header(CONTENT_DISPOSITION.as_str()).and_then(|v| disposition_name(&v));
     [dnzb, disposition, path_name(asked), path_name(served)]
         .into_iter()
         .flatten()
-        .filter_map(|name| uncompressed(&name))
+        .filter(|name| !name.trim().is_empty())
         .collect()
 }
 
-/// `name` without a `.gz` or `.bz2` suffix; `None` when nothing is left.
-fn uncompressed(name: &str) -> Option<String> {
-    let name = name.trim();
-    let name = strip_suffix(name, ".gz")
-        .or_else(|| strip_suffix(name, ".bz2"))
-        .unwrap_or(name)
-        .trim_end();
-    (!name.is_empty()).then(|| name.to_owned())
+/// A header value as UTF-8, else as Latin-1. Some indexers send Latin-1 names, and
+/// SABnzbd's Python HTTP client reads every header byte as Latin-1, so it keeps them.
+fn header_text(value: &HeaderValue) -> String {
+    let bytes = value.as_bytes();
+    std::str::from_utf8(bytes).map_or_else(
+        |_| bytes.iter().copied().map(char::from).collect(),
+        str::to_owned,
+    )
 }
 
 /// `s` without `suffix`, compared ignoring ASCII case.
@@ -276,7 +273,7 @@ mod tests {
     }
 
     #[test]
-    fn names_are_ranked_and_lose_a_compression_suffix() {
+    fn names_are_ranked_and_left_raw() {
         let url = |s: &str| Url::parse(s).expect("valid url literal");
         let mut headers = HeaderMap::new();
         headers.insert(
@@ -286,7 +283,7 @@ mod tests {
         headers.insert(DNZB_NAME, " a ".parse().expect("valid header"));
         assert_eq!(
             names(&headers, &url("http://h/c.nzb.bz2"), &url("http://h/d.nzb")),
-            ["a", "b.nzb", "c.nzb", "d.nzb"]
+            [" a ", "b.nzb.gz", "c.nzb.bz2", "d.nzb"]
         );
         assert_eq!(
             names(
@@ -296,6 +293,18 @@ mod tests {
             ),
             Vec::<String>::new()
         );
-        assert_eq!(uncompressed(" .GZ "), None);
+        headers.insert(DNZB_NAME, " ".parse().expect("valid header"));
+        assert_eq!(
+            names(&headers, &url("http://h/1"), &url("http://h/1")),
+            ["b.nzb.gz"]
+        );
+    }
+
+    #[test]
+    fn header_text_falls_back_to_latin1() {
+        let latin1 = HeaderValue::from_bytes(b"caf\xe9").expect("obs-text is a valid header byte");
+        assert_eq!(header_text(&latin1), "caf\u{e9}");
+        let utf8 = HeaderValue::from_bytes("caf\u{e9}".as_bytes()).expect("valid header");
+        assert_eq!(header_text(&utf8), "caf\u{e9}");
     }
 }

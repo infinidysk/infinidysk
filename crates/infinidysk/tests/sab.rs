@@ -242,6 +242,21 @@ async fn addurl_names_the_job_from_the_best_usable_source() {
         )
         .route("/files/redirected.nzb", route(|| async { NZB }))
         .route("/dl/packed.NZB.gz", route(|| async { NZB }))
+        .route(
+            "/latin1",
+            route(|| async {
+                let name = axum::http::HeaderValue::from_bytes(b"caf\xe9")
+                    .expect("obs-text is a valid header byte");
+                ([("x-dnzb-name", name)], NZB)
+            }),
+        )
+        .route(
+            "/twice",
+            route(|| async {
+                let disposition = r#"attachment; filename="twice.gz.gz""#;
+                ([("content-disposition", disposition)], NZB)
+            }),
+        )
         .route("/api", route(|| async { NZB }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -253,6 +268,10 @@ async fn addurl_names_the_job_from_the_best_usable_source() {
         ("/unsafe/job.nzb", "", "job.nzb"),
         ("/fetch?t=get&id=1", "", "redirected.nzb"),
         ("/dl/packed.NZB.gz", "", "packed.NZB"),
+        // Latin-1 header bytes are kept, as SABnzbd keeps them.
+        ("/latin1", "", "caf\u{e9}.nzb"),
+        // One compression suffix is dropped, as for an upload of the same name.
+        ("/twice", "", "twice.gz.nzb"),
         ("/api?t=get&id=abc&apikey=secret", "", "Unnamed NZB "),
     ] {
         let (app, db) = setup().await;
