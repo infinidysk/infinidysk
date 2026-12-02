@@ -483,8 +483,9 @@ function RemoveDialog({
     setTyped("");
   }
   const p = preview.data;
-  // Removing a whole folder with several files is a bulk delete, so it asks for the file count to be typed first.
-  const bulk = whole && !!p && p.files > 1;
+  // Removing several files at once is a bulk delete, so it asks for the file count to be typed first. This covers a
+  // folder opened directly as well as the whole-folder choice for a file.
+  const bulk = !!p && p.files > 1;
   const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typed.trim() === String(p.files));
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
