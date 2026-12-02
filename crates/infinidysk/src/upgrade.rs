@@ -3,7 +3,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::future::IntoFuture as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, PoisonError};
 use std::time::{Duration, Instant};
@@ -16,7 +16,6 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
-use infinidysk_core::ItemId;
 use infinidysk_db::Db;
 use infinidysk_import::{ArrKind, Config, ProviderKind, Source};
 use infinidysk_nntp::{Bandwidth, Client, catalog};
@@ -959,13 +958,15 @@ async fn import_with_progress(
             LEGACY_STRM_KEY,
             serde_json::to_string(&LegacyStrm::default())?,
         ),
-        (DOWNLOAD_IDS_KEY, "true".to_owned()),
         (HANDOFF_JOBS_KEY, "true".to_owned()),
-        (UNOWNED_KEPT_KEY, "true".to_owned()),
-        (SKIPPED_RETRIED_KEY, "true".to_owned()),
     ];
     if let Some(legacy) = legacy {
         set.push((WEBDAV_KEY, serde_json::to_string(&legacy)?));
+    }
+    // Library links to skipped files look dead. Written with "done", so no maintenance
+    // run sees a finished import without the review.
+    if imported.skipped_count > 0 {
+        set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
     }
     let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
     // Before "done": a later import never runs again to remove it.
@@ -996,47 +997,6 @@ async fn copy_v1_postgres(
     };
     let copy = infinidysk_import::postgres::stage(config, connection, &env, &report);
     crate::database::watchdog(stall, &beat, async { Ok(copy.await?) }).await
-}
-
-/// Config key set once a finished C# import has had its folders' downloads stamped.
-const DOWNLOAD_IDS_KEY: &str = "upgrade.download_ids";
-
-/// Stamps the downloads of C# folders on installs imported before the importer did it.
-// ponytail: remove before beta 1; every alpha install has run it by then.
-pub async fn stamp_migrated(db: &Db, config: &Path) {
-    let stored = match db.config().await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not read the C# import state");
-            return;
-        }
-    };
-    let done = stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == DOWNLOAD_IDS_KEY) {
-        return;
-    }
-    if config.join("db.sqlite").is_file() {
-        match infinidysk_import::stamp_download_ids(config, db).await {
-            Ok(n) => tracing::info!(
-                folders = n,
-                "found the downloads of C# folders without history"
-            ),
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not find the downloads of C# folders");
-                return;
-            }
-        }
-    } else {
-        tracing::warn!(
-            reason = "the C# database is gone",
-            "could not find the downloads of C# folders; broken ones stay unowned"
-        );
-    }
-    if let Err(error) = db.write_config(&[(DOWNLOAD_IDS_KEY, "true")], &[]).await {
-        tracing::warn!(reason = %error, "could not record the C# folder downloads");
-    }
 }
 
 /// Config key set once a finished C# import has its STRM and symlink handoffs tied to
@@ -1078,163 +1038,6 @@ pub async fn fill_handoff_jobs_migrated(db: &Db, config: &Path) {
     }
     if let Err(error) = db.write_config(&[(HANDOFF_JOBS_KEY, "true")], &[]).await {
         tracing::warn!(reason = %error, "could not record the C# handoff jobs");
-    }
-}
-
-/// Config key set once a finished C# import keeps broken unowned files for review.
-const UNOWNED_KEPT_KEY: &str = "upgrade.unowned_kept";
-
-/// Keeps broken files no Arr imported in Needs attention on installs imported from C#
-/// while the default was to delete them.
-// ponytail: remove before beta 1; every alpha install has run it by then.
-pub async fn keep_unowned_migrated(db: &Db, store: &mut ConfigStore) {
-    let stored = match db.config().await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not read the C# import state");
-            return;
-        }
-    };
-    let done = stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == UNOWNED_KEPT_KEY) {
-        return;
-    }
-    let mut next = store.settings().clone();
-    next.health.unowned_action = UnownedAction::ActionNeeded;
-    match store.save(next).await {
-        Ok(()) => tracing::info!("broken files not imported by an Arr now stay in Needs attention"),
-        Err(error @ crate::config::Error::Locked(_)) => {
-            tracing::warn!(reason = %error, "kept the configured action for broken unowned files");
-        }
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not keep broken unowned files for review");
-            return;
-        }
-    }
-    if let Err(error) = db.write_config(&[(UNOWNED_KEPT_KEY, "true")], &[]).await {
-        tracing::warn!(reason = %error, "could not record the broken-file setting change");
-    }
-}
-
-/// Config key set once files an earlier C# import skipped were retried. Bumped when the
-/// importer learns to carry over files it used to skip, so installs retry once more.
-const SKIPPED_RETRIED_KEY: &str = "upgrade.skipped_retried.5";
-
-/// Whether files an earlier C# import skipped may still be brought back.
-pub(crate) async fn skipped_pending(db: &Db) -> Result<bool, infinidysk_db::Error> {
-    let stored = db.config().await?;
-    Ok(stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"")
-        && !stored.iter().any(|(k, _)| k == SKIPPED_RETRIED_KEY))
-}
-
-/// Brings back files an earlier C# import skipped that a library symlink or STRM file
-/// still points at, now that the importer carries more over. Runs once, in the
-/// background; a run cut short, without a readable library or with provider errors
-/// runs again on the next start.
-// ponytail: remove before beta 1; every alpha install has run it by then. Files written
-// by a run that hit provider errors are left out of the import report.
-pub async fn retry_skipped(
-    db: Db,
-    config: PathBuf,
-    client: Arc<Client>,
-    settings: Settings,
-    cancel: CancellationToken,
-) {
-    let stored = match db.config().await {
-        Ok(stored) => stored,
-        Err(error) => {
-            tracing::warn!(reason = %error, "could not read the C# import state");
-            return;
-        }
-    };
-    let done = stored
-        .iter()
-        .any(|(k, v)| k == STATE_KEY && v == "\"done\"");
-    if !done || stored.iter().any(|(k, _)| k == SKIPPED_RETRIED_KEY) {
-        return;
-    }
-    let report: String = stored
-        .iter()
-        .find(|(k, _)| k == REPORT_KEY)
-        .and_then(|(_, v)| serde_json::from_str(v).ok())
-        .unwrap_or_default();
-    let mut set = vec![(SKIPPED_RETRIED_KEY, "true".to_owned())];
-    if config.join("db.sqlite").is_file() {
-        match infinidysk_import::restore_nzb_downloads(&config, &db).await {
-            Ok(restored) => tracing::info!(restored, "restored missing C# NZB download links"),
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not restore C# NZB download links");
-                return;
-            }
-        }
-        let roots: Vec<PathBuf> = settings
-            .imports
-            .library_dirs
-            .iter()
-            .map(|d| PathBuf::from(&d.path))
-            .collect();
-        if roots.is_empty() {
-            return;
-        }
-        let mounts = [PathBuf::from(&settings.mount.dir)];
-        let walking = cancel.clone();
-        let read = tokio::task::spawn_blocking(move || {
-            crate::maintenance::read_folders(&roots, Path::new(""), &mounts, &walking, &|_| {})
-        })
-        .await;
-        let pointers = match read {
-            Ok(Ok(pointers)) => pointers,
-            Ok(Err(crate::maintenance::Stop::Reason(reason))) => {
-                tracing::warn!(%reason, "could not read the library to bring back files the C# import skipped");
-                return;
-            }
-            Ok(Err(_)) => return,
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not read the library to bring back files the C# import skipped");
-                return;
-            }
-        };
-        let retried = tokio::select! {
-            () = cancel.cancelled() => return,
-            r = infinidysk_import::retry_files(&config, &db, &client, |id, path| {
-                pointers.keep(ItemId(id), path)
-            }) => r,
-        };
-        let imported = match retried {
-            Ok(imported) => imported,
-            Err(error) => {
-                tracing::warn!(reason = %error, "could not bring back files the C# import skipped");
-                return;
-            }
-        };
-        tracing::info!(
-            files = imported.files,
-            skipped = imported.skipped_count,
-            "brought back files the C# import skipped that the library links to"
-        );
-        if imported.provider_errors > 0 {
-            tracing::warn!(
-                errors = imported.provider_errors,
-                "providers failed while bringing back files the C# import skipped; \
-                 trying again on the next start"
-            );
-            return;
-        }
-        let text = format!("{report}\nFiles the library links to, retried:\n{imported}");
-        set.push((REPORT_KEY, serde_json::to_string(&text).unwrap_or_default()));
-    } else {
-        tracing::warn!(
-            reason = "the C# database is gone",
-            "could not bring back files the C# import skipped"
-        );
-    }
-    let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
-    if let Err(error) = db.write_config(&set, &[]).await {
-        tracing::warn!(reason = %error, "could not record the retry of skipped C# files");
     }
 }
 
@@ -1990,27 +1793,6 @@ mod tests {
         db.close().await;
     }
 
-    #[tokio::test]
-    async fn skipped_files_are_retried_after_the_previous_pass() {
-        let db = Db::connect("sqlite::memory:").await.unwrap();
-        assert!(!skipped_pending(&db).await.unwrap());
-        db.write_config(
-            &[
-                (STATE_KEY, "\"done\""),
-                ("upgrade.skipped_retried.4", "true"),
-            ],
-            &[],
-        )
-        .await
-        .unwrap();
-        assert!(skipped_pending(&db).await.unwrap());
-        db.write_config(&[(SKIPPED_RETRIED_KEY, "true")], &[])
-            .await
-            .unwrap();
-        assert!(!skipped_pending(&db).await.unwrap());
-        db.close().await;
-    }
-
     fn v1_dir() -> std::path::PathBuf {
         let dir = std::env::temp_dir().join(format!("infinidysk-v1pg-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2174,15 +1956,17 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+    /// A 1.x PostgreSQL install from the fixture with `extra` SQL run after it, on the
+    /// server `INFINIDYSK_TEST_POSTGRES_URL` names: (admin pool, server URL without the
+    /// database, database name, 1.x connection string). `None` without that server.
+    async fn v1_postgres(extra: &str) -> Option<(sqlx::PgPool, String, String, String)> {
         const FIXTURE: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
             "/../import/tests/fixtures/v1-postgres.sql"
         ));
         let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
             eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
-            return;
+            return None;
         };
         let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
         let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
@@ -2195,6 +1979,10 @@ mod tests {
             .await
             .unwrap();
         sqlx::raw_sql(FIXTURE).execute(&pool).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(extra))
+            .execute(&pool)
+            .await
+            .unwrap();
         pool.close().await;
         let rest = base.strip_prefix("postgres://").unwrap();
         let (credentials, address) = rest.split_once('@').unwrap();
@@ -2204,6 +1992,26 @@ mod tests {
             "Host={host};Port={port};Database={name};Username={user};Password={password};\
              SSL Mode=Disable"
         );
+        Some((admin, base.to_owned(), name, connection))
+    }
+
+    async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
+        for database in names {
+            sqlx::query(sqlx::AssertSqlSafe(format!(
+                "DROP DATABASE {database} WITH (FORCE)"
+            )))
+            .execute(&admin)
+            .await
+            .unwrap();
+        }
+        admin.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_postgres_install_upgrades_and_drops_its_copy() {
+        let Some((admin, base, name, connection)) = v1_postgres("").await else {
+            return;
+        };
 
         let dir = v1_dir();
         // The cache folder this import checks; a 1.x mount at /config/cache does not hold it.
@@ -2231,6 +2039,23 @@ mod tests {
             assert!(stages.contains(&infinidysk_import::Stage::Checking));
             let config: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
             assert_eq!(config[STATE_KEY], "\"done\"");
+            // The fixture's file has no metadata blob here, so the import skips it and
+            // library links to it wait for review.
+            assert_eq!(
+                config
+                    .get(crate::maintenance::DEAD_LINKS_REVIEW_KEY)
+                    .map(String::as_str),
+                Some("true"),
+                "{config:?}"
+            );
+            assert!(
+                !config
+                    .keys()
+                    .any(|k| k.starts_with("upgrade.skipped_retried")
+                        || k == "upgrade.download_ids"
+                        || k == "upgrade.unowned_kept"),
+                "{config:?}"
+            );
             let report: String = serde_json::from_str(&config[REPORT_KEY]).unwrap();
             assert_eq!(
                 report.contains("Settings > System > Database"),
@@ -2246,6 +2071,10 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(store.settings().mount.dir, "/config/cache");
+            assert_eq!(
+                store.settings().health.unowned_action,
+                UnownedAction::ActionNeeded
+            );
             assert!(!dir.join(infinidysk_import::postgres::STAGED).exists());
             let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
             let history = db.history().await.unwrap();
@@ -2254,15 +2083,65 @@ mod tests {
             db.close().await;
         }
         std::fs::remove_dir_all(dir).unwrap();
-        for database in [name, target] {
-            sqlx::query(sqlx::AssertSqlSafe(format!(
-                "DROP DATABASE {database} WITH (FORCE)"
-            )))
-            .execute(&admin)
+        drop_databases(admin, &[&name, &target]).await;
+    }
+
+    /// Library links to files an import skipped look dead, so remove dead links holds
+    /// them for review. The review is written with the done state, by a fresh import and
+    /// by one that resumes after an interruption, and only when files were skipped.
+    #[tokio::test]
+    async fn an_import_that_skipped_files_holds_dead_links_for_review() {
+        // The fixture's one file has no metadata blob here: the import skips it.
+        for (extra, skipped) in [
+            ("", true),
+            (r#"DELETE FROM "DavItems" WHERE "Type" = 2;"#, false),
+        ] {
+            let Some((admin, _, name, connection)) = v1_postgres(extra).await else {
+                return;
+            };
+            let dir = v1_dir();
+            let cache = dir.join("cache").display().to_string();
+            let vars = vars(&[
+                ("DATABASE_PROVIDER", "postgres"),
+                ("DATABASE_CONNECTION_STRING", &connection),
+            ]);
+            let db = Db::connect("sqlite::memory:").await.unwrap();
+            let review = || async {
+                let config: HashMap<String, String> =
+                    db.config().await.unwrap().into_iter().collect();
+                assert_eq!(config[STATE_KEY], "\"done\"");
+                config
+                    .get(crate::maintenance::DEAD_LINKS_REVIEW_KEY)
+                    .cloned()
+            };
+            let expected = skipped.then(|| "true".to_owned());
+
+            import_with_progress(&db, &dir, &vars, &cache, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(review().await, expected, "fresh import, skipped: {skipped}");
+
+            // Interrupted after it wrote the files: the resumed import writes nothing
+            // new, and still skips the same file.
+            db.write_config(
+                &[(STATE_KEY, "\"started\"")],
+                &[crate::maintenance::DEAD_LINKS_REVIEW_KEY],
+            )
             .await
             .unwrap();
+            import_with_progress(&db, &dir, &vars, &cache, |_| {})
+                .await
+                .unwrap();
+            assert_eq!(
+                review().await,
+                expected,
+                "resumed import, skipped: {skipped}"
+            );
+
+            db.close().await;
+            std::fs::remove_dir_all(dir).unwrap();
+            drop_databases(admin, &[&name]).await;
         }
-        admin.close().await;
     }
 
     fn provider(kind: ProviderKind, priority: i64) -> infinidysk_import::Provider {

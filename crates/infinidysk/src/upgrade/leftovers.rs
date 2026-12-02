@@ -14,7 +14,7 @@ use infinidysk_import::Source;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{DOWNLOAD_IDS_KEY, HANDOFF_JOBS_KEY, SKIPPED_RETRIED_KEY, STATE_KEY};
+use super::{HANDOFF_JOBS_KEY, STATE_KEY};
 use crate::admin::{Admin, Fail};
 
 /// Config key, set once the admin has dismissed the Overview notice.
@@ -378,25 +378,13 @@ fn source(config_dir: &Path) -> LeftoverSource {
     }
 }
 
-/// Why the one-time passes after the import still need the 1.x data.
+/// Why the one-time pass after the import still needs the 1.x data.
 fn in_use(has: impl Fn(&str) -> bool) -> Option<String> {
-    let mut why = Vec::new();
-    if !has(DOWNLOAD_IDS_KEY) {
-        why.push("Finding the downloads of 1.x folders has not finished; it runs again at the next start.");
-    }
-    if !has(HANDOFF_JOBS_KEY) {
-        why.push(
-            "Tying 1.x STRM files and symlinks to their downloads has not finished; it runs \
-             again at the next start.",
-        );
-    }
-    if !has(SKIPPED_RETRIED_KEY) {
-        why.push(
-            "Bringing back files the 1.x import skipped has not finished; it runs again at each \
-             start and needs your library folders in the settings.",
-        );
-    }
-    (!why.is_empty()).then(|| why.join(" "))
+    (!has(HANDOFF_JOBS_KEY)).then(|| {
+        "Tying 1.x STRM files and symlinks to their downloads has not finished; it runs again \
+         at the next start."
+            .to_owned()
+    })
 }
 
 async fn view(admin: &Admin, measure: bool) -> Result<LeftoversView, Fail> {
@@ -668,15 +656,10 @@ mod tests {
     }
 
     #[test]
-    fn pending_passes_say_why() {
+    fn a_pending_pass_says_why() {
         assert!(in_use(|_| true).is_none());
-        let why = in_use(|k| k != SKIPPED_RETRIED_KEY).unwrap();
-        assert!(why.contains("skipped"));
-        assert!(!why.contains("downloads"));
         let why = in_use(|k| k != HANDOFF_JOBS_KEY).unwrap();
-        assert!(why.contains("STRM") && !why.contains("skipped"));
-        let why = in_use(|_| false).unwrap();
-        assert!(why.contains("downloads") && why.contains("skipped") && why.contains("STRM"));
+        assert!(why.contains("STRM"));
     }
 
     #[test]

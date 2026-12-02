@@ -412,7 +412,6 @@ pub async fn serve(
         db.close().await;
         return Ok(Exit::Stopped);
     }
-    crate::upgrade::stamp_migrated(&db, &boot.config_dir).await;
     crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
@@ -421,7 +420,6 @@ pub async fn serve(
         .generate_missing_secrets()
         .await
         .context("storing generated secrets")?;
-    crate::upgrade::keep_unowned_migrated(&db, &mut store).await;
     crate::maintenance::schedule_dead_links(&db, &mut store).await;
     let settings = store.settings().clone();
     infinidysk_core::enable_experiments(&settings.experiments);
@@ -592,13 +590,6 @@ pub async fn serve(
         let health = Arc::clone(&health);
         tokio::spawn(async move { health.run().await })
     };
-    tokio::spawn(crate::upgrade::retry_skipped(
-        db.clone(),
-        boot.config_dir.clone(),
-        Arc::clone(&client),
-        settings.clone(),
-        cancel.clone(),
-    ));
     // Playback damage, batched per file so a broken stretch costs one blob rewrite.
     tokio::spawn({
         let health = Arc::clone(&health);
