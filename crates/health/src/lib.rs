@@ -456,17 +456,11 @@ impl Health {
     /// replacement past the per-media limit (§7.4); the file's repair budget still
     /// applies. `false` if there is no such file.
     pub async fn request_repair(&self, id: ItemId) -> Result<bool, Error> {
-        let Some((item, mut status)) = self.db.health(id).await? else {
-            return Ok(false);
-        };
-        if status.state != HealthState::Hidden {
-            self.db.grant_replacement(id, &item.path, now_ms()).await?;
-            status.state = HealthState::Repairing;
-            status.next_check = Some(now_ms());
-            self.db.set_health(id, &status, Recheck::None).await?;
+        let found = self.db.request_repair(id, now_ms()).await?;
+        if found {
             self.wake.notify_one();
         }
-        Ok(true)
+        Ok(found)
     }
 
     /// Asks for a media analysis of `id` soon. `false` if there is no such file.
@@ -667,6 +661,7 @@ impl Health {
         let mut pending = Recheck::None;
         // A passing result, reported to the files this one replaced once it is saved.
         let mut passed = None;
+        let mut history = None;
         let now = now_ms();
         let mut next = HealthStatus {
             last_check: Some(now),
@@ -767,7 +762,8 @@ impl Health {
                     .structural(item, status, &mut next, verdict, now)
                     .await?
                 {
-                    self.db.set_health(item.id, &next, status.recheck).await?;
+                    self.finish(item, &next, status.recheck, Recheck::None, None, false)
+                        .await?;
                     return Ok(());
                 }
                 self.count(HEALTHY);
@@ -798,7 +794,7 @@ impl Health {
                         Err(error) => return Err(error.into()),
                     }
                 }
-                self.record(item, result, Repair::None, &message).await?;
+                history = Some(history_row(item, result, Repair::None, &message));
                 passed = Some(result);
                 if settings.media_probe
                     && self.analyzer.is_some()
@@ -809,17 +805,46 @@ impl Health {
                 }
             }
         }
-        self.db
-            .set_health_recheck(item.id, &next, status.recheck, pending)
+        // A file that passes needs no repair, so the repair it had (none was asked for
+        // since this check read the file) has ended.
+        let written = self
+            .finish(
+                item,
+                &next,
+                status.recheck,
+                pending,
+                history.as_ref(),
+                passed.is_some(),
+            )
             .await?;
         // A successor linked before this is reported here; one linked after it reads the
-        // result `report_replacement` keeps, in `replacement_imported`. A file that passes
-        // needs no repair, so the repair asked before this check began has ended.
-        if let Some(result) = passed {
-            self.db.end_repair(item.id, started, now_ms()).await?;
+        // result `report_replacement` keeps, in `replacement_imported`.
+        if let Some(result) = passed.filter(|_| written) {
             report_replacement(&self.db, item, result).await?;
         }
         Ok(())
+    }
+
+    /// Stores a step's result `next` with its history row `check` unless the user asked
+    /// for a repair since the step read the file; see [`Db::finish_health`]. `false` when
+    /// they did, and the requested repair runs instead.
+    async fn finish(
+        &self,
+        item: &Item,
+        next: &HealthStatus,
+        handled: Recheck,
+        pending: Recheck,
+        check: Option<&HealthCheck>,
+        ends_repair: bool,
+    ) -> Result<bool, Error> {
+        let written = self
+            .db
+            .finish_health(item.id, next, handled, pending, check, ends_repair)
+            .await?;
+        if !written {
+            tracing::debug!(path = %item.path, "a repair was requested during the step; it runs next");
+        }
+        Ok(written)
     }
 
     /// Applies container evidence to a file whose articles are fine; `true` when the
@@ -898,17 +923,14 @@ impl Health {
         settings: &Settings,
         writing: &mut Writing,
     ) -> Result<(), Error> {
-        // When this step began: if it ends the repair, it ends only what was asked before.
-        let now = now_ms();
         if !settings.auto_repair {
-            return self
-                .give_up(item, status, "automatic repair is off", now)
-                .await;
+            return self.give_up(item, status, "automatic repair is off").await;
         }
         if !self.par2 && status.repair_attempts >= REPAIR_BUDGET {
             let reason = "repeated replacements brought no working copy";
-            return self.give_up(item, status, reason, now).await;
+            return self.give_up(item, status, reason).await;
         }
+        let now = now_ms();
         if (self.in_use)(item.id) {
             tracing::debug!(path = %item.path, "file is open; repair waits");
             let next = HealthStatus {
@@ -920,7 +942,7 @@ impl Health {
         }
         if self.db.item_remap_pending(item.id).await? {
             let reason = "its Arr is rescanning a converted library file";
-            return self.retry(item, status, reason, true, now).await;
+            return self.retry(item, status, reason, true).await;
         }
         let lookup = if status.repair_attempts >= REPAIR_BUDGET {
             Lookup::Unrepairable("repeated replacements brought no working copy".to_owned())
@@ -989,14 +1011,14 @@ impl Health {
                         .await?;
                         Ok(self.db.delete_item(item.id).await?)
                     }
-                    UnownedAction::ActionNeeded => self.give_up(item, status, &reason, now).await,
+                    UnownedAction::ActionNeeded => self.give_up(item, status, &reason).await,
                 };
             }
             Lookup::Unrepairable(reason) => {
-                return self.give_up(item, status, &reason, now).await;
+                return self.give_up(item, status, &reason).await;
             }
             Lookup::Failed { message, transient } => {
-                return self.retry(item, status, &message, transient, now).await;
+                return self.retry(item, status, &message, transient).await;
             }
         };
         let (kind, ids) = owner.searches();
@@ -1039,7 +1061,7 @@ impl Health {
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
                 return self
-                    .retry(item, status, &message, error.is_transient(), now)
+                    .retry(item, status, &message, error.is_transient())
                     .await;
             }
         };
@@ -1055,7 +1077,7 @@ impl Health {
                 granted,
             } => (attempt, new, granted),
             Admission::Capped { until } => {
-                return self.give_up(item, status, &capped(until), now).await;
+                return self.give_up(item, status, &capped(until)).await;
             }
         };
         // Blocklisting makes the Arr search, so the shared search limit applies first.
@@ -1097,7 +1119,7 @@ impl Health {
             }
             Err(error) => {
                 let message = format!("{}: {error}", arr.name);
-                self.retry(item, status, &message, error.is_transient(), now)
+                self.retry(item, status, &message, error.is_transient())
                     .await
             }
         }
@@ -1185,7 +1207,6 @@ impl Health {
         status: HealthStatus,
         message: &str,
         transient: bool,
-        began: i64,
     ) -> Result<(), Error> {
         let now = now_ms();
         let mut next = status;
@@ -1204,7 +1225,7 @@ impl Health {
                     self.db.set_health(item.id, &next, status.recheck).await?;
                     return Ok(());
                 }
-                return self.give_up(item, next, message, began).await;
+                return self.give_up(item, next, message).await;
             }
             let backoff = (HOUR_MS << (next.repair_attempts - 1)).min(DAY_MS);
             tracing::warn!(path = %item.path, reason = %message, "repair request failed");
@@ -1236,26 +1257,29 @@ impl Health {
         Ok(())
     }
 
-    /// Moves `item` to `action_needed`, ending the repair that the step begun at `began`
-    /// carried; see [`Db::end_repair`].
-    async fn give_up(
-        &self,
-        item: &Item,
-        status: HealthStatus,
-        reason: &str,
-        began: i64,
-    ) -> Result<(), Error> {
-        self.db.end_repair(item.id, began, now_ms()).await?;
-        tracing::warn!(path = %item.path, reason = %reason, "broken file needs attention");
-        self.record(item, HealthResult::Missing, Repair::ActionNeeded, reason)
-            .await?;
+    /// Moves `item` to `action_needed`, ending its repair, unless the user asked for a
+    /// repair since `status` was read; see [`Db::finish_health`].
+    async fn give_up(&self, item: &Item, status: HealthStatus, reason: &str) -> Result<(), Error> {
         let next = HealthStatus {
             state: HealthState::ActionNeeded,
             next_check: Some(now_ms() + DAY_MS),
             hidden_until: None,
             ..status
         };
-        self.db.set_health(item.id, &next, status.recheck).await?;
+        let check = history_row(item, HealthResult::Missing, Repair::ActionNeeded, reason);
+        if self
+            .finish(
+                item,
+                &next,
+                status.recheck,
+                Recheck::None,
+                Some(&check),
+                true,
+            )
+            .await?
+        {
+            tracing::warn!(path = %item.path, reason = %reason, "broken file needs attention");
+        }
         Ok(())
     }
 
@@ -1309,7 +1333,6 @@ impl Health {
                             item,
                             status,
                             "no replacement arrived after repeated requests",
-                            now,
                         )
                         .await;
                 }
@@ -1629,15 +1652,20 @@ impl Health {
         repair: Repair,
         message: &str,
     ) -> Result<(), Error> {
-        let check = HealthCheck {
-            created_at: now_ms(),
-            item_id: item.id,
-            path: item.path.clone(),
-            result,
-            repair,
-            message: (!message.is_empty()).then(|| message.to_owned()),
-        };
+        let check = history_row(item, result, repair, message);
         Ok(self.db.record_health_check(&check).await?)
+    }
+}
+
+/// The history row of a health result for `item`, now.
+fn history_row(item: &Item, result: HealthResult, repair: Repair, message: &str) -> HealthCheck {
+    HealthCheck {
+        created_at: now_ms(),
+        item_id: item.id,
+        path: item.path.clone(),
+        result,
+        repair,
+        message: (!message.is_empty()).then(|| message.to_owned()),
     }
 }
 

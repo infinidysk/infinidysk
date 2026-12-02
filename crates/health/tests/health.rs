@@ -219,6 +219,47 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
     assert!(result.last_check.is_some());
 }
 
+/// A repair the user asks for while a check reads the file wins over the check's older
+/// result: the file stays repairing, and the request keeps its grant.
+#[tokio::test]
+async fn a_repair_requested_during_a_check_is_not_undone_by_it() {
+    let (articles, len) = mkv("requested-during-check");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Unchecked;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let checks = db.item_checks(item.id, 10).await.unwrap().len();
+    let (arrived, release) = server.hold_article(&articles[0].message_id);
+    let checking = tokio::spawn(async move { health.step().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.request_repair(item.id, infinidysk_db::now_ms())
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    assert!(checking.await.unwrap());
+    let (_, after) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(after.state, HealthState::Repairing);
+    assert_eq!(db.item_checks(item.id, 10).await.unwrap().len(), checks);
+    assert!(
+        !db.grant_replacement(item.id, &item.path, infinidysk_db::now_ms())
+            .await
+            .unwrap(),
+        "the request keeps its grant"
+    );
+}
+
 #[tokio::test]
 async fn a_degraded_item_queues_par2_without_asking_arr_to_replace_it() {
     let (mut articles, len) = mkv("degraded-repair");

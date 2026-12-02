@@ -571,6 +571,7 @@ async fn exercise(db: &Db) {
     );
     replacement_cap(db, arr).await;
     replacement_charges(db).await;
+    repair_requests(db).await;
     assert_eq!(db.queue().await.expect("query"), []);
     assert_eq!(
         db.history_entry(job.id).await.expect("query"),
@@ -1279,6 +1280,110 @@ async fn replacement_cap(db: &Db, arr: uuid::Uuid) {
 /// attempt checks what it newly covers, a charge given back frees its slot, an attempt
 /// that tracks a replacement the Arr queued by itself charges nothing, and a recent
 /// file's first check is kept for a late import.
+/// A file the user asked to repair, with an unfinished attempt that charged episode 31 and
+/// fills its limit through `arr`.
+async fn requested_file(db: &Db, name: &str, arr: uuid::Uuid, at: i64) -> Item {
+    use infinidysk_db::replacements::{Admission, REPLACEMENT_LIMIT};
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let file = Item::child(&content, name, ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&file), &[])
+        .await
+        .expect("insert");
+    for n in 0..REPLACEMENT_LIMIT {
+        let item = if n == 0 { file.id } else { ItemId::new() };
+        let admission = db
+            .begin_replacement(item, "/q", arr, "episode", &[31], at)
+            .await
+            .expect("begin");
+        let Admission::Allowed { attempt, .. } = admission else {
+            panic!("capped");
+        };
+        if n > 0 {
+            db.requested_replacement(attempt, at).await.expect("update");
+        }
+    }
+    file
+}
+
+/// A health step writes its result only while no repair request arrived since it read
+/// the file. A result that ends the repair retires its grant and closes its attempt, whose
+/// charge still counts.
+async fn repair_requests(db: &Db) {
+    use infinidysk_db::replacements::Admission;
+    let arr = uuid::Uuid::now_v7();
+    let at = 1_000;
+    let file = requested_file(db, "requested.mkv", arr, at).await;
+    let (_, read) = db.health(file.id).await.expect("query").expect("file");
+    assert!(db.request_repair(file.id, at).await.expect("request"));
+    let row = |message: &str| HealthCheck {
+        created_at: at,
+        item_id: file.id,
+        path: file.path.clone(),
+        result: HealthResult::Healthy,
+        repair: Repair::None,
+        message: Some(message.to_owned()),
+    };
+    let healthy = HealthStatus {
+        state: HealthState::Healthy,
+        ..read
+    };
+    let stale = db
+        .finish_health(
+            file.id,
+            &healthy,
+            Recheck::None,
+            Recheck::None,
+            Some(&row("stale")),
+            true,
+        )
+        .await
+        .expect("finish");
+    assert!(!stale, "a request made during the step wins");
+    let (_, current) = db.health(file.id).await.expect("query").expect("file");
+    assert_eq!(current.state, HealthState::Repairing);
+    assert_eq!(current.repair_request, read.repair_request + 1);
+    assert_eq!(db.item_checks(file.id, 5).await.expect("query").len(), 0);
+    assert!(
+        !db.grant_replacement(file.id, &file.path, at)
+            .await
+            .expect("grant"),
+        "the request keeps its grant"
+    );
+    let given_up = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..current
+    };
+    assert!(
+        db.finish_health(
+            file.id,
+            &given_up,
+            Recheck::None,
+            Recheck::None,
+            Some(&row("ended")),
+            true,
+        )
+        .await
+        .expect("finish")
+    );
+    let (_, ended) = db.health(file.id).await.expect("query").expect("file");
+    assert_eq!(ended.state, HealthState::ActionNeeded);
+    assert_eq!(db.item_checks(file.id, 5).await.expect("query").len(), 1);
+    assert!(
+        matches!(
+            db.begin_replacement(file.id, "/q", arr, "episode", &[31], at + 1)
+                .await
+                .expect("begin"),
+            Admission::Capped { .. }
+        ),
+        "no grant is left, the attempt is closed, and its charge counts"
+    );
+    db.delete_item(file.id).await.expect("delete");
+}
+
 async fn replacement_charges(db: &Db) {
     use infinidysk_db::replacements::{Admission, REPLACEMENT_WINDOW_MS};
     const W: i64 = REPLACEMENT_WINDOW_MS;
@@ -1615,38 +1720,6 @@ async fn replacement_charges(db: &Db) {
     assert_eq!(
         after_window.iter().map(|r| r.item).collect::<Vec<_>>(),
         [late]
-    );
-
-    // Ending a repair closes its unfinished attempt, so no later repair continues it
-    // without room; the media it charged stays counted. A grant asked after the repair
-    // began belongs to a newer request and stays.
-    let ended = ItemId::new();
-    allowed(begin(ended, &[27], 22 * DAY).await.expect("begin"));
-    fill(&[27], 2, 22 * DAY).await;
-    db.end_repair(ended, 22 * DAY + 1, 22 * DAY + 2)
-        .await
-        .expect("end");
-    assert_eq!(
-        begin(ended, &[27], 22 * DAY + 3).await.expect("begin"),
-        Admission::Capped {
-            until: 22 * DAY + W
-        },
-        "a closed attempt is not continued"
-    );
-    assert!(
-        db.grant_replacement(ended, "/n", 22 * DAY + 4)
-            .await
-            .expect("grant")
-    );
-    db.end_repair(ended, 22 * DAY + 3, 22 * DAY + 5)
-        .await
-        .expect("end");
-    assert!(
-        matches!(
-            begin(ended, &[27], 22 * DAY + 6).await.expect("begin"),
-            Admission::Allowed { granted: true, .. }
-        ),
-        "a newer grant stays"
     );
 
     // The first conclusive check of a recent file is kept.
@@ -2302,6 +2375,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE health_checks DROP COLUMN path_folded; \
          ALTER TABLE items DROP COLUMN blocklist_arr; \
          ALTER TABLE items DROP COLUMN blocklist_since; \
+         ALTER TABLE items DROP COLUMN repair_request; \
          DELETE FROM _sqlx_migrations WHERE version >= 13;",
     )
     .execute(&pool)
@@ -2976,4 +3050,69 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         schedule,
         [4, 1, 2, 7, 0, 3, 8, 5, 6].map(|index| files[index].id)
     );
+}
+
+/// The end of a repair commits with its history row: when the row cannot be written, the
+/// file stays repairing and its attempt open, so the retry continues it without a new
+/// charge.
+#[tokio::test]
+async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
+    use infinidysk_db::replacements::Admission;
+    let path = temp_sqlite();
+    let url = format!("sqlite:{}", path.display());
+    let db = Db::connect(&url).await.expect("connect");
+    let arr = uuid::Uuid::now_v7();
+    let file = requested_file(&db, "failing.mkv", arr, 1_000).await;
+    let (_, read) = db.health(file.id).await.expect("query").expect("file");
+    let repairing = HealthStatus {
+        state: HealthState::Repairing,
+        ..read
+    };
+    db.set_health(file.id, &repairing, Recheck::None)
+        .await
+        .expect("repairing");
+    let raw = sqlx::SqlitePool::connect(&url).await.expect("open");
+    sqlx::query(
+        "CREATE TRIGGER failing BEFORE INSERT ON health_checks \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&raw)
+    .await
+    .expect("trigger");
+    raw.close().await;
+    let given_up = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..repairing
+    };
+    let check = HealthCheck {
+        created_at: 1_001,
+        item_id: file.id,
+        path: file.path.clone(),
+        result: HealthResult::Missing,
+        repair: Repair::ActionNeeded,
+        message: None,
+    };
+    db.finish_health(
+        file.id,
+        &given_up,
+        Recheck::None,
+        Recheck::None,
+        Some(&check),
+        true,
+    )
+    .await
+    .expect_err("the history row fails");
+    let (_, after) = db.health(file.id).await.expect("query").expect("file");
+    assert_eq!(after.state, HealthState::Repairing);
+    assert!(
+        matches!(
+            db.begin_replacement(file.id, "/q", arr, "episode", &[31], 1_002)
+                .await
+                .expect("begin"),
+            Admission::Allowed { new: false, .. }
+        ),
+        "the attempt is still open"
+    );
+    db.close().await;
+    remove_set(&path);
 }

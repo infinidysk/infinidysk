@@ -42,3 +42,8 @@ CREATE TABLE replacement_results (
     checked_at BIGINT NOT NULL
 );
 CREATE INDEX replacement_results_checked ON replacement_results (checked_at);
+
+-- How many times the user asked to repair the item. A health step reads it with the
+-- item's state and writes its result only while it is unchanged, so a request made
+-- during the step is not undone by the step's older result.
+ALTER TABLE items ADD COLUMN repair_request BIGINT NOT NULL DEFAULT 0;

@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 
-use crate::{Change, DAY_MS, Db, Error, HealthResult, Pool, Repair, on};
+use crate::{Change, DAY_MS, Db, Error, HealthResult, HealthState, Pool, Repair, on};
 
 /// Automatic replacements one piece of media may have per [`REPLACEMENT_WINDOW_MS`].
 pub const REPLACEMENT_LIMIT: usize = 3;
@@ -451,33 +451,6 @@ impl Db {
         Ok(())
     }
 
-    /// Ends the repair of `item` that began at or before `began` (Unix ms), at `now`: the
-    /// file needs attention, or a check found it whole. Its unused grant is retired, so
-    /// no later automatic repair uses it, and its unfinished attempt is closed, so none
-    /// continues it without room; the media that attempt charged stays counted in the
-    /// window. A grant or attempt made after `began` belongs to a newer request and stays.
-    pub async fn end_repair(&self, item: ItemId, began: i64, now: i64) -> Result<(), Error> {
-        let grants = "DELETE FROM replacement_attempts \
-                      WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL \
-                      AND created_at <= $2";
-        let attempts = "UPDATE replacement_attempts SET requested_at = $3 \
-                        WHERE item_id = $1 AND instance_id IS NOT NULL \
-                        AND requested_at IS NULL AND created_at <= $2";
-        let _serial = self.replacements.lock().await;
-        on!(self, pool => {
-            let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query(grants).bind(item.0).bind(began).execute(&mut *tx).await?;
-            sqlx::query(attempts)
-                .bind(item.0)
-                .bind(began)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
     /// The unfinished attempt of `item` through Arr `instance` for `kind`, as the repair
     /// finds it when the Arr turns out to have a replacement queued. Its request may have
     /// reached the Arr even when the reply was lost, so the caller finishes it. Media `ids` it does not cover yet is
@@ -534,6 +507,71 @@ impl Db {
             attempt
         });
         Ok(attempt)
+    }
+
+    /// The user's request to repair `item` now: in one transaction, it grants one
+    /// replacement past the limit as [`Self::grant_replacement`] does, moves the file to
+    /// `repairing`, due at `now`, and raises its [`crate::HealthStatus::repair_request`],
+    /// so a health step that read the file before cannot undo the request with its older
+    /// result ([`Self::finish_health`]). A `hidden` file already waits for its replacement
+    /// and is left alone. `false` if there is no such file.
+    pub async fn request_repair(&self, item: ItemId, now: i64) -> Result<bool, Error> {
+        let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
+        let state = "SELECT path, health_state FROM items WHERE id = $1";
+        let locked = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
+        let stored = if matches!(self.pool, Pool::Postgres(_)) {
+            locked
+        } else {
+            state
+        };
+        // A `repairing` file keeps its blocklist marker; see `Db::set_health`.
+        let request = "UPDATE items SET health_state = $2, next_health_check = $3, \
+                       suspect_since = NULL, repair_request = repair_request + 1, \
+                       blocklist_arr = CASE WHEN health_state = $2 THEN blocklist_arr END, \
+                       blocklist_since = CASE WHEN health_state = $2 THEN blocklist_since END \
+                       WHERE id = $1";
+        let _serial = self.replacements.lock().await;
+        let found = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let row: Option<(String, i16)> = sqlx::query_as(stored)
+                .bind(item.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some((path, state)) = row else {
+                return Ok(false);
+            };
+            if state != HealthState::Hidden as i16 {
+                let open: Option<Uuid> = sqlx::query_scalar(GRANT)
+                    .bind(item.0)
+                    .bind(since)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                if open.is_none() {
+                    sqlx::query(
+                        "INSERT INTO replacement_attempts (id, item_id, path, created_at) \
+                         VALUES ($1, $2, $3, $4)",
+                    )
+                    .bind(Uuid::now_v7())
+                    .bind(item.0)
+                    .bind(path)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+                sqlx::query(request)
+                    .bind(item.0)
+                    .bind(HealthState::Repairing as i16)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+            state != HealthState::Hidden as i16
+        });
+        if found {
+            self.notify(Change::Health);
+        }
+        Ok(true)
     }
 
     /// Lets the next repair of `item` (at `path`) ask for a replacement past the limit,
