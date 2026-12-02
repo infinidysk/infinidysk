@@ -2080,6 +2080,121 @@ async fn postgres_probe_writes_race_item_deletes() {
     sqlx::query(drop).execute(&admin).await.expect("drop");
 }
 
+/// The cleanup never waits on a busy file or folder row: it leaves the file for the next
+/// run. A pending history insert on the download folder keeps the file; once rolled back,
+/// the file goes. A delete holding the last file of a job and then removing the emptied job
+/// folder does not deadlock with it. Needs `INFINIDYSK_TEST_POSTGRES_URL`.
+#[tokio::test]
+async fn postgres_unlinked_deletes_skip_busy_rows() {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+    let Ok(admin_url) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let name = format!("infinidysk_test_{}", ItemId::new().0.simple());
+    let admin = sqlx::PgPool::connect(&admin_url)
+        .await
+        .expect("connect admin");
+    let create = sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}"));
+    sqlx::query(create).execute(&admin).await.expect("create");
+    let (base, _) = admin_url.rsplit_once('/').expect("url has a database path");
+    let url = format!("{base}/{name}");
+    let db = Db::connect(&url).await.expect("connect");
+    let raw = sqlx::PgPool::connect(&url).await.expect("connect raw");
+    let content = db
+        .item_by_path("/content")
+        .await
+        .expect("query")
+        .expect("seeded");
+    let cat = Item::child(&content, "race", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&cat), &[])
+        .await
+        .expect("insert");
+
+    for commit in [true, false] {
+        // The file sits one folder below the download folder history names.
+        let job = Item::child(&cat, &format!("job-{commit}"), ItemKind::Directory).expect("valid");
+        let sub = Item::child(&job, "sub", ItemKind::Directory).expect("valid");
+        let file = Item::child(&sub, "a.mkv", ItemKind::NzbFile).expect("valid");
+        let keep = Item::child(&sub, "b.mkv", ItemKind::NzbFile).expect("valid");
+        db.insert(&[job.clone(), sub, file.clone(), keep], &[])
+            .await
+            .expect("insert");
+        let before = infinidysk_db::now_ms() + 1;
+        db.note_unlinked(&[file.id], &[file.id], before, 0)
+            .await
+            .expect("note");
+
+        let mut a = raw.begin().await.expect("begin");
+        sqlx::query(
+            "INSERT INTO history (id, created_at, file_name, job_name, category, status, \
+             total_bytes, download_seconds, download_dir) \
+             VALUES ($1, 1, 'job.nzb', 'job', 'race', 1, 1, 1, $2)",
+        )
+        .bind(JobId::new().0)
+        .bind(job.id.0)
+        .execute(&mut *a)
+        .await
+        .expect("history");
+        let deleted = tokio::time::timeout(WAIT, db.delete_unlinked(file.id, before, before))
+            .await
+            .expect("the cleanup does not wait on the history")
+            .expect("delete");
+        assert!(!deleted, "commit={commit}: pending history keeps the file");
+
+        if commit {
+            a.commit().await.expect("commit");
+        } else {
+            a.rollback().await.expect("rollback");
+        }
+        let deleted = db
+            .delete_unlinked(file.id, before, before)
+            .await
+            .expect("delete");
+        assert_eq!(deleted, !commit, "commit={commit}");
+        assert_eq!(
+            db.item(file.id).await.expect("query").is_some(),
+            commit,
+            "commit={commit}"
+        );
+    }
+
+    // Another delete holds the last file of a job and then removes the job folder it
+    // empties. A cleanup that locked the folder and waited on the file would deadlock it.
+    let job = Item::child(&cat, "job-last", ItemKind::Directory).expect("valid");
+    let file = Item::child(&job, "only.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(&[job.clone(), file.clone()], &[])
+        .await
+        .expect("insert");
+    let before = infinidysk_db::now_ms() + 1;
+    db.note_unlinked(&[file.id], &[file.id], before, 0)
+        .await
+        .expect("note");
+    let mut a = raw.begin().await.expect("begin");
+    sqlx::query("SELECT 1 FROM items WHERE id = $1 FOR UPDATE")
+        .bind(file.id.0)
+        .execute(&mut *a)
+        .await
+        .expect("lock file");
+    let deleted = tokio::time::timeout(WAIT, db.delete_unlinked(file.id, before, before))
+        .await
+        .expect("the cleanup does not wait on the file")
+        .expect("delete");
+    assert!(!deleted, "a busy file stays for the next run");
+    sqlx::query("DELETE FROM items WHERE id = $1")
+        .bind(job.id.0)
+        .execute(&mut *a)
+        .await
+        .expect("the other delete removes the job folder");
+    a.commit().await.expect("commit");
+    assert!(db.item(job.id).await.expect("query").is_none());
+
+    raw.close().await;
+    db.close().await;
+    let drop = sqlx::AssertSqlSafe(format!("DROP DATABASE {name}"));
+    sqlx::query(drop).execute(&admin).await.expect("drop");
+}
+
 fn temp_sqlite() -> std::path::PathBuf {
     std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()))
 }
