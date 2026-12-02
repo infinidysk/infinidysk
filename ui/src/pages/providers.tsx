@@ -26,7 +26,7 @@ import {
   useState,
 } from "react";
 import { api, body, type Schemas } from "../api/client";
-import { type Settings, useCatalog, useSaveSettings, useSettings } from "../settings";
+import { useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import {
@@ -55,6 +55,7 @@ import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { ago } from "../format";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
+import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
 import { ProviderTestDialog, type TestTarget, useProviderTests } from "./provider-test-dialog";
 
@@ -109,7 +110,7 @@ function lanesOf(ordered: Provider[], colors: Map<string, string>): Lane[] {
 export function Providers({ title, description }: { title: string; description: string }) {
   const settings = useSettings();
   const catalog = useCatalog();
-  const save = useSaveSettings();
+  const save = usePatchSettings();
   const [editing, setEditing] = useState<Provider | null>(null);
   const tests = useProviderTests();
   const [testing, setTesting] = useState<TestTarget | null>(null);
@@ -143,7 +144,7 @@ export function Providers({ title, description }: { title: string; description: 
   const view = settings.data;
   const locked = view.locked.some((path) => path === "providers" || path.startsWith("providers."));
   // Show the pending save at once, so a drop does not snap back while it saves.
-  const providers = (save.isPending ? save.variables?.providers : undefined) ?? view.settings.providers;
+  const providers = (save.isPending ? save.variables?.changes.providers : undefined) ?? view.settings.providers;
   const levels = levelsOf(providers);
   const backbones = new Map(catalog.data.backbones.map((b) => [b.id, b.name]));
   // Hue by catalog position, so a backbone keeps its color across visits.
@@ -160,8 +161,9 @@ export function Providers({ title, description }: { title: string; description: 
   };
 
   const store = (next: Provider[], after?: () => void) => {
-    const doc: Settings = { ...view.settings, providers: compact(next) };
-    save.mutate(doc, {
+    // Only the list, on the revision it was read at: a stale page must not revert the
+    // proxy or any other setting saved elsewhere.
+    save.mutate({ revision: view.revision, changes: { providers: compact(next) } }, {
       onSuccess: () => {
         void queryClient.invalidateQueries({ queryKey: STATUS });
         after?.();
@@ -329,6 +331,10 @@ export function Providers({ title, description }: { title: string; description: 
           </div>
         </DndContext>
       )}
+      <ProviderProxy
+        view={view}
+        locked={(path) => view.locked.some((l) => l === path || path.startsWith(`${l}.`) || l.startsWith(`${path}.`))}
+      />
 
       <ProviderSheet
         provider={editing}
@@ -627,7 +633,8 @@ function Row({
           {speed && (
             <span title={`Last speed test ${ago(speed.at)}`}>
               {" · "}
-              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span> {ago(speed.at)}
+              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span>
+              {speed.route && (speed.route === "socks5" ? " via SOCKS5" : " direct")} {ago(speed.at)}
             </span>
           )}
         </div>

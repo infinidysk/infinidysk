@@ -20,6 +20,13 @@ const MAX_AGE: Duration = Duration::from_secs(5);
 /// Lookups for provider connects, shared by the whole process.
 pub(crate) static PROVIDERS: LazyLock<Lookups> = LazyLock::new(Lookups::default);
 
+/// Lookups of the SOCKS5 proxy. They never log its name: a support pack masks only the
+/// proxy saved now, so the name of one used before would stay readable in its logs.
+pub(crate) static PROXIES: LazyLock<Lookups> = LazyLock::new(|| Lookups {
+    map: Map::default(),
+    private: true,
+});
+
 /// The system resolver, as [`Lookups::resolve`] calls it.
 pub(crate) async fn system(host: String) -> io::Result<Vec<SocketAddr>> {
     Ok(tokio::net::lookup_host((host.as_str(), 0)).await?.collect())
@@ -32,6 +39,8 @@ pub(crate) async fn system(host: String) -> io::Result<Vec<SocketAddr>> {
 #[derive(Default)]
 pub(crate) struct Lookups {
     map: Map,
+    /// Leave the host name out of the lookup log.
+    private: bool,
 }
 
 /// Removes a lookup's entry when its task ends, even if it never ran, unless a newer
@@ -101,18 +110,24 @@ impl Lookups {
             slot: slot.clone(),
         };
         let resolving = lookup(host.to_owned());
+        let private = self.private;
         tokio::spawn(async move {
             let started = Instant::now();
             let outcome = resolving
                 .await
                 .map(Arc::from)
                 .map_err(|error| (error.kind(), error.to_string()));
-            tracing::debug!(
-                host = remove.host.as_str(),
-                ms = started.elapsed().as_millis(),
-                ok = outcome.is_ok(),
-                "provider address lookup"
-            );
+            let ms = started.elapsed().as_millis();
+            if private {
+                tracing::debug!(ms, ok = outcome.is_ok(), "SOCKS5 proxy address lookup");
+            } else {
+                tracing::debug!(
+                    host = remove.host.as_str(),
+                    ms,
+                    ok = outcome.is_ok(),
+                    "provider address lookup"
+                );
+            }
             tx.send_replace(Some(outcome));
         });
         slot

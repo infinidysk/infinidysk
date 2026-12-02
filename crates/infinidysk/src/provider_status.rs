@@ -1,20 +1,21 @@
-//! Provider connection checks: a one-off login with unsaved settings, and whether each
-//! configured provider can connect right now.
+//! Provider connection checks: a one-off login with unsaved settings, a tunnel through an
+//! unsaved SOCKS5 proxy, and whether each configured provider can connect right now.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
 use axum::extract::State;
-use infinidysk_nntp::{Connection, Error as NntpError};
-use serde::Serialize;
+use infinidysk_nntp::Connection;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
+use uuid::Uuid;
 
 use crate::admin::{Admin, ApiError, Fail};
 use crate::app;
 use crate::config;
 
-/// A check gives up after this long in total, whatever each step's own timeout.
+/// A check gives up after this long in total: the whole connect, through a proxy too.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Serialize, ToSchema)]
@@ -23,8 +24,9 @@ pub struct ProviderCheck {
     error: Option<String>,
 }
 
-/// Opens one connection with a provider's settings, saved or not, and logs in. A masked
-/// password is the saved password of the provider with the same id.
+/// Opens one connection with a provider's settings, saved or not, and logs in, through
+/// the saved provider proxy when it is on. A masked password is the saved password of
+/// the provider with the same id.
 #[utoipa::path(post, path = "/api/v1/providers/check", tag = "settings", request_body = config::Provider,
     responses((status = 200, body = ProviderCheck), (status = 400, body = ApiError)))]
 pub async fn post_provider_check(
@@ -47,14 +49,90 @@ pub async fn post_provider_check(
     provider
         .resolve("provider")
         .map_err(|error| Fail::Bad(error.to_string()))?;
-    let endpoint = app::endpoint(&provider).map_err(|error| Fail::Bad(error.connect_problem()))?;
-    let result = tokio::time::timeout(CHECK_TIMEOUT, Connection::connect(&endpoint))
-        .await
-        .unwrap_or(Err(NntpError::Timeout));
+    let (_, proxy) = admin.live.route();
+    let endpoint = app::endpoint(&provider, &proxy)
+        .map_err(|error| Fail::Bad(error.connect_problem()))?
+        .with_timeout(CHECK_TIMEOUT);
+    let result = Connection::connect(&endpoint).await;
     Ok(Json(match result {
         Ok(_) => ProviderCheck { error: None },
         Err(error) => {
             tracing::warn!(provider = %provider.name, reason = %error, "provider connection check failed");
+            ProviderCheck {
+                error: Some(error.connect_problem()),
+            }
+        }
+    }))
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ProxyCheckRequest {
+    /// Proxy settings to try, saved or not; tried even while `enabled` is off. A masked
+    /// password is the saved one, and only while the host and port are the saved ones.
+    proxy: config::ProviderProxy,
+    /// Saved provider to reach through the proxy; the first enabled one when absent.
+    provider_id: Option<Uuid>,
+}
+
+/// Opens a tunnel through a SOCKS5 proxy, saved or not, to a saved provider and reads
+/// its greeting with that provider's TLS setting. Stops before the provider login, so
+/// the proxy tried never gets the provider's username or password. Changes nothing.
+#[utoipa::path(post, path = "/api/v1/providers/proxy-check", tag = "settings",
+    request_body = ProxyCheckRequest,
+    responses((status = 200, body = ProviderCheck), (status = 400, body = ApiError)))]
+pub async fn post_proxy_check(
+    State(admin): State<Arc<Admin>>,
+    Json(request): Json<ProxyCheckRequest>,
+) -> Result<Json<ProviderCheck>, Fail> {
+    let store = admin.config.read().await;
+    let settings = store.settings();
+    let provider = match request.provider_id {
+        Some(id) => settings
+            .providers
+            .iter()
+            .find(|p| p.id == id)
+            .ok_or("The provider to test through no longer exists"),
+        None if settings.providers.is_empty() => {
+            Err("Add a provider first: the test opens a tunnel to one")
+        }
+        None => settings
+            .providers
+            .iter()
+            .find(|p| p.enabled)
+            .ok_or("Enable a provider first: the test opens a tunnel to one"),
+    }
+    .cloned()
+    .map_err(|message| Fail::Bad(message.to_owned()));
+    let saved = settings.network.provider_proxy.clone();
+    drop(store);
+    let provider = provider?;
+    let mut proxy = request.proxy;
+    if proxy.password.0 == config::MASK {
+        if proxy.destination() != saved.destination() {
+            return Err(Fail::Setting(
+                "network.provider_proxy.password".to_owned(),
+                "The proxy address changed: enter its password, or clear it".to_owned(),
+            ));
+        }
+        proxy.password.restore(&saved.password);
+    }
+    proxy.enabled = true;
+    proxy.check_values()?;
+    proxy.validate()?;
+    let route = app::provider_proxy(&proxy).map_err(|error| Fail::Bad(error.connect_problem()))?;
+    let greeting_only = config::Provider {
+        username: String::new(),
+        password: config::Secret::default(),
+        ..provider
+    };
+    let endpoint = app::endpoint(&greeting_only, &route)
+        .map_err(|error| Fail::Bad(error.connect_problem()))?
+        .with_timeout(CHECK_TIMEOUT);
+    let result = Connection::connect(&endpoint).await;
+    Ok(Json(match result {
+        Ok(_) => ProviderCheck { error: None },
+        Err(error) => {
+            tracing::warn!(provider = %greeting_only.name, reason = %error, "provider proxy check failed");
             ProviderCheck {
                 error: Some(error.connect_problem()),
             }

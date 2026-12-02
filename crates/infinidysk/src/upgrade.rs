@@ -901,8 +901,19 @@ async fn import_with_progress(
     let quotas = Quotas::load(db.clone()).await?;
     quotas.configure(&upgrade.settings.providers);
     quotas.seed(&upgrade.quota_used).await;
+    // A 1.x install has no provider proxy; one set by variable applies before the
+    // first provider read.
+    let proxy = {
+        let supplied =
+            crate::config::check_supplied(&crate::config::parse_overrides(vars.iter().cloned())?)?
+                .network
+                .provider_proxy;
+        supplied.validate()?;
+        crate::app::provider_proxy(&supplied)?
+    };
     let client = Client::new(crate::app::providers(
         &upgrade.settings.providers,
+        &proxy,
         &quotas,
         &Arc::new(Bandwidth::new(crate::app::download_limit(
             &upgrade.settings,

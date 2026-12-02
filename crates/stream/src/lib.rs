@@ -1259,8 +1259,8 @@ fn segment_id(index: usize) -> u32 {
     u32::try_from(index).unwrap_or(u32::MAX)
 }
 
-/// A failure another request may not repeat: a dropped or stalled connection, or no
-/// provider free in time.
+/// A failure another request may not repeat: a dropped or stalled connection, no
+/// provider free in time, or a SOCKS5 proxy or the provider behind it failing.
 fn is_transient(error: &io::Error) -> bool {
     error
         .get_ref()
@@ -1268,7 +1268,13 @@ fn is_transient(error: &io::Error) -> bool {
         .is_some_and(|error| {
             matches!(
                 **error,
-                Error::Closed | Error::Io(_) | Error::Timeout | Error::Unavailable
+                Error::Closed
+                    | Error::Io(_)
+                    | Error::Timeout
+                    | Error::Unavailable
+                    // A SOCKS5 proxy or the provider behind it may answer on a retry.
+                    | Error::Proxy(_)
+                    | Error::Tunnel(_)
             )
         })
 }
@@ -1594,6 +1600,16 @@ fn resized(data: &[u8], size: usize) -> Bytes {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proxy_or_tunnel_failure_is_fetched_again() {
+        let wrap = |error: Error| io::Error::other(Arc::new(error));
+        assert!(is_transient(&wrap(Error::Proxy(
+            "did not answer in time".into()
+        ))));
+        assert!(is_transient(&wrap(Error::Tunnel(4))));
+        assert!(!is_transient(&wrap(Error::NotFound)));
+    }
 
     #[test]
     fn fills_whole_ts_packets_inside_the_gap_only() {

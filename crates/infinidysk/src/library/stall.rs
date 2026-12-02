@@ -544,7 +544,7 @@ async fn a_hung_library_folder_never_reads_as_empty() {
     let settings = f.library.settings().await;
     let hung = Hung::new(&f.movies);
     for _ in 0..2 {
-        let read = f.library.pointers(&settings).await;
+        let read = f.library.pointers(&settings, false).await;
         assert!(
             read.as_ref().is_err_and(|e| e.contains("movies")),
             "{:?}",
@@ -553,7 +553,7 @@ async fn a_hung_library_folder_never_reads_as_empty() {
     }
     drop(hung);
     f.library.gates.settled(&f.movies).await;
-    assert_eq!(f.library.pointers(&settings).await.unwrap().len(), 1);
+    assert_eq!(f.library.pointers(&settings, false).await.unwrap().len(), 1);
 }
 
 /// A run cancelled while its only library folder hangs stays cancelled once the walk
@@ -1005,7 +1005,7 @@ async fn pointers_fail_on_a_file_they_could_not_read() {
         return;
     }
     let settings = f.library.settings().await;
-    let read = f.library.pointers(&settings).await;
+    let read = f.library.pointers(&settings, false).await;
     Fixture::readable(&unread);
     assert!(
         read.as_ref()

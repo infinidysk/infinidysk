@@ -146,6 +146,8 @@ struct Known {
     delivery_at_ms: Option<i64>,
     delivery_error: Option<String>,
     queue_issues: Vec<ArrQueueIssue>,
+    /// Whether the last queue read saw only part of the queue.
+    queue_partial: bool,
     warnings: Vec<String>,
 }
 
@@ -176,7 +178,8 @@ pub struct ArrInstanceStatus {
     pub delivery_at_ms: Option<i64>,
     /// Why the last delivery failed to apply.
     pub delivery_error: Option<String>,
-    /// Downloads in its queue whose import only the user can settle.
+    /// Downloads in its queue whose import only the user can settle, and whether the
+    /// queue is too long to read in full.
     pub queue_issues: Vec<ArrQueueIssue>,
     /// Settings of this Arr that work against this app.
     pub warnings: Vec<String>,
@@ -305,6 +308,7 @@ impl Discovery {
                             delivery_at_ms: None,
                             delivery_error: None,
                             queue_issues: Vec::new(),
+                            queue_partial: false,
                             warnings: Vec::new(),
                         },
                     );

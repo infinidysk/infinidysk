@@ -7,7 +7,8 @@ use serde_json::Value;
 use crate::{Api, Arr, Error, Profile, Session, fetch, request, send};
 
 const PAGE: usize = 200;
-/// ponytail: queues past 10,000 entries are read only in part; page further if one shows up.
+/// The request budget: one read asks for at most `PAGE * MAX_PAGES` (10,000) records and
+/// says so in its [`Completeness`] when the queue is longer.
 const MAX_PAGES: usize = 50;
 /// The header over per-file rejections when only part of a release imported; the
 /// rejections follow as their own entries.
@@ -29,6 +30,38 @@ pub struct Entry {
     pub messages: Vec<String>,
     /// The media it stands for, as the search limit counts it.
     pub media: Vec<(&'static str, i64)>,
+}
+
+/// A queue as one read saw it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Queue {
+    /// In the Arr's order.
+    pub entries: Vec<Entry>,
+    pub completeness: Completeness,
+    /// The download that may have entries past the end of a partly read queue; every
+    /// other download in `entries` is whole. Only APIs that list one download as several
+    /// records (Sonarr's v3 API and the Arrs built like it) cut one.
+    pub cut: Option<String>,
+}
+
+/// How much of the queue one read saw. Counts are raw records, including those without
+/// a download id that never become an [`Entry`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Completeness {
+    /// The read reached the end of the queue.
+    Complete,
+    /// The read stopped at its budget of `read` records while the Arr lists `total`.
+    Incomplete { total: usize, read: usize },
+    /// The read stopped at its budget of `read` records on a full page, and the Arr did
+    /// not say how many it lists.
+    PossiblyIncomplete { read: usize },
+}
+
+impl Completeness {
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        matches!(self, Self::Complete)
+    }
 }
 
 /// What to do with an entry whose import is stuck; the stronger one wins.
@@ -99,14 +132,20 @@ pub fn action(messages: &[String]) -> Option<Action> {
         .max()
 }
 
-/// Every entry in the queue, unknown media included.
-pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Entry>, Error> {
+/// The entries in the queue, unknown media included, up to the request budget.
+pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
     let s = Session::open(http, arr).await?;
     let mut entries = Vec::new();
+    let (mut read, mut total, mut fresh, mut end) = (0, None, false, false);
+    let mut last = None;
     for page in 1..=MAX_PAGES {
         let body: Value = fetch(call(&s, Method::GET, "queue").query(&[
             ("page", page.to_string().as_str()),
             ("pageSize", PAGE.to_string().as_str()),
+            // `cut` relies on this order; it is the Arr's default, asked for so an
+            // implementation with another default still keeps a download together.
+            ("sortKey", "timeleft"),
+            ("sortDirection", "ascending"),
             ("includeUnknownSeriesItems", "true"),
             ("includeUnknownMovieItems", "true"),
             ("includeUnknownArtistItems", "true"),
@@ -116,12 +155,58 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Vec<Entry>, Erro
         let records = body["records"]
             .as_array()
             .ok_or(Error::Unexpected("queue without records"))?;
+        // The first page's total tells early how long the queue is; a later page's
+        // replaces it, since the queue can change while it is read. `fresh` keeps whether
+        // the page just read gave it.
+        let reported = body["totalRecords"]
+            .as_u64()
+            .and_then(|t| usize::try_from(t).ok());
+        fresh = reported.is_some();
+        total = reported.or(total);
+        read += records.len();
+        if let Some(record) = records.last() {
+            last = record["downloadId"].as_str().map(str::to_owned);
+        }
         entries.extend(records.iter().filter_map(entry));
         if records.len() < PAGE {
+            end = true;
             break;
         }
     }
-    Ok(entries)
+    // The pages read are the final evidence: a short page is the end, whatever the total.
+    // After a full last page, only that page's total can say whether the read reached the
+    // end, and how long the queue is; an earlier page's total is stale if the queue changed
+    // since.
+    let completeness = match total {
+        _ if end => Completeness::Complete,
+        Some(total) if fresh && total > read => Completeness::Incomplete { total, read },
+        Some(_) if fresh => Completeness::Complete,
+        _ => Completeness::PossiblyIncomplete { read },
+    };
+    Ok(Queue {
+        entries,
+        completeness,
+        cut: cut(s.api, s.arr.profile, completeness, last),
+    })
+}
+
+/// The download of the last record read (`last`), when the read stopped short and the
+/// API can list one download as several records. The queue is read sorted by time left,
+/// which every record of a download shares (as it does the progress the Arr sorts on
+/// next), and the sort is stable, so a download's records sit next to each other and
+/// only that download can continue past the read. A last record without a
+/// download id ends no download we track. Radarr and Sonarr's v5 API list one record per
+/// download, so nothing is cut there.
+fn cut(
+    api: Api,
+    profile: Profile,
+    completeness: Completeness,
+    last: Option<String>,
+) -> Option<String> {
+    let splits = api == Api::Classic && profile != Profile::Radarr;
+    (splits && !completeness.is_complete())
+        .then_some(last)
+        .flatten()
 }
 
 /// Removes entry `id` and the download from our client (which keeps its content). With a
@@ -234,6 +319,34 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn cuts_only_where_one_download_can_take_several_records() {
+        let short = Completeness::Incomplete {
+            total: 10_001,
+            read: 10_000,
+        };
+        let cut = |api, profile, completeness| cut(api, profile, completeness, Some("d".into()));
+        for profile in [
+            Profile::Sonarr,
+            Profile::Lidarr,
+            Profile::Chaptarr,
+            Profile::Whisparr,
+            Profile::Sportarr,
+        ] {
+            assert_eq!(
+                cut(Api::Classic, profile, short).as_deref(),
+                Some("d"),
+                "{profile:?}"
+            );
+        }
+        assert_eq!(cut(Api::Classic, Profile::Radarr, short), None);
+        assert_eq!(cut(Api::V5, Profile::Sonarr, short), None);
+        assert_eq!(
+            cut(Api::Classic, Profile::Sonarr, Completeness::Complete),
+            None
+        );
+    }
 
     #[test]
     fn judges_messages() {

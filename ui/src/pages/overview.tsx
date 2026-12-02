@@ -190,12 +190,17 @@ function Attention({ live }: { live?: Live }) {
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   const arr = useQuery({ queryKey: ["arr-status"], queryFn: () => body(api.GET("/api/v1/arr/status")), refetchInterval: 30_000 }).data;
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
-  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.length, 0) ?? 0;
+  const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
+  const partialQueues =
+    arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
   const items: { to: string; tone: Tone; text: string }[] = [];
   if (actionNeeded > 0) items.push({ to: "/health", tone: "warning", text: `${count(actionNeeded, "file")} ${actionNeeded === 1 ? "needs" : "need"} action` });
   if (arrIssues > 0) {
     items.push({ to: "/queue", tone: "warning", text: `${count(arrIssues, "download")} ${arrIssues === 1 ? "needs" : "need"} you in the Arr before it can import` });
+  }
+  for (const q of partialQueues) {
+    items.push({ to: "/queue", tone: "warning", text: `The ${q.name} queue ${q.total != null ? "is" : "may be"} too long to read in full` });
   }
   for (const p of down) {
     items.push({ to: "/settings/providers", tone: "destructive", text: `${p.name} is paused for ${Math.ceil((p.open_for_ms ?? 0) / 1000)} s after errors` });
@@ -266,14 +271,19 @@ function Imported() {
 /** After the upgrade: the 1.x data still on disk. Measuring it is left to System. */
 function Leftovers() {
   const client = useQueryClient();
-  const view = useQuery({ queryKey: ["upgrade", "leftovers"], queryFn: () => body(api.GET("/api/v1/upgrade/leftovers")) }).data;
+  const view = useQuery({
+    queryKey: ["upgrade", "leftovers"],
+    queryFn: () => body(api.GET("/api/v1/upgrade/leftovers")),
+    // `in_use` clears at a restart, which no live event reports, so poll until it does.
+    refetchInterval: (q) => (q.state.data?.in_use ? 30_000 : false),
+  }).data;
   const report = useQuery({ queryKey: ["upgrade", "report"], queryFn: () => body(api.GET("/api/v1/upgrade/report")) }).data?.report;
   const [open, setOpen] = useState(false);
   const dismiss = useMutation({
     mutationFn: () => body(api.POST("/api/v1/upgrade/leftovers/dismiss")),
     onSuccess: () => client.invalidateQueries({ queryKey: ["upgrade", "leftovers"] }),
   });
-  if (!view?.imported || !view.present || view.dismissed) return null;
+  if (!view?.imported || !view.present || view.in_use || view.dismissed) return null;
   return (
     <Alert className="mb-6">
       <Info />

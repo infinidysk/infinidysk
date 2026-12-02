@@ -11,9 +11,12 @@ use axum::http::StatusCode;
 use futures_util::StreamExt as _;
 use futures_util::stream::FuturesUnordered;
 use infinidysk_db::Db;
-use infinidysk_nntp::{Downloads, Endpoint, Error as NntpError, Lease, Pool, PoolConfig, Usage};
+use infinidysk_nntp::{
+    Downloads, Endpoint, Error as NntpError, Pool, PoolConfig, ProviderRoute, Usage,
+};
 use infinidysk_queue::nzb;
 use serde::{Deserialize, Serialize};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -60,11 +63,22 @@ pub enum RunState {
     Cancelled,
 }
 
+/// How a test reached the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Route {
+    Direct,
+    /// Through the provider proxy, which can change the throughput measured.
+    Socks5,
+}
+
 #[derive(Clone, Serialize, ToSchema)]
 pub struct Job {
     id: Uuid,
     kind: Kind,
     state: RunState,
+    /// The route every provider in the job is tested on: the one in effect at the start.
+    route: Route,
     providers: Vec<Run>,
 }
 
@@ -111,6 +125,9 @@ pub struct Speed {
     mb_per_s: f64,
     /// Unix milliseconds.
     at: i64,
+    /// How the test reached the provider; absent on results saved before it was recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    route: Option<Route>,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -196,7 +213,7 @@ impl Tests {
         Ok(ids)
     }
 
-    async fn record(&self, id: Uuid, mb_per_s: f64) {
+    async fn record(&self, id: Uuid, mb_per_s: f64, route: Route) {
         let json = {
             let mut speeds = self.speeds.lock().unwrap_or_else(PoisonError::into_inner);
             speeds.insert(
@@ -204,6 +221,7 @@ impl Tests {
                 Speed {
                     mb_per_s,
                     at: unix_ms(std::time::SystemTime::now()),
+                    route: Some(route),
                 },
             );
             serde_json::to_string(&*speeds)
@@ -338,10 +356,16 @@ fn start(
         ));
     }
     let id = Uuid::now_v7();
+    let route = admin.live.route();
     let job = Arc::new(Mutex::new(Job {
         id,
         kind,
         state: RunState::Running,
+        route: if route.1.proxied() {
+            Route::Socks5
+        } else {
+            Route::Direct
+        },
         providers: providers
             .iter()
             .map(|p| Run {
@@ -372,22 +396,54 @@ fn start(
         cancel: cancel.clone(),
     });
     drop(current);
-    tokio::spawn(run(Arc::clone(admin), job, cancel, kind, providers));
+    let test = Test {
+        kind,
+        generation: route.0,
+        proxy: route.1,
+        cancel,
+    };
+    tokio::spawn(run(Arc::clone(admin), job, test, providers));
     Ok((StatusCode::ACCEPTED, Json(Started { id })))
+}
+
+/// What a job tests, on which route, and what stops it.
+struct Test {
+    kind: Kind,
+    /// [`Live::route`](crate::app::Live::route) generation when the job started.
+    generation: u64,
+    proxy: ProviderRoute,
+    cancel: CancellationToken,
 }
 
 async fn run(
     admin: Arc<Admin>,
     job: Arc<Mutex<Job>>,
-    cancel: CancellationToken,
-    kind: Kind,
+    test: Test,
     providers: Vec<config::Provider>,
 ) {
+    let Test {
+        kind,
+        generation,
+        ref proxy,
+        ref cancel,
+    } = test;
+    let mut routes = admin.live.route_changes();
     let edit = |index: usize, f: &dyn Fn(&mut Run)| f(&mut lock(&job).providers[index]);
     edit(0, &|r| "downloading the test NZB".clone_into(&mut r.phase));
     let ids = tokio::select! {
+        biased;
+        reason = test_cancelled(cancel, &mut routes, generation) => {
+            let mut job = lock(&job);
+            job.state = RunState::Cancelled;
+            for run in &mut job.providers {
+                run.state = RunState::Cancelled;
+                run.phase.clear();
+                run.error = Some(reason.to_owned());
+            }
+            drop(job);
+            return;
+        }
         ids = admin.tests.manifest() => ids,
-        () = cancel.cancelled() => Err("cancelled".to_owned()),
     };
     let ids = match ids {
         Ok(ids) if ids.is_empty() => Err("the test NZB has no articles".to_owned()),
@@ -411,7 +467,7 @@ async fn run(
 
     let mut state = RunState::Done;
     for (index, provider) in providers.iter().enumerate() {
-        if cancel.is_cancelled() {
+        if cancel.is_cancelled() || *routes.borrow() != generation {
             state = RunState::Cancelled;
         }
         if state == RunState::Cancelled {
@@ -422,15 +478,16 @@ async fn run(
             r.state = RunState::Running;
             "waiting for the providers to be idle".clone_into(&mut r.phase);
         });
-        let result = match admin
-            .client
-            .exclusive(&provider.id.to_string(), DRAIN)
-            .await
-        {
-            None => Err(Stop::Failed(
+        let key = provider.id.to_string();
+        let result = match tokio::select! {
+            biased;
+            reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+            lease = admin.client.exclusive(&key, DRAIN) => lease.ok_or_else(|| Stop::Failed(
                 "the providers are busy; try again when nothing is playing or importing".to_owned(),
             )),
-            Some(lease) => {
+        } {
+            Err(stop) => Err(stop),
+            Ok(lease) => {
                 let progress = |sample: Sample| {
                     edit(index, &|r| match kind {
                         Kind::Speed => r.sample = Some(sample),
@@ -442,26 +499,32 @@ async fn run(
                 };
                 let phase = |text: String| edit(index, &|r| r.phase.clone_from(&text));
                 let usage = admin.live.quotas().usage(provider.id);
-                let measured = measure(kind, provider, usage, &ids, &progress, &phase);
+                let measured = measure(kind, provider, proxy, usage, &ids, &progress, &phase);
                 tokio::select! {
+                    biased;
+                    reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
+                    () = lease.token().cancelled() => Err(Stop::Cancelled("playback started")),
                     result = measured => result.map_err(Stop::Failed),
-                    reason = stopped(&cancel, &lease) => Err(reason),
                 }
             }
         };
         let outcome = match result {
             Ok(Measured::Speed(sample)) => {
-                admin.tests.record(provider.id, sample.mb_per_s).await;
+                let route = lock(&job).route;
+                admin
+                    .tests
+                    .record(provider.id, sample.mb_per_s, route)
+                    .await;
                 Ok(())
             }
             Ok(Measured::Depth(depth)) => {
                 edit(index, &|r| r.recommended_depth = Some(depth));
-                match save_depth(&admin, provider, depth).await {
+                match save_depth(&admin, provider, depth, generation).await {
                     Ok(()) => {
                         edit(index, &|r| r.applied = true);
                         Ok(())
                     }
-                    Err(reason) => Err(Stop::Failed(reason)),
+                    Err(stop) => Err(stop),
                 }
             }
             Ok(Measured::Inconclusive) => Err(Stop::Failed(
@@ -506,22 +569,34 @@ enum Measured {
     Inconclusive,
 }
 
-async fn stopped(cancel: &CancellationToken, lease: &Lease) -> Stop {
+async fn test_cancelled(
+    cancel: &CancellationToken,
+    routes: &mut watch::Receiver<u64>,
+    generation: u64,
+) -> &'static str {
     tokio::select! {
-        () = cancel.cancelled() => Stop::Cancelled("cancelled"),
-        () = lease.token().cancelled() => Stop::Cancelled("playback started"),
+        () = cancel.cancelled() => "cancelled",
+        () = route_changed(routes, generation) => "the provider proxy changed",
+    }
+}
+
+/// Ends once the route is no longer the one of `generation`, also when it changed back.
+async fn route_changed(routes: &mut watch::Receiver<u64>, generation: u64) {
+    if routes.wait_for(|now| *now != generation).await.is_err() {
+        std::future::pending::<()>().await;
     }
 }
 
 async fn measure(
     kind: Kind,
     provider: &config::Provider,
+    proxy: &ProviderRoute,
     usage: Arc<Usage>,
     ids: &[String],
     progress: &(dyn Fn(Sample) + Sync),
     phase: &(dyn Fn(String) + Sync),
 ) -> Result<Measured, String> {
-    let endpoint = app::endpoint(provider)
+    let endpoint = app::endpoint(provider, proxy)
         .map_err(|e| e.to_string())?
         .with_usage(usage);
     let connections = usize::from(provider.max_connections);
@@ -621,8 +696,15 @@ async fn sample(
                         sample.articles += 1;
                         sample.bytes += body.data.len() as u64;
                     }
+                    // The pool's last connect failure names the proxy when that failed.
                     Err(NntpError::Unavailable) => {
-                        return Err("cannot connect to the provider; the log has the reason".to_owned());
+                        return Err(pool.connect_error().map_or_else(
+                            || "cannot connect to the provider; the log has the reason".to_owned(),
+                            |reason| reason.to_string(),
+                        ));
+                    }
+                    Err(error @ (NntpError::Proxy(_) | NntpError::Tunnel(_))) => {
+                        return Err(error.connect_problem());
                     }
                     Err(error @ NntpError::AuthRejected { .. }) => return Err(error.to_string()),
                     Err(error) => {
@@ -697,12 +779,25 @@ fn best_depth(samples: &[Sample]) -> Option<usize> {
     )
 }
 
-/// Saves `depth` for `provider` unless its connection settings changed meanwhile.
-async fn save_depth(admin: &Admin, provider: &config::Provider, depth: u8) -> Result<(), String> {
+/// Saves `depth` for `provider` unless its connection settings or the route to it
+/// changed meanwhile. `generation` is the route's when the test started. A route
+/// change cancels the test, as it does while measuring.
+async fn save_depth(
+    admin: &Admin,
+    provider: &config::Provider,
+    depth: u8,
+    generation: u64,
+) -> Result<(), Stop> {
     let mut store = admin.config.write().await;
+    // Saves apply under this lock, so a route change since the start has counted.
+    if admin.live.route().0 != generation {
+        return Err(Stop::Cancelled("the provider proxy changed"));
+    }
     let mut next = store.settings().clone();
     let Some(target) = next.providers.iter_mut().find(|p| p.id == provider.id) else {
-        return Err("the provider was removed during the test".to_owned());
+        return Err(Stop::Failed(
+            "the provider was removed during the test".to_owned(),
+        ));
     };
     if (
         &target.hostname,
@@ -717,18 +812,23 @@ async fn save_depth(admin: &Admin, provider: &config::Provider, depth: u8) -> Re
         &provider.username,
         provider.max_connections,
     ) {
-        return Err("the provider was edited during the test; nothing was saved".to_owned());
+        return Err(Stop::Failed(
+            "the provider was edited during the test; nothing was saved".to_owned(),
+        ));
     }
     if target.pipeline_depth == depth {
         return Ok(());
     }
     target.pipeline_depth = depth;
-    store.save(next).await.map_err(|e| e.to_string())?;
+    store
+        .save(next)
+        .await
+        .map_err(|e| Stop::Failed(e.to_string()))?;
     admin
         .live
         .apply(store.settings())
         .await
-        .map_err(|e| format!("saved, but could not apply: {e:#}"))
+        .map_err(|e| Stop::Failed(format!("saved, but could not apply: {e:#}")))
 }
 
 #[cfg(test)]
@@ -753,5 +853,36 @@ mod tests {
         assert_eq!(best_depth(&samples(&[10.0, 30.0, 20.0, 25.0])), Some(4));
         assert_eq!(best_depth(&samples(&[0.0, 30.0, 20.0, 25.0])), None);
         assert_eq!(best_depth(&samples(&[])), None);
+    }
+
+    #[tokio::test]
+    async fn a_route_changed_away_and_back_still_stops_the_test() {
+        let (tx, mut rx) = watch::channel(3);
+        let mut waiting = Box::pin(route_changed(&mut rx, 3));
+        assert!(futures_util::poll!(&mut waiting).is_pending());
+        // Off and on again: the same proxy settings, but a new route generation.
+        tx.send_modify(|generation| *generation += 2);
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .expect("a newer generation ends the wait");
+    }
+
+    #[test]
+    fn speeds_saved_before_routes_were_recorded_still_load() {
+        let old: HashMap<Uuid, Speed> = serde_json::from_str(&format!(
+            r#"{{"{}":{{"mb_per_s":12.5,"at":1}}}}"#,
+            Uuid::nil()
+        ))
+        .unwrap_or_default();
+        assert!(old[&Uuid::nil()].route.is_none());
+        let new = Speed {
+            mb_per_s: 1.0,
+            at: 2,
+            route: Some(Route::Socks5),
+        };
+        assert_eq!(
+            serde_json::to_value(&new).ok(),
+            Some(serde_json::json!({ "mb_per_s": 1.0, "at": 2, "route": "socks5" }))
+        );
     }
 }

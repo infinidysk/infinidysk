@@ -208,6 +208,93 @@ async fn add_list_report_storage_and_delete() {
 }
 
 #[tokio::test]
+async fn addurl_names_the_job_from_the_best_usable_source() {
+    use axum::response::Redirect;
+    use axum::routing::get as route;
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+
+    let both = [
+        ("x-dnzb-name", "dnzb-name"),
+        (
+            "content-disposition",
+            r#"attachment; filename="disposition.nzb""#,
+        ),
+    ];
+    let long = "x".repeat(300);
+    let indexer = Router::new()
+        .route("/both", route(move || async move { (both, NZB) }))
+        .route(
+            "/unsafe/job.nzb",
+            route(move || async move {
+                let headers = [
+                    ("x-dnzb-name", long),
+                    (
+                        "content-disposition",
+                        "attachment; filename*=UTF-8''..%2Fescape.nzb".to_owned(),
+                    ),
+                ];
+                (headers, NZB)
+            }),
+        )
+        .route(
+            "/fetch",
+            route(|| async { Redirect::to("/files/redirected.nzb") }),
+        )
+        .route("/files/redirected.nzb", route(|| async { NZB }))
+        .route("/dl/packed.NZB.gz", route(|| async { NZB }))
+        .route(
+            "/latin1",
+            route(|| async {
+                let name = axum::http::HeaderValue::from_bytes(b"caf\xe9")
+                    .expect("obs-text is a valid header byte");
+                ([("x-dnzb-name", name)], NZB)
+            }),
+        )
+        .route(
+            "/twice",
+            route(|| async {
+                let disposition = r#"attachment; filename="twice.gz.gz""#;
+                ([("content-disposition", disposition)], NZB)
+            }),
+        )
+        .route("/api", route(|| async { NZB }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+    for (path, extra, expected) in [
+        ("/both", "", "dnzb-name.nzb"),
+        ("/both", "&nzbname=given", "given.nzb"),
+        ("/unsafe/job.nzb", "", "job.nzb"),
+        ("/fetch?t=get&id=1", "", "redirected.nzb"),
+        ("/dl/packed.NZB.gz", "", "packed.NZB"),
+        // Latin-1 header bytes are kept, as SABnzbd keeps them.
+        ("/latin1", "", "caf\u{e9}.nzb"),
+        // One compression suffix is dropped, as for an upload of the same name.
+        ("/twice", "", "twice.gz.nzb"),
+        ("/api?t=get&id=abc&apikey=secret", "", "Unnamed NZB "),
+    ] {
+        let (app, db) = setup().await;
+        let url = utf8_percent_encode(&format!("{base}{path}"), NON_ALPHANUMERIC).to_string();
+        let query = format!("mode=addurl&name={url}{extra}&apikey=key");
+        let (code, body) = send(&app, get(&query)).await;
+        assert_eq!(code, StatusCode::OK, "{path}: {body}");
+        let queued = db.queue().await.unwrap();
+        let name = queued[0].file_name.as_str();
+        if expected == "Unnamed NZB " {
+            // Named by time only: nothing from the query string.
+            let stamp = name
+                .strip_prefix(expected)
+                .and_then(|n| n.strip_suffix(".nzb"))
+                .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()));
+            assert!(stamp.is_some(), "{path}: {name}");
+        } else {
+            assert_eq!(name, expected, "{path}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn addurl_follows_redirects_and_records_failures() {
     use axum::response::Redirect;
     use axum::routing::get as route;
