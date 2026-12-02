@@ -587,6 +587,17 @@ static API_KEY_HEADERS: LazyLock<[(Regex, &str); 2]> = LazyLock::new(|| {
     ]
 });
 
+/// An `X-Api-Key` property and its string value in an encoded JSON body. The key must be
+/// a whole JSON string followed by `:`, so a logged message that ends in `X-Api-Key: `
+/// cannot take its own closing quote as the start of a value and eat the next delimiter.
+static JSON_API_KEY: LazyLock<[(Regex, &str); 1]> = LazyLock::new(|| {
+    [(
+        Regex::new(r#"(?i)("x-api-key"\s*:\s*")(?:[^"\\]|\\.)+"#)
+            .expect("the pattern is a valid literal"),
+        "${1}[REDACTED]",
+    )]
+});
+
 /// A JSON string literal. Outside its string literals, JSON holds only numbers, `true`,
 /// `false`, `null` and punctuation, so nothing there needs redacting.
 static JSON_STRING: LazyLock<Regex> =
@@ -704,7 +715,7 @@ impl Redactor {
     /// quoted `X-Api-Key` key and value in the JSON itself are two strings, so they are
     /// matched in the encoded body first.
     fn redact_json(&mut self, body: &str) -> String {
-        let body = self.credentials(&API_KEY_HEADERS[..1], body.to_owned());
+        let body = self.credentials(&*JSON_API_KEY, body.to_owned());
         let mut out = String::with_capacity(body.len());
         let mut last = 0;
         for literal in JSON_STRING.find_iter(&body) {
@@ -867,6 +878,7 @@ mod tests {
             lines(&[
                 entry(r#"headers {"x-api-key": "MAPSECRET,tail", "accept": "*/*"}"#),
                 entry("GET /api X-Api-Key: PLAINSECRET;tail"),
+                entry("GET /api X-Api-Key: "),
             ]),
         );
         pack.json(
@@ -913,6 +925,7 @@ mod tests {
             [
                 r#"headers {"x-api-key": "[REDACTED]", "accept": "*/*"}"#,
                 "GET /api X-Api-Key: [REDACTED]",
+                "GET /api X-Api-Key: ",
             ]
         );
     }
