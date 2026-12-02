@@ -3013,6 +3013,12 @@ export interface components {
              */
             id: string;
             path: string;
+            /**
+             * Format: int64
+             * @description Unlinked files: from when a run can remove it, Unix milliseconds; absent until a
+             *     real run sees it unlinked.
+             */
+            removable_ms?: number | null;
             removed: boolean;
             /** Format: int64 */
             size_bytes: number;
@@ -3049,12 +3055,23 @@ export interface components {
             checked: number;
             /** @description Compact database: each database it looked at, in order. */
             databases: components["schemas"]["DatabaseCompaction"][];
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run because no run saw them unlinked at least 20
+             *     hours earlier; each file's `removable_ms` says when it can go.
+             */
+            deferred: number;
             dry_run: boolean;
             /** Format: int64 */
             finished_ms: number;
             /** Format: int64 */
             folders_removed: number;
             job: components["schemas"]["MaintenanceJob"];
+            /**
+             * Format: int64
+             * @description Unlinked files no earlier run saw unlinked.
+             */
+            newly_unlinked: number;
             outcome: components["schemas"]["RunOutcome"];
             /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
@@ -3091,6 +3108,11 @@ export interface components {
              * @description Bytes removed, found or reclaimed, like `files`.
              */
             bytes: number;
+            /**
+             * Format: int64
+             * @description Unlinked files left for a later run, see [`MaintenanceReport`].
+             */
+            deferred?: number;
             dry_run: boolean;
             /**
              * Format: int64
@@ -4181,6 +4203,11 @@ export interface components {
             directories: number;
             /** Format: int64 */
             files: number;
+            /**
+             * Format: uuid
+             * @description For a file in a folder below a category: that folder, which may be removed instead.
+             */
+            folder?: string | null;
             job?: components["schemas"]["JobView"] | null;
             kept?: components["schemas"]["Kept"] | null;
             /** @description Mount paths that stop working; library links pointing at them break. */
@@ -5852,6 +5879,11 @@ export interface operations {
             query?: {
                 /** @description Also forget the download in history. */
                 forget_history?: boolean;
+                /**
+                 * @description The file count the caller confirmed. When set, the item is removed only if it still
+                 *     holds that many files; otherwise the request fails with 409.
+                 */
+                files?: number;
             };
             header?: never;
             path: {
@@ -5876,6 +5908,14 @@ export interface operations {
                 };
             };
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -29,8 +29,8 @@ export const jobCopy: Record<Job, { title: string; blurb: string; tip: string; c
   "remove-unlinked": {
     title: "Remove unlinked files",
     blurb: "Deletes files that no symlink or STRM file in your library points to.",
-    tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A dry run lists what would go without deleting anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. If it would remove more than 90% of files, it waits for you to review the list.",
-    confirm: "Files it finds are deleted from infinidysk and cannot be brought back. Run a dry run first to see the list.",
+    tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file's wait starts over.",
+    confirm: "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
     noun: "file",
   },
   "remove-dead-links": {
@@ -108,9 +108,15 @@ function summary(r: Report): string {
     return `${parts.join(", ")}.`;
   }
   if (r.outcome === "held")
-    return `Found ${plural(r.unlinked, "unlinked file")} out of ${r.checked.toLocaleString()} checked. That is more than 90%, so nothing was removed.`;
-  if (r.dry_run) return r.unlinked ? `Would remove ${plural(r.unlinked, "file")} (${bytes(r.unlinked_bytes)}).` : "Nothing to remove.";
+    return `Found ${plural(r.unlinked, "unlinked file")} out of ${r.checked.toLocaleString()} checked, ${r.newly_unlinked.toLocaleString()} of them newly unlinked. Nothing was removed or recorded: ${r.reason ?? "more than 90% are newly unlinked"}.`;
+  const waiting = r.deferred ? `${plural(r.deferred, "file")} waiting 20 hours after a run first found ${r.deferred === 1 ? "it" : "them"}` : "";
+  if (r.dry_run) {
+    if (!r.unlinked) return "Nothing to remove.";
+    const now = `Would remove ${plural(r.unlinked - r.deferred, "file")} of ${plural(r.unlinked, "unlinked file")} (${bytes(r.unlinked_bytes)})`;
+    return waiting ? `${now}; ${waiting}.` : `${now}.`;
+  }
   const parts = [r.removed ? `Removed ${plural(r.removed, "file")} (${bytes(r.removed_bytes)})` : "Removed nothing"];
+  if (waiting) parts.push(waiting);
   if (r.skipped_open) parts.push(`${plural(r.skipped_open, "open file")} left for next time`);
   if (r.folders_removed) parts.push(`${plural(r.folders_removed, "empty folder")} removed`);
   return `${parts.join(", ")}.`;
@@ -424,6 +430,27 @@ export function JobCard({
   );
 }
 
+/** Unlinked files a review removes when confirmed; the rest start or keep their wait. */
+const dueNow = (r: Report) => r.unlinked - r.deferred;
+
+/** The review button: which files go on the click, which are scheduled. */
+function reviewAction(r: Report): string {
+  const now = dueNow(r);
+  if (!now) return `Schedule removal of ${plural(r.deferred, "file")}`;
+  if (!r.deferred) return `Remove ${plural(now, "file")} now`;
+  return `Remove ${plural(now, "file")} now, schedule ${r.deferred.toLocaleString()}`;
+}
+
+/** What confirming a review does to each group of files. */
+function reviewNote(r: Report): string {
+  const now = dueNow(r);
+  const parts = [];
+  if (now) parts.push(`${plural(now, "file")} a run found unlinked at least 20 hours ago ${now === 1 ? "is" : "are"} deleted when you confirm, if still unlinked.`);
+  if (r.deferred)
+    parts.push(`${plural(r.deferred, "file")} ${r.deferred === 1 ? "goes" : "go"} once 20 hours have passed since a run first found ${r.deferred === 1 ? "it" : "them"} unlinked.`);
+  return parts.join(" ");
+}
+
 function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose: () => void }) {
   const client = useQueryClient();
   const [offset, setOffset] = useState(0);
@@ -473,6 +500,18 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
                       {f.path}
                     </span>
                     {f.removed && <Badge variant="outline">Removed</Badge>}
+                    {!links && !f.removed && (
+                      <span
+                        className="text-muted-foreground shrink-0"
+                        title={f.removable_ms && f.removable_ms > Date.now() ? stamp(f.removable_ms) : undefined}
+                      >
+                        {!f.removable_ms
+                          ? "Not seen by a run yet"
+                          : f.removable_ms > Date.now()
+                            ? `Removable ${ago(f.removable_ms)}`
+                            : "Removable"}
+                      </span>
+                    )}
                     {links ? (
                       <span className="text-muted-foreground max-w-40 shrink-0 truncate" title="Arrs that list it">
                         {f.arrs.join(", ") || "No Arr"}
@@ -493,6 +532,9 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
               </span>
               <Pager offset={offset} more={offset + PAGE < p.total} onChange={setOffset} />
             </div>
+            {!links && reviewable(r) && (
+              <p className="text-muted-foreground text-xs">{reviewNote(r)}</p>
+            )}
             {confirm.isError && <p className="text-destructive text-xs">{confirm.error.message}</p>}
           </div>
         ) : (
@@ -510,13 +552,24 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
           {r && reviewable(r) && (
             <Button variant="destructive" disabled={busy || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
               {confirm.isPending && <Loader2 className="animate-spin" />}
-              Remove {plural(r.unlinked, noun)}
+              {links ? `Remove ${plural(r.unlinked, noun)}` : reviewAction(r)}
             </Button>
           )}
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
+}
+
+/** What a finished run removed, found or wrote, for the run history. */
+function amount(run: Schemas["MaintenanceRun"]): string {
+  const waiting = run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred ? `${run.deferred.toLocaleString()} waiting` : "";
+  if (!run.files) return waiting;
+  if (run.job === "backup-database") return `Wrote ${bytes(run.bytes)}`;
+  if (run.job === "compact-database") return `${plural(run.files, "database")} · ${bytes(run.bytes)} reclaimed`;
+  if (run.job === "remove-dead-links") return plural(run.files, "link");
+  const files = `${plural(run.files, "file")} · ${bytes(run.bytes)}`;
+  return waiting ? `${files} · ${waiting}` : files;
 }
 
 function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
@@ -542,15 +595,7 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
                   </span>
                 </span>
                 <span className="text-muted-foreground tabular-nums">
-                  {!run.files
-                    ? ""
-                    : run.job === "backup-database"
-                      ? `Wrote ${bytes(run.bytes)}`
-                      : run.job === "compact-database"
-                        ? `${plural(run.files, "database")} · ${bytes(run.bytes)} reclaimed`
-                        : run.job === "remove-dead-links"
-                          ? plural(run.files, "link")
-                          : `${plural(run.files, "file")} · ${bytes(run.bytes)}`}
+                  {amount(run)}
                 </span>
                 <span>
                   <Status tone={outcomes[run.outcome][1]}>{outcomes[run.outcome][0]}</Status>

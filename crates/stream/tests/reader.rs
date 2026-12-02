@@ -941,6 +941,41 @@ async fn the_segment_being_waited_on_is_served_before_it_fully_arrives() {
 }
 
 #[tokio::test]
+async fn readers_seeking_into_one_streaming_fetch_read_the_right_bytes() {
+    const SIZE: usize = 256 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    // A second per article.
+    let impairment = Impairment {
+        bandwidth: Some(SIZE as u64),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let cache = Arc::new(Cache::new(true, 4 * SIZE as u64));
+    let read = |at: usize| {
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+            .with_cache(Arc::clone(&cache));
+        async move {
+            reader.seek(SeekFrom::Start(at as u64)).await.unwrap();
+            let mut head = vec![0; 1000];
+            reader.read_exact(&mut head).await.unwrap();
+            // Back to an earlier offset of the same segment, then to its end.
+            reader.seek(SeekFrom::Start(at as u64 / 2)).await.unwrap();
+            let mut rest = Vec::new();
+            reader.read_to_end(&mut rest).await.unwrap();
+            (head, rest)
+        }
+    };
+    let (a, b) = tokio::join!(read(10), read(SIZE / 8));
+    assert_eq!(a.0, corpus.data[10..1010]);
+    assert!(a.1 == corpus.data[5..], "first reader's rest");
+    assert_eq!(b.0, corpus.data[SIZE / 8..SIZE / 8 + 1000]);
+    assert!(b.1 == corpus.data[SIZE / 16..], "second reader's rest");
+}
+
+#[tokio::test]
 async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     const SIZE: usize = 256 * 1024;
     let corpus = Corpus::generate(1025, 3, SIZE);

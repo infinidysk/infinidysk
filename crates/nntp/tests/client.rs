@@ -976,7 +976,7 @@ async fn a_complete_trailerless_article_is_kept() {
 
 #[tokio::test]
 #[allow(clippy::significant_drop_tightening)] // Early drops would not change the test.
-async fn progress_copies_nothing_until_wanted_then_sends_from_the_start() {
+async fn progress_shares_nothing_until_wanted_then_the_whole_buffer() {
     const SIZE: usize = 256 * 1024;
     let corpus = Corpus::generate(1025, 1, SIZE);
     // A second per article, written a quarter second apart.
@@ -1007,12 +1007,24 @@ async fn progress_copies_nothing_until_wanted_then_sends_from_the_start() {
     let (body, quiet) = tokio::join!(fetch, arm);
     let body = body.unwrap();
     assert!(quiet, "nothing is sent before it is wanted");
-    let mut streamed = Vec::new();
-    while let Ok((at, chunk)) = rx.try_recv() {
-        assert_eq!(at, streamed.len(), "each chunk starts where the last ended");
-        streamed.extend_from_slice(&chunk);
+    let first = rx.try_recv().expect("bytes were shared once wanted");
+    let mut sends = 1;
+    while let Ok(streamed) = rx.try_recv() {
+        assert!(
+            Arc::ptr_eq(&streamed, &first),
+            "one response shares one buffer"
+        );
+        sends += 1;
     }
-    assert!(streamed == body.data, "the chunks add up to the whole body");
+    assert!(sends > 1, "each publish is sent as it lands");
+    assert_eq!(first.len(), SIZE);
+    first.with(|data| {
+        assert!(
+            data == &body.data[..],
+            "the shared buffer holds the whole body"
+        );
+        assert_eq!(data.as_ptr(), body.data.as_ptr(), "the body is not copied");
+    });
 }
 
 #[tokio::test]

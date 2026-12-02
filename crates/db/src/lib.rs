@@ -672,6 +672,14 @@ macro_rules! select_queue {
     };
 }
 
+/// When the unlinked-file cleanup first and last saw a file unlinked, Unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UnlinkedRecord {
+    pub id: ItemId,
+    pub first_seen_at: i64,
+    pub last_seen_at: i64,
+}
+
 /// A file written outside the tree for an Arr to import (a STRM or a copied subtitle).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
@@ -967,6 +975,20 @@ const STILL_OUTSIDE_HISTORY: &str = "WITH RECURSIVE up (id, parent_id) AS ( \
     SELECT 1 FROM items WHERE id = $1 AND kind <> 1 AND path LIKE '/content/%' \
     AND created_at < $2 \
     AND NOT EXISTS (SELECT 1 FROM history h JOIN up ON h.download_dir = up.id)";
+
+/// `1` when the cleanup first saw file `$1` unlinked at `$2` or earlier and saw it again
+/// at `$3` or later.
+const SEEN_UNLINKED: &str = "SELECT 1 FROM unlinked_files \
+    WHERE item_id = $1 AND first_seen_at <= $2 AND last_seen_at >= $3";
+
+/// Records file `$1` as seen unlinked at `$2`, if it still exists. A record last seen
+/// before `$3` starts over at `$2`.
+const NOTE_UNLINKED: &str = "INSERT INTO unlinked_files (item_id, first_seen_at, last_seen_at) \
+    SELECT $1, $2, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
+    ON CONFLICT (item_id) DO UPDATE SET \
+    first_seen_at = CASE WHEN unlinked_files.last_seen_at < $3 \
+        THEN excluded.first_seen_at ELSE unlinked_files.first_seen_at END, \
+    last_seen_at = excluded.last_seen_at";
 
 /// `1` when a file is anywhere below item `$1`.
 const HOLDS_FILES: &str = "WITH RECURSIVE sub (id) AS ( \
@@ -2116,10 +2138,90 @@ impl Db {
         rows.into_iter().map(Item::try_from).collect()
     }
 
+    /// When the unlinked-file cleanup first and last saw each file unlinked.
+    pub async fn unlinked_records(&self) -> Result<Vec<UnlinkedRecord>, Error> {
+        const SQL: &str = "SELECT item_id, first_seen_at, last_seen_at FROM unlinked_files";
+        let rows: Vec<(Uuid, i64, i64)> =
+            on!(self, pool => sqlx::query_as(SQL).fetch_all(pool).await?);
+        Ok(rows
+            .into_iter()
+            .map(|(id, first_seen_at, last_seen_at)| UnlinkedRecord {
+                id: ItemId(id),
+                first_seen_at,
+                last_seen_at,
+            })
+            .collect())
+    }
+
+    /// Records that a cleanup run at `at` saw `seen` unlinked, and forgets the record of
+    /// every file not in `unlinked` (linked again, or back in history). A record last
+    /// seen before `stale_before` starts over at `at`; one of a file in `unlinked` but not
+    /// in `seen` is forgotten, so that file starts over when a run next sees it. One
+    /// transaction.
+    pub async fn note_unlinked(
+        &self,
+        unlinked: &[ItemId],
+        seen: &[ItemId],
+        at: i64,
+        stale_before: i64,
+    ) -> Result<(), Error> {
+        let unlinked: std::collections::HashSet<Uuid> = unlinked.iter().map(|id| id.0).collect();
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let recorded: Vec<Uuid> = sqlx::query_scalar("SELECT item_id FROM unlinked_files")
+                .fetch_all(&mut *tx)
+                .await?;
+            for id in recorded.into_iter().filter(|id| !unlinked.contains(id)) {
+                sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1")
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            let seen_ids: std::collections::HashSet<Uuid> = seen.iter().map(|id| id.0).collect();
+            for id in unlinked.iter().filter(|id| !seen_ids.contains(id)) {
+                sqlx::query("DELETE FROM unlinked_files WHERE item_id = $1 AND last_seen_at < $2")
+                    .bind(id)
+                    .bind(stale_before)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            for id in seen {
+                sqlx::query(NOTE_UNLINKED)
+                    .bind(id.0)
+                    .bind(at)
+                    .bind(stale_before)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
     /// Deletes file `id` like [`Db::delete_item`] if it still is one of
-    /// [`Db::files_outside_history`] for `before`, checked in the same transaction.
-    /// Returns whether it went.
-    pub async fn delete_unlinked(&self, id: ItemId, before: i64) -> Result<bool, Error> {
+    /// [`Db::files_outside_history`] for `before`, and the cleanup run at `before` saw it
+    /// unlinked after first seeing it at `seen_by` or earlier, checked in the same
+    /// transaction. Returns whether it went.
+    pub async fn delete_unlinked(
+        &self,
+        id: ItemId,
+        before: i64,
+        seen_by: i64,
+    ) -> Result<bool, Error> {
+        // History keeps a file through its download folder, any folder above it. A history
+        // insert's foreign-key check share-locks that folder's row; SQLite has one writer.
+        // The lock skips busy rows instead of waiting: other deletes lock a file before its
+        // folder (removing the job folder it empties) or a folder before its files (the
+        // cascade), so waiting in either order can deadlock. A file whose file or folder row
+        // is busy stays, and its sighting stays for the next run.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const LOCK: &str = "WITH RECURSIVE up (id, parent_id) AS ( \
+                SELECT id, parent_id FROM items WHERE id = $1 \
+                UNION ALL SELECT p.id, p.parent_id FROM items p JOIN up ON p.id = up.parent_id), \
+            locked AS (SELECT id FROM items WHERE id IN (SELECT id FROM up) \
+                FOR UPDATE SKIP LOCKED) \
+            SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM up)";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         let deleted = on!(self, pool => {
             let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
                 .bind(id.0)
@@ -2130,16 +2232,32 @@ impl Db {
                 return Ok(false);
             }
             let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                let all: bool = sqlx::query_scalar(LOCK).bind(id.0).fetch_one(&mut *tx).await?;
+                if !all {
+                    return Ok(false);
+                }
+            }
             let still: Option<i32> = sqlx::query_scalar(STILL_OUTSIDE_HISTORY)
                 .bind(id.0)
                 .bind(before)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if still.is_some() {
-                delete_subtree!(self, tx, id.0);
+            let seen: Option<i32> = sqlx::query_scalar(SEEN_UNLINKED)
+                .bind(id.0)
+                .bind(seen_by)
+                .bind(before)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let removed = if still.is_some() && seen.is_some() {
+                let removed = delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
-            }
-            still.is_some()
+                removed
+            } else {
+                0
+            };
+            removed > 0
         });
         if deleted {
             self.listing_changed(|| ListingChange::Tree);
@@ -2177,6 +2295,48 @@ impl Db {
             holds.is_none()
         });
         if deleted {
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
+    /// Deletes `id` like [`Db::delete_item`] if its subtree still holds exactly `files`
+    /// files, checked in the same transaction. Returns whether it went.
+    pub async fn delete_item_holding(&self, id: ItemId, files: u64) -> Result<bool, Error> {
+        // A child insert's foreign-key check share-locks its parent row, so locking every
+        // folder in the subtree holds new files out; SQLite has one writer. READ COMMITTED
+        // lets the count below see files committed while the lock waited.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const LOCK: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT id FROM items WHERE id IN (SELECT id FROM sub) FOR UPDATE";
+        const COUNT: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CAST(COUNT(*) AS BIGINT) FROM items \
+            WHERE id IN (SELECT id FROM sub) AND kind <> $2";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let deleted = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+            }
+            let held: i64 = sqlx::query_scalar(COUNT)
+                .bind(id.0)
+                .bind(ItemKind::Directory as i16)
+                .fetch_one(&mut *tx)
+                .await?;
+            let matches = held.cast_unsigned() == files;
+            if matches {
+                delete_subtree!(self, tx, id.0);
+                tx.commit().await?;
+            }
+            matches
+        });
+        if deleted {
+            self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }
         Ok(deleted)
