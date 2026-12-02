@@ -1014,7 +1014,7 @@ impl Library {
             )));
         }
         if target.strategy == ImportStrategy::Symlinks
-            && !mount_up(&self.gates, &target.mount_dir).await
+            && !matches!(mount_up(&self.gates, &target.mount_dir).await, Ok(true))
         {
             return Err(Stop::Wait(
                 "symlinks need the mount, which is not up".to_owned(),
@@ -1228,8 +1228,7 @@ impl Library {
                         .await
                         .map_err(Stop::Stalled)?;
                     self.hold(&settings.arr_instances, target, &f, action)
-                        .await
-                        .map_err(Stop::Wait)?
+                        .await?
                 }
                 None => Action::Dangling,
             };
@@ -1266,7 +1265,7 @@ impl Library {
         target: &Target,
         f: &Found,
         action: Action,
-    ) -> Result<Action, String> {
+    ) -> Result<Action, Stop> {
         if !matches!(action, Action::Move(_, Pointer::Strm(_))) {
             return Ok(action);
         }
@@ -1275,7 +1274,7 @@ impl Library {
             .db
             .item_owners(f.item)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Stop::Wait(e.to_string()))?;
         let stays = owners.iter().any(|(instance, _)| {
             arrs.iter().any(|a| {
                 a.id == *instance
@@ -1285,11 +1284,13 @@ impl Library {
                     )
             })
         });
-        Ok(if stays {
-            kept_link(&self.gates, f, target, "its Arr keeps symlinks").await
+        if stays {
+            kept_link(&self.gates, f, target, "its Arr keeps symlinks")
+                .await
+                .map_err(Stop::Stalled)
         } else {
-            action
-        })
+            Ok(action)
+        }
     }
 
     async fn rewrite(&self, settings: &Settings, f: &Found, to: Pointer) -> Result<(), Fault> {
@@ -1909,10 +1910,18 @@ impl Library {
                         let action = match self.parts.db.item(f.item).await {
                             Ok(Some(item)) => {
                                 match planned(&self.gates, f, &item, &target, &mut stems).await {
-                                    Ok(action) => self
-                                        .hold(&next.arr_instances, &target, f, action)
-                                        .await
-                                        .unwrap_or(Action::Skip("database unavailable")),
+                                    Ok(action) => {
+                                        match self
+                                            .hold(&next.arr_instances, &target, f, action)
+                                            .await
+                                        {
+                                            Ok(action) => action,
+                                            Err(Stop::Stalled(_)) => {
+                                                Action::Skip("the mount did not answer")
+                                            }
+                                            Err(_) => Action::Skip("database unavailable"),
+                                        }
+                                    }
                                     Err(_) => Action::Skip("the library folder did not answer"),
                                 }
                             }
@@ -2152,15 +2161,14 @@ async fn dir_exists(gates: &Gates, path: &str) -> Result<bool, Gated> {
         .await
 }
 
-/// Whether the mount at `mount_dir` is up; not when it does not answer.
-async fn mount_up(gates: &Gates, mount_dir: &str) -> bool {
+/// Whether the mount at `mount_dir` is up; an error when it does not answer.
+async fn mount_up(gates: &Gates, mount_dir: &str) -> Result<bool, Gated> {
     let ids = Path::new(mount_dir).join(".ids");
     gates
         .run(Path::new(mount_dir), move |_| {
             Ok(fs::metadata(ids).is_ok_and(|m| m.is_dir()))
         })
         .await
-        .unwrap_or(false)
 }
 
 /// Arr libraries fetched once per run.
@@ -2277,7 +2285,7 @@ async fn planned(
     loop {
         match plan(f, item, target, stems) {
             Ok(action) => return Ok(action),
-            Err(Needs::KeptLink(reason)) => return Ok(kept_link(gates, f, target, reason).await),
+            Err(Needs::KeptLink(reason)) => return kept_link(gates, f, target, reason).await,
             Err(Needs::Stems(dir)) => stems.load(gates, dir).await?,
         }
     }
@@ -2355,14 +2363,23 @@ fn plan(f: &Found, item: &Item, target: &Target, stems: &Stems) -> Result<Action
 }
 
 /// A symlink that stays one under STRM, pointed at the current mount once it is up.
-async fn kept_link(gates: &Gates, f: &Found, target: &Target, reason: &'static str) -> Action {
+async fn kept_link(
+    gates: &Gates,
+    f: &Found,
+    target: &Target,
+    reason: &'static str,
+) -> Result<Action, String> {
     let want = target.link(f.item);
     if f.pointer == want {
-        Action::Skip(reason)
-    } else if !mount_up(gates, &target.mount_dir).await {
-        Action::Skip("the mount is not up; the symlink keeps its target")
-    } else {
-        Action::Rewrite(want)
+        return Ok(Action::Skip(reason));
+    }
+    match mount_up(gates, &target.mount_dir).await {
+        Ok(true) => Ok(Action::Rewrite(want)),
+        // The mount did not answer: the link waits for a later run instead of being skipped.
+        Err(Gated::Stalled(reason)) => Err(reason),
+        Ok(false) | Err(Gated::Failed(_)) => Ok(Action::Skip(
+            "the mount is not up; the symlink keeps its target",
+        )),
     }
 }
 
@@ -3135,16 +3152,24 @@ mod tests {
             key: "k".into(),
             mount_dir: mount.display().to_string(),
         };
-        let gates = Gates::new(gate::STALL);
+        let gates = Gates::new(Duration::from_millis(200));
         assert!(matches!(
             kept_link(&gates, &found, &target, "kept").await,
-            Action::Skip(r) if r != "kept"
+            Ok(Action::Skip(r)) if r != "kept"
         ));
         fs::create_dir_all(mount.join(".ids")).unwrap();
         assert!(matches!(
             kept_link(&gates, &found, &target, "kept").await,
-            Action::Rewrite(p) if p == target.link(id)
+            Ok(Action::Rewrite(p)) if p == target.link(id)
         ));
+        let hung = stall::Hung::new(&mount);
+        let kept = kept_link(&gates, &found, &target, "kept").await;
+        assert!(
+            kept.is_err(),
+            "a mount that does not answer is not a mount that is down: {kept:?}"
+        );
+        drop(hung);
+        gates.settled(&mount).await;
         fs::remove_dir_all(mount).unwrap();
     }
 
