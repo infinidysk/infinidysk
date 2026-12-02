@@ -87,8 +87,8 @@ pub(crate) const KEEP_RESULT: &str = "INSERT INTO replacement_results (item_id, 
 /// ([`Db::link_replacement`]), earliest import first. The join starts from the media the
 /// two share, so attempts for other media are never read; the import must then cover
 /// every piece of media the attempt covers. An attempt whose repair waits for the Arr's
-/// grab ([`Db::wait_for_grab`]) is not linked until the wait ends. `$1` is the window;
-/// `$2` is what `$filter` names.
+/// grab ([`Db::begin_waiting_replacement`]) is not linked until the wait ends. `$1` is the
+/// window; `$2` is what `$filter` names.
 macro_rules! imported {
     ($filter:literal) => {
         concat!(
@@ -249,7 +249,27 @@ impl Db {
         search: bool,
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, search, now, None)
+        self.admit(item, path, instance, kind, ids, search, now, None, false)
+            .await
+    }
+
+    /// [`Self::begin_replacement`] for a repair whose first call is a blocklist, which
+    /// makes the Arr search by itself (so a search is reserved): the attempt it admits
+    /// waits for that search's grab from `now`. Until the wait ends
+    /// ([`Self::await_download`], [`Self::found_no_grab`]), no import links the attempt,
+    /// so a file from another download that arrives meanwhile cannot claim it. The wait
+    /// starts in the transaction that admits the attempt: no import can see the attempt
+    /// before it waits.
+    pub async fn begin_waiting_replacement(
+        &self,
+        item: ItemId,
+        path: &str,
+        instance: Uuid,
+        kind: &str,
+        ids: &[i64],
+        now: i64,
+    ) -> Result<Admission, Error> {
+        self.admit(item, path, instance, kind, ids, true, now, None, true)
             .await
     }
 
@@ -273,8 +293,18 @@ impl Db {
         search: bool,
         now: i64,
     ) -> Result<Admission, Error> {
-        self.admit(item, path, instance, kind, ids, search, now, Some(attempt))
-            .await
+        self.admit(
+            item,
+            path,
+            instance,
+            kind,
+            ids,
+            search,
+            now,
+            Some(attempt),
+            false,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_arguments)] // See `charge_replacement`.
@@ -288,6 +318,7 @@ impl Db {
         search: bool,
         now: i64,
         continued: Option<Uuid>,
+        wait: bool,
     ) -> Result<Admission, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
@@ -300,15 +331,20 @@ impl Db {
         };
         let admission = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            // The continued attempt is the Arr's own, never a grant.
-            let open: Option<(Uuid, Option<Uuid>)> = match continued {
+            // The continued attempt is the Arr's own, never a grant. One pruned meanwhile
+            // is started again as a new request: the item's grant or unfinished attempt
+            // is taken, as when nothing is continued.
+            let continued: Option<Uuid> = match continued {
                 Some(attempt) => {
                     sqlx::query_scalar("SELECT id FROM replacement_attempts WHERE id = $1")
                         .bind(attempt)
                         .fetch_optional(&mut *tx)
                         .await?
-                        .map(|id: Uuid| (id, Some(instance)))
                 }
+                None => None,
+            };
+            let open: Option<(Uuid, Option<Uuid>)> = match continued {
+                Some(attempt) => Some((attempt, Some(instance))),
                 None => sqlx::query_as(OPEN)
                     .bind(item.0)
                     .bind(since)
@@ -416,6 +452,13 @@ impl Db {
                         .execute(&mut *tx)
                         .await?;
                 }
+                if wait {
+                    sqlx::query("UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1")
+                        .bind(attempt)
+                        .bind(now)
+                        .execute(&mut *tx)
+                        .await?;
+                }
                 tx.commit().await?;
                 Admission::Allowed {
                     attempt,
@@ -507,7 +550,7 @@ impl Db {
     }
 
     /// Marks `attempt` finished: the Arr accepted the request. The next repair of the same
-    /// file is a new attempt. [`Self::set_health_replaced`] does this together with the
+    /// file is a new attempt. [`crate::Finish::replaced`] does this together with the
     /// file's state, and closes the file's other unfinished attempts; this alone is for
     /// callers without one.
     pub async fn requested_replacement(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
@@ -546,7 +589,7 @@ impl Db {
     /// none, and its successor is a file created after `now`. Stored before the call, so
     /// an import webhook that arrives while the call is still in flight links it. The
     /// fallback stays pending ([`Self::pending_fallback`]) until
-    /// [`Db::set_health_replaced`] records that its search reached the Arr.
+    /// [`crate::Finish::replaced`] records that its search reached the Arr.
     pub async fn start_fallback(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
         let sql = "UPDATE replacement_attempts \
                    SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
@@ -579,27 +622,29 @@ impl Db {
             .await?))
     }
 
-    /// Records that the repair of `attempt` waits for the Arr's own search to grab a
-    /// replacement, from `now`, before the blocklist that starts that search: until the
-    /// wait ends ([`Self::await_download`], [`Self::found_no_grab`]), no import links the
-    /// attempt, so a file from another download that arrives meanwhile cannot claim it.
-    pub async fn wait_for_grab(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
-        let sql = "UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1";
-        let _serial = self.replacements.lock().await;
-        on!(self, pool => sqlx::query(sql)
-            .bind(attempt)
-            .bind(now)
-            .execute(pool)
-            .await?
-            .rows_affected());
-        Ok(())
+    /// The attempt to replace `item` through Arr `instance` that still waits for the Arr's
+    /// grab ([`Self::begin_waiting_replacement`]), if one does: its repair stopped before
+    /// the wait ended (a search that outlasted it, a restart), so no import links it yet.
+    pub async fn waiting_replacement(
+        &self,
+        item: ItemId,
+        instance: Uuid,
+    ) -> Result<Option<Uuid>, Error> {
+        let sql = "SELECT id FROM replacement_attempts \
+                   WHERE item_id = $1 AND instance_id = $2 AND grab_wait IS NOT NULL \
+                   AND successor IS NULL ORDER BY created_at DESC LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql)
+            .bind(item.0)
+            .bind(instance)
+            .fetch_optional(pool)
+            .await?))
     }
 
-    /// Ends the grab wait of `attempt` ([`Self::wait_for_grab`]) with the replacement the
-    /// Arr grabbed: `download`, when it is the only one, and then only a file from it
-    /// replaces the attempt's file; without one, any file the Arr imports after the
-    /// attempt's request started. Links a file whose import was recorded before, as
-    /// [`Self::resume_replacement`] does.
+    /// Ends the grab wait of `attempt` ([`Self::begin_waiting_replacement`]) with the
+    /// replacement the Arr grabbed: `download`, when it is the only one, and then only a
+    /// file from it replaces the attempt's file; without one, any file the Arr imports
+    /// after the attempt's request started. Links a file whose import was recorded
+    /// before, as [`Self::resume_replacement`] does.
     pub async fn await_download(&self, attempt: Uuid, download: Option<&str>) -> Result<(), Error> {
         let download = download.map(str::to_ascii_lowercase);
         let _serial = self.replacements.lock().await;
@@ -619,10 +664,10 @@ impl Db {
         Ok(())
     }
 
-    /// Ends the grab wait of `attempt` ([`Self::wait_for_grab`]) that found no grab, at
-    /// `now`, before the delete and search that follow: a file imported during the wait
-    /// came from no search of this request, so the successor is a file created after
-    /// `now`. Links a file whose import was recorded since, as
+    /// Ends the grab wait of `attempt` ([`Self::begin_waiting_replacement`]) that found no
+    /// grab, at `now`, before the delete and search that follow: a file imported during
+    /// the wait came from no search of this request, so the successor is a file created
+    /// after `now`. Links a file whose import was recorded since, as
     /// [`Self::resume_replacement`] does. An attempt that was not waiting is only linked.
     pub async fn found_no_grab(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
         let _serial = self.replacements.lock().await;
@@ -648,8 +693,8 @@ impl Db {
     /// added uncharged: no destructive call covered it. Records `awaited`, the download
     /// the Arr has queued, when known, and links a file whose import was recorded before,
     /// as [`Self::track_replacement`] does; a grab wait of the attempt
-    /// ([`Self::wait_for_grab`]) ends, as the Arr has its replacement. `None` when there is
-    /// no such attempt.
+    /// ([`Self::begin_waiting_replacement`]) ends, as the Arr has its replacement. `None`
+    /// when there is no such attempt.
     #[allow(clippy::too_many_arguments)] // The arguments name what the attempt covers.
     pub async fn resume_replacement(
         &self,

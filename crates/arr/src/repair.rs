@@ -19,6 +19,8 @@ const FAILED: &str = "4";
 const SEARCH_POLL: Duration = Duration::from_secs(5);
 /// History records per page.
 const PAGE: usize = 1000;
+/// How many of a media's newest imports are read to find the one of its current file.
+const RECENT_IMPORTS: &str = "10";
 /// Slack between an import's history date and its file's `dateAdded`.
 const DATE_SLACK: jiff::SignedDuration = jiff::SignedDuration::from_secs(60);
 
@@ -834,6 +836,36 @@ pub async fn replacement_failed<'a>(
     Ok(any.then_some(FailedReplacement { s, owner }))
 }
 
+/// The download the Arr imported the file it holds now for `owner`'s media from: the
+/// newest import of the media whose history record names that file, by its id or its
+/// path. `None` when the Arr holds no file or its recent history does not tell, so a
+/// caller never takes another download's file for it. Only reads from the Arr.
+pub async fn current_download(
+    http: &reqwest::Client,
+    arr: &Arr,
+    owner: &Owner,
+) -> Result<Option<String>, Error> {
+    let (Some(file), Some(filter)) = (&owner.current, history_filters(owner).into_iter().next())
+    else {
+        return Ok(None);
+    };
+    let s = Session::open(http, arr).await?;
+    let imported: Page = fetch(
+        s.call(Method::GET, "history")
+            .query(&[("eventType", IMPORTED), ("pageSize", RECENT_IMPORTS)])
+            .query(&[filter]),
+    )
+    .await?;
+    let download = imported
+        .records
+        .into_iter()
+        .filter_map(Record::into_import)
+        .find(|import| import.file_id == Some(file.id) || import.imported == file.path)
+        .map(|import| import.download_id)
+        .filter(|download| !download.is_empty());
+    Ok(download)
+}
+
 /// Deletes the file the Arr holds for the owner's media, if it holds one.
 async fn delete(s: &Session<'_>, owner: &Owner) -> Result<(), Error> {
     let kind = match &owner.media {
@@ -959,16 +991,20 @@ async fn failed(s: &Session<'_>, grab: &Record) -> Result<bool, Error> {
     Ok(failures.records.iter().any(|failure| failure.id > grab.id))
 }
 
-/// The Arr's newest grab of each of the owner's media.
-async fn newest_grabs(s: &Session<'_>, owner: &Owner) -> Result<Vec<Record>, Error> {
-    let filters: Vec<(&str, i64)> = match &owner.media {
+/// The `GET history` filter of each of the owner's media.
+fn history_filters(owner: &Owner) -> Vec<(&'static str, i64)> {
+    match &owner.media {
         Media::Episodes { ids, .. } => ids.iter().map(|&id| ("episodeId", id)).collect(),
         Media::Movie(id) => vec![("movieIds", *id)],
         Media::Album { id, .. } => vec![("albumId", *id)],
         Media::Book { id, .. } => vec![("bookId", *id)],
-    };
+    }
+}
+
+/// The Arr's newest grab of each of the owner's media.
+async fn newest_grabs(s: &Session<'_>, owner: &Owner) -> Result<Vec<Record>, Error> {
     let mut newest = Vec::new();
-    for filter in filters {
+    for filter in history_filters(owner) {
         let page: Page = fetch(
             s.call(Method::GET, "history")
                 .query(&[("eventType", GRABBED), ("pageSize", "1")])

@@ -1381,8 +1381,10 @@ async fn replacement_links(db: &Db) {
     // While the repair waits for the Arr's grab, another download's file links nothing:
     // only the grab the wait finds tells which download replaces the file.
     let waiting = ItemId::new();
-    let waited = allowed(begin(waiting, &[70], 7_000).await.expect("begin"));
-    db.wait_for_grab(waited, 7_000).await.expect("wait");
+    let wait = |item, ids: &'static [i64]| {
+        db.begin_waiting_replacement(item, "/content/x.mkv", arr, "episode", ids, 7_000)
+    };
+    let waited = allowed(wait(waiting, &[70]).await.expect("begin"));
     db.link_replacement(arr, "episode", &[70], ItemId::new(), 7_001, "other")
         .await
         .expect("link");
@@ -1404,8 +1406,7 @@ async fn replacement_links(db: &Db) {
     );
     // A wait that found no grab links only a file created after the delete that follows.
     let searched = ItemId::new();
-    let search = allowed(begin(searched, &[71], 7_000).await.expect("begin"));
-    db.wait_for_grab(search, 7_000).await.expect("wait");
+    let search = allowed(wait(searched, &[71]).await.expect("begin"));
     db.link_replacement(arr, "episode", &[71], ItemId::new(), 7_001, "during")
         .await
         .expect("link");
@@ -1600,12 +1601,18 @@ async fn repair_requests(db: &Db) {
             Finish {
                 check: Some(&row("stale")),
                 ends_repair: true,
-                verdict: None,
+                ..Finish::default()
             },
         )
         .await
         .expect("finish");
     assert!(!stale, "a request made during the step wins");
+    assert!(
+        !db.set_health(file.id, &healthy, Recheck::None)
+            .await
+            .expect("set"),
+        "a plain write of the older status is refused the same way"
+    );
     let (_, current) = db.health(file.id).await.expect("query").expect("file");
     assert_eq!(current.state, HealthState::Repairing);
     assert_eq!(current.repair_request, read.repair_request + 1);
@@ -1629,7 +1636,7 @@ async fn repair_requests(db: &Db) {
             Finish {
                 check: Some(&row("ended")),
                 ends_repair: true,
-                verdict: None,
+                ..Finish::default()
             },
         )
         .await
@@ -1683,9 +1690,15 @@ async fn takeovers_and_late_records(db: &Db) {
         state: HealthState::Hidden,
         ..status
     };
-    db.set_health_replaced(file.id, &hidden, Recheck::None, taken, at + 1)
-        .await
-        .expect("hide");
+    let replaced = Finish {
+        replaced: Some((taken, at + 1)),
+        ..Finish::default()
+    };
+    assert!(
+        db.finish_health(file.id, &hidden, Recheck::None, Recheck::None, replaced)
+            .await
+            .expect("hide")
+    );
     assert_eq!(
         db.hiding_replacement(file.id, arr, at + 1)
             .await
@@ -2027,6 +2040,33 @@ async fn replacement_charges(db: &Db) {
         fallback().await.expect("charge"),
         Admission::Allowed { granted: true, .. }
     ));
+    // A continued attempt that was pruned meanwhile is started again as a new request:
+    // refused at the limit, and paid for by the user's unused grant.
+    let pruned = ItemId::new();
+    let gone = uuid::Uuid::now_v7();
+    let restart = || charge(gone, pruned, &[20], 17 * DAY + 3);
+    assert!(matches!(
+        restart().await.expect("charge"),
+        Admission::Capped { .. }
+    ));
+    assert!(
+        db.grant_replacement(pruned, "/p", 17 * DAY + 3)
+            .await
+            .expect("grant")
+    );
+    assert!(
+        matches!(
+            restart().await.expect("charge"),
+            Admission::Allowed { granted: true, .. }
+        ),
+        "the grant pays for an attempt that was pruned"
+    );
+    assert!(
+        db.grant_replacement(pruned, "/p", 17 * DAY + 4)
+            .await
+            .expect("grant"),
+        "the grant was used up"
+    );
 
     // An attempt that awaits a known download is linked only by a file from it.
     let awaiting = ItemId::new();
@@ -3556,7 +3596,7 @@ async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
         Finish {
             check: Some(&check),
             ends_repair: true,
-            verdict: None,
+            ..Finish::default()
         },
     )
     .await

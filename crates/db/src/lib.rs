@@ -465,7 +465,8 @@ pub struct HealthStatus {
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
     /// How many times the user asked to repair the file. Read only: [`Db::request_repair`]
-    /// raises it, and [`Db::finish_health`] writes only while it is unchanged.
+    /// raises it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
+    /// stores it only while this is unchanged.
     pub repair_request: i64,
 }
 
@@ -479,6 +480,13 @@ pub struct Finish<'a> {
     /// The step's conclusive check result, kept as the file's first for the files it
     /// replaced and reported to them; see [`Db::report_replacement`].
     pub verdict: Option<CheckVerdict>,
+    /// The step asked an Arr for the file's replacement as this attempt, at this time
+    /// (Unix ms): the attempt is finished ([`Db::requested_replacement`]) with the file's
+    /// state, so a restart cannot leave the file repairing with its attempt finished. The
+    /// file's other unfinished attempts are closed with it: this request replaced them,
+    /// so no later repair continues their charge without room. Each keeps the time its
+    /// own request started, so [`Db::hiding_replacement`] still finds this one.
+    pub replaced: Option<(Uuid, i64)>,
 }
 
 /// A health step's conclusive check result; see [`Finish::verdict`].
@@ -2755,16 +2763,21 @@ impl Db {
         Ok(stored > 0)
     }
 
-    /// Stores `status`. The recheck request is cleared only while it is still `handled`, so
-    /// one that arrived meanwhile survives. The blocklist marker is not taken from `status`,
-    /// which may be older than a reset: a `repairing` file keeps its stored marker, and
-    /// every other state clears it.
+    /// Stores `status`, only while no repair request arrived since it was read (the stored
+    /// [`HealthStatus::repair_request`] is still the one it carries). `false` when one
+    /// did: nothing is written, so the request keeps its state and its due time, and the
+    /// requested repair runs next.
+    ///
+    /// The recheck request is cleared only while it is still `handled`, so one that
+    /// arrived meanwhile survives. The blocklist marker is not taken from `status`, which
+    /// may be older than a reset: a `repairing` file keeps its stored marker, and every
+    /// other state clears it.
     pub async fn set_health(
         &self,
         id: ItemId,
         status: &HealthStatus,
         handled: Recheck,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.set_health_recheck(id, status, handled, Recheck::None)
             .await
     }
@@ -2777,50 +2790,22 @@ impl Db {
         status: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-    ) -> Result<(), Error> {
-        self.write_health(id, status, handled, pending, None, None)
+    ) -> Result<bool, Error> {
+        self.finish_health(id, status, handled, pending, Finish::default())
             .await
-            .map(drop)
-    }
-
-    /// [`Self::set_health`] and [`Self::requested_replacement`] of `attempt` at `now` in
-    /// one transaction, so a restart cannot leave the file repairing with its attempt
-    /// finished. The file's other unfinished attempts are closed with it: this request
-    /// replaced them, so no later repair continues their charge without room. Each keeps
-    /// the time its own request started, so [`Self::hiding_replacement`] still finds
-    /// `attempt`.
-    pub async fn set_health_replaced(
-        &self,
-        id: ItemId,
-        status: &HealthStatus,
-        handled: Recheck,
-        attempt: Uuid,
-        now: i64,
-    ) -> Result<(), Error> {
-        self.write_health(
-            id,
-            status,
-            handled,
-            Recheck::None,
-            Some((attempt, now)),
-            None,
-        )
-        .await
-        .map(drop)
     }
 
     /// Stores a health step's result as [`Self::set_health_recheck`] does, with what
-    /// `finish` names, only while no repair request arrived since the step read `status`
-    /// (the stored [`HealthStatus::repair_request`] is still the one it read). `false` when
-    /// one did: nothing is written, and the requested repair runs next.
+    /// `finish` names: all of it, or nothing when a repair request arrived since the step
+    /// read `status` (`false`).
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
     /// closed, so none is continued without room; the media they charged stays counted in
     /// the window. A [`Finish::verdict`] is kept as the file's first conclusive result if
     /// none is kept yet, and reported to the files this one replaced as
-    /// [`Self::report_replacement`] does. Everything commits together, so a failed write
-    /// leaves the file as it was.
+    /// [`Self::report_replacement`] does. With [`Finish::replaced`], that attempt is
+    /// finished. Everything commits together, so a failed write leaves the file as it was.
     pub async fn finish_health(
         &self,
         id: ItemId,
@@ -2828,19 +2813,6 @@ impl Db {
         handled: Recheck,
         pending: Recheck,
         finish: Finish<'_>,
-    ) -> Result<bool, Error> {
-        self.write_health(id, status, handled, pending, None, Some(finish))
-            .await
-    }
-
-    async fn write_health(
-        &self,
-        id: ItemId,
-        status: &HealthStatus,
-        handled: Recheck,
-        pending: Recheck,
-        requested: Option<(Uuid, i64)>,
-        finish: Option<Finish<'_>>,
     ) -> Result<bool, Error> {
         const STORED: &str = "SELECT path, health_state, repair_request FROM items WHERE id = $1";
         const STORED_LOCKED: &str =
@@ -2868,9 +2840,17 @@ impl Db {
         } else {
             STORED
         };
-        let ends_repair = finish.as_ref().is_some_and(|f| f.ends_repair);
-        // Grants and attempts change under this lock; see `replacements`.
-        let _serial = if ends_repair || requested.is_some() {
+        let Finish {
+            check,
+            ends_repair,
+            verdict,
+            replaced,
+        } = finish;
+        // Grants and attempts change under this lock; see `replacements`. A verdict is
+        // reported to the attempts linked to this file, so no link commits beside it: a
+        // link the report did not see yet would read no kept result either, and neither
+        // side would report.
+        let _serial = if ends_repair || replaced.is_some() || verdict.is_some() {
             Some(self.replacements.lock().await)
         } else {
             None
@@ -2882,10 +2862,9 @@ impl Db {
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if finish.is_some()
-                && before
-                    .as_ref()
-                    .is_some_and(|(_, _, request)| *request != status.repair_request)
+            if before
+                .as_ref()
+                .is_some_and(|(_, _, request)| *request != status.repair_request)
             {
                 tx.rollback().await?;
                 return Ok(false);
@@ -2903,7 +2882,7 @@ impl Db {
                 .bind(status.state == HealthState::Repairing)
                 .execute(&mut *tx)
                 .await?;
-            if let Some((attempt, now)) = requested {
+            if let Some((attempt, now)) = replaced {
                 // Its search reached the Arr, so a fallback it started is no longer pending.
                 sqlx::query(
                     "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
@@ -2924,12 +2903,12 @@ impl Db {
                     .await?;
                 sqlx::query(fallbacks).bind(id.0).execute(&mut *tx).await?;
             }
-            if let Some(check) = finish.as_ref().and_then(|f| f.check) {
+            if let Some(check) = check {
                 bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
                     .execute(&mut *tx)
                     .await?;
             }
-            if let Some(verdict) = finish.as_ref().and_then(|f| f.verdict)
+            if let Some(verdict) = verdict
                 && let Some((path, _, _)) = &before
             {
                 sqlx::query(replacements::KEEP_RESULT)
