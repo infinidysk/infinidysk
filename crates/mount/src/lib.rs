@@ -127,20 +127,7 @@ pub async fn run(
         );
         return;
     }
-    // ponytail: container detection is the docker/podman marker files only.
-    let in_container =
-        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists();
-    if in_container
-        && let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await
-        && shared(&mountinfo, &dir) == Some(false)
-    {
-        warn!(
-            path = %dir.display(),
-            reason = "its parent mount is private",
-            "FUSE mount is visible only inside this container; bind its parent directory with \
-             `:rshared` (e.g. `/mnt:/mnt:rshared`) so the host and other containers see it"
-        );
-    }
+    warn_if_private(&dir).await;
     let mut delay = Duration::from_secs(1);
     loop {
         if unmount_stale(&dir).await {
@@ -204,6 +191,10 @@ async fn mount(
     stopping: CancellationToken,
 ) -> std::io::Result<MountHandle> {
     tokio::fs::create_dir_all(&config.mount_dir).await?;
+    // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
+    // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
+    // a `/completed-symlinks` target comes from the item id, so a replaced item changes
+    // it while the kernel still holds the path's inode, and link inodes are not invalidated.
     let mut options = MountOptions::default();
     options
         .fs_name("infinidysk")
@@ -216,6 +207,7 @@ async fn mount(
     // The kernel keeps up to two readahead windows of reads in flight.
     fs.order_span = 2 * u64::from(config.max_readahead) + u64::from(config.max_read);
     fs.epoch_times = config.epoch_times;
+    fs.max_background = config.max_background;
     let session = Session::new(options);
     // The helper's connection reads requests without a blocking-pool hop each, so root
     // uses it too and mounts directly only without fusermount3.
@@ -244,6 +236,107 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
         entry?;
     }
     Ok(())
+}
+
+/// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
+/// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
+async fn warn_if_private(dir: &Path) {
+    let environ = read_init_environ().await;
+    let Some(container) = container(
+        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        environ.as_deref(),
+    ) else {
+        return;
+    };
+    let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
+        return;
+    };
+    if let Some(remedy) = private_remedy(container, &mountinfo, dir) {
+        warn!(
+            path = %dir.display(),
+            reason = "its parent mount is private",
+            "FUSE mount is visible only inside this container; {remedy}"
+        );
+    }
+}
+
+/// How to fix a FUSE mount at `dir` that `mountinfo` shows is private; `None` when its
+/// mount is shared or unknown.
+fn private_remedy(container: Container, mountinfo: &str, dir: &Path) -> Option<&'static str> {
+    (shared(mountinfo, dir) == Some(false)).then(|| container.remedy())
+}
+
+/// `/proc/1/environ` holds only init's starting environment; never read more.
+const MAX_ENVIRON: u64 = 128 * 1024;
+
+/// Init's environment, NUL separated; `None` when unreadable (another user's init).
+async fn read_init_environ() -> Option<Vec<u8>> {
+    let mut bytes = Vec::new();
+    tokio::fs::File::open("/proc/1/environ")
+        .await
+        .ok()?
+        .take(MAX_ENVIRON)
+        .read_to_end(&mut bytes)
+        .await
+        .ok()?;
+    Some(bytes)
+}
+
+/// The kind of container we run in, which decides how a private mount is fixed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Container {
+    Kubernetes,
+    /// Docker or Podman.
+    Docker,
+    /// Only init's `container=` says so (LXC, systemd-nspawn, …).
+    Other,
+}
+
+impl Container {
+    fn remedy(self) -> &'static str {
+        match self {
+            Self::Kubernetes => {
+                "set `mountPropagation: Bidirectional` on the volume mount that holds it and run \
+                 the container privileged (`securityContext.privileged: true`) so the node and \
+                 other pods see it"
+            }
+            Self::Docker => {
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            }
+            Self::Other => {
+                "make its parent mount shared (`:rshared` on a Docker or Podman bind, \
+                 `mountPropagation: Bidirectional` on a Kubernetes volume mount) so the host \
+                 and other containers see it"
+            }
+        }
+    }
+}
+
+/// Which container we run in, if any: `kubernetes_host` is `KUBERNETES_SERVICE_HOST`,
+/// `marker` whether `/.dockerenv` or `/run/.containerenv` exists and `init_environ` the
+/// raw `/proc/1/environ`. Only its `container=` key is looked at. Cgroup paths are no
+/// signal: with a private cgroup namespace they read `0::/`.
+fn container(
+    kubernetes_host: Option<&OsStr>,
+    marker: bool,
+    init_environ: Option<&[u8]>,
+) -> Option<Container> {
+    if kubernetes_host.is_some_and(|host| !host.is_empty()) {
+        return Some(Container::Kubernetes);
+    }
+    if marker {
+        return Some(Container::Docker);
+    }
+    init_environ?
+        .split(|&b| b == 0)
+        .any(|entry| {
+            entry
+                .strip_prefix(b"container=")
+                .is_some_and(|v| !v.is_empty())
+        })
+        .then_some(Container::Other)
 }
 
 /// Whether the mount holding `dir` propagates new mounts to its peers; `None` when no
@@ -315,9 +408,10 @@ async fn unmount_stale(dir: &Path) -> bool {
     }
 }
 
-/// Applies readahead and background limits through sysfs. Best effort: a
-/// container's read-only `/sys` keeps the kernel's readahead. Returns what the kernel
-/// ended up with.
+/// Applies readahead through sysfs. Best effort: a container's read-only `/sys` keeps
+/// the kernel's readahead. The background limits came with INIT; fusectl only reads them
+/// back. Returns what the kernel ended up with and warns when the background limits are
+/// not the ones INIT asked for.
 async fn tune(config: &Config) -> Kernel {
     let dev = match tokio::fs::metadata(&config.mount_dir).await {
         Ok(meta) => meta.dev(),
@@ -350,19 +444,10 @@ async fn tune(config: &Config) -> Kernel {
         connection.join("max_background"),
         connection.join("congestion_threshold"),
     );
-    let written = async {
-        tokio::fs::write(&background, config.max_background.to_string()).await?;
-        let threshold = u32::from(config.max_background) * 3 / 4;
-        tokio::fs::write(&congestion, threshold.to_string()).await
-    };
-    if let Err(error) = written.await {
-        warn!(
-            reason = %error,
-            "FUSE background limits could not all be set from this process; fusectl must be \
-             accessible and writable; in rootful Docker use `cap_add: [SYS_ADMIN]`; \
-             rootless Docker may need host-side tuning by an administrator"
-        );
-    }
+    let requested = (
+        config.max_background,
+        congestion_threshold(config.max_background),
+    );
     let kernel = Kernel {
         read_ahead_kb: read_number(Path::new(&readahead)).await,
         max_background: read_number(&background).await,
@@ -370,12 +455,53 @@ async fn tune(config: &Config) -> Kernel {
         connection: Some(connection),
     };
     info!(
-        read_ahead_kb = kernel.read_ahead_kb,
-        max_background = kernel.max_background,
-        congestion_threshold = kernel.congestion_threshold,
+        read_ahead_kb = %known(kernel.read_ahead_kb),
+        max_background = %known(kernel.max_background),
+        congestion_threshold = %known(kernel.congestion_threshold),
+        requested_max_background = requested.0,
+        requested_congestion_threshold = requested.1,
         "FUSE kernel limits"
     );
+    if let (Some(background), Some(congestion)) =
+        (kernel.max_background, kernel.congestion_threshold)
+        && (background != u32::from(requested.0) || congestion != u32::from(requested.1))
+    {
+        let caps = (
+            read_number::<u32>(Path::new("/sys/module/fuse/parameters/max_user_bgreq")).await,
+            read_number::<u32>(Path::new("/sys/module/fuse/parameters/max_user_congthresh")).await,
+        );
+        let capped = caps.0.is_some_and(|cap| cap < u32::from(requested.0))
+            || caps.1.is_some_and(|cap| cap < u32::from(requested.1));
+        let reason = if capped {
+            "without CAP_SYS_ADMIN the kernel caps them at the `fuse.max_user_bgreq` and \
+             `fuse.max_user_congthresh` module parameters; raise those on the host \
+             (/sys/module/fuse/parameters), or in rootful Docker use `cap_add: [SYS_ADMIN]`"
+        } else {
+            "the kernel kept other limits"
+        };
+        warn!(
+            requested_max_background = requested.0,
+            requested_congestion_threshold = requested.1,
+            max_background = background,
+            congestion_threshold = congestion,
+            reason,
+            "FUSE background limits are not the configured ones, which can slow playback"
+        );
+    }
     kernel
+}
+
+/// The kernel starts throttling background requests at three quarters of the limit, and
+/// at least at 1: Linux ignores a threshold of 0 in INIT and keeps its default of 9, above
+/// a limit of 1.
+fn congestion_threshold(max_background: u16) -> u16 {
+    u16::try_from(u32::from(max_background) * 3 / 4)
+        .expect("three quarters of a u16 is at most u16::MAX")
+        .max(1)
+}
+
+fn known<T: std::fmt::Display>(value: Option<T>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |v| v.to_string())
 }
 
 async fn read_number<T: std::str::FromStr>(path: &Path) -> Option<T> {
@@ -401,7 +527,7 @@ fn page_size() -> Option<u64> {
 }
 
 /// A container's `/sys` lacks the FUSE control filesystem, but with `SYS_ADMIN` it can
-/// mount its own, which accepts the background limits.
+/// mount its own, which shows the background limits.
 fn connection_dir(id: u64) -> PathBuf {
     let host = PathBuf::from(format!("/sys/fs/fuse/connections/{id}"));
     if host.exists() || !nix::unistd::geteuid().is_root() {
@@ -438,6 +564,8 @@ struct Fs {
     /// How far ahead of its handle a read waits for the reads before it.
     order_span: u64,
     epoch_times: bool,
+    /// Background requests the INIT reply asks the kernel to keep in flight.
+    max_background: u16,
 }
 
 impl Drop for Fs {
@@ -900,6 +1028,8 @@ impl Fs {
             stopping,
             order_span: 0,
             epoch_times: false,
+            // The kernel's own default until the mount sets the configured limit.
+            max_background: 12,
         }
     }
 
@@ -1019,7 +1149,7 @@ impl Fs {
 
     async fn delete(&self, parent: Inode, name: &OsStr) -> Result<()> {
         let path = child_path(&self.path(parent)?, name)?;
-        if self.vfs.delete_link(&self.node(&path).await?) {
+        if self.vfs.delete_link(&self.node(&path).await?).await {
             Ok(())
         } else {
             Err(libc::EROFS.into())
@@ -1078,12 +1208,14 @@ impl Filesystem for Fs {
     }
     async fn init(&self, _req: Request) -> Result<ReplyInit> {
         // Writes always fail, so the write size is moot; any valid value will do.
-        // ponytail: keep INIT limits at 12/9 until `tune` applies config via fusectl.
-        // To avoid that startup window and support unwritable fusectl, pass both
-        // configured limits through `ReplyInit`; keep readahead tuning in sysfs.
-        Ok(ReplyInit::new(
-            NonZeroU32::MIN.saturating_add(128 * 1024 - 1),
-        ))
+        let mut reply = ReplyInit::new(NonZeroU32::MIN.saturating_add(128 * 1024 - 1));
+        // The kernel takes the limits from INIT, so they hold from the first read and
+        // need no writable fusectl. Without CAP_SYS_ADMIN it caps them at the
+        // `fuse.max_user_bgreq` and `fuse.max_user_congthresh` module parameters, the same
+        // caps a fusectl write gets.
+        reply.max_background = Some(self.max_background);
+        reply.congestion_threshold = Some(congestion_threshold(self.max_background));
+        Ok(reply)
     }
 
     async fn destroy(&self, _req: Request) {
@@ -1632,11 +1764,20 @@ mod tests {
 
     #[tokio::test]
     async fn init_and_batch_forget_preserve_limits_and_live_lookups() {
-        let fs = test_fs().await;
+        let mut fs = test_fs().await;
+        fs.max_background = 64;
         let reply = fs.init(Request::default()).await.unwrap();
         assert_eq!(reply.max_write.get(), 128 * 1024);
-        assert_eq!(reply.max_background, None);
-        assert_eq!(reply.congestion_threshold, None);
+        assert_eq!(reply.max_background, Some(64));
+        assert_eq!(reply.congestion_threshold, Some(48));
+        fs.max_background = 1;
+        let reply = fs.init(Request::default()).await.unwrap();
+        assert_eq!(reply.max_background, Some(1));
+        assert_eq!(
+            reply.congestion_threshold,
+            Some(1),
+            "Linux ignores 0 and keeps 9"
+        );
 
         let (retained, forgotten) = {
             let mut table = lock(&fs.inodes);
@@ -1714,6 +1855,79 @@ mod tests {
         assert_eq!(shared(info, Path::new("/mnt/remote/x")), Some(false));
         assert_eq!(shared(info, Path::new("/my media/x")), Some(true));
         assert_eq!(shared(info, Path::new("/mntx")), Some(true));
+    }
+
+    #[test]
+    fn containers_are_told_apart_by_their_signals() {
+        let k8s = Some(OsStr::new("10.43.0.1"));
+        assert_eq!(container(k8s, false, None), Some(Container::Kubernetes));
+        // Kubernetes on a Docker runtime still needs the Kubernetes remedy.
+        assert_eq!(container(k8s, true, None), Some(Container::Kubernetes));
+        assert_eq!(container(Some(OsStr::new("")), false, None), None);
+        assert_eq!(container(None, true, None), Some(Container::Docker));
+        let lxc = b"PATH=/usr/bin\0container=lxc\0HOME=/\0";
+        assert_eq!(container(None, false, Some(lxc)), Some(Container::Other));
+        assert_eq!(
+            container(None, false, Some(b"container=systemd-nspawn")),
+            Some(Container::Other)
+        );
+        assert_eq!(
+            container(None, false, Some(b"PATH=/usr/bin\0HOME=/\0")),
+            None
+        );
+        assert_eq!(container(None, false, None), None);
+    }
+
+    #[test]
+    fn a_malformed_init_environ_is_no_container() {
+        for environ in [
+            &b""[..],
+            b"\0\0\0",
+            b"\xff\xfe\x00container",
+            b"container=\0",
+            b"xcontainer=lxc\0",
+            b"PATH=/bin container=lxc",
+        ] {
+            assert_eq!(container(None, false, Some(environ)), None, "{environ:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_private_mount_in_a_container_needs_a_remedy() {
+        let private = "22 1 0:21 / / rw - overlay overlay rw\n\
+                       30 22 8:1 /mnt /mnt rw - ext4 /dev/sda1 rw\n";
+        let bidirectional = "22 1 0:21 / / rw - overlay overlay rw\n\
+                             30 22 8:1 /mnt /mnt rw shared:3 - ext4 /dev/sda1 rw\n";
+        let dir = Path::new("/mnt/infinidysk");
+        let k8s = container(Some(OsStr::new("10.43.0.1")), false, None).unwrap();
+        let remedy = private_remedy(k8s, private, dir).unwrap();
+        assert!(
+            remedy.contains("`mountPropagation: Bidirectional`"),
+            "{remedy}"
+        );
+        assert!(
+            remedy.contains("`securityContext.privileged: true`"),
+            "{remedy}"
+        );
+        assert!(!remedy.contains(":rshared"), "{remedy}");
+        assert_eq!(private_remedy(k8s, bidirectional, dir), None);
+        // Unknown propagation: no mount holds the path, or mountinfo was empty.
+        assert_eq!(private_remedy(k8s, "", dir), None);
+        assert_eq!(private_remedy(k8s, "garbage\n", dir), None);
+
+        let docker = container(None, true, None).unwrap();
+        assert_eq!(
+            private_remedy(docker, private, dir),
+            Some(
+                "bind its parent directory with `:rshared` (e.g. `/mnt:/mnt:rshared`) so the \
+                 host and other containers see it"
+            )
+        );
+        assert_eq!(private_remedy(docker, bidirectional, dir), None);
+
+        let other = container(None, false, Some(b"container=lxc\0")).unwrap();
+        let remedy = private_remedy(other, private, dir).unwrap();
+        assert!(remedy.contains(":rshared") && remedy.contains("mountPropagation: Bidirectional"));
     }
 
     #[test]

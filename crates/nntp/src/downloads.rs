@@ -25,6 +25,13 @@ struct Lanes {
 #[derive(Debug)]
 pub(crate) struct Permit(Option<Arc<Downloads>>, usize);
 
+impl Permit {
+    /// Slots this permit holds.
+    pub(crate) const fn slots(&self) -> usize {
+        self.1
+    }
+}
+
 impl Drop for Permit {
     fn drop(&mut self) {
         if let Some(owner) = self.0.take() {
@@ -50,6 +57,12 @@ impl Downloads {
     #[must_use]
     pub fn available_permits(&self) -> usize {
         self.lock().free
+    }
+
+    /// Every slot, held or not.
+    #[must_use]
+    pub fn total_permits(&self) -> usize {
+        self.lock().total
     }
 
     /// Whether [`Self::acquire`] would admit this request right now. A snapshot, not a

@@ -2480,7 +2480,7 @@ export interface components {
             name?: string | null;
             /**
              * Format: binary
-             * @description Plain or gzip, with the size limit of a queue upload.
+             * @description Plain, gzip or bzip2, with the size limit of a queue upload.
              */
             nzb: string;
             /**
@@ -3073,6 +3073,7 @@ export interface components {
              */
             newly_unlinked: number;
             outcome: components["schemas"]["RunOutcome"];
+            /** @description Why the run stopped, or why a held run waits for review. */
             reason?: string | null;
             /** Format: int64 */
             removed: number;
@@ -5109,6 +5110,15 @@ export interface operations {
             };
             /** @description Password sign-in is turned off */
             403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Too many failed sign-ins, a sign-in is already running for this client, or the sign-in table is full; `Retry-After` says when to try again */
+            429: {
                 headers: {
                     [name: string]: unknown;
                 };

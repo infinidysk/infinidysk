@@ -72,6 +72,26 @@ fn nzb(articles: &[Article], len: usize, name: &str) -> Vec<u8> {
 
 type Log = Arc<(Mutex<Vec<String>>, AtomicBool)>;
 
+/// A repair patch for the first article of a file.
+fn patch(articles: &[Article], len: usize) -> infinidysk_core::repair::Patch {
+    infinidysk_core::repair::Patch {
+        id: infinidysk_core::PatchId::new(),
+        source: infinidysk_core::repair::Source {
+            set: [1; 16],
+            file: [2; 16],
+            range: infinidysk_core::ByteRange {
+                start: 0,
+                end: ARTICLE as u64,
+            },
+            file_length: len as u64,
+            message_id: Some(articles[0].message_id.clone()),
+            part: Some(1),
+            total: Some(u32::try_from(articles.len()).unwrap()),
+        },
+        sha256: [3; 32],
+    }
+}
+
 #[tokio::test]
 async fn a_check_discards_observations_when_repairs_change_during_provider_reads() {
     use infinidysk_core::{FileMeta, blob};
@@ -119,23 +139,8 @@ async fn a_check_discards_observations_when_repairs_change_during_provider_reads
                 .await
                 .unwrap()
                 .unwrap();
-            let patch = infinidysk_core::repair::Patch {
-                id: infinidysk_core::PatchId::new(),
-                source: infinidysk_core::repair::Source {
-                    set: [1; 16],
-                    file: [2; 16],
-                    range: infinidysk_core::ByteRange {
-                        start: 0,
-                        end: ARTICLE as u64,
-                    },
-                    file_length: len as u64,
-                    message_id: Some(articles[0].message_id.clone()),
-                    part: Some(1),
-                    total: Some(u32::try_from(articles.len()).unwrap()),
-                },
-                sha256: [3; 32],
-            };
             // Only the SQL publication boundary is exercised; this client never reads the patch.
+            let patch = patch(&articles, len);
             assert!(db.publish_patches((), &source, &[patch]).await.unwrap());
         }
         drop(paused);
@@ -1241,68 +1246,82 @@ async fn a_co_owner_that_cannot_repair_does_not_stop_one_that_can() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_resumes_the_arr_search_it_stopped_waiting_for() {
-    resumed_repair(true).await;
+    resumed_repair(true, false, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_resumed_repair_without_a_grab_deletes_and_searches() {
-    resumed_repair(false).await;
+    resumed_repair(false, false, false).await;
 }
 
-async fn resumed_repair(grabbed: bool) {
-    // Phase 0 runs, phase 1 fails, phase 2 ends with no grab or one failed and one pending.
-    async fn slow(
-        State((log, phase, grabbed)): State<(Log, Arc<AtomicU8>, bool)>,
-        req: Request,
-    ) -> Result<Json<Value>, axum::http::StatusCode> {
-        let call = format!("{} {}", req.method(), req.uri());
-        if call == "POST /api/v3/command" {
-            let body = axum::body::to_bytes(req.into_body(), 1 << 16)
-                .await
-                .unwrap();
-            let command: Value = serde_json::from_slice(&body).unwrap();
-            log.0.lock().unwrap().push(format!("{call} {command}"));
-            return Ok(Json(json!({})));
-        }
-        let phase = phase.load(Ordering::Relaxed);
-        let answer = match call.as_str() {
-            "GET /api/v3/command" if phase == 1 => {
-                log.0.lock().unwrap().push(format!("{call} 503"));
-                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
-            }
-            "GET /api/v3/command" => {
-                let status = if phase == 0 { "started" } else { "completed" };
-                json!([{ "id": 1, "name": "SeasonSearch", "status": status,
-                         "body": { "seriesId": 9, "seasonNumber": 1 } }])
-            }
-            "GET /api/v3/episode/5" => {
-                json!({ "episodeFileId": 7, "seriesId": 9, "seasonNumber": 1 })
-            }
-            c if c.contains("eventType=3") => {
-                let records = [5, 6].map(|episode| json!({
-                    "id": 20 + episode, "episodeId": episode,
-                    "data": { "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm" },
-                }));
-                json!({ "records": records })
-            }
-            c if c.ends_with("&episodeId=5") && phase == 2 && grabbed => {
-                json!({ "records": [{ "id": 31, "downloadId": "failed", "data": {} }] })
-            }
-            c if c.ends_with("&episodeId=6") && phase == 2 && grabbed => {
-                json!({ "records": [{ "id": 30, "downloadId": "pending", "data": {} }] })
-            }
-            "GET /api/v3/history?downloadId=failed&eventType=4&pageSize=1" => {
-                json!({ "records": [{ "id": 32, "downloadId": "failed", "data": {} }] })
-            }
-            "GET /api/v3/history?downloadId=pending&eventType=4&pageSize=1" => {
-                json!({ "records": [] })
-            }
-            _ => return Ok(sonarr(State(log), req).await),
-        };
-        log.0.lock().unwrap().push(call);
-        Ok(Json(answer))
-    }
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_does_not_blocklist_a_repair_again() {
+    resumed_repair(true, true, false).await;
+}
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_restart_during_the_wait_does_not_blocklist_again() {
+    resumed_repair(true, true, true).await;
+}
+
+/// A Sonarr whose search for the season runs on: phase 0 runs, phase 1 fails, phase 2 ends
+/// with no grab or one failed and one pending.
+async fn slow(
+    State((log, phase, grabbed)): State<(Log, Arc<AtomicU8>, bool)>,
+    req: Request,
+) -> Result<Json<Value>, axum::http::StatusCode> {
+    let call = format!("{} {}", req.method(), req.uri());
+    if call == "POST /api/v3/command" {
+        let body = axum::body::to_bytes(req.into_body(), 1 << 16)
+            .await
+            .unwrap();
+        let command: Value = serde_json::from_slice(&body).unwrap();
+        log.0.lock().unwrap().push(format!("{call} {command}"));
+        return Ok(Json(json!({})));
+    }
+    let phase = phase.load(Ordering::Relaxed);
+    let answer = match call.as_str() {
+        "GET /api/v3/command" if phase == 1 => {
+            log.0.lock().unwrap().push(format!("{call} 503"));
+            return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+        }
+        "GET /api/v3/command" => {
+            let status = if phase == 0 { "started" } else { "completed" };
+            json!([{ "id": 1, "name": "SeasonSearch", "status": status,
+                     "body": { "seriesId": 9, "seasonNumber": 1 } }])
+        }
+        "GET /api/v3/episode/5" => {
+            json!({ "episodeFileId": 7, "seriesId": 9, "seasonNumber": 1 })
+        }
+        c if c.contains("eventType=3") => {
+            let records = [5, 6].map(|episode| json!({
+                "id": 20 + episode, "episodeId": episode,
+                "data": { "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm" },
+            }));
+            json!({ "records": records })
+        }
+        c if c.ends_with("&episodeId=5") && phase == 2 && grabbed => {
+            json!({ "records": [{ "id": 31, "downloadId": "failed", "data": {} }] })
+        }
+        c if c.ends_with("&episodeId=6") && phase == 2 && grabbed => {
+            json!({ "records": [{ "id": 30, "downloadId": "pending", "data": {} }] })
+        }
+        "GET /api/v3/history?downloadId=failed&eventType=4&pageSize=1" => {
+            json!({ "records": [{ "id": 32, "downloadId": "failed", "data": {} }] })
+        }
+        "GET /api/v3/history?downloadId=pending&eventType=4&pageSize=1" => {
+            json!({ "records": [] })
+        }
+        _ => return Ok(sonarr(State(log), req).await),
+    };
+    log.0.lock().unwrap().push(call);
+    Ok(Json(answer))
+}
+
+/// With `restart`, every step runs on a fresh [`Health`] over the same database. With
+/// `crash`, a first step is stopped while it waits for the Arr's search, as a restart
+/// would stop it.
+async fn resumed_repair(grabbed: bool, restart: bool, crash: bool) {
     let (articles, len) = mkv("r");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, job) = import(&server, &articles, len).await;
@@ -1333,9 +1352,13 @@ async fn resumed_repair(grabbed: bool) {
         api_key: "k".to_owned(),
     }]);
     let (_settings_tx, settings) = watch::channel(Settings::default());
-    let health = Health::new(db.clone(), client(&server), arr, settings)
-        .unwrap()
-        .with_arr_wait(Duration::from_secs(1));
+    let start_with = |wait| {
+        Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_arr_wait(wait)
+    };
+    let start = || start_with(Duration::from_secs(1));
+    let mut health = start();
 
     // The running search spends an attempt; the unavailable command list does not.
     let count = |f: fn(&str) -> bool| log.0.lock().unwrap().iter().filter(|c| f(c)).count();
@@ -1343,7 +1366,31 @@ async fn resumed_repair(grabbed: bool) {
     let poll = |c: &str| c == "GET /api/v3/command";
     let failed = |c: &str| c.ends_with(" 503");
     assert!(health.request_repair(item.id).await.unwrap());
-    for next in 1..=2 {
+    if crash {
+        let waiting = start_with(Duration::from_secs(60));
+        let step = tokio::spawn(async move { waiting.step().await });
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while count(blocklist) == 0 || count(poll) == 0 {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("the step blocklisted and waits for the Arr's search");
+        step.abort();
+        assert!(step.await.unwrap_err().is_cancelled());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert!(
+            status.blocklisted.is_some(),
+            "the blocklist is stored before the wait"
+        );
+        // Straight to the Arr's grab: more steps would hit the shared search limit.
+        phase.store(2, Ordering::Relaxed);
+    }
+    let phases = if crash { 0 } else { 2 };
+    for next in 1..=phases {
+        if restart {
+            health = start();
+        }
         assert!(health.step().await.unwrap());
         let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
         assert_eq!(
@@ -1365,10 +1412,17 @@ async fn resumed_repair(grabbed: bool) {
     }
 
     let polled = count(poll);
+    if restart {
+        health = start();
+    }
     assert!(health.step().await.unwrap());
     assert_eq!(count(poll), polled + 1);
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Hidden);
+    assert_eq!(
+        status.blocklisted, None,
+        "the replacement request ends the wait"
+    );
     let calls = log.0.lock().unwrap().clone();
     assert_eq!(count(blocklist), 1, "{calls:?}");
     assert_eq!(
@@ -1388,6 +1442,157 @@ async fn resumed_repair(grabbed: bool) {
             "{calls:?}"
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_before_a_failed_owner_lookup_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Lookup).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_before_a_denied_search_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Limit).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reset_before_a_failed_arr_wait_does_not_restore_the_blocklist_marker() {
+    reset_during_the_owner_lookup(End::Wait).await;
+}
+
+/// How the step that was reset ends: its owner lookup fails, the search limit is reached,
+/// or the Arr is unavailable while the step waits for its search.
+#[derive(Clone, Copy, PartialEq)]
+enum End {
+    Lookup,
+    Limit,
+    Wait,
+}
+
+/// An eviction while the repair looks up its owner clears the marker. The repair read its
+/// status before that, and its last write must not bring the marker back.
+async fn reset_during_the_owner_lookup(end: End) {
+    /// Once `armed`, the next call reports that it `arrived` and waits for `release`; it
+    /// then fails with `fail`.
+    #[derive(Default)]
+    struct Gate {
+        armed: AtomicBool,
+        arrived: Notify,
+        release: Notify,
+        fail: AtomicBool,
+    }
+
+    /// [`slow`] behind the gate.
+    async fn held(
+        State((log, phase, gate)): State<(Log, Arc<AtomicU8>, Arc<Gate>)>,
+        req: Request,
+    ) -> Result<Json<Value>, axum::http::StatusCode> {
+        if gate.armed.swap(false, Ordering::Relaxed) {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+            if gate.fail.load(Ordering::Relaxed) {
+                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        slow(State((log, phase, true)), req).await
+    }
+
+    let (articles, len) = mkv("reset");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let log: Log = Arc::default();
+    let phase: Arc<AtomicU8> = Arc::default();
+    let gate: Arc<Gate> = Arc::default();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let app = axum::Router::new().fallback(held).with_state((
+        Arc::clone(&log),
+        Arc::clone(&phase),
+        Arc::clone(&gate),
+    ));
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let (_arr_tx, arr) = watch::channel(vec![Arr {
+        id: uuid::Uuid::nil(),
+        name: "sonarr".to_owned(),
+        profile: Profile::Sonarr,
+        url,
+        api_key: "k".to_owned(),
+    }]);
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+    let count = |f: fn(&str) -> bool| log.0.lock().unwrap().iter().filter(|c| f(c)).count();
+    let blocklist = |c: &str| c.starts_with("POST /api/v3/history/failed/");
+    let failed = |c: &str| c.ends_with(" 503");
+
+    // The first step blocklists, stores the marker and stops waiting for the running search.
+    assert!(health.request_repair(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    assert!(status.blocklisted.is_some(), "the blocklist is stored");
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    if end == End::Limit {
+        let now = infinidysk_db::now_ms();
+        while db
+            .reserve_searches(uuid::Uuid::nil(), "episode", &[5], now)
+            .await
+            .unwrap()
+        {}
+    }
+
+    // The next step has read that status when its owner lookup makes the first Arr call.
+    phase.store(1, Ordering::Relaxed);
+    gate.fail.store(end == End::Lookup, Ordering::Relaxed);
+    gate.armed.store(true, Ordering::Relaxed);
+    let step = tokio::spawn(async move { health.step().await });
+    tokio::time::timeout(Duration::from_secs(15), gate.arrived.notified())
+        .await
+        .expect("the step looks up its owner");
+    let source = db
+        .repair_source(infinidysk_db::repair::Owner::Item(item.id))
+        .await
+        .unwrap()
+        .unwrap();
+    let patch = patch(&articles, len);
+    assert!(
+        db.publish_patches((), &source, std::slice::from_ref(&patch))
+            .await
+            .unwrap()
+    );
+    assert_eq!(db.evict_patch(patch.id).await.unwrap().len(), 1);
+    let (_, reset) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (reset.blocklisted, reset.next_check),
+        (None, Some(0)),
+        "the eviction clears the marker"
+    );
+
+    gate.release.notify_one();
+    assert!(step.await.unwrap().unwrap());
+    let calls = log.0.lock().unwrap().clone();
+    let waited = usize::from(end == End::Wait);
+    assert_eq!((count(blocklist), count(failed)), (1, waited), "{calls:?}");
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert!(
+        status.next_check.is_some_and(|due| due > 0),
+        "the step ended with a write of the status it read"
+    );
+    assert_eq!(
+        status.blocklisted, None,
+        "a write after the reset does not bring the marker back"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
