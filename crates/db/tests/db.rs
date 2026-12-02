@@ -2135,6 +2135,8 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         "playback.mkv",
         "later.mkv",
         "postponed.mkv",
+        "confirm.mkv",
+        "later-confirm.mkv",
     ];
     let mut files = Vec::new();
     let mut blobs = Vec::new();
@@ -2153,6 +2155,8 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         (4, HealthState::Suspect, 1, Recheck::Playback),
         (5, HealthState::Hidden, 1_000, Recheck::None),
         (6, HealthState::Unchecked, 2_000, Recheck::None),
+        (7, HealthState::Suspect, 10, Recheck::None),
+        (8, HealthState::Suspect, 11, Recheck::None),
     ] {
         let status = HealthStatus {
             state,
@@ -2175,6 +2179,9 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
     let due = ids(db.due_health_work(10, true, 10).await.expect("due"));
     let schedule = ids(db.health_schedule(10, true, 10).await.expect("schedule"));
 
-    assert_eq!(due, [4, 1, 2, 0, 3].map(|index| files[index].id));
-    assert_eq!(schedule, [4, 1, 2, 0, 3, 5, 6].map(|index| files[index].id));
+    assert_eq!(due, [4, 1, 2, 7, 0, 3].map(|index| files[index].id));
+    assert_eq!(
+        schedule,
+        [4, 1, 2, 7, 0, 3, 8, 5, 6].map(|index| files[index].id)
+    );
 }
