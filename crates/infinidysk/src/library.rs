@@ -974,7 +974,8 @@ impl Library {
         let mut job = self.lock();
         match result {
             Ok(left) => {
-                if run.is_some() {
+                // A pass `start` or `cancel` cancelled leaves their state alone.
+                if run.is_some() && !cancel.is_cancelled() {
                     job.state = ConversionState::Idle;
                     job.reason = None;
                 }

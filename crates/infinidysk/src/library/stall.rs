@@ -446,3 +446,37 @@ async fn a_sweep_that_cannot_look_at_a_folder_is_not_clean() {
     drop(hung);
     f.library.gates.settled(&f.tv).await;
 }
+
+/// A cancel that lands after the pass last looked at its token leaves the run cancelled:
+/// the pass that finishes does not show it as idle.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_late_in_its_pass_stays_cancelled() {
+    let f = Fixture::with_stall(LIMIT * 3).await;
+    let hung = Hung::new(&f.tv);
+    f.library
+        .start(Run {
+            cancelled: false,
+            excluded: Vec::new(),
+        })
+        .await;
+    let cancel = {
+        let mut job = f.library.lock();
+        job.cancel = tokio_util::sync::CancellationToken::new();
+        job.cancel.clone()
+    };
+    let pass = tokio::spawn({
+        let library = Arc::clone(&f.library);
+        async move { library.convert(&cancel).await }
+    });
+    tokio::time::timeout(LIMIT, hung.entered())
+        .await
+        .expect("the conversion never walked the library folder");
+    assert!(f.library.cancel().await);
+    // The walk answers again, so the pass finishes instead of waiting on the folder.
+    drop(hung);
+    tokio::time::timeout(LIMIT, pass)
+        .await
+        .expect("the pass did not finish")
+        .unwrap();
+    assert_eq!(f.job().0, ConversionState::Cancelled);
+}
