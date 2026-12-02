@@ -415,6 +415,43 @@ async fn a_hung_library_folder_does_not_hold_up_the_others() {
     assert!(f.library.stored::<Run>(super::RUN_KEY).await.is_none());
 }
 
+/// Arrs imported into two library folders and one hangs: the imports of the folder that
+/// answers are converted and leave the retry list, so a later pass does not look at them
+/// again. Only the imports of the hung folder wait, and convert once it answers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_the_imports_of_a_hung_library_folder_are_retried() {
+    let f = Fixture::new().await;
+    let (answers, hangs) = (f.movies.join("a.mkv"), f.tv.join("b.mkv"));
+    f.link(&answers);
+    f.link(&hangs);
+    let imported = || {
+        f.library
+            .parts
+            .discovery
+            .imported
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    };
+    *f.library.parts.discovery.imported.lock().unwrap() =
+        vec![answers.display().to_string(), hangs.display().to_string()];
+    let hung = Hung::new(&f.tv);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    assert_eq!(f.library.convert(&cancel).await, Next::Later);
+    assert_eq!(f.job().2, 1, "the folder that answers was converted");
+    assert_eq!(
+        imported(),
+        [hangs.display().to_string()],
+        "only the import of the hung folder waits"
+    );
+
+    drop(hung);
+    f.library.gates.settled(&f.tv).await;
+    assert_eq!(f.library.convert(&cancel).await, Next::Again);
+    assert_eq!(f.job().2, 2, "the folder that hung was converted");
+    assert_eq!(imported(), Vec::<String>::new());
+}
+
 /// A pointer's new form is written after the converter gave up on its folder: the journal
 /// keeps the move, and the next run finds the written target and finishes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

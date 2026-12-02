@@ -957,7 +957,7 @@ impl Library {
     async fn convert(&self, cancel: &CancellationToken) -> Next {
         let run: Option<Run> = self.stored(RUN_KEY).await;
         let run = run.filter(|r| !r.cancelled);
-        let imported: Vec<String> = std::mem::take(
+        let mut imported: Vec<String> = std::mem::take(
             &mut *self
                 .parts
                 .discovery
@@ -990,7 +990,7 @@ impl Library {
             }
         }
         let result = self
-            .convert_once(&settings, run.as_ref(), &imported, cancel)
+            .convert_once(&settings, run.as_ref(), &mut imported, cancel)
             .await;
         let mut job = self.lock();
         match result {
@@ -1015,7 +1015,8 @@ impl Library {
                     job.reason = Some(reason);
                 }
                 drop(job);
-                // Left for the next look; the walk would find them anyway.
+                // What a folder that waits did not finish is left for the next look; the
+                // walk would find it anyway.
                 self.parts
                     .discovery
                     .imported
@@ -1027,11 +1028,13 @@ impl Library {
         }
     }
 
+    /// One pass. Takes from `imported` the Arr-side paths it is done with: what is left
+    /// still needs converting, which is all of them when the pass stops before it looks.
     async fn convert_once(
         &self,
         settings: &Settings,
         run: Option<&Run>,
-        imported: &[String],
+        imported: &mut Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<bool, Stop> {
         let target = Target::of(settings);
@@ -1132,7 +1135,7 @@ impl Library {
         let stragglers = self
             .stragglers(settings, imported, &known, &mut waiting)
             .await;
-        let files: usize = stragglers.iter().map(Vec::len).sum();
+        let files: usize = stragglers.iter().map(|(_, found)| found.len()).sum();
         if files > 0 {
             info!(
                 files,
@@ -1140,12 +1143,21 @@ impl Library {
             );
         }
         // One folder at a time, as the walk does: a folder that stalls waits, the next goes on.
-        for found in stragglers {
+        let mut stragglers = stragglers.into_iter();
+        while let Some((paths, found)) = stragglers.next() {
             let converted = self
                 .convert_found(settings, &target, found, false, &mut arr_files, cancel)
                 .await
                 .map(|k| kept.add(k));
-            defer(converted, &mut waiting)?;
+            if converted.is_err() {
+                // The folder stopped partway, so its paths stay for the next look.
+                imported.extend(paths);
+            }
+            if let Err(stop) = defer(converted, &mut waiting) {
+                // So do those of the folders the pass did not get to.
+                imported.extend(stragglers.flat_map(|(paths, _)| paths));
+                return Err(stop);
+            }
         }
         // What did convert is rescanned while another folder waits; rows that an earlier
         // rescan did not pick up are retried only once the run can finish.
@@ -1225,27 +1237,27 @@ impl Library {
     }
 
     /// Library pointers at the local paths of `imported` (Arr-side) not in the form, one
-    /// list per folder. A folder that does not answer is noted in `waiting`.
+    /// list per folder, with the Arr-side paths of that folder. A folder that does not
+    /// answer is noted in `waiting`, and only its paths are left in `imported`.
     async fn stragglers(
         &self,
         settings: &Settings,
-        imported: &[String],
+        imported: &mut Vec<String>,
         known: &Known,
         waiting: &mut Option<String>,
-    ) -> Vec<Vec<Found>> {
+    ) -> Vec<(Vec<String>, Vec<Found>)> {
         let folders = folders(settings);
-        let mut by_folder: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
-        for path in imported
-            .iter()
-            .filter_map(|p| local(&settings.imports.library_dirs, p))
-        {
-            by_folder
-                .entry(folder_of(&folders, &path))
-                .or_default()
-                .push(path);
+        let mut by_folder: BTreeMap<PathBuf, (Vec<String>, Vec<PathBuf>)> = BTreeMap::new();
+        for arr_path in std::mem::take(imported) {
+            let Some(path) = local(&settings.imports.library_dirs, &arr_path) else {
+                continue;
+            };
+            let (arr_paths, paths) = by_folder.entry(folder_of(&folders, &path)).or_default();
+            arr_paths.push(arr_path);
+            paths.push(path);
         }
         let mut found = Vec::new();
-        for (folder, paths) in by_folder {
+        for (folder, (arr_paths, paths)) in by_folder {
             let known = known.clone();
             let classified = self
                 .gates
@@ -1262,9 +1274,10 @@ impl Library {
                 .await;
             match classified {
                 Ok(classified) if classified.is_empty() => {}
-                Ok(classified) => found.push(classified),
+                Ok(classified) => found.push((arr_paths, classified)),
                 Err(Gated::Stalled(reason)) => {
                     waiting.get_or_insert(reason);
+                    imported.extend(arr_paths);
                 }
                 Err(Gated::Failed(_)) => {}
             }
