@@ -162,11 +162,12 @@ pub async fn queue(http: &reqwest::Client, arr: &Arr) -> Result<Queue, Error> {
         }
     }
     // The pages read are the final evidence: a short page is the end, whatever the total.
-    // After a full last page, only that page's total can say the read reached the end; an
-    // earlier page's total is stale if the queue grew since.
+    // After a full last page, only that page's total can say whether the read reached the
+    // end, and how long the queue is; an earlier page's total is stale if the queue changed
+    // since.
     let completeness = match total {
         _ if end => Completeness::Complete,
-        Some(total) if total > read => Completeness::Incomplete { total, read },
+        Some(total) if fresh && total > read => Completeness::Incomplete { total, read },
         Some(_) if fresh => Completeness::Complete,
         _ => Completeness::PossiblyIncomplete { read },
     };
