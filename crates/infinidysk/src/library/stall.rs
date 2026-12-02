@@ -103,20 +103,45 @@ pub(super) fn stall_point(path: &Path) {
     drop(released);
 }
 
-/// Paths whose write fails after it landed, as when the folder's sync fails.
-static FAILS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+/// How a write in [`FAILS`] fails.
+#[derive(Clone, Copy)]
+enum Fail {
+    /// After it landed, as when the folder's sync fails.
+    Landed,
+    /// Before anything was put in place, while another writer leaves an unreadable file
+    /// there.
+    Before,
+}
 
-/// The seam: a write to a path in [`FAILS`] fails after it landed.
-pub(super) fn fail_point(path: &Path) -> std::io::Result<()> {
-    if FAILS
+static FAILS: Mutex<Vec<(PathBuf, Fail)>> = Mutex::new(Vec::new());
+
+/// The seam: runs `put` unless a write to `path` is in [`FAILS`], and fails it as listed.
+pub(super) fn fail_point(
+    path: &Path,
+    put: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let fail = FAILS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .iter()
-        .any(|p| p == path)
-    {
-        return Err(std::io::Error::other("the folder could not be synced"));
+        .find(|(p, _)| p == path)
+        .map(|(_, fail)| *fail);
+    match fail {
+        None => put(),
+        Some(Fail::Landed) => {
+            put()?;
+            Err(crate::confined::unsynced(std::io::Error::other(
+                "the folder could not be synced",
+            )))
+        }
+        Some(Fail::Before) => {
+            std::fs::write(path, "")?;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o000))?;
+            Err(std::io::Error::other("the write failed"))
+        }
     }
-    Ok(())
 }
 
 const NZB: &str = r#"<?xml version="1.0"?><nzb><file poster="p" date="0" subject="a.mkv"><groups><group>a.b</group></groups><segments><segment bytes="100" number="1">a@b</segment></segments></file></nzb>"#;
@@ -641,6 +666,69 @@ async fn a_resumed_row_keeps_a_target_it_did_not_write_beside_a_replaced_source(
     assert_eq!(f.db.conversions().await.unwrap().len(), 0);
 }
 
+/// A write that fails before it put anything in place does not make the target ours,
+/// even when the target cannot be read afterwards: the pointer an Arr puts there later
+/// stays when the source is replaced.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_write_that_fails_before_it_landed_does_not_own_the_target() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let written = "http://x/view/a.mkv?downloadKey=k";
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: written.to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    FAILS.lock().unwrap().push((target.clone(), Fail::Before));
+    let stepped = f
+        .library
+        .steps(c, Vec::new(), false, &folders(&settings))
+        .await;
+    FAILS.lock().unwrap().retain(|(p, _)| *p != target);
+    assert!(matches!(stepped, Err(Fault::File(_))), "the write failed");
+    let unreadable = std::fs::read(&target).is_err();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
+    if !unreadable {
+        // Root reads it anyway; there is nothing to check.
+        return;
+    }
+
+    // An Arr puts the pointer there and replaces the source.
+    std::fs::write(&target, written).unwrap();
+    std::fs::remove_file(&source).unwrap();
+    f.link(&source);
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)));
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        written,
+        "the target stays"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
 /// A write that fails after its target landed (the folder's sync failed) keeps its row
 /// at the intent, so the next run finds the target and finishes the move.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -667,12 +755,12 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
     };
     f.db.put_conversion(&c).await.unwrap();
     let settings = f.library.settings().await;
-    FAILS.lock().unwrap().push(target.clone());
+    FAILS.lock().unwrap().push((target.clone(), Fail::Landed));
     let stepped = f
         .library
         .steps(c, Vec::new(), false, &folders(&settings))
         .await;
-    FAILS.lock().unwrap().retain(|p| *p != target);
+    FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(stepped, Err(Fault::File(_))));
     assert!(target.exists(), "the write landed");
     let rows = f.db.conversions().await.unwrap();

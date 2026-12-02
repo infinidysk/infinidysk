@@ -1572,23 +1572,22 @@ impl Library {
                                 return Ok(Write::Done);
                             }
                         }
-                        let put = put(&root, &t, &to, owner);
                         #[cfg(test)]
-                        let put = put.and_then(|()| stall::fail_point(&t));
+                        let put = stall::fail_point(&t, || put(&root, &t, &to, owner));
+                        #[cfg(not(test))]
+                        let put = put(&root, &t, &to, owner);
                         match put {
                             Ok(()) => {}
-                            // The rename may have published the target before a later
-                            // step failed (the folder's sync).
-                            Err(error) => match holds(&root, &t, &to) {
-                                Ok(Some(false) | None) => return Err(error),
-                                Ok(Some(true)) | Err(_) => {
-                                    wrote
-                                        .lock()
-                                        .unwrap_or_else(PoisonError::into_inner)
-                                        .insert(t);
-                                    return Ok(Write::Published(error.to_string()));
-                                }
-                            },
+                            // The target is in place; only its folder's sync failed.
+                            Err(error) if crate::confined::landed(&error) => {
+                                wrote
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(t);
+                                return Ok(Write::Published(error.to_string()));
+                            }
+                            // Nothing was put in place, so the target is not ours.
+                            Err(error) => return Err(error),
                         }
                         wrote
                             .lock()
@@ -2830,7 +2829,7 @@ enum Write {
     SourceChanged,
     /// The source is not there.
     SourceGone,
-    /// Writing failed after the target may have appeared.
+    /// The target is in place, but writing it failed after that (its folder's sync).
     Published(String),
     /// The target holds something that is not ours.
     Taken(String),
