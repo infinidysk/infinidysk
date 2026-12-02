@@ -262,13 +262,13 @@ async fn removes_only_files_no_library_link_points_to() {
         (report["removed"].as_u64(), report["deferred"].as_u64()),
         (Some(0), Some(2))
     );
-    let due = report["at_ms"].as_i64().unwrap() + 20 * HOUR_MS;
-    assert!(
-        listed()
-            .await
-            .iter()
-            .all(|(_, ms)| ms.as_i64() == Some(due))
-    );
+    // The wait starts when the run's library walk ended, not when the run started.
+    let earliest = report["at_ms"].as_i64().unwrap() + 20 * HOUR_MS;
+    let latest = report["finished_ms"].as_i64().unwrap() + 20 * HOUR_MS;
+    assert!(listed().await.iter().all(|(_, ms)| {
+        ms.as_i64()
+            .is_some_and(|ms| (earliest..=latest).contains(&ms))
+    }));
     // Running again at once still waits.
     let report = run(addr, &format!("{JOB}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "finished", "{report}");
