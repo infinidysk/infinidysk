@@ -323,7 +323,7 @@ async fn unmount_stale(dir: &Path) -> bool {
 /// Applies readahead through sysfs. Best effort: a container's read-only `/sys` keeps
 /// the kernel's readahead. The background limits came with INIT; fusectl only reads them
 /// back. Returns what the kernel ended up with and warns when the background limits are
-/// below the configured ones.
+/// not the ones INIT asked for.
 async fn tune(config: &Config) -> Kernel {
     let dev = match tokio::fs::metadata(&config.mount_dir).await {
         Ok(meta) => meta.dev(),
@@ -376,7 +376,7 @@ async fn tune(config: &Config) -> Kernel {
     );
     if let (Some(background), Some(congestion)) =
         (kernel.max_background, kernel.congestion_threshold)
-        && (background < u32::from(requested.0) || congestion < u32::from(requested.1))
+        && (background != u32::from(requested.0) || congestion != u32::from(requested.1))
     {
         let caps = (
             read_number::<u32>(Path::new("/sys/module/fuse/parameters/max_user_bgreq")).await,
@@ -389,7 +389,7 @@ async fn tune(config: &Config) -> Kernel {
              `fuse.max_user_congthresh` module parameters; raise those on the host \
              (/sys/module/fuse/parameters), or in rootful Docker use `cap_add: [SYS_ADMIN]`"
         } else {
-            "the kernel kept lower limits"
+            "the kernel kept other limits"
         };
         warn!(
             requested_max_background = requested.0,
@@ -397,16 +397,19 @@ async fn tune(config: &Config) -> Kernel {
             max_background = background,
             congestion_threshold = congestion,
             reason,
-            "FUSE background limits are below the configured ones, which can slow playback"
+            "FUSE background limits are not the configured ones, which can slow playback"
         );
     }
     kernel
 }
 
-/// The kernel starts throttling background requests at three quarters of the limit.
+/// The kernel starts throttling background requests at three quarters of the limit, and
+/// at least at 1: Linux ignores a threshold of 0 in INIT and keeps its default of 9, above
+/// a limit of 1.
 fn congestion_threshold(max_background: u16) -> u16 {
     u16::try_from(u32::from(max_background) * 3 / 4)
         .expect("three quarters of a u16 is at most u16::MAX")
+        .max(1)
 }
 
 fn known<T: std::fmt::Display>(value: Option<T>) -> String {
@@ -1679,6 +1682,14 @@ mod tests {
         assert_eq!(reply.max_write.get(), 128 * 1024);
         assert_eq!(reply.max_background, Some(64));
         assert_eq!(reply.congestion_threshold, Some(48));
+        fs.max_background = 1;
+        let reply = fs.init(Request::default()).await.unwrap();
+        assert_eq!(reply.max_background, Some(1));
+        assert_eq!(
+            reply.congestion_threshold,
+            Some(1),
+            "Linux ignores 0 and keeps 9"
+        );
 
         let (retained, forgotten) = {
             let mut table = lock(&fs.inodes);
