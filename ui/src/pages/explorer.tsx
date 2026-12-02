@@ -442,6 +442,7 @@ function RemoveDialog({
 }) {
   const [forget, setForget] = useState(false);
   const [scope, setScope] = useState<"file" | "folder">("file");
+  const [typed, setTyped] = useState("");
   const item = useQuery({ queryKey: ["removal", id], queryFn: () => removalPreview(id), enabled: open });
   const folderId = item.data?.folder ?? undefined;
   const folder = useQuery({
@@ -479,9 +480,12 @@ function RemoveDialog({
     remove.reset();
     setScope("file");
     setForget(false);
+    setTyped("");
   }
   const p = preview.data;
-  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching;
+  // Removing a whole folder with several files is a bulk delete, so it asks for the file count to be typed first.
+  const bulk = whole && !!p && p.files > 1;
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typed.trim() === String(p.files));
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
       <DialogContent>
@@ -497,6 +501,7 @@ function RemoveDialog({
               onValueChange={(v) => {
                 if (!v || pendingSession.current === session.current) return;
                 setScope(v as "file" | "folder");
+                setTyped("");
                 remove.reset();
               }}
             >
@@ -539,6 +544,14 @@ function RemoveDialog({
               <div className="flex items-center gap-2">
                 <Switch id="forget" checked={forget} onCheckedChange={setForget} />
                 <Label htmlFor="forget">Also remove it from the download history</Label>
+              </div>
+            )}
+            {bulk && (
+              <div className="space-y-1.5">
+                <Label htmlFor="remove-count">
+                  Type <span className="font-mono">{p.files}</span> to confirm
+                </Label>
+                <Input id="remove-count" value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
               </div>
             )}
           </div>
