@@ -1612,4 +1612,93 @@ mod tests {
         assert_eq!(m2ts[4..8], TS_NULL_HEADER);
         assert_eq!(m2ts[196..200], TS_NULL_HEADER);
     }
+
+    /// Bytes the head fetch's decoder has published, read without polling the reader.
+    fn published(reader: &SegmentReader) -> usize {
+        let partial = reader.pending.front().and_then(|f| f.partial.as_ref());
+        partial.and_then(|p| p.body.as_ref()).map_or(0, |b| b.len())
+    }
+
+    #[tokio::test]
+    async fn closing_a_reader_mid_segment_releases_the_memory_of_its_fetch() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 256 * 1024;
+        let corpus = Corpus::generate(1025, 2, SIZE);
+        // Half the first article, a pause for the reader to see only that much, then the
+        // rest of its data lines. Its trailer is held.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_millis(300),
+        )
+        .await
+        .unwrap();
+        let (arrival, _release) = server.hold_trailer(&corpus.articles[0].message_id);
+        // Longer than the test, so a fetch left running keeps its lease.
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                })
+                .collect(),
+        );
+        let budget = Budget::new(4 * SIZE);
+        let mut reader =
+            SegmentReader::new(Arc::new(client), Arc::new(layout), 1).with_budget(budget.clone());
+
+        let mut head = vec![0; 1000];
+        reader.read_exact(&mut head).await.unwrap();
+        assert_eq!(head, corpus.data[..1000]);
+        // Every data line is decoded and published, but the reader never polled for it.
+        arrival.await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while published(&reader) < SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            published(&reader),
+            SIZE,
+            "the decoder published every data line"
+        );
+        drop(reader);
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            budget.available(),
+            4 * SIZE,
+            "the abandoned fetch still holds memory"
+        );
+    }
 }
