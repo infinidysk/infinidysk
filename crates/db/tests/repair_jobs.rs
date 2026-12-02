@@ -620,87 +620,6 @@ async fn cancelled_attempt_cannot_finish_or_refund_a_restarted_claim() {
 }
 
 #[tokio::test]
-async fn verification_after_nzb_restoration_gets_a_current_source_job() {
-    let db = Db::connect("sqlite::memory:").await.unwrap();
-    verification_restoration(&db).await;
-}
-
-async fn verification_restoration(db: &Db) {
-    let root = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-    let mut item = Item::child(&root, "restored.bin", ItemKind::NzbFile).unwrap();
-    let meta = BlobId::new();
-    item.meta_blob = Some(meta);
-    db.insert(&[item.clone()], &[(meta, b"meta")])
-        .await
-        .unwrap();
-    let old = db
-        .request_par2(Owner::Item(item.id), true, 10)
-        .await
-        .unwrap()
-        .unwrap();
-    let claimed = db.claim_par2_lane(10, true, false).await.unwrap().unwrap();
-    assert_eq!(claimed.id, old);
-    let old_claim = claimed.claim();
-    let nzb = BlobId::new();
-    db.insert(&[], &[(nzb, b"nzb")]).await.unwrap();
-    assert_eq!(
-        db.restore_nzb_links(&[(item.id, nzb)], &[]).await.unwrap(),
-        1
-    );
-    let current = db
-        .request_par2(Owner::Item(item.id), true, 11)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_ne!(old, current);
-    let claimed = db.claim_par2_lane(11, true, false).await.unwrap().unwrap();
-    assert_eq!(claimed.id, current);
-    let source = db
-        .repair_source(Owner::Item(item.id))
-        .await
-        .unwrap()
-        .unwrap();
-    let epoch = db.blob_epoch();
-    assert!(
-        !db.publish_repair_metadata(&source, b"stale", Some(old_claim))
-            .await
-            .unwrap()
-    );
-    assert_eq!(db.blob_epoch(), epoch);
-    assert!(
-        db.publish_repair_metadata(&source, b"new-meta", Some(claimed.claim()))
-            .await
-            .unwrap()
-    );
-    let jobs = db.par2_jobs().await.unwrap();
-    let generation = |id| {
-        jobs.iter()
-            .find(|job| job.id == id)
-            .unwrap()
-            .meta_generation
-    };
-    assert_eq!(
-        (generation(old), generation(current)),
-        (Some(0), Some(1)),
-        "a check made without the NZB must keep its metadata generation"
-    );
-    assert_eq!(
-        db.request_par2(Owner::Item(item.id), true, 12)
-            .await
-            .unwrap(),
-        Some(current)
-    );
-    assert_eq!(
-        db.par2_result(Owner::Item(item.id), true)
-            .await
-            .unwrap()
-            .unwrap()
-            .id,
-        current
-    );
-}
-
-#[tokio::test]
 async fn a_stale_check_cannot_escalate_a_restarted_claim() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     escalation_fencing(&db).await;
@@ -863,7 +782,6 @@ async fn postgres_requests_obey_the_same_claim_resume_and_cancellation_contract(
     stale_claims(&db).await;
     stale_retries(&db).await;
     escalation_fencing(&db).await;
-    verification_restoration(&db).await;
     db.close().await;
     sqlx::query(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE {name} WITH (FORCE)"

@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -1112,6 +1112,40 @@ async fn a_stalled_stream_read_fails_over_without_retrying() {
     assert_eq!((stalled.body_commands(), backup.body_commands()), (1, 1));
 }
 
+#[tokio::test]
+async fn total_permits_is_unknown_while_a_replaced_budget_still_holds_slots() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let id = corpus.articles[0].message_id.clone();
+    let (arrived, release) = server.hold_article(&id);
+    let port = server.addr().port();
+    let client = Arc::new(Client::new([provider(port, 0, None, &Downloads::new(4))]));
+    assert_eq!(client.total_permits(), Some(4));
+    let fetch = tokio::spawn({
+        let client = Arc::clone(&client);
+        async move { body(&client, &id).await.map(drop) }
+    });
+    arrived.await.unwrap();
+
+    client.replace([provider(port, 0, None, &Downloads::new(2))]);
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "a slot of the old budget counts against neither total"
+    );
+    release.send(()).unwrap();
+    fetch.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.total_permits() != Some(2) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the new budget counts once the old one drains");
+}
+
 /// A provider whose new handshakes hang once one connection is open, that connection
 /// busy with a BODY held for 600 ms, and a healthy backup one level down.
 async fn hung_connects(
@@ -1268,6 +1302,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         .await
         .unwrap();
     let downloads = Downloads::new(16);
+    let held = Arc::new(AtomicUsize::new(0));
     let plain = provider(server.addr().port(), 0, None, &downloads);
     let client = Arc::new(Client::new([Provider {
         pool: single_connection(server.addr().port(), 8, &downloads).with_weight_large(true),
@@ -1280,6 +1315,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         segment: 0,
         hedge: false,
         size: 2_097_152,
+        held: Some(Arc::clone(&held)),
     };
     let fetch = tokio::spawn({
         let (client, id) = (Arc::clone(&client), large.articles[0].message_id.clone());
@@ -1296,8 +1332,14 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         8,
         "not ceil(size / 1 MB) = 3"
     );
+    assert_eq!(
+        held.load(Ordering::Relaxed),
+        8,
+        "the probe counts the slots it holds"
+    );
     fetch.await.unwrap().unwrap();
     assert_eq!(downloads.available_permits(), 16);
+    assert_eq!(held.load(Ordering::Relaxed), 0);
 }
 
 #[tokio::test]

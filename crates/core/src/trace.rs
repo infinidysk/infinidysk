@@ -4,6 +4,7 @@
 //! and a copy of a fixed-size value; analysis ([`Trace::summary`]) runs only on demand.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -406,6 +407,10 @@ pub struct Probe {
     pub hedge: bool,
     /// Expected decoded bytes, `0` when unknown.
     pub size: u32,
+    /// Counts the download slots this probe's requests hold, from the permit's grant to
+    /// its release, so the owner can tell its own hung requests from a wait for a slot.
+    /// `None` for playback, which has no use for it.
+    pub held: Option<Arc<AtomicUsize>>,
 }
 
 impl Probe {
@@ -952,6 +957,7 @@ mod tests {
             segment: 0,
             hedge: false,
             size: 0,
+            held: None,
         };
         let done = |provider, outcome| Step::Done {
             provider,

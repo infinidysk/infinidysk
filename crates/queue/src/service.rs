@@ -2,7 +2,7 @@
 //! `/content/<category>/<job>`.
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -10,13 +10,14 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 use futures_util::FutureExt;
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob, media, name::fold};
 use infinidysk_db::{
     Change, Db, FirstCheck, Handoff, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
 use infinidysk_nntp::Client;
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
+use tokio_util::sync::CancellationToken;
 
 use crate::import::{
     self, FailureKind, Imported, Inspection, Inspector, Level, Output, Progress, Snapshot, Step,
@@ -128,9 +129,13 @@ pub struct Queue {
     client: Arc<Client>,
     wake: Notify,
     /// Jobs importing right now, in start order.
-    active: Mutex<Vec<(JobId, Arc<Progress>)>>,
-    /// Serializes claiming jobs and publishing results, so two jobs never claim the same
-    /// row or folder, and a claim never sees a row whose result is being written.
+    active: Mutex<Vec<(JobId, Running)>>,
+    /// Ended attempts, by job, whose abandoned requests still hold download slots. Nobody
+    /// waits for their answers.
+    draining: Mutex<Vec<(JobId, Arc<Progress>)>>,
+    /// Serializes claiming jobs, publishing results and removing jobs, so two jobs never
+    /// claim the same row or folder, a claim never sees a row whose result is being written,
+    /// and a removal never falls between a claim's read and its registration.
     serial: tokio::sync::Mutex<()>,
     /// Serializes the duplicate check with the insert, so the same NZB sent twice at once
     /// queues once.
@@ -158,7 +163,7 @@ impl Drop for InspectionSlot<'_> {
 }
 
 impl InspectionSlot<'_> {
-    /// Reports what an import of the NZB `raw` (plain or gzip) submitted as `file_name`
+    /// Reports what an import of the NZB `raw` (plain, gzip or bzip2) submitted as `file_name`
     /// would publish, following an NZB file it holds as an import does. Nothing is stored,
     /// queued or published. `password` wins over one in `file_name` or in the NZB, and like
     /// the one in `file_name` opens only what `raw` posts. An NZB that does not parse is
@@ -239,12 +244,34 @@ enum Outcome {
     Retry(String),
     /// The watchdog cancelled it.
     Stuck,
+    /// The job was removed from the queue; nothing is recorded.
+    Removed,
+}
+
+/// What an importing job shares with the rest of the queue.
+#[derive(Clone, Default)]
+struct Running {
+    progress: Arc<Progress>,
+    /// Cancelled when the job is removed from the queue, which ends its import.
+    removed: CancellationToken,
 }
 
 /// An NZB a job held in place of its release.
 struct Inner {
     xml: Vec<u8>,
     total_bytes: u64,
+}
+
+/// Download slots held by imports in `now` that got no answer since `before`.
+fn held_still(before: &[(Arc<Progress>, u64)], now: &[(Arc<Progress>, u64)]) -> usize {
+    now.iter()
+        .filter(|(p, answered)| {
+            before
+                .iter()
+                .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
+        })
+        .map(|(p, _)| p.held())
+        .sum()
 }
 
 /// Removes a claimed job from [`Queue::active`] when its attempt ends, however it ends.
@@ -255,7 +282,17 @@ struct Claim<'a> {
 
 impl Drop for Claim<'_> {
     fn drop(&mut self) {
-        self.queue.lock_active().retain(|(id, _)| *id != self.id);
+        let mut active = self.queue.lock_active();
+        let ended = active
+            .iter()
+            .position(|(id, _)| *id == self.id)
+            .map(|at| active.remove(at).1.progress);
+        drop(active);
+        // Requests the attempt left behind still hold their download slots.
+        let mut draining = self.queue.lock_draining();
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.extend(ended.filter(|p| p.held() > 0).map(|p| (self.id, p)));
+        drop(draining);
         self.queue.db.notify(Change::Queue);
     }
 }
@@ -267,6 +304,7 @@ impl Queue {
             client,
             wake: Notify::new(),
             active: Mutex::new(Vec::new()),
+            draining: Mutex::new(Vec::new()),
             serial: tokio::sync::Mutex::new(()),
             submit: tokio::sync::Mutex::new(()),
             concurrency: AtomicUsize::new(CONCURRENCY),
@@ -403,16 +441,33 @@ impl Queue {
         self.lock_active().iter().map(|(id, _)| *id).collect()
     }
 
+    /// Removes a queued job; one importing is cancelled at once, dropping its downloads
+    /// and freeing its slot. `false` when no such job is queued.
+    pub async fn remove_job(&self, id: JobId) -> Result<bool, infinidysk_db::Error> {
+        // `serial` keeps the delete out of a claim: a claim that read the row has registered
+        // its token by the time the row goes, and a later claim no longer sees the row.
+        let _serial = self.serial.lock().await;
+        let removed = self.db.remove_job(id).await?;
+        if removed && let Some((_, running)) = self.lock_active().iter().find(|(j, _)| *j == id) {
+            running.removed.cancel();
+        }
+        Ok(removed)
+    }
+
     /// How far each importing job got, in start order.
     pub fn progress(&self) -> Vec<(JobId, Snapshot)> {
         self.lock_active()
             .iter()
-            .map(|(id, p)| (*id, p.snapshot()))
+            .map(|(id, running)| (*id, running.progress.snapshot()))
             .collect()
     }
 
-    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
+    fn lock_active(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Running)>> {
         self.active.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_draining(&self) -> std::sync::MutexGuard<'_, Vec<(JobId, Arc<Progress>)>> {
+        self.draining.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Like [`enqueue_owned`](Self::enqueue_owned), copying `raw`.
@@ -420,8 +475,8 @@ impl Queue {
         self.enqueue_owned(job, raw.to_vec()).await
     }
 
-    /// Validates and stores an NZB (plain or gzip) and queues it; an identical stored NZB
-    /// is reused. The same content already
+    /// Validates and stores an NZB (plain, gzip or bzip2) and queues it; an identical stored
+    /// NZB is reused. The same content already
     /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
     /// error; a release health rejected is recorded as failed and returns that job.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
@@ -567,11 +622,11 @@ impl Queue {
         let mut running = JoinSet::new();
         loop {
             while running.len() < self.concurrency.load(Ordering::Relaxed) {
-                let Some((job, progress)) = self.claim().await else {
+                let Some((job, claimed)) = self.claim().await else {
                     break;
                 };
                 let queue = Arc::clone(self);
-                running.spawn(async move { queue.process(job, progress).await });
+                running.spawn(async move { queue.process(job, claimed).await });
             }
             tokio::select! {
                 Some(_) = running.join_next() => {}
@@ -584,8 +639,8 @@ impl Queue {
     /// Imports the next due job; `false` when none is due.
     pub async fn process_next(&self) -> bool {
         match self.claim().await {
-            Some((job, progress)) => {
-                self.process(job, progress).await;
+            Some((job, running)) => {
+                self.process(job, running).await;
                 true
             }
             None => false,
@@ -593,7 +648,7 @@ impl Queue {
     }
 
     /// The next due job not already importing, marked active; none while paused.
-    async fn claim(&self) -> Option<(QueueEntry, Arc<Progress>)> {
+    async fn claim(&self) -> Option<(QueueEntry, Running)> {
         let _serial = self.serial.lock().await;
         if self.is_paused() {
             return None;
@@ -607,19 +662,25 @@ impl Queue {
             }
         };
         let job = jobs.into_iter().find(|j| !active.contains(&j.id))?;
-        let progress = Arc::new(Progress::default());
-        self.lock_active().push((job.id, Arc::clone(&progress)));
-        Some((job, progress))
+        let running = self.activate(job.id);
+        Some((job, running))
     }
 
-    async fn process(&self, job: QueueEntry, progress: Arc<Progress>) {
+    /// Marks `id` active; the caller holds `serial` since it read the job's row.
+    fn activate(&self, id: JobId) -> Running {
+        let running = Running::default();
+        self.lock_active().push((id, running.clone()));
+        running
+    }
+
+    async fn process(&self, job: QueueEntry, running: Running) {
         let claim = Claim {
             queue: self,
             id: job.id,
         };
         let writing = self.db.write_permit().await;
         let started = Instant::now();
-        let recorded = match AssertUnwindSafe(self.import(&job, started, progress))
+        let recorded = match AssertUnwindSafe(self.import(&job, started, running))
             .catch_unwind()
             .await
         {
@@ -652,9 +713,12 @@ impl Queue {
     }
 
     /// `false` when neither the result nor a retry time could be written.
-    async fn import(&self, job: &QueueEntry, started: Instant, progress: Arc<Progress>) -> bool {
+    async fn import(&self, job: &QueueEntry, started: Instant, running: Running) -> bool {
         self.db.notify(Change::Queue);
-        let outcome = match self.attempt(job, &progress).await {
+        let Running { progress, removed } = running;
+        let outcome = match self.attempt(job, &progress, &removed).await {
+            // Removed after the attempt ended: the row is gone, so nothing may be recorded.
+            _ if removed.is_cancelled() => Outcome::Removed,
             Ok(outcome) => outcome,
             Err(error) => Outcome::Retry(error.to_string()),
         };
@@ -691,6 +755,10 @@ impl Queue {
             } => {
                 self.publish(job, started, &outputs, &checks, released, inner)
                     .await
+            }
+            Outcome::Removed => {
+                tracing::info!(job = %job.id, "job removed while importing; import cancelled");
+                Ok(())
             }
         };
         let result = match result {
@@ -814,7 +882,17 @@ impl Queue {
         Ok(())
     }
 
-    async fn attempt(&self, job: &QueueEntry, progress: &Arc<Progress>) -> Result<Outcome, Error> {
+    /// Ends with [`Outcome::Removed`] as soon as `removed` is cancelled while importing.
+    async fn attempt(
+        &self,
+        job: &QueueEntry,
+        progress: &Arc<Progress>,
+        removed: &CancellationToken,
+    ) -> Result<Outcome, Error> {
+        // Removed right after the claim: nothing is loaded or fetched.
+        if removed.is_cancelled() {
+            return Ok(Outcome::Removed);
+        }
         let repair_owner = infinidysk_db::repair::Owner::Queue(job.id);
         let par2 = self.par2.load(Ordering::Acquire);
         let prior_success = if par2 {
@@ -866,6 +944,10 @@ impl Queue {
             let named = names::password(&job.file_name).filter(|_| inner.is_none());
             let password = named.or_else(|| parsed.meta("password").next());
             let imported = tokio::select! {
+                // A removal wins before the import sends its first request.
+                biased;
+                () = removed.cancelled() => return Ok(Outcome::Removed),
+                () = self.stalled(job.id, progress) => return Ok(Outcome::Stuck),
                 imported = import::import(
                     &self.client,
                     &parsed,
@@ -881,7 +963,6 @@ impl Queue {
                         .map(|source| (source.nzb(), source.generation())),
                     source.is_some(),
                 ) => imported,
-                () = self.stalled(progress) => return Ok(Outcome::Stuck),
             };
             let raw = match imported {
                 Ok(Imported::Files { outputs, checks }) => {
@@ -980,27 +1061,70 @@ impl Queue {
         Ok(Outcome::Failed(NESTED_TOO_DEEP.to_owned()))
     }
 
-    /// Returns once `progress` stood still for the stall timeout. Time with every download
-    /// slot taken (playback or other imports first) does not count; that wait is not a stall.
-    // ponytail: a job whose own stuck requests hold every slot is never caught; with the
-    // per-job cap of 16 that needs a provider budget below 17 connections.
-    async fn stalled(&self, progress: &Progress) {
+    /// Returns once `progress` stood still for the stall timeout. Time with a download slot
+    /// free counts. Time with every slot taken counts only while hung requests hold every
+    /// slot and some of them are job `id`'s own, from this attempt or an earlier one.
+    /// Waiting behind playback, health checks, another job's hung requests or an import
+    /// that still gets answers is not a stall.
+    async fn stalled(&self, id: JobId, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
+        let mut seen = self.answers();
         let mut idle = Duration::ZERO;
         loop {
             tokio::time::sleep(tick).await;
             let now = progress.answered();
+            let before = std::mem::replace(&mut seen, self.answers());
             if now != last {
                 last = now;
                 idle = Duration::ZERO;
-            } else if self.client.free_permits() != Some(0) {
+            } else if self.client.free_permits() != Some(0)
+                || self.held_up(id, progress, &before, &seen)
+            {
                 idle += tick;
                 if idle >= self.stall {
                     return;
                 }
             }
         }
+    }
+
+    /// Whether hung requests hold every download slot while job `id` waits: requests of
+    /// ended attempts, and of imports that got no answer since `before`. It counts only
+    /// while some are the job's own (`progress` holds a slot, or an earlier attempt of the
+    /// job left requests behind), so a job that only waits behind another job's hang never
+    /// counts that hang as its own.
+    fn held_up(
+        &self,
+        id: JobId,
+        progress: &Progress,
+        before: &[(Arc<Progress>, u64)],
+        now: &[(Arc<Progress>, u64)],
+    ) -> bool {
+        let Some(total) = self.client.total_permits() else {
+            return false;
+        };
+        let (abandoned, own) = self.abandoned(id);
+        (progress.held() > 0 || own > 0) && abandoned + held_still(before, now) >= total
+    }
+
+    /// Download slots held by the requests ended attempts left behind: by every job, and
+    /// by job `id`'s earlier attempts.
+    fn abandoned(&self, id: JobId) -> (usize, usize) {
+        let mut draining = self.lock_draining();
+        draining.retain(|(_, p)| p.held() > 0);
+        draining.iter().fold((0, 0), |(all, own), (job, p)| {
+            let held = p.held();
+            (all + held, if *job == id { own + held } else { own })
+        })
+    }
+
+    /// Each importing job's progress with its answers so far.
+    fn answers(&self) -> Vec<(Arc<Progress>, u64)> {
+        self.lock_active()
+            .iter()
+            .map(|(_, running)| (Arc::clone(&running.progress), running.progress.answered()))
+            .collect()
     }
 
     /// Creates the missing `/content/<category>` folders, so apps checking the folders SAB
@@ -1041,16 +1165,6 @@ impl Queue {
     // A WARN span so slow-query warnings name the caller even when logs are filtered to warnings.
     #[tracing::instrument(level = "warn", skip_all)]
     async fn free_dir(&self, parent: &Item, name: &str) -> Result<Option<Item>, Error> {
-        // ponytail: reads every sibling name for each import, so the cost grows with the
-        // category's folder count. Upgrade: store a case-folded name and look up only the
-        // candidates.
-        let taken: HashSet<String> = self
-            .db
-            .child_names(parent.id)
-            .await?
-            .into_iter()
-            .map(|n| n.to_lowercase())
-            .collect();
         let handoff = self.handoff.get();
         for n in 1..=MAX_DUPLICATES {
             let name = if n == 1 {
@@ -1058,7 +1172,7 @@ impl Queue {
             } else {
                 format!("{name} ({n})")
             };
-            if taken.contains(&name.to_lowercase()) {
+            if self.db.has_child_named(parent.id, &name).await? {
                 continue;
             }
             if let Some(handoff) = handoff
@@ -1098,7 +1212,7 @@ fn tree(
         };
         let mut parent = 0;
         for depth in 1..=parents.len() {
-            let key: Vec<String> = parents[..depth].iter().map(|p| p.to_lowercase()).collect();
+            let key: Vec<String> = parents[..depth].iter().map(|p| fold(p)).collect();
             parent = if let Some(&at) = dirs.get(&key) {
                 at
             } else {
@@ -1192,6 +1306,99 @@ fn history(
 
 #[cfg(test)]
 mod tests {
+    use std::fmt::Write as _;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use infinidysk_db::{Db, now_ms};
+    use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    use super::{Queue, Submission};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_removal_between_reading_and_claiming_a_job_fetches_and_records_nothing() {
+        let articles = post("c", "Clip.mkv", &[7; 4000], 1000);
+        let mut xml = String::from("<nzb><file poster=\"p\" date=\"0\" subject=\"Clip.mkv\">");
+        xml.push_str("<groups><group>a.b</group></groups><segments>");
+        for (i, a) in articles.iter().enumerate() {
+            let number = i + 1;
+            let id = &a.message_id;
+            write!(
+                xml,
+                "<segment bytes=\"1100\" number=\"{number}\">{id}</segment>"
+            )
+            .unwrap();
+        }
+        xml.push_str("</segments></file></nzb>");
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 5,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            key: "p0".to_owned(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-queue-{}.sqlite",
+            infinidysk_core::ItemId::new()
+        ));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        let queue = Arc::new(Queue::new(db, Arc::new(client)));
+        let job = Submission {
+            file_name: "job.nzb",
+            category: "tv",
+            priority: 0,
+            post_processing: 0,
+        };
+        let id = queue.enqueue(&job, xml.as_bytes()).await.unwrap();
+
+        // The steps of `claim`, with the removal sent after its read.
+        let serial = queue.serial.lock().await;
+        let job = queue.db.next_jobs(now_ms(), 1).await.unwrap().remove(0);
+        assert_eq!(job.id, id);
+        let removing = tokio::spawn({
+            let queue = Arc::clone(&queue);
+            async move { queue.remove_job(id).await }
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!removing.is_finished(), "the removal waits for the claim");
+        let running = queue.activate(job.id);
+        drop(serial);
+        assert!(removing.await.unwrap().unwrap());
+        assert!(running.removed.is_cancelled());
+
+        queue.process(job, running).await;
+        assert!(queue.active().is_empty(), "the slot is free");
+        assert_eq!(server.body_commands(), 0, "no article fetched");
+        assert_eq!(queue.db.queue().await.unwrap().len(), 0, "not queued");
+        assert_eq!(queue.db.history().await.unwrap().len(), 0, "no history");
+        assert!(
+            queue
+                .db
+                .item_by_path("/content/tv/job")
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[test]
     fn backoff_doubles_to_fifteen_minutes_then_stays() {
         let minutes: Vec<i64> = [0, 1, 2, 3, 4, 5, u32::MAX]
