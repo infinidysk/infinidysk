@@ -139,6 +139,16 @@ async fn queue_sized(
     path: &std::path::Path,
     max_connections: usize,
 ) -> Queue {
+    queue_budgeted(servers, path, max_connections, 32).await.0
+}
+
+/// [`queue_sized`] with `permits` download slots per provider, and its client.
+async fn queue_budgeted(
+    servers: &[&LoopbackServer],
+    path: &std::path::Path,
+    max_connections: usize,
+    permits: usize,
+) -> (Queue, Arc<Client>) {
     let config = PoolConfig {
         max_connections,
         pipeline_depth: 4,
@@ -155,7 +165,7 @@ async fn queue_sized(
         )
         .unwrap();
         Provider {
-            pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+            pool: Pool::new(endpoint, config, Downloads::new(permits)).unwrap(),
             key: format!("p{priority}"),
             name: String::new(),
             priority,
@@ -165,7 +175,8 @@ async fn queue_sized(
     let db = Db::connect(&format!("sqlite:{}", path.display()))
         .await
         .unwrap();
-    Queue::new(db, Arc::new(client))
+    let client = Arc::new(client);
+    (Queue::new(db, Arc::clone(&client)), client)
 }
 
 async fn run(queue: &Queue, db: &Db, xml: &[u8]) -> infinidysk_db::HistoryEntry {
@@ -1536,6 +1547,223 @@ async fn a_stuck_attempt_is_requeued_and_retried() {
     assert!(queue.process_next().await);
     let done = queue.db().history_entry(id).await.unwrap().unwrap();
     assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_whose_hung_requests_hold_every_slot_is_requeued() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let server = LoopbackServer::start(c.clone()).await.unwrap();
+    server.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
+    // One download slot: the job's first hung request holds all of them.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, _) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "caught before the hung reply came: {:?}",
+        started.elapsed()
+    );
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1, "requeued, not failed");
+    assert_eq!(queued[0].stuck_count, 1);
+    assert_eq!(queued[0].id, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_retry_behind_its_previous_attempts_hung_request_is_requeued() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let server = LoopbackServer::start(c.clone()).await.unwrap();
+    server.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
+    // One download slot. The first attempt's hung request keeps it after the attempt ends,
+    // so the retry holds no slot at all.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the retry was caught while the hung request still held the slot: {:?}",
+        started.elapsed()
+    );
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1, "requeued, not failed");
+    assert_eq!(queued[0].stuck_count, 2);
+
+    // Once the hung request ends, the next attempt gets the slot and completes.
+    while client.free_permits() != Some(1) {
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(queue.process_next().await);
+    let done = queue.db().history_entry(id).await.unwrap().unwrap();
+    assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_behind_another_jobs_hung_request_is_not_stuck() {
+    let c = post("c", "Clip One.mkv", &mkv(1000, 1), 1000);
+    let d = post("d", "Clip Two.mkv", &mkv(1000, 2), 1000);
+    let server = LoopbackServer::start([c.clone(), d.clone()].concat())
+        .await
+        .unwrap();
+    server.stall_article(&c[0].message_id, 1, Duration::from_millis(1500));
+    // One download slot. The first job's hung request keeps it after that job ends.
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let submission = |file_name| Submission {
+        file_name,
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let first = queue
+        .enqueue(
+            &submission("one.nzb"),
+            &nzb(&[("Clip One.mkv", &c, 1000, 1000)]),
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    assert_eq!(queue.db().queue().await.unwrap()[0].stuck_count, 1);
+    assert_eq!(
+        client.free_permits(),
+        Some(0),
+        "the hung request holds the slot"
+    );
+    assert!(queue.remove_job(first).await.unwrap());
+    let second = queue
+        .enqueue(
+            &submission("two.nzb"),
+            &nzb(&[("Clip Two.mkv", &d, 1000, 1000)]),
+        )
+        .await
+        .unwrap();
+
+    // The second job waits for the slot; the first job's hang is not its stall.
+    assert!(queue.process_next().await);
+    let done = queue.db().history_entry(second).await.unwrap();
+    let done = done.expect("finished, not requeued");
+    assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_jobs_whose_hung_requests_share_every_slot_are_requeued() {
+    // One article each, so each job's first request takes one of the two slots.
+    let c = post("c", "Clip One.mkv", &mkv(1000, 1), 1000);
+    let d = post("d", "Clip Two.mkv", &mkv(1000, 2), 1000);
+    let server = LoopbackServer::start([c.clone(), d.clone()].concat())
+        .await
+        .unwrap();
+    for article in c.iter().chain(&d) {
+        server.stall_article(&article.message_id, 1, Duration::from_secs(3));
+    }
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, _) = queue_budgeted(&[&server], &path, 4, 2).await;
+    let queue = Arc::new(queue.with_stall_timeout(Duration::from_millis(300)));
+    let db = queue.db().clone();
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    for (name, articles) in [("Clip One.mkv", &c), ("Clip Two.mkv", &d)] {
+        queue
+            .enqueue(&job, &nzb(&[(name, articles, 1000, 1000)]))
+            .await
+            .unwrap();
+    }
+    let worker = tokio::spawn({
+        let queue = Arc::clone(&queue);
+        async move { queue.run().await }
+    });
+
+    let requeued = async {
+        loop {
+            let queued = db.queue().await.unwrap();
+            if queued.iter().filter(|j| j.stuck_count > 0).count() == 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(2), requeued)
+        .await
+        .expect("both jobs were caught before the hung replies came");
+    worker.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_behind_playback_for_every_slot_is_not_stuck() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let x = post("x", "other.bin", &[9; 1000], 1000);
+    let server = LoopbackServer::start([c.clone(), x.clone()].concat())
+        .await
+        .unwrap();
+    server.stall_article(&x[0].message_id, 1, Duration::from_millis(1500));
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let (queue, client) = queue_budgeted(&[&server], &path, 4, 1).await;
+    let queue = queue.with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+    // A slow playback read holds the only slot.
+    let playback = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), x[0].message_id.clone());
+        async move {
+            client
+                .body(&id, infinidysk_nntp::Workload::Stream, None)
+                .await
+                .map(drop)
+        }
+    });
+    while client.free_permits() != Some(0) {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the job waited for the slot"
+    );
+    let done = queue.db().history_entry(id).await.unwrap();
+    let done = done.expect("finished, not requeued");
+    assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+    playback.await.unwrap().unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]

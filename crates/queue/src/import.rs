@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,8 @@ pub struct Progress {
     started: Instant,
     answered: AtomicU64,
     issued: AtomicU64,
+    /// Global download slots this attempt's requests hold right now.
+    held: Arc<AtomicUsize>,
     expected: AtomicU64,
     step: AtomicU8,
     /// Highest percent reported, so the shown value never goes back.
@@ -123,6 +125,7 @@ impl Default for Progress {
             started: Instant::now(),
             answered: AtomicU64::new(0),
             issued: AtomicU64::new(0),
+            held: Arc::default(),
             expected: AtomicU64::new(0),
             step: AtomicU8::new(Step::Starting as u8),
             shown: AtomicU8::new(0),
@@ -144,6 +147,12 @@ impl Progress {
     /// Provider requests answered so far.
     pub fn answered(&self) -> u64 {
         self.answered.load(Ordering::Relaxed)
+    }
+
+    /// Global download slots held by requests in flight; a request still waiting for a
+    /// slot holds none.
+    pub fn held(&self) -> usize {
+        self.held.load(Ordering::Relaxed)
     }
 
     fn request(&self) {
@@ -362,6 +371,7 @@ impl Job {
             segment: 0,
             hedge: false,
             size: 0,
+            held: Some(Arc::clone(&self.progress.held)),
         };
         probe.step(trace::Step::Queued);
         let slot = self.requests.acquire().await.ok();
