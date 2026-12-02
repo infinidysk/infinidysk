@@ -424,3 +424,25 @@ async fn a_run_cancelled_during_a_hung_walk_stays_cancelled() {
     drop(hung);
     f.library.gates.settled(&f.tv).await;
 }
+
+/// A legacy STRM sweep that cannot look at a hung library folder drops the clean result
+/// of an earlier pass, so the earlier key form is not retired on its old deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_that_cannot_look_at_a_folder_is_not_clean() {
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    let earlier = Sweep {
+        clean_ms: Some(1),
+        ..Sweep::default()
+    };
+    f.library.store(SWEEP_KEY, &earlier).await;
+    let hung = Hung::new(&f.tv);
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.clean_ms, None);
+    assert!(swept.next_ms > 0, "the sweep waits for a later pass");
+    drop(hung);
+    f.library.gates.settled(&f.tv).await;
+}

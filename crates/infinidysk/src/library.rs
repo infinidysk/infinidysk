@@ -2067,6 +2067,7 @@ impl Library {
                 Ok(false) => {}
                 Err(_) => {
                     // A folder that does not answer is not a clean one either.
+                    state.clean_ms = None;
                     state.next_ms = now + HOUR_MS;
                     self.writing(self.store(SWEEP_KEY, &state)).await;
                     return;
@@ -2077,6 +2078,7 @@ impl Library {
         for root in &roots {
             let Ok(walked) = walked(&self.gates, root, &known).await else {
                 // An unreadable folder is not a clean one; the next pass tries again.
+                state.clean_ms = None;
                 state.next_ms = now + HOUR_MS;
                 self.writing(self.store(SWEEP_KEY, &state)).await;
                 return;
@@ -2117,6 +2119,7 @@ impl Library {
                     Ok(false) => {}
                     Err(Gated::Stalled(_)) => {
                         // The gate warned once; the folder waits for a later pass.
+                        state.clean_ms = None;
                         state.next_ms = now + HOUR_MS;
                         self.writing(self.store(SWEEP_KEY, &state)).await;
                         return;
@@ -2140,6 +2143,7 @@ impl Library {
         }
         if let Some(reason) = reason {
             // A STRM that could not be read may still use the earlier form.
+            state.clean_ms = None;
             warn!(
                 files = unread,
                 %reason,
