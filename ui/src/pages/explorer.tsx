@@ -437,8 +437,9 @@ function RemoveDialog({
   id: string;
   open: boolean;
   onOpenChange: (open: boolean) => void;
-  /** Gets the removed path. */
-  onRemoved: (path: string) => void;
+  /** Gets the removed item IDs (the dialog's item and the removed target, which is its folder for a whole-folder
+   * removal) and the removed path. */
+  onRemoved: (ids: string[], path: string) => void;
 }) {
   const [forget, setForget] = useState(false);
   const [scope, setScope] = useState<"file" | "folder">("file");
@@ -465,10 +466,10 @@ function RemoveDialog({
       await body(api.DELETE("/api/v1/files/{id}", { params: { path: { id: v.id }, query: { forget_history: v.forget } } }));
       return v;
     },
-    onSuccess: ({ path, session: started }) => {
+    onSuccess: ({ id: target, path, session: started }) => {
       toast.success("Removed");
       if (started === session.current) close();
-      onRemoved(path);
+      onRemoved([id, target], path);
     },
     onSettled: (_result, _error, request) => {
       if (pendingSession.current === request.session) pendingSession.current = null;
@@ -859,10 +860,12 @@ export function Explorer() {
     set(v);
     setOffset(0);
   };
-  // A removal can take the open details item with it; close them when it was at or under the removed path.
-  const removed = (path: string) => {
+  // A removal can take the open details item with it; close them when they show a removed item, or when their path is
+  // at or under the removed path. Details still loading have no cached path, so the ID check catches those.
+  const removed = (ids: string[], path: string) => {
     // Read the current selection, not the one from the render where the removal started.
     setSelected((current) => {
+      if (current && ids.includes(current)) return undefined;
       const open = current && client.getQueryData<Schemas["FileDetails"]>(["file", current])?.entry.path;
       return open && (open === path || open.startsWith(`${path}/`)) ? undefined : current;
     });
