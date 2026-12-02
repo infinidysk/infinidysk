@@ -2116,16 +2116,20 @@ impl Library {
         let known = self.known(&settings).await;
         let target = Target::of(&settings);
         let mut roots = Vec::new();
-        for root in settings
+        // A library folder that is gone, as on a volume that went offline, may still hold
+        // STRMs in the earlier form; only the completed STRM directory may be absent.
+        let mut absent = false;
+        let library_dirs = settings
             .imports
             .library_dirs
             .iter()
-            .map(|d| d.path.clone())
-            .chain(std::iter::once(settings.imports.strm_dir.clone()))
+            .map(|d| (d.path.clone(), true));
+        for (root, required) in
+            library_dirs.chain(std::iter::once((settings.imports.strm_dir.clone(), false)))
         {
             match dir_exists(&self.gates, &root).await {
                 Ok(true) => roots.push(root),
-                Ok(false) => {}
+                Ok(false) => absent |= required,
                 Err(_) => {
                     // A folder that does not answer is not a clean one either.
                     state.clean_ms = None;
@@ -2212,7 +2216,13 @@ impl Library {
                 "rewrote STRMs in C#'s earlier key form"
             );
         }
-        if let Some(reason) = reason {
+        if absent {
+            state.clean_ms = None;
+            warn!(
+                reason = "a library folder is missing",
+                "could not look at every library folder, so C#'s earlier STRM key form stays accepted"
+            );
+        } else if let Some(reason) = reason {
             // A STRM that could not be read may still use the earlier form.
             state.clean_ms = None;
             warn!(

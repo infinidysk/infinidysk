@@ -668,6 +668,33 @@ async fn a_folder_with_an_unread_file_keeps_no_sweep_position() {
     );
 }
 
+/// A legacy STRM sweep that finds a library folder gone, as on a volume that went
+/// offline, is not clean: that folder may still hold STRMs in the earlier form.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sweep_with_a_missing_library_folder_is_not_clean() {
+    let f = Fixture::new().await;
+    f.library.parts.dav.access.write().unwrap().legacy_strm = Some(Arc::default());
+    std::fs::remove_dir(&f.movies).unwrap();
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert_eq!(swept.clean_ms, None);
+    assert!(swept.next_ms > 0, "the sweep waits for a later pass");
+
+    std::fs::create_dir(&f.movies).unwrap();
+    let due = Sweep {
+        next_ms: 0,
+        ..swept
+    };
+    f.library.store(SWEEP_KEY, &due).await;
+    f.library
+        .sweep(&tokio_util::sync::CancellationToken::new())
+        .await;
+    let swept: Sweep = f.library.stored(SWEEP_KEY).await.unwrap();
+    assert!(swept.clean_ms.is_some(), "every folder was looked at");
+}
+
 /// A resumed row whose source cannot be read stays for a later run: an earlier attempt's
 /// write may have landed, and only the row can take it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
