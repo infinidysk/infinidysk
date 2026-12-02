@@ -751,9 +751,10 @@ pub struct Grabbed {
     pub download: Option<String>,
 }
 
-/// A replacement [`replacement_failed`] found failed, on the Arr session that verified
-/// it. [`Self::delete`] and [`Self::search`] send only the calls that change something, so
-/// every read is done before the caller charges for them.
+/// A replacement [`replacement_failed`] found failed, or a fallback [`resume_search`]
+/// found unfinished, on the Arr session that verified it. [`Self::delete`] and
+/// [`Self::search`] send only the calls that change something, so every read is done
+/// before the caller charges for them.
 pub struct FailedReplacement<'a> {
     s: Session<'a>,
     owner: &'a Owner,
@@ -772,23 +773,23 @@ impl FailedReplacement<'_> {
     }
 }
 
-/// Finishes a fallback whose search may not have reached the Arr: deletes the owner's
-/// file if the Arr holds it again (or the delete never arrived), then searches. Sends
-/// nothing while the Arr already searches the media or has a download other than `job`
-/// queued for it.
-pub async fn resume_search(
-    http: &reqwest::Client,
-    arr: &Arr,
+/// The fallback whose search may not have reached the Arr, ready to finish: its
+/// [`FailedReplacement::delete`] deletes the owner's file if the Arr holds it again (or the
+/// delete never arrived), and its [`FailedReplacement::search`] searches. `None` while the
+/// Arr already searches the media or has a download other than `job` queued for it, so
+/// nothing needs sending. Only reads from the Arr, so the caller charges after it.
+pub async fn resume_search<'a>(
+    http: &'a reqwest::Client,
+    arr: &'a Arr,
     job: Option<&str>,
-    owner: &Owner,
-) -> Result<(), Error> {
+    owner: &'a Owner,
+) -> Result<Option<FailedReplacement<'a>>, Error> {
     let s = Session::open(http, arr).await?;
     let commands: Vec<Command> = fetch(s.call(Method::GET, "command")).await?;
     if commands.iter().any(|c| searching(&owner.media, c)) || replacing(&s, job, owner).await? {
-        return Ok(());
+        return Ok(None);
     }
-    delete(&s, owner).await?;
-    search(&s, owner).await
+    Ok(Some(FailedReplacement { s, owner }))
 }
 
 /// The replacement the Arr grabbed for `owner` after `since_ms` (Unix ms), if it has

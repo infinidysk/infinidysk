@@ -1689,18 +1689,38 @@ async fn an_import_during_the_fallback_call_links_its_file() {
 /// the same attempt, with no second delete, though the limit is full by then.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fallback_whose_search_failed_searches_on_its_own_attempt() {
-    failed_replacement(Scenario::SearchFails { expired: false }).await;
+    failed_replacement(Scenario::SearchFails {
+        expired: false,
+        read_fails: false,
+    })
+    .await;
 }
 
 /// As above, with the Arr still down when the wait ran out, so the next repair finishes
 /// the fallback instead of starting a replacement the limit refuses.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_repair_finishes_a_fallback_whose_search_failed() {
-    failed_replacement(Scenario::SearchFails { expired: true }).await;
+    failed_replacement(Scenario::SearchFails {
+        expired: true,
+        read_fails: false,
+    })
+    .await;
+}
+
+/// As above, with the Arr's reads failing on the first try to finish the fallback. The
+/// reads come before the charge, so the failed try spends none of the episode's searches
+/// and the next one still searches with the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_while_finishing_a_fallback_spends_no_search() {
+    failed_replacement(Scenario::SearchFails {
+        expired: true,
+        read_fails: true,
+    })
+    .await;
 }
 
 /// The Arr's own search grabbed a known download after the blocklist: only a file from
-/// that download replaces the file.
+/// that download replaces the file, even one another download brought during the wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grab_seen_after_the_blocklist_links_only_its_own_file() {
     failed_replacement(Scenario::Grabbed).await;
@@ -1753,9 +1773,11 @@ enum Scenario {
     /// during its delete.
     InFlight,
     /// As `Plain`; the fallback's delete goes through, its search fails once, and the
-    /// limit fills. With `expired`, the file's wait ran out before the next step.
-    SearchFails { expired: bool },
-    /// As `Plain`, ending once the file hides with the grab the blocklist brought.
+    /// limit fills. With `expired`, the file's wait ran out before the next step. With
+    /// `read_fails`, the Arr's reads fail on the first try to finish the fallback.
+    SearchFails { expired: bool, read_fails: bool },
+    /// As `Plain`, ending once the file hides with the grab the blocklist brought. Another
+    /// download's file is imported during the wait.
     Grabbed,
 }
 
@@ -1771,6 +1793,10 @@ struct FakeArr {
     in_flight: Option<Db>,
     /// Keeps the episode without a file once it is deleted, and fails the next search.
     search_fails: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// Fails the next read of the Arr's commands while set.
+    read_fails: Arc<AtomicBool>,
+    /// Imports another download's file during the blocklist's wait.
+    during_wait: Option<Db>,
 }
 
 async fn failed_replacement(scenario: Scenario) {
@@ -1785,8 +1811,32 @@ async fn failed_replacement(scenario: Scenario) {
             grows,
             in_flight,
             search_fails,
+            read_fails,
+            during_wait,
         } = fake;
         let call = format!("{} {}", req.method(), req.uri());
+        if call == "GET /api/v3/command" && read_fails.swap(false, Ordering::Relaxed) {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        // Another download brings a file for the episode while the repair waits for the
+        // grab its blocklist starts.
+        if let Some(db) = during_wait.filter(|_| call.starts_with("POST /api/v3/history/failed/")) {
+            let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+            let other =
+                Item::child(&content, "other.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+            db.insert(std::slice::from_ref(&other), &[]).await.unwrap();
+            infinidysk_health::replacement_imported(
+                &db,
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                other.id,
+                "other",
+            )
+            .await
+            .unwrap();
+        }
         if let Some((deleted, fail)) = search_fails {
             if call == "DELETE /api/v3/episodefile/7" {
                 deleted.store(true, Ordering::Relaxed);
@@ -1865,10 +1915,14 @@ async fn failed_replacement(scenario: Scenario) {
     }
 
     let queued = matches!(scenario, Scenario::Requeued);
-    let search_fails = match scenario {
-        Scenario::SearchFails { expired } => Some(expired),
-        _ => None,
+    let (search_fails, read_fails) = match scenario {
+        Scenario::SearchFails {
+            expired,
+            read_fails,
+        } => (Some(expired), read_fails),
+        _ => (None, false),
     };
+    let fail_read = Arc::new(AtomicBool::new(false));
     let deleted = Arc::new(AtomicBool::new(false));
     let fail_search = Arc::new(AtomicBool::new(false));
     let uncharged_at_limit = matches!(
@@ -1912,6 +1966,8 @@ async fn failed_replacement(scenario: Scenario) {
         grows,
         in_flight: in_flight.then(|| db.clone()),
         search_fails: search_fails.map(|_| (Arc::clone(&deleted), Arc::clone(&fail_search))),
+        read_fails: Arc::clone(&fail_read),
+        during_wait: matches!(scenario, Scenario::Grabbed).then(|| db.clone()),
     });
     tokio::spawn(async move { axum::serve(listener, app).await });
     let (_arr_tx, arr) = watch::channel(vec![Arr {
@@ -2000,7 +2056,11 @@ async fn failed_replacement(scenario: Scenario) {
                 .unwrap();
             }
         };
-        imported("other.mkv", "other").await;
+        assert!(
+            !db.replacement_linked(item.id).await.unwrap(),
+            "the file imported during the wait is not the grab's"
+        );
+        imported("later.mkv", "other").await;
         assert!(!db.replacement_linked(item.id).await.unwrap());
         imported("grabbed.mkv", "new").await;
         assert!(db.replacement_linked(item.id).await.unwrap());
@@ -2041,6 +2101,17 @@ async fn failed_replacement(scenario: Scenario) {
             .unwrap()
         {
             db.requested_replacement(attempt, now).await.unwrap();
+        }
+        if read_fails {
+            fail_read.store(true, Ordering::Relaxed);
+            let status = repair_once(&db, &health, item.id).await;
+            let calls = log.0.lock().unwrap().clone();
+            assert!(
+                calls.contains(&"503 GET /api/v3/command".to_owned()),
+                "{calls:?}"
+            );
+            assert_eq!((count(&delete), count(&search)), (1, 0), "{calls:?}");
+            assert_ne!(status.state, HealthState::Hidden, "{calls:?}");
         }
         let status = if expired {
             repair_once(&db, &health, item.id).await

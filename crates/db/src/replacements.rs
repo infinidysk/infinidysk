@@ -86,8 +86,9 @@ pub(crate) const KEEP_RESULT: &str = "INSERT INTO replacement_results (item_id, 
 /// Pairs of an attempt and a recorded import of a file that replaces it
 /// ([`Db::link_replacement`]), earliest import first. The join starts from the media the
 /// two share, so attempts for other media are never read; the import must then cover
-/// every piece of media the attempt covers. `$1` is the window; `$2` is what `$filter`
-/// names.
+/// every piece of media the attempt covers. An attempt whose repair waits for the Arr's
+/// grab ([`Db::wait_for_grab`]) is not linked until the wait ends. `$1` is the window;
+/// `$2` is what `$filter` names.
 macro_rules! imported {
     ($filter:literal) => {
         concat!(
@@ -98,7 +99,7 @@ macro_rules! imported {
              AND a.instance_id = i.instance_id AND a.kind = i.kind \
              WHERE ",
             $filter,
-            " AND a.successor IS NULL AND a.item_id <> i.successor \
+            " AND a.successor IS NULL AND a.grab_wait IS NULL AND a.item_id <> i.successor \
              AND COALESCE(a.eligible_from, a.created_at) > i.imported_at - $1 \
              AND (a.awaited = i.download OR (a.awaited IS NULL \
              AND COALESCE(a.eligible_from, a.created_at) < i.imported_at)) \
@@ -148,6 +149,81 @@ macro_rules! link_imports {
         linked
     }};
 }
+
+/// Reports, on transaction `$tx`, the first conclusive result kept for successor
+/// `$successor` (or `$result` when none is kept) to the history of each file it replaced
+/// that has no reported outcome yet, as [`Db::report_replacement`] describes; `$message`
+/// formats the row's message from the reported result. Evaluates to how many rows it wrote.
+macro_rules! report_in {
+    ($tx:expr, $successor:expr, $result:expr, $message:expr, $now:expr) => {{
+        let successor: Uuid = $successor;
+        let now: i64 = $now;
+        let first: Option<i16> =
+            sqlx::query_scalar("SELECT result FROM replacement_results WHERE item_id = $1")
+                .bind(successor)
+                .fetch_optional(&mut *$tx)
+                .await?;
+        let result = first
+            .map(crate::health_result)
+            .transpose()?
+            .unwrap_or($result);
+        let message = ($message)(result);
+        let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(
+            "SELECT id, item_id, path FROM replacement_attempts \
+             WHERE successor = $1 AND reported_at IS NULL ORDER BY created_at",
+        )
+        .bind(successor)
+        .fetch_all(&mut *$tx)
+        .await?;
+        let mut written = 0usize;
+        for (attempt, item, path) in rows {
+            let claimed = sqlx::query(
+                "UPDATE replacement_attempts SET reported_at = $2 \
+                 WHERE id = $1 AND reported_at IS NULL",
+            )
+            .bind(attempt)
+            .bind(now)
+            .execute(&mut *$tx)
+            .await?
+            .rows_affected();
+            if claimed == 0 {
+                continue;
+            }
+            // Waits for a concurrent report of the same pair, then conflicts with it.
+            let first_of_pair = sqlx::query(
+                "INSERT INTO replacement_reports (item_id, successor, reported_at) \
+                 VALUES ($1, $2, $3) ON CONFLICT (item_id, successor) DO NOTHING",
+            )
+            .bind(item)
+            .bind(successor)
+            .bind(now)
+            .execute(&mut *$tx)
+            .await?
+            .rows_affected();
+            if first_of_pair == 1 {
+                sqlx::query(
+                    "INSERT INTO health_checks \
+                     (id, created_at, item_id, path, result, repair, message, path_folded) \
+                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                )
+                .bind(Uuid::now_v7())
+                .bind(now)
+                .bind(item)
+                .bind(&path)
+                .bind(result as i16)
+                .bind(Repair::Replaced as i16)
+                .bind(&message)
+                .bind(crate::fold(&path))
+                .execute(&mut *$tx)
+                .await?;
+                written += 1;
+            }
+        }
+        written
+    }};
+}
+
+pub(crate) use report_in;
 
 impl Db {
     /// Starts or resumes the attempt to have Arr `instance` replace `item` (at `path`),
@@ -473,8 +549,8 @@ impl Db {
     /// [`Db::set_health_replaced`] records that its search reached the Arr.
     pub async fn start_fallback(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
         let sql = "UPDATE replacement_attempts \
-                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2 \
-                   WHERE id = $1";
+                   SET awaited = NULL, eligible_from = $2, fallback_pending = $2, \
+                   grab_wait = NULL WHERE id = $1";
         let _serial = self.replacements.lock().await;
         on!(self, pool => sqlx::query(sql)
             .bind(attempt)
@@ -503,19 +579,63 @@ impl Db {
             .await?))
     }
 
-    /// Records that `attempt` awaits `download`, the replacement the Arr grabbed after its
-    /// request: only a file from it replaces the attempt's file. Links a file whose import
-    /// was recorded before, as [`Self::resume_replacement`] does.
-    pub async fn await_download(&self, attempt: Uuid, download: &str) -> Result<(), Error> {
-        let download = download.to_ascii_lowercase();
+    /// Records that the repair of `attempt` waits for the Arr's own search to grab a
+    /// replacement, from `now`, before the blocklist that starts that search: until the
+    /// wait ends ([`Self::await_download`], [`Self::found_no_grab`]), no import links the
+    /// attempt, so a file from another download that arrives meanwhile cannot claim it.
+    pub async fn wait_for_grab(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
+        let sql = "UPDATE replacement_attempts SET grab_wait = $2 WHERE id = $1";
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => sqlx::query(sql)
+            .bind(attempt)
+            .bind(now)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        Ok(())
+    }
+
+    /// Ends the grab wait of `attempt` ([`Self::wait_for_grab`]) with the replacement the
+    /// Arr grabbed: `download`, when it is the only one, and then only a file from it
+    /// replaces the attempt's file; without one, any file the Arr imports after the
+    /// attempt's request started. Links a file whose import was recorded before, as
+    /// [`Self::resume_replacement`] does.
+    pub async fn await_download(&self, attempt: Uuid, download: Option<&str>) -> Result<(), Error> {
+        let download = download.map(str::to_ascii_lowercase);
         let _serial = self.replacements.lock().await;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            sqlx::query("UPDATE replacement_attempts SET awaited = $2 WHERE id = $1")
-                .bind(attempt)
-                .bind(&download)
-                .execute(&mut *tx)
-                .await?;
+            sqlx::query(
+                "UPDATE replacement_attempts \
+                 SET awaited = COALESCE($2, awaited), grab_wait = NULL WHERE id = $1",
+            )
+            .bind(attempt)
+            .bind(download.as_deref())
+            .execute(&mut *tx)
+            .await?;
+            link_imports!(tx, IMPORTED_FOR, attempt);
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
+    /// Ends the grab wait of `attempt` ([`Self::wait_for_grab`]) that found no grab, at
+    /// `now`, before the delete and search that follow: a file imported during the wait
+    /// came from no search of this request, so the successor is a file created after
+    /// `now`. Links a file whose import was recorded since, as
+    /// [`Self::resume_replacement`] does. An attempt that was not waiting is only linked.
+    pub async fn found_no_grab(&self, attempt: Uuid, now: i64) -> Result<(), Error> {
+        let _serial = self.replacements.lock().await;
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            sqlx::query(
+                "UPDATE replacement_attempts SET grab_wait = NULL, eligible_from = $2 \
+                 WHERE id = $1 AND grab_wait IS NOT NULL",
+            )
+            .bind(attempt)
+            .bind(now)
+            .execute(&mut *tx)
+            .await?;
             link_imports!(tx, IMPORTED_FOR, attempt);
             tx.commit().await?;
         });
@@ -527,7 +647,9 @@ impl Db {
     /// reached the Arr even when the reply was lost, so the caller finishes it. Media `ids` it does not cover yet is
     /// added uncharged: no destructive call covered it. Records `awaited`, the download
     /// the Arr has queued, when known, and links a file whose import was recorded before,
-    /// as [`Self::track_replacement`] does. `None` when there is no such attempt.
+    /// as [`Self::track_replacement`] does; a grab wait of the attempt
+    /// ([`Self::wait_for_grab`]) ends, as the Arr has its replacement. `None` when there is
+    /// no such attempt.
     #[allow(clippy::too_many_arguments)] // The arguments name what the attempt covers.
     pub async fn resume_replacement(
         &self,
@@ -558,7 +680,8 @@ impl Db {
             .await?;
             if let Some(attempt) = attempt {
                 sqlx::query(
-                    "UPDATE replacement_attempts SET awaited = COALESCE($2, awaited) WHERE id = $1",
+                    "UPDATE replacement_attempts \
+                     SET awaited = COALESCE($2, awaited), grab_wait = NULL WHERE id = $1",
                 )
                 .bind(attempt)
                 .bind(awaited.as_deref())
@@ -766,15 +889,6 @@ impl Db {
         message: impl Fn(HealthResult) -> String + Send + Sync,
         now: i64,
     ) -> Result<usize, Error> {
-        let pending = "SELECT id, item_id, path FROM replacement_attempts \
-                       WHERE successor = $1 AND reported_at IS NULL ORDER BY created_at";
-        let claim = "UPDATE replacement_attempts SET reported_at = $2 \
-                     WHERE id = $1 AND reported_at IS NULL";
-        let pair = "INSERT INTO replacement_reports (item_id, successor, reported_at) \
-                    VALUES ($1, $2, $3) ON CONFLICT (item_id, successor) DO NOTHING";
-        let history = "INSERT INTO health_checks \
-                       (id, created_at, item_id, path, result, repair, message, path_folded) \
-                       VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
         let written = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             sqlx::query(KEEP_RESULT)
@@ -783,52 +897,7 @@ impl Db {
                 .bind(now)
                 .execute(&mut *tx)
                 .await?;
-            let first: Option<i16> = sqlx::query_scalar(
-                "SELECT result FROM replacement_results WHERE item_id = $1",
-            )
-            .bind(successor.0)
-            .fetch_optional(&mut *tx)
-            .await?;
-            let result = first.map(crate::health_result).transpose()?.unwrap_or(result);
-            let message = message(result);
-            let rows: Vec<(Uuid, Uuid, String)> = sqlx::query_as(pending)
-                .bind(successor.0)
-                .fetch_all(&mut *tx)
-                .await?;
-            let mut written = 0;
-            for (attempt, item, path) in rows {
-                let claimed = sqlx::query(claim)
-                    .bind(attempt)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                if claimed == 0 {
-                    continue;
-                }
-                // Waits for a concurrent report of the same pair, then conflicts with it.
-                let first_of_pair = sqlx::query(pair)
-                    .bind(item)
-                    .bind(successor.0)
-                    .bind(now)
-                    .execute(&mut *tx)
-                    .await?
-                    .rows_affected();
-                if first_of_pair == 1 {
-                    sqlx::query(history)
-                        .bind(Uuid::now_v7())
-                        .bind(now)
-                        .bind(item)
-                        .bind(&path)
-                        .bind(result as i16)
-                        .bind(Repair::Replaced as i16)
-                        .bind(&message)
-                        .bind(crate::fold(&path))
-                        .execute(&mut *tx)
-                        .await?;
-                    written += 1;
-                }
-            }
+            let written = report_in!(tx, successor.0, result, message, now);
             tx.commit().await?;
             written
         });

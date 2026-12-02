@@ -477,8 +477,17 @@ pub struct Finish<'a> {
     /// The step ends the file's repair: a check found it whole, or the repair gave up.
     pub ends_repair: bool,
     /// The step's conclusive check result, kept as the file's first for the files it
-    /// replaced; see [`Db::report_replacement`].
-    pub verdict: Option<HealthResult>,
+    /// replaced and reported to them; see [`Db::report_replacement`].
+    pub verdict: Option<CheckVerdict>,
+}
+
+/// A health step's conclusive check result; see [`Finish::verdict`].
+#[derive(Clone, Copy, Debug)]
+pub struct CheckVerdict {
+    pub result: HealthResult,
+    /// The message of the outcome reported to a file this one replaced, from this file's
+    /// path and the reported result (its kept first one).
+    pub message: fn(&str, HealthResult) -> String,
 }
 
 /// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
@@ -2809,8 +2818,9 @@ impl Db {
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
     /// closed, so none is continued without room; the media they charged stays counted in
     /// the window. A [`Finish::verdict`] is kept as the file's first conclusive result if
-    /// none is kept yet. Everything commits together, so a failed write leaves
-    /// the file as it was.
+    /// none is kept yet, and reported to the files this one replaced as
+    /// [`Self::report_replacement`] does. Everything commits together, so a failed write
+    /// leaves the file as it was.
     pub async fn finish_health(
         &self,
         id: ItemId,
@@ -2919,13 +2929,19 @@ impl Db {
                     .execute(&mut *tx)
                     .await?;
             }
-            if let Some(verdict) = finish.as_ref().and_then(|f| f.verdict) {
+            if let Some(verdict) = finish.as_ref().and_then(|f| f.verdict)
+                && let Some((path, _, _)) = &before
+            {
                 sqlx::query(replacements::KEEP_RESULT)
                     .bind(id.0)
-                    .bind(verdict as i16)
+                    .bind(verdict.result as i16)
                     .bind(now)
                     .execute(&mut *tx)
                     .await?;
+                // Reported with the state it decides, so a restart cannot lose the outcome
+                // once the file moved on (a damaged successor is replaced in turn).
+                let message = |result| (verdict.message)(path, result);
+                replacements::report_in!(tx, id.0, verdict.result, message, now);
             }
             tx.commit().await?;
             before.map(|(path, state, _)| (path, state))

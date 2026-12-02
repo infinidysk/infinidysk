@@ -7,7 +7,11 @@
 -- request of the attempt started, when it was not the first: its successor is a file
 -- created after it (otherwise after `created_at`). `fallback_pending` is when a fallback
 -- delete and search started whose search is not known to have reached the Arr; the next
--- repair finishes it on this attempt instead of starting a new one.
+-- repair finishes it on this attempt instead of starting a new one. `grab_wait` is when a
+-- repair began waiting for the Arr's own search to grab a replacement after its
+-- blocklist; while it is set, no import links the attempt, as only the grab the wait
+-- finds tells which download may replace its file. When the wait finds none, the
+-- successor is a file created after the delete that follows (`eligible_from`).
 CREATE TABLE replacement_attempts (
     id UUID PRIMARY KEY NOT NULL,
     item_id UUID NOT NULL,
@@ -20,7 +24,8 @@ CREATE TABLE replacement_attempts (
     reported_at BIGINT,
     awaited TEXT,
     eligible_from BIGINT,
-    fallback_pending BIGINT
+    fallback_pending BIGINT,
+    grab_wait BIGINT
 );
 CREATE INDEX replacement_attempts_item ON replacement_attempts (item_id);
 CREATE INDEX replacement_attempts_successor ON replacement_attempts (successor);

@@ -19,8 +19,9 @@ use futures_util::future::BoxFuture;
 use infinidysk_arr as arr;
 use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
-    Blocklisted, Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult, HealthState,
-    HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair, now_ms,
+    Blocklisted, CheckVerdict, Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult,
+    HealthState, HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair,
+    now_ms,
     replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
 };
 use infinidysk_nntp::{Articles, Client};
@@ -665,8 +666,8 @@ impl Health {
         };
         let probe = self.db.media_probe(item.id).await?;
         let mut pending = Recheck::None;
-        // The conclusive result, kept with the step's write and reported to the files this
-        // one replaced once it is saved.
+        // The conclusive result, kept and reported to the files this one replaced in the
+        // step's write.
         let mut kept = None;
         let mut passed = false;
         let mut history = None;
@@ -769,7 +770,7 @@ impl Health {
                 {
                     let finish = Finish {
                         check: decided.check.as_ref(),
-                        verdict: decided.verdict,
+                        verdict: decided.verdict.map(check_verdict),
                         ..Finish::default()
                     };
                     self.finish(item, &next, status.recheck, Recheck::None, finish)
@@ -821,7 +822,7 @@ impl Health {
         let finish = Finish {
             check: history.as_ref(),
             ends_repair: passed,
-            verdict: kept,
+            verdict: kept.map(check_verdict),
         };
         self.finish(item, &next, status.recheck, pending, finish)
             .await?;
@@ -830,10 +831,9 @@ impl Health {
 
     /// Stores a step's result `next` with what `finish` names unless the user asked for a
     /// repair since the step read the file; see [`Db::finish_health`]. `false` when they
-    /// did, and the requested repair runs instead. A verdict kept with it is then reported
-    /// to the files this one replaced. A successor linked after this reads the kept verdict
-    /// in [`replacement_imported`]; a report that fails here is repeated by the next
-    /// conclusive check or a repeated import webhook.
+    /// did, and the requested repair runs instead. A verdict kept with it is reported to
+    /// the files this one replaced in the same write. A successor linked after this reads
+    /// the kept verdict in [`replacement_imported`].
     async fn finish(
         &self,
         item: &Item,
@@ -848,9 +848,6 @@ impl Health {
             .await?;
         if !written {
             tracing::debug!(path = %item.path, "a repair was requested during the step; it runs next");
-        }
-        if let Some(verdict) = finish.verdict.filter(|_| written) {
-            report_replacement(&self.db, item, verdict).await?;
         }
         Ok(written)
     }
@@ -1112,8 +1109,14 @@ impl Health {
                 limited => return self.limited(item, status, &arr, limited).await,
             }
         };
+        // The Arr's own search after the blocklist may grab a replacement. Until the wait
+        // tells which download that is, no import links the attempt.
+        if let (Some(attempt), arr::Plan::Blocklist { since: Some(_), .. }) = (attempt, plan) {
+            self.db.wait_for_grab(attempt, now_ms()).await?;
+        }
         let mut stored = Ok(false);
         let mut admitted = Ok(None);
+        let mut ended = Ok(());
         let asked: Result<Asked, arr::Error> = self
             .released(writing, async {
                 let since = replacement.blocklist(plan).await?;
@@ -1150,12 +1153,23 @@ impl Health {
                     };
                     attempt
                 };
+                if since.is_some() {
+                    // The wait found no grab; only a file the delete's search brings
+                    // replaces this one. The permit is held for this write only.
+                    let _writing = self.db.write_permit().await;
+                    ended = self.db.found_no_grab(attempt, now_ms()).await;
+                    if ended.is_err() {
+                        // Returned below, before the result counts.
+                        return Ok(Asked::Stopped);
+                    }
+                }
                 replacement.delete_and_search().await?;
                 Ok(Asked::Deleted(attempt))
             })
             .await;
         stored?;
         let admitted = admitted?;
+        ended?;
         let asked = match asked {
             Ok(asked) => asked,
             Err(error) => {
@@ -1171,13 +1185,12 @@ impl Health {
                 // The Arr's own search brought a replacement, so nothing more is sent. Only
                 // a file from the download it grabbed replaces this one, when that is known.
                 let download = grabbed.download.as_deref();
-                let attempt = match (attempt, download) {
-                    (Some(attempt), Some(download)) => {
+                let attempt = match attempt {
+                    Some(attempt) => {
                         self.db.await_download(attempt, download).await?;
                         attempt
                     }
-                    (Some(attempt), None) => attempt,
-                    (None, _) => self.awaiting(item, &arr, kind, ids, download, now).await?,
+                    None => self.awaiting(item, &arr, kind, ids, download, now).await?,
                 };
                 self.hide(item, status, &arr, &job_name, Some(attempt), now)
                     .await?;
@@ -1189,7 +1202,7 @@ impl Health {
             }
             Asked::Stopped => match admitted {
                 Some(limited) => self.limited(item, status, &arr, limited).await,
-                // Only a failed marker write stops without an admission; returned above.
+                // Only a failed write stops without an admission; returned above.
                 None => Ok(()),
             },
         }
@@ -1230,7 +1243,9 @@ impl Health {
     /// ([`infinidysk_db::Db::pending_fallback`]): deletes the file if the Arr still holds
     /// it, then searches. A search alone is not destructive, so it charges nothing and
     /// needs only the search limit; a delete needs room for media the attempt has not
-    /// charged, as any continued attempt does.
+    /// charged, as any continued attempt does. Every read, the session's included, is done
+    /// before anything is charged, so a failed read costs no slot, and nothing is charged
+    /// while the Arr already searches the media or has a replacement queued.
     async fn finish_fallback(
         &self,
         item: &Item,
@@ -1240,6 +1255,15 @@ impl Health {
         attempt: uuid::Uuid,
         writing: &mut Writing,
     ) -> Result<Fallback, Error> {
+        let read = arr::resume_search(&self.http, arr, job, owner);
+        let pending = match self.released(writing, read).await {
+            Ok(Some(pending)) => pending,
+            Ok(None) => {
+                tracing::info!(path = %item.path, arr = %arr.name, "the Arr already searches for a fallback that had not reached it");
+                return Ok(Fallback::Sent(attempt));
+            }
+            Err(error) => return Ok(Fallback::Failed(error)),
+        };
         let (kind, ids) = owner.searches();
         let now = now_ms();
         let attempt = if owner.holds_file() {
@@ -1258,7 +1282,10 @@ impl Health {
         } else {
             return Ok(Fallback::SearchLimited);
         };
-        let sent = arr::resume_search(&self.http, arr, job, owner);
+        let sent = async {
+            pending.delete().await?;
+            pending.search().await
+        };
         Ok(match self.released(writing, sent).await {
             Ok(()) => {
                 tracing::info!(path = %item.path, arr = %arr.name, "finished a fallback search that had not reached the Arr");
@@ -1905,17 +1932,28 @@ fn capped(until: i64) -> String {
 /// Adds the outcome of `successor`'s health check to the history of each file it replaced
 /// that has none yet. `result` is `Missing` or `Damaged` once its damage is confirmed.
 async fn report_replacement(db: &Db, successor: &Item, result: HealthResult) -> Result<(), Error> {
-    let message = |result| {
-        let outcome = match result {
-            HealthResult::Healthy => "passed its sampled health check",
-            HealthResult::Degraded => "passed its sampled health check with playable damage",
-            _ => "failed its health check",
-        };
-        format!("The replacement {} {outcome}", successor.path)
-    };
+    let message = |result| replacement_message(&successor.path, result);
     db.report_replacement(successor.id, result, message, now_ms())
         .await?;
     Ok(())
+}
+
+/// The history message of replacement `path`'s check outcome `result`.
+fn replacement_message(path: &str, result: HealthResult) -> String {
+    let outcome = match result {
+        HealthResult::Healthy => "passed its sampled health check",
+        HealthResult::Degraded => "passed its sampled health check with playable damage",
+        _ => "failed its health check",
+    };
+    format!("The replacement {path} {outcome}")
+}
+
+/// Conclusive check result `result`, to keep and report with the step's write.
+fn check_verdict(result: HealthResult) -> CheckVerdict {
+    CheckVerdict {
+        result,
+        message: replacement_message,
+    }
 }
 
 /// Links `successor`, which Arr `instance` imported from `download` for media `ids` of

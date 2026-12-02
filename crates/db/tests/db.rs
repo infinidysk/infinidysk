@@ -1,8 +1,8 @@
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
-    ArrOwner, Db, Defect, Error, FileQuery, FileSort, Finish, FirstCheck, Handoff, HealthCheck,
-    HealthFilter, HealthResult, HealthState, HealthStatus, HistoryEntry, HistoryQuery, Item,
-    JobStatus, ListingChange, MediaProbe, OwnedFile, ProbeAttempt, ProbeOutcome, QueueEntry,
+    ArrOwner, CheckVerdict, Db, Defect, Error, FileQuery, FileSort, Finish, FirstCheck, Handoff,
+    HealthCheck, HealthFilter, HealthResult, HealthState, HealthStatus, HistoryEntry, HistoryQuery,
+    Item, JobStatus, ListingChange, MediaProbe, OwnedFile, ProbeAttempt, ProbeOutcome, QueueEntry,
     Recheck, Repair, SubtreeStats,
 };
 
@@ -1354,7 +1354,9 @@ async fn replacement_links(db: &Db) {
     // An attempt that awaits a known download is replaced only by a file from it.
     let awaiting = ItemId::new();
     let awaited = allowed(begin(awaiting, &[61], 7_000).await.expect("begin"));
-    db.await_download(awaited, "Grabbed").await.expect("await");
+    db.await_download(awaited, Some("Grabbed"))
+        .await
+        .expect("await");
     let link = |successor, download| {
         db.link_replacement(arr, "episode", &[61], successor, 7_001, download)
     };
@@ -1371,10 +1373,52 @@ async fn replacement_links(db: &Db) {
         .await
         .expect("link");
     assert!(!db.replacement_linked(late).await.expect("query"));
-    db.await_download(late_attempt, "known")
+    db.await_download(late_attempt, Some("known"))
         .await
         .expect("await");
     assert!(db.replacement_linked(late).await.expect("query"));
+
+    // While the repair waits for the Arr's grab, another download's file links nothing:
+    // only the grab the wait finds tells which download replaces the file.
+    let waiting = ItemId::new();
+    let waited = allowed(begin(waiting, &[70], 7_000).await.expect("begin"));
+    db.wait_for_grab(waited, 7_000).await.expect("wait");
+    db.link_replacement(arr, "episode", &[70], ItemId::new(), 7_001, "other")
+        .await
+        .expect("link");
+    assert!(!db.replacement_linked(waiting).await.expect("query"));
+    db.await_download(waited, Some("Grabbed"))
+        .await
+        .expect("await");
+    assert!(
+        !db.replacement_linked(waiting).await.expect("query"),
+        "the other download's file stays unlinked"
+    );
+    let grabbed = ItemId::new();
+    db.link_replacement(arr, "episode", &[70], grabbed, 7_002, "grabbed")
+        .await
+        .expect("link");
+    assert_eq!(
+        db.replacement_successor(waited).await.expect("query"),
+        Some(grabbed)
+    );
+    // A wait that found no grab links only a file created after the delete that follows.
+    let searched = ItemId::new();
+    let search = allowed(begin(searched, &[71], 7_000).await.expect("begin"));
+    db.wait_for_grab(search, 7_000).await.expect("wait");
+    db.link_replacement(arr, "episode", &[71], ItemId::new(), 7_001, "during")
+        .await
+        .expect("link");
+    db.found_no_grab(search, 7_002).await.expect("end");
+    assert!(!db.replacement_linked(searched).await.expect("query"));
+    let after = ItemId::new();
+    db.link_replacement(arr, "episode", &[71], after, 7_003, "after")
+        .await
+        .expect("link");
+    assert_eq!(
+        db.replacement_successor(search).await.expect("query"),
+        Some(after)
+    );
 
     // The successor's first check ran on day 15, past the window of its creation; its
     // import webhook links it after that, and a later check finds damage.
@@ -1436,8 +1480,64 @@ async fn replacement_links(db: &Db) {
         0
     );
     assert_eq!(db.item_checks(replaced, 5).await.expect("query").len(), 1);
+
+    // A linked successor's verdict is reported in the write that stores it: a damaged
+    // successor moves on to its own repair, and no later step reports for it.
+    let checked = Item::child(&content, "verdict-report.mkv", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&checked), &[])
+        .await
+        .expect("insert");
+    let earlier = ItemId::new();
+    let attempt = allowed(
+        begin(earlier, &[72], checked.created_at - 1)
+            .await
+            .expect("begin"),
+    );
+    db.link_replacement(arr, "episode", &[72], checked.id, checked.created_at, "v")
+        .await
+        .expect("link");
+    assert_eq!(
+        db.replacement_successor(attempt).await.expect("query"),
+        Some(checked.id)
+    );
+    let (_, read) = db.health(checked.id).await.expect("query").expect("file");
+    let repairing = HealthStatus {
+        state: HealthState::Repairing,
+        ..read
+    };
+    let finish = Finish {
+        verdict: Some(CheckVerdict {
+            result: HealthResult::Damaged,
+            message: |path, result| format!("{path} {result:?}"),
+        }),
+        ..Finish::default()
+    };
+    assert!(
+        db.finish_health(checked.id, &repairing, Recheck::None, Recheck::None, finish)
+            .await
+            .expect("finish")
+    );
+    let rows = db.item_checks(earlier, 5).await.expect("query");
+    assert_eq!(
+        rows.iter()
+            .map(|r| (r.result, r.repair, r.message.as_deref()))
+            .collect::<Vec<_>>(),
+        [(
+            HealthResult::Damaged,
+            Repair::Replaced,
+            Some(format!("{} Damaged", checked.path).as_str())
+        )]
+    );
+    assert_eq!(
+        db.report_replacement(checked.id, HealthResult::Damaged, message, day15 + 3)
+            .await
+            .expect("report"),
+        0,
+        "reported once"
+    );
     db.prune_replacements(i64::MAX).await.expect("prune");
     db.delete_item(file.id).await.expect("delete");
+    db.delete_item(checked.id).await.expect("delete");
 }
 
 /// A file the user asked to repair, with an unfinished attempt that charged episode 31 and
@@ -1736,8 +1836,11 @@ async fn takeovers_and_late_records(db: &Db) {
         state: HealthState::Healthy,
         ..read
     };
-    let finish = |verdict| Finish {
-        verdict: Some(verdict),
+    let finish = |result| Finish {
+        verdict: Some(CheckVerdict {
+            result,
+            message: |_, _| String::new(),
+        }),
         ends_repair: true,
         ..Finish::default()
     };
