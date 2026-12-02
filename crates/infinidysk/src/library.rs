@@ -2124,12 +2124,21 @@ impl From<Gated> for Fault {
     }
 }
 
-/// Whether `path` is a folder; an error when it does not answer.
+/// Whether `path` is a folder; an error when it does not answer or cannot be looked at.
 async fn dir_exists(gates: &Gates, path: &str) -> Result<bool, Gated> {
     let at = PathBuf::from(path);
     gates
-        .run(Path::new(path), move |_| {
-            Ok(fs::metadata(at).is_ok_and(|m| m.is_dir()))
+        .run(Path::new(path), move |_| match fs::metadata(at) {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
         })
         .await
 }
@@ -3120,6 +3129,32 @@ mod tests {
             Action::Rewrite(p) if p == target.link(id)
         ));
         fs::remove_dir_all(mount).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_looked_at_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("infinidysk-dir-{}", ItemId::new()));
+        let (locked, file) = (root.join("locked"), root.join("file"));
+        fs::create_dir_all(locked.join("strm")).unwrap();
+        fs::write(&file, "x").unwrap();
+        let gates = Gates::new(gate::STALL);
+        let at = |p: &Path| p.display().to_string();
+        assert_eq!(dir_exists(&gates, &at(&root.join("gone"))).await, Ok(false));
+        assert_eq!(dir_exists(&gates, &at(&file.join("strm"))).await, Ok(false));
+        assert_eq!(
+            dir_exists(&gates, &at(&locked.join("strm"))).await,
+            Ok(true)
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads through a mode 000 folder; there is nothing to check then.
+        if fs::metadata(locked.join("strm")).is_err() {
+            let looked = dir_exists(&gates, &at(&locked.join("strm"))).await;
+            assert!(matches!(looked, Err(Gated::Failed(_))), "{looked:?}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
