@@ -1664,6 +1664,14 @@ impl Library {
                                         t.display()
                                     )));
                                 }
+                                // An earlier write may have landed without its folder's
+                                // sync. The source goes only once the target is durable; a
+                                // failed sync keeps the row at its intent, and the source.
+                                #[cfg(test)]
+                                let synced = stall::sync_point(&t, || root.sync(&t));
+                                #[cfg(not(test))]
+                                let synced = root.sync(&t);
+                                synced?;
                                 return Ok(Write::Done);
                             }
                         }

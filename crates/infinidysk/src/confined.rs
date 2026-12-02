@@ -144,6 +144,14 @@ impl Root {
         fsync(dir).map_err(unsynced)
     }
 
+    /// Syncs the folder of `path`, so what is at `path` survives a crash: for a write or
+    /// link found in place whose own sync may have failed.
+    pub fn sync(&self, path: &Path) -> io::Result<()> {
+        let (dirs, _) = self.split(path)?;
+        let chain = self.dirs(&dirs, None)?;
+        fsync(last(&chain)).map_err(unsynced)
+    }
+
     /// Removes the file at `path` if there, then the folders this empties, keeping the
     /// first `keep` folders below the root.
     pub fn remove(&self, path: &Path, keep: usize) -> io::Result<()> {

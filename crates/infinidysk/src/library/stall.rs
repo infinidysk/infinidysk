@@ -111,9 +111,34 @@ enum Fail {
     /// Before anything was put in place, while another writer leaves an unreadable file
     /// there.
     Before,
+    /// The write goes through; the sync of a target a later run finds in place fails.
+    Sync,
 }
 
 static FAILS: Mutex<Vec<(PathBuf, Fail)>> = Mutex::new(Vec::new());
+
+/// How a write to `path` is listed to fail in [`FAILS`].
+fn fail(path: &Path) -> Option<Fail> {
+    FAILS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .iter()
+        .find(|(p, _)| p == path)
+        .map(|(_, fail)| *fail)
+}
+
+/// The seam: runs `sync` unless the sync of the folder of `path` is in [`FAILS`].
+pub(super) fn sync_point(
+    path: &Path,
+    sync: impl FnOnce() -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    match fail(path) {
+        Some(Fail::Sync) => Err(crate::confined::unsynced(std::io::Error::other(
+            "the folder could not be synced",
+        ))),
+        _ => sync(),
+    }
+}
 
 /// The seam: runs `put` unless a write to `path` is in [`FAILS`], and fails it as listed.
 pub(super) fn fail_point(
@@ -122,14 +147,8 @@ pub(super) fn fail_point(
 ) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
 
-    let fail = FAILS
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .iter()
-        .find(|(p, _)| p == path)
-        .map(|(_, fail)| *fail);
-    match fail {
-        None => put(),
+    match fail(path) {
+        None | Some(Fail::Sync) => put(),
         Some(Fail::Landed) => {
             put()?;
             Err(crate::confined::unsynced(std::io::Error::other(
@@ -848,6 +867,73 @@ async fn a_write_that_fails_after_it_landed_keeps_its_intent() {
 
     let mut waiting = None;
     let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    assert!(matches!(left, Ok(false)), "the next run finishes the move");
+    assert!(target.exists());
+    assert!(
+        std::fs::symlink_metadata(&source).is_err(),
+        "the source is removed"
+    );
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+}
+
+/// A run that finds a landed target syncs its folder before it goes on. While that sync
+/// fails, the target may not survive a crash: the row stays at its intent and the source
+/// stays. Once the sync goes through, the move finishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_landed_target_whose_folder_cannot_be_synced_keeps_its_source() {
+    let f = Fixture::new().await;
+    let source = f.movies.join("a.mkv");
+    let target = f.movies.join("a.strm");
+    let item = f.link(&source);
+    let original = std::fs::read_link(&source)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let c = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: INTENT,
+        from_link: true,
+        to_link: false,
+        original,
+        written: "http://x/view/a.mkv?downloadKey=k".to_owned(),
+        owners: "[]".to_owned(),
+        reason: None,
+    };
+    f.db.put_conversion(&c).await.unwrap();
+    let settings = f.library.settings().await;
+    FAILS.lock().unwrap().push((target.clone(), Fail::Landed));
+    let stepped = f
+        .library
+        .steps(c, Vec::new(), false, &folders(&settings))
+        .await;
+    FAILS.lock().unwrap().retain(|(p, _)| *p != target);
+    assert!(matches!(stepped, Err(Fault::File(_))));
+    assert!(target.exists(), "the write landed");
+
+    FAILS.lock().unwrap().push((target.clone(), Fail::Sync));
+    let mut waiting = None;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let left = f
+        .library
+        .finish_unfinished(&settings, &mut waiting, &cancel)
+        .await;
+    FAILS.lock().unwrap().retain(|(p, _)| *p != target);
+    assert!(matches!(left, Ok(true)), "the row is left for a later run");
+    assert!(
+        std::fs::symlink_metadata(&source).is_ok(),
+        "the source stays while the target is not durable"
+    );
+    assert!(target.exists());
+    let rows = f.db.conversions().await.unwrap();
+    assert_eq!(rows.len(), 1, "the row stays");
+    assert_eq!(rows[0].state, INTENT);
+
     let left = f
         .library
         .finish_unfinished(&settings, &mut waiting, &cancel)
