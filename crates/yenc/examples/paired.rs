@@ -269,12 +269,14 @@ fn row(
 /// One decode row over `parts`: each payload must come back, then the three columns are
 /// timed. `batch` articles at a time are copied into the read buffer and then decoded, so
 /// that the timer runs seldom on small articles.
-fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: bool) -> Verdict {
-    let (native_crc, rust_crc): (Option<Crc>, Option<Crc>) = if with_crc {
-        (Some(rapidyenc::crc32), Some(rust::crc32))
-    } else {
-        (None, None)
-    };
+fn decode_row(
+    title: &str,
+    parts: &[Part],
+    batch: usize,
+    read: usize,
+    rust_crc: Option<Crc>,
+) -> Verdict {
+    let native_crc: Option<Crc> = rust_crc.map(|_| rapidyenc::crc32 as Crc);
     let columns = [
         (rapidyenc::decode_incremental as Decode, native_crc),
         (rapidyenc::decode_incremental as Decode, native_crc),
@@ -338,14 +340,10 @@ fn decode_row(title: &str, parts: &[Part], batch: usize, read: usize, with_crc: 
 }
 
 /// One CRC row over `data` in continuation chunks.
-fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool) -> Verdict {
+fn crc_row(title: &str, data: &[u8], chunk: usize, gated: bool, rust_crc: Crc) -> Verdict {
     let sum = |crc: Crc| data.chunks(chunk).fold(0, crc);
-    assert_eq!(
-        sum(rust::crc32),
-        sum(rapidyenc::crc32),
-        "{title}: wrong CRC"
-    );
-    let columns: [Crc; 3] = [rapidyenc::crc32, rapidyenc::crc32, rust::crc32];
+    assert_eq!(sum(rust_crc), sum(rapidyenc::crc32), "{title}: wrong CRC");
+    let columns: [Crc; 3] = [rapidyenc::crc32, rapidyenc::crc32, rust_crc];
     let mut pass = |column: usize| {
         let started = Instant::now();
         black_box(sum(columns[column]));
@@ -888,6 +886,39 @@ fn probe_level() {
     println!("{:.0}", speeds[speeds.len() / 2]);
 }
 
+/// The rows with a CRC, for the CRC of the product and then for each candidate that this
+/// CPU can run. A short run for one question: is a candidate as fast as rapidyenc's CRC
+/// here? A row below 100% is a result, so this mode has no exit code for it.
+fn crc_mode() {
+    let corpus = payload(ARTICLES * ARTICLE);
+    let article = &corpus[..ARTICLE];
+    let parts = articles(&corpus, ARTICLE);
+    // SAFETY: plain getter, called after `articles` above initialised rapidyenc.
+    let crc_kernel = unsafe { rapidyenc_crc_kernel() };
+    println!(
+        "{} {}: rapidyenc CRC kernel {crc_kernel:#x}; Rust decode kernel {}",
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        rust::kernel(),
+    );
+    let product: (&str, Crc) = ("product (crc32fast)", rust::crc32);
+    for (name, crc) in std::iter::once(product).chain(rust::crc_candidates()) {
+        println!();
+        println!("CRC: {name}");
+        println!();
+        println!(
+            "| Row | rapidyenc MB/s | rapidyenc again | Rust MB/s | Rust / rapidyenc | Gate |"
+        );
+        println!("|---|---:|---:|---:|---:|---|");
+        let title = "article, decode then CRC, 128 KiB reads";
+        decode_row(title, &parts, 1, 128 * 1024, Some(crc));
+        crc_row("CRC-32, 128 KiB chunks", article, 128 * 1024, true, crc);
+        crc_row("CRC-32, 64 KiB chunks", article, 65_536, true, crc);
+        crc_row("CRC-32, 1 KiB chunks", article, 1024, false, crc);
+        crc_row("CRC-32, 32-byte chunks", article, 32, false, crc);
+    }
+}
+
 fn main() {
     if store_bypass_off() {
         println!("The kernel refused to turn the store bypass mitigation on.");
@@ -900,6 +931,7 @@ fn main() {
         Some("--probe") => return probe(),
         Some("--probe-one") => return probe_one(),
         Some("--probe-level") => return probe_level(),
+        Some("--crc") => return crc_mode(),
         _ => {}
     }
     let corpus = payload(ARTICLES * ARTICLE);
@@ -934,10 +966,13 @@ fn main() {
         ("article, 1 KiB reads", 1024),
         ("article, 1460-byte reads", 1460),
     ] {
-        gate(title, decode_row(title, &parts, 1, read, false));
+        gate(title, decode_row(title, &parts, 1, read, None));
     }
     let title = "article, decode then CRC, 128 KiB reads";
-    gate(title, decode_row(title, &parts, 1, 128 * 1024, true));
+    gate(
+        title,
+        decode_row(title, &parts, 1, 128 * 1024, Some(rust::crc32)),
+    );
 
     // The speed-test inputs of node-yencode, and a stuffed dot on every line. The first
     // two repeat one byte, so one article of each says everything.
@@ -956,13 +991,13 @@ fn main() {
         ("twice the escape rate", &twice[..]),
     ] {
         let parts = articles(data, ARTICLE);
-        gate(title, decode_row(title, &parts, 1, 128 * 1024, false));
+        gate(title, decode_row(title, &parts, 1, 128 * 1024, None));
     }
     let title = "4 KiB articles, each one different";
     let small = articles(&corpus[..SMALL_ARTICLES_FROM], 4096);
     gate(
         title,
-        decode_row(title, &small, ARTICLE / 4096, 128 * 1024, false),
+        decode_row(title, &small, ARTICLE / 4096, 128 * 1024, None),
     );
     // rapidyenc's encoder escapes a leading dot; many posters do not, and NNTP stuffs it.
     let title = "every line starts with a stuffed dot";
@@ -971,7 +1006,7 @@ fn main() {
         .repeat(ARTICLE / 128);
     let stuffed = [&stuffed[..], b"=yend\r\n.\r\n"].concat();
     let stuffed = [(&dots[..ARTICLE / 128 * 128], stuffed)];
-    gate(title, decode_row(title, &stuffed, 1, 128 * 1024, false));
+    gate(title, decode_row(title, &stuffed, 1, 128 * 1024, None));
 
     // The CRC rows do not depend on the decode kernel, so a run that only compares decode
     // kernels leaves them out.
@@ -980,11 +1015,11 @@ fn main() {
             ("CRC-32, 128 KiB chunks", 128 * 1024),
             ("CRC-32, 64 KiB chunks", 65_536),
         ] {
-            gate(title, crc_row(title, article, chunk, true));
+            gate(title, crc_row(title, article, chunk, true, rust::crc32));
         }
         // The per-call cost on short buffers, as archive headers are. Speed does not matter
         // there.
-        let short = crc_row("CRC-32, 32-byte chunks", article, 32, false);
+        let short = crc_row("CRC-32, 32-byte chunks", article, 32, false, rust::crc32);
         noisy += usize::from(short == Verdict::Noisy);
     }
 

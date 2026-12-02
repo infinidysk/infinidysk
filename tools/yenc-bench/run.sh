@@ -44,6 +44,7 @@ product=d9b035e6
 case "${1:-}" in
   perf) echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2 ;;
   full) echo 'This mode times every kernel variant and takes 6 to 60 minutes. Please keep the machine quiet.' >&2 ;;
+  crc) echo 'This mode times the CRC-32 only and takes about a minute. Please keep the machine quiet.' >&2 ;;
   *) echo 'The benchmark runs up to four times, then a short probe, and takes 3 to 10 minutes. Please keep the machine quiet.' >&2 ;;
 esac
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2
@@ -188,6 +189,16 @@ perf_mode() {
 if [ "${1:-}" = perf ]; then
   echo
   perf_mode
+  echo
+  host
+  echo '```'
+  exit "$broken"
+fi
+# Optional mode: docker run --rm ghcr.io/infinidysk/yenc-bench crc
+# The rows with a CRC, for the CRC of the product and for each candidate to replace it.
+if [ "${1:-}" = crc ]; then
+  echo
+  timed paired --crc
   echo
   host
   echo '```'

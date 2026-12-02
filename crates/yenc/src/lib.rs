@@ -219,6 +219,49 @@ pub mod rust {
         hasher.update(data);
         hasher.finalize()
     }
+
+    /// Benchmark branch only: the CRC-32 candidates that this CPU can run, by name.
+    pub fn crc_candidates() -> Vec<(&'static str, fn(u32, &[u8]) -> u32)> {
+        #[cfg(target_arch = "aarch64")]
+        if std::arch::is_aarch64_feature_detected!("crc") {
+            return vec![("candidate: one crc32x chain", crc32_chain)];
+        }
+        Vec::new()
+    }
+
+    /// Benchmark branch only: CRC-32 with one chain of `crc32x` instructions, as rapidyenc
+    /// computes it on arm64. `crc32fast` runs three chains side by side and merges them. On
+    /// a Cortex-A53 that was at 67 to 70% of rapidyenc.
+    #[cfg(target_arch = "aarch64")]
+    fn crc32_chain(crc: u32, data: &[u8]) -> u32 {
+        /// SAFETY: the CPU has the `crc` feature.
+        #[target_feature(enable = "crc")]
+        unsafe fn chain(crc: u32, data: &[u8]) -> u32 {
+            use core::arch::aarch64::{__crc32b, __crc32d};
+            let head = data.as_ptr().align_offset(8).min(data.len());
+            let (head, rest) = data.split_at(head);
+            let (words, tail) = rest.as_chunks::<8>();
+            let mut crc = !crc;
+            for &byte in head {
+                crc = __crc32b(crc, byte);
+            }
+            let mut blocks = words.chunks_exact(8);
+            for block in &mut blocks {
+                for word in block {
+                    crc = __crc32d(crc, u64::from_le_bytes(*word));
+                }
+            }
+            for word in blocks.remainder() {
+                crc = __crc32d(crc, u64::from_le_bytes(*word));
+            }
+            for &byte in tail {
+                crc = __crc32b(crc, byte);
+            }
+            !crc
+        }
+        // SAFETY: `crc_candidates` lists this function only when the CPU has `crc`.
+        unsafe { chain(crc, data) }
+    }
 }
 
 #[cfg(test)]

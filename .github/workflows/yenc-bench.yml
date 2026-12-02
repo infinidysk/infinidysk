@@ -48,6 +48,7 @@ jobs:
           docker run --rm "$IMAGE:${{ matrix.arch }}"
           # Every kernel variant too, so that a wrong byte in one of them also stops the push.
           docker run --rm "$IMAGE:${{ matrix.arch }}" full
+          docker run --rm "$IMAGE:${{ matrix.arch }}" crc
           # The optional mode too. A runner has no hardware counters, so this only shows
           # that the mode runs to its end.
           docker run --rm --privileged "$IMAGE:${{ matrix.arch }}" perf
