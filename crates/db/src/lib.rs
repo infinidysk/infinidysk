@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 mod backup;
 mod fold;
+mod handoffs;
 mod items;
 pub mod legacy_repairs;
 pub mod metrics;
@@ -30,6 +31,8 @@ pub mod replacements;
 pub mod transfer;
 
 pub use backup::{FileCheck, check_file, latest_sqlite_schema};
+pub use handoffs::Handoff;
+use handoffs::insert_handoff;
 
 /// The SQLite migrations; [`check_file`] compares a backup's history with them.
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
@@ -805,38 +808,6 @@ pub struct UnreadMember {
     pub other_history: bool,
 }
 
-/// A file written outside the tree for an Arr to import (a STRM or a copied subtitle).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Handoff {
-    pub path: String,
-    /// The item it points at or copies.
-    pub item: ItemId,
-    /// The job it was handed off with; absent when C# recorded none or its history row
-    /// was not imported.
-    pub job: Option<JobId>,
-    /// Set for copies, which hold the item's bytes.
-    pub size: Option<u64>,
-}
-
-#[derive(sqlx::FromRow)]
-struct HandoffRow {
-    path: String,
-    item_id: Uuid,
-    job_id: Option<Uuid>,
-    size: Option<i64>,
-}
-
-impl From<HandoffRow> for Handoff {
-    fn from(r: HandoffRow) -> Self {
-        Self {
-            path: r.path,
-            item: ItemId(r.item_id),
-            job: r.job_id.map(JobId),
-            size: r.size.map(i64::cast_unsigned),
-        }
-    }
-}
-
 /// A library pointer being converted to another name, as journalled.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Conversion {
@@ -883,23 +854,6 @@ impl From<ConversionRow> for Conversion {
             reason: r.reason,
         }
     }
-}
-
-/// Records handoff row `$f` on executor `$tx`; `$conflict` follows `ON CONFLICT (path)`.
-macro_rules! insert_handoff {
-    ($tx:expr, $f:expr, $conflict:literal) => {
-        sqlx::query(concat!(
-            "INSERT INTO handoff_files (path, item_id, job_id, size) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (path) ",
-            $conflict
-        ))
-        .bind(&$f.path)
-        .bind($f.item.0)
-        .bind($f.job.map(|j| j.0))
-        .bind($f.size.map(u64::cast_signed))
-        .execute(&mut *$tx)
-        .await?;
-    };
 }
 
 /// Inserts `$blobs` then `$items` (parents before children) on executor `$tx`.
@@ -1740,81 +1694,6 @@ impl Db {
             tx.commit().await?;
         });
         Ok(stamped)
-    }
-
-    /// Records files written outside the tree for an Arr to import; an existing path is
-    /// left alone.
-    pub async fn record_handoffs(&self, files: &[Handoff]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for f in files {
-                insert_handoff!(tx, f, "DO NOTHING");
-            }
-            tx.commit().await?;
-        });
-        Ok(())
-    }
-
-    /// Sets the job of recorded handoffs that have none, where the recorded path and item
-    /// both match and the job's history row exists. A handoff without a job is skipped.
-    /// Returns how many rows changed.
-    pub async fn fill_handoff_jobs(&self, files: &[Handoff]) -> Result<u64, Error> {
-        let sql = "UPDATE handoff_files SET job_id = $3 \
-                   WHERE path = $1 AND item_id = $2 AND job_id IS NULL \
-                   AND EXISTS (SELECT 1 FROM history WHERE id = $3)";
-        let mut filled = 0;
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for f in files {
-                let Some(job) = f.job else { continue };
-                let done = sqlx::query(sql)
-                    .bind(&f.path)
-                    .bind(f.item.0)
-                    .bind(job.0)
-                    .execute(&mut *tx)
-                    .await?;
-                filled += done.rows_affected();
-            }
-            tx.commit().await?;
-        });
-        Ok(filled)
-    }
-
-    /// The item a handoff file at `path` points at.
-    pub async fn handoff_item(&self, path: &str) -> Result<Option<ItemId>, Error> {
-        let id: Option<Uuid> = on!(self, pool => sqlx::query_scalar(
-            "SELECT item_id FROM handoff_files WHERE path = $1",
-        )
-        .bind(path)
-        .fetch_optional(pool)
-        .await?);
-        Ok(id.map(ItemId))
-    }
-
-    /// Handoff files whose item, or whose job's history row, is gone.
-    pub async fn stale_handoffs(&self) -> Result<Vec<Handoff>, Error> {
-        let rows: Vec<HandoffRow> = on!(self, pool => sqlx::query_as(
-            "SELECT path, item_id, job_id, size FROM handoff_files f \
-             WHERE NOT EXISTS (SELECT 1 FROM items WHERE id = f.item_id) \
-             OR (job_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM history WHERE id = f.job_id))",
-        )
-        .fetch_all(pool)
-        .await?);
-        Ok(rows.into_iter().map(Handoff::from).collect())
-    }
-
-    pub async fn forget_handoffs(&self, paths: &[String]) -> Result<(), Error> {
-        on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            for path in paths {
-                sqlx::query("DELETE FROM handoff_files WHERE path = $1")
-                    .bind(path)
-                    .execute(&mut *tx)
-                    .await?;
-            }
-            tx.commit().await?;
-        });
-        Ok(())
     }
 
     /// Queues the job with its NZB blob. A stored blob with the job's `nzb_blob` id is
