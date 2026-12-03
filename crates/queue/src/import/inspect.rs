@@ -1004,6 +1004,7 @@ mod tests {
             waits: Mutex::default(),
         });
         job.bodies()
+            .entries
             .insert("cut@loopback".into(), Held::cut(posted, HEAD, LEN as usize));
         let meta = FileMeta::Multipart(MultipartFile {
             parts: vec![FilePart {

@@ -525,6 +525,29 @@ struct Volume {
     crypt: Option<Crypt>,
 }
 
+/// Articles held by the job and the size at which to check for cache evictions again.
+struct Bodies {
+    entries: HashMap<String, Held>,
+    next_sweep: usize,
+}
+
+impl Default for Bodies {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_sweep: SWEEP_EVERY,
+        }
+    }
+}
+
+impl Bodies {
+    fn sweep(&mut self) {
+        self.entries.values_mut().for_each(Held::settle);
+        let len = self.entries.len();
+        self.next_sweep = len.saturating_add(SWEEP_EVERY.max(len / 64));
+    }
+}
+
 /// One import's access to the providers.
 // ponytail: the budget is per attempt; requests of a cancelled attempt that are still
 // draining do not count against the next one. Carry the slot in the transport ticket if
@@ -540,7 +563,7 @@ struct Job {
     blocklist: Vec<String>,
     /// Validated bodies by message-id: first and last segments and archive headers, read
     /// again by later steps. Articles read only for headers keep just their ends.
-    bodies: Mutex<HashMap<String, Held>>,
+    bodies: Mutex<Bodies>,
     /// Archive password from the NZB name or its metadata.
     password: Option<String>,
     /// Keys derived from `password`, once per KDF: volumes of a set share one salt.
@@ -558,13 +581,13 @@ impl Job {
 
     /// The bodies. One the segment cache has let go of is cut when it is read
     /// ([`Job::head`], [`Job::held`]) and by the next sweep ([`Job::step`], [`Job::hold`]).
-    fn bodies(&self) -> MutexGuard<'_, HashMap<String, Held>> {
+    fn bodies(&self) -> MutexGuard<'_, Bodies> {
         self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Cuts every body the segment cache has let go of.
     fn sweep(&self) {
-        self.bodies().values_mut().for_each(Held::settle);
+        self.bodies().sweep();
     }
 
     /// Starts `step`, after a sweep.
@@ -579,21 +602,20 @@ impl Job {
     /// the walks stay linear in the bodies held.
     fn hold(&self, id: String, held: Held) {
         let mut bodies = self.bodies();
-        if bodies.insert(id, held).is_none()
-            && bodies
-                .len()
-                .is_multiple_of(SWEEP_EVERY.max(bodies.len() / 64))
-        {
-            bodies.values_mut().for_each(Held::settle);
+        if bodies.entries.insert(id, held).is_none() && bodies.entries.len() >= bodies.next_sweep {
+            bodies.sweep();
         }
     }
 
     /// What the job keeps of the start of article `id`: at least [`HEAD`] bytes, or all.
     fn head(&self, id: &str) -> Bytes {
-        self.bodies().get_mut(id).map_or_else(Bytes::new, |held| {
-            held.settle();
-            held.head.clone()
-        })
+        self.bodies()
+            .entries
+            .get_mut(id)
+            .map_or_else(Bytes::new, |held| {
+                held.settle();
+                held.head.clone()
+            })
     }
 
     /// Bytes `range` of article `id` and its decoded length, when the job keeps them and
@@ -605,7 +627,7 @@ impl Job {
         {
             return None;
         }
-        self.bodies().get_mut(id).and_then(|held| {
+        self.bodies().entries.get_mut(id).and_then(|held| {
             // Read first: a body still whole serves any range.
             let read = held.get(range).map(<[u8]>::to_vec);
             held.settle();
@@ -657,7 +679,7 @@ impl Articles for Job {
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
-            let cached = self.bodies().get(id).and_then(Held::data).cloned();
+            let cached = self.bodies().entries.get(id).and_then(Held::data).cloned();
             if let Some(data) = &cached
                 && !self
                     .client
@@ -852,13 +874,11 @@ async fn plan(
         })
         .collect();
     // Later steps read only wanted files again.
-    {
-        let mut bodies = job.bodies();
-        for (i, input) in inputs.iter().enumerate() {
-            if input.first.is_some() && wanted.binary_search(&i).is_err() {
-                bodies.remove(&input.ids[0]);
-            }
-        }
+    if wanted.len() < inputs.len() {
+        let keep: HashSet<&str> = wanted.iter().map(|&i| inputs[i].ids[0].as_str()).collect();
+        job.bodies()
+            .entries
+            .retain(|id, _| keep.contains(id.as_str()));
     }
     let wanted_media = wanted
         .iter()
@@ -1239,6 +1259,7 @@ async fn read_par2(
     let par2 = |i: usize| {
         firsts[i].as_ref()?;
         job.bodies()
+            .entries
             .get(&nzb.files[i].segments[0].id)
             .and_then(Held::data)
             .filter(|data| data.starts_with(PAR2_MAGIC))
@@ -1727,6 +1748,7 @@ impl Volume {
         let cached = !segment.id.is_empty()
             && job
                 .bodies()
+                .entries
                 .get(&segment.id)
                 .is_some_and(|held| held.data().is_some());
         let data = if job.inspected() && !cached && !segment.id.is_empty() {
@@ -1759,7 +1781,11 @@ impl Volume {
         let out = slice(&data);
         if !segment.id.is_empty() {
             // A read between the kept ends of a cut article keeps it cut.
-            let cut = job.bodies().get(&segment.id).map_or(0..0, Held::dropped);
+            let cut = job
+                .bodies()
+                .entries
+                .get(&segment.id)
+                .map_or(0..0, Held::dropped);
             job.hold(segment.id.clone(), Held::cut(data, cut.start, cut.end));
         }
         Ok(out)
@@ -2998,6 +3024,7 @@ mod tests {
     /// Bytes the job holds now.
     fn held_bytes(job: &Job) -> usize {
         job.bodies()
+            .entries
             .values()
             .map(|held| held.head.len() + held.tail.len())
             .sum()
@@ -3126,7 +3153,7 @@ mod tests {
         assert_eq!(kept(&job), whole);
         {
             let cached = cache.lock().unwrap();
-            assert!(job.bodies().values().all(|held| {
+            assert!(job.bodies().entries.values().all(|held| {
                 held.data()
                     .is_some_and(|data| cached.iter().any(|c| c.as_ptr() == data.as_ptr()))
             }));
@@ -3180,6 +3207,49 @@ mod tests {
             held_bytes(&job),
             2 * 100_000 + (SWEEP_EVERY - 2) * (HEAD + TAIL)
         );
+    }
+
+    #[tokio::test]
+    async fn growth_sweeps_visit_a_linear_number_of_entries() {
+        let job = job(
+            &Arc::new(Client::new([])),
+            &Rules::default(),
+            None,
+            Arc::default(),
+            None,
+            None,
+            false,
+        );
+        let mut next = SWEEP_EVERY;
+        let mut visits = 0;
+        for len in 1..=100_000 {
+            job.hold(len.to_string(), Held::whole(Bytes::new()));
+            let scheduled = job.bodies().next_sweep;
+            if scheduled != next {
+                assert_eq!(len, next);
+                visits += len;
+                next = scheduled;
+            }
+        }
+        assert!(visits > 100_000 && visits < 70 * 100_000);
+    }
+
+    #[tokio::test]
+    async fn blocked_file_sharing_a_first_article_preserves_the_wanted_body() {
+        let (server, job, mut nzb, _) = plan_posted(&[("a.mkv".into(), vec![7; 500])], 1_000).await;
+        let mut blocked = nzb.files[0].clone();
+        blocked.subject = "a.nfo".into();
+        nzb.files.push(blocked);
+        let (outputs, _) = plan(&job, &nzb, 0, Instant::now(), &mut Timings::default())
+            .await
+            .unwrap();
+        let [output] = &outputs[..] else {
+            panic!("only the wanted file is imported")
+        };
+        let before = server.body_commands();
+        let volume = Volume::of(output.path.join("/"), &output.meta);
+        assert_eq!(volume.read(&job, 0, 1).await.unwrap(), [7]);
+        assert_eq!(server.body_commands(), before);
     }
 
     #[tokio::test]
@@ -3269,8 +3339,9 @@ mod tests {
             waits: Mutex::default(),
         });
         job.bodies()
+            .entries
             .insert(String::new(), Held::whole(Bytes::from_static(b"bad")));
-        job.bodies().insert(
+        job.bodies().entries.insert(
             "named@loopback".into(),
             Held::whole(Bytes::from_static(b"old")),
         );
@@ -3329,7 +3400,13 @@ mod tests {
             b"new"
         );
         assert_eq!(
-            job.bodies().get("").unwrap().data().unwrap().as_ref(),
+            job.bodies()
+                .entries
+                .get("")
+                .unwrap()
+                .data()
+                .unwrap()
+                .as_ref(),
             b"bad"
         );
         corrupt.store(true, Ordering::Relaxed);
