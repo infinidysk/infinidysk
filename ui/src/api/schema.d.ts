@@ -613,7 +613,8 @@ export interface paths {
         put?: never;
         /**
          * Starts a repair now, whatever the checks found: the Arr that imported the file is
-         *     asked for a replacement and the file is hidden meanwhile. The repair budget applies.
+         *     asked for a replacement and the file is hidden meanwhile. The file's repair budget
+         *     applies; the per-media replacement limit allows this one request past it.
          */
         post: operations["post_repair"];
         delete?: never;

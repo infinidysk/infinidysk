@@ -219,6 +219,47 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
     assert!(result.last_check.is_some());
 }
 
+/// A repair the user asks for while a check reads the file wins over the check's older
+/// result: the file stays repairing, and the request keeps its grant.
+#[tokio::test]
+async fn a_repair_requested_during_a_check_is_not_undone_by_it() {
+    let (articles, len) = mkv("requested-during-check");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Unchecked;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let checks = db.item_checks(item.id, 10).await.unwrap().len();
+    let (arrived, release) = server.hold_article(&articles[0].message_id);
+    let checking = tokio::spawn(async move { health.step().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.request_repair(item.id, infinidysk_db::now_ms())
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    assert!(checking.await.unwrap());
+    let (_, after) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(after.state, HealthState::Repairing);
+    assert_eq!(db.item_checks(item.id, 10).await.unwrap().len(), checks);
+    assert!(
+        !db.grant_replacement(item.id, &item.path, infinidysk_db::now_ms())
+            .await
+            .unwrap(),
+        "the request keeps its grant"
+    );
+}
+
 #[tokio::test]
 async fn a_degraded_item_queues_par2_without_asking_arr_to_replace_it() {
     let (mut articles, len) = mkv("degraded-repair");
@@ -1265,7 +1306,7 @@ async fn a_restart_during_the_wait_does_not_blocklist_again() {
 }
 
 /// A Sonarr whose search for the season runs on: phase 0 runs, phase 1 fails, phase 2 ends
-/// with no grab or one failed and one pending.
+/// with no grab or one failed and one pending, phase 3 ends with no grab.
 async fn slow(
     State((log, phase, grabbed)): State<(Log, Arc<AtomicU8>, bool)>,
     req: Request,
@@ -1553,7 +1594,9 @@ async fn reset_during_the_owner_lookup(end: End) {
     }
 
     // The next step has read that status when its owner lookup makes the first Arr call.
-    phase.store(1, Ordering::Relaxed);
+    // At the limit the search ended without a grab, so the step needs the delete and
+    // search the limit denies; otherwise the Arr fails while it waits.
+    phase.store(if end == End::Limit { 3 } else { 1 }, Ordering::Relaxed);
     gate.fail.store(end == End::Lookup, Ordering::Relaxed);
     gate.armed.store(true, Ordering::Relaxed);
     let step = tokio::spawn(async move { health.step().await });
@@ -1597,28 +1640,279 @@ async fn reset_during_the_owner_lookup(end: End) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_is_searched_again_when_its_replacement_fails() {
-    failed_replacement(false).await;
+    failed_replacement(Scenario::Plain).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hidden_file_waits_while_another_replacement_is_queued() {
-    failed_replacement(true).await;
+    failed_replacement(Scenario::Requeued).await;
 }
 
-async fn failed_replacement(queued: bool) {
+/// The Arr queued the replacement by itself, so hiding charged nothing; when it fails
+/// after other repairs filled the limit, the file stays hidden until its wait expires.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_replacement_we_did_not_ask_for_is_not_searched_again_past_the_limit() {
+    failed_replacement(Scenario::UnchargedAtLimit).await;
+}
+
+/// Other repairs filled the limit before this one, and the Arr queued a replacement by
+/// itself: the file hides while it arrives, and nothing is asked of the Arr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_limit_still_hides_a_file_whose_replacement_is_queued() {
+    failed_replacement(Scenario::FullAtStart(Limit::Replacements)).await;
+}
+
+/// Other repairs used the episode's searches, and the Arr queued a replacement by itself:
+/// the file hides while it arrives, and nothing is asked of the Arr.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_full_search_limit_still_hides_a_file_whose_replacement_is_queued() {
+    failed_replacement(Scenario::FullAtStart(Limit::Searches)).await;
+}
+
+/// By the time its replacement fails, the file also covers episode 6, which other repairs
+/// brought to the limit: deleting it would replace episode 6 past the limit, so nothing is
+/// deleted or searched.
+#[tokio::test(flavor = "multi_thread")]
+async fn searching_again_checks_the_limit_of_media_the_file_now_covers() {
+    failed_replacement(Scenario::Grows).await;
+}
+
+/// The Arr queued a replacement by itself, which failed. The fallback delete and search
+/// starts before its first call, so the import of the fallback's download that arrives
+/// while the call is still in flight links to the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_import_during_the_fallback_call_links_its_file() {
+    failed_replacement(Scenario::InFlight).await;
+}
+
+/// The fallback's delete goes through and its search fails. Its next step searches on
+/// the same attempt, with no second delete, though the limit is full by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_whose_search_failed_searches_on_its_own_attempt() {
+    failed_replacement(Scenario::SearchFails {
+        expired: false,
+        read_fails: false,
+        exhausted: false,
+    })
+    .await;
+}
+
+/// As above, for a file whose budget is spent and whose wait ran out. Giving up then
+/// would leave the Arr without the file and without a search, so the file stays hidden
+/// and the next look searches.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_fallback_whose_search_failed_outlasts_the_wait_and_the_budget() {
+    failed_replacement(Scenario::SearchFails {
+        expired: false,
+        read_fails: false,
+        exhausted: true,
+    })
+    .await;
+}
+
+/// As above, with the Arr still down when the wait ran out, so the next repair finishes
+/// the fallback instead of starting a replacement the limit refuses.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_finishes_a_fallback_whose_search_failed() {
+    failed_replacement(Scenario::SearchFails {
+        expired: true,
+        read_fails: false,
+        exhausted: false,
+    })
+    .await;
+}
+
+/// As above, with the Arr's reads failing on the first try to finish the fallback. The
+/// reads come before the charge, so the failed try spends none of the episode's searches
+/// and the next one still searches with the last.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_while_finishing_a_fallback_spends_no_search() {
+    failed_replacement(Scenario::SearchFails {
+        expired: true,
+        read_fails: true,
+        exhausted: false,
+    })
+    .await;
+}
+
+/// The file's budget is spent and its wait ran out when the Arr cannot say whether the
+/// replacement failed. The repair does not end on a read that failed: the file stays
+/// hidden, and the next look finds the failed replacement and searches again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_at_the_end_of_the_wait_does_not_end_the_repair() {
+    failed_replacement(Scenario::ReadFails).await;
+}
+
+/// The Arr's own search grabbed a known download after the blocklist: only a file from
+/// that download replaces the file, even one another download brought during the wait.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_grab_seen_after_the_blocklist_links_only_its_own_file() {
+    failed_replacement(Scenario::Grabbed).await;
+}
+
+/// A limit that is full before a repair starts.
+#[derive(Clone, Copy)]
+enum Limit {
+    Replacements,
+    Searches,
+}
+
+/// Fills the replacement limit of `episode` with attempts of other files.
+async fn fill_limit(db: &Db, episode: i64) {
+    let now = infinidysk_db::now_ms();
+    for _ in 0..infinidysk_db::replacements::REPLACEMENT_LIMIT {
+        let admission = db
+            .begin_replacement(
+                ItemId::new(),
+                "/p",
+                uuid::Uuid::nil(),
+                "episode",
+                &[episode],
+                false,
+                now,
+            )
+            .await
+            .unwrap();
+        let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+}
+
+/// What a [`failed_replacement`] run sets up.
+#[derive(Clone, Copy)]
+enum Scenario {
+    /// The repair blocklists, and the grab it brings fails.
+    Plain,
+    /// As `Plain`, and the Arr queues another replacement once the first fails.
+    Requeued,
+    /// The Arr queued a replacement by itself, and the limit is full when it fails.
+    UnchargedAtLimit,
+    /// As `UnchargedAtLimit`, with `Limit` full before the repair starts.
+    FullAtStart(Limit),
+    /// As `Plain`; the file also covers episode 6, at its limit, when the grab fails.
+    Grows,
+    /// The Arr queued a replacement by itself, which fails; the fallback's import arrives
+    /// during its delete.
+    InFlight,
+    /// As `Plain`; the fallback's delete goes through, its search fails once, and the
+    /// limit fills. With `expired`, the file's wait ran out before the next step. With
+    /// `read_fails`, the Arr's reads fail on the first try to finish the fallback. With
+    /// `exhausted`, the file's budget is spent and its wait ran out before the fallback.
+    SearchFails {
+        expired: bool,
+        read_fails: bool,
+        exhausted: bool,
+    },
+    /// As `Plain`, ending once the file hides with the grab the blocklist brought. Another
+    /// download's file is imported during the wait.
+    Grabbed,
+    /// As `Plain`, for a file whose budget is spent and whose wait ran out; the Arr's
+    /// commands cannot be read on the first look after the grab failed.
+    ReadFails,
+}
+
+/// The fake Arr of [`failed_replacement`].
+#[derive(Clone)]
+struct FakeArr {
+    log: Log,
+    phase: Arc<AtomicU8>,
+    queued: bool,
+    grabbed_at: String,
+    grows: bool,
+    /// Imports the fallback's file during the delete.
+    in_flight: Option<Db>,
+    /// Keeps the episode without a file once it is deleted, and fails the next search.
+    search_fails: Option<(Arc<AtomicBool>, Arc<AtomicBool>)>,
+    /// Fails the next read of the Arr's commands while set.
+    read_fails: Arc<AtomicBool>,
+    /// Imports another download's file during the blocklist's wait.
+    during_wait: Option<Db>,
+}
+
+async fn failed_replacement(scenario: Scenario) {
     // Phase 0 is before the blocklist, phase 1 has the replacement grabbed, phase 2 failed.
-    async fn arr(
-        State((log, phase, queued, grabbed_at)): State<(Log, Arc<AtomicU8>, bool, String)>,
-        req: Request,
-    ) -> Json<Value> {
+    async fn arr(State(fake): State<FakeArr>, req: Request) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let FakeArr {
+            log,
+            phase,
+            queued,
+            grabbed_at,
+            grows,
+            in_flight,
+            search_fails,
+            read_fails,
+            during_wait,
+        } = fake;
         let call = format!("{} {}", req.method(), req.uri());
+        if call == "GET /api/v3/command" && read_fails.swap(false, Ordering::Relaxed) {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        // Another download brings a file for the episode while the repair waits for the
+        // grab its blocklist starts.
+        if let Some(db) = during_wait.filter(|_| call.starts_with("POST /api/v3/history/failed/")) {
+            let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+            let other =
+                Item::child(&content, "other.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+            db.insert(std::slice::from_ref(&other), &[]).await.unwrap();
+            infinidysk_health::replacement_imported(
+                &db,
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                other.id,
+                "other",
+            )
+            .await
+            .unwrap();
+        }
+        if let Some((deleted, fail)) = search_fails {
+            if call == "DELETE /api/v3/episodefile/7" {
+                deleted.store(true, Ordering::Relaxed);
+                log.0.lock().unwrap().push(call);
+                return Json(json!({})).into_response();
+            }
+            if call == "GET /api/v3/episode/5" && deleted.load(Ordering::Relaxed) {
+                return Json(json!({ "episodeFileId": 0 })).into_response();
+            }
+            if call == "POST /api/v3/command" && fail.swap(false, Ordering::Relaxed) {
+                log.0.lock().unwrap().push(format!("503 {call}"));
+                return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+        }
+        // The fallback's download is imported before the delete's reply returns.
+        if let Some(db) = in_flight.filter(|_| call == "DELETE /api/v3/episodefile/7") {
+            let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+            let successor = Item::child(
+                &content,
+                "fallback.mkv",
+                infinidysk_core::ItemKind::Directory,
+            )
+            .unwrap();
+            db.insert(std::slice::from_ref(&successor), &[])
+                .await
+                .unwrap();
+            infinidysk_health::replacement_imported(
+                &db,
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                successor.id,
+                "fallback",
+            )
+            .await
+            .unwrap();
+        }
         if call == "POST /api/v3/command" {
             let body = axum::body::to_bytes(req.into_body(), 1 << 16)
                 .await
                 .unwrap();
             let command: Value = serde_json::from_slice(&body).unwrap();
             log.0.lock().unwrap().push(format!("{call} {command}"));
-            return Json(json!({}));
+            return Json(json!({})).into_response();
         }
         if call.starts_with("POST /api/v3/history/failed/") {
             phase.store(1, Ordering::Relaxed);
@@ -1626,6 +1920,14 @@ async fn failed_replacement(queued: bool) {
         let phase = phase.load(Ordering::Relaxed);
         let answer = match call.as_str() {
             "GET /api/v3/command" => json!([]),
+            c if grows && phase == 2 && c.contains("eventType=3") => json!({ "records": [
+                { "id": 21, "episodeId": 5, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+                { "id": 22, "episodeId": 6, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+            ]}),
             c if c.ends_with("&episodeId=5") && phase > 0 => json!({ "records": [{
                 "id": 40, "downloadId": "new", "date": grabbed_at, "data": {},
             }]}),
@@ -1633,14 +1935,39 @@ async fn failed_replacement(queued: bool) {
                 json!({ "records": [{ "id": 41, "downloadId": "new", "data": {} }] })
             }
             "GET /api/v3/history?downloadId=new&eventType=4&pageSize=1" => json!({ "records": [] }),
-            c if c.starts_with("GET /api/v3/queue/details") && phase == 2 && queued => {
+            c if c.starts_with("GET /api/v3/queue/details")
+                && ((phase == 2 && queued) || phase == 3) =>
+            {
                 json!([{ "downloadId": "other" }])
             }
-            _ => return sonarr(State(log), req).await,
+            _ => return sonarr(State(log), req).await.into_response(),
         };
         log.0.lock().unwrap().push(call);
-        Json(answer)
+        Json(answer).into_response()
     }
+
+    let queued = matches!(scenario, Scenario::Requeued);
+    let (search_fails, read_fails, exhausted) = match scenario {
+        Scenario::SearchFails {
+            expired,
+            read_fails,
+            exhausted,
+        } => (Some(expired), read_fails, exhausted),
+        _ => (None, false, false),
+    };
+    let fail_read = Arc::new(AtomicBool::new(false));
+    let deleted = Arc::new(AtomicBool::new(false));
+    let fail_search = Arc::new(AtomicBool::new(false));
+    let uncharged_at_limit = matches!(
+        scenario,
+        Scenario::UnchargedAtLimit | Scenario::FullAtStart(_)
+    );
+    let full_at_start = match scenario {
+        Scenario::FullAtStart(limit) => Some(limit),
+        _ => None,
+    };
+    let grows = matches!(scenario, Scenario::Grows);
+    let in_flight = matches!(scenario, Scenario::InFlight);
 
     let (articles, len) = mkv("h");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -1655,16 +1982,26 @@ async fn failed_replacement(queued: bool) {
     .await
     .unwrap();
     let log: Log = Arc::default();
-    let phase: Arc<AtomicU8> = Arc::default();
+    // Phase 3 starts with a replacement the Arr already queued on its own.
+    let phase = Arc::new(AtomicU8::new(if uncharged_at_limit || in_flight {
+        3
+    } else {
+        0
+    }));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let grabbed_at = jiff::Timestamp::now().to_string();
-    let app = axum::Router::new().fallback(arr).with_state((
-        Arc::clone(&log),
-        Arc::clone(&phase),
+    let app = axum::Router::new().fallback(arr).with_state(FakeArr {
+        log: Arc::clone(&log),
+        phase: Arc::clone(&phase),
         queued,
         grabbed_at,
-    ));
+        grows,
+        in_flight: in_flight.then(|| db.clone()),
+        search_fails: search_fails.map(|_| (Arc::clone(&deleted), Arc::clone(&fail_search))),
+        read_fails: Arc::clone(&fail_read),
+        during_wait: matches!(scenario, Scenario::Grabbed).then(|| db.clone()),
+    });
     tokio::spawn(async move { axum::serve(listener, app).await });
     let (_arr_tx, arr) = watch::channel(vec![Arr {
         id: uuid::Uuid::nil(),
@@ -1692,28 +2029,203 @@ async fn failed_replacement(queued: bool) {
         db.health(item.id).await.unwrap().unwrap().1
     };
 
-    // The Arr's own search grabs a replacement, so nothing is deleted.
-    assert!(health.request_repair(item.id).await.unwrap());
+    match full_at_start {
+        Some(Limit::Replacements) => fill_limit(&db, 5).await,
+        Some(Limit::Searches) => {
+            let now = infinidysk_db::now_ms();
+            while db
+                .reserve_searches(uuid::Uuid::nil(), "episode", &[5], now)
+                .await
+                .unwrap()
+            {}
+        }
+        None => {}
+    }
+    // Start an automatic repair with no manual grant past the limit.
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
     assert!(health.step().await.unwrap());
     let hidden = db.health(item.id).await.unwrap().unwrap().1;
+    if full_at_start.is_some() {
+        let calls = log.0.lock().unwrap().clone();
+        assert_eq!(hidden.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!(
+            (count(&blocklist), count(&delete), count(&search)),
+            (0, 0, 0),
+            "{calls:?}"
+        );
+        return;
+    }
     assert_eq!(
         (hidden.state, hidden.repair_attempts),
         (HealthState::Hidden, 1)
     );
     assert_eq!(
         (count(&blocklist), count(&delete), count(&search)),
-        (1, 0, 0)
+        (usize::from(!(uncharged_at_limit || in_flight)), 0, 0)
     );
+
+    if matches!(scenario, Scenario::Grabbed) {
+        // A file another download brings for the episode is not the grab's.
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let imported = |name: &str, download: &'static str| {
+            let file = Item::child(&content, name, infinidysk_core::ItemKind::Directory).unwrap();
+            let db = db.clone();
+            async move {
+                db.insert(std::slice::from_ref(&file), &[]).await.unwrap();
+                infinidysk_health::replacement_imported(
+                    &db,
+                    uuid::Uuid::nil(),
+                    "episode",
+                    &[5],
+                    file.id,
+                    download,
+                )
+                .await
+                .unwrap();
+            }
+        };
+        assert!(
+            !db.replacement_linked(item.id).await.unwrap(),
+            "the file imported during the wait is not the grab's"
+        );
+        imported("later.mkv", "other").await;
+        assert!(!db.replacement_linked(item.id).await.unwrap());
+        imported("grabbed.mkv", "new").await;
+        assert!(db.replacement_linked(item.id).await.unwrap());
+        return;
+    }
 
     // While the grab downloads, the file stays hidden.
     let status = reconcile().await;
     assert_eq!(status.hidden_until, hidden.hidden_until);
     assert_eq!((count(&delete), count(&search)), (0, 0));
 
+    if uncharged_at_limit {
+        fill_limit(&db, 5).await;
+    }
+    if grows {
+        fill_limit(&db, 6).await;
+    }
+    let unreadable = matches!(scenario, Scenario::ReadFails);
+    if exhausted || unreadable {
+        // The repair budget (3) is spent and the wait ran out a moment ago.
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.repair_attempts = 3;
+        status.hidden_until = Some(infinidysk_db::now_ms() - 1);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+    }
     phase.store(2, Ordering::Relaxed);
+    fail_search.store(true, Ordering::Relaxed);
+    if unreadable {
+        fail_read.store(true, Ordering::Relaxed);
+        let status = reconcile().await;
+        let calls = log.0.lock().unwrap().clone();
+        assert!(
+            calls.contains(&"503 GET /api/v3/command".to_owned()),
+            "{calls:?}"
+        );
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        let status = reconcile().await;
+        let calls = log.0.lock().unwrap().clone();
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
+        return;
+    }
     let status = reconcile().await;
     let calls = log.0.lock().unwrap().clone();
-    assert_eq!(count(&blocklist), 1, "never blocklisted twice: {calls:?}");
+    if let Some(expired) = search_fails {
+        assert_eq!((count(&delete), count(&search)), (1, 0), "{calls:?}");
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        // A new replacement would be refused now.
+        let now = infinidysk_db::now_ms();
+        while let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = db
+            .begin_replacement(
+                ItemId::new(),
+                "/p",
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                false,
+                now,
+            )
+            .await
+            .unwrap()
+        {
+            db.requested_replacement(attempt, now).await.unwrap();
+        }
+        if read_fails {
+            // The blocklist and the fallback reserved two of the episode's three searches,
+            // so a try that spent one before its failed read would leave none for the next.
+            fail_read.store(true, Ordering::Relaxed);
+            let status = repair_once(&db, &health, item.id).await;
+            let calls = log.0.lock().unwrap().clone();
+            assert!(
+                calls.contains(&"503 GET /api/v3/command".to_owned()),
+                "{calls:?}"
+            );
+            assert_eq!((count(&delete), count(&search)), (1, 0), "{calls:?}");
+            assert_ne!(status.state, HealthState::Hidden, "{calls:?}");
+        }
+        let status = if expired {
+            repair_once(&db, &health, item.id).await
+        } else {
+            reconcile().await
+        };
+        let calls = log.0.lock().unwrap().clone();
+        let command = json!({ "name": "EpisodeSearch", "episodeIds": [5] });
+        assert_eq!(
+            (
+                count(&delete),
+                count(&|c| c == format!("POST /api/v3/command {command}"))
+            ),
+            (1, 1),
+            "{calls:?}"
+        );
+        assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+        if exhausted {
+            assert!(status.hidden_until > Some(infinidysk_db::now_ms()));
+        } else {
+            assert!(status.hidden_until > hidden.hidden_until);
+        }
+        // The search reached the Arr; the fallback is done.
+        let status = reconcile().await;
+        assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
+        assert_eq!(status.state, HealthState::Hidden);
+        return;
+    }
+    if in_flight {
+        assert_eq!((count(&delete), count(&search)), (1, 1), "{calls:?}");
+        assert!(
+            db.replacement_linked(item.id).await.unwrap(),
+            "the import during the call links: {calls:?}"
+        );
+        return;
+    }
+    if grows {
+        assert_eq!(count(&blocklist), 1, "{calls:?}");
+        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        assert_eq!(status.state, HealthState::Hidden);
+        return;
+    }
+    assert_eq!(
+        count(&blocklist),
+        usize::from(!uncharged_at_limit),
+        "never blocklisted twice: {calls:?}"
+    );
+    if uncharged_at_limit {
+        assert_eq!((count(&delete), count(&search)), (0, 0), "{calls:?}");
+        assert_eq!(status.state, HealthState::Hidden);
+        assert_eq!(status.hidden_until, hidden.hidden_until);
+        return;
+    }
     assert_eq!(
         (status.state, status.repair_attempts),
         (HealthState::Hidden, 1),
@@ -1725,6 +2237,13 @@ async fn failed_replacement(queued: bool) {
         return;
     }
     assert_eq!(count(&delete), 1, "{calls:?}");
+    // Every read is done before the charge; the calls that change something follow it.
+    let deleted = calls.iter().position(|c| delete(c)).unwrap();
+    assert_ne!(
+        calls[deleted - 1],
+        "GET /api",
+        "a session opened after the charge: {calls:?}"
+    );
     let command = json!({ "name": "EpisodeSearch", "episodeIds": [5] });
     assert!(
         calls.contains(&format!("POST /api/v3/command {command}")),
@@ -1860,6 +2379,100 @@ async fn broken_mp4_container_is_confirmed_then_repaired() {
     assert_eq!(results, [HealthResult::Damaged, HealthResult::Damaged]);
 }
 
+/// An MP4 whose `moov` box claims more than the file, as `name`.
+fn broken_mp4(name: &str) -> (Vec<Article>, usize) {
+    // The `ftyp` box covers the first segment; the next box claims more than the file.
+    let mut data: Vec<u8> = (0..100_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    data[..8].copy_from_slice(&[0, 0, 0x4e, 0x20, b'f', b't', b'y', b'p']);
+    data[20_000..20_008].copy_from_slice(&[0, 0x0f, 0x42, 0x40, b'm', b'o', b'o', b'v']);
+    (
+        post(name, &format!("{name}.mp4"), &data, ARTICLE),
+        data.len(),
+    )
+}
+
+/// A file that needs attention keeps its state and cadence when its broken container is
+/// confirmed, and the confirmed damage is kept as its first conclusive result, so a file
+/// it replaced hears of the damage and not of a later passing check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_defect_confirmed_on_a_file_that_needs_attention_is_kept() {
+    let (articles, len) = broken_mp4("e");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import_at(&server, &articles, len, "e.mp4", 100).await;
+    let defect = db.media_probe(item.id).await.unwrap().defect.unwrap();
+    // The defect was first seen long ago, and the file was given up since.
+    let first = Defect {
+        seen_at: 0,
+        ..defect
+    };
+    db.set_structural(item.id, Some(&first), false)
+        .await
+        .unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::ActionNeeded;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert_eq!(db.replacement_result(item.id).await.unwrap(), None);
+
+    let (_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    assert!(health.step().await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert!(
+        status
+            .next_check
+            .is_some_and(|due| due > infinidysk_db::now_ms() + 3_600_000),
+        "the daily cadence stays"
+    );
+    assert_eq!(
+        db.replacement_result(item.id).await.unwrap(),
+        Some(HealthResult::Damaged)
+    );
+}
+
+/// A repair the user asks for while a check walks a broken container wins, and the check
+/// leaves no evidence with the state it does not write: no defect, no hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_requested_during_a_container_walk_leaves_no_hold() {
+    let (articles, len) = broken_mp4("f");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import_at(&server, &articles, len, "f.mp4", 100).await;
+    db.set_structural(item.id, None, false).await.unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Unchecked;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let (_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    // The `moov` header is in the second article.
+    let (arrived, release) = server.hold_article(&articles[1].message_id);
+    let checking = tokio::spawn(async move { health.step().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.request_repair(item.id, infinidysk_db::now_ms())
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    assert!(checking.await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing);
+    let probe = db.media_probe(item.id).await.unwrap();
+    assert_eq!((probe.defect, probe.structural_hold), (None, false));
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_full_import_holds_a_broken_mp4() {
     let mut data: Vec<u8> = (0..100_000u32)
@@ -1916,4 +2529,1363 @@ async fn an_inconclusive_requested_check_keeps_its_request() {
         "routine checks are off, so only the request brings the retry back"
     );
     assert!(result.next_check.unwrap() > result.last_check.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[allow(clippy::significant_drop_tightening)] // False positive: `Arc`s moved into `Queue` and `Health`.
+async fn replacements_of_one_episode_stop_at_the_cap_even_after_a_good_successor() {
+    let (a, len) = mkv("first");
+    let (b, _) = mkv("second");
+    let server = LoopbackServer::start([a.clone(), b.clone()].concat())
+        .await
+        .unwrap();
+    let path = std::env::temp_dir().join(format!("infinidysk-health-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let queue = Queue::new(db.clone(), client(&server));
+    let add = |name: &'static str, articles: Vec<_>| {
+        let (queue, db) = (&queue, &db);
+        async move {
+            let job = Submission {
+                file_name: name,
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            };
+            let job = queue
+                .enqueue(&job, &nzb(&articles, len, "a.mkv"))
+                .await
+                .unwrap();
+            assert!(queue.process_next().await);
+            let stem = name.trim_end_matches(".nzb");
+            let item = db
+                .item_by_path(&format!("/content/tv/{stem}/{stem}.mkv"))
+                .await
+                .unwrap()
+                .unwrap();
+            (item, job)
+        }
+    };
+    let (broken, job) = add("job.nzb", a.clone()).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        broken.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let start = || {
+        Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_arr_wait(Duration::ZERO)
+    };
+    let repairing = |db: Db| async move {
+        let (_, mut status) = db.health(broken.id).await.unwrap().unwrap();
+        status.state = HealthState::Repairing;
+        status.next_check = Some(0);
+        status.hidden_until = None;
+        status.repair_attempts = 0;
+        db.set_health(broken.id, &status, Recheck::None)
+            .await
+            .unwrap();
+    };
+    let state = |db: Db| async move { db.health(broken.id).await.unwrap().unwrap().1.state };
+    let latest = |db: Db| async move { db.item_checks(broken.id, 1).await.unwrap().remove(0) };
+
+    // The first replacement is requested, and the file the Arr imported passes its check.
+    let health = start();
+    repairing(db.clone()).await;
+    assert!(health.step().await.unwrap());
+    assert_eq!(state(db.clone()).await, HealthState::Hidden);
+    log.1.store(false, Ordering::Relaxed);
+    // The Arr's grab arrives after the request.
+    let (successor, _) = add("next.nzb", b.clone()).await;
+    let imported = |kind| {
+        infinidysk_health::replacement_imported(
+            &db,
+            uuid::Uuid::nil(),
+            kind,
+            &[5],
+            successor.id,
+            "next",
+        )
+    };
+    imported("album").await.unwrap();
+    assert!(
+        !db.replacement_linked(broken.id).await.unwrap(),
+        "an album id cannot tell which track replaced which"
+    );
+    // A successor repairing by the user's request has proved nothing yet.
+    let (_, unchecked) = db.health(successor.id).await.unwrap().unwrap();
+    assert!(health.request_repair(successor.id).await.unwrap());
+    imported("episode").await.unwrap();
+    assert!(db.replacement_linked(broken.id).await.unwrap());
+    assert_eq!(
+        latest(db.clone()).await.repair,
+        Repair::ReplacementRequested,
+        "nothing to report yet"
+    );
+    // The request is withdrawn; a status read before it is no longer written.
+    let (_, requested) = db.health(successor.id).await.unwrap().unwrap();
+    assert!(
+        !db.set_health(successor.id, &unchecked, Recheck::None)
+            .await
+            .unwrap()
+    );
+    let unchecked = infinidysk_db::HealthStatus {
+        repair_request: requested.repair_request,
+        ..unchecked
+    };
+    assert!(
+        db.set_health(successor.id, &unchecked, Recheck::None)
+            .await
+            .unwrap()
+    );
+    assert!(health.step().await.unwrap());
+    let check = latest(db.clone()).await;
+    assert_eq!(
+        (check.result, check.repair),
+        (HealthResult::Healthy, Repair::Replaced)
+    );
+    assert_eq!(
+        check.message.as_deref(),
+        Some("The replacement /content/tv/next/next.mkv passed its sampled health check")
+    );
+    // A retried webhook delivery writes nothing twice.
+    let rows = db.item_checks(broken.id, 50).await.unwrap().len();
+    infinidysk_health::replacement_imported(
+        &db,
+        uuid::Uuid::nil(),
+        "episode",
+        &[5],
+        successor.id,
+        "next",
+    )
+    .await
+    .unwrap();
+    assert_eq!(db.item_checks(broken.id, 50).await.unwrap().len(), rows);
+
+    // Two more replacements of the episode; the next damage stops at the cap, even after a
+    // restart, although each file had budget left.
+    let now = infinidysk_db::now_ms();
+    let mut later = Vec::new();
+    for _ in 0..2 {
+        let file = ItemId::new();
+        let admission = db
+            .begin_replacement(file, "/p", uuid::Uuid::nil(), "episode", &[5], false, now)
+            .await
+            .unwrap();
+        let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = admission else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+        later.push(file);
+    }
+    // The first successor's import delivered again does not claim them: it arrived before
+    // they started.
+    infinidysk_health::replacement_imported(
+        &db,
+        uuid::Uuid::nil(),
+        "episode",
+        &[5],
+        successor.id,
+        "next",
+    )
+    .await
+    .unwrap();
+    for file in later {
+        assert!(!db.replacement_linked(file).await.unwrap());
+    }
+    let calls = log.0.lock().unwrap().len();
+    for health in [health, start()] {
+        repairing(db.clone()).await;
+        assert!(health.step().await.unwrap());
+        assert_eq!(state(db.clone()).await, HealthState::ActionNeeded);
+        let message = latest(db.clone()).await.message.unwrap();
+        assert!(
+            message.starts_with("3 automatic replacements in 14 days;"),
+            "{message}"
+        );
+    }
+    assert!(
+        !log.0.lock().unwrap()[calls..]
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "nothing destructive past the cap"
+    );
+
+    // Repair lets one more through.
+    let health = start();
+    assert!(health.request_repair(broken.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    assert_eq!(state(db.clone()).await, HealthState::Hidden);
+    let deletes = log
+        .0
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| c.starts_with("DELETE"))
+        .count();
+    assert_eq!(deletes, 2, "the first replacement and the granted one");
+}
+
+/// Serves `handler` as the only Arr, named `sonarr`.
+async fn serve_arr(app: axum::Router) -> watch::Receiver<Vec<Arr>> {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await });
+    let (tx, arr) = watch::channel(vec![Arr {
+        id: uuid::Uuid::nil(),
+        name: "sonarr".to_owned(),
+        profile: Profile::Sonarr,
+        url,
+        api_key: "k".to_owned(),
+    }]);
+    std::mem::forget(tx);
+    arr
+}
+
+/// Starts an automatic repair of `item` and runs one health step.
+async fn repair_once(db: &Db, health: &Health, item: ItemId) -> infinidysk_db::HealthStatus {
+    let (_, mut status) = db.health(item).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item, &status, Recheck::None).await.unwrap();
+    assert!(health.step().await.unwrap());
+    db.health(item).await.unwrap().unwrap().1
+}
+
+/// A read the request depends on fails before anything is sent, so the repair charges
+/// nothing against the episode's replacement limit.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_read_before_the_blocklist_charges_no_replacement() {
+    async fn arr(State(log): State<Log>, req: Request) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        if req
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .contains("eventType=1")
+        {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+        }
+        sonarr(State(log), req).await.into_response()
+    }
+    let (articles, len) = mkv("r");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Repairing, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "{calls:?}"
+    );
+    // Three other files still fit under the episode's limit.
+    fill_limit(&db, 5).await;
+}
+
+/// The Arr already queued a replacement by itself: the file hides and charges nothing,
+/// and the file that download brings reports to it, even when its import webhook arrives
+/// after its check confirmed damage and although it arrived before the repair.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_the_arr_queued_reports_to_the_file_it_replaced() {
+    async fn arr(State(log): State<Log>, req: Request) -> Json<Value> {
+        if req.uri().path() == "/api/v3/queue/details" {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return Json(json!([{ "downloadId": "Queued-1" }, { "downloadId": "queued-1" }]));
+        }
+        sonarr(State(log), req).await
+    }
+    let (articles, len) = mkv("q");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    // The queued download's file is already here.
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let successor =
+        Item::child(&content, "queued.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+    db.insert(std::slice::from_ref(&successor), &[])
+        .await
+        .unwrap();
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "{calls:?}"
+    );
+    fill_limit(&db, 5).await;
+
+    // Its check confirms damage before the Arr's import webhook arrives.
+    db.report_replacement(
+        successor.id,
+        HealthResult::Damaged,
+        |_| "unused".to_owned(),
+        infinidysk_db::now_ms(),
+    )
+    .await
+    .unwrap();
+    infinidysk_health::replacement_imported(
+        &db,
+        uuid::Uuid::nil(),
+        "episode",
+        &[5],
+        successor.id,
+        "QUEUED-1",
+    )
+    .await
+    .unwrap();
+    assert!(db.replacement_linked(item.id).await.unwrap());
+    let latest = db.item_checks(item.id, 1).await.unwrap().remove(0);
+    assert_eq!(
+        (latest.result, latest.repair),
+        (HealthResult::Damaged, Repair::Replaced)
+    );
+}
+
+/// After a restart, a repair that already blocklisted finds the Arr has queued a
+/// replacement. The file now also covers episode 6, which no call covered, so episode 6
+/// is not charged.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_repair_does_not_charge_media_no_call_covered() {
+    async fn arr(State(log): State<Log>, req: Request) -> Json<Value> {
+        let query = req.uri().query().unwrap_or_default().to_owned();
+        if query.contains("eventType=3") {
+            return Json(json!({ "records": [
+                { "id": 21, "episodeId": 5, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+                { "id": 22, "episodeId": 6, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+            ]}));
+        }
+        if req.uri().path() == "/api/v3/queue/details" {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return Json(json!([{ "downloadId": "queued-1" }]));
+        }
+        sonarr(State(log), req).await
+    }
+    let (articles, len) = mkv("s");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    // Before the restart, the repair charged episode 5 and blocklisted.
+    let now = infinidysk_db::now_ms();
+    let admission = db
+        .begin_replacement(
+            item.id,
+            &item.path,
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            false,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        admission,
+        infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+    ));
+    let marker = infinidysk_db::Blocklisted {
+        arr: uuid::Uuid::nil(),
+        since: 11,
+    };
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(db.set_blocklisted(item.id, Some(marker)).await.unwrap());
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    assert!(health.step().await.unwrap());
+    let status = db.health(item.id).await.unwrap().unwrap().1;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "{calls:?}"
+    );
+    // Three other files still fit under episode 6's limit.
+    fill_limit(&db, 6).await;
+}
+
+/// Before a restart the repair charged episode 5 and blocklisted; the file now also
+/// covers episode 6. The resumed repair only reads while it waits for the Arr's search,
+/// and the Arr fails that read: episode 6 is not charged, as no call covered it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_resumed_wait_that_fails_charges_no_new_media() {
+    async fn arr(State(log): State<Log>, req: Request) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let call = format!("{} {}", req.method(), req.uri());
+        if req
+            .uri()
+            .query()
+            .unwrap_or_default()
+            .contains("eventType=3")
+        {
+            return Json(json!({ "records": [
+                { "id": 21, "episodeId": 5, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+                { "id": 22, "episodeId": 6, "data": {
+                    "droppedPath": "/data/strm/tv/job/job.strm", "importedPath": "/tv/Show/a.strm",
+                }},
+            ]}))
+            .into_response();
+        }
+        if call == "GET /api/v3/command" {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        sonarr(State(log), req).await.into_response()
+    }
+    let (articles, len) = mkv("charge");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let now = infinidysk_db::now_ms();
+    let admission = db
+        .begin_replacement(
+            item.id,
+            &item.path,
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            true,
+            now,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(
+        admission,
+        infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+    ));
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let marker = infinidysk_db::Blocklisted {
+        arr: uuid::Uuid::nil(),
+        since: 11,
+    };
+    assert!(db.set_blocklisted(item.id, Some(marker)).await.unwrap());
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    assert!(health.step().await.unwrap());
+    let status = db.health(item.id).await.unwrap().unwrap().1;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Repairing, "{calls:?}");
+    assert!(
+        calls.iter().any(|c| c == "503 GET /api/v3/command"),
+        "the wait read the Arr: {calls:?}"
+    );
+    assert!(
+        !calls
+            .iter()
+            .any(|c| c.starts_with("POST") || c.starts_with("DELETE")),
+        "{calls:?}"
+    );
+    // Three other files still fit under episode 6's limit.
+    fill_limit(&db, 6).await;
+}
+
+/// The user asks for a repair while an automatic one runs, which then fails outside its
+/// Arr calls. The worker's hour of backoff does not postpone the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_failed_step_does_not_postpone_a_repair_requested_meanwhile() {
+    let (articles, len) = mkv("outer");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    let (arrived_tx, release_rx) = (Mutex::new(arrived_tx), Mutex::new(release_rx));
+    let failed = AtomicBool::new(false);
+    // The step has read the file when it asks whether the file is open; it then fails.
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO)
+        .with_in_use(move |_| {
+            if !failed.swap(true, Ordering::Relaxed) {
+                arrived_tx.lock().unwrap().send(()).unwrap();
+                release_rx.lock().unwrap().recv().unwrap();
+                panic!("the step fails");
+            }
+            true
+        });
+    let health = Arc::new(health);
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let step = tokio::spawn({
+        let health = Arc::clone(&health);
+        async move { health.step().await.unwrap() }
+    });
+    tokio::task::spawn_blocking(move || {
+        arrived_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the step asks whether the file is open");
+    })
+    .await
+    .unwrap();
+    let requested = infinidysk_db::now_ms();
+    assert!(health.request_repair(item.id).await.unwrap());
+    release_tx.send(()).unwrap();
+    assert!(step.await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing);
+    assert!(
+        status.next_check.is_some_and(|due| due <= requested + 1000),
+        "the request is due now, not after the backoff: {:?}",
+        status.next_check
+    );
+}
+
+/// The blocklist reached the Arr, which queued a replacement, but its reply was lost, so
+/// no blocklist marker was stored. Finding the queued replacement finishes the charged
+/// attempt: once the wait expires, the file's next repair needs room like any other.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_lost_blocklist_reply_spends_its_charge() {
+    async fn arr(State(log): State<Log>, req: Request) -> Json<Value> {
+        if req.uri().path() == "/api/v3/queue/details" {
+            log.0
+                .lock()
+                .unwrap()
+                .push(format!("{} {}", req.method(), req.uri()));
+            return Json(json!([{ "downloadId": "queued-1" }]));
+        }
+        sonarr(State(log), req).await
+    }
+    use infinidysk_db::replacements::Admission;
+    let (articles, len) = mkv("l");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    // The repair charged episode 5 and sent the blocklist; the reply never came.
+    let now = infinidysk_db::now_ms();
+    let begin = || {
+        db.begin_replacement(
+            item.id,
+            &item.path,
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            false,
+            now,
+        )
+    };
+    assert!(matches!(
+        begin().await.unwrap(),
+        Admission::Allowed { new: true, .. }
+    ));
+    let log: Log = Arc::default();
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state(Arc::clone(&log)),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    let status = repair_once(&db, &health, item.id).await;
+    assert_eq!(status.state, HealthState::Hidden);
+    // Two other files fill the limit; the file's own next request is refused.
+    for _ in 0..2 {
+        let other = db
+            .begin_replacement(
+                ItemId::new(),
+                "/p",
+                uuid::Uuid::nil(),
+                "episode",
+                &[5],
+                false,
+                now,
+            )
+            .await
+            .unwrap();
+        let Admission::Allowed { attempt, .. } = other else {
+            panic!("capped too early");
+        };
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+    assert!(matches!(begin().await.unwrap(), Admission::Capped { .. }));
+}
+
+/// A manual repair that ends without a request retires its grant, so a later automatic
+/// repair of the same file cannot use it.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_manual_repair_retires_its_grant() {
+    let (articles, len) = mkv("m");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (_log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        ..Settings::default()
+    });
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO);
+    // An earlier repair charged an attempt whose Arr reply was lost.
+    let begin = |at| {
+        db.begin_replacement(
+            item.id,
+            &item.path,
+            uuid::Uuid::nil(),
+            "episode",
+            &[1],
+            false,
+            at,
+        )
+    };
+    let earlier = begin(infinidysk_db::now_ms()).await.unwrap();
+    assert!(matches!(
+        earlier,
+        infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+    ));
+    assert!(health.request_repair(item.id).await.unwrap());
+    assert!(health.step().await.unwrap());
+    let status = db.health(item.id).await.unwrap().unwrap().1;
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert!(
+        matches!(
+            begin(infinidysk_db::now_ms()).await.unwrap(),
+            infinidysk_db::replacements::Admission::Allowed { new: true, .. }
+        ),
+        "the ended repair's attempt is closed"
+    );
+    assert!(
+        db.grant_replacement(item.id, &item.path, infinidysk_db::now_ms())
+            .await
+            .unwrap(),
+        "no unused grant is left"
+    );
+}
+
+/// Holds the Arr's first queue read until released, then answers it with `fail` as a 503.
+#[derive(Default)]
+struct QueueGate {
+    arrived: Notify,
+    release: Notify,
+    fail: AtomicBool,
+    held: AtomicBool,
+}
+
+/// [`sonarr`] behind a [`QueueGate`], with `gate` and its log.
+async fn queue_held() -> (Log, Arc<QueueGate>, watch::Receiver<Vec<Arr>>) {
+    async fn arr(
+        State((log, gate)): State<(Log, Arc<QueueGate>)>,
+        req: Request,
+    ) -> Result<Json<Value>, axum::http::StatusCode> {
+        if req.uri().path() == "/api/v3/queue/details" && !gate.held.swap(true, Ordering::Relaxed) {
+            gate.arrived.notify_one();
+            gate.release.notified().await;
+            if gate.fail.load(Ordering::Relaxed) {
+                return Err(axum::http::StatusCode::SERVICE_UNAVAILABLE);
+            }
+        }
+        Ok(sonarr(State(log), req).await)
+    }
+    let log: Log = Arc::default();
+    let gate: Arc<QueueGate> = Arc::default();
+    let app = axum::Router::new()
+        .fallback(arr)
+        .with_state((Arc::clone(&log), Arc::clone(&gate)));
+    (log, gate, serve_arr(app).await)
+}
+
+/// An owned file whose automatic repair is due, with a [`Health`] that repairs it through
+/// a [`queue_held`] Sonarr.
+async fn held_repair(prefix: &str) -> (Db, Item, Arc<Health>, Arc<QueueGate>, Log, LoopbackServer) {
+    let (articles, len) = mkv(prefix);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (log, gate, arr) = queue_held().await;
+    let (settings_tx, settings) = watch::channel(Settings::default());
+    std::mem::forget(settings_tx);
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO);
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Repairing;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    (db, item, Arc::new(health), gate, log, server)
+}
+
+/// The user asks for a repair while an automatic one reads the Arr's queue, which then
+/// fails. The failure's retry an hour later does not postpone the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_arr_error_does_not_postpone_a_repair_requested_meanwhile() {
+    let (db, item, health, gate, _log, _server) = held_repair("postponed").await;
+    gate.fail.store(true, Ordering::Relaxed);
+    let step = tokio::spawn({
+        let health = Arc::clone(&health);
+        async move { health.step().await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(15), gate.arrived.notified())
+        .await
+        .expect("the repair reads the queue");
+    let requested = infinidysk_db::now_ms();
+    assert!(health.request_repair(item.id).await.unwrap());
+    gate.release.notify_one();
+    assert!(step.await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing);
+    assert!(
+        status.next_check.is_some_and(|due| due <= requested + 1000),
+        "the request is due now, not after the retry: {:?}",
+        status.next_check
+    );
+}
+
+/// A file created while the repair still reads the Arr, before it asks for anything, is
+/// not the replacement it asked for; a file created after the request is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_file_created_before_the_request_does_not_claim_it() {
+    let (db, item, health, gate, log, _server) = held_repair("before").await;
+    let step = tokio::spawn({
+        let health = Arc::clone(&health);
+        async move { health.step().await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(15), gate.arrived.notified())
+        .await
+        .expect("the repair reads the queue");
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let file = |name| Item::child(&content, name, infinidysk_core::ItemKind::Directory).unwrap();
+    let unrelated = file("unrelated.mkv");
+    db.insert(std::slice::from_ref(&unrelated), &[])
+        .await
+        .unwrap();
+    // Each millisecond tells the files apart.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    gate.release.notify_one();
+    assert!(step.await.unwrap());
+    let calls = log.0.lock().unwrap().clone();
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    let imported = |successor: ItemId| {
+        infinidysk_health::replacement_imported(
+            &db,
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            successor,
+            "import",
+        )
+    };
+    imported(unrelated.id).await.unwrap();
+    assert!(!db.replacement_linked(item.id).await.unwrap());
+    let successor = file("successor.mkv");
+    db.insert(std::slice::from_ref(&successor), &[])
+        .await
+        .unwrap();
+    imported(successor.id).await.unwrap();
+    assert!(db.replacement_linked(item.id).await.unwrap());
+}
+
+/// The user asks for a repair while a check finds missing articles for the first time.
+/// The check's result is not written, and neither is its message that a recheck follows
+/// in 15 minutes.
+#[tokio::test]
+async fn a_superseded_check_publishes_no_recheck() {
+    let (articles, len) = mkv("superseded-miss");
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&full, &articles, len).await;
+    let mut gone = articles.clone();
+    gone.remove(1);
+    let partial = LoopbackServer::start(gone).await.unwrap();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&partial), arr, settings).unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Healthy;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let checks = db.item_checks(item.id, 10).await.unwrap().len();
+    let (arrived, release) = partial.hold_article(&articles[0].message_id);
+    let checking = tokio::spawn(async move { health.step().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(2), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.request_repair(item.id, infinidysk_db::now_ms())
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    assert!(checking.await.unwrap());
+    let (_, after) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(after.state, HealthState::Repairing);
+    let rows = db.item_checks(item.id, 10).await.unwrap();
+    assert_eq!(rows.len(), checks, "{rows:?}");
+}
+
+/// The user asks for a repair while an automatic one is at the Arr, which then deletes
+/// and searches. That step hides nothing and records nothing: the request keeps its
+/// state and is due at once. Its own repair then finds the replacement and hides the
+/// file, so the history has one row for the request.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_requested_during_the_arr_calls_is_not_hidden_away() {
+    let (db, item, health, gate, log, _server) = held_repair("requested").await;
+    let step = tokio::spawn({
+        let health = Arc::clone(&health);
+        async move { health.step().await.unwrap() }
+    });
+    tokio::time::timeout(Duration::from_secs(15), gate.arrived.notified())
+        .await
+        .expect("the repair reads the queue");
+    let (_, read) = db.health(item.id).await.unwrap().unwrap();
+    let requested = infinidysk_db::now_ms();
+    assert!(health.request_repair(item.id).await.unwrap());
+    gate.release.notify_one();
+    assert!(step.await.unwrap());
+
+    let calls = log.0.lock().unwrap().clone();
+    assert!(
+        calls.contains(&"DELETE /api/v3/episodefile/7".to_owned()),
+        "the automatic repair asked the Arr: {calls:?}"
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing, "{calls:?}");
+    assert_eq!(status.repair_request, read.repair_request + 1);
+    assert!(
+        status.next_check.is_some_and(|due| due <= requested + 1000),
+        "the request is due now: {:?}",
+        status.next_check
+    );
+    let requests = |db: Db| async move {
+        let checks = db.item_checks(item.id, 20).await.unwrap();
+        let asked = |c: &&infinidysk_db::HealthCheck| c.repair == Repair::ReplacementRequested;
+        checks.iter().filter(asked).count()
+    };
+    assert_eq!(requests(db.clone()).await, 0, "nothing is recorded yet");
+    // The Arr was asked, so its release is refused already.
+    let rejected = |db: Db| async move {
+        let now = infinidysk_db::now_ms();
+        db.rejected_releases(now).await.unwrap().len()
+    };
+    assert_eq!(rejected(db.clone()).await, 1);
+
+    // The requested repair runs next and finds the file the Arr replaced.
+    assert!(health.step().await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden);
+    assert_eq!(requests(db.clone()).await, 1, "recorded once");
+    assert_eq!(
+        rejected(db.clone()).await,
+        1,
+        "the second hide remembers the release once"
+    );
+    let deletes = |c: &&String| c.starts_with("DELETE ");
+    assert_eq!(
+        log.0.lock().unwrap().iter().filter(deletes).count(),
+        1,
+        "nothing is asked twice"
+    );
+}
+
+/// The Arr's search outlasts the repair's wait, so the attempt still waits for the Arr's
+/// grab when the Arr imports the replacement, and that import links nothing. The next
+/// step finds the file replaced, reads the download of the Arr's file from its history
+/// and links that download's file, so the outcome is known.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_imported_during_an_open_grab_wait_is_linked() {
+    outlasted_wait(false).await;
+}
+
+/// As above, while the Arr's history does not name the download of its file: no other
+/// import of the episode is taken for it. A look whose history read fails keeps the file
+/// hidden, so its outcome is not lost with it. Once the history names the download, the
+/// hourly look at the hidden file links it before deleting the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_open_grab_wait_links_only_the_download_the_arr_names() {
+    outlasted_wait(true).await;
+}
+
+async fn outlasted_wait(late: bool) {
+    type Flags = (Arc<AtomicBool>, Arc<AtomicBool>);
+    // `log.1` is set once the Arr imported the replacement, file 8.
+    async fn arr(
+        State((log, (named, failing))): State<(Log, Flags)>,
+        req: Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let call = format!("{} {}", req.method(), req.uri());
+        let query = req.uri().query().unwrap_or_default();
+        let imported = log.1.load(Ordering::Relaxed);
+        // Only the read of the download behind the Arr's file fails.
+        if req.uri().path() == "/api/v3/history"
+            && query.contains("episodeId=5")
+            && failing.load(Ordering::Relaxed)
+        {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        let answer = match req.uri().path() {
+            "/api/v3/command" if req.method() == "GET" => {
+                let status = if imported { "completed" } else { "started" };
+                json!([{ "id": 1, "name": "EpisodeSearch", "status": status,
+                         "body": { "episodeIds": [5] } }])
+            }
+            "/api/v3/history"
+                if named.load(Ordering::Relaxed)
+                    && query.contains("eventType=3")
+                    && query.contains("episodeId=5") =>
+            {
+                // An earlier file had the same path; its record names another file.
+                json!({ "records": [{
+                    "id": 51, "episodeId": 5, "downloadId": "earlier",
+                    "data": {
+                        "droppedPath": "/data/tv/earlier/b.mkv",
+                        "importedPath": "/tv/Show/b.mkv",
+                        "fileId": "6",
+                    },
+                }, {
+                    "id": 50, "episodeId": 5, "downloadId": "New",
+                    "data": {
+                        "droppedPath": "/data/tv/new/b.mkv",
+                        "importedPath": "/tv/Show/b.mkv",
+                        "fileId": "8",
+                    },
+                }]})
+            }
+            _ => return sonarr(State(log), req).await.into_response(),
+        };
+        log.0.lock().unwrap().push(call);
+        Json(answer).into_response()
+    }
+    let (articles, len) = mkv("w");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let log: Log = Arc::default();
+    let named = Arc::new(AtomicBool::new(!late));
+    let failing = Arc::new(AtomicBool::new(false));
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state((Arc::clone(&log), (Arc::clone(&named), Arc::clone(&failing)))),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+
+    // The blocklist goes out, and the Arr still searches when the wait ends.
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Repairing, "{calls:?}");
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("POST /api/v3/history/failed/")),
+        "{calls:?}"
+    );
+    let waiting = db
+        .waiting_replacement(item.id, uuid::Uuid::nil())
+        .await
+        .unwrap();
+    assert!(waiting.is_some(), "the attempt waits for the grab");
+
+    // The Arr imports what its search grabbed; the file passed its check.
+    log.1.store(true, Ordering::Relaxed);
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let successor = Item::child(&content, "new.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+    db.insert(std::slice::from_ref(&successor), &[])
+        .await
+        .unwrap();
+    db.report_replacement(
+        successor.id,
+        HealthResult::Healthy,
+        |_| "unused".to_owned(),
+        infinidysk_db::now_ms(),
+    )
+    .await
+    .unwrap();
+    infinidysk_health::replacement_imported(
+        &db,
+        uuid::Uuid::nil(),
+        "episode",
+        &[5],
+        successor.id,
+        "new",
+    )
+    .await
+    .unwrap();
+    assert!(
+        !db.replacement_linked(item.id).await.unwrap(),
+        "no import links an attempt that waits"
+    );
+
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(
+        !calls.iter().any(|c| c.starts_with("DELETE ")),
+        "a file the Arr replaced asks for nothing: {calls:?}"
+    );
+    let passed = "The replacement /content/new.mkv passed its sampled health check";
+    if !late {
+        assert!(db.replacement_linked(item.id).await.unwrap(), "{calls:?}");
+        let latest = db.item_checks(item.id, 1).await.unwrap().remove(0);
+        assert_eq!(
+            (latest.result, latest.repair, latest.message.as_deref()),
+            (HealthResult::Healthy, Repair::Replaced, Some(passed))
+        );
+        return;
+    }
+    assert!(
+        !db.replacement_linked(item.id).await.unwrap(),
+        "an import the Arr does not name is not taken for its file: {calls:?}"
+    );
+
+    // The hourly look at the hidden file cannot read the Arr's history, which by then
+    // names the download: the file stays hidden until it can.
+    named.store(true, Ordering::Relaxed);
+    let look = || async {
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+    };
+    failing.store(true, Ordering::Relaxed);
+    look().await;
+    let calls = log.0.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("503 GET /api/v3/history")),
+        "{calls:?}"
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(!db.replacement_linked(item.id).await.unwrap(), "{calls:?}");
+
+    // The next look reads it.
+    failing.store(false, Ordering::Relaxed);
+    look().await;
+    assert!(db.item(item.id).await.unwrap().is_none());
+    let messages: Vec<String> = db
+        .item_checks(item.id, 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.repair == Repair::Replaced)
+        .filter_map(|c| c.message)
+        .collect();
+    assert_eq!(messages, ["sonarr imported a replacement", passed]);
+}
+
+/// The first request's delete goes through and its search fails. The repair's attempt
+/// stays unfinished, so the next step continues it: it sends only the search, with no
+/// second blocklist or delete, and needs no room under the limit, which is full by then.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_whose_search_failed_searches_on_its_own_attempt() {
+    async fn arr(
+        State((log, fail)): State<(Log, Arc<AtomicBool>)>,
+        req: Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
+        let call = format!("{} {}", req.method(), req.uri());
+        // Once deleted, the episode has no file.
+        if call == "GET /api/v3/episode/5" && log.1.load(Ordering::Relaxed) {
+            return Json(json!({ "episodeFileId": 0 })).into_response();
+        }
+        if call == "GET /api/v3/command" {
+            return Json(json!([])).into_response();
+        }
+        if call == "POST /api/v3/command" && fail.swap(false, Ordering::Relaxed) {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
+        sonarr(State(log), req).await.into_response()
+    }
+    let (articles, len) = mkv("s");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let log: Log = Arc::default();
+    let fail = Arc::new(AtomicBool::new(true));
+    let arr = serve_arr(
+        axum::Router::new()
+            .fallback(arr)
+            .with_state((Arc::clone(&log), Arc::clone(&fail))),
+    )
+    .await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::from_secs(1));
+    let count = |f: &dyn Fn(&str) -> bool| log.0.lock().unwrap().iter().filter(|c| f(c)).count();
+    let blocklist = |c: &str| c.starts_with("POST /api/v3/history/failed/");
+    let delete = |c: &str| c == "DELETE /api/v3/episodefile/7";
+    let search = |c: &str| c == "POST /api/v3/command";
+
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Repairing, "{calls:?}");
+    assert_eq!(
+        (count(&blocklist), count(&delete), count(&search)),
+        (1, 1, 0),
+        "{calls:?}"
+    );
+    // The request charged the episode once; other repairs fill the rest of its limit.
+    let now = infinidysk_db::now_ms();
+    while let infinidysk_db::replacements::Admission::Allowed { attempt, .. } = db
+        .begin_replacement(
+            ItemId::new(),
+            "/p",
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            false,
+            now,
+        )
+        .await
+        .unwrap()
+    {
+        db.requested_replacement(attempt, now).await.unwrap();
+    }
+
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert_eq!(
+        (count(&blocklist), count(&delete), count(&search)),
+        (1, 1, 1),
+        "{calls:?}"
+    );
+}
+
+/// The import of a replacement linked it to the file it replaced, but the report of its
+/// check did not follow (the webhook stopped after the link). The hourly look at the
+/// hidden file reports the outcome before it deletes the file.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_linked_replacement_reports_before_the_replaced_file_is_deleted() {
+    let (articles, len) = mkv("u");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, job) = import(&server, &articles, len).await;
+    db.record_owner(
+        uuid::Uuid::nil(),
+        item.id,
+        Some(7),
+        "/tv/Show/S01E01.strm",
+        Some(job),
+    )
+    .await
+    .unwrap();
+    let (log, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_arr_wait(Duration::ZERO);
+    let status = repair_once(&db, &health, item.id).await;
+    let calls = log.0.lock().unwrap().clone();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+
+    // The replacement arrives after the request and passes its check; it is linked, and
+    // nothing reports.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let successor = Item::child(&content, "new.mkv", infinidysk_core::ItemKind::Directory).unwrap();
+    db.insert(std::slice::from_ref(&successor), &[])
+        .await
+        .unwrap();
+    db.report_replacement(
+        successor.id,
+        HealthResult::Healthy,
+        |_| "unused".to_owned(),
+        infinidysk_db::now_ms(),
+    )
+    .await
+    .unwrap();
+    let linked = db
+        .link_replacement(
+            uuid::Uuid::nil(),
+            "episode",
+            &[5],
+            successor.id,
+            successor.created_at,
+            "new",
+        )
+        .await
+        .unwrap();
+    assert_eq!(linked.len(), 1, "{calls:?}");
+
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(health.step().await.unwrap());
+    assert!(db.item(item.id).await.unwrap().is_none());
+    let messages: Vec<String> = db
+        .item_checks(item.id, 3)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|c| c.repair == Repair::Replaced)
+        .filter_map(|c| c.message)
+        .collect();
+    assert_eq!(
+        messages,
+        [
+            "sonarr imported a replacement",
+            "The replacement /content/new.mkv passed its sampled health check"
+        ]
+    );
 }

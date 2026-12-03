@@ -2693,7 +2693,7 @@ async fn an_inspection_of_a_rejected_release_fetches_nothing() {
     let ids: Vec<&str> = c.iter().map(|a| a.message_id.as_str()).collect();
     queue
         .db()
-        .reject_release("other", &ids[..1], i64::MAX)
+        .reject_release("other", &ids[..1], 0, i64::MAX)
         .await
         .unwrap();
     let report = inspect(&queue, &xml, None).await;

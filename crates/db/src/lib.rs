@@ -25,6 +25,7 @@ pub mod legacy_repairs;
 pub mod metrics;
 pub mod repair;
 pub mod repair_jobs;
+pub mod replacements;
 pub mod transfer;
 
 pub use backup::{FileCheck, check_file, latest_sqlite_schema};
@@ -204,6 +205,8 @@ pub struct Db {
     // ponytail: serializes reservations within this process; one process owns the
     // database. Multiple writers would need a row lock per media.
     searches: Arc<Mutex<()>>,
+    /// Serializes the replacement cap the same way.
+    replacements: Arc<Mutex<()>>,
     /// See [`Db::set_nzb_retention_days`].
     nzb_retention_ms: Arc<AtomicI64>,
     /// See [`Db::write_permit`].
@@ -250,6 +253,48 @@ pub enum ListingChange {
 }
 
 /// Runs `$body` with `$pool` bound to the native pool of whichever backend is active.
+/// Reserves, on transaction `$tx`, one search on Arr `$instance` for every `$kind` media
+/// id in `$ids` (a set) at `$now`, as [`Db::reserve_searches`] describes; evaluates to
+/// whether it did. The caller holds the `searches` lock.
+macro_rules! reserve_in {
+    ($tx:expr, $instance:expr, $kind:expr, $ids:expr, $now:expr) => {{
+        sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
+            .bind($now.saturating_sub($crate::SEARCH_WINDOW_MS))
+            .execute(&mut *$tx)
+            .await?;
+        let mut room = true;
+        for &id in $ids {
+            let used: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM search_reservations \
+                 WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
+            )
+            .bind($instance)
+            .bind($kind)
+            .bind(id)
+            .fetch_one(&mut *$tx)
+            .await?;
+            room &= used < $crate::SEARCH_LIMIT;
+        }
+        if room {
+            for &id in $ids {
+                sqlx::query(
+                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
+                     VALUES ($1, $2, $3, $4)",
+                )
+                .bind($instance)
+                .bind($kind)
+                .bind(id)
+                .bind($now)
+                .execute(&mut *$tx)
+                .await?;
+            }
+        }
+        room
+    }};
+}
+
+pub(crate) use reserve_in;
+
 macro_rules! on {
     ($db:expr, $pool:ident => $body:expr) => {
         match &$db.pool {
@@ -419,6 +464,51 @@ pub struct HealthStatus {
     /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
+    /// How many times the user asked to repair the file. Read only: [`Db::request_repair`]
+    /// raises it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
+    /// stores it only while this is unchanged.
+    pub repair_request: i64,
+}
+
+/// What [`Db::finish_health`] writes with a health step's status.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Finish<'a> {
+    /// The step's history row.
+    pub check: Option<&'a HealthCheck>,
+    /// The step ends the file's repair: a check found it whole, or the repair gave up.
+    pub ends_repair: bool,
+    /// The step's conclusive check result, kept as the file's first for the files it
+    /// replaced and reported to them; see [`Db::report_replacement`].
+    pub verdict: Option<CheckVerdict>,
+    /// The step asked an Arr for the file's replacement as this attempt, at this time
+    /// (Unix ms): the attempt is finished ([`Db::requested_replacement`]) with the file's
+    /// state, so a restart cannot leave the file repairing with its attempt finished. The
+    /// file's other unfinished attempts are closed with it: this request replaced them,
+    /// so no later repair continues their charge without room. Each keeps the time its
+    /// own request started, so [`Db::hiding_replacement`] still finds this one, and a grab
+    /// wait of one ends: the Arr's next download is this request's, so
+    /// [`Db::waiting_replacement`] no longer gives it to the closed attempt.
+    pub replaced: Option<(Uuid, i64)>,
+    /// The container evidence the step leaves ([`Db::set_structural`]), written only with
+    /// the step's state, so a step a repair request superseded leaves no hold.
+    pub structural: Option<Structural>,
+}
+
+/// A file's container evidence as [`Db::set_structural`] stores it: the defect seen, if
+/// any, and whether it holds the file suspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structural {
+    pub defect: Option<Defect>,
+    pub hold: bool,
+}
+
+/// A health step's conclusive check result; see [`Finish::verdict`].
+#[derive(Clone, Copy, Debug)]
+pub struct CheckVerdict {
+    pub result: HealthResult,
+    /// The message of the outcome reported to a file this one replaced, from this file's
+    /// path and the reported result (its kept first one).
+    pub message: fn(&str, HealthResult) -> String,
 }
 
 /// A repair's release blocklisted in an Arr, so a retry waits for that Arr's grab
@@ -443,6 +533,7 @@ struct HealthWorkRow {
     suspect_since: Option<i64>,
     blocklist_arr: Option<Uuid>,
     blocklist_since: Option<i64>,
+    repair_request: i64,
 }
 
 impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
@@ -468,6 +559,7 @@ impl TryFrom<HealthWorkRow> for (Item, HealthStatus) {
                 .blocklist_arr
                 .zip(r.blocklist_since)
                 .map(|(arr, since)| Blocklisted { arr, since }),
+            repair_request: r.repair_request,
         };
         Ok((item, status))
     }
@@ -885,10 +977,59 @@ macro_rules! select_health {
             "SELECT ",
             item_columns!(),
             ", last_health_check, next_health_check, repair_attempts, hidden_until, \
-             recheck_requested, suspect_since, blocklist_arr, blocklist_since FROM items ",
+             recheck_requested, suspect_since, blocklist_arr, blocklist_since, repair_request \
+             FROM items ",
             $filter
         )
     };
+}
+
+/// Adds a [`HealthCheck`] to the history; [`bind_health_check!`] binds it.
+const INSERT_HEALTH_CHECK: &str = "INSERT INTO health_checks \
+    (id, created_at, item_id, path, result, repair, message, path_folded) \
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+
+/// Stores [`Structural`] evidence of item `$1`; skipped once the item is gone. Bound by
+/// [`bind_structural!`].
+const SET_STRUCTURAL: &str = "INSERT INTO media_probes (item_id, defect_offset, defect_size, \
+                              defect_seen_at, defect_source, structural_hold) \
+                              SELECT $1, $2, $3, $4, $5, $6 \
+                              WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
+                              ON CONFLICT (item_id) DO UPDATE \
+                              SET defect_offset = excluded.defect_offset, \
+                              defect_size = excluded.defect_size, \
+                              defect_seen_at = excluded.defect_seen_at, \
+                              defect_source = excluded.defect_source, \
+                              structural_hold = excluded.structural_hold";
+
+/// Binds item `$id`'s [`Structural`] evidence `$structural` to [`SET_STRUCTURAL`].
+macro_rules! bind_structural {
+    ($query:expr, $id:expr, $structural:expr) => {{
+        let Structural { defect, hold } = $structural;
+        $query
+            .bind($id.0)
+            .bind(defect.map(|d| d.offset.cast_signed()))
+            .bind(defect.map(|d| d.size.cast_signed()))
+            .bind(defect.map(|d| d.seen_at))
+            .bind(defect.map(|d| d.source))
+            .bind(i16::from(hold))
+    }};
+}
+
+/// Binds `$check` to [`INSERT_HEALTH_CHECK`] `$query`, on either database.
+macro_rules! bind_health_check {
+    ($query:expr, $check:expr) => {{
+        let check: &HealthCheck = $check;
+        $query
+            .bind(Uuid::now_v7())
+            .bind(check.created_at)
+            .bind(check.item_id.0)
+            .bind(check.path.clone())
+            .bind(check.result as i16)
+            .bind(check.repair as i16)
+            .bind(check.message.clone())
+            .bind(fold(&check.path))
+    }};
 }
 
 /// The newest health check of item `$id`.
@@ -1218,6 +1359,7 @@ impl Db {
             changes: broadcast::channel(CHANGES).0,
             listings: broadcast::channel(LISTING_EVENTS).0,
             searches: Arc::default(),
+            replacements: Arc::default(),
             nzb_retention_ms: Arc::new(AtomicI64::new(30 * DAY_MS)),
             writes: Arc::default(),
             announcing: Arc::default(),
@@ -1906,6 +2048,19 @@ impl Db {
                     .bind(id.0)
                     .execute(&mut *tx)
                     .await?;
+                    // A passing import check is conclusive: kept for the Arr's import
+                    // webhook, which links this file to the one it replaced later.
+                    if matches!(check.status.state, HealthState::Healthy | HealthState::Degraded) {
+                        sqlx::query(
+                            "INSERT INTO replacement_results (item_id, result, checked_at) \
+                             VALUES ($1, $2, $3) ON CONFLICT (item_id) DO NOTHING",
+                        )
+                        .bind(id.0)
+                        .bind(check.result as i16)
+                        .bind(at)
+                        .execute(&mut *tx)
+                        .await?;
+                    }
                     if check.defect.is_some() || check.analyze {
                         let defect = check.defect.as_ref();
                         sqlx::query(
@@ -2648,35 +2803,75 @@ impl Db {
         Ok(stored > 0)
     }
 
-    /// Stores `status`. The recheck request is cleared only while it is still `handled`, so
-    /// one that arrived meanwhile survives. The blocklist marker is not taken from `status`,
-    /// which may be older than a reset: a `repairing` file keeps its stored marker, and
-    /// every other state clears it.
+    /// Stores `status`, only while no repair request arrived since it was read (the stored
+    /// [`HealthStatus::repair_request`] is still the one it carries). `false` when one
+    /// did: nothing is written, so the request keeps its state and its due time, and the
+    /// requested repair runs next.
+    ///
+    /// The recheck request is cleared only while it is still `handled`, so one that
+    /// arrived meanwhile survives. The blocklist marker is not taken from `status`, which
+    /// may be older than a reset: a `repairing` file keeps its stored marker, and every
+    /// other state clears it.
     pub async fn set_health(
         &self,
         id: ItemId,
         status: &HealthStatus,
         handled: Recheck,
-    ) -> Result<(), Error> {
+    ) -> Result<bool, Error> {
         self.set_health_recheck(id, status, handled, Recheck::None)
             .await
     }
 
+    /// [`Self::set_health`] that leaves `pending` as the recheck request once `handled`
+    /// is cleared.
     pub async fn set_health_recheck(
         &self,
         id: ItemId,
         status: &HealthStatus,
         handled: Recheck,
         pending: Recheck,
-    ) -> Result<(), Error> {
-        const STORED: &str = "SELECT path, health_state FROM items WHERE id = $1";
-        const STORED_LOCKED: &str = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
+    ) -> Result<bool, Error> {
+        self.finish_health(id, status, handled, pending, Finish::default())
+            .await
+    }
+
+    /// Stores a health step's result as [`Self::set_health_recheck`] does, with what
+    /// `finish` names: all of it, or nothing when a repair request arrived since the step
+    /// read `status` (`false`).
+    ///
+    /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
+    /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
+    /// closed, so none is continued without room; the media they charged stays counted in
+    /// the window. A [`Finish::verdict`] is kept as the file's first conclusive result if
+    /// none is kept yet, and reported to the files this one replaced as
+    /// [`Self::report_replacement`] does. With [`Finish::replaced`], that attempt is
+    /// finished. Everything commits together, so a failed write leaves the file as it was.
+    pub async fn finish_health(
+        &self,
+        id: ItemId,
+        status: &HealthStatus,
+        handled: Recheck,
+        pending: Recheck,
+        finish: Finish<'_>,
+    ) -> Result<bool, Error> {
+        const STORED: &str = "SELECT path, health_state, repair_request FROM items WHERE id = $1";
+        const STORED_LOCKED: &str =
+            "SELECT path, health_state, repair_request FROM items WHERE id = $1 FOR UPDATE";
         let sql = "UPDATE items SET health_state = $2, last_health_check = $3, \
                    next_health_check = $4, repair_attempts = $5, hidden_until = $6, \
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
                    ELSE recheck_requested END, suspect_since = $8, \
                    blocklist_arr = CASE WHEN $10 THEN blocklist_arr END, \
                    blocklist_since = CASE WHEN $10 THEN blocklist_since END WHERE id = $1";
+        let grants = "DELETE FROM replacement_attempts \
+                      WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
+        let attempts = "UPDATE replacement_attempts SET requested_at = $2 \
+                        WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
+        let fallbacks = "UPDATE replacement_attempts SET fallback_pending = NULL \
+                         WHERE item_id = $1 AND fallback_pending IS NOT NULL";
+        let superseded = "UPDATE replacement_attempts \
+                          SET requested_at = COALESCE(eligible_from, created_at), grab_wait = NULL \
+                          WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
         let suspect_since = status
             .suspect_since
             .filter(|_| status.state == HealthState::Suspect);
@@ -2685,12 +2880,36 @@ impl Db {
         } else {
             STORED
         };
+        let Finish {
+            check,
+            ends_repair,
+            verdict,
+            replaced,
+            structural,
+        } = finish;
+        // Grants and attempts change under this lock; see `replacements`. A verdict is
+        // reported to the attempts linked to this file, so no link commits beside it: a
+        // link the report did not see yet would read no kept result either, and neither
+        // side would report.
+        let _serial = if ends_repair || replaced.is_some() || verdict.is_some() {
+            Some(self.replacements.lock().await)
+        } else {
+            None
+        };
+        let now = now_ms();
         let before: Option<(String, i16)> = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let before: Option<(String, i16)> = sqlx::query_as(stored)
+            let before: Option<(String, i16, i64)> = sqlx::query_as(stored)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
+            if before
+                .as_ref()
+                .is_some_and(|(_, _, request)| *request != status.repair_request)
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
             sqlx::query(sql)
                 .bind(id.0)
                 .bind(status.state as i16)
@@ -2704,8 +2923,56 @@ impl Db {
                 .bind(status.state == HealthState::Repairing)
                 .execute(&mut *tx)
                 .await?;
+            if let Some((attempt, now)) = replaced {
+                // Its search reached the Arr, so a fallback it started is no longer pending.
+                sqlx::query(
+                    "UPDATE replacement_attempts SET requested_at = $2, fallback_pending = NULL \
+                     WHERE id = $1",
+                )
+                    .bind(attempt)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(superseded).bind(id.0).execute(&mut *tx).await?;
+            }
+            if ends_repair {
+                sqlx::query(grants).bind(id.0).execute(&mut *tx).await?;
+                sqlx::query(attempts)
+                    .bind(id.0)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                sqlx::query(fallbacks).bind(id.0).execute(&mut *tx).await?;
+            }
+            if let Some(check) = check {
+                bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // The file exists, and the read above keeps it so until the commit.
+            if let Some(structural) = structural
+                && before.is_some()
+            {
+                bind_structural!(sqlx::query(SET_STRUCTURAL), id, structural)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            if let Some(verdict) = verdict
+                && let Some((path, _, _)) = &before
+            {
+                sqlx::query(replacements::KEEP_RESULT)
+                    .bind(id.0)
+                    .bind(verdict.result as i16)
+                    .bind(now)
+                    .execute(&mut *tx)
+                    .await?;
+                // Reported with the state it decides, so a restart cannot lose the outcome
+                // once the file moved on (a damaged successor is replaced in turn).
+                let message = |result| (verdict.message)(path, result);
+                replacements::report_in!(tx, id.0, verdict.result, message, now);
+            }
             tx.commit().await?;
-            before
+            before.map(|(path, state, _)| (path, state))
         });
         // Listings filter hidden files, so a change of visibility changes them.
         if let Some((path, state)) = before
@@ -2714,16 +2981,24 @@ impl Db {
             self.listing_changed(|| ListingChange::Items(vec![(path, Some(id))].into()));
         }
         self.notify(Change::Health);
-        Ok(())
+        Ok(true)
     }
 
     /// Moves `id`'s next health work to `next_check` and drops its recheck request,
-    /// leaving its state alone.
-    pub async fn postpone_health(&self, id: ItemId, next_check: i64) -> Result<(), Error> {
-        let sql = "UPDATE items SET next_health_check = $2, recheck_requested = 0 WHERE id = $1";
+    /// leaving its state alone, unless the user asked for a repair since the step read
+    /// `repair_request` ([`HealthStatus::repair_request`]): that repair stays due.
+    pub async fn postpone_health(
+        &self,
+        id: ItemId,
+        next_check: i64,
+        repair_request: i64,
+    ) -> Result<(), Error> {
+        let sql = "UPDATE items SET next_health_check = $2, recheck_requested = 0 \
+                   WHERE id = $1 AND repair_request = $3";
         on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(next_check)
+            .bind(repair_request)
             .execute(pool)
             .await?
             .rows_affected());
@@ -2755,23 +3030,51 @@ impl Db {
             .collect()
     }
 
-    /// Remembers a release we asked an Arr to replace until `expires_at`, by name and
-    /// article ids.
+    /// Remembers, at `now`, a release we asked an Arr to replace until `expires_at`, by
+    /// name and article ids. A name is remembered once while it is rejected: rejecting it
+    /// again adds the ids to what is remembered and only moves its expiry later, so a
+    /// repair step that runs twice (its state write was refused, or its file was repaired
+    /// again) leaves one release. A rejection that expired is not used again: its ids
+    /// stay expired, and the name is remembered anew with the ids given now.
     pub async fn reject_release(
         &self,
         name: &str,
         message_ids: &[&str],
+        now: i64,
         expires_at: i64,
     ) -> Result<(), Error> {
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
-            let id = Uuid::now_v7();
-            sqlx::query("INSERT INTO rejected_releases (id, name, expires_at) VALUES ($1, $2, $3)")
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let remembered: Option<Uuid> = sqlx::query_scalar(
+                "SELECT id FROM rejected_releases WHERE name = $1 AND expires_at > $2 \
+                 ORDER BY id DESC LIMIT 1",
+            )
+            .bind(name)
+            .bind(now)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let id = if let Some(id) = remembered {
+                sqlx::query(
+                    "UPDATE rejected_releases SET expires_at = $2 \
+                     WHERE id = $1 AND expires_at < $2",
+                )
+                .bind(id)
+                .bind(expires_at)
+                .execute(&mut *tx)
+                .await?;
+                id
+            } else {
+                let id = Uuid::now_v7();
+                sqlx::query(
+                    "INSERT INTO rejected_releases (id, name, expires_at) VALUES ($1, $2, $3)",
+                )
                 .bind(id)
                 .bind(name)
                 .bind(expires_at)
                 .execute(&mut *tx)
                 .await?;
+                id
+            };
             for message_id in message_ids {
                 sqlx::query(
                     "INSERT INTO rejected_articles (message_id, release_id) VALUES ($1, $2) \
@@ -2856,17 +3159,7 @@ impl Db {
     }
 
     pub async fn record_health_check(&self, check: &HealthCheck) -> Result<(), Error> {
-        let sql = "INSERT INTO health_checks (id, created_at, item_id, path, result, repair, message, \
-                   path_folded) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
-        on!(self, pool => sqlx::query(sql)
-            .bind(Uuid::now_v7())
-            .bind(check.created_at)
-            .bind(check.item_id.0)
-            .bind(&check.path)
-            .bind(check.result as i16)
-            .bind(check.repair as i16)
-            .bind(check.message.as_deref())
-            .bind(fold(&check.path))
+        on!(self, pool => bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
             .execute(pool)
             .await?
             .rows_affected());
@@ -2968,44 +3261,14 @@ impl Db {
         now: i64,
     ) -> Result<bool, Error> {
         let ids: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
-        let since = now.saturating_sub(SEARCH_WINDOW_MS);
         let _serial = self.searches.lock().await;
-        on!(self, pool => {
+        let reserved = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            sqlx::query("DELETE FROM search_reservations WHERE at_ms <= $1")
-                .bind(since)
-                .execute(&mut *tx)
-                .await?;
-            for &id in &ids {
-                let used: i64 = sqlx::query_scalar(
-                    "SELECT COUNT(*) FROM search_reservations \
-                     WHERE instance_id = $1 AND kind = $2 AND media_id = $3",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .fetch_one(&mut *tx)
-                .await?;
-                if used >= SEARCH_LIMIT {
-                    tx.commit().await?;
-                    return Ok(false);
-                }
-            }
-            for &id in &ids {
-                sqlx::query(
-                    "INSERT INTO search_reservations (instance_id, kind, media_id, at_ms) \
-                     VALUES ($1, $2, $3, $4)",
-                )
-                .bind(instance)
-                .bind(kind)
-                .bind(id)
-                .bind(now)
-                .execute(&mut *tx)
-                .await?;
-            }
+            let reserved = reserve_in!(tx, instance, kind, &ids, now);
             tx.commit().await?;
+            reserved
         });
-        Ok(true)
+        Ok(reserved)
     }
 
     /// The path of the download directory job `job` created, while it exists.
@@ -3889,21 +4152,11 @@ impl Db {
         defect: Option<&Defect>,
         hold: bool,
     ) -> Result<(), Error> {
-        // Skipped once the item is gone.
-        let sql = "INSERT INTO media_probes (item_id, defect_offset, defect_size, defect_seen_at, \
-                   defect_source, structural_hold) \
-                   SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                   ON CONFLICT (item_id) DO UPDATE SET defect_offset = excluded.defect_offset, \
-                   defect_size = excluded.defect_size, defect_seen_at = excluded.defect_seen_at, \
-                   defect_source = excluded.defect_source, \
-                   structural_hold = excluded.structural_hold";
-        let result = on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(defect.map(|d| d.offset.cast_signed()))
-            .bind(defect.map(|d| d.size.cast_signed()))
-            .bind(defect.map(|d| d.seen_at))
-            .bind(defect.map(|d| d.source))
-            .bind(i16::from(hold))
+        let structural = Structural {
+            defect: defect.copied(),
+            hold,
+        };
+        let result = on!(self, pool => bind_structural!(sqlx::query(SET_STRUCTURAL), id, structural)
             .execute(pool)
             .await
             .map(|r| r.rows_affected()));

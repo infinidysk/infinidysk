@@ -66,6 +66,11 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("rejected_articles", Key::Two("message_id", "release_id")),
     ("arr_refresh", Key::One("category")),
     ("search_reservations", Key::None),
+    ("replacement_attempts", Key::One("id")),
+    ("replacement_media", Key::Two("attempt_id", "media_id")),
+    ("replacement_results", Key::One("item_id")),
+    ("replacement_imports", Key::One("id")),
+    ("replacement_reports", Key::Two("item_id", "successor")),
     ("arr_owners", Key::Two("instance_id", "item_id")),
     ("arr_events", Key::One("id")),
     ("config", Key::One("key")),
@@ -76,7 +81,13 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
 ];
 
 /// Tables a foreign key points at. Their deletes run after every upsert.
-const PARENTS: &[&str] = &["blobs", "items", "rejected_releases", "repair_jobs"];
+const PARENTS: &[&str] = &[
+    "blobs",
+    "items",
+    "rejected_releases",
+    "repair_jobs",
+    "replacement_attempts",
+];
 
 const CHANGES: &str = "pg_sync_changes";
 const BATCH_ROWS: usize = 1000;
