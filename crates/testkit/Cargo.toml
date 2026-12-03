@@ -1,6 +1,6 @@
 [package]
 name = "infinidysk-testkit"
-description = "Loopback NNTP server and deterministic yEnc corpus for tests and benchmarks"
+description = "Loopback NNTP, SOCKS5 and PostgreSQL login servers and a deterministic yEnc corpus for tests and benchmarks"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

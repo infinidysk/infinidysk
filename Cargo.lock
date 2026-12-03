@@ -1523,6 +1523,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "infinidysk-core",
+ "infinidysk-testkit",
  "percent-encoding",
  "serde_json",
  "sha2 0.11.3",

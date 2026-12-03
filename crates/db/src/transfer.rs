@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 pub use sqlx::postgres::PgConnection;
 
-use crate::{Db, Error, Pool, migrated};
+use crate::{ConnectFailure, Db, Error, Pool, migrated};
 
 /// A table's primary key. A table without one is replaced whole when it changes.
 #[derive(Clone, Copy, Debug)]
@@ -143,10 +143,13 @@ pub async fn connect(url: &str, lock_timeout: Duration) -> Result<PgConnection, 
         return Err(Error::NotPostgres);
     }
     crate::check_postgres_url(url)?;
-    let options = PgConnectOptions::from_str(url)?
+    let options = parse(url)?
         .application_name("infinidysk-transfer")
         .options([("lock_timeout", format!("{}ms", lock_timeout.as_millis()))]);
-    Ok(options.connect().await?)
+    options
+        .connect()
+        .await
+        .map_err(|e| Error::postgres_connect(&e))
 }
 
 /// `user@host:port/database` for a PostgreSQL URL; never the password.
@@ -155,7 +158,7 @@ pub fn describe(url: &str) -> Result<String, Error> {
         return Err(Error::NotPostgres);
     }
     crate::check_postgres_url(url)?;
-    let options = PgConnectOptions::from_str(url)?;
+    let options = parse(url)?;
     let user = options.get_username();
     Ok(format!(
         "{user}@{}:{}/{}",
@@ -163,6 +166,11 @@ pub fn describe(url: &str) -> Result<String, Error> {
         options.get_port(),
         options.get_database().unwrap_or(user)
     ))
+}
+
+/// Parses a PostgreSQL URL. The parser's text stays out: it is built from the URL.
+fn parse(url: &str) -> Result<PgConnectOptions, Error> {
+    PgConnectOptions::from_str(url).map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))
 }
 
 /// Brings `conn`'s database to this build's schema.
