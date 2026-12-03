@@ -21,7 +21,7 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, JobId, blob, media};
 use infinidysk_db::{
     Blocklisted, CheckVerdict, Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult,
     HealthState, HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, Repair,
-    now_ms,
+    Structural, now_ms,
     replacements::{Admission, REPLACEMENT_LIMIT, REPLACEMENT_WINDOW_MS},
 };
 use infinidysk_nntp::{Articles, Client};
@@ -672,6 +672,8 @@ impl Health {
         let mut kept = None;
         let mut passed = false;
         let mut history = None;
+        // The container evidence the step leaves, written with its state.
+        let mut structural = None;
         let now = now_ms();
         let mut next = HealthStatus {
             last_check: Some(now),
@@ -728,9 +730,10 @@ impl Health {
                     }
                     _ => {
                         if probe.structural_hold {
-                            self.db
-                                .set_structural(item.id, probe.defect.as_ref(), false)
-                                .await?;
+                            structural = Some(Structural {
+                                defect: probe.defect,
+                                hold: false,
+                            });
                         }
                         tracing::warn!(path = %item.path, reason = %message, "file has missing articles; re-checking in 15 minutes");
                         next.state = HealthState::Suspect;
@@ -765,6 +768,12 @@ impl Health {
                         }
                         verdict => verdict,
                     };
+                if verdict == Verdict::Clear {
+                    structural = Some(Structural {
+                        defect: None,
+                        hold: false,
+                    });
+                }
                 if let Some(decided) = self
                     .structural(item, status, &mut next, verdict, now)
                     .await?
@@ -772,6 +781,7 @@ impl Health {
                     let finish = Finish {
                         check: decided.check.as_ref(),
                         verdict: decided.verdict.map(check_verdict),
+                        structural: decided.structural,
                         ..Finish::default()
                     };
                     self.finish(item, &next, status.recheck, Recheck::None, finish)
@@ -825,6 +835,7 @@ impl Health {
             ends_repair: passed,
             verdict: kept.map(check_verdict),
             replaced: None,
+            structural,
         };
         self.finish(item, &next, status.recheck, pending, finish)
             .await?;
@@ -855,7 +866,10 @@ impl Health {
     }
 
     /// Applies container evidence to a file whose articles are fine; `Some` when the
-    /// evidence decided `next`, with what to write with it.
+    /// evidence decided `next`, with what to write with it. A cleared defect decides
+    /// nothing; the caller writes it with the state. A confirmed defect is a conclusive
+    /// result in every state, also in `action_needed`, where it changes neither the state
+    /// nor its cadence.
     async fn structural(
         &self,
         item: &Item,
@@ -865,11 +879,7 @@ impl Health {
         now: i64,
     ) -> Result<Option<Decided>, Error> {
         let defect = match verdict {
-            Verdict::Nothing => return Ok(None),
-            Verdict::Clear => {
-                self.db.set_structural(item.id, None, false).await?;
-                return Ok(None);
-            }
+            Verdict::Nothing | Verdict::Clear => return Ok(None),
             Verdict::Keep(_) => {
                 self.count(INCONCLUSIVE);
                 next.next_check = Some(now + INCONCLUSIVE_RECHECK_MS);
@@ -880,13 +890,15 @@ impl Health {
         self.count(UNHEALTHY);
         let message = broken(&defect);
         let mut decided = Decided::default();
+        if matches!(verdict, Verdict::Confirm(_)) {
+            decided.verdict = Some(HealthResult::Damaged);
+        }
         let (hold, message) = match (status.state, &verdict) {
             (HealthState::ActionNeeded, _) => {
                 next.next_check = Some(now + self.action_needed_interval(item).await?);
                 (false, Some(message))
             }
             (_, Verdict::Confirm(_)) => {
-                decided.verdict = Some(HealthResult::Damaged);
                 next.state = HealthState::Repairing;
                 next.next_check = Some(now);
                 (false, Some(format!("{message}; confirmed, repairing")))
@@ -904,7 +916,10 @@ impl Health {
                 )
             }
         };
-        self.db.set_structural(item.id, Some(&defect), hold).await?;
+        decided.structural = Some(Structural {
+            defect: Some(defect),
+            hold,
+        });
         decided.check = message.map(|m| history_row(item, HealthResult::Damaged, Repair::None, &m));
         Ok(Some(decided))
     }
@@ -1033,7 +1048,11 @@ impl Health {
             .and_then(|b| (b.arr == arr.id).then_some(b.since));
         // A file the Arr already replaced asks for nothing and counts against no limit.
         if owner.replaced() {
-            let attempt = self.end_grab_wait(item, &arr, &owner, writing).await?;
+            // An unread history leaves the attempt waiting; the hourly look reads it again.
+            let attempt = self
+                .end_grab_wait(item, &arr, &owner, writing)
+                .await?
+                .linked();
             self.hide(item, status, &arr, &job_name, attempt, now)
                 .await?;
             return match attempt {
@@ -1392,33 +1411,34 @@ impl Health {
     /// holds another file. A repair that stopped after its blocklist (a search that
     /// outlasted the wait, a restart) left the attempt waiting, so the import of the file
     /// the Arr holds now was recorded but not linked. The Arr's history names the download
-    /// that file came from, and only a file from that download is linked. `None` when no
-    /// attempt waits, or the Arr does not name the download: no other import of the media
-    /// is accepted in its place, and the outcome stays unknown.
+    /// that file came from, and only a file from that download is linked. When no attempt
+    /// waits, or the Arr does not name the download, no other import of the media is
+    /// accepted in its place, and the outcome stays unknown. A history that could not be
+    /// read leaves the attempt waiting.
     async fn end_grab_wait(
         &self,
         item: &Item,
         arr: &Arr,
         owner: &arr::Owner,
         writing: &mut Writing,
-    ) -> Result<Option<uuid::Uuid>, Error> {
+    ) -> Result<GrabWait, Error> {
         let Some(attempt) = self.db.waiting_replacement(item.id, arr.id).await? else {
-            return Ok(None);
+            return Ok(GrabWait::Unknown);
         };
         let read = arr::current_download(&self.http, arr, owner);
         let download = match self.released(writing, read).await {
             Ok(Some(download)) => download,
             Ok(None) => {
                 tracing::debug!(path = %item.path, arr = %arr.name, "the Arr does not name the download of its replacement; its health stays unknown");
-                return Ok(None);
+                return Ok(GrabWait::Unknown);
             }
             Err(error) => {
-                tracing::debug!(path = %item.path, arr = %arr.name, reason = %error, "could not read the download of the Arr's replacement; its health stays unknown");
-                return Ok(None);
+                tracing::debug!(path = %item.path, arr = %arr.name, reason = %error, "could not read the download of the Arr's replacement");
+                return Ok(GrabWait::Unread(error));
             }
         };
         self.db.await_download(attempt, Some(&download)).await?;
-        Ok(Some(attempt))
+        Ok(GrabWait::Linked(attempt))
     }
 
     /// Reports the first check of the file linked as `attempt`'s successor, if one is
@@ -1557,9 +1577,19 @@ impl Health {
             (Again::Searched, _) => return Ok(()),
             (_, Lookup::Found { arr, owner, .. }) if owner.replaced() => {
                 // A file imported while the attempt still waited for the Arr's grab is
-                // linked now, so its outcome is known.
-                if let Some(attempt) = self.end_grab_wait(item, &arr, &owner, writing).await? {
-                    self.db.requested_replacement(attempt, now).await?;
+                // linked now, so its outcome is known. A history the Arr could not give
+                // now is read again in an hour; until then the file stays hidden, so its
+                // outcome is not lost with it.
+                match self.end_grab_wait(item, &arr, &owner, writing).await? {
+                    GrabWait::Linked(attempt) => {
+                        self.db.requested_replacement(attempt, now).await?;
+                    }
+                    GrabWait::Unread(error) if error.is_transient() => {
+                        tracing::debug!(path = %item.path, arr = %arr.name, "deleting the replaced file waits for the Arr's history");
+                        self.db.set_health(item.id, &next, Recheck::None).await?;
+                        return Ok(());
+                    }
+                    GrabWait::Unread(_) | GrabWait::Unknown => {}
                 }
                 // Every linked successor reports before the file goes, also one whose
                 // report an earlier step or its webhook did not finish after the link.
@@ -1983,6 +2013,27 @@ fn history_row(item: &Item, result: HealthResult, repair: Repair, message: &str)
 struct Decided {
     check: Option<HealthCheck>,
     verdict: Option<HealthResult>,
+    structural: Option<Structural>,
+}
+
+/// How [`Health::end_grab_wait`] ended.
+enum GrabWait {
+    /// The waiting attempt is linked to the file of the download the Arr names.
+    Linked(uuid::Uuid),
+    /// No attempt waits, or the Arr does not name the download.
+    Unknown,
+    /// The Arr's history could not be read; the attempt still waits.
+    Unread(arr::Error),
+}
+
+impl GrabWait {
+    /// The attempt the wait linked, if it did.
+    const fn linked(&self) -> Option<uuid::Uuid> {
+        match self {
+            Self::Linked(attempt) => Some(*attempt),
+            Self::Unknown | Self::Unread(_) => None,
+        }
+    }
 }
 
 /// What a repair does after its reads: ask the Arr as planned, or wait for the

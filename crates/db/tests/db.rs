@@ -1385,6 +1385,32 @@ async fn replacement_links(db: &Db) {
         linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
         [awaited]
     );
+    // The Arr may name one of our jobs in any form a UUID has; the import names it
+    // hyphenated.
+    let job = uuid::Uuid::now_v7();
+    let compact = ItemId::new();
+    let compact_attempt = allowed(begin(compact, &[64], 7_000).await.expect("begin"));
+    db.await_download(
+        compact_attempt,
+        Some(&job.simple().to_string().to_ascii_uppercase()),
+    )
+    .await
+    .expect("await");
+    let linked = db
+        .link_replacement(
+            arr,
+            "episode",
+            &[64],
+            ItemId::new(),
+            7_001,
+            &job.to_string(),
+        )
+        .await
+        .expect("link");
+    assert_eq!(
+        linked.iter().map(|r| r.attempt).collect::<Vec<_>>(),
+        [compact_attempt]
+    );
     // Its import recorded first links when the download becomes known.
     let late = ItemId::new();
     let late_attempt = allowed(begin(late, &[62], 7_000).await.expect("begin"));
@@ -1730,6 +1756,49 @@ async fn takeovers_and_late_records(db: &Db) {
             Admission::Capped { .. }
         ),
         "the attempt the request replaced is closed, and its charge counts"
+    );
+    db.delete_item(file.id).await.expect("delete");
+
+    // A request that replaced an attempt still waiting for the Arr's grab ends that wait:
+    // the Arr's next download is the request's, so the closed attempt is not given it.
+    let other = uuid::Uuid::now_v7();
+    let file = requested_file(db, "superseded.mkv", other, at).await;
+    let open = db
+        .resume_replacement(file.id, other, "episode", &[31], None, at)
+        .await
+        .expect("resume")
+        .expect("the file's attempt");
+    let Admission::Allowed {
+        attempt: waiting, ..
+    } = db
+        .begin_waiting_replacement(file.id, &file.path, other, "season", &[1], at)
+        .await
+        .expect("begin")
+    else {
+        panic!("the season has room");
+    };
+    assert_eq!(
+        db.waiting_replacement(file.id, other).await.expect("query"),
+        Some(waiting)
+    );
+    let (_, status) = db.health(file.id).await.expect("query").expect("file");
+    let hidden = HealthStatus {
+        state: HealthState::Hidden,
+        ..status
+    };
+    let replaced = Finish {
+        replaced: Some((open, at + 1)),
+        ..Finish::default()
+    };
+    assert!(
+        db.finish_health(file.id, &hidden, Recheck::None, Recheck::None, replaced)
+            .await
+            .expect("hide")
+    );
+    assert_eq!(
+        db.waiting_replacement(file.id, other).await.expect("query"),
+        None,
+        "the closed attempt no longer waits"
     );
     db.delete_item(file.id).await.expect("delete");
 

@@ -2162,6 +2162,8 @@ async fn failed_replacement(scenario: Scenario) {
             db.requested_replacement(attempt, now).await.unwrap();
         }
         if read_fails {
+            // The blocklist and the fallback reserved two of the episode's three searches,
+            // so a try that spent one before its failed read would leave none for the next.
             fail_read.store(true, Ordering::Relaxed);
             let status = repair_once(&db, &health, item.id).await;
             let calls = log.0.lock().unwrap().clone();
@@ -2375,6 +2377,100 @@ async fn broken_mp4_container_is_confirmed_then_repaired() {
         .map(|(c, _)| c.result)
         .collect();
     assert_eq!(results, [HealthResult::Damaged, HealthResult::Damaged]);
+}
+
+/// An MP4 whose `moov` box claims more than the file, as `name`.
+fn broken_mp4(name: &str) -> (Vec<Article>, usize) {
+    // The `ftyp` box covers the first segment; the next box claims more than the file.
+    let mut data: Vec<u8> = (0..100_000u32)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    data[..8].copy_from_slice(&[0, 0, 0x4e, 0x20, b'f', b't', b'y', b'p']);
+    data[20_000..20_008].copy_from_slice(&[0, 0x0f, 0x42, 0x40, b'm', b'o', b'o', b'v']);
+    (
+        post(name, &format!("{name}.mp4"), &data, ARTICLE),
+        data.len(),
+    )
+}
+
+/// A file that needs attention keeps its state and cadence when its broken container is
+/// confirmed, and the confirmed damage is kept as its first conclusive result, so a file
+/// it replaced hears of the damage and not of a later passing check.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_container_defect_confirmed_on_a_file_that_needs_attention_is_kept() {
+    let (articles, len) = broken_mp4("e");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import_at(&server, &articles, len, "e.mp4", 100).await;
+    let defect = db.media_probe(item.id).await.unwrap().defect.unwrap();
+    // The defect was first seen long ago, and the file was given up since.
+    let first = Defect {
+        seen_at: 0,
+        ..defect
+    };
+    db.set_structural(item.id, Some(&first), false)
+        .await
+        .unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::ActionNeeded;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert_eq!(db.replacement_result(item.id).await.unwrap(), None);
+
+    let (_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    assert!(health.step().await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    assert!(
+        status
+            .next_check
+            .is_some_and(|due| due > infinidysk_db::now_ms() + 3_600_000),
+        "the daily cadence stays"
+    );
+    assert_eq!(
+        db.replacement_result(item.id).await.unwrap(),
+        Some(HealthResult::Damaged)
+    );
+}
+
+/// A repair the user asks for while a check walks a broken container wins, and the check
+/// leaves no evidence with the state it does not write: no defect, no hold.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repair_requested_during_a_container_walk_leaves_no_hold() {
+    let (articles, len) = broken_mp4("f");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import_at(&server, &articles, len, "f.mp4", 100).await;
+    db.set_structural(item.id, None, false).await.unwrap();
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::Unchecked;
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    let (_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    // The `moov` header is in the second article.
+    let (arrived, release) = server.hold_article(&articles[1].message_id);
+    let checking = tokio::spawn(async move { health.step().await.unwrap() });
+    tokio::time::timeout(Duration::from_secs(5), arrived)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        db.request_repair(item.id, infinidysk_db::now_ms())
+            .await
+            .unwrap()
+    );
+    release.send(()).unwrap();
+    assert!(checking.await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing);
+    let probe = db.media_probe(item.id).await.unwrap();
+    assert_eq!((probe.defect, probe.structural_hold), (None, false));
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -3034,9 +3130,13 @@ async fn a_failed_step_does_not_postpone_a_repair_requested_meanwhile() {
         let health = Arc::clone(&health);
         async move { health.step().await.unwrap() }
     });
-    tokio::task::spawn_blocking(move || arrived_rx.recv().unwrap())
-        .await
-        .unwrap();
+    tokio::task::spawn_blocking(move || {
+        arrived_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the step asks whether the file is open");
+    })
+    .await
+    .unwrap();
     let requested = infinidysk_db::now_ms();
     assert!(health.request_repair(item.id).await.unwrap());
     release_tx.send(()).unwrap();
@@ -3429,19 +3529,33 @@ async fn a_replacement_imported_during_an_open_grab_wait_is_linked() {
 }
 
 /// As above, while the Arr's history does not name the download of its file: no other
-/// import of the episode is taken for it. Once the history names it, the hourly look at
-/// the hidden file links it before deleting the file.
+/// import of the episode is taken for it. A look whose history read fails keeps the file
+/// hidden, so its outcome is not lost with it. Once the history names the download, the
+/// hourly look at the hidden file links it before deleting the file.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_grab_wait_links_only_the_download_the_arr_names() {
     outlasted_wait(true).await;
 }
 
 async fn outlasted_wait(late: bool) {
+    type Flags = (Arc<AtomicBool>, Arc<AtomicBool>);
     // `log.1` is set once the Arr imported the replacement, file 8.
-    async fn arr(State((log, named)): State<(Log, Arc<AtomicBool>)>, req: Request) -> Json<Value> {
+    async fn arr(
+        State((log, (named, failing))): State<(Log, Flags)>,
+        req: Request,
+    ) -> axum::response::Response {
+        use axum::response::IntoResponse as _;
         let call = format!("{} {}", req.method(), req.uri());
         let query = req.uri().query().unwrap_or_default();
         let imported = log.1.load(Ordering::Relaxed);
+        // Only the read of the download behind the Arr's file fails.
+        if req.uri().path() == "/api/v3/history"
+            && query.contains("episodeId=5")
+            && failing.load(Ordering::Relaxed)
+        {
+            log.0.lock().unwrap().push(format!("503 {call}"));
+            return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+        }
         let answer = match req.uri().path() {
             "/api/v3/command" if req.method() == "GET" => {
                 let status = if imported { "completed" } else { "started" };
@@ -3470,10 +3584,10 @@ async fn outlasted_wait(late: bool) {
                     },
                 }]})
             }
-            _ => return sonarr(State(log), req).await,
+            _ => return sonarr(State(log), req).await.into_response(),
         };
         log.0.lock().unwrap().push(call);
-        Json(answer)
+        Json(answer).into_response()
     }
     let (articles, len) = mkv("w");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -3489,10 +3603,11 @@ async fn outlasted_wait(late: bool) {
     .unwrap();
     let log: Log = Arc::default();
     let named = Arc::new(AtomicBool::new(!late));
+    let failing = Arc::new(AtomicBool::new(false));
     let arr = serve_arr(
         axum::Router::new()
             .fallback(arr)
-            .with_state((Arc::clone(&log), Arc::clone(&named))),
+            .with_state((Arc::clone(&log), (Arc::clone(&named), Arc::clone(&failing)))),
     )
     .await;
     let (_settings_tx, settings) = watch::channel(Settings::default());
@@ -3568,14 +3683,33 @@ async fn outlasted_wait(late: bool) {
         "an import the Arr does not name is not taken for its file: {calls:?}"
     );
 
-    // The Arr's history names the download by the hourly look at the hidden file.
+    // The hourly look at the hidden file cannot read the Arr's history, which by then
+    // names the download: the file stays hidden until it can.
     named.store(true, Ordering::Relaxed);
-    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
-    status.next_check = Some(0);
-    db.set_health(item.id, &status, Recheck::None)
-        .await
-        .unwrap();
-    assert!(health.step().await.unwrap());
+    let look = || async {
+        let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+        status.next_check = Some(0);
+        db.set_health(item.id, &status, Recheck::None)
+            .await
+            .unwrap();
+        assert!(health.step().await.unwrap());
+    };
+    failing.store(true, Ordering::Relaxed);
+    look().await;
+    let calls = log.0.lock().unwrap().clone();
+    assert!(
+        calls
+            .iter()
+            .any(|c| c.starts_with("503 GET /api/v3/history")),
+        "{calls:?}"
+    );
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Hidden, "{calls:?}");
+    assert!(!db.replacement_linked(item.id).await.unwrap(), "{calls:?}");
+
+    // The next look reads it.
+    failing.store(false, Ordering::Relaxed);
+    look().await;
     assert!(db.item(item.id).await.unwrap().is_none());
     let messages: Vec<String> = db
         .item_checks(item.id, 3)

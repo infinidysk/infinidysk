@@ -39,6 +39,16 @@ pub enum Admission {
     SearchLimited,
 }
 
+/// The form a download id is stored and compared in. The Arr may report the id of one of
+/// our jobs in any form a UUID has, and the import webhook names it hyphenated, so a UUID
+/// is stored hyphenated and lowercase; other ids (another client's) are only lowercased.
+fn download_key(download: &str) -> String {
+    Uuid::try_parse(download).map_or_else(
+        |_| download.to_ascii_lowercase(),
+        |id| id.hyphenated().to_string(),
+    )
+}
+
 /// A replaced file.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Replaced {
@@ -497,7 +507,7 @@ impl Db {
         now: i64,
     ) -> Result<Uuid, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let awaited = awaited.map(str::to_ascii_lowercase);
+        let awaited = awaited.map(download_key);
         let _serial = self.replacements.lock().await;
         let attempt = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -652,7 +662,7 @@ impl Db {
     /// after the attempt's request started. Links a file whose import was recorded
     /// before, as [`Self::resume_replacement`] does.
     pub async fn await_download(&self, attempt: Uuid, download: Option<&str>) -> Result<(), Error> {
-        let download = download.map(str::to_ascii_lowercase);
+        let download = download.map(download_key);
         let _serial = self.replacements.lock().await;
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -712,7 +722,7 @@ impl Db {
         now: i64,
     ) -> Result<Option<Uuid>, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
-        let awaited = awaited.map(str::to_ascii_lowercase);
+        let awaited = awaited.map(download_key);
         let _serial = self.replacements.lock().await;
         let attempt = on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
@@ -886,7 +896,7 @@ impl Db {
         download: &str,
     ) -> Result<Vec<Replaced>, Error> {
         let ids: BTreeSet<i64> = ids.iter().copied().collect();
-        let download = download.to_ascii_lowercase();
+        let download = download_key(download);
         let record = "INSERT INTO replacement_imports \
                       (id, successor, instance_id, kind, media_id, download, imported_at) \
                       VALUES ($1, $2, $3, $4, $5, $6, $7) \

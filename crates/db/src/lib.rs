@@ -485,8 +485,21 @@ pub struct Finish<'a> {
     /// state, so a restart cannot leave the file repairing with its attempt finished. The
     /// file's other unfinished attempts are closed with it: this request replaced them,
     /// so no later repair continues their charge without room. Each keeps the time its
-    /// own request started, so [`Db::hiding_replacement`] still finds this one.
+    /// own request started, so [`Db::hiding_replacement`] still finds this one, and a grab
+    /// wait of one ends: the Arr's next download is this request's, so
+    /// [`Db::waiting_replacement`] no longer gives it to the closed attempt.
     pub replaced: Option<(Uuid, i64)>,
+    /// The container evidence the step leaves ([`Db::set_structural`]), written only with
+    /// the step's state, so a step a repair request superseded leaves no hold.
+    pub structural: Option<Structural>,
+}
+
+/// A file's container evidence as [`Db::set_structural`] stores it: the defect seen, if
+/// any, and whether it holds the file suspect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Structural {
+    pub defect: Option<Defect>,
+    pub hold: bool,
 }
 
 /// A health step's conclusive check result; see [`Finish::verdict`].
@@ -975,6 +988,33 @@ macro_rules! select_health {
 const INSERT_HEALTH_CHECK: &str = "INSERT INTO health_checks \
     (id, created_at, item_id, path, result, repair, message, path_folded) \
     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)";
+
+/// Stores [`Structural`] evidence of item `$1`; skipped once the item is gone. Bound by
+/// [`bind_structural!`].
+const SET_STRUCTURAL: &str = "INSERT INTO media_probes (item_id, defect_offset, defect_size, \
+                              defect_seen_at, defect_source, structural_hold) \
+                              SELECT $1, $2, $3, $4, $5, $6 \
+                              WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
+                              ON CONFLICT (item_id) DO UPDATE \
+                              SET defect_offset = excluded.defect_offset, \
+                              defect_size = excluded.defect_size, \
+                              defect_seen_at = excluded.defect_seen_at, \
+                              defect_source = excluded.defect_source, \
+                              structural_hold = excluded.structural_hold";
+
+/// Binds item `$id`'s [`Structural`] evidence `$structural` to [`SET_STRUCTURAL`].
+macro_rules! bind_structural {
+    ($query:expr, $id:expr, $structural:expr) => {{
+        let Structural { defect, hold } = $structural;
+        $query
+            .bind($id.0)
+            .bind(defect.map(|d| d.offset.cast_signed()))
+            .bind(defect.map(|d| d.size.cast_signed()))
+            .bind(defect.map(|d| d.seen_at))
+            .bind(defect.map(|d| d.source))
+            .bind(i16::from(hold))
+    }};
+}
 
 /// Binds `$check` to [`INSERT_HEALTH_CHECK`] `$query`, on either database.
 macro_rules! bind_health_check {
@@ -2830,7 +2870,7 @@ impl Db {
         let fallbacks = "UPDATE replacement_attempts SET fallback_pending = NULL \
                          WHERE item_id = $1 AND fallback_pending IS NOT NULL";
         let superseded = "UPDATE replacement_attempts \
-                          SET requested_at = COALESCE(eligible_from, created_at) \
+                          SET requested_at = COALESCE(eligible_from, created_at), grab_wait = NULL \
                           WHERE item_id = $1 AND instance_id IS NOT NULL AND requested_at IS NULL";
         let suspect_since = status
             .suspect_since
@@ -2845,6 +2885,7 @@ impl Db {
             ends_repair,
             verdict,
             replaced,
+            structural,
         } = finish;
         // Grants and attempts change under this lock; see `replacements`. A verdict is
         // reported to the attempts linked to this file, so no link commits beside it: a
@@ -2905,6 +2946,14 @@ impl Db {
             }
             if let Some(check) = check {
                 bind_health_check!(sqlx::query(INSERT_HEALTH_CHECK), check)
+                    .execute(&mut *tx)
+                    .await?;
+            }
+            // The file exists, and the read above keeps it so until the commit.
+            if let Some(structural) = structural
+                && before.is_some()
+            {
+                bind_structural!(sqlx::query(SET_STRUCTURAL), id, structural)
                     .execute(&mut *tx)
                     .await?;
             }
@@ -4103,21 +4152,11 @@ impl Db {
         defect: Option<&Defect>,
         hold: bool,
     ) -> Result<(), Error> {
-        // Skipped once the item is gone.
-        let sql = "INSERT INTO media_probes (item_id, defect_offset, defect_size, defect_seen_at, \
-                   defect_source, structural_hold) \
-                   SELECT $1, $2, $3, $4, $5, $6 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                   ON CONFLICT (item_id) DO UPDATE SET defect_offset = excluded.defect_offset, \
-                   defect_size = excluded.defect_size, defect_seen_at = excluded.defect_seen_at, \
-                   defect_source = excluded.defect_source, \
-                   structural_hold = excluded.structural_hold";
-        let result = on!(self, pool => sqlx::query(sql)
-            .bind(id.0)
-            .bind(defect.map(|d| d.offset.cast_signed()))
-            .bind(defect.map(|d| d.size.cast_signed()))
-            .bind(defect.map(|d| d.seen_at))
-            .bind(defect.map(|d| d.source))
-            .bind(i16::from(hold))
+        let structural = Structural {
+            defect: defect.copied(),
+            hold,
+        };
+        let result = on!(self, pool => bind_structural!(sqlx::query(SET_STRUCTURAL), id, structural)
             .execute(pool)
             .await
             .map(|r| r.rows_affected()));
