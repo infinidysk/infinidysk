@@ -489,7 +489,7 @@ fn target(
         if let Some(file) = file {
             let text =
                 std::fs::read_to_string(file).map_err(ConnectionError::PassfileUnreadable)?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let text = text.trim_prefix('\u{feff}');
             password = passfile(text, &host, port, database_key.as_deref(), &username)?;
         }
     }

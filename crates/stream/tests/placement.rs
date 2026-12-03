@@ -207,7 +207,7 @@ async fn the_end_of_untrusted_data_needs_only_the_bytes_read() {
     let right = LoopbackServer::start(articles.clone()).await.unwrap();
     // The claimed last size is 1000; the article holds 1200, or 950 when only 900 are read.
     for (len, read) in [(1200, 3000), (950, 2900)] {
-        let tail: Vec<u8> = (0..len).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        let tail: Vec<u8> = Vec::from_fn(len, |i| u8::try_from(i % 7).unwrap());
         articles[2] = placed(&id(2), 3, 3, 2 * SIZE + len, 2 * SIZE, &tail);
         let posted = LoopbackServer::start(articles.clone()).await.unwrap();
         let mut reader = SegmentReader::new(

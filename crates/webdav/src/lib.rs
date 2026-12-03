@@ -225,7 +225,7 @@ async fn view(
     let Some(path) = decode(uri.path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = path.strip_prefix("/view").unwrap_or(&path);
+    let path = path.trim_prefix("/view");
     let allowed = {
         let access = dav.access();
         let now = SystemTime::now()

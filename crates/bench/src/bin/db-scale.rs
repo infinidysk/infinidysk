@@ -591,7 +591,7 @@ async fn seed_metrics(
         } else {
             usize::from(rng.chance(14))
         };
-        let sessions: Vec<SessionRecord> = (0..reads).map(|_| session(rng, at)).collect();
+        let sessions: Vec<SessionRecord> = Vec::from_fn(reads, |_| session(rng, at));
         let events: Vec<BreakerEvent> = if rng.chance(1) {
             vec![BreakerEvent {
                 at,
