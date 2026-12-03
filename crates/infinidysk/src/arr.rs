@@ -681,18 +681,26 @@ fn unread_categories(
 
 /// The lowercased category folder names `categories` may use under `/content`: the
 /// category as it is (1.x kept it) and as this version names the folder, plus
-/// `uncategorized` for an empty one (the import from 1.x uses it).
+/// `uncategorized` for an empty one (the import from 1.x uses it). `*` and an empty
+/// category also protect `manual`, where SAB puts NZBs sent with either.
 pub(crate) fn protected_folders<'a>(
     categories: impl IntoIterator<Item = &'a String>,
+    manual: &str,
 ) -> HashSet<String> {
     let mut folders = HashSet::new();
-    for category in categories {
+    let mut protect = |category: &str| {
         folders.insert(category.to_lowercase());
         let folder =
             infinidysk_queue::names::sanitize(category).unwrap_or_else(|| "default".to_owned());
         folders.insert(folder.to_lowercase());
         if category.trim().is_empty() {
             folders.insert("uncategorized".to_owned());
+        }
+    };
+    for category in categories {
+        protect(category);
+        if category == "*" || category.trim().is_empty() {
+            protect(manual);
         }
     }
     folders
@@ -865,16 +873,31 @@ mod tests {
         );
         let both = [sonarr, sportarr];
         let found = unread_categories(&map, &both, "k").unwrap();
-        let folders = protected_folders(&found);
+        let folders = protected_folders(&found, "manual");
         assert!(folders.contains("sports") && folders.contains("tv"));
         assert!(!folders.contains("old-stuff"));
+        assert!(
+            !folders.contains("manual"),
+            "the manual category is not used"
+        );
 
         // A category the publisher renames protects the folder it lands in, and the
         // literal one 1.x may have kept; an empty one protects 1.x's folder for it.
         let odd = ["a:b".to_owned(), "a?b".to_owned(), String::new()];
-        let folders = protected_folders(&odd);
-        for folder in ["a_b", "a:b", "a?b", "default", "uncategorized"] {
+        let folders = protected_folders(&odd, "Manual Grabs");
+        for folder in [
+            "a_b",
+            "a:b",
+            "a?b",
+            "default",
+            "uncategorized",
+            "manual grabs",
+        ] {
             assert!(folders.contains(folder), "{folder}");
         }
+
+        // `*` sends downloads to the manual category, so it protects that folder.
+        let folders = protected_folders(&["*".to_owned()], "Manual Grabs");
+        assert!(folders.contains("manual grabs"));
     }
 }

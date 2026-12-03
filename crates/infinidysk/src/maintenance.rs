@@ -912,7 +912,7 @@ impl Maintenance {
             .discovery
             .unread_categories(&enabled, &settings.sab.api_key.0)
             .ok_or_else(|| Stop::Reason(UNREAD_OWNERS.to_owned()))?;
-        let protected = crate::arr::protected_folders(&owned);
+        let protected = crate::arr::protected_folders(&owned, &settings.sab.manual_category);
         let targets: HashSet<String> = settings
             .maintenance
             .unread_categories
