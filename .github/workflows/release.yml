@@ -286,7 +286,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RELEASE_TAG" == *-* ]]; then
-            KIND=dev TAG=edge HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
+            KIND=dev TAG="$RELEASE_TAG" HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
             SECRET=DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL
             export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$DEV_WEBHOOK_URL"
           else

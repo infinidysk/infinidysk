@@ -165,11 +165,17 @@ jobs:
           LABEL: ${{ needs.resolve.outputs.label }}
         run: |
           set -euo pipefail
-          bash .github/scripts/edge-may-move.sh > /dev/null && rc=0 || rc=$?
+          current=$(bash .github/scripts/edge-may-move.sh) && rc=0 || rc=$?
           if (( rc == 1 )); then
             echo "::error::a release moved edge past $GITHUB_SHA during the build; $IMAGE:$LABEL is published but not announced"
           fi
           if (( rc != 0 )); then exit 1; fi
+          # A release of this same commit got there first; it stays on `edge`. A release may
+          # still replace an edge build of its commit, so edge-may-move.sh allows `identical`.
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            echo "::error::a release of $GITHUB_SHA moved edge during the build; $IMAGE:$LABEL is published but not announced"
+            exit 1
+          fi
           docker buildx imagetools create -t "$IMAGE:edge" "$IMAGE:$LABEL"
 
   announce:
@@ -195,16 +201,18 @@ jobs:
             exit 1
           fi
 
-          # Diff from the last announced edge build, not from `edge`: a release may have moved
-          # `edge` since, and a post that failed leaves its changes to the next one.
+          # Diff from the last announced edge build when it is past the newest release, so a post
+          # that failed leaves its changes to the next one; otherwise from that release, so a
+          # release resets the baseline and shipped changes are not listed again.
+          LATEST=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA")
           if PREVIOUS=$(git rev-parse -q --verify 'refs/tags/edge-announced^{commit}') \
+              && git merge-base --is-ancestor "$LATEST" "$PREVIOUS" \
               && git merge-base --is-ancestor "$PREVIOUS" "$GITHUB_SHA"; then
-            FROM="$PREVIOUS" SINCE="the last edge build"
+            FROM="$PREVIOUS" FROM_REF="${PREVIOUS:0:12}" SINCE="the last edge build"
           else
-            FROM=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA")
-            SINCE="$FROM"
+            FROM="$LATEST" FROM_REF="$LATEST" SINCE="$LATEST"
           fi
-          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/${FROM:0:12}...${GITHUB_SHA:0:12}"
+          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/${FROM_REF}...${GITHUB_SHA:0:12}"
           CHANGES=$(bash .github/scripts/edge-changes.sh "$FROM" "$GITHUB_SHA")
 
           HEADING=$(printf '🧪 **infinidysk edge build `%s`**\nA test build of the next release. Image: `%s:edge`, or pin `%s:%s`' \

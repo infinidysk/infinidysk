@@ -115,7 +115,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
         <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
           View release notes
         </Button>
-        <ReleaseNotesDialog installed={status.version} open={notes} onOpenChange={setNotes} />
+        <ReleaseNotesDialog installed={status.build ? undefined : status.version} open={notes} onOpenChange={setNotes} />
         {report && (
           <>
             <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setOpen(true)}>
@@ -131,7 +131,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
 
 const released = (date: string) => new Date(date).toLocaleDateString([], { dateStyle: "medium", timeZone: "UTC" });
 
-function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: string; open: boolean; onOpenChange: (open: boolean) => void }) {
   // The notes are built into the server, so they only change with a new version.
   const notes = useQuery({
     queryKey: ["release-notes"],

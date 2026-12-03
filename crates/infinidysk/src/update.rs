@@ -49,9 +49,10 @@ impl Updates {
             .clone()
     }
 
-    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit.
+    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit
+    /// or for an unreleased build, which may share its commit with a published release.
     pub async fn run(&self, cancel: CancellationToken) {
-        let Some(commit) = COMMIT else {
+        let (Some(commit), None) = (COMMIT, BUILD) else {
             return;
         };
         let current = match Version::parse(VERSION) {
@@ -145,8 +146,9 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
 
 /// The newest release tag past `current`, only for a build the registry published as `sha-<commit>`.
 /// A stable build is not offered prereleases. Comparing versions is enough because the release
-/// workflow only pushes a `sha-<commit>` tag together with a new version tag. The nightly and edge
-/// workflows push no `sha-<commit>` tag, so their builds never check.
+/// workflow only pushes a `sha-<commit>` tag together with a new version tag. Nightly and edge
+/// builds never check: `Updates::run` skips any build with a `BUILD` name, since one built from
+/// a release commit would otherwise find that release's `sha-<commit>` tag.
 fn update(commit: &str, current: &Version, tags: &[String]) -> Option<Update> {
     let own = format!("sha-{}", commit.get(..12)?);
     if !tags.contains(&own) {
