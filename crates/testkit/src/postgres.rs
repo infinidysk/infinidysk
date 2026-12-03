@@ -66,21 +66,7 @@ async fn serve(mut stream: TcpStream, login: &Login) -> io::Result<()> {
         untyped(&mut stream).await?;
     }
     match login {
-        Login::Reject { code, message } => {
-            let mut fields = Vec::new();
-            for (tag, value) in [
-                (b'S', "FATAL"),
-                (b'V', "FATAL"),
-                (b'C', code.as_str()),
-                (b'M', message.as_str()),
-            ] {
-                fields.push(tag);
-                fields.extend_from_slice(value.as_bytes());
-                fields.push(0);
-            }
-            fields.push(0);
-            send(&mut stream, b'E', &fields).await?;
-        }
+        Login::Reject { code, message } => reject(&mut stream, code, message).await?,
         Login::Scram => {
             let mut body = 10_u32.to_be_bytes().to_vec();
             body.extend_from_slice(b"SCRAM-SHA-256\0\0");
@@ -94,12 +80,33 @@ async fn serve(mut stream: TcpStream, login: &Login) -> io::Result<()> {
             let mut body = 11_u32.to_be_bytes().to_vec();
             body.extend_from_slice(format!("r={nonce}srv,s=c2FsdA==,i=4096").as_bytes());
             send(&mut stream, b'R', &body).await?;
+            // A client that accepts its password sends client-final next; one that
+            // refuses it hangs up first.
+            if typed(&mut stream).await.is_ok() {
+                reject(&mut stream, "28P01", "password authentication failed").await?;
+            }
         }
     }
     // Waits for the client to hang up, so it reads everything sent first.
     let mut rest = Vec::new();
     stream.read_to_end(&mut rest).await?;
     Ok(())
+}
+
+async fn reject(stream: &mut TcpStream, code: &str, message: &str) -> io::Result<()> {
+    let mut fields = Vec::new();
+    for (tag, value) in [
+        (b'S', "FATAL"),
+        (b'V', "FATAL"),
+        (b'C', code),
+        (b'M', message),
+    ] {
+        fields.push(tag);
+        fields.extend_from_slice(value.as_bytes());
+        fields.push(0);
+    }
+    fields.push(0);
+    send(stream, b'E', &fields).await
 }
 
 /// A message without a type byte (`SSLRequest`, `StartupMessage`): its body.

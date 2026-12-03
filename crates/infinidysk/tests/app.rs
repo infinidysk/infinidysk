@@ -115,7 +115,11 @@ async fn a_refused_postgres_login_stops_startup_without_the_password() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let boot = Boot {
         listen: listener.local_addr().unwrap(),
-        database_url: format!("postgres://user:{SHORT}@{}/db", postgres.addr()),
+        // Pinned against `PGSSLMODE` and `PGHOSTADDR`.
+        database_url: format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            postgres.addr()
+        ),
         database_source: infinidysk::database::Source::Env,
         uid: 0,
         gid: 0,

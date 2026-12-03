@@ -334,38 +334,42 @@ fn display(url: &str) -> String {
 ///
 /// This is the second layer. The db crate already gives a failed PostgreSQL connection a
 /// fixed text without the driver's output, and that layer also covers passwords this one
-/// cannot see (`PGPASSWORD`, `.pgpass`). A password of 8 or more characters is masked
-/// wherever it appears. A shorter one is masked where it is not part of a longer word,
-/// so `abc` leaves `abcdef` readable. A short password that is also a common word masks
-/// that word too: a harder message is better than a missed password.
+/// cannot see (`PGPASSWORD`, `.pgpass`). A password of 8 or more bytes is masked wherever
+/// it appears. A shorter one is masked where it is not part of a longer word, so `abc`
+/// leaves `abcdef` readable. A short password that is also a common word masks that word
+/// too: a harder message is better than a missed password.
 fn redact(text: &str, url: &str) -> String {
-    let mut needles: Vec<(String, bool)> = secrets(url)
-        .into_iter()
-        .map(|secret| {
-            let anywhere = secret.chars().count() >= 8;
-            (secret, anywhere)
-        })
-        .collect();
-    needles.push((url.to_owned(), true));
-    needles.retain(|(needle, _)| !needle.is_empty());
-    // Longest first, so a form inside a longer one never wins over it.
-    needles.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
-    needles.dedup_by(|a, b| a.0 == b.0);
-    // One pass that never looks at its own output, so a `*` password cannot hit the mask.
-    let mut out = String::with_capacity(text.len());
-    let mut at = 0;
-    'scan: while let Some(next) = text[at..].chars().next() {
-        for (needle, anywhere) in &needles {
-            if text[at..].starts_with(needle.as_str())
-                && (*anywhere || standalone(text, at, needle))
-            {
-                out.push_str(MASK);
-                at += needle.len();
-                continue 'scan;
+    let mut needles = secrets(url);
+    needles.push(url.to_owned());
+    needles.retain(|needle| !needle.is_empty());
+    needles.sort_unstable();
+    needles.dedup();
+    // Every match is found in the original text and masked as a union, so overlapping
+    // matches are all covered and a `*` password cannot hit the mask.
+    let mut masked = vec![false; text.len()];
+    for needle in &needles {
+        let anywhere = needle == url || needle.len() >= 8;
+        let mut from = 0;
+        while let Some(found) = text[from..].find(needle.as_str()) {
+            let at = from + found;
+            if anywhere || standalone(text, at, needle) {
+                masked[at..at + needle.len()].fill(true);
             }
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
         }
-        out.push(next);
-        at += next.len_utf8();
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_mask = false;
+    for (at, c) in text.char_indices() {
+        if masked[at] {
+            if !in_mask {
+                out.push_str(MASK);
+            }
+            in_mask = true;
+        } else {
+            out.push(c);
+            in_mask = false;
+        }
     }
     out
 }
@@ -384,35 +388,39 @@ fn standalone(text: &str, at: usize, needle: &str) -> bool {
         )
 }
 
-/// Every form a password in `url` can take in text: as written, decoded, and encoded
-/// the way the driver writes it into a URL.
+/// Every form a password in `url` can take in text: as written, as the driver's URL
+/// parser reads it, decoded, and encoded the way the driver writes it into a URL.
 fn secrets(url: &str) -> Vec<String> {
-    let mut written: Vec<&str> = Vec::new();
+    // The parser drops leading and trailing control characters and spaces, and every tab
+    // and newline.
+    let parsed: String = url
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let mut written: Vec<String> = Vec::new();
     let mut decoded: Vec<String> = Vec::new();
-    if let Some(password) = userinfo_password(url) {
-        written.push(password);
-        decoded.push(
-            percent_decode_str(password)
-                .decode_utf8_lossy()
-                .into_owned(),
-        );
-    }
-    for password in query_passwords(url) {
-        written.push(password);
-        // Query values decode `+` as a space; userinfo keeps it literal.
-        let spaced = password.replace('+', " ");
-        decoded.push(percent_decode_str(&spaced).decode_utf8_lossy().into_owned());
+    for url in [url, parsed.as_str()] {
+        if let Some(password) = userinfo_password(url) {
+            written.push(password.to_owned());
+            decoded.push(
+                percent_decode_str(password)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            );
+        }
+        for password in query_passwords(url) {
+            written.push(password.to_owned());
+            // Query values decode `+` as a space; userinfo keeps it literal.
+            let spaced = password.replace('+', " ");
+            decoded.push(percent_decode_str(&spaced).decode_utf8_lossy().into_owned());
+        }
     }
     let encoded: Vec<String> = decoded
         .iter()
         .map(|password| utf8_percent_encode(password, NON_ALPHANUMERIC).to_string())
         .collect();
-    written
-        .into_iter()
-        .map(str::to_owned)
-        .chain(decoded)
-        .chain(encoded)
-        .collect()
+    written.into_iter().chain(decoded).chain(encoded).collect()
 }
 
 /// The password in `scheme://user:password@host`, as written.
@@ -1528,6 +1536,40 @@ mod tests {
     }
 
     #[test]
+    fn redact_masks_a_long_multibyte_password_everywhere() {
+        // Four characters, eight bytes.
+        let url = "postgres://user:%C3%A9%C3%B1%C3%B8%C3%BC@host/db";
+        assert_eq!(
+            redact("x\u{e9}\u{f1}\u{f8}\u{fc}y", url),
+            format!("x{MASK}y")
+        );
+    }
+
+    #[test]
+    fn redact_masks_overlapping_passwords_whole() {
+        let url = "postgres://user:Prefix-x@host/db?password=xTail987";
+        assert_eq!(
+            redact("got Prefix-xTail987 back", url),
+            format!("got {MASK} back")
+        );
+    }
+
+    #[test]
+    fn redact_reads_the_url_as_the_driver_parses_it() {
+        // The driver trims the trailing space; an explicit `%20` stays in the password.
+        let url = "postgres://user@host/db?password=sample987 ";
+        assert_eq!(
+            redact(r#"got "sample987""#, url),
+            format!(r#"got "{MASK}""#)
+        );
+        let url = "postgres://user@host/db?password=sample%20";
+        assert_eq!(
+            redact("got sample  and sample", url),
+            format!("got {MASK} and sample")
+        );
+    }
+
+    #[test]
     fn redact_masks_the_whole_url() {
         let url = "postgres://user:abc@host/db";
         assert_eq!(
@@ -1543,6 +1585,14 @@ mod tests {
         assert_eq!(reason(&error, url), format!("cannot open {url}"));
     }
 
+    /// The fake server's URL, pinned against `PGSSLMODE` and `PGHOSTADDR`.
+    fn loopback(server: &FakePostgres) -> String {
+        format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            server.addr()
+        )
+    }
+
     async fn rejecting() -> FakePostgres {
         FakePostgres::start(Login::Reject {
             code: "28P01".to_owned(),
@@ -1555,7 +1605,7 @@ mod tests {
     #[tokio::test]
     async fn database_check_reply_hides_a_short_password() {
         let server = rejecting().await;
-        let url = format!("postgres://user:{SHORT}@{}/db", server.addr());
+        let url = loopback(&server);
         let Json(check) = post_database_check(Json(DatabaseUrl { url }))
             .await
             .unwrap_or_else(|_| panic!("a check reply"));
@@ -1571,7 +1621,7 @@ mod tests {
     async fn worker_error_hides_a_short_password() {
         let server = rejecting().await;
         let dir = Dir::new();
-        let target = format!("postgres://user:{SHORT}@{}/db", server.addr());
+        let target = loopback(&server);
         let (_db, migrator) =
             setup(&dir.0, in_state(&target, MigrationState::Copying), short()).await;
         migrator.resume().await;
@@ -1597,7 +1647,7 @@ mod tests {
         let dir = Dir::new();
         let db = sqlite(&dir.0).await;
         db.start_capture().await.expect("capture");
-        let target = format!("postgres://user:{SHORT}@{}/db", server.addr());
+        let target = loopback(&server);
         request(&db, &dir.0, &target, MigrationState::Cutover).await;
         let booted = cut(db, &boot(&dir.0), &dir.0, short()).await.expect("boot");
         assert!(!booted.db.is_postgres());
@@ -1615,7 +1665,7 @@ mod tests {
         let server = rejecting().await;
         let dir = Dir::new();
         let (_db, migrator) = setup(&dir.0, BootFile::default(), short()).await;
-        let url = format!("postgres://user:{SHORT}@{}/db", server.addr());
+        let url = loopback(&server);
         let Err(Fail::Bad(error)) = migrator.start(url).await else {
             panic!("expected a bad request");
         };

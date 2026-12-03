@@ -30,8 +30,8 @@ pub enum ConnectFailure {
     Busy,
     /// SQLSTATE 57P03.
     Starting,
-    /// Another SQLSTATE, kept only when it has the standard shape.
-    Refused(Option<String>),
+    /// Another SQLSTATE. The code is server text, like the message, so it is not kept.
+    Refused,
     /// `SASLprep` refused the password or user name, so SCRAM login cannot run.
     NotSaslprep,
     /// The login exchange failed some other way.
@@ -53,7 +53,7 @@ impl ConnectFailure {
                 Some("3D000") => Self::NoDatabase,
                 Some("53300") => Self::Busy,
                 Some("57P03") => Self::Starting,
-                code => Self::Refused(code.filter(|c| is_sqlstate(c)).map(str::to_owned)),
+                _ => Self::Refused,
             },
             sqlx::Error::Configuration(e) => Self::configuration(&e.to_string()),
             sqlx::Error::Protocol(_) => Self::Login,
@@ -72,14 +72,6 @@ impl ConnectFailure {
             Self::Login
         }
     }
-}
-
-/// Five ASCII digits or upper-case letters, as PostgreSQL's error codes are.
-fn is_sqlstate(code: &str) -> bool {
-    code.len() == 5
-        && code
-            .bytes()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_uppercase())
 }
 
 impl fmt::Display for ConnectFailure {
@@ -119,10 +111,7 @@ impl fmt::Display for ConnectFailure {
             Self::NoDatabase => f.write_str("the PostgreSQL database does not exist"),
             Self::Busy => f.write_str("PostgreSQL has too many connections"),
             Self::Starting => f.write_str("PostgreSQL is starting up or shutting down"),
-            Self::Refused(Some(code)) => {
-                write!(f, "PostgreSQL refused the connection (SQLSTATE {code})")
-            }
-            Self::Refused(None) => f.write_str("PostgreSQL refused the connection"),
+            Self::Refused => f.write_str("PostgreSQL refused the connection"),
             Self::NotSaslprep => f.write_str(
                 "the PostgreSQL password or user name has a character SCRAM login does not \
                  accept, such as a control character or an emoji",
@@ -151,9 +140,10 @@ mod tests {
     /// Short, and in none of the fixed texts.
     const PASSWORD: &str = "qz7";
 
-    fn url(addr: SocketAddr, password: &str, query: &str) -> String {
+    /// A loopback URL, pinned against `PGSSLMODE` and `PGHOSTADDR`.
+    fn url(addr: SocketAddr, password: &str, sslmode: &str) -> String {
         let password = utf8_percent_encode(password, NON_ALPHANUMERIC);
-        format!("postgres://user:{password}@{addr}/db{query}")
+        format!("postgres://user:{password}@{addr}/db?sslmode={sslmode}&hostaddr=127.0.0.1")
     }
 
     /// The failure and every text it shows.
@@ -199,8 +189,8 @@ mod tests {
         for odd in ['\u{e000}', '\u{1f600}'] {
             let password = format!("pw{odd}");
             for (failure, text) in [
-                transfer_failure(&url(server.addr(), &password, "")).await,
-                pool_failure(&url(server.addr(), &password, "?sslmode=disable")).await,
+                transfer_failure(&url(server.addr(), &password, "prefer")).await,
+                pool_failure(&url(server.addr(), &password, "disable")).await,
             ] {
                 assert_eq!(failure, ConnectFailure::NotSaslprep, "{text}");
                 assert!(!text.contains(odd), "{text}");
@@ -209,9 +199,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scram_with_an_accepted_password_ends_in_a_rejection() {
+        let server = FakePostgres::start(Login::Scram)
+            .await
+            .expect("bind loopback");
+        let (failure, text) = tokio::time::timeout(
+            Duration::from_secs(5),
+            transfer_failure(&url(server.addr(), PASSWORD, "disable")),
+        )
+        .await
+        .expect("the fake server answers client-final");
+        assert_eq!(failure, ConnectFailure::BadLogin, "{text}");
+    }
+
+    #[tokio::test]
     async fn rejected_login_hides_the_server_text() {
         let server = rejecting("28P01").await;
-        let url = url(server.addr(), PASSWORD, "");
+        let url = url(server.addr(), PASSWORD, "disable");
         for (failure, text) in [transfer_failure(&url).await, pool_failure(&url).await] {
             assert_eq!(failure, ConnectFailure::BadLogin, "{text}");
             assert!(!text.contains(PASSWORD), "{text}");
@@ -219,11 +223,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn unknown_sqlstate_shows_only_the_code() {
-        let server = rejecting("XX123").await;
-        let (failure, text) = transfer_failure(&url(server.addr(), PASSWORD, "")).await;
-        assert_eq!(failure, ConnectFailure::Refused(Some("XX123".to_owned())));
-        assert!(text.contains("SQLSTATE XX123"), "{text}");
+    async fn unknown_sqlstate_shows_neither_code_nor_message() {
+        // A five-character password could come back as the code.
+        let server = rejecting("QZ7AB").await;
+        let (failure, text) = transfer_failure(&url(server.addr(), PASSWORD, "disable")).await;
+        assert_eq!(failure, ConnectFailure::Refused);
+        assert!(!text.contains("QZ7AB"), "{text}");
         assert!(!text.contains(PASSWORD), "{text}");
     }
 
@@ -232,7 +237,7 @@ mod tests {
         let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).expect("bind");
         let addr = listener.local_addr().expect("local addr");
         drop(listener);
-        let (failure, text) = transfer_failure(&url(addr, PASSWORD, "")).await;
+        let (failure, text) = transfer_failure(&url(addr, PASSWORD, "disable")).await;
         assert_eq!(
             failure,
             ConnectFailure::Network(std::io::ErrorKind::ConnectionRefused)
@@ -255,8 +260,7 @@ mod tests {
     #[tokio::test]
     async fn tls_required_but_refused() {
         let server = rejecting("28P01").await;
-        let (failure, text) =
-            transfer_failure(&url(server.addr(), PASSWORD, "?sslmode=require")).await;
+        let (failure, text) = transfer_failure(&url(server.addr(), PASSWORD, "require")).await;
         assert_eq!(failure, ConnectFailure::Tls, "{text}");
     }
 
@@ -299,15 +303,6 @@ mod tests {
             error,
             Error::PostgresConnect(ConnectFailure::NotSaslprep)
         ));
-    }
-
-    #[test]
-    fn sqlstate_shape() {
-        assert!(is_sqlstate("XX000"));
-        assert!(is_sqlstate("42P01"));
-        assert!(!is_sqlstate("xx000"));
-        assert!(!is_sqlstate("XX00"));
-        assert!(!is_sqlstate("secret"));
     }
 
     #[test]
