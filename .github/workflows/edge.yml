@@ -1,0 +1,229 @@
+name: Edge
+
+# On demand: build `main` as a test build ahead of the next release and post what changed since the last `edge` to Discord dev-announcements.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+# Not the `release` group: a dispatch would replace a release run waiting in it. Only the jobs
+# that move `edge` share a group (`edge-tag`) with the release workflow.
+concurrency:
+  group: edge
+  cancel-in-progress: false
+
+env:
+  IMAGE: ghcr.io/infinidysk/infinidysk-next
+
+jobs:
+  resolve:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    outputs:
+      build: ${{ steps.check.outputs.build }}
+      label: ${{ steps.check.outputs.label }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          # Exit 2 (lookup failed) fails the run; dispatch it again later.
+          current=$(bash .github/scripts/edge-may-move.sh) && rc=0 || rc=$?
+          if (( rc == 2 )); then exit 1; fi
+          if (( rc == 1 )); then
+            echo "::notice::edge already points at a newer commit than $GITHUB_SHA; nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            echo "::notice::edge already carries $GITHUB_SHA; nothing to build"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "build=true"
+            echo "label=edge-$(date -u +%Y%m%d.%H%M)"
+          } >> "$GITHUB_OUTPUT"
+
+  image:
+    needs: resolve
+    if: needs.resolve.outputs.build == 'true'
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-26.04
+            platform: linux/amd64
+          - runner: ubuntu-26.04-arm
+            platform: linux/arm64
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          submodules: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - id: build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          build-args: |
+            COMMIT=${{ github.sha }}
+            VERSION=${{ needs.resolve.outputs.label }}
+          outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
+          # Same scope as the release and nightly builds: all build `main`, so they warm each other's cache.
+          cache-from: type=gha,scope=${{ matrix.platform }}
+          cache-to: type=gha,scope=${{ matrix.platform }},mode=max
+      - run: echo "${{ steps.build.outputs.digest }}" > "digest-${{ strategy.job-index }}"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: digest-${{ strategy.job-index }}
+          path: digest-${{ strategy.job-index }}
+          retention-days: 1
+
+  image-manifest:
+    needs: [resolve, image]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: digest-*
+          merge-multiple: true
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          LABEL: ${{ needs.resolve.outputs.label }}
+        run: |
+          set -euo pipefail
+          # No `sha-<12>` or version tag: the server's update check would treat this build as a release.
+          # The dated tag lets a tester pin this build or go back to it.
+          mapfile -t refs < <(sed "s|^|$IMAGE@|" digest-*)
+          annotations=(
+            --annotation "index:org.opencontainers.image.source=https://github.com/infinidysk/infinidysk"
+            --annotation "index:org.opencontainers.image.description=Usenet-backed virtual filesystem with a SABnzbd-compatible API, FUSE and WebDAV"
+            --annotation "index:org.opencontainers.image.licenses=MIT"
+            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA"
+            --annotation "index:org.opencontainers.image.version=$LABEL"
+          )
+          docker buildx imagetools create "${annotations[@]}" -t "$IMAGE:$LABEL" "${refs[@]}"
+
+  # Check and move in one job under the group the release workflow's `edge` job shares, so
+  # neither can pass the check and then be overwritten by an older build finishing later.
+  promote:
+    needs: [resolve, image-manifest]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: edge-tag
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          LABEL: ${{ needs.resolve.outputs.label }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/edge-may-move.sh > /dev/null && rc=0 || rc=$?
+          if (( rc == 1 )); then
+            echo "::error::a release moved edge past $GITHUB_SHA during the build; $IMAGE:$LABEL is published but not announced"
+          fi
+          if (( rc != 0 )); then exit 1; fi
+          docker buildx imagetools create -t "$IMAGE:edge" "$IMAGE:$LABEL"
+
+  announce:
+    needs: [resolve, promote]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Post the edge build to Discord dev-announcements
+        env:
+          DISCORD_ANNOUNCEMENTS_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          LABEL: ${{ needs.resolve.outputs.label }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_ANNOUNCEMENTS_WEBHOOK_URL}" ]; then
+            echo "DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL secret is not set" >&2
+            exit 1
+          fi
+
+          # Diff from the last announced edge build, not from `edge`: a release may have moved
+          # `edge` since, and a post that failed leaves its changes to the next one.
+          if PREVIOUS=$(git rev-parse -q --verify 'refs/tags/edge-announced^{commit}') \
+              && git merge-base --is-ancestor "$PREVIOUS" "$GITHUB_SHA"; then
+            FROM="$PREVIOUS" SINCE="the last edge build"
+          else
+            FROM=$(git describe --tags --abbrev=0 --match 'v[0-9]*' "$GITHUB_SHA")
+            SINCE="$FROM"
+          fi
+          COMPARE="https://github.com/${GITHUB_REPOSITORY}/compare/${FROM:0:12}...${GITHUB_SHA:0:12}"
+          CHANGES=$(bash .github/scripts/edge-changes.sh "$FROM" "$GITHUB_SHA")
+
+          HEADING=$(printf '🧪 **infinidysk edge build `%s`**\nA test build of the next release. Image: `%s:edge`, or pin `%s:%s`' \
+            "$LABEL" "$IMAGE" "$IMAGE" "$LABEL")
+          if [ -z "$CHANGES" ]; then
+            BODY=$(printf '%s\n\nNo user-facing changes since %s.\n\nAll changes: %s' "$HEADING" "$SINCE" "$COMPARE")
+          elif SUMMARY=$(printf '%s\n' "$CHANGES" | bash .github/scripts/summarize-release-notes.sh --type dev --version "$LABEL"); then
+            BODY=$(printf '%s\n\n%s\n\nAll changes since %s: %s' "$HEADING" "$SUMMARY" "$SINCE" "$COMPARE")
+          else
+            BODY=$(printf '%s\n\n**Changes since %s**\n%s\n\nAll changes: %s' "$HEADING" "$SINCE" "$CHANGES" "$COMPARE")
+          fi
+          printf '%s' "$BODY" | bash .github/scripts/post-discord-messages.sh
+      # Only after the post went out. If this step fails, the next post repeats this one's changes.
+      - name: Record the announced commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/edge-announced" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/edge-announced" -f sha="$GITHUB_SHA" -F force=true > /dev/null
+          else
+            gh api -X POST "repos/$GITHUB_REPOSITORY/git/refs" -f ref=refs/tags/edge-announced -f sha="$GITHUB_SHA" > /dev/null
+          fi

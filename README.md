@@ -50,7 +50,7 @@ A new install. Coming from 1.x? Follow [Upgrade from 1.x](https://www.infinidysk
 ```yaml
 services:
   infinidysk:
-    image: ghcr.io/infinidysk/infinidysk-next:edge
+    image: ghcr.io/infinidysk/infinidysk-next:latest
     container_name: infinidysk
     restart: unless-stopped
     environment:
@@ -82,7 +82,7 @@ To keep quota counters and Arr webhook URLs when moving settings from the UI, up
 | **Port** | `3000`, shared by the UI, the SABnzbd API and WebDAV |
 | **Mount** | The library is mounted at `/mnt/infinidysk` |
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
-| **Tags** | `edge` follows the newest 2.x release. Every release also has its own `v2.x.y` tag. `nightly` is built from `main` every day; it is unreleased and shows no update notice. |
+| **Tags** | `latest` is the newest stable 2.x release; `v2` and `v2.<minor>` move with it. Every release also has its own `v2.x.y` tag. `edge` is a test build of the next release, posted to the Discord dev-announcements channel with what changed. It is never older than `latest`, and each build also has its own `edge-<date>` tag. `nightly` is built from `main` every day. Edge builds between releases and `nightly` show no update notice. |
 
 Next steps in the docs:
 
