@@ -4467,12 +4467,13 @@ export interface components {
              */
             manual_category: string;
         };
-        /** @description Decoded article data downloaded in a timed run: a warm-up, then the measured window. */
+        /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
         Sample: {
             articles: number;
             /**
              * Format: int64
-             * @description Downloaded so far, warm-up included; it counts against a quota.
+             * @description NNTP bytes received since the first request, warm-up included; they count against
+             *     the quota.
              */
             bytes: number;
             depth: number;
@@ -4486,7 +4487,8 @@ export interface components {
             failed: number;
             /**
              * Format: double
-             * @description Over the measured window.
+             * @description Decimal MB per second of NNTP data received during the measured window; since
+             *     the start while warming up.
              */
             mb_per_s: number;
             /** @description Still warming up; `mb_per_s` is then the rate since the start. */
@@ -4730,7 +4732,10 @@ export interface components {
              * @description Unix milliseconds.
              */
             at: number;
-            /** Format: double */
+            /**
+             * Format: double
+             * @description Decimal MB per second of NNTP data received during the measured window.
+             */
             mb_per_s: number;
             route?: components["schemas"]["Route"] | null;
         };
