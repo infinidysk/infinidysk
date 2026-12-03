@@ -957,4 +957,80 @@ mod tests {
             "an outage is not a miss"
         );
     }
+
+    /// An inspection reads a header past what the job kept of a cut article; a repair of
+    /// that article is what it reads, never the provider's copy.
+    #[tokio::test]
+    async fn a_cut_article_with_a_repair_is_read_through_the_repair() {
+        use bytes::Bytes;
+        use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
+        use infinidysk_nntp::{Body, RepairKey};
+
+        use super::super::{CONCURRENCY, HEAD, Held, Volume};
+
+        const LEN: u32 = 40_000;
+        let repaired: Bytes = (0..LEN).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        let posted: Bytes = (0..LEN).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        // No provider: reaching one is an error.
+        let client = Arc::new(Client::new([]));
+        let copy = repaired.clone();
+        client.set_repairs(Box::new(move |key| {
+            let RepairKey::Article("cut@loopback") = key else {
+                return None;
+            };
+            let data = copy.clone();
+            Some(Box::pin(async move {
+                Ok(Some(Body {
+                    announced: data.len() as u64,
+                    file_size: data.len() as u64,
+                    data,
+                    offset: 0,
+                    part: None,
+                    total: None,
+                }))
+            }))
+        }));
+        let job = Arc::new(Job {
+            client,
+            source: None,
+            repair: false,
+            inspection: Some(Arc::clone(&Inspector::default().run)),
+            requests: tokio::sync::Semaphore::new(CONCURRENCY),
+            progress: Arc::new(Progress::default()),
+            blocklist: vec![],
+            bodies: Mutex::default(),
+            password: None,
+            keys: Mutex::default(),
+            waits: Mutex::default(),
+        });
+        job.bodies()
+            .entries
+            .insert("cut@loopback".into(), Held::cut(posted, HEAD, LEN as usize));
+        let meta = FileMeta::Multipart(MultipartFile {
+            parts: vec![FilePart {
+                segments: Segments {
+                    items: vec![Segment {
+                        id: "cut@loopback".into(),
+                        size: LEN,
+                        fallbacks: vec![],
+                    }],
+                    sizes_trusted: true,
+                    ..Segments::default()
+                },
+                offset: 0,
+                data: ByteRange {
+                    start: 0,
+                    end: u64::from(LEN),
+                },
+                split_after: false,
+                proof: None,
+            }],
+            crypt: None,
+        });
+        let read = Volume::of("v.part02.rar".into(), &meta)
+            .read(&job, 20_000, 10)
+            .await
+            .unwrap();
+        assert_eq!(read, &repaired[20_000..20_010]);
+    }
 }
