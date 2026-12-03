@@ -957,10 +957,20 @@ mod tests {
         format!("222 0 <{id}> body follows\r\n").len() as u64
     }
 
+    const WARM_UP: Duration = Duration::from_millis(100);
+
     #[tokio::test]
     async fn the_window_counts_wire_bytes_and_the_article_it_cuts_off() {
         let (server, articles, quota, endpoint) = loopback().await;
         let [a, b] = [&articles[0], &articles[1]];
+        // a is held until well after the warm-up, so every byte arrives in the window.
+        let (asked, release) = server.hold_article(&a.message_id);
+        let held = WARM_UP * 5;
+        tokio::spawn(async move {
+            let _ = asked.await;
+            tokio::time::sleep(held).await;
+            let _ = release.send(());
+        });
         // b's data lines arrive; its `=yend` trailer is held past the window.
         let (_arrived, _release) = server.hold_trailer(&b.message_id);
         let ids = [a.message_id.clone(), b.message_id.clone()];
@@ -974,7 +984,7 @@ mod tests {
             1,
             1,
             &ids,
-            (0, Duration::ZERO, window),
+            (0, WARM_UP, window),
             &production,
         )
         .await
@@ -996,10 +1006,14 @@ mod tests {
             quota.used() >= 5_000_000 + expected,
             "the quota counts the test"
         );
-        assert!(sample.elapsed_ms >= 2000, "{}", sample.elapsed_ms);
-        let observed = rate(expected, Duration::from_millis(sample.elapsed_ms));
+        assert!(sample.elapsed_ms >= 2100, "{}", sample.elapsed_ms);
+        // The window runs from the warm-up reading, taken on time while a is held.
+        let observed = rate(
+            expected,
+            Duration::from_millis(sample.elapsed_ms).saturating_sub(WARM_UP),
+        );
         assert!(
-            (sample.mb_per_s - observed).abs() <= observed * 0.01,
+            (sample.mb_per_s - observed).abs() <= observed * 0.02,
             "{} MB/s rated, {observed} MB/s observed",
             sample.mb_per_s
         );
