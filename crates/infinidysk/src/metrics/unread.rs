@@ -9,11 +9,13 @@
 //! until its whole window lies after the floor. The floor starts when recording starts
 //! (first start, or after a restore) and moves forward whenever a read may have been
 //! missed: too many unsaved reads, or more finished reads than the session list keeps.
-//! A start after a shutdown that did not save every read (a crash, or a final save that
-//! failed or timed out) starts the floor over too: [`RECORDING_KEY`] is set while reads
-//! may be unsaved and cleared only after the last one is saved.
+//! A start after a shutdown that did not save every read (a crash, a final save that
+//! failed or timed out, or a connection still open when the server stopped) starts the
+//! floor over too: [`RECORDING_KEY`] is set just before FUSE starts serving reads and
+//! cleared only after the last one is saved.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
@@ -376,6 +378,8 @@ impl Unread {
 /// The one task that saves read times; [`finish`](Self::finish) saves what is left.
 pub(crate) struct UnreadSaver {
     stop: CancellationToken,
+    /// Set before `stop` when nothing can serve a read anymore.
+    drained: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -384,15 +388,23 @@ impl UnreadSaver {
     /// save the last reads after everything that reads files has stopped.
     pub(crate) fn start(db: Db, unread: Arc<Unread>, sessions: Arc<Sessions>) -> Self {
         let stop = CancellationToken::new();
+        let drained = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn({
-            let stop = stop.clone();
-            async move { write(&db, &unread, &sessions, &stop).await }
+            let (stop, drained) = (stop.clone(), Arc::clone(&drained));
+            async move { write(&db, &unread, &sessions, &stop, &drained).await }
         });
-        Self { stop, task }
+        Self {
+            stop,
+            drained,
+            task,
+        }
     }
 
-    /// Stops the writer after it saved what is left, waiting at most `within`.
-    pub(crate) async fn finish(mut self, within: Duration) {
+    /// Stops the writer after it saved what is left, waiting at most `within`. Only
+    /// `drained`, when every connection that served reads has ended, lets the next start
+    /// keep the floor: one left open may still serve a read no one records.
+    pub(crate) async fn finish(mut self, within: Duration, drained: bool) {
+        self.drained.store(drained, Ordering::Release);
         self.stop.cancel();
         match tokio::time::timeout(within, &mut self.task).await {
             Ok(Ok(())) => {}
@@ -419,7 +431,13 @@ impl Drop for UnreadSaver {
     }
 }
 
-async fn write(db: &Db, unread: &Unread, sessions: &Sessions, stop: &CancellationToken) {
+async fn write(
+    db: &Db,
+    unread: &Unread,
+    sessions: &Sessions,
+    stop: &CancellationToken,
+    drained: &AtomicBool,
+) {
     loop {
         let job = unread.lock().next();
         let Some(job) = job else {
@@ -445,7 +463,14 @@ async fn write(db: &Db, unread: &Unread, sessions: &Sessions, stop: &Cancellatio
             return;
         }
     }
-    // Every read is saved: the next start may keep the floor.
+    if !drained.load(Ordering::Acquire) {
+        warn!(
+            reason = "open responses did not finish in time",
+            "{UNSAVED}"
+        );
+        return;
+    }
+    // Every read is saved and none can follow: the next start may keep the floor.
     let _permit = db.write_permit().await;
     if let Err(error) = db.write_config(&[], &[RECORDING_KEY]).await {
         warn!(reason = %error, "{UNSAVED}");
@@ -635,7 +660,7 @@ mod tests {
         // Held back so the read is still unsaved when `finish` starts.
         let paused = db.pause_writes().await;
         unread.note_open(file.id, 20 * MB, 0, 20 * MB, T);
-        let finish = tokio::spawn(saver.finish(Duration::from_secs(10)));
+        let finish = tokio::spawn(saver.finish(Duration::from_secs(10), true));
         drop(paused);
         finish.await.expect("finish");
         assert_eq!(
@@ -649,6 +674,21 @@ mod tests {
             floor,
             "a start after a clean finish keeps the floor"
         );
+
+        // A connection still open at shutdown may have served an unrecorded read.
+        let saver =
+            UnreadSaver::start(db.clone(), Arc::clone(&next), Arc::new(Sessions::default()));
+        saver.finish(Duration::from_secs(10), false).await;
+        let undrained = Unread::load(&db, false).await.expect("load");
+        assert!(
+            undrained.lock().floor > floor,
+            "a shutdown with an open connection starts over"
+        );
+        keep_floor().await;
+        let saver = UnreadSaver::start(db.clone(), undrained, Arc::new(Sessions::default()));
+        saver.finish(Duration::from_secs(10), true).await;
+        let next = Unread::load(&db, false).await.expect("load");
+        assert_eq!(next.lock().floor, floor, "a drained shutdown keeps it");
 
         // The config reads, but the marker cannot be saved: the start stops before any
         // read is recorded, so a later start may keep the floor.

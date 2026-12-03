@@ -1102,3 +1102,67 @@ async fn unread_preview_and_confirm() {
     server.await.unwrap().unwrap();
     let _ = fs::remove_dir_all(root);
 }
+
+/// Read recording starts just before FUSE serves reads. A start that stops earlier read
+/// nothing, so the next start keeps an old observation floor; so does one that served
+/// and stopped with every connection ended.
+#[tokio::test]
+async fn a_start_that_stops_before_serving_keeps_the_unread_floor() {
+    const FLOOR: &str = "maintenance.unread_observed_since_ms";
+    const MARKER: &str = "maintenance.unread_recording";
+    let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", ItemId::new()));
+    fs::create_dir_all(root.join("mnt")).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(&[(FLOOR, "1"), ("upgrade.state", "\"done\"")], &[])
+        .await
+        .unwrap();
+    db.close().await;
+    let stored = async || {
+        let db = Db::connect(&url).await.unwrap();
+        let config = db.config().await.unwrap();
+        db.close().await;
+        let get = |key: &str| {
+            config
+                .iter()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| v.clone())
+        };
+        (get(FLOOR), get(MARKER))
+    };
+
+    // Saving the generated secrets fails, after settings load and before FUSE starts.
+    let raw = sqlx::SqlitePool::connect(&url).await.unwrap();
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_secrets BEFORE INSERT ON config WHEN NEW.key = 'webdav' \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    let (_, server, _cancel) = start(&root, &[]).await;
+    let error = server.await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("storing generated secrets"),
+        "{error:#}"
+    );
+    sqlx::raw_sql("DROP TRIGGER no_secrets")
+        .execute(&raw)
+        .await
+        .unwrap();
+    raw.close().await;
+    assert_eq!(stored().await, (Some("1".to_owned()), None));
+
+    let (addr, server, cancel) = start(&root, &[]).await;
+    let (code, _) = admin(addr, "GET", "/api/v1/maintenance", "").await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(stored().await, (Some("1".to_owned()), Some("1".to_owned())));
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    assert_eq!(
+        stored().await,
+        (Some("1".to_owned()), None),
+        "a drained stop keeps the floor"
+    );
+    let _ = fs::remove_dir_all(root);
+}

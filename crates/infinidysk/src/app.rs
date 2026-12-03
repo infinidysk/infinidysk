@@ -416,9 +416,6 @@ pub async fn serve(
         return Ok(Exit::Stopped);
     }
     crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
-    let unread = crate::metrics::unread::Unread::load(&db, replaced)
-        .await
-        .context("starting read recording")?;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;
@@ -661,6 +658,11 @@ pub async fn serve(
             capacity: admin::TRACE_CAPACITY,
         }));
     }
+    // Last before FUSE, the first that serves reads: a start that stops earlier read
+    // nothing, so its recording marker must not cost the next start its floor.
+    let unread = crate::metrics::unread::Unread::load(&db, replaced)
+        .await
+        .context("starting read recording")?;
     let fuse = fuse_enabled(settings.mount.fuse);
     let (mount_tx, mount_rx) = watch::channel(Err(if fuse {
         crate::healthcheck::MOUNTING.to_owned()
@@ -926,8 +928,13 @@ pub async fn serve(
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT);
     let server = axum::serve(listener, crate::listener::WithPeer(app))
         .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    // Whether every connection ended; one left open may still serve a read.
+    let mut drained = false;
     let served = tokio::select! {
-        served = server.into_future() => served.context("serving HTTP"),
+        served = server.into_future() => {
+            drained = served.is_ok();
+            served.context("serving HTTP")
+        }
         () = async {
             cancel.cancelled().await;
             tokio::time::sleep(DRAIN).await;
@@ -967,7 +974,7 @@ pub async fn serve(
         let _ = mount.await;
     }
     // Nothing reads files anymore: save the last read times before the database closes.
-    unread_saver.finish(DRAIN).await;
+    unread_saver.finish(DRAIN, drained).await;
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
