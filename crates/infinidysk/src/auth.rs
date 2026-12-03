@@ -13,6 +13,7 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
+use anyhow::Context as _;
 use argon2::{Argon2, PasswordHasher as _, PasswordVerifier as _};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
@@ -109,6 +110,23 @@ impl Auth {
             throttle: Throttle::default(),
             sso: crate::oidc::Sso::new()?,
         })
+    }
+
+    /// Loads the admin account, and creates the one the environment asks for.
+    pub(crate) async fn start(
+        db: &Db,
+        config: &Arc<RwLock<ConfigStore>>,
+        initial_admin: Option<InitialAdmin>,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut auth = Self::load(db.clone(), Arc::clone(config))
+            .await
+            .context("loading the admin account")?;
+        if let Some(initial) = initial_admin {
+            auth.provision(initial)
+                .await
+                .context("creating the admin account")?;
+        }
+        Ok(Arc::new(auth))
     }
 
     pub(crate) async fn settings(&self) -> Settings {

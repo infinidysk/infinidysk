@@ -226,6 +226,29 @@ pub struct Discovery {
     pub imported: Mutex<Vec<String>>,
 }
 
+/// Runs everything the Arr integration does in the background until the future is
+/// dropped: discovery, the refreshes owed to the Arrs, stored webhook deliveries and the
+/// Arr queues. With `remote`, an external rclone mount forgets the changed listings
+/// before an Arr hears of a finished job.
+pub(crate) async fn run(
+    discovery: Arc<Discovery>,
+    instances: watch::Receiver<Vec<Arr>>,
+    events: watch::Receiver<Vec<Arr>>,
+    remote: Option<(RcClient, broadcast::Receiver<ListingChange>)>,
+) {
+    tokio::join!(
+        discovery.run(instances),
+        async {
+            match remote {
+                None => discovery.notify().await,
+                Some((rc, listings)) => discovery.notify_remote(rc, listings).await,
+            }
+        },
+        discovery.apply_events(events),
+        discovery.manage_queues()
+    );
+}
+
 impl Discovery {
     pub fn new(
         config: Arc<RwLock<ConfigStore>>,
