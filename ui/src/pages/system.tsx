@@ -3,7 +3,7 @@ import { Archive, CircleArrowUp, Cpu, Database, Download, HardDrive, Info, Loade
 import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { ago, bytes, stamp } from "../format";
+import { ago, buildChannel, bytes, stamp } from "../format";
 import { jobCopy } from "../maintenance";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
@@ -95,7 +95,9 @@ function Version({ status }: { status: Schemas["Status"] }) {
   return (
     <Card icon={Tag}>
       <div className="flex flex-wrap items-baseline gap-x-3">
-        <span className="font-medium">infinidysk {status.version}</span>
+        <span className="font-medium">infinidysk {status.build ?? status.version}</span>
+        {status.build && <Badge variant="outline">{buildChannel(status.build)}</Badge>}
+        {status.build && <span className="text-muted-foreground text-xs">built after {status.version}</span>}
         {status.commit && <span className="text-muted-foreground font-mono text-xs">{status.commit.slice(0, 7)}</span>}
       </div>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-4">

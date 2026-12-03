@@ -28,5 +28,29 @@ fn main() -> Result<(), Box<dyn Error>> {
     {
         return Err(format!("INFINIDYSK_COMMIT must be a full commit hash, not {commit:?}").into());
     }
+    println!("cargo::rerun-if-env-changed=INFINIDYSK_BUILD");
+    if let Ok(build) = env::var("INFINIDYSK_BUILD")
+        && !build.is_empty()
+        && !is_build_name(&build)
+    {
+        return Err(
+            format!("INFINIDYSK_BUILD must look like edge-20261203.1530, not {build:?}").into(),
+        );
+    }
     Ok(())
+}
+
+/// `<channel>-<YYYYMMDD>.<HHMM>`, with a lowercase channel; the UI shows the part before `-`.
+fn is_build_name(build: &str) -> bool {
+    let Some((channel, stamp)) = build.split_once('-') else {
+        return false;
+    };
+    let Some((date, time)) = stamp.split_once('.') else {
+        return false;
+    };
+    !channel.is_empty()
+        && channel.bytes().all(|b| b.is_ascii_lowercase())
+        && date.len() == 8
+        && time.len() == 4
+        && date.bytes().chain(time.bytes()).all(|b| b.is_ascii_digit())
 }

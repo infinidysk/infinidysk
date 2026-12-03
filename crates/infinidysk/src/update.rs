@@ -16,6 +16,12 @@ pub const COMMIT: Option<&str> = match option_env!("INFINIDYSK_COMMIT") {
     Some(commit) if !commit.is_empty() => Some(commit),
     _ => None,
 };
+/// The name of an unreleased build, `edge-<YYYYMMDD>.<HHMM>` or `nightly-<YYYYMMDD>.<HHMM>`;
+/// `None` for a release. `build.rs` checks the form.
+pub const BUILD: Option<&str> = match option_env!("INFINIDYSK_BUILD") {
+    Some(build) if !build.is_empty() => Some(build),
+    _ => None,
+};
 const CHECK_EVERY: Duration = Duration::from_hours(1);
 const REGISTRY: &str = "https://ghcr.io";
 const IMAGE: &str = "infinidysk/infinidysk-next";

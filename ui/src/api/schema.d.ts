@@ -4751,6 +4751,11 @@ export interface components {
         Status: {
             /** @description Why scheduled backups need a look; absent when they are fine or off. */
             backup_warning?: string | null;
+            /**
+             * @description The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`, `nightly-<YYYYMMDD>.<HHMM>`);
+             *     absent for a release. Such a build has `main` changes past `version`.
+             */
+            build?: string | null;
             /** @description The full commit this build came from, when known. */
             commit?: string | null;
             disk_cache?: components["schemas"]["DiskCacheStatus"] | null;

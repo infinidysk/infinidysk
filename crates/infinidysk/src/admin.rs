@@ -1487,6 +1487,9 @@ struct Status {
     version: &'static str,
     /// The full commit this build came from, when known.
     commit: Option<&'static str>,
+    /// The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`, `nightly-<YYYYMMDD>.<HHMM>`);
+    /// absent for a release. Such a build has `main` changes past `version`.
+    build: Option<&'static str>,
     /// The entry script of the UI this server serves; tabs running another one are stale.
     ui_entry: Option<&'static str>,
     /// Set when a newer release is out.
@@ -1693,6 +1696,7 @@ async fn get_status(State(admin): State<Arc<Admin>>) -> Json<Status> {
     Json(Status {
         version: crate::update::VERSION,
         commit: crate::update::COMMIT,
+        build: crate::update::BUILD,
         ui_entry: crate::ui::entry(),
         update: admin.updates.get(),
         mount: MountStatus {

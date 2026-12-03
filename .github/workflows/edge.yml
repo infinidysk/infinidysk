@@ -92,6 +92,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             COMMIT=${{ github.sha }}
+            BUILD=${{ needs.resolve.outputs.label }}
             VERSION=${{ needs.resolve.outputs.label }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           # Same scope as the release and nightly builds: all build `main`, so they warm each other's cache.
