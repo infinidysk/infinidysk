@@ -9,6 +9,9 @@
 //! until its whole window lies after the floor. The floor starts when recording starts
 //! (first start, or after a restore) and moves forward whenever a read may have been
 //! missed: too many unsaved reads, or more finished reads than the session list keeps.
+//! A start after a shutdown that did not save every read (a crash, or a final save that
+//! failed or timed out) starts the floor over too: [`RECORDING_KEY`] is set while reads
+//! may be unsaved and cleared only after the last one is saved.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -24,6 +27,11 @@ use tracing::{info, warn};
 
 /// Config key of the saved observation floor, Unix milliseconds.
 pub(crate) const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+/// Config key set while a recorder runs; a start that finds it starts the floor over.
+const RECORDING_KEY: &str = "maintenance.unread_recording";
+/// Logged when a shutdown may leave reads unsaved.
+const UNSAVED: &str = "pending read times may not have been saved; remove unread downloads \
+                       starts recording over at the next start";
 /// A read of this many bytes counts, or of 1% of a smaller file.
 const MIN_READ_BYTES: u64 = 10_000_000;
 /// Unsaved reads kept; a read past this raises the floor instead.
@@ -222,31 +230,33 @@ pub(crate) struct Unread {
 }
 
 impl Unread {
-    /// Loads the floor from the active main database; a missing or invalid one, or
-    /// `reset_floor` after a restore, starts recording now. A database error keeps a
-    /// fresh floor in memory for the writer to save.
+    /// Loads the floor from the active main database and marks recording as running. A
+    /// missing or invalid floor, `reset_floor` after a restore, or a previous run that
+    /// did not save every read starts recording now. A database error keeps a fresh
+    /// floor in memory for the writer to save.
     pub(crate) async fn load(db: &Db, reset_floor: bool) -> Arc<Self> {
         let now = now_ms();
-        let stored = if reset_floor {
-            Ok(None)
-        } else {
-            db.config().await.map(|config| {
-                config
-                    .into_iter()
-                    .find(|(k, _)| k == FLOOR_KEY)
-                    .and_then(|(_, v)| v.parse::<i64>().ok())
-                    .filter(|floor| *floor > 0)
-            })
-        };
+        let stored = db.config().await.map(|config| {
+            let unfinished = config.iter().any(|(k, _)| k == RECORDING_KEY);
+            let floor = config
+                .into_iter()
+                .find(|(k, _)| k == FLOOR_KEY)
+                .and_then(|(_, v)| v.parse::<i64>().ok())
+                .filter(|floor| *floor > 0 && !reset_floor && !unfinished);
+            (floor, unfinished)
+        });
         let stored = match stored {
-            Ok(Some(floor)) => Ok(floor),
-            Ok(None) => db
-                .write_config(&[(FLOOR_KEY, &now.to_string())], &[])
+            Ok((Some(floor), _)) => db
+                .write_config(&[(RECORDING_KEY, "1")], &[])
+                .await
+                .map(|()| floor),
+            Ok((None, unfinished)) => db
+                .write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
                 .await
                 .map(|()| {
                     info!(
                         reset = reset_floor,
-                        "recording reads for remove unread downloads from now on"
+                        unfinished, "recording reads for remove unread downloads from now on"
                     );
                     now
                 }),
@@ -346,8 +356,12 @@ impl Unread {
         let result = {
             let _permit = db.write_permit().await;
             match job {
+                // Also marks recording as running, for a start whose first write failed.
                 Job::Floor(floor) => db
-                    .write_config(&[(FLOOR_KEY, &floor.to_string())], &[])
+                    .write_config(
+                        &[(FLOOR_KEY, &floor.to_string()), (RECORDING_KEY, "1")],
+                        &[],
+                    )
                     .await
                     .map(|()| None),
                 Job::Item(id, at) => db.note_external_read(id, at).await.map(Some),
@@ -410,15 +424,12 @@ impl UnreadSaver {
                 } else {
                     "writer was cancelled"
                 };
-                warn!(reason, "pending read times may not have been saved");
+                warn!(reason, "{UNSAVED}");
             }
             Err(_) => {
                 self.task.abort();
                 let _ = (&mut self.task).await;
-                warn!(
-                    reason = "flush timed out",
-                    "pending read times may not have been saved"
-                );
+                warn!(reason = "flush timed out", "{UNSAVED}");
             }
         }
     }
@@ -450,11 +461,16 @@ async fn write(db: &Db, unread: &Unread, sessions: &Sessions, stop: &Cancellatio
     drop(unread.take_ended(sessions, now_ms()));
     loop {
         let job = unread.lock().next();
-        let Some(job) = job else { return };
+        let Some(job) = job else { break };
         if let Err(error) = unread.save(db, job).await {
-            warn!(reason = %error, "pending read times were not saved");
+            warn!(reason = %error, "{UNSAVED}");
             return;
         }
+    }
+    // Every read is saved: the next start may keep the floor.
+    let _permit = db.write_permit().await;
+    if let Err(error) = db.write_config(&[], &[RECORDING_KEY]).await {
+        warn!(reason = %error, "{UNSAVED}");
     }
 }
 
@@ -616,17 +632,25 @@ mod tests {
             .await
             .expect("insert");
 
+        let floor = 1_000;
+        let keep_floor = async || {
+            db.write_config(&[(FLOOR_KEY, &floor.to_string())], &[])
+                .await
+                .expect("write");
+        };
+        keep_floor().await;
         let unread = Unread::load(&db, false).await;
-        let floor = unread.lock().floor;
+        assert_eq!(unread.lock().floor, floor, "a clean start keeps the floor");
         assert!(!unread.lock().floor_dirty);
-        let again = Unread::load(&db, false).await;
-        assert_eq!(
-            again.lock().floor,
-            floor,
-            "an ordinary start keeps the floor"
-        );
         let reset = Unread::load(&db, true).await;
-        assert!(reset.lock().floor >= floor, "a restore starts over");
+        assert!(reset.lock().floor > floor, "a restore starts over");
+        keep_floor().await;
+        let unfinished = Unread::load(&db, false).await;
+        assert!(
+            unfinished.lock().floor > floor,
+            "a start after a run that did not save every read starts over"
+        );
+        keep_floor().await;
 
         let sessions = Arc::new(Sessions::default());
         let saver = UnreadSaver::start(db.clone(), Arc::clone(&unread), sessions);
@@ -640,6 +664,12 @@ mod tests {
             db.note_external_read(file.id, T + 1).await.expect("query"),
             Some(T),
             "the read was saved before the database closed"
+        );
+        let next = Unread::load(&db, false).await;
+        assert_eq!(
+            next.lock().floor,
+            floor,
+            "a start after a clean finish keeps the floor"
         );
         db.close().await;
         for suffix in ["", "-wal", "-shm"] {
