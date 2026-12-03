@@ -260,8 +260,7 @@ fn classify(stdout: &[u8], stderr: &[u8], status: ExitStatus) -> Analysis {
         .lines()
         .rev()
         .find(|l| !l.trim().is_empty())
-        .map(|l| text(l.rsplit_once(": ").map_or(l, |(_, r)| r)).unwrap_or_default())
-        .unwrap_or_default();
+        .map_or_default(|l| text(l.rsplit_once(": ").map_or(l, |(_, r)| r)).unwrap_or_default());
     if !status.success() {
         return if error.contains("not on whitelist") {
             Analysis::Unsupported("the container is not one analysis reads".to_owned())

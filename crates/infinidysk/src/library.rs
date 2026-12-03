@@ -1566,8 +1566,7 @@ impl Library {
             }
             let name = path
                 .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+                .map_or_default(|n| n.to_string_lossy().into_owned());
             let to_arr = match owner.path.rsplit_once('/') {
                 Some((dir, _)) => format!("{dir}/{name}"),
                 None => name,
@@ -2638,8 +2637,7 @@ fn plan(f: &Found, item: &Item, target: &Target, stems: &Stems) -> Result<Action
     let name = f
         .path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+        .map_or_default(|n| n.to_string_lossy().into_owned());
     let dir = f.path.parent().unwrap_or_else(|| Path::new("/"));
     let (want, path) = match (target.strategy, &f.pointer) {
         (ImportStrategy::Symlinks, Pointer::Link(_)) => (target.link(item.id), f.path.clone()),

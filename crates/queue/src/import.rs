@@ -1817,7 +1817,7 @@ async fn sevenzip_set(
     numbers: &[u32],
     set: Option<usize>,
 ) -> Result<Vec<Output>, Error> {
-    let name = vols.first().map(|v| v.name.clone()).unwrap_or_default();
+    let name = vols.first().map_or_default(|v| v.name.clone());
     if numbers.iter().enumerate().any(|(i, n)| *n as usize != i) {
         return Err(Error::Missing(format!("{name}: 7z volumes are missing")));
     }

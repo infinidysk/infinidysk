@@ -878,27 +878,27 @@ async fn dead_links_wait_for_review(root: &Path) {
 
     // Without the saved STRM keys, links that use an older key would not count as ours
     // and could end the review unseen: a run that cannot read them stops instead.
-    const KEYS: &str = "library.previous_keys";
+    let keys = "library.previous_keys";
     let saved = db
         .config()
         .await
         .unwrap()
         .into_iter()
-        .find(|(k, _)| k == KEYS);
-    db.write_config(&[(KEYS, "{")], &[]).await.unwrap();
+        .find(|(k, _)| k == keys);
+    db.write_config(&[(keys, "{")], &[]).await.unwrap();
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["outcome"], "stopped", "{report}");
     assert!(
-        report["reason"].as_str().unwrap().contains(KEYS),
+        report["reason"].as_str().unwrap().contains(keys),
         "{report}"
     );
     assert!(review().await, "unreadable library state keeps the review");
     match &saved {
         Some((_, value)) => db
-            .write_config(&[(KEYS, value.as_str())], &[])
+            .write_config(&[(keys, value.as_str())], &[])
             .await
             .unwrap(),
-        None => db.write_config(&[], &[KEYS]).await.unwrap(),
+        None => db.write_config(&[], &[keys]).await.unwrap(),
     }
 
     let report = run(addr, &format!("{DEAD}/run"), json!({ "dry_run": false })).await;

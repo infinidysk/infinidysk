@@ -485,11 +485,7 @@ pub async fn get_file(
 ) -> Result<Json<FileDetails>, Fail> {
     let item = item(&admin, id).await?;
     let db = admin.vfs.db();
-    let status = db
-        .health(item.id)
-        .await?
-        .map(|(_, s)| s)
-        .unwrap_or_default();
+    let status = db.health(item.id).await?.map_or_default(|(_, s)| s);
     let (last_check, next_check) = (status.last_check, status.next_check);
     let checks = db.item_checks(item.id, CHECKS).await?;
     let job = job_of(&admin, &item).await?;

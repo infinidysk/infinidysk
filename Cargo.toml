@@ -6,7 +6,7 @@ members = ["crates/*"]
 # ponytail: crate versions stay 0.0.0; release-please owns the product version in version.txt.
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.99"
+rust-version = "1.100"
 license = "MIT"
 repository = "https://github.com/infinidysk/infinidysk"
 publish = false

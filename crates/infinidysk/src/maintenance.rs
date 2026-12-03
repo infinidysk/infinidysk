@@ -426,8 +426,7 @@ impl Maintenance {
             .stored::<WindowRun>(WINDOW_KEY)
             .await
             .filter(|w| w.start_ms == start_ms)
-            .map(|w| w.done)
-            .unwrap_or_default();
+            .map_or_default(|w| w.done);
         // Compacting blocks writes, so it never starts under an import.
         let importing = !self.parts.queue.active().is_empty();
         let job = MaintenanceJob::ALL.into_iter().find(|j| {
@@ -1257,8 +1256,7 @@ impl Maintenance {
         let time_zone = zone_label(&tz, now);
         let local = |ms: i64| {
             Timestamp::from_millisecond(ms)
-                .map(|t| t.to_zoned_datetime(tz.clone()).datetime().to_string())
-                .unwrap_or_default()
+                .map_or_default(|t| t.to_zoned_datetime(tz.clone()).datetime().to_string())
         };
         let window = settings
             .maintenance

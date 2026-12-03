@@ -446,9 +446,7 @@ async fn api(
     key: Option<&str>,
     body: &str,
 ) -> (String, String) {
-    let key = key
-        .map(|k| format!("X-Api-Key: {k}\r\n"))
-        .unwrap_or_default();
+    let key = key.map_or_default(|k| format!("X-Api-Key: {k}\r\n"));
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{key}\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
