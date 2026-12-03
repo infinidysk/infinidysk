@@ -52,6 +52,8 @@ const HEAD: usize = 16 << 10;
 /// Bytes kept of a volume's last article before where its scan resumes, and at least at
 /// its end.
 const TAIL: usize = 64 << 10;
+/// Bodies a job adds, at least, before it sweeps all it holds again; see [`Job::hold`].
+const SWEEP_EVERY: usize = 16;
 /// Archive key derivations running at once across all imports: half the cores, at least one,
 /// so the rest stay free for playback.
 static DERIVATIONS: LazyLock<Semaphore> = LazyLock::new(|| Semaphore::new(derivation_slots()));
@@ -421,7 +423,7 @@ impl First {
             }
             _ => Held::whole(body.data),
         };
-        job.bodies().insert(id, held);
+        job.hold(id, held);
         Self {
             offset: body.offset,
             file_size: body.file_size,
@@ -554,20 +556,44 @@ impl Job {
         names::is_blocked(name, &self.blocklist)
     }
 
-    /// The bodies, each cut once the segment cache has let go of it.
-    // ponytail: walks every body on each access, a few thousand per import; track cut
-    // candidates apart if jobs ever hold far more.
+    /// The bodies. One the segment cache has let go of is cut when it is read
+    /// ([`Job::head`], [`Job::held`]) and by the next sweep ([`Job::step`], [`Job::hold`]).
     fn bodies(&self) -> MutexGuard<'_, HashMap<String, Held>> {
-        let mut bodies = self.bodies.lock().unwrap_or_else(PoisonError::into_inner);
-        bodies.values_mut().for_each(Held::settle);
-        bodies
+        self.bodies.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Cuts every body the segment cache has let go of.
+    fn sweep(&self) {
+        self.bodies().values_mut().for_each(Held::settle);
+    }
+
+    /// Starts `step`, after a sweep.
+    fn step(&self, step: Step, requests: usize) {
+        self.sweep();
+        self.progress.plan(step, requests);
+    }
+
+    /// Keeps `held` as article `id`. Steps that only fetch read no body again, so a
+    /// sweep follows each time the job has grown by a 64th, at least [`SWEEP_EVERY`]
+    /// bodies: what the cache lets go of meanwhile stays whole no longer than that, and
+    /// the walks stay linear in the bodies held.
+    fn hold(&self, id: String, held: Held) {
+        let mut bodies = self.bodies();
+        if bodies.insert(id, held).is_none()
+            && bodies
+                .len()
+                .is_multiple_of(SWEEP_EVERY.max(bodies.len() / 64))
+        {
+            bodies.values_mut().for_each(Held::settle);
+        }
     }
 
     /// What the job keeps of the start of article `id`: at least [`HEAD`] bytes, or all.
     fn head(&self, id: &str) -> Bytes {
-        self.bodies()
-            .get(id)
-            .map_or_else(Bytes::new, |held| held.head.clone())
+        self.bodies().get_mut(id).map_or_else(Bytes::new, |held| {
+            held.settle();
+            held.head.clone()
+        })
     }
 
     /// Bytes `range` of article `id` and its decoded length, when the job keeps them and
@@ -579,9 +605,12 @@ impl Job {
         {
             return None;
         }
-        self.bodies()
-            .get(id)
-            .and_then(|held| Some((held.get(range)?.to_vec(), held.len)))
+        self.bodies().get_mut(id).and_then(|held| {
+            // Read first: a body still whole serves any range.
+            let read = held.get(range).map(<[u8]>::to_vec);
+            held.settle();
+            Some((read?, held.len))
+        })
     }
 
     /// Takes a request slot, traced from now until [`Job::done`].
@@ -733,7 +762,7 @@ async fn plan(
                 .max(1),
             percent,
         );
-    job.progress.plan(Step::Headers, nzb.files.len() + rest);
+    job.step(Step::Headers, nzb.files.len() + rest);
     let firsts = join_all(nzb.files.iter().map(|f| {
         let (job, id, n) = (Arc::clone(job), f.segments[0].id.clone(), f.segments.len());
         async move {
@@ -746,7 +775,7 @@ async fn plan(
     .collect::<Result<Vec<_>, _>>()?;
     at.headers = Some(started.elapsed());
 
-    job.progress.plan(Step::Par2, rest);
+    job.step(Step::Par2, rest);
     let par2 = read_par2(job, nzb, &firsts).await?;
     at.par2 = Some(started.elapsed());
     let inputs: Vec<Input> = nzb
@@ -838,7 +867,7 @@ async fn plan(
         .max(1);
     let wanted_segments: usize = wanted.iter().map(|&i| inputs[i].ids.len()).sum();
     let downstream = checks(wanted_segments, wanted_media, percent);
-    job.progress.plan(
+    job.step(
         Step::Layouts,
         wanted.iter().filter(|&&i| inputs[i].ids.len() > 1).count() + downstream,
     );
@@ -920,7 +949,7 @@ async fn plan(
     // archive reads; wanted files keep theirs in `job.bodies`.
     let sources: Vec<NameSource> = inputs.iter().map(|input| input.source).collect();
     drop(inputs);
-    job.progress.plan(Step::Archives, sets.len() + downstream);
+    job.step(Step::Archives, sets.len() + downstream);
     for ((kind, _), mut members) in sets {
         members.sort_unstable();
         let vols: Vec<Volume> = members
@@ -1008,8 +1037,7 @@ pub async fn import(
             .count();
         FIRST_CHECK_REQUESTS * checkable
     });
-    job.progress
-        .plan(Step::Verifying, 2 * media_outputs(&outputs) + first_checks);
+    job.step(Step::Verifying, 2 * media_outputs(&outputs) + first_checks);
     ready(job, &outputs).await?;
     let ready_at = started.elapsed();
     let first_checks = match verifier {
@@ -1407,7 +1435,9 @@ async fn layout(
         }
         _ => measure(job, &name, &ids, complete, short).await?,
     };
-    job.bodies().extend(cached);
+    for (id, held) in cached {
+        job.hold(id, held);
+    }
     let end = sizes.iter().map(|&(_, size)| size).sum();
     let segments: Vec<Segment> = sizes
         .into_iter()
@@ -1729,9 +1759,8 @@ impl Volume {
         let out = slice(&data);
         if !segment.id.is_empty() {
             // A read between the kept ends of a cut article keeps it cut.
-            let mut bodies = job.bodies();
-            let cut = bodies.get(&segment.id).map_or(0..0, Held::dropped);
-            bodies.insert(segment.id.clone(), Held::cut(data, cut.start, cut.end));
+            let cut = job.bodies().get(&segment.id).map_or(0..0, Held::dropped);
+            job.hold(segment.id.clone(), Held::cut(data, cut.start, cut.end));
         }
         Ok(out)
     }
@@ -2346,8 +2375,7 @@ async fn check_articles(
     }));
     first.sort_unstable();
     first.dedup();
-    job.progress
-        .plan(Step::Checking, first.len() + 2 * media_outputs(&outputs));
+    job.step(Step::Checking, first.len() + 2 * media_outputs(&outputs));
     let mut missed = stat_all(job, &ids, &first, &fatal).await?;
     if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {
         let probed: HashSet<usize> = first.into_iter().collect();
@@ -2967,11 +2995,18 @@ mod tests {
         (server, job, nzb, outputs)
     }
 
-    fn kept(job: &Job) -> usize {
+    /// Bytes the job holds now.
+    fn held_bytes(job: &Job) -> usize {
         job.bodies()
             .values()
             .map(|held| held.head.len() + held.tail.len())
             .sum()
+    }
+
+    /// Bytes the job holds after a sweep.
+    fn kept(job: &Job) -> usize {
+        job.sweep();
+        held_bytes(job)
     }
 
     fn ranges(output: &Output) -> Vec<(u64, u64)> {
@@ -3082,7 +3117,8 @@ mod tests {
             })
             .collect();
         let cache = Arc::new(Mutex::new(Vec::new()));
-        let (server, job, _, outputs) = plan_cached(&vols, ARTICLE, Some(Arc::clone(&cache))).await;
+        let (server, job, nzb, outputs) =
+            plan_cached(&vols, ARTICLE, Some(Arc::clone(&cache))).await;
         assert_eq!(outputs.len(), 1);
         assert_eq!(server.body_commands(), 6);
         // Every body is the cache's allocation: the job adds no bytes of its own.
@@ -3095,10 +3131,55 @@ mod tests {
                     .is_some_and(|data| cached.iter().any(|c| c.as_ptr() == data.as_ptr()))
             }));
         }
-        // The cache lets go: the job keeps only what later steps read, as without a cache.
+        // The cache lets go. A reader of whole bodies still gets one the job holds whole.
         cache.lock().unwrap().clear();
+        let later = &nzb.files[1].segments[0].id;
+        let body = job.body(later, None).await.unwrap();
+        assert_eq!(body.as_ref(), &vols[1].1[..ARTICLE]);
+        drop(body);
+        assert_eq!(server.body_commands(), 6);
+        // A read of one article cuts that one only.
+        assert_eq!(
+            job.held(later, 0..8).unwrap().0,
+            vols[1].1[..8],
+            "served from the kept start"
+        );
+        assert_eq!(held_bytes(&job), whole - (ARTICLE - HEAD));
+        // The next sweep cuts the rest: the job keeps only what later steps read, as
+        // without a cache.
         let lasts: usize = vols.iter().map(|(_, v)| v.len() - ARTICLE).sum();
         assert_eq!(kept(&job), ARTICLE + 2 * HEAD + lasts);
+    }
+
+    #[tokio::test]
+    async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
+        let job = job(
+            &Arc::new(Client::new([])),
+            &Rules::default(),
+            None,
+            Arc::default(),
+            None,
+            None,
+            false,
+        );
+        let body = || Bytes::from(vec![7; 100_000]);
+        let cut = |data: Bytes| Held::cut(data, HEAD, 100_000 - TAIL);
+        // The cache holds every body while the job takes it.
+        let mut cache = Vec::new();
+        for i in 1..SWEEP_EVERY {
+            let data = body();
+            cache.push(data.clone());
+            job.hold(format!("{i}@loopback"), cut(data));
+        }
+        cache.clear();
+        // Nothing reads them again; one that replaces a body does not count as growth.
+        job.hold("1@loopback".into(), Held::whole(body()));
+        assert_eq!(held_bytes(&job), (SWEEP_EVERY - 1) * 100_000);
+        job.hold("more@loopback".into(), Held::whole(body()));
+        assert_eq!(
+            held_bytes(&job),
+            2 * 100_000 + (SWEEP_EVERY - 2) * (HEAD + TAIL)
+        );
     }
 
     #[tokio::test]
