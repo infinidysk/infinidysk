@@ -824,6 +824,10 @@ async fn a_write_that_fails_before_it_landed_does_not_own_the_target() {
         .await;
     FAILS.lock().unwrap().retain(|(p, _)| *p != target);
     assert!(matches!(stepped, Err(Fault::File(_))), "the write failed");
+    assert!(
+        !f.library.wrote().contains(&target),
+        "a write that failed before it landed does not own the target"
+    );
     let unreadable = std::fs::read(&target).is_err();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o644)).unwrap();
     if !unreadable {
