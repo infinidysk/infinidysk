@@ -311,17 +311,20 @@ impl Unread {
     }
 
     /// Takes the finished reads from `sessions` and records the ones that count at their
-    /// close time; the only caller of [`Sessions::take_ended`].
+    /// close time, or `at` without one; a full list raises the floor to the drain time.
+    /// The only caller of [`Sessions::take_ended`].
     pub(crate) fn take_ended(&self, sessions: &Sessions, at: i64) -> Vec<Arc<Session>> {
         let mut state = self.lock();
         let ended = sessions.take_ended();
+        // A read lost to a full list closed before the drain, which can be after `at`.
+        let drained = now_ms().max(at);
         let work = state.ended(
             ended.iter().map(|s| {
                 let closed = s.closed_at().map_or(at, crate::metrics::unix_ms);
                 (s.item, s.size, s.served(), closed)
             }),
             ended.len() >= Sessions::ENDED_CAPACITY,
-            at,
+            drained,
         );
         drop(state);
         self.wake_if(work);
