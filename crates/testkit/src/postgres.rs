@@ -20,10 +20,13 @@ pub enum Login {
     /// Starts SCRAM-SHA-256 and answers the client's first message, so the driver
     /// prepares the password (`SASLprep`) next.
     Scram,
+    /// Accepts TLS with a fresh self-signed certificate, which a client that checks
+    /// certificates refuses.
+    UntrustedTls,
 }
 
-/// Answers every connection with its [`Login`], then hangs up. Refuses TLS. Stops
-/// accepting and closes open logins when dropped.
+/// Answers every connection with its [`Login`], then hangs up. Refuses TLS, except for
+/// [`Login::UntrustedTls`]. Stops accepting and closes open logins when dropped.
 pub struct FakePostgres {
     addr: SocketAddr,
     accept: JoinHandle<()>,
@@ -61,12 +64,20 @@ impl Drop for FakePostgres {
 
 async fn serve(mut stream: TcpStream, login: &Login) -> io::Result<()> {
     if untyped(&mut stream).await? == SSL_REQUEST.to_be_bytes() {
+        if matches!(login, Login::UntrustedTls) {
+            stream.write_all(b"S").await?;
+            // The client refuses the certificate, so the handshake fails here.
+            let _ = crate::server::self_signed()?.accept(stream).await;
+            return Ok(());
+        }
         stream.write_all(b"N").await?;
         // The startup message, after the refused SSLRequest.
         untyped(&mut stream).await?;
     }
     match login {
         Login::Reject { code, message } => reject(&mut stream, code, message).await?,
+        // Reached only by a client that skipped TLS.
+        Login::UntrustedTls => reject(&mut stream, "08P01", "TLS required").await?,
         Login::Scram => {
             let mut body = 10_u32.to_be_bytes().to_vec();
             body.extend_from_slice(b"SCRAM-SHA-256\0\0");

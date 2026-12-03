@@ -126,8 +126,9 @@ pub enum Error {
     /// A PostgreSQL connection failed. Holds no driver text; see [`ConnectFailure`].
     #[error("{0}")]
     PostgresConnect(ConnectFailure),
+    /// `From<MigrateError>` never puts a configuration error here.
     #[error("database migration failed")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    Migrate(#[source] sqlx::migrate::MigrateError),
     #[error(
         "the database was created by another build: one from an earlier pre-release must be \
          recreated (back it up first), one from a newer version needs that version"
@@ -184,10 +185,22 @@ impl From<sqlx::Error> for Error {
     }
 }
 
+impl From<sqlx::migrate::MigrateError> for Error {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        use sqlx::migrate::MigrateError;
+        match error {
+            // A configuration error keeps its text out, as in `From<sqlx::Error>`.
+            MigrateError::Execute(e @ sqlx::Error::Configuration(_))
+            | MigrateError::ExecuteMigration(e @ sqlx::Error::Configuration(_), _) => e.into(),
+            error => Self::Migrate(error),
+        }
+    }
+}
+
 impl Error {
     /// A failed PostgreSQL connection attempt, as a fixed text.
     fn postgres_connect(error: &sqlx::Error) -> Self {
-        Self::PostgresConnect(ConnectFailure::of(error))
+        Self::PostgresConnect(ConnectFailure::from(error))
     }
 
     /// The target may differ from SQLite in a way only a full copy repairs.
@@ -205,13 +218,7 @@ impl Error {
 
 /// A migration history this build does not know is another build's schema.
 fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error> {
-    use sqlx::migrate::MigrateError;
     match result {
-        // A configuration error keeps its text out, as in `From<sqlx::Error>`.
-        Err(
-            MigrateError::Execute(e @ sqlx::Error::Configuration(_))
-            | MigrateError::ExecuteMigration(e @ sqlx::Error::Configuration(_), _),
-        ) => Err(e.into()),
         Err(
             e @ (sqlx::migrate::MigrateError::VersionMissing(_)
             | sqlx::migrate::MigrateError::VersionMismatch(_)),
@@ -675,9 +682,9 @@ impl Db {
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             let options = PgConnectOptions::from_str(url)
                 .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?;
-            // The pool returns connect errors without logging them. Setting
-            // `min_connections` or `after_connect` would make sqlx log raw connect errors,
-            // which can hold a character of the password.
+            // The pool returns connect errors without logging them. With `min_connections`
+            // set, sqlx's maintenance task would log raw connect errors (at debug), which
+            // can hold a character of the password.
             Pool::Postgres(
                 PgPoolOptions::new()
                     .connect_with(options)

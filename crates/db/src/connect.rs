@@ -41,10 +41,14 @@ pub enum ConnectFailure {
     Other(&'static str),
 }
 
-impl ConnectFailure {
+impl From<&sqlx::Error> for ConnectFailure {
     /// A failed connection attempt.
-    pub(crate) fn of(error: &sqlx::Error) -> Self {
+    fn from(error: &sqlx::Error) -> Self {
         match error {
+            // rustls reports a failed handshake (untrusted or expired certificate, wrong
+            // name, a TLS alert) as `InvalidData`, and sqlx passes it on as `Io`. Nothing
+            // else on the connect path uses that kind.
+            sqlx::Error::Io(e) if e.kind() == io::ErrorKind::InvalidData => Self::Tls,
             sqlx::Error::Io(e) => Self::Network(e.kind()),
             sqlx::Error::Tls(_) => Self::Tls,
             sqlx::Error::Database(e) => match e.code().as_deref() {
@@ -63,7 +67,9 @@ impl ConnectFailure {
             _ => Self::Other("unexpected driver error"),
         }
     }
+}
 
+impl ConnectFailure {
     /// A configuration error raised while connecting.
     pub(crate) fn configuration(text: &str) -> Self {
         if text.starts_with(SASLPREP) {
@@ -265,6 +271,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn untrusted_certificate_is_a_tls_failure() {
+        let server = FakePostgres::start(Login::UntrustedTls)
+            .await
+            .expect("bind loopback");
+        let url = url(server.addr(), PASSWORD, "verify-ca");
+        for (failure, text) in [transfer_failure(&url).await, pool_failure(&url).await] {
+            assert_eq!(failure, ConnectFailure::Tls, "{text}");
+            assert!(text.contains("sslrootcert"), "{text}");
+        }
+    }
+
+    #[test]
+    fn migration_configuration_errors_lose_their_text() {
+        use sqlx::migrate::MigrateError;
+
+        let config = || sqlx::Error::Configuration(format!("bad setting {PASSWORD}").into());
+        for error in [
+            Error::from(MigrateError::Execute(config())),
+            Error::from(MigrateError::ExecuteMigration(config(), 7)),
+            crate::migrated(Err(MigrateError::Execute(config()))).expect_err("failed"),
+        ] {
+            assert!(matches!(error, Error::Settings), "{error}");
+            assert!(!format!("{error} {error:?}").contains(PASSWORD));
+        }
+    }
+
+    #[tokio::test]
     async fn invalid_url_hides_the_password() {
         let url = format!("postgres://user:{PASSWORD}@host:99999/db");
         let (failure, text) = transfer_failure(&url).await;
@@ -310,9 +343,9 @@ mod tests {
         let saslprep = sqlx::Error::Configuration(
             "Failed to saslprep password: Error(ProhibitedCharacter('\u{e000}'))".into(),
         );
-        assert_eq!(ConnectFailure::of(&saslprep), ConnectFailure::NotSaslprep);
+        assert_eq!(ConnectFailure::from(&saslprep), ConnectFailure::NotSaslprep);
         let other = sqlx::Error::Configuration("something with hunter2".into());
-        let failure = ConnectFailure::of(&other);
+        let failure = ConnectFailure::from(&other);
         assert_eq!(failure, ConnectFailure::Login);
         assert!(!format!("{failure} {failure:?}").contains("hunter2"));
     }

@@ -73,8 +73,9 @@ pub enum Error {
     ConnectionString(#[from] postgres::ConnectionError),
     #[error("the 1.x PostgreSQL database did not answer within 15 s")]
     ConnectTimeout,
+    /// Holds no driver text: it can hold a character of the password.
     #[error("could not connect to the 1.x PostgreSQL database: {0}")]
-    Connect(#[source] sqlx::Error),
+    Connect(infinidysk_db::ConnectFailure),
     #[error("the 1.x PostgreSQL database has no {0} table; check DATABASE_CONNECTION_STRING")]
     MissingTable(&'static str),
     #[error("the copy of the 1.x PostgreSQL database: {0}")]
