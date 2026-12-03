@@ -121,6 +121,10 @@ unwrap_used = "deny"
 dbg_macro = "deny"
 todo = "deny"
 
+[workspace.lints.cargo]
+# Deny, not warn: CI's `-D warnings` reaches rustc and Clippy but not Cargo's own lints.
+unused_dependencies = "deny"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1
