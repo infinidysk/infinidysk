@@ -2894,8 +2894,39 @@ impl Db {
 
     /// Upserts `set` and deletes `remove` in one transaction.
     pub async fn write_config(&self, set: &[(&str, &str)], remove: &[&str]) -> Result<(), Error> {
+        self.config_write(set, remove, false).await
+    }
+
+    /// [`write_config`](Self::write_config), durable once it returns. Other SQLite
+    /// commits use `synchronous=NORMAL`, which a power loss can roll back; this one
+    /// syncs the WAL. PostgreSQL commits it with `synchronous_commit` on.
+    pub async fn write_config_durable(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+    ) -> Result<(), Error> {
+        self.config_write(set, remove, true).await
+    }
+
+    async fn config_write(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+        durable: bool,
+    ) -> Result<(), Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            // Never return a connection with a changed durability setting to the pool,
+            // including when this future is cancelled before COMMIT.
+            let mut conn = pool.acquire().await?;
+            if durable && !postgres {
+                conn.close_on_drop();
+                sqlx::query("PRAGMA synchronous = FULL").execute(&mut *conn).await?;
+            }
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            if durable && postgres {
+                sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            }
             for (key, value) in set {
                 sqlx::query(
                     "INSERT INTO config (key, value) VALUES ($1, $2) \

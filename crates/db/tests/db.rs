@@ -416,13 +416,16 @@ async fn exercise(db: &Db) {
     db.write_config(&[("sab", "{}"), ("providers", "[1]")], &[])
         .await
         .expect("write");
-    db.write_config(&[("providers", "[2]")], &["sab"])
+    db.write_config_durable(&[("providers", "[2]")], &["sab"])
         .await
         .expect("write");
     assert_eq!(
         db.config().await.expect("query"),
         [("providers".into(), "[2]".into())]
     );
+    // The durable write's connection did not go back to the pool.
+    db.write_config(&[("sab", "{}")], &[]).await.expect("write");
+    db.write_config(&[], &["sab"]).await.expect("write");
 
     let job = QueueEntry {
         id: JobId::new(),

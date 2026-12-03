@@ -276,10 +276,10 @@ impl Unread {
     /// in a crash while the next start still trusted the old floor.
     pub(crate) async fn record(&self, db: &Db) -> Result<(), infinidysk_db::Error> {
         let Some(Restart { reset, unfinished }) = self.restart else {
-            return db.write_config(&[(RECORDING_KEY, "1")], &[]).await;
+            return db.write_config_durable(&[(RECORDING_KEY, "1")], &[]).await;
         };
         let now = now_ms();
-        db.write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
+        db.write_config_durable(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
             .await?;
         let mut state = self.lock();
         state.floor = state.floor.max(now);
