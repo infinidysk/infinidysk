@@ -73,9 +73,9 @@ const UNREAD_UNSAVED: &str = "read times could not be saved, so recent playback 
                               the job runs once they are saved again";
 const UNREAD_SCOPE_CHANGED: &str = "settings were saved or the categories the Arrs use \
                                     changed during the run, so it stopped; run it again";
-const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its settings changed, so \
-                             the categories they use are unknown; run it again once the Arrs \
-                             page shows them checked";
+const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its settings changed, or \
+                             a check is still running, so the categories they use are unknown; \
+                             run it again once the Arrs page shows them checked";
 const MB: u64 = 1_000_000;
 /// The window compacts a database once this share of it is unused, and at least
 /// [`COMPACT_MIN_FREE_BYTES`].

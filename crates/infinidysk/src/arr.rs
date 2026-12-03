@@ -137,6 +137,9 @@ struct Known {
     arr: Arr,
     sab_key: String,
     checked_at_ms: Option<i64>,
+    /// A check fetched or is fetching newer clients that are not recorded yet, so
+    /// `clients` may be outdated for remove unread downloads.
+    checking: bool,
     version: Option<String>,
     error: Option<String>,
     /// Enabled SAB clients, without their keys.
@@ -300,6 +303,7 @@ impl Discovery {
                             arr: arr.clone(),
                             sab_key: sab_key.clone(),
                             checked_at_ms: None,
+                            checking: false,
                             version: None,
                             error: None,
                             clients: Vec::new(),
@@ -318,6 +322,10 @@ impl Discovery {
         self.publish();
         let mut ok = true;
         for arr in arrs {
+            // Cleanup waits from here: the Arr may route new categories before `record`.
+            if let Some(k) = self.lock().get_mut(&arr.id) {
+                k.checking = true;
+            }
             let found = self.check(arr, &sab_key).await;
             let hook = match &found {
                 Ok((_, clients)) => Some(self.register(arr, clients, &sab_key).await),
@@ -368,6 +376,7 @@ impl Discovery {
         };
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
+            k.checking = false;
             k.error = error;
             if let Some((version, clients)) = update {
                 k.version = version;
@@ -655,7 +664,7 @@ impl Discovery {
     /// be, this installation (verified or unverified), for remove unread downloads; an
     /// empty one for a route that sends none.
     /// `None` until each of `enabled` was checked without error with these settings and
-    /// SAB key `key`. Makes no calls.
+    /// SAB key `key`, and while a check of one of them is not recorded yet. Makes no calls.
     pub(crate) fn unread_categories(&self, enabled: &[Arr], key: &str) -> Option<HashSet<String>> {
         unread_categories(&self.lock(), enabled, key)
     }
@@ -670,7 +679,12 @@ fn unread_categories(
     for arr in enabled {
         let k = known.get(&arr.id)?;
         // `discovered` stays set across a change, so readiness is per instance.
-        if k.arr != *arr || k.sab_key != key || k.checked_at_ms.is_none() || k.error.is_some() {
+        if k.arr != *arr
+            || k.sab_key != key
+            || k.checked_at_ms.is_none()
+            || k.checking
+            || k.error.is_some()
+        {
             return None;
         }
         for (client, _) in k.clients.iter().filter(|(_, b)| *b != ArrBinding::Other) {
@@ -783,6 +797,7 @@ mod tests {
             arr: arr.clone(),
             sab_key: key.to_owned(),
             checked_at_ms: Some(1),
+            checking: false,
             version: None,
             error: None,
             clients: clients
@@ -853,6 +868,17 @@ mod tests {
             HashSet::from(["TV".to_owned()]),
             "other installs do not count"
         );
+        if let Some(k) = map.get_mut(&sonarr.id) {
+            k.checking = true;
+        }
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
+            None,
+            "a check that is not recorded yet may have found new categories"
+        );
+        if let Some(k) = map.get_mut(&sonarr.id) {
+            k.checking = false;
+        }
         assert_eq!(
             unread_categories(&map, std::slice::from_ref(&sonarr), "new"),
             None,
