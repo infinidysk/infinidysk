@@ -815,9 +815,9 @@ impl Connection {
 
     /// [`read_body`](Self::read_body), sending decoded bytes to `progress` as they arrive
     /// once it is wanted.
-    /// With `expect`, an article posted elsewhere (its `=ypart` offset or announced length
+    /// With `expect`, an article posted elsewhere (its `=ypart` offset
     /// does not fit) fails as [`Error::Placement`] before any byte reaches `progress`, and
-    /// so does one whose decoded length does not fit, once it is read to its end.
+    /// a mismatched announced length withholds progress until decoded length is known.
     /// `replied` runs once the status line is in.
     pub async fn read_body_with(
         &mut self,
@@ -857,6 +857,7 @@ impl Connection {
             return self.fail_drained(Error::Yenc("missing =ybegin size")).await;
         };
 
+        let wrong_offset = |offset| expect.is_some_and(|expect| expect.offset != offset);
         let misplaced = |offset: u64, len: usize| {
             expect.is_some_and(|expect| !expect.admits(offset, len as u64))
         };
@@ -884,7 +885,7 @@ impl Connection {
                 Some((begin, len)) => (offset, expected) = (begin, len),
                 None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
             }
-            if misplaced(offset, expected) {
+            if wrong_offset(offset) {
                 return self.fail_drained(placement(offset, expected, None)).await;
             }
             checked = true;
@@ -916,7 +917,7 @@ impl Connection {
                 crc = crc32(crc, &data[decoded..]);
                 if !checked && data.len() > decoded {
                     checked = true;
-                    wrong = misplaced(offset, expected);
+                    wrong = wrong_offset(offset);
                 }
                 // Before anything of it is published: `checked` is set by the first
                 // decoded byte, and nothing is published before that.
@@ -929,6 +930,7 @@ impl Connection {
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
             if !wrong
+                && !misplaced(offset, expected)
                 && let Some(progress) = progress
                 && len > sent
                 && progress.wanted.load(Ordering::Relaxed)
@@ -940,7 +942,7 @@ impl Connection {
             match end {
                 DecodeEnd::None => {}
                 DecodeEnd::Article => {
-                    if wrong || (!checked && misplaced(offset, expected)) {
+                    if wrong || (!checked && wrong_offset(offset)) {
                         return Err(placement(offset, expected, None));
                     }
                     // Without `=yend`, only the length shows the article is whole.
@@ -963,7 +965,7 @@ impl Connection {
                         }
                     } else if self.line.starts_with(b"part ") {
                         match parse_ypart(&self.line) {
-                            Some((begin, len)) if misplaced(begin, len) => {
+                            Some((begin, len)) if wrong_offset(begin) => {
                                 return self.fail_drained(placement(begin, len, None)).await;
                             }
                             Some((begin, len)) => {
@@ -985,7 +987,7 @@ impl Connection {
                         let key: &[u8] = if part.is_some() { b"pcrc32" } else { b"crc32" };
                         let posted = crc_field(&self.line, key);
                         self.drain().await?;
-                        if !checked && misplaced(offset, expected) {
+                        if !checked && wrong_offset(offset) {
                             return Err(placement(offset, expected, None));
                         }
                         if let Some(expected) = posted

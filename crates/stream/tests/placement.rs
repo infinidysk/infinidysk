@@ -399,10 +399,8 @@ async fn readers_sharing_a_fetch_with_one_expectation_sweep_providers_once() {
 }
 
 #[tokio::test]
-async fn a_cached_copy_is_judged_by_its_announced_length_as_a_provider_read_is() {
-    let (data, articles) = file(1);
-    // Announces 900 bytes and decodes 1000 with a valid CRC: kept without a layout, never
-    // the article a layout of 1000 bytes expects.
+async fn a_cached_copy_with_the_expected_decoded_length_is_reused() {
+    let (_, articles) = file(1);
     let mut short = placed(&id(0), 1, 1, 1000, 0, &[0xAB; 1000]);
     let at = short
         .wire
@@ -424,13 +422,10 @@ async fn a_cached_copy_is_judged_by_its_announced_length_as_a_provider_read_is()
     assert_eq!(b.body_commands(), 0);
 
     let checked = layout(&[1000], true, 0..1000);
-    assert_eq!(read_cached(&client, &checked, &cache).await, data);
-    assert_eq!(
-        b.body_commands(),
-        1,
-        "the cached copy was passed over, as a cold read does"
-    );
-    assert_eq!(cache.stats().bypassed, 1);
+    assert_eq!(read_cached(&client, &checked, &cache).await, [0xAB; 1000]);
+    assert_eq!(a.body_commands(), 1);
+    assert_eq!(b.body_commands(), 0);
+    assert_eq!(cache.stats().bypassed, 0);
 }
 
 /// A body to keep in a cache, posted at `offset` and announcing its own length.

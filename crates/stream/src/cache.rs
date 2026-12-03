@@ -48,13 +48,9 @@ impl Entry {
         }
     }
 
-    /// Whether a reader expecting `expect` may take this body: as a provider read
-    /// judges it, by the length its headers announce and the length it decoded.
+    /// Check placement against the decoded bytes kept in the cache.
     fn fits(&self, expect: Option<Expect>) -> bool {
-        let Posted { offset, announced } = self.posted;
-        expect.is_none_or(|expect| {
-            expect.admits(offset, announced) && expect.admits(offset, self.data.len() as u64)
-        })
+        expect.is_none_or(|expect| expect.admits(self.posted.offset, self.data.len() as u64))
     }
 }
 
