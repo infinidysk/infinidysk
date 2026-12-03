@@ -133,6 +133,13 @@ impl Pending {
     pub fn swapped(&self) -> bool {
         matches!(self, Self::Open(i) if i.phase == Phase::Swapped)
     }
+
+    /// Another database file is live since the last start: a restore or undo swapped it
+    /// in, also when a start after the swap stopped before recording it. Reads recorded
+    /// in that file say nothing about the time it was not live.
+    pub fn replaced(&self) -> bool {
+        matches!(self, Self::Open(i) if matches!(i.phase, Phase::Swapped | Phase::Opened))
+    }
 }
 
 /// Something boot cannot explain; startup stops and nothing is opened.
@@ -378,7 +385,14 @@ pub(super) fn clean_up(paths: &Paths, intent: &Intent, steps: &mut Steps) -> io:
     steps.run(|| sync_dir(paths.dir()))
 }
 
+/// Records the outcome in the live database. A switched database also forgets when read
+/// recording started, in the same write, so remove unread downloads starts over.
 async fn record(db: &Db, intent: &Intent) -> Result<(), infinidysk_db::Error> {
+    let forget: &[&str] = if intent.phase == Phase::Opened {
+        &[crate::metrics::unread::FLOOR_KEY]
+    } else {
+        &[]
+    };
     let restored = |failed: Option<String>| LastRestore {
         attempt: intent.attempt,
         backup: intent.backup.clone().unwrap_or_default(),
@@ -391,7 +405,9 @@ async fn record(db: &Db, intent: &Intent) -> Result<(), infinidysk_db::Error> {
         (Action::Restore, Phase::Opened) => Some(restored(None)),
         (Action::Restore, Phase::RolledBack) => Some(restored(intent.failed.clone())),
         (Action::Undo, Phase::Opened) => {
-            return db.write_config(&[], &[LAST_RESTORE_KEY]).await;
+            return db
+                .write_config(&[], &[LAST_RESTORE_KEY, crate::metrics::unread::FLOOR_KEY])
+                .await;
         }
         (Action::Undo, Phase::RolledBack) => {
             let mut last = super::last_restore(db)
@@ -406,7 +422,7 @@ async fn record(db: &Db, intent: &Intent) -> Result<(), infinidysk_db::Error> {
         return Ok(());
     };
     let json = serde_json::to_string(&last).unwrap_or_default();
-    db.write_config(&[(LAST_RESTORE_KEY, &json)], &[]).await
+    db.write_config(&[(LAST_RESTORE_KEY, &json)], forget).await
 }
 
 /// After the database opened. From `swapped`, first makes `opened` durable and fails if it

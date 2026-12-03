@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
 import { Link } from "react-router";
@@ -11,7 +11,20 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Switch } from "@/components/ui/switch";
-import { ConfirmButton, Failure, Field, InfoTip, PAGE, Pager, Panel, Status, TextConfirmDialog, type Tone } from "./ui";
+import {
+  ConfirmButton,
+  Failure,
+  Field,
+  InfoTip,
+  Locked,
+  PAGE,
+  Pager,
+  Panel,
+  Status,
+  TextConfirmDialog,
+  TextList,
+  type Tone,
+} from "./ui";
 
 type Job = Schemas["MaintenanceJob"];
 type View = Schemas["MaintenanceView"];
@@ -32,6 +45,13 @@ export const jobCopy: Record<Job, { title: string; blurb: string; tip: string; c
     tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file's wait starts over.",
     confirm: "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
     noun: "file",
+  },
+  "remove-unread-downloads": {
+    title: "Remove unread downloads",
+    blurb: "Deletes whole downloads in category folders no Arr uses once nobody played them for a while.",
+    tip: "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. It only looks at category folders under /content that no enabled Arr downloads into, and only the folders you list, if you list any. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download's history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr's last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download's finish time is when its folder was made.",
+    confirm: "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
+    noun: "download",
   },
   "remove-dead-links": {
     title: "Remove dead links",
@@ -97,6 +117,16 @@ function summary(r: Report): string {
     });
     return lines.join(" ") || "Nothing to compact.";
   }
+  if (r.job === "remove-unread-downloads") {
+    const later = r.skipped_open ? `${plural(r.skipped_open, "download")} left for a later run` : "";
+    if (r.dry_run) {
+      const found = r.unlinked ? `Would remove ${plural(r.unlinked, "download")} (${bytes(r.unlinked_bytes)})` : "Nothing to remove";
+      return later ? `${found}; ${later}.` : `${found}.`;
+    }
+    const parts = [r.removed ? `Removed ${plural(r.removed, "download")} (${bytes(r.removed_bytes)})` : "Removed nothing"];
+    if (later) parts.push(later);
+    return `${parts.join(", ")}.`;
+  }
   if (r.job === "remove-dead-links") {
     if (r.outcome === "held") {
       const why = r.reason ?? "That is more than 5%, so nothing was removed.";
@@ -122,14 +152,23 @@ function summary(r: Report): string {
   return `${parts.join(", ")}.`;
 }
 
+/** Why a job's commands wait: they run with the saved settings. */
+const SAVE_FIRST = "Save these settings first";
+
 /** The maintenance settings page: the window, each job, and recent runs. */
 export function MaintenancePanel({
   value,
   locked,
+  invalid,
+  unreadScopeDirty,
   onChange,
 }: {
   value: Doc["maintenance"];
   locked: (path: string) => boolean;
+  /** The save error of a settings path. */
+  invalid: (path: string) => string | undefined;
+  /** The draft changes which downloads remove unread downloads may delete. */
+  unreadScopeDirty: boolean;
   onChange: (value: Doc["maintenance"]) => void;
 }) {
   const view = useMaintenance();
@@ -195,10 +234,13 @@ export function MaintenancePanel({
               running={view.data?.running ?? null}
               scheduled={j.always_scheduled || value.scheduled.includes(j.job)}
               locked={locked("maintenance.scheduled")}
+              blocked={j.job === "remove-unread-downloads" && unreadScopeDirty ? SAVE_FIRST : undefined}
               onScheduled={(on) =>
                 onChange({ ...value, scheduled: on ? [...value.scheduled, j.job] : value.scheduled.filter((s) => s !== j.job) })
               }
-            />
+            >
+              {j.job === "remove-unread-downloads" && <UnreadScope value={value} locked={locked} invalid={invalid} onChange={onChange} />}
+            </JobCard>
           ),
         )}
         {view.isError && <p className="text-destructive">{view.error.message}</p>}
@@ -263,6 +305,66 @@ function BackupStep({
   );
 }
 
+/** Which downloads remove unread downloads may delete. */
+function UnreadScope({
+  value,
+  locked,
+  invalid,
+  onChange,
+}: {
+  value: Doc["maintenance"];
+  locked: (path: string) => boolean;
+  invalid: (path: string) => string | undefined;
+  onChange: (value: Doc["maintenance"]) => void;
+}) {
+  return (
+    <div className="space-y-4 border-t px-4 py-3">
+      <Field
+        id="unread-days"
+        layout="row"
+        label={
+          <>
+            Unread for (days)
+            <Locked locked={locked("maintenance.unread_days")} />
+          </>
+        }
+        hint="A download goes once none of its files was played for this long. At least 7."
+        error={invalid("maintenance.unread_days")}
+      >
+        <Input
+          id="unread-days"
+          type="number"
+          min={7}
+          max={65535}
+          required
+          disabled={locked("maintenance.unread_days")}
+          value={value.unread_days}
+          onChange={(e) => onChange({ ...value, unread_days: Number(e.target.value) })}
+        />
+      </Field>
+      <Field
+        label={
+          <>
+            Target category folders
+            <Locked locked={locked("maintenance.unread_categories")} />
+          </>
+        }
+        hint="Folder names under /content, as they appear there, one per entry; case does not matter. A folder an enabled Arr downloads into is never included, even when listed."
+        error={invalid("maintenance.unread_categories")}
+      >
+        <TextList
+          value={value.unread_categories}
+          locked={locked("maintenance.unread_categories")}
+          onChange={(unread_categories) => onChange({ ...value, unread_categories })}
+          item="Category folder"
+          placeholder="manual"
+          empty="All unowned category folders"
+        />
+      </Field>
+    </div>
+  );
+}
+
 function StepNumber({ step }: { step: number }) {
   return (
     <span className="bg-muted text-muted-foreground mr-0.5 inline-flex size-5 shrink-0 items-center justify-center rounded text-xs tabular-nums">
@@ -277,7 +379,9 @@ export function JobCard({
   running,
   scheduled,
   locked,
+  blocked,
   onScheduled,
+  children,
 }: {
   job: Schemas["MaintenanceJobView"];
   /** Its place in the window's run order. */
@@ -285,7 +389,11 @@ export function JobCard({
   running: Schemas["LiveMaintenance"] | null;
   scheduled: boolean;
   locked: boolean;
+  /** Why its commands wait though it could run, such as unsaved settings they depend on. */
+  blocked?: string;
   onScheduled: (on: boolean) => void;
+  /** The job's own settings. */
+  children?: ReactNode;
 }) {
   const client = useQueryClient();
   const [reviewing, setReviewing] = useState(false);
@@ -304,6 +412,7 @@ export function JobCard({
   const r = job.report;
   const busy = !!running || start.isPending;
   const id = `job-${job.job}`;
+  const waits = job.unavailable_reason ?? blocked;
 
   return (
     <div className="bg-card rounded-lg border">
@@ -325,6 +434,7 @@ export function JobCard({
           </label>
         )}
       </div>
+      {children}
 
       <div className="space-y-3 border-t px-4 py-3">
         {mine ? (
@@ -377,13 +487,15 @@ export function JobCard({
           ) : (
             <>
               {job.has_dry_run && (
-                <Button type="button" variant="outline" size="sm" disabled={busy || !!job.unavailable_reason} onClick={() => start.mutate(true)}>
-                  Dry run
-                </Button>
+                <span title={busy ? undefined : waits}>
+                  <Button type="button" variant="outline" size="sm" disabled={busy || !!waits} onClick={() => start.mutate(true)}>
+                    Dry run
+                  </Button>
+                </span>
               )}
-              {busy || job.unavailable_reason ? (
+              {busy || waits ? (
                 // A disabled button gets no hover, so the reason sits on its wrapper.
-                <span title={job.unavailable_reason ?? "Another job is running"}>
+                <span title={waits ?? "Another job is running"}>
                   <Button type="button" variant="outline" size="sm" disabled>
                     Run now
                   </Button>
@@ -406,7 +518,7 @@ export function JobCard({
           )}
           {r && r.unlinked > 0 && !mine && (
             <Button type="button" variant={reviewable(r) ? "default" : "ghost"} size="sm" onClick={() => setReviewing(true)}>
-              {reviewable(r) ? "Review" : "Files"}
+              {reviewable(r) ? "Review" : job.job === "remove-unread-downloads" ? "Downloads" : "Files"}
             </Button>
           )}
           <Button type="button" variant="ghost" size="sm" className="ml-auto" asChild>
@@ -416,7 +528,8 @@ export function JobCard({
           </Button>
         </div>
       </div>
-      {reviewing && <ReportDialog job={job.job} busy={busy} onClose={() => setReviewing(false)} />}
+      {blocked && !mine && !job.unavailable_reason && <p className="text-muted-foreground -mt-1 px-4 pb-3 text-xs">{blocked} to run it.</p>}
+      {reviewing && <ReportDialog job={job.job} busy={busy} blocked={blocked} onClose={() => setReviewing(false)} />}
       <TextConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
@@ -451,7 +564,7 @@ function reviewNote(r: Report): string {
   return parts.join(" ");
 }
 
-function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose: () => void }) {
+function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean; blocked?: string; onClose: () => void }) {
   const client = useQueryClient();
   const [offset, setOffset] = useState(0);
   const page = useQuery({
@@ -476,6 +589,7 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
   const p = page.data;
   const r = p?.report;
   const links = job === "remove-dead-links";
+  const unlinked = job === "remove-unlinked";
   const noun = jobCopy[job].noun;
 
   return (
@@ -500,7 +614,7 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
                       {f.path}
                     </span>
                     {f.removed && <Badge variant="outline">Removed</Badge>}
-                    {!links && !f.removed && (
+                    {unlinked && !f.removed && (
                       <span
                         className="text-muted-foreground shrink-0"
                         title={f.removable_ms && f.removable_ms > Date.now() ? stamp(f.removable_ms) : undefined}
@@ -532,9 +646,15 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
               </span>
               <Pager offset={offset} more={offset + PAGE < p.total} onChange={setOffset} />
             </div>
-            {!links && reviewable(r) && (
+            {unlinked && reviewable(r) && (
               <p className="text-muted-foreground text-xs">{reviewNote(r)}</p>
             )}
+            {job === "remove-unread-downloads" && reviewable(r) && (
+              <p className="text-muted-foreground text-xs">
+                Only listed downloads that are still unread and outside Arr folders when you confirm are deleted, with their history.
+              </p>
+            )}
+            {blocked && r && reviewable(r) && <p className="text-muted-foreground text-xs">{blocked}.</p>}
             {confirm.isError && <p className="text-destructive text-xs">{confirm.error.message}</p>}
           </div>
         ) : (
@@ -550,9 +670,9 @@ function ReportDialog({ job, busy, onClose }: { job: Job; busy: boolean; onClose
             Close
           </Button>
           {r && reviewable(r) && (
-            <Button variant="destructive" disabled={busy || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
+            <Button variant="destructive" disabled={busy || !!blocked || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
               {confirm.isPending && <Loader2 className="animate-spin" />}
-              {links ? `Remove ${plural(r.unlinked, noun)}` : reviewAction(r)}
+              {unlinked ? reviewAction(r) : `Remove ${plural(r.unlinked, noun)}`}
             </Button>
           )}
         </DialogFooter>
@@ -568,6 +688,7 @@ function amount(run: Schemas["MaintenanceRun"]): string {
   if (run.job === "backup-database") return `Wrote ${bytes(run.bytes)}`;
   if (run.job === "compact-database") return `${plural(run.files, "database")} · ${bytes(run.bytes)} reclaimed`;
   if (run.job === "remove-dead-links") return plural(run.files, "link");
+  if (run.job === "remove-unread-downloads") return `${plural(run.files, "download")} · ${bytes(run.bytes)}`;
   const files = `${plural(run.files, "file")} · ${bytes(run.bytes)}`;
   return waiting ? `${files} · ${waiting}` : files;
 }

@@ -416,13 +416,16 @@ async fn exercise(db: &Db) {
     db.write_config(&[("sab", "{}"), ("providers", "[1]")], &[])
         .await
         .expect("write");
-    db.write_config(&[("providers", "[2]")], &["sab"])
+    db.write_config_durable(&[("providers", "[2]")], &["sab"])
         .await
         .expect("write");
     assert_eq!(
         db.config().await.expect("query"),
         [("providers".into(), "[2]".into())]
     );
+    // The durable write's connection did not go back to the pool.
+    db.write_config(&[("sab", "{}")], &[]).await.expect("write");
+    db.write_config(&[], &["sab"]).await.expect("write");
 
     let job = QueueEntry {
         id: JobId::new(),
@@ -904,6 +907,7 @@ async fn exercise(db: &Db) {
     );
     assert!(db.item(content.id).await.expect("query").is_some());
     unlinked(db).await;
+    unread_jobs(db).await;
     first_checks(db).await;
     listing_changes_follow_committed_writes(db).await;
 }
@@ -2593,6 +2597,254 @@ async fn media_probes(db: &Db, open: &Item, hidden: &Item) {
 
 /// Unlinked-file cleanup: only files outside every download in history go, then the
 /// folders that leaves empty.
+/// A finished download `name` in category folder `cat` created at `created`: the folder,
+/// two files and, with `extra`, a subfolder with a file.
+fn unread_tree(cat: &Item, name: &str, created: i64, extra: bool) -> Vec<Item> {
+    let mut dir = Item::child(cat, name, ItemKind::Directory).expect("valid");
+    dir.created_at = created;
+    let mut items = vec![dir.clone()];
+    for file in ["a.mkv", "b.mkv"] {
+        let mut item = Item::child(&dir, file, ItemKind::NzbFile).expect("valid");
+        item.size = Some(5);
+        item.created_at = created;
+        items.push(item);
+    }
+    if extra {
+        let mut sub = Item::child(&dir, "extras", ItemKind::Directory).expect("valid");
+        sub.created_at = created;
+        let mut file = Item::child(&sub, "c.mkv", ItemKind::NzbFile).expect("valid");
+        file.created_at = created;
+        items.extend([sub, file]);
+    }
+    items
+}
+
+fn unread_entry(id: JobId, dir: ItemId, status: JobStatus, created_at: i64) -> HistoryEntry {
+    HistoryEntry {
+        id,
+        created_at,
+        file_name: "x.nzb".into(),
+        job_name: "x".into(),
+        category: "Unread".into(),
+        status,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir),
+        nzb_blob: None,
+        storage: None,
+    }
+}
+
+/// Remove unread downloads: which downloads qualify, how reads are stamped, and what a
+/// removal takes.
+async fn unread_jobs(db: &Db) {
+    const DAY: i64 = 24 * 60 * 60 * 1000;
+    let content = db
+        .item_by_path("/content")
+        .await
+        .expect("query")
+        .expect("seeded");
+    let cat = Item::child(&content, "Unread", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&cat), &[])
+        .await
+        .expect("insert");
+
+    // Completed, with its history row, which finished after the folder was made.
+    let done = unread_tree(&cat, "done", 10, false);
+    let (done_job, nzb) = (JobId::new(), BlobId::new());
+    let mut done_dir = done[0].clone();
+    done_dir.nzb_blob = Some(nzb);
+    let done: Vec<Item> = std::iter::once(done_dir)
+        .chain(done[1..].iter().cloned())
+        .collect();
+    db.add_history(
+        &HistoryEntry {
+            nzb_blob: Some(nzb),
+            ..unread_entry(done_job, done[0].id, JobStatus::Completed, 50)
+        },
+        &done,
+        &[(nzb, b"nzb")],
+    )
+    .await
+    .expect("history");
+    // History pruned: only the job stamp on the folder is left.
+    let pruned = unread_tree(&cat, "pruned", 20, false);
+    db.insert(&pruned, &[]).await.expect("insert");
+    let pruned_job = JobId::new();
+    assert_eq!(
+        db.stamp_jobs(&[(pruned[0].path.clone(), pruned_job)])
+            .await
+            .expect("stamp"),
+        1
+    );
+    // Failed.
+    let failed = unread_tree(&cat, "failed", 30, false);
+    db.add_history(
+        &unread_entry(JobId::new(), failed[0].id, JobStatus::Failed, 40),
+        &failed,
+        &[],
+    )
+    .await
+    .expect("history");
+    // A failed duplicate names an earlier download's folder.
+    let shared = unread_tree(&cat, "shared", 30, false);
+    db.add_history(
+        &unread_entry(JobId::new(), shared[0].id, JobStatus::Failed, 35),
+        &shared,
+        &[],
+    )
+    .await
+    .expect("history");
+    db.import_history(&[unread_entry(
+        JobId::new(),
+        shared[0].id,
+        JobStatus::Completed,
+        36,
+    )])
+    .await
+    .expect("history");
+    // Another job's row names a folder inside the download.
+    let deep = unread_tree(&cat, "deep", 30, true);
+    db.add_history(
+        &unread_entry(JobId::new(), deep[0].id, JobStatus::Completed, 30),
+        &deep,
+        &[],
+    )
+    .await
+    .expect("history");
+    db.import_history(&[unread_entry(
+        JobId::new(),
+        deep[3].id,
+        JobStatus::Failed,
+        31,
+    )])
+    .await
+    .expect("history");
+
+    let cutoff = 1_000;
+    let roots = async |cutoff| -> Vec<infinidysk_db::UnreadRoot> {
+        db.unread_roots(cutoff)
+            .await
+            .expect("query")
+            .into_iter()
+            .filter(|r| r.path.starts_with("/content/Unread/"))
+            .collect()
+    };
+    let found = roots(cutoff).await;
+    let names: Vec<&str> = found
+        .iter()
+        .map(|r| r.path.rsplit('/').next().unwrap_or_default())
+        .collect();
+    assert_eq!(
+        names,
+        ["pruned", "deep", "done"],
+        "oldest first; failed and shared stay"
+    );
+    let (pruned_root, deep_root, done_root) = (&found[0], &found[1], &found[2]);
+    assert_eq!(pruned_root.job, pruned_job);
+    assert_eq!(
+        pruned_root.completed_ms, 20,
+        "the folder's time once history is gone"
+    );
+    assert_eq!(pruned_root.history_category, None);
+    assert_eq!(pruned_root.folder_category, "Unread");
+    assert_eq!(done_root.completed_ms, 50, "a later completion wins");
+    assert_eq!(done_root.history_category.as_deref(), Some("Unread"));
+    assert_eq!(roots(49).await.len(), 2, "finished after the cutoff");
+
+    // Another job's history inside the tree keeps all of it.
+    let members = db.unread_members(deep_root).await.expect("query");
+    assert_eq!(members.len(), 5);
+    assert_eq!(
+        members
+            .iter()
+            .filter(|m| m.other_history)
+            .map(|m| m.id)
+            .collect::<Vec<_>>(),
+        [deep[3].id]
+    );
+    assert!(
+        !db.delete_unread_download(deep_root, &members, cutoff)
+            .await
+            .expect("delete")
+    );
+    assert!(db.item(deep[0].id).await.expect("query").is_some());
+
+    // Reads: stamped at most once a day, and a fresh one keeps both siblings.
+    let (a, b) = (&pruned[1], &pruned[2]);
+    assert_eq!(
+        db.note_external_read(a.id, 900).await.expect("note"),
+        Some(900)
+    );
+    assert_eq!(
+        db.note_external_read(a.id, 900 + DAY - 1)
+            .await
+            .expect("note"),
+        Some(900),
+        "within a day the stored stamp stays"
+    );
+    assert_eq!(
+        db.note_external_read(pruned[0].id, 900)
+            .await
+            .expect("note"),
+        None
+    );
+    assert_eq!(
+        db.note_external_read(ItemId::new(), 900)
+            .await
+            .expect("note"),
+        None
+    );
+    let members = db.unread_members(pruned_root).await.expect("query");
+    assert_eq!(
+        members
+            .iter()
+            .find(|m| m.id == a.id)
+            .and_then(|m| m.read_ms),
+        Some(900)
+    );
+    assert!(
+        !db.delete_unread_download(pruned_root, &members, cutoff)
+            .await
+            .expect("delete")
+    );
+    assert!(db.item(b.id).await.expect("query").is_some());
+
+    // A file replaced since the check, same count, keeps the download.
+    let members = db.unread_members(done_root).await.expect("query");
+    db.delete_item(done[2].id).await.expect("delete");
+    let replacement = Item::child(&done[0], "c.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(std::slice::from_ref(&replacement), &[])
+        .await
+        .expect("insert");
+    assert_eq!(
+        db.unread_members(done_root).await.expect("query").len(),
+        members.len()
+    );
+    assert!(
+        !db.delete_unread_download(done_root, &members, cutoff)
+            .await
+            .expect("delete")
+    );
+
+    // The download and its history go together; the category and the kept NZB stay.
+    db.set_nzb_retention_days(30);
+    let members = db.unread_members(done_root).await.expect("query");
+    assert!(
+        db.delete_unread_download(done_root, &members, cutoff)
+            .await
+            .expect("delete")
+    );
+    assert_eq!(db.item(done[0].id).await.expect("query"), None);
+    assert_eq!(db.item(replacement.id).await.expect("query"), None);
+    assert_eq!(db.history_entry(done_job).await.expect("query"), None);
+    assert!(db.item(cat.id).await.expect("query").is_some());
+    assert!(db.blob(nzb).await.expect("query").is_some());
+    db.set_nzb_retention_days(0);
+    db.delete_item(cat.id).await.expect("delete");
+}
+
 async fn unlinked(db: &Db) {
     let content = db
         .item_by_path("/content")
@@ -2983,6 +3235,7 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE items DROP COLUMN blocklist_arr; \
          ALTER TABLE items DROP COLUMN blocklist_since; \
          ALTER TABLE items DROP COLUMN repair_request; \
+         ALTER TABLE items DROP COLUMN last_read_at; \
          DELETE FROM _sqlx_migrations WHERE version >= 13;",
     )
     .execute(&pool)
@@ -3657,6 +3910,69 @@ async fn due_repairs_run_before_new_checks_and_later_work_waits_in_the_schedule(
         schedule,
         [4, 1, 2, 7, 0, 3, 8, 5, 6].map(|index| files[index].id)
     );
+}
+
+/// A removal that fails after its history row went keeps both the folder and the row.
+#[tokio::test]
+async fn unread_delete_is_atomic() {
+    let path = temp_sqlite();
+    let url = format!("sqlite:{}", path.display());
+    let db = Db::connect(&url).await.expect("connect");
+    let content = db
+        .item_by_path("/content")
+        .await
+        .expect("query")
+        .expect("seeded");
+    let cat = Item::child(&content, "Unread", ItemKind::Directory).expect("valid");
+    db.insert(std::slice::from_ref(&cat), &[])
+        .await
+        .expect("insert");
+    let items = unread_tree(&cat, "job", 10, false);
+    let job = JobId::new();
+    db.add_history(
+        &unread_entry(job, items[0].id, JobStatus::Completed, 20),
+        &items,
+        &[],
+    )
+    .await
+    .expect("history");
+    let raw = sqlx::SqlitePool::connect(&url).await.expect("open");
+    sqlx::query(
+        "CREATE TRIGGER failing BEFORE DELETE ON items WHEN OLD.name = 'job' \
+         BEGIN SELECT RAISE(ABORT, 'injected'); END",
+    )
+    .execute(&raw)
+    .await
+    .expect("trigger");
+    raw.close().await;
+
+    let root = db
+        .unread_roots(1_000)
+        .await
+        .expect("query")
+        .into_iter()
+        .find(|r| r.dir == items[0].id)
+        .expect("listed");
+    let members = db.unread_members(&root).await.expect("query");
+    let error = db
+        .delete_unread_download(&root, &members, 1_000)
+        .await
+        .expect_err("the folder delete fails");
+    assert!(
+        error.to_string().contains("injected"),
+        "failed at the folder delete, not before it: {error}"
+    );
+    assert!(db.item(items[0].id).await.expect("query").is_some());
+    assert!(db.item(items[1].id).await.expect("query").is_some());
+    assert_eq!(
+        db.history_entry(job)
+            .await
+            .expect("query")
+            .map(|h| h.status),
+        Some(JobStatus::Completed)
+    );
+    db.close().await;
+    remove_set(&path);
 }
 
 /// The end of a repair commits with its history row: when the row cannot be written, the

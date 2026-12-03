@@ -18,7 +18,7 @@ use infinidysk_arr::Arr;
 use infinidysk_arr::library::{self as arr_library, Media, MediaFile};
 use infinidysk_core::ItemId;
 use infinidysk_db::metrics::Metrics as Store;
-use infinidysk_db::{BUSY_TIMEOUT, Db, SqliteStats, now_ms};
+use infinidysk_db::{BUSY_TIMEOUT, Db, SqliteStats, UnreadMember, UnreadRoot, now_ms};
 use infinidysk_queue::Queue;
 use infinidysk_vfs::Vfs;
 use jiff::Timestamp;
@@ -37,6 +37,7 @@ use crate::arr::Discovery;
 use crate::config::{ConfigStore, LibraryDir, MaintenanceJob, Settings};
 use crate::handoff::{self, MAX_STRM_BYTES};
 use crate::library::{self, Library};
+use crate::metrics::unread::{Activity, DAY_MS, Ready};
 
 const RUNS_KEY: &str = "maintenance.runs";
 const WINDOW_KEY: &str = "maintenance.window";
@@ -66,6 +67,17 @@ const DEAD_LINKS_REVIEW: &str = "Some may point at files the import from 1.x ski
                                  is removed until you review the list.";
 const PAGE_MAX: usize = 1000;
 const NO_LIBRARY: &str = "Set your library folders under Imports first.";
+/// Downloads one remove unread downloads run removes at most; the next run goes on.
+const UNREAD_LIMIT: usize = 100;
+const UNREAD_UNSAVED: &str = "read times could not be saved, so recent playback is unknown; \
+                              the job runs once they are saved again";
+const UNREAD_SCOPE_CHANGED: &str = "settings were saved or the categories the Arrs use \
+                                    changed during the run, so it stopped; run it again";
+const UNREAD_UNSCHEDULED: &str = "it was taken off the schedule as the window started it, so it \
+                                  removed nothing";
+const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its settings changed, or \
+                             a check is still running, so the categories they use are unknown; \
+                             run it again once the Arrs page shows them checked";
 const MB: u64 = 1_000_000;
 /// The window compacts a database once this share of it is unused, and at least
 /// [`COMPACT_MIN_FREE_BYTES`].
@@ -580,6 +592,10 @@ impl Maintenance {
                     .map(|backup| report.backup = Some(backup))
             }
             MaintenanceJob::RemoveUnlinked => self.remove_unlinked(&run, cancel, &mut report).await,
+            MaintenanceJob::RemoveUnreadDownloads => {
+                self.remove_unread_downloads(&run, cancel, &mut report)
+                    .await
+            }
             MaintenanceJob::RemoveDeadLinks => {
                 self.remove_dead_links(&run, cancel, &mut report).await
             }
@@ -704,7 +720,7 @@ impl Maintenance {
         report.checked = files.len() as u64;
 
         live.step("Reading library folders", None);
-        let pointers = self.read_library(&settings, cancel).await?;
+        let pointers = self.read_library(&settings, true, cancel).await?;
         // A file is seen unlinked when the walk ends, not when the run started, so a slow
         // walk does not shorten the wait.
         let seen_at = now_ms();
@@ -791,7 +807,7 @@ impl Maintenance {
         // keeps files: one that sees fewer links than the first changes nothing.
         if report.files.iter().any(due) {
             live.step("Reading library folders again", None);
-            let again = self.read_library(&settings, cancel).await?;
+            let again = self.read_library(&settings, true, cancel).await?;
             unlinked.retain(|f| !again.keep(f.id, &f.path));
             report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
             count(report);
@@ -872,6 +888,252 @@ impl Maintenance {
             .write_config(&[(UNLINKED_BASELINE_KEY, &value)], &[])
             .await?;
         Ok(())
+    }
+
+    /// Removes whole downloads in category folders no Arr uses once none of their files
+    /// was read through FUSE or `WebDAV` for `maintenance.unread_days`, with their history.
+    /// A download any library pointer, Arr owner or other job's history leads into stays
+    /// whole. At most [`UNREAD_LIMIT`] per run, oldest first.
+    async fn remove_unread_downloads(
+        &self,
+        run: &Order,
+        cancel: &CancellationToken,
+        report: &mut MaintenanceReport,
+    ) -> Result<(), Stop> {
+        let live = &self.parts.live;
+        live.step("Checking settings", None);
+        let (settings, revision) = {
+            let store = self.parts.config.read().await;
+            (store.settings().clone(), store.revision())
+        };
+        // The window chose this job with an earlier read of the settings.
+        if run.trigger == RunTrigger::Window
+            && (settings.maintenance.window.minutes().is_none()
+                || !settings
+                    .maintenance
+                    .scheduled
+                    .contains(&MaintenanceJob::RemoveUnreadDownloads))
+        {
+            return Err(Stop::Reason(UNREAD_UNSCHEDULED.to_owned()));
+        }
+        let days = settings.maintenance.unread_days;
+        let at = run.due_by.map_or(report.at_ms, |by| by.min(report.at_ms));
+        let cutoff = at.saturating_sub(i64::from(days) * DAY_MS);
+        let unread = &self.parts.metrics.unread;
+        if let ready @ (Ready::WarmingUp { .. } | Ready::Unsaved) = unread.ready(cutoff) {
+            return not_ready(ready, days, report);
+        }
+        let scope = self.unread_scope(&settings)?;
+
+        // Handoff STRM files are not library pointers: they wait for an Arr to import them.
+        let pointers = if settings.imports.library_dirs.is_empty() {
+            None
+        } else {
+            self.library_settled().await?;
+            live.step("Reading library folders", None);
+            let pointers = self.read_library(&settings, false, cancel).await?;
+            self.library_settled().await?;
+            Some(pointers)
+        };
+
+        live.step("Listing downloads", None);
+        let roots = self.parts.db.unread_roots(cutoff).await?;
+        report.checked = roots.len() as u64;
+        let read_by = cutoff.saturating_sub(DAY_MS);
+        let sessions = self.parts.vfs.sessions();
+        // Published to the report only once collection ends, so a run that stops on the
+        // way lists nothing to confirm.
+        let (mut found, mut files) = (Vec::new(), Vec::new());
+        for root in roots {
+            if found.len() == UNREAD_LIMIT {
+                break;
+            }
+            if cancel.is_cancelled() {
+                return Err(Stop::Cancelled);
+            }
+            if !scope.allows(&root) {
+                continue;
+            }
+            if run
+                .only
+                .as_ref()
+                .is_some_and(|only| !only.contains(&(root.dir, PathBuf::from(&root.path))))
+            {
+                continue;
+            }
+            let members = self.parts.db.unread_members(&root).await?;
+            let pointed =
+                |m: &UnreadMember| pointers.as_ref().is_some_and(|p| p.keep(m.id, &m.path));
+            let kept = members.iter().any(|m| {
+                m.owned || m.other_history || m.read_ms.is_some_and(|ms| ms > read_by) || pointed(m)
+            });
+            if kept || members.iter().all(|m| m.is_dir) {
+                continue;
+            }
+            let ids: HashSet<ItemId> = members.iter().map(|m| m.id).collect();
+            match unread.activity(sessions, &ids, cutoff) {
+                Activity::Clear => {}
+                Activity::Busy => {
+                    report.skipped_open += 1;
+                    continue;
+                }
+                Activity::NotReady(ready) => return not_ready(ready, days, report),
+            }
+            files.push(MaintenanceFile {
+                id: root.dir.0,
+                path: root.path.clone(),
+                exact: PathBuf::from(&root.path),
+                size_bytes: members.iter().map(|m| m.size_bytes).sum(),
+                created_ms: root.completed_ms,
+                removed: false,
+                removable_ms: None,
+                arrs: Vec::new(),
+            });
+            found.push((root, members));
+        }
+        report.files = files;
+        report.unlinked = report.files.len() as u64;
+        report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
+        if run.dry_run || found.is_empty() {
+            return Ok(());
+        }
+        // A link made since the first walk keeps its download: a second walk, as remove
+        // unlinked does, only drops downloads. One made after it is not seen; no walk can
+        // be atomic with the removals, so protection is as of the last walk.
+        if pointers.is_some() {
+            // The walk below uses `settings`; a save since would walk old folders.
+            self.unread_unchanged(revision, &scope).await?;
+            live.step("Reading library folders again", None);
+            let again = self.read_library(&settings, false, cancel).await?;
+            self.library_settled().await?;
+            let linked =
+                |members: &[UnreadMember]| members.iter().any(|m| again.keep(m.id, &m.path));
+            (found, report.files) = found
+                .into_iter()
+                .zip(std::mem::take(&mut report.files))
+                .filter(|((_, members), _)| !linked(members))
+                .unzip();
+            report.unlinked = report.files.len() as u64;
+            report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
+        }
+
+        let removed = self
+            .remove_unread(&found, (revision, &scope), cutoff, days, cancel, report)
+            .await;
+        // Also when the run stopped after a removal: its STRM handoffs go now, not at the
+        // daily sweep.
+        if report.removed > 0 {
+            self.parts.handoff.sweep(&self.parts.db).await;
+        }
+        removed
+    }
+
+    /// The scope remove unread downloads works in with `settings`, or why it cannot run.
+    fn unread_scope(&self, settings: &Settings) -> Result<UnreadScope, Stop> {
+        let enabled = crate::app::arr_instances(&settings.arr_instances);
+        let owned = self
+            .parts
+            .discovery
+            .unread_categories(&enabled, &settings.sab.api_key.0)
+            .ok_or_else(|| Stop::Reason(UNREAD_OWNERS.to_owned()))?;
+        Ok(UnreadScope {
+            protected: crate::arr::protected_folders(&owned, &settings.sab.manual_category),
+            targets: settings
+                .maintenance
+                .unread_categories
+                .iter()
+                .map(|c| c.to_lowercase())
+                .collect(),
+        })
+    }
+
+    /// Stops when settings were saved since `revision` was read, or the Arr categories
+    /// changed since `scope` was built: the run chose its downloads with the old ones.
+    async fn unread_unchanged(&self, revision: Uuid, scope: &UnreadScope) -> Result<(), Stop> {
+        let settings = {
+            let store = self.parts.config.read().await;
+            if store.revision() != revision {
+                return Err(Stop::Reason(UNREAD_SCOPE_CHANGED.to_owned()));
+            }
+            store.settings().clone()
+        };
+        if self.unread_scope(&settings)? == *scope {
+            Ok(())
+        } else {
+            Err(Stop::Reason(UNREAD_SCOPE_CHANGED.to_owned()))
+        }
+    }
+
+    /// Removes the `found` downloads `report.files` lists, in order, while the settings
+    /// at `revision` and the Arr categories in `scope` hold.
+    async fn remove_unread(
+        &self,
+        found: &[(UnreadRoot, Vec<UnreadMember>)],
+        (revision, scope): (Uuid, &UnreadScope),
+        cutoff: i64,
+        days: u16,
+        cancel: &CancellationToken,
+        report: &mut MaintenanceReport,
+    ) -> Result<(), Stop> {
+        let (live, unread) = (&self.parts.live, &self.parts.metrics.unread);
+        let sessions = self.parts.vfs.sessions();
+        // Settings saved or Arr categories found since the candidates were chosen. The
+        // first check comes before the step shows, so a run shown removing passed it.
+        self.unread_unchanged(revision, scope).await?;
+        live.step("Removing downloads", Some(report.unlinked));
+        let mut files = std::mem::take(&mut report.files);
+        let mut result = Ok(());
+        for (n, ((root, members), file)) in (1..).zip(found.iter().zip(files.iter_mut())) {
+            if n > 1
+                && let Err(stop) = self.unread_unchanged(revision, scope).await
+            {
+                result = Err(stop);
+                break;
+            }
+            // After the check, which can wait for a settings save.
+            if cancel.is_cancelled() {
+                result = Err(Stop::Cancelled);
+                break;
+            }
+            let ids: HashSet<ItemId> = members.iter().map(|m| m.id).collect();
+            // ponytail: a file opened between this check and the delete's commit loses
+            // its download under the reader, the same check-then-act as remove unlinked
+            // and health's `in_use`. The window is one transaction. Upgrade path: a
+            // reservation in `Sessions` that opens wait on while a delete holds it.
+            match unread.activity(sessions, &ids, cutoff) {
+                Activity::Clear => {}
+                Activity::Busy => {
+                    report.skipped_open += 1;
+                    continue;
+                }
+                Activity::NotReady(ready) => {
+                    result = not_ready(ready, days, report);
+                    break;
+                }
+            }
+            match self
+                .parts
+                .db
+                .delete_unread_download(root, members, cutoff)
+                .await
+            {
+                Ok(true) => {
+                    info!(id = %root.dir.0, files = members.iter().filter(|m| !m.is_dir).count(),
+                        bytes = file.size_bytes, "removed an unread download");
+                    file.removed = true;
+                    report.removed += 1;
+                    report.removed_bytes += file.size_bytes;
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    result = Err(error.into());
+                    break;
+                }
+            }
+            live.done(n);
+        }
+        report.files = files;
+        result
     }
 
     /// Removes library links and STRM files whose download is gone. An Arr listing one as
@@ -1186,9 +1448,12 @@ impl Maintenance {
         }
     }
 
+    /// Walks the library folders for pointers; with `include_handoff` also the STRM
+    /// folder, which is otherwise skipped even inside a library folder.
     async fn read_library(
         &self,
         settings: &Settings,
+        include_handoff: bool,
         cancel: &CancellationToken,
     ) -> Result<Pointers, Stop> {
         let roots: Vec<PathBuf> = settings
@@ -1197,14 +1462,19 @@ impl Maintenance {
             .iter()
             .map(|d| PathBuf::from(&d.path))
             .collect();
-        let strm_dir = PathBuf::from(&settings.imports.strm_dir);
-        let mounts = [
-            PathBuf::from(&settings.mount.dir),
-            PathBuf::from(&self.parts.mount_dir),
+        let mut skip = vec![
+            (PathBuf::from(&settings.mount.dir), "the mount"),
+            (PathBuf::from(&self.parts.mount_dir), "the mount"),
         ];
+        let strm_dir = if include_handoff {
+            PathBuf::from(&settings.imports.strm_dir)
+        } else {
+            skip.push((PathBuf::from(&settings.imports.strm_dir), "the STRM folder"));
+            PathBuf::new()
+        };
         let (cancel, live) = (cancel.clone(), Arc::clone(&self.parts.live));
         tokio::task::spawn_blocking(move || {
-            read_folders(&roots, &strm_dir, &mounts, &cancel, &|n| live.done(n))
+            read_folders(&roots, &strm_dir, &skip, &cancel, &|n| live.done(n))
         })
         .await
         .map_err(|e| Stop::Reason(format!("reading the library folders failed: {e}")))?
@@ -1278,6 +1548,7 @@ impl Maintenance {
                     MaintenanceJob::BackupDatabase => {
                         self.parts.backups.unavailable().map(str::to_owned)
                     }
+                    MaintenanceJob::RemoveUnreadDownloads => None,
                     MaintenanceJob::RemoveUnlinked | MaintenanceJob::RemoveDeadLinks => settings
                         .imports
                         .library_dirs
@@ -1429,6 +1700,53 @@ fn window(now: Timestamp, tz: &TimeZone, (start, end): (u16, u16)) -> Option<(i6
     None
 }
 
+/// The category folders remove unread downloads may work in.
+#[derive(Debug, PartialEq, Eq)]
+struct UnreadScope {
+    /// Lowercased folders an Arr may download into; see [`crate::arr::protected_folders`].
+    protected: HashSet<String>,
+    /// Lowercased folders chosen for the job; empty for every folder.
+    targets: HashSet<String>,
+}
+
+impl UnreadScope {
+    /// Whether `root` lies in a chosen folder no Arr uses, by its folder and its SAB
+    /// category.
+    fn allows(&self, root: &UnreadRoot) -> bool {
+        let folder = root.folder_category.to_lowercase();
+        let arr_folder = self.protected.contains(&folder)
+            || root
+                .history_category
+                .as_ref()
+                .is_some_and(|c| self.protected.contains(&c.to_lowercase()));
+        !arr_folder && (self.targets.is_empty() || self.targets.contains(&folder))
+    }
+}
+
+/// Ends a remove unread downloads run whose read times cannot be trusted for its window:
+/// still warming up finishes with a warning that says from when it can remove; unsaved
+/// reads stop it.
+fn not_ready(ready: Ready, days: u16, report: &mut MaintenanceReport) -> Result<(), Stop> {
+    match ready {
+        Ready::Yes => Ok(()),
+        Ready::Unsaved => Err(Stop::Reason(UNREAD_UNSAVED.to_owned())),
+        Ready::WarmingUp { since_ms } => {
+            let date = |ms: i64| {
+                Timestamp::from_millisecond(ms)
+                    .map_or_default(|t| t.to_zoned_datetime(TimeZone::system()).date().to_string())
+            };
+            let from = since_ms.saturating_add(i64::from(days) * DAY_MS);
+            report.warnings.push(format!(
+                "Playback is recorded since {}; downloads can be removed from {} on, once \
+                 {days} days of playback are known.",
+                date(since_ms),
+                date(from)
+            ));
+            Ok(())
+        }
+    }
+}
+
 /// What the last finished remove unlinked files run saw, as far as it can be read.
 enum Last {
     None,
@@ -1482,10 +1800,16 @@ pub struct Pointers {
 }
 
 impl Pointers {
-    /// Records what a symlink target or STRM URL names: an id under `/.ids/`, and
-    /// paths under `/content/` or `/completed-symlinks/`.
-    fn add(&mut self, target: &str) {
-        let target = target.split(['?', '#']).next().unwrap_or_default();
+    /// Records what a STRM URL names. Its query and fragment are cut off before the path
+    /// is decoded, so an encoded `#` stays part of a name.
+    fn add_url(&mut self, url: &str) {
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        self.add_path(&percent_decode_str(path).decode_utf8_lossy());
+    }
+
+    /// Records what a symlink target names, as it is: `#` and `?` are part of a name. An
+    /// id under `/.ids/`, and paths under `/content/` or `/completed-symlinks/`.
+    fn add_path(&mut self, target: &str) {
         if let Some((_, rest)) = target.rsplit_once("/.ids/")
             && let Some(name) = Path::new(rest).file_stem().and_then(|name| name.to_str())
             && let Ok(id) = name.parse()
@@ -1537,25 +1861,30 @@ async fn empty_folder(dirs: &[LibraryDir]) -> Option<String> {
     .flatten()
 }
 
-/// Walks the library folders and the STRM folder for pointers. Stops on any read
-/// error, an empty or missing library folder, or one inside the mount.
+/// Walks the library folders and the STRM folder for pointers, not entering the `skip`
+/// folders, each with what it is. Stops on any read error, an empty or missing library
+/// folder, or one inside a `skip` folder.
 fn read_folders(
     roots: &[PathBuf],
     strm_dir: &Path,
-    mounts: &[PathBuf],
+    skip: &[(PathBuf, &str)],
     cancel: &CancellationToken,
     tick: &dyn Fn(u64),
 ) -> Result<Pointers, Stop> {
-    let mount_paths: Vec<PathBuf> = mounts
+    let mount_paths: Vec<(PathBuf, &str)> = skip
         .iter()
-        .filter(|m| !m.as_os_str().is_empty())
-        .flat_map(|m| [fs::canonicalize(m).ok(), Some(m.clone())])
-        .flatten()
+        .filter(|(m, _)| !m.as_os_str().is_empty())
+        .flat_map(|(m, what)| {
+            [fs::canonicalize(m).ok(), Some(m.clone())]
+                .into_iter()
+                .flatten()
+                .map(move |m| (m, *what))
+        })
         .collect();
     let mut walk = Walk {
         skip: mount_paths
             .iter()
-            .filter_map(|m| fs::metadata(m).ok())
+            .filter_map(|(m, _)| fs::metadata(m).ok())
             .map(|m| (m.dev(), m.ino()))
             .collect(),
         pointers: Pointers::default(),
@@ -1567,9 +1896,9 @@ fn read_folders(
         let shown = root.display();
         let unreadable = |e: io::Error| Stop::Reason(format!("library folder {shown}: {e}"));
         let resolved = fs::canonicalize(root).map_err(unreadable)?;
-        if mount_paths.iter().any(|m| resolved.starts_with(m)) {
+        if let Some((_, what)) = mount_paths.iter().find(|(m, _)| resolved.starts_with(m)) {
             return Err(Stop::Reason(format!(
-                "library folder {shown} is inside the mount"
+                "library folder {shown} is inside {what}"
             )));
         }
         if fs::read_dir(&resolved)
@@ -1614,7 +1943,7 @@ impl Walk<'_> {
             if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
                 self.pointers
-                    .add(&library::normalize(&dir.join(target)).to_string_lossy());
+                    .add_path(&library::normalize(&dir.join(target)).to_string_lossy());
             } else if meta.is_dir() {
                 if !self.skip.contains(&(meta.dev(), meta.ino())) {
                     self.dir(&path)?;
@@ -1627,8 +1956,7 @@ impl Walk<'_> {
             {
                 let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
                 let url = String::from_utf8_lossy(&bytes);
-                self.pointers
-                    .add(&percent_decode_str(url.trim()).decode_utf8_lossy());
+                self.pointers.add_url(url.trim());
             }
         }
         Ok(())
@@ -1982,13 +2310,118 @@ mod tests {
         );
     }
 
+    /// The delete loop compares the scope before each removal; a narrower target list or
+    /// a newly found Arr category changes it and leaves the download alone.
+    #[test]
+    fn unread_scope_follows_targets_and_arr_categories() {
+        let root = |folder: &str, history: Option<&str>| UnreadRoot {
+            dir: ItemId(Uuid::nil()),
+            job: infinidysk_core::JobId::new(),
+            path: format!("/content/{folder}/job"),
+            folder_category: folder.to_owned(),
+            history_category: history.map(str::to_owned),
+            completed_ms: 1,
+        };
+        let scope = |owned: &[&str], targets: &[&str]| {
+            let owned: Vec<String> = owned.iter().map(|&c| c.to_owned()).collect();
+            UnreadScope {
+                protected: crate::arr::protected_folders(&owned, "manual"),
+                targets: targets.iter().map(|&c| c.to_owned()).collect(),
+            }
+        };
+        let all = scope(&["TV"], &[]);
+        assert!(all.allows(&root("Old", None)));
+        assert!(!all.allows(&root("tv", None)));
+        assert!(
+            !all.allows(&root("old", Some("TV"))),
+            "its SAB category is an Arr's"
+        );
+        assert_eq!(scope(&["TV"], &[]), all);
+
+        let narrowed = scope(&["TV"], &["other"]);
+        assert_ne!(narrowed, all);
+        assert!(!narrowed.allows(&root("old", None)));
+        let owned = scope(&["TV", "Old"], &[]);
+        assert_ne!(owned, all);
+        assert!(!owned.allows(&root("old", None)));
+    }
+
+    #[test]
+    fn unread_walk_skips_handoffs_but_keeps_library_pointers() {
+        let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", Uuid::new_v4()));
+        let (library, handoff) = (root.join("library"), root.join("library/handoff"));
+        fs::create_dir_all(library.join("show")).unwrap();
+        fs::create_dir_all(&handoff).unwrap();
+        let member = ItemId(Uuid::new_v4());
+        let strm = format!("https://h/view/.ids/a/b/c/d/e/{}.strm", member.0);
+        fs::write(handoff.join("a.strm"), &strm).unwrap();
+        let path = "/content/movies/job/a.mkv";
+        let cancel = CancellationToken::new();
+        // As remove unread downloads reads: the handoff folder is skipped, even nested.
+        let unread = || {
+            read_folders(
+                std::slice::from_ref(&library),
+                Path::new(""),
+                &[(handoff.clone(), "the STRM folder")],
+                &cancel,
+                &|_| {},
+            )
+        };
+        let Ok(found) = unread() else {
+            panic!("walk stopped")
+        };
+        assert!(!found.keep(member, path), "a handoff does not protect");
+        // As remove unlinked files reads, it does.
+        let Ok(all) = read_folders(
+            std::slice::from_ref(&library),
+            &handoff,
+            &[],
+            &cancel,
+            &|_| {},
+        ) else {
+            panic!("walk stopped")
+        };
+        assert!(all.keep(member, path));
+        // A library STRM to the same file protects it.
+        fs::write(library.join("show/a.strm"), &strm).unwrap();
+        let Ok(found) = unread() else {
+            panic!("walk stopped")
+        };
+        assert!(found.keep(member, path));
+        // A library folder reached through the STRM folder is refused, named as such.
+        let into = root.join("into");
+        symlink(&handoff, &into).unwrap();
+        let refused = read_folders(
+            &[into],
+            Path::new(""),
+            &[(handoff.clone(), "the STRM folder")],
+            &cancel,
+            &|_| {},
+        );
+        let Err(Stop::Reason(why)) = refused else {
+            panic!("walked a library folder inside the STRM folder")
+        };
+        assert!(why.ends_with("is inside the STRM folder"), "{why}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn library_pointers_keep_their_files() {
         let item = ItemId(Uuid::new_v4());
         for suffix in ["", ".mkv", ".strm?k=1", ".mkv#fragment"] {
             let mut pointers = Pointers::default();
-            pointers.add(&format!("/mnt/x/.ids/a/b/c/d/e/{}{suffix}", item.0));
+            pointers.add_url(&format!("https://h/view/.ids/a/b/c/d/e/{}{suffix}", item.0));
             assert!(pointers.keep(item, "/content/job/file.mkv"), "{suffix}");
+        }
+        // A `#` in a name: literal in a symlink, encoded in a STRM URL.
+        let member = "/content/tv/Show #1/x.mkv";
+        let mut linked = Pointers::default();
+        linked.add_path("/mnt/x/content/tv/Show #1");
+        let mut streamed = Pointers::default();
+        streamed.add_url("https://h/view/content/tv/Show%20%231/x.mkv?k=1#t=10");
+        for pointers in [linked, streamed] {
+            assert!(pointers.keep(ItemId(Uuid::nil()), member));
+            assert!(!pointers.keep(ItemId(Uuid::nil()), "/content/tv/Show /x.mkv"));
         }
         let root = std::env::temp_dir().join(format!("infinidysk-maint-{}", Uuid::new_v4()));
         let (library, mount) = (root.join("library"), root.join("library/mount"));
@@ -2028,7 +2461,7 @@ mod tests {
             read_folders(
                 roots,
                 Path::new(""),
-                std::slice::from_ref(&mount),
+                &[(mount.clone(), "the mount")],
                 &cancel,
                 &|_| {},
             )

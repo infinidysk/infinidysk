@@ -36,7 +36,9 @@ use uuid::Uuid;
 use crate::admin::{Admin, Fail};
 
 mod idle_trim;
+pub(crate) mod unread;
 use idle_trim::IdleTrim;
+use unread::Unread;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
 const SAMPLES_PER_MINUTE: usize = 30;
@@ -84,6 +86,8 @@ pub struct Metrics {
     cgroup: Result<Cgroup, String>,
     state: Mutex<Sampled>,
     live: watch::Sender<Arc<LiveView>>,
+    /// External reads for remove unread downloads, fed by every sample.
+    pub(crate) unread: Arc<Unread>,
 }
 
 #[derive(Default)]
@@ -851,8 +855,9 @@ impl Outage {
 
 impl Metrics {
     /// Metrics with history in the store at `path`, opened by [`run`](Self::run).
-    pub fn new(path: &Path, sources: Sources) -> Self {
+    pub(crate) fn new(path: &Path, sources: Sources, unread: Arc<Unread>) -> Self {
         Self {
+            unread,
             sources,
             path: path.to_path_buf(),
             store: OnceLock::new(),
@@ -1040,7 +1045,7 @@ impl Metrics {
         let providers = self.sources.client.stats();
         let totals = self.totals(&providers);
         let sessions = self.sources.vfs.sessions();
-        let ended = sessions.take_ended();
+        let ended = self.unread.take_ended(sessions, at);
         let open = sessions.open();
         let last = self.state().slow;
         let resources = self
@@ -1197,10 +1202,10 @@ impl Metrics {
             .iter()
             .map(|s| {
                 let now_served = s.served();
-                let bps = state
-                    .served
-                    .get(&s.id)
-                    .map_or(0, |&prev| rate(now_served.saturating_sub(prev)));
+                let previous = state.served.get(&s.id).copied();
+                let bps = previous.map_or(0, |prev| rate(now_served.saturating_sub(prev)));
+                self.unread
+                    .note_open(s.item, s.size, previous.unwrap_or(0), now_served, at);
                 served.insert(s.id, now_served);
                 let (stalls, stall) = s.stalls();
                 LiveRead {

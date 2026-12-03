@@ -772,6 +772,38 @@ pub struct UnlinkedRecord {
     pub last_seen_at: i64,
 }
 
+/// A published download that remove unread downloads may consider: a folder right
+/// below `/content/<category>` stamped with its job, whose history, while it lasts, says
+/// it completed into this folder. See [`Db::unread_roots`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadRoot {
+    pub dir: ItemId,
+    pub job: JobId,
+    pub path: String,
+    /// The category folder's name as it is below `/content`.
+    pub folder_category: String,
+    /// The job's SAB category, while its history row lasts.
+    pub history_category: Option<String>,
+    /// When the download finished, Unix milliseconds: the later of the folder's creation
+    /// and its history row, or the folder's creation once history is gone.
+    pub completed_ms: i64,
+}
+
+/// One item of an [`UnreadRoot`]'s tree, the root included. See [`Db::unread_members`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadMember {
+    pub id: ItemId,
+    pub path: String,
+    pub is_dir: bool,
+    pub size_bytes: u64,
+    /// When a qualifying read through FUSE or `WebDAV` was last recorded, Unix milliseconds.
+    pub read_ms: Option<i64>,
+    /// An Arr imported it.
+    pub owned: bool,
+    /// Another job's history row names it as its download folder.
+    pub other_history: bool,
+}
+
 /// A file written outside the tree for an Arr to import (a STRM or a copied subtitle).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Handoff {
@@ -1145,6 +1177,71 @@ const EMPTY_DIRS_OUTSIDE_HISTORY: &str = concat!(
     in_history!(),
     " LIMIT 500"
 );
+
+/// Published downloads below `/content` (`$1`) that finished at `$2` or earlier, oldest
+/// first, as [`UnreadRoot`]s; `$extra` narrows the folders further. A download qualifies
+/// while it has no queue entry, no other job's history names its folder, and its own
+/// history row, if it is still there, completed into this folder.
+macro_rules! unread_roots {
+    ($extra:literal) => {
+        concat!(
+            "WITH roots AS ( \
+                SELECT d.id, d.job_id, d.path, c.name AS folder_category, \
+                    h.category AS history_category, \
+                    CASE WHEN h.created_at > d.created_at THEN h.created_at \
+                        ELSE d.created_at END AS completed_ms \
+                FROM items d JOIN items c ON c.id = d.parent_id \
+                LEFT JOIN history h ON h.id = d.job_id \
+                WHERE c.parent_id = $1 AND c.kind = 1 AND d.kind = 1 AND d.job_id IS NOT NULL \
+                AND (h.id IS NULL OR (h.status = 1 AND h.download_dir = d.id)) \
+                AND NOT EXISTS (SELECT 1 FROM history h2 \
+                    WHERE h2.download_dir = d.id AND h2.id <> d.job_id) \
+                AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = d.job_id) ",
+            $extra,
+            ") SELECT id, job_id, path, folder_category, history_category, completed_ms \
+             FROM roots WHERE completed_ms <= $2 ORDER BY completed_ms, id"
+        )
+    };
+}
+
+/// Every item of the tree at `$1`, the root included, in id order, with whether an Arr
+/// owns it and whether a history row other than job `$2`'s names it as its folder.
+const UNREAD_MEMBERS: &str = "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE id = $1 \
+        UNION ALL SELECT child.id FROM items child JOIN sub ON child.parent_id = sub.id) \
+    SELECT i.id, i.path, i.kind, i.size, i.last_read_at, \
+        EXISTS (SELECT 1 FROM arr_owners a WHERE a.item_id = i.id) AS owned, \
+        EXISTS (SELECT 1 FROM history other \
+            WHERE other.download_dir = i.id AND other.id <> $2) AS other_history \
+    FROM items i JOIN sub ON sub.id = i.id ORDER BY i.id";
+
+type UnreadRootRow = (Uuid, Uuid, String, String, Option<String>, i64);
+type UnreadMemberRow = (Uuid, String, i16, Option<i64>, Option<i64>, bool, bool);
+
+fn unread_root(row: UnreadRootRow) -> UnreadRoot {
+    let (dir, job, path, folder_category, history_category, completed_ms) = row;
+    UnreadRoot {
+        dir: ItemId(dir),
+        job: JobId(job),
+        path,
+        folder_category,
+        history_category,
+        completed_ms,
+    }
+}
+
+fn unread_member(row: UnreadMemberRow) -> UnreadMember {
+    let (id, path, kind, size, read_ms, owned, other_history) = row;
+    UnreadMember {
+        id: ItemId(id),
+        path,
+        is_dir: kind == ItemKind::Directory as i16,
+        size_bytes: size.map_or(0, i64::cast_unsigned),
+        read_ms,
+        owned,
+        other_history,
+    }
+}
 
 /// Nothing references the blob `$id`.
 macro_rules! unreferenced {
@@ -2568,6 +2665,142 @@ impl Db {
         Ok(removed)
     }
 
+    /// Records a qualifying external read of file `id` at `at_ms`, at most once a day:
+    /// a stamp less than a day older than `at_ms`, or newer, stays. Returns the stamp the
+    /// file has now, or `None` when it is gone or a folder.
+    pub async fn note_external_read(&self, id: ItemId, at_ms: i64) -> Result<Option<i64>, Error> {
+        // Only a row that changes is updated, so an unchanged one fires no transfer trigger.
+        const NOTE: &str = "UPDATE items SET last_read_at = $2 \
+            WHERE id = $1 AND kind <> 1 AND (last_read_at IS NULL OR last_read_at <= $3) \
+            RETURNING last_read_at";
+        const CURRENT: &str = "SELECT last_read_at FROM items WHERE id = $1 AND kind <> 1";
+        on!(self, pool => {
+            let noted: Option<Option<i64>> = sqlx::query_scalar(NOTE)
+                .bind(id.0)
+                .bind(at_ms)
+                .bind(at_ms.saturating_sub(DAY_MS))
+                .fetch_optional(pool)
+                .await?;
+            if let Some(stamp) = noted {
+                return Ok(stamp);
+            }
+            // The outer option is whether the file exists; the inner one is SQL NULL.
+            let current: Option<Option<i64>> = sqlx::query_scalar(CURRENT)
+                .bind(id.0)
+                .fetch_optional(pool)
+                .await?;
+            Ok(current.flatten())
+        })
+    }
+
+    /// Published downloads that finished at `cutoff` or earlier, oldest first; see
+    /// [`UnreadRoot`]. Their files, owners and reads are checked one download at a time
+    /// with [`Db::unread_members`].
+    pub async fn unread_roots(&self, cutoff: i64) -> Result<Vec<UnreadRoot>, Error> {
+        const SQL: &str = unread_roots!("");
+        let rows: Vec<UnreadRootRow> = on!(self, pool => sqlx::query_as(SQL)
+            .bind(ItemId::CONTENT.0)
+            .bind(cutoff)
+            .fetch_all(pool)
+            .await?);
+        Ok(rows.into_iter().map(unread_root).collect())
+    }
+
+    /// Every item of `root`'s tree, the folder included, in id order.
+    pub async fn unread_members(&self, root: &UnreadRoot) -> Result<Vec<UnreadMember>, Error> {
+        let rows: Vec<UnreadMemberRow> = on!(self, pool => sqlx::query_as(UNREAD_MEMBERS)
+            .bind(root.dir.0)
+            .bind(root.job.0)
+            .fetch_all(pool)
+            .await?);
+        Ok(rows.into_iter().map(unread_member).collect())
+    }
+
+    /// Deletes download `root` with its completed history row and every item below it, if,
+    /// checked in the same transaction, it is still `root` for `cutoff`, its tree is
+    /// exactly `expected` (ids and paths), no member has an owner or another job's history,
+    /// and no file was read after `cutoff` less a day. Returns whether it went.
+    pub async fn delete_unread_download(
+        &self,
+        root: &UnreadRoot,
+        expected: &[UnreadMember],
+        cutoff: i64,
+    ) -> Result<bool, Error> {
+        // As in `delete_unlinked`: locking every row of the tree holds out new children,
+        // owners and history rows that would reference it, and busy rows skip the download
+        // instead of waiting. SQLite has one writer.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const LOCK: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id), \
+            locked AS (SELECT id FROM items WHERE id IN (SELECT id FROM sub) \
+                FOR UPDATE SKIP LOCKED) \
+            SELECT (SELECT count(*) FROM locked) = (SELECT count(*) FROM sub)";
+        const ROOT: &str = unread_roots!("AND d.id = $3");
+        const DELETE_HISTORY: &str = "DELETE FROM history \
+            WHERE id = $1 AND download_dir = $2 AND status = 1 RETURNING nzb_blob";
+        let read_by = cutoff.saturating_sub(DAY_MS);
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let deleted = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                let all: bool = sqlx::query_scalar(LOCK)
+                    .bind(root.dir.0)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if !all {
+                    return Ok(false);
+                }
+            }
+            let now: Option<UnreadRootRow> = sqlx::query_as(ROOT)
+                .bind(ItemId::CONTENT.0)
+                .bind(cutoff)
+                .bind(root.dir.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if now.map(unread_root).as_ref() != Some(root) {
+                return Ok(false);
+            }
+            let members: Vec<UnreadMemberRow> = sqlx::query_as(UNREAD_MEMBERS)
+                .bind(root.dir.0)
+                .bind(root.job.0)
+                .fetch_all(&mut *tx)
+                .await?;
+            let members: Vec<UnreadMember> = members.into_iter().map(unread_member).collect();
+            let same = members.len() == expected.len()
+                && members
+                    .iter()
+                    .zip(expected)
+                    .all(|(m, e)| m.id == e.id && m.path == e.path);
+            let free = members.iter().all(|m| {
+                !m.owned && !m.other_history && m.read_ms.is_none_or(|ms| ms <= read_by)
+            });
+            if !same || !free || members.iter().all(|m| m.is_dir) {
+                return Ok(false);
+            }
+            // Pruned history leaves no row, which is normal.
+            let blob: Option<Option<Uuid>> = sqlx::query_scalar(DELETE_HISTORY)
+                .bind(root.job.0)
+                .bind(root.dir.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if delete_subtree!(self, tx, root.dir.0) == 0 {
+                return Ok(false);
+            }
+            if let Some(Some(blob)) = blob {
+                release_nzb!(self, tx, blob);
+            }
+            tx.commit().await?;
+            true
+        });
+        if deleted {
+            self.listing_changed(|| ListingChange::Tree);
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
     pub async fn blob(&self, id: BlobId) -> Result<Option<Vec<u8>>, Error> {
         Ok(
             on!(self, pool => sqlx::query_scalar("SELECT data FROM blobs WHERE id = $1")
@@ -2661,8 +2894,39 @@ impl Db {
 
     /// Upserts `set` and deletes `remove` in one transaction.
     pub async fn write_config(&self, set: &[(&str, &str)], remove: &[&str]) -> Result<(), Error> {
+        self.config_write(set, remove, false).await
+    }
+
+    /// [`write_config`](Self::write_config), durable once it returns. Other SQLite
+    /// commits use `synchronous=NORMAL`, which a power loss can roll back; this one
+    /// syncs the WAL. PostgreSQL commits it with `synchronous_commit` on.
+    pub async fn write_config_durable(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+    ) -> Result<(), Error> {
+        self.config_write(set, remove, true).await
+    }
+
+    async fn config_write(
+        &self,
+        set: &[(&str, &str)],
+        remove: &[&str],
+        durable: bool,
+    ) -> Result<(), Error> {
+        let postgres = matches!(self.pool, Pool::Postgres(_));
         on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            // Never return a connection with a changed durability setting to the pool,
+            // including when this future is cancelled before COMMIT.
+            let mut conn = pool.acquire().await?;
+            if durable && !postgres {
+                conn.close_on_drop();
+                sqlx::query("PRAGMA synchronous = FULL").execute(&mut *conn).await?;
+            }
+            let mut tx = sqlx::Connection::begin(&mut *conn).await?;
+            if durable && postgres {
+                sqlx::query("SET LOCAL synchronous_commit = on").execute(&mut *tx).await?;
+            }
             for (key, value) in set {
                 sqlx::query(
                     "INSERT INTO config (key, value) VALUES ($1, $2) \

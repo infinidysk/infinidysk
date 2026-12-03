@@ -1,6 +1,6 @@
 //! Open reads of item files, for the dashboard, and their optional traces.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, SeekFrom};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -397,6 +397,10 @@ struct Inner {
 }
 
 impl Sessions {
+    /// Finished reads [`take_ended`](Self::take_ended) holds at most; a full list may
+    /// have dropped older ones.
+    pub const ENDED_CAPACITY: usize = KEPT_ENDED;
+
     /// Bytes served since start by `delivery`.
     pub fn served(&self, delivery: Delivery) -> u64 {
         self.served[delivery as usize].load(Ordering::Relaxed)
@@ -405,6 +409,19 @@ impl Sessions {
     /// Reads finished since the last call, oldest first.
     pub fn take_ended(&self) -> Vec<Arc<Session>> {
         self.lock().ended.drain(..).collect()
+    }
+
+    /// Whether a read of one of `ids` is open, or finished and not yet taken by
+    /// [`take_ended`](Self::take_ended); also `true` while that list is full, since it may
+    /// have dropped one. Takes nothing.
+    pub fn has_unread_activity(&self, ids: &HashSet<ItemId>) -> bool {
+        let inner = self.lock();
+        inner.ended.len() >= KEPT_ENDED
+            || inner
+                .open
+                .iter()
+                .chain(&inner.ended)
+                .any(|s| ids.contains(&s.item))
     }
 
     pub fn set_tracing(&self, tracing: Option<Tracing>) {
@@ -797,6 +814,24 @@ mod tests {
             player: None,
         };
         sessions.start(ItemId::new(), "/f".into(), 8, origin)
+    }
+
+    #[test]
+    fn unread_snapshot_sees_a_close_until_drain() {
+        let sessions = Arc::new(Sessions::default());
+        let guard = traced_session(&sessions);
+        let member = guard.session.item;
+        let ids = HashSet::from([member]);
+        let other = HashSet::from([ItemId::new()]);
+        assert!(sessions.has_unread_activity(&ids), "open");
+        assert!(!sessions.has_unread_activity(&other));
+        drop(guard);
+        assert!(sessions.has_unread_activity(&ids), "closed, not taken yet");
+        assert!(!sessions.has_unread_activity(&other));
+        let ended = sessions.take_ended();
+        assert_eq!(ended.len(), 1);
+        assert_eq!(ended[0].item, member);
+        assert!(!sessions.has_unread_activity(&ids), "taken");
     }
 
     #[test]

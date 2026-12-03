@@ -388,6 +388,9 @@ pub async fn serve(
         crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
         return Ok(Exit::Restart);
     }
+    // `finish` records the switch; startup below also starts read recording over, in
+    // case recording it failed.
+    let replaced = pending.replaced();
     crate::backup::boot::finish(&db, boot, pending).await?;
     let booted = crate::database::serve_cutover(
         listener,
@@ -655,7 +658,19 @@ pub async fn serve(
             capacity: admin::TRACE_CAPACITY,
         }));
     }
+    let unread = crate::metrics::unread::Unread::load(&db, replaced)
+        .await
+        .context("loading read recording")?;
     let fuse = fuse_enabled(settings.mount.fuse);
+    // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
+    // below. A start that stops earlier read nothing, so its recording marker must not
+    // cost the next start its floor.
+    if fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
     let (mount_tx, mount_rx) = watch::channel(Err(if fuse {
         crate::healthcheck::MOUNTING.to_owned()
     } else {
@@ -690,6 +705,11 @@ pub async fn serve(
         fuse.then(|| settings.mount.dir.clone().into()),
         worker.abort_handle(),
     ));
+    let unread_saver = crate::metrics::unread::UnreadSaver::start(
+        db.clone(),
+        Arc::clone(&unread),
+        Arc::clone(vfs.sessions()),
+    );
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
@@ -701,6 +721,7 @@ pub async fn serve(
             maintenance: Arc::clone(&maintenance_live),
             mount: mount_rx.clone(),
         },
+        Arc::clone(&unread),
     ));
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
@@ -910,12 +931,24 @@ pub async fn serve(
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
 
+    if !fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
+    drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT);
     let server = axum::serve(listener, crate::listener::WithPeer(app))
         .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    // Whether every connection ended; one left open may still serve a read.
+    let mut drained = false;
     let served = tokio::select! {
-        served = server.into_future() => served.context("serving HTTP"),
+        served = server.into_future() => {
+            drained = served.is_ok();
+            served.context("serving HTTP")
+        }
         () = async {
             cancel.cancelled().await;
             tokio::time::sleep(DRAIN).await;
@@ -954,6 +987,8 @@ pub async fn serve(
     if let Some(mount) = mount {
         let _ = mount.await;
     }
+    // Nothing reads files anymore: save the last read times before the database closes.
+    unread_saver.finish(DRAIN, drained).await;
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");

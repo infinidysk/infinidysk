@@ -8,7 +8,7 @@ mod reconcile;
 mod webhook;
 
 use std::collections::hash_map::Entry;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -137,6 +137,9 @@ struct Known {
     arr: Arr,
     sab_key: String,
     checked_at_ms: Option<i64>,
+    /// A check fetched or is fetching newer clients that are not recorded yet, so
+    /// `clients` may be outdated for remove unread downloads.
+    checking: bool,
     version: Option<String>,
     error: Option<String>,
     /// Enabled SAB clients, without their keys.
@@ -300,6 +303,7 @@ impl Discovery {
                             arr: arr.clone(),
                             sab_key: sab_key.clone(),
                             checked_at_ms: None,
+                            checking: false,
                             version: None,
                             error: None,
                             clients: Vec::new(),
@@ -318,6 +322,10 @@ impl Discovery {
         self.publish();
         let mut ok = true;
         for arr in arrs {
+            // Cleanup waits from here: the Arr may route new categories before `record`.
+            if let Some(k) = self.lock().get_mut(&arr.id) {
+                k.checking = true;
+            }
             let found = self.check(arr, &sab_key).await;
             let hook = match &found {
                 Ok((_, clients)) => Some(self.register(arr, clients, &sab_key).await),
@@ -368,6 +376,7 @@ impl Discovery {
         };
         if let Some(k) = self.lock().get_mut(&arr.id) {
             k.checked_at_ms = Some(now_ms());
+            k.checking = false;
             k.error = error;
             if let Some((version, clients)) = update {
                 k.version = version;
@@ -650,6 +659,69 @@ impl Discovery {
     fn lock(&self) -> std::sync::MutexGuard<'_, HashMap<Uuid, Known>> {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    /// The categories that download clients of `enabled` Arrs use when they are, or may
+    /// be, this installation (verified or unverified), for remove unread downloads; an
+    /// empty one for a route that sends none.
+    /// `None` until each of `enabled` was checked without error with these settings and
+    /// SAB key `key`, and while a check of one of them is not recorded yet. Makes no calls.
+    pub(crate) fn unread_categories(&self, enabled: &[Arr], key: &str) -> Option<HashSet<String>> {
+        unread_categories(&self.lock(), enabled, key)
+    }
+}
+
+fn unread_categories(
+    known: &HashMap<Uuid, Known>,
+    enabled: &[Arr],
+    key: &str,
+) -> Option<HashSet<String>> {
+    let mut categories = HashSet::new();
+    for arr in enabled {
+        let k = known.get(&arr.id)?;
+        // `discovered` stays set across a change, so readiness is per instance.
+        if k.arr != *arr
+            || k.sab_key != key
+            || k.checked_at_ms.is_none()
+            || k.checking
+            || k.error.is_some()
+        {
+            return None;
+        }
+        for (client, _) in k.clients.iter().filter(|(_, b)| *b != ArrBinding::Other) {
+            categories.extend(client.categories.iter().map(|(c, _)| c.clone()));
+            if client.uncategorized {
+                categories.insert(String::new());
+            }
+        }
+    }
+    Some(categories)
+}
+
+/// The lowercased category folder names `categories` may use under `/content`: the
+/// category as it is (1.x kept it) and as this version names the folder, plus
+/// `uncategorized` for an empty one (the import from 1.x uses it). `*` and an empty
+/// category also protect `manual`, where SAB puts NZBs sent with either.
+pub(crate) fn protected_folders<'a>(
+    categories: impl IntoIterator<Item = &'a String>,
+    manual: &str,
+) -> HashSet<String> {
+    let mut folders = HashSet::new();
+    let mut protect = |category: &str| {
+        folders.insert(category.to_lowercase());
+        let folder =
+            infinidysk_queue::names::sanitize(category).unwrap_or_else(|| "default".to_owned());
+        folders.insert(folder.to_lowercase());
+        if category.trim().is_empty() {
+            folders.insert("uncategorized".to_owned());
+        }
+    };
+    for category in categories {
+        protect(category);
+        if category == "*" || category.trim().is_empty() {
+            protect(manual);
+        }
+    }
+    folders
 }
 
 /// Lowercased categories of verified clients, with the media their Arrs import there.
@@ -704,4 +776,206 @@ async fn item_at(db: &Db, path: &str) -> Result<Option<Item>, infinidysk_db::Err
         (Some(item), None) => Some(item),
         _ => None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn arr(profile: Profile) -> Arr {
+        Arr {
+            id: Uuid::new_v4(),
+            name: "arr".to_owned(),
+            profile,
+            url: "http://arr".to_owned(),
+            api_key: "arrkey".to_owned(),
+        }
+    }
+
+    fn known(arr: &Arr, key: &str, clients: &[(&str, ArrBinding)]) -> Known {
+        Known {
+            arr: arr.clone(),
+            sab_key: key.to_owned(),
+            checked_at_ms: Some(1),
+            checking: false,
+            version: None,
+            error: None,
+            clients: clients
+                .iter()
+                .enumerate()
+                .map(|(i, (category, binding))| {
+                    let client = SabClient {
+                        id: i64::try_from(i).unwrap_or_default(),
+                        name: "sab".to_owned(),
+                        enabled: true,
+                        categories: vec![((*category).to_owned(), &[][..])],
+                        uncategorized: false,
+                        host: "h".to_owned(),
+                        port: 1,
+                        use_ssl: false,
+                        url_base: String::new(),
+                        api_key: None,
+                    };
+                    (client, *binding)
+                })
+                .collect(),
+            webhook_url: None,
+            webhook_error: None,
+            delivery_at_ms: None,
+            delivery_error: None,
+            queue_issues: Vec::new(),
+            queue_partial: false,
+            warnings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unread_ownership_is_scoped() {
+        let mut map = HashMap::new();
+        assert_eq!(
+            unread_categories(&map, &[], "k"),
+            Some(HashSet::new()),
+            "no enabled Arr: ready and empty, even before any discovery"
+        );
+
+        let sonarr = arr(Profile::Sonarr);
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
+            None
+        );
+        let mut fresh = known(&sonarr, "k", &[("TV", ArrBinding::Verified)]);
+        fresh.checked_at_ms = None;
+        map.insert(sonarr.id, fresh);
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
+            None,
+            "not checked since it changed"
+        );
+        map.insert(
+            sonarr.id,
+            known(
+                &sonarr,
+                "k",
+                &[
+                    ("TV", ArrBinding::Verified),
+                    ("elsewhere", ArrBinding::Other),
+                ],
+            ),
+        );
+        let found = unread_categories(&map, std::slice::from_ref(&sonarr), "k").unwrap();
+        assert_eq!(
+            found,
+            HashSet::from(["TV".to_owned()]),
+            "other installs do not count"
+        );
+        if let Some(k) = map.get_mut(&sonarr.id) {
+            k.checking = true;
+        }
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
+            None,
+            "a check that is not recorded yet may have found new categories"
+        );
+        if let Some(k) = map.get_mut(&sonarr.id) {
+            k.checking = false;
+        }
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "new"),
+            None,
+            "a new SAB key needs a new check"
+        );
+        let changed = Arr {
+            url: "http://moved".to_owned(),
+            ..sonarr.clone()
+        };
+        assert_eq!(unread_categories(&map, &[changed], "k"), None);
+        map.get_mut(&sonarr.id).unwrap().error = Some("down".to_owned());
+        assert_eq!(
+            unread_categories(&map, std::slice::from_ref(&sonarr), "k"),
+            None
+        );
+        map.get_mut(&sonarr.id).unwrap().error = None;
+
+        // An unverified client protects its own category, not unrelated ones.
+        let sportarr = arr(Profile::Sportarr);
+        map.insert(
+            sportarr.id,
+            known(&sportarr, "k", &[("sports", ArrBinding::Unverified)]),
+        );
+        let both = [sonarr, sportarr];
+        let found = unread_categories(&map, &both, "k").unwrap();
+        let folders = protected_folders(&found, "manual");
+        assert!(folders.contains("sports") && folders.contains("tv"));
+        assert!(!folders.contains("old-stuff"));
+        assert!(
+            !folders.contains("manual"),
+            "the manual category is not used"
+        );
+
+        // A category the publisher renames protects the folder it lands in, and the
+        // literal one 1.x may have kept; an empty one protects 1.x's folder for it.
+        let odd = ["a:b".to_owned(), "a?b".to_owned(), String::new()];
+        let folders = protected_folders(&odd, "Manual Grabs");
+        for folder in [
+            "a_b",
+            "a:b",
+            "a?b",
+            "default",
+            "uncategorized",
+            "manual grabs",
+        ] {
+            assert!(folders.contains(folder), "{folder}");
+        }
+
+        // `*` sends downloads to the manual category, so it protects that folder.
+        let folders = protected_folders(&["*".to_owned()], "Manual Grabs");
+        assert!(folders.contains("manual grabs"));
+    }
+
+    /// Each route of a client, read from its raw fields, protects the folder SAB files
+    /// it under; a blank one the manual category folder.
+    #[test]
+    fn blank_routes_protect_the_manual_folder() {
+        let protected = |profile: Profile, fields: serde_json::Value| {
+            let raw = serde_json::json!({
+                "id": 1, "name": "sab", "implementation": "Sabnzbd", "enable": true,
+                "fields": fields,
+            });
+            let client = infinidysk_arr::sab_client(&raw, profile).unwrap();
+            let arr = arr(profile);
+            let mut k = known(&arr, "k", &[]);
+            k.clients = vec![(client, ArrBinding::Verified)];
+            let map = HashMap::from([(arr.id, k)]);
+            protected_folders(&unread_categories(&map, &[arr], "k").unwrap(), "manual")
+        };
+        let chaptarr = |audio: &str, ebook: &str, music: &str| {
+            protected(
+                Profile::Chaptarr,
+                serde_json::json!([
+                    { "name": "audiobookCategory", "value": audio },
+                    { "name": "ebookCategory", "value": ebook },
+                    { "name": "musicCategory", "value": music },
+                ]),
+            )
+        };
+
+        let sonarr = protected(
+            Profile::Sonarr,
+            serde_json::json!([{ "name": "tvCategory", "value": "" }]),
+        );
+        assert!(sonarr.contains("manual"), "blank Sonarr: {sonarr:?}");
+
+        let blank = chaptarr("audio", "", "");
+        assert!(
+            blank.contains("audio") && blank.contains("manual"),
+            "{blank:?}"
+        );
+
+        let shared = chaptarr("audio", "", "shared");
+        assert!(
+            shared.contains("audio") && shared.contains("shared"),
+            "{shared:?}"
+        );
+        assert!(!shared.contains("manual"), "every route sends a category");
+    }
 }

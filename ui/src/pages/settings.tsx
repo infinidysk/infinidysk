@@ -54,6 +54,7 @@ import {
   SettingsSection,
   SettingsPanel,
   Status,
+  TextList,
   Toggle,
   useDiscardGuard,
 } from "../ui";
@@ -1096,6 +1097,11 @@ export function Settings() {
                 <MaintenancePanel
                   value={draft.maintenance}
                   locked={locked}
+                  invalid={invalid}
+                  unreadScopeDirty={
+                    draft.maintenance.unread_days !== saved.maintenance.unread_days ||
+                    !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
+                  }
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1595,53 +1601,6 @@ export function Settings() {
         </div>
       )}
     </>
-  );
-}
-
-function TextList({
-  value,
-  locked,
-  onChange,
-  item,
-  placeholder,
-  empty,
-}: {
-  value: string[];
-  locked: boolean;
-  onChange: (value: string[]) => void;
-  item: string;
-  placeholder: string;
-  empty: string;
-}) {
-  return (
-    <div className="space-y-2">
-      {value.map((entry, i) => (
-        <div key={i} className="flex gap-2">
-          <Input
-            aria-label={`${item} ${i + 1}`}
-            className="font-mono"
-            placeholder={placeholder}
-            spellCheck={false}
-            autoCapitalize="off"
-            disabled={locked}
-            value={entry}
-            onChange={(e) => onChange(value.map((p, j) => (j === i ? e.target.value : p)))}
-          />
-          {!locked && (
-            <IconButton size="icon" label={`Remove ${item.toLowerCase()} ${i + 1}`} onClick={() => onChange(value.filter((_, j) => j !== i))}>
-              <Trash2 />
-            </IconButton>
-          )}
-        </div>
-      ))}
-      {value.length === 0 && <p className="text-muted-foreground">{empty}</p>}
-      {!locked && (
-        <Button type="button" variant="outline" size="sm" onClick={() => onChange([...value, ""])}>
-          <Plus />
-          Add {item.split(" ").pop()?.toLowerCase()}
-        </Button>
-      )}
-    </div>
   );
 }
 
