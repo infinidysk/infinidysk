@@ -652,7 +652,8 @@ impl Discovery {
     }
 
     /// The categories that download clients of `enabled` Arrs use when they are, or may
-    /// be, this installation (verified or unverified), for remove unread downloads.
+    /// be, this installation (verified or unverified), for remove unread downloads; an
+    /// empty one for a route that sends none.
     /// `None` until each of `enabled` was checked without error with these settings and
     /// SAB key `key`. Makes no calls.
     pub(crate) fn unread_categories(&self, enabled: &[Arr], key: &str) -> Option<HashSet<String>> {
@@ -674,6 +675,9 @@ fn unread_categories(
         }
         for (client, _) in k.clients.iter().filter(|(_, b)| *b != ArrBinding::Other) {
             categories.extend(client.categories.iter().map(|(c, _)| c.clone()));
+            if client.uncategorized {
+                categories.insert(String::new());
+            }
         }
     }
     Some(categories)
@@ -790,6 +794,7 @@ mod tests {
                         name: "sab".to_owned(),
                         enabled: true,
                         categories: vec![((*category).to_owned(), &[][..])],
+                        uncategorized: false,
                         host: "h".to_owned(),
                         port: 1,
                         use_ssl: false,
@@ -899,5 +904,52 @@ mod tests {
         // `*` sends downloads to the manual category, so it protects that folder.
         let folders = protected_folders(&["*".to_owned()], "Manual Grabs");
         assert!(folders.contains("manual grabs"));
+    }
+
+    /// Each route of a client, read from its raw fields, protects the folder SAB files
+    /// it under; a blank one the manual category folder.
+    #[test]
+    fn blank_routes_protect_the_manual_folder() {
+        let protected = |profile: Profile, fields: serde_json::Value| {
+            let raw = serde_json::json!({
+                "id": 1, "name": "sab", "implementation": "Sabnzbd", "enable": true,
+                "fields": fields,
+            });
+            let client = infinidysk_arr::sab_client(&raw, profile).unwrap();
+            let arr = arr(profile);
+            let mut k = known(&arr, "k", &[]);
+            k.clients = vec![(client, ArrBinding::Verified)];
+            let map = HashMap::from([(arr.id, k)]);
+            protected_folders(&unread_categories(&map, &[arr], "k").unwrap(), "manual")
+        };
+        let chaptarr = |audio: &str, ebook: &str, music: &str| {
+            protected(
+                Profile::Chaptarr,
+                serde_json::json!([
+                    { "name": "audiobookCategory", "value": audio },
+                    { "name": "ebookCategory", "value": ebook },
+                    { "name": "musicCategory", "value": music },
+                ]),
+            )
+        };
+
+        let sonarr = protected(
+            Profile::Sonarr,
+            serde_json::json!([{ "name": "tvCategory", "value": "" }]),
+        );
+        assert!(sonarr.contains("manual"), "blank Sonarr: {sonarr:?}");
+
+        let blank = chaptarr("audio", "", "");
+        assert!(
+            blank.contains("audio") && blank.contains("manual"),
+            "{blank:?}"
+        );
+
+        let shared = chaptarr("audio", "", "shared");
+        assert!(
+            shared.contains("audio") && shared.contains("shared"),
+            "{shared:?}"
+        );
+        assert!(!shared.contains("manual"), "every route sends a category");
     }
 }
