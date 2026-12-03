@@ -416,7 +416,9 @@ pub async fn serve(
         return Ok(Exit::Stopped);
     }
     crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
-    let unread = crate::metrics::unread::Unread::load(&db, replaced).await;
+    let unread = crate::metrics::unread::Unread::load(&db, replaced)
+        .await
+        .context("starting read recording")?;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;

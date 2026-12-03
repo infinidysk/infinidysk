@@ -232,59 +232,41 @@ pub(crate) struct Unread {
 impl Unread {
     /// Loads the floor from the active main database and marks recording as running. A
     /// missing or invalid floor, `reset_floor` after a restore, or a previous run that
-    /// did not save every read starts recording now. A database error keeps a fresh
-    /// floor in memory for the writer to save.
-    pub(crate) async fn load(db: &Db, reset_floor: bool) -> Arc<Self> {
+    /// did not save every read starts recording now.
+    ///
+    /// Fails when the marker cannot be saved: a read recorded without it could be lost
+    /// in a crash while the next start still trusted the old floor.
+    pub(crate) async fn load(
+        db: &Db,
+        reset_floor: bool,
+    ) -> Result<Arc<Self>, infinidysk_db::Error> {
         let now = now_ms();
-        let stored = db.config().await.map(|config| {
-            let unfinished = config.iter().any(|(k, _)| k == RECORDING_KEY);
-            let floor = config
-                .into_iter()
-                .find(|(k, _)| k == FLOOR_KEY)
-                .and_then(|(_, v)| v.parse::<i64>().ok())
-                .filter(|floor| *floor > 0 && !reset_floor && !unfinished);
-            (floor, unfinished)
-        });
-        let stored = match stored {
-            Ok((Some(floor), _)) => db
-                .write_config(&[(RECORDING_KEY, "1")], &[])
-                .await
-                .map(|()| floor),
-            Ok((None, unfinished)) => db
-                .write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
-                .await
-                .map(|()| {
-                    info!(
-                        reset = reset_floor,
-                        unfinished, "recording reads for remove unread downloads from now on"
-                    );
-                    now
-                }),
-            Err(error) => Err(error),
+        let config = db.config().await?;
+        let unfinished = config.iter().any(|(k, _)| k == RECORDING_KEY);
+        let stored = config
+            .into_iter()
+            .find(|(k, _)| k == FLOOR_KEY)
+            .and_then(|(_, v)| v.parse::<i64>().ok())
+            .filter(|floor| *floor > 0 && !reset_floor && !unfinished);
+        let floor = if let Some(floor) = stored {
+            db.write_config(&[(RECORDING_KEY, "1")], &[]).await?;
+            floor
+        } else {
+            db.write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
+                .await?;
+            info!(
+                reset = reset_floor,
+                unfinished, "recording reads for remove unread downloads from now on"
+            );
+            now
         };
-        let state = match stored {
-            Ok(floor) => State {
+        Ok(Arc::new(Self {
+            state: Mutex::new(State {
                 floor,
                 ..State::default()
-            },
-            Err(error) => {
-                warn!(
-                    reason = %error,
-                    "could not read or save when read recording started; remove unread \
-                     downloads waits until it is saved"
-                );
-                State {
-                    floor: now,
-                    floor_dirty: true,
-                    failing: true,
-                    ..State::default()
-                }
-            }
-        };
-        Arc::new(Self {
-            state: Mutex::new(state),
+            }),
             wake: Notify::new(),
-        })
+        }))
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -356,12 +338,8 @@ impl Unread {
         let result = {
             let _permit = db.write_permit().await;
             match job {
-                // Also marks recording as running, for a start whose first write failed.
                 Job::Floor(floor) => db
-                    .write_config(
-                        &[(FLOOR_KEY, &floor.to_string()), (RECORDING_KEY, "1")],
-                        &[],
-                    )
+                    .write_config(&[(FLOOR_KEY, &floor.to_string())], &[])
                     .await
                     .map(|()| None),
                 Job::Item(id, at) => db.note_external_read(id, at).await.map(Some),
@@ -639,13 +617,13 @@ mod tests {
                 .expect("write");
         };
         keep_floor().await;
-        let unread = Unread::load(&db, false).await;
+        let unread = Unread::load(&db, false).await.expect("load");
         assert_eq!(unread.lock().floor, floor, "a clean start keeps the floor");
         assert!(!unread.lock().floor_dirty);
-        let reset = Unread::load(&db, true).await;
+        let reset = Unread::load(&db, true).await.expect("load");
         assert!(reset.lock().floor > floor, "a restore starts over");
         keep_floor().await;
-        let unfinished = Unread::load(&db, false).await;
+        let unfinished = Unread::load(&db, false).await.expect("load");
         assert!(
             unfinished.lock().floor > floor,
             "a start after a run that did not save every read starts over"
@@ -665,13 +643,17 @@ mod tests {
             Some(T),
             "the read was saved before the database closed"
         );
-        let next = Unread::load(&db, false).await;
+        let next = Unread::load(&db, false).await.expect("load");
         assert_eq!(
             next.lock().floor,
             floor,
             "a start after a clean finish keeps the floor"
         );
         db.close().await;
+        assert!(
+            Unread::load(&db, false).await.is_err(),
+            "no recording starts without the marker saved"
+        );
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
