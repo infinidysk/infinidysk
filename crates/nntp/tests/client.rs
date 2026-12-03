@@ -957,6 +957,7 @@ async fn a_decoded_length_is_checked_only_against_a_layout() {
         &*fetch(Some(Expect::at_least(0, 8))).await.unwrap().data,
         data
     );
+    assert_eq!(&*fetch(Some(Expect::exact(0, 9))).await.unwrap().data, data);
     let Err(Error::Placement(placement)) = fetch(Some(Expect::exact(0, 8))).await else {
         panic!("9 decoded bytes are not the 8 the layout holds");
     };
