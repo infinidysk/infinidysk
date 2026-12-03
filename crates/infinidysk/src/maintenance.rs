@@ -986,7 +986,8 @@ impl Maintenance {
             return Ok(());
         }
         // A link made since the first walk keeps its download: a second walk, as remove
-        // unlinked does, only drops downloads.
+        // unlinked does, only drops downloads. One made after it is not seen; no walk can
+        // be atomic with the removals, so protection is as of the last walk.
         if pointers.is_some() {
             // The walk below uses `settings`; a save since would walk old folders.
             self.unread_unchanged(revision, &scope).await?;
