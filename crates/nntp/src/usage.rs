@@ -1,3 +1,4 @@
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Bytes read from one provider's sockets, and the cap past which requests skip it.
@@ -7,13 +8,30 @@ pub struct Usage {
     used: AtomicU64,
     /// 0 for no cap.
     cap: AtomicU64,
+    /// Also counts every byte added here; see [`within`](Self::within).
+    parent: Option<Arc<Self>>,
 }
 
 impl Usage {
-    pub(crate) fn add(&self, bytes: u64) {
-        self.used.fetch_add(bytes, Ordering::Relaxed);
+    /// Counts its own bytes and adds each to `parent` too; used up when `parent` is.
+    /// For a caller that needs the bytes of its own connections only, while they still
+    /// count against the provider's quota.
+    #[must_use]
+    pub fn within(parent: Arc<Self>) -> Self {
+        Self {
+            parent: Some(parent),
+            ..Self::default()
+        }
     }
 
+    pub(crate) fn add(&self, bytes: u64) {
+        self.used.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(parent) = &self.parent {
+            parent.add(bytes);
+        }
+    }
+
+    /// Bytes counted here; a parent's other bytes are not included.
     #[must_use]
     pub fn used(&self) -> u64 {
         self.used.load(Ordering::Relaxed)
@@ -36,5 +54,36 @@ impl Usage {
     #[must_use]
     pub fn exhausted(&self) -> bool {
         self.cap().is_some_and(|cap| self.used() >= cap)
+            || self
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.exhausted())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_usage_within_another_counts_into_both_and_stops_with_it() {
+        let quota = Arc::new(Usage::default());
+        quota.set_used(10_000);
+        let own = Usage::within(Arc::clone(&quota));
+        own.add(300);
+        assert_eq!(own.used(), 300);
+        assert_eq!(quota.used(), 10_300);
+
+        // Other traffic on the parent, and a reset of it, never reach the child.
+        quota.add(5_000);
+        quota.set_used(0);
+        own.add(200);
+        assert_eq!(own.used(), 500);
+        assert_eq!(quota.used(), 200);
+
+        assert!(!own.exhausted());
+        quota.set_cap(Some(200));
+        assert!(own.exhausted());
+        assert_eq!(own.cap(), None);
     }
 }
