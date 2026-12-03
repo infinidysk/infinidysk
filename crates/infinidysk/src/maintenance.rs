@@ -73,6 +73,8 @@ const UNREAD_UNSAVED: &str = "read times could not be saved, so recent playback 
                               the job runs once they are saved again";
 const UNREAD_SCOPE_CHANGED: &str = "settings were saved or the categories the Arrs use \
                                     changed during the run, so it stopped; run it again";
+const UNREAD_UNSCHEDULED: &str = "it was taken off the schedule as the window started it, so it \
+                                  removed nothing";
 const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its settings changed, or \
                              a check is still running, so the categories they use are unknown; \
                              run it again once the Arrs page shows them checked";
@@ -904,6 +906,16 @@ impl Maintenance {
             let store = self.parts.config.read().await;
             (store.settings().clone(), store.revision())
         };
+        // The window chose this job with an earlier read of the settings.
+        if run.trigger == RunTrigger::Window
+            && (settings.maintenance.window.minutes().is_none()
+                || !settings
+                    .maintenance
+                    .scheduled
+                    .contains(&MaintenanceJob::RemoveUnreadDownloads))
+        {
+            return Err(Stop::Reason(UNREAD_UNSCHEDULED.to_owned()));
+        }
         let days = settings.maintenance.unread_days;
         let at = run.due_by.map_or(report.at_ms, |by| by.min(report.at_ms));
         let cutoff = at.saturating_sub(i64::from(days) * DAY_MS);
@@ -1005,7 +1017,6 @@ impl Maintenance {
             report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
         }
 
-        live.step("Removing downloads", Some(report.unlinked));
         let removed = self
             .remove_unread(&found, (revision, &scope), cutoff, days, cancel, report)
             .await;
@@ -1066,16 +1077,22 @@ impl Maintenance {
     ) -> Result<(), Stop> {
         let (live, unread) = (&self.parts.live, &self.parts.metrics.unread);
         let sessions = self.parts.vfs.sessions();
+        // Settings saved or Arr categories found since the candidates were chosen. The
+        // first check comes before the step shows, so a run shown removing passed it.
+        self.unread_unchanged(revision, scope).await?;
+        live.step("Removing downloads", Some(report.unlinked));
         let mut files = std::mem::take(&mut report.files);
         let mut result = Ok(());
         for (n, ((root, members), file)) in (1..).zip(found.iter().zip(files.iter_mut())) {
-            if cancel.is_cancelled() {
-                result = Err(Stop::Cancelled);
+            if n > 1
+                && let Err(stop) = self.unread_unchanged(revision, scope).await
+            {
+                result = Err(stop);
                 break;
             }
-            // Settings saved or Arr categories found since the candidates were chosen.
-            if let Err(stop) = self.unread_unchanged(revision, scope).await {
-                result = Err(stop);
+            // After the check, which can wait for a settings save.
+            if cancel.is_cancelled() {
+                result = Err(Stop::Cancelled);
                 break;
             }
             let ids: HashSet<ItemId> = members.iter().map(|m| m.id).collect();
