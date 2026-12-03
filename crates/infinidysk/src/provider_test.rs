@@ -774,6 +774,9 @@ async fn sample(
             sample.articles + sample.failed
         ));
     }
+    // The final reading can hold bytes no progress update showed, such as the cut-off
+    // article's.
+    progress(sample);
     Ok(sample)
 }
 
@@ -975,7 +978,11 @@ mod tests {
         let (_arrived, _release) = server.hold_trailer(&b.message_id);
         let ids = [a.message_id.clone(), b.message_id.clone()];
         // Production traffic on the same provider while the test runs.
-        let production = |_: Sample| quota.set_used(quota.used() + 5_000_000);
+        let shown = Mutex::new(None);
+        let production = |update: Sample| {
+            quota.set_used(quota.used() + 5_000_000);
+            *shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(update);
+        };
         // Long enough for a loaded machine to read both articles' data.
         let window = Duration::from_secs(2);
         let sample = sample(
@@ -1000,6 +1007,15 @@ mod tests {
             + status_line(&b.message_id)
             + cut as u64;
         assert_eq!(sample.bytes, expected);
+        let shown = shown
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("progress was shown");
+        assert_eq!(
+            (shown.bytes, shown.mb_per_s.to_bits()),
+            (sample.bytes, sample.mb_per_s.to_bits()),
+            "the job shows the final sample"
+        );
         assert!(expected > 2 * 100_000, "yEnc framing counts");
         assert_eq!((sample.articles, sample.failed), (1, 0));
         assert!(
