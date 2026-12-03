@@ -1,0 +1,404 @@
+//! What the database keeps per Arr instance: the library files it owns, the
+//! refreshes it is owed and its stored webhook deliveries.
+
+use std::sync::atomic::Ordering;
+
+use infinidysk_core::{ItemId, JobId};
+use uuid::Uuid;
+
+use crate::{
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, ListingChange, Pool, RELEASE_NZB,
+    SUBTREE_BLOBS, delete_subtree, now_ms, on, release_nzb,
+};
+
+/// Which of an Arr instance's library files.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum OwnedFile {
+    Id(i64),
+    Path(String),
+    /// Every file under this folder.
+    Under(String),
+}
+
+/// An Arr library file that is one of our items.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArrOwner {
+    pub item: ItemId,
+    /// Absent where the Arr sends none.
+    pub file_id: Option<i64>,
+    pub path: String,
+}
+
+/// `$head <$2 matches the file> $tail`, as one static SQL string.
+macro_rules! by_file {
+    ($which:expr, $head:literal, $tail:literal) => {
+        match $which {
+            OwnedFile::Id(_) => concat!($head, "file_id = $2", $tail),
+            OwnedFile::Path(_) => concat!($head, "path = $2", $tail),
+            OwnedFile::Under(_) => concat!($head, "substr(path, 1, length($2)) = $2", $tail),
+        }
+    };
+}
+
+fn under(folder: &str) -> String {
+    format!("{}/", folder.trim_end_matches('/'))
+}
+
+impl Db {
+    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it, checked in the
+    /// same transaction. Returns whether it went.
+    pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
+        // An owner insert's foreign-key check share-locks the item row; SQLite has one writer.
+        // READ COMMITTED lets the check below see an owner committed while the lock waited.
+        const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
+        const LOCK: &str = "SELECT 1 FROM items WHERE id = $1 FOR UPDATE";
+        const UNOWNED: &str = "SELECT 1 FROM items WHERE id = $1 \
+                               AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE item_id = $1)";
+        let postgres = matches!(self.pool, Pool::Postgres(_));
+        let deleted = on!(self, pool => {
+            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
+                .bind(id.0)
+                .fetch_optional(pool)
+                .await?;
+            if unowned.is_none() {
+                return Ok(false);
+            }
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if postgres {
+                sqlx::query(ISOLATION).execute(&mut *tx).await?;
+                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+            }
+            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
+                .bind(id.0)
+                .fetch_optional(&mut *tx)
+                .await?;
+            if unowned.is_some() {
+                delete_subtree!(self, tx, id.0);
+                tx.commit().await?;
+            }
+            unowned.is_some()
+        });
+        if deleted {
+            self.listing_changed(|| ListingChange::Tree);
+            self.notify(Change::History);
+        }
+        Ok(deleted)
+    }
+
+    /// Lowercased categories with finished jobs their Arrs have not been told about, with
+    /// the generation to pass to [`Self::refreshed`].
+    pub async fn pending_refreshes(&self) -> Result<Vec<(String, i64)>, Error> {
+        let sql = "SELECT category, generation FROM arr_refresh ORDER BY category";
+        Ok(on!(self, pool => sqlx::query_as(sql).fetch_all(pool).await?))
+    }
+
+    /// [`Self::pending_refreshes`], read when every job they cover has sent its listing
+    /// changes to [`Self::subscribe_listings`].
+    pub async fn announced_refreshes(&self) -> Result<Vec<(String, i64)>, Error> {
+        let _settled = self.announcing.write().await;
+        self.pending_refreshes().await
+    }
+
+    /// Marks `category` told, unless a job finished in it since `generation` was read.
+    pub async fn refreshed(&self, category: &str, generation: i64) -> Result<(), Error> {
+        let sql = "DELETE FROM arr_refresh WHERE category = $1 AND generation = $2";
+        on!(self, pool => {
+            sqlx::query(sql).bind(category).bind(generation).execute(pool).await?;
+        });
+        Ok(())
+    }
+
+    /// Records that Arr `instance` imported `item` as its library file `file_id` at `path`.
+    pub async fn record_owner(
+        &self,
+        instance: Uuid,
+        item: ItemId,
+        file_id: Option<i64>,
+        path: &str,
+        job: Option<JobId>,
+    ) -> Result<(), Error> {
+        let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id) \
+                   VALUES ($1, $2, $3, $4, $5) ON CONFLICT (instance_id, item_id) DO UPDATE \
+                   SET file_id = excluded.file_id, path = excluded.path, job_id = excluded.job_id";
+        on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(item.0)
+                .bind(file_id)
+                .bind(path)
+                .bind(job.map(|j| j.0))
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
+    /// Forgets the files of Arr `instance` matching `which`; returns their items no Arr
+    /// owns anymore.
+    pub async fn forget_owners(
+        &self,
+        instance: Uuid,
+        which: &OwnedFile,
+    ) -> Result<Vec<ItemId>, Error> {
+        let sql = by_file!(
+            which,
+            "DELETE FROM arr_owners WHERE instance_id = $1 AND ",
+            " RETURNING item_id"
+        );
+        let unowned = on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            let query = sqlx::query_scalar(sql).bind(instance);
+            let items: Vec<Uuid> = match which {
+                OwnedFile::Id(id) => query.bind(*id),
+                OwnedFile::Path(p) => query.bind(p.as_str()),
+                OwnedFile::Under(p) => query.bind(under(p)),
+            }
+            .fetch_all(&mut *tx)
+            .await?;
+            let mut unowned = Vec::new();
+            for item in items {
+                let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
+                    .bind(item)
+                    .fetch_one(&mut *tx)
+                    .await?;
+                if left == 0 {
+                    unowned.push(ItemId(item));
+                }
+            }
+            tx.commit().await?;
+            unowned
+        });
+        Ok(unowned)
+    }
+
+    /// Moves the files of Arr `instance` matching `which` to `path`.
+    pub async fn rename_owner(
+        &self,
+        instance: Uuid,
+        which: &OwnedFile,
+        path: &str,
+    ) -> Result<(), Error> {
+        let sql = by_file!(
+            which,
+            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND ",
+            ""
+        );
+        on!(self, pool => {
+            let query = sqlx::query(sql).bind(instance);
+            match which {
+                OwnedFile::Id(id) => query.bind(*id),
+                OwnedFile::Path(p) => query.bind(p.as_str()),
+                OwnedFile::Under(p) => query.bind(under(p)),
+            }
+            .bind(path)
+            .execute(pool)
+            .await?;
+        });
+        Ok(())
+    }
+
+    /// The Arr instances that own `item`.
+    pub async fn owner_instances(&self, item: ItemId) -> Result<Vec<Uuid>, Error> {
+        let sql = "SELECT instance_id FROM arr_owners WHERE item_id = $1";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_all(pool).await?))
+    }
+
+    /// The download each Arr instance recorded for `item`, where it sent one.
+    pub async fn owner_jobs(&self, item: ItemId) -> Result<Vec<(Uuid, JobId)>, Error> {
+        let sql = "SELECT instance_id, job_id FROM arr_owners \
+                   WHERE item_id = $1 AND job_id IS NOT NULL";
+        let rows: Vec<(Uuid, Uuid)> =
+            on!(self, pool => sqlx::query_as(sql).bind(item.0).fetch_all(pool).await?);
+        Ok(rows.into_iter().map(|(i, j)| (i, JobId(j))).collect())
+    }
+
+    /// The id of Arr `instance`'s file that is `item`, where it sent one.
+    pub async fn owner_file(&self, instance: Uuid, item: ItemId) -> Result<Option<i64>, Error> {
+        let sql = "SELECT file_id FROM arr_owners WHERE instance_id = $1 AND item_id = $2";
+        let id: Option<Option<i64>> = on!(self, pool => sqlx::query_scalar(sql)
+            .bind(instance)
+            .bind(item.0)
+            .fetch_optional(pool)
+            .await?);
+        Ok(id.flatten())
+    }
+
+    /// Every file Arr `instance` owns.
+    pub async fn owners(&self, instance: Uuid) -> Result<Vec<ArrOwner>, Error> {
+        let sql = "SELECT item_id, file_id, path FROM arr_owners WHERE instance_id = $1";
+        let rows: Vec<(Uuid, Option<i64>, String)> =
+            on!(self, pool => sqlx::query_as(sql).bind(instance).fetch_all(pool).await?);
+        Ok(rows
+            .into_iter()
+            .map(|(item, file_id, path)| ArrOwner {
+                item: ItemId(item),
+                file_id,
+                path,
+            })
+            .collect())
+    }
+
+    /// Forgets exactly `owner` of Arr `instance`, unless it changed since it was read.
+    /// Returns its item when no Arr owns it anymore.
+    pub async fn forget_owner(
+        &self,
+        instance: Uuid,
+        owner: &ArrOwner,
+    ) -> Result<Option<ItemId>, Error> {
+        let sql = "DELETE FROM arr_owners WHERE instance_id = $1 AND item_id = $2 \
+                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
+        let unowned = on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            let gone = sqlx::query(sql)
+                .bind(instance)
+                .bind(owner.item.0)
+                .bind(owner.file_id)
+                .bind(&owner.path)
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+            let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
+                .bind(owner.item.0)
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            gone > 0 && left == 0
+        });
+        Ok(unowned.then_some(owner.item))
+    }
+
+    /// Gives `owner` of Arr `instance` library file id `file_id`, unless it changed since
+    /// it was read.
+    pub async fn refile_owner(
+        &self,
+        instance: Uuid,
+        owner: &ArrOwner,
+        file_id: i64,
+    ) -> Result<(), Error> {
+        let sql = "UPDATE arr_owners SET file_id = $5 WHERE instance_id = $1 AND item_id = $2 \
+                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
+        on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(owner.item.0)
+                .bind(owner.file_id)
+                .bind(&owner.path)
+                .bind(file_id)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
+    /// Every Arr file that is `item`, with its instance.
+    pub async fn item_owners(&self, item: ItemId) -> Result<Vec<(Uuid, ArrOwner)>, Error> {
+        let sql = "SELECT instance_id, file_id, path FROM arr_owners WHERE item_id = $1";
+        let rows: Vec<(Uuid, Option<i64>, String)> =
+            on!(self, pool => sqlx::query_as(sql).bind(item.0).fetch_all(pool).await?);
+        Ok(rows
+            .into_iter()
+            .map(|(instance, file_id, path)| {
+                (
+                    instance,
+                    ArrOwner {
+                        item,
+                        file_id,
+                        path,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    /// Moves Arr `instance`'s file that is `item` from `from` to `to`, waiting for a new
+    /// file id when `pending`. Does nothing when it is no longer at `from`.
+    pub async fn move_owner(
+        &self,
+        instance: Uuid,
+        item: ItemId,
+        from: &str,
+        to: &str,
+        pending: bool,
+    ) -> Result<(), Error> {
+        let sql = "UPDATE arr_owners SET path = $4, remap_pending = $5 \
+                   WHERE instance_id = $1 AND item_id = $2 AND path = $3";
+        on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(item.0)
+                .bind(from)
+                .bind(to)
+                .bind(pending)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
+    /// Gives Arr `instance`'s file that is `item` the id its rescan gave it.
+    pub async fn settle_owner(
+        &self,
+        instance: Uuid,
+        item: ItemId,
+        file_id: i64,
+    ) -> Result<(), Error> {
+        let sql = "UPDATE arr_owners SET file_id = $3, remap_pending = FALSE \
+                   WHERE instance_id = $1 AND item_id = $2";
+        on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(item.0)
+                .bind(file_id)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
+    /// How many Arr files wait for a new file id, of `instance` or of any.
+    pub async fn remap_pending(&self, instance: Option<Uuid>) -> Result<u64, Error> {
+        let sql = "SELECT COUNT(*) FROM arr_owners WHERE remap_pending \
+                   AND ($1 IS NULL OR instance_id = $1)";
+        let n: i64 =
+            on!(self, pool => sqlx::query_scalar(sql).bind(instance).fetch_one(pool).await?);
+        Ok(n.cast_unsigned())
+    }
+
+    /// Whether an Arr file that is `item` waits for a new file id.
+    pub async fn item_remap_pending(&self, item: ItemId) -> Result<bool, Error> {
+        let sql = "SELECT 1 FROM arr_owners WHERE item_id = $1 AND remap_pending LIMIT 1";
+        let found: Option<i32> =
+            on!(self, pool => sqlx::query_scalar(sql).bind(item.0).fetch_optional(pool).await?);
+        Ok(found.is_some())
+    }
+
+    /// Stores a webhook delivery from Arr `instance` until it is applied.
+    pub async fn push_arr_event(&self, instance: Uuid, body: &[u8]) -> Result<(), Error> {
+        let sql = "INSERT INTO arr_events (id, instance_id, body) VALUES ($1, $2, $3)";
+        on!(self, pool => {
+            sqlx::query(sql)
+                .bind(Uuid::now_v7())
+                .bind(instance)
+                .bind(body)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+
+    /// The oldest stored delivery as `(id, instance, body)`.
+    pub async fn next_arr_event(&self) -> Result<Option<(Uuid, Uuid, Vec<u8>)>, Error> {
+        let sql = "SELECT id, instance_id, body FROM arr_events ORDER BY id LIMIT 1";
+        Ok(on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?))
+    }
+
+    pub async fn drop_arr_event(&self, id: Uuid) -> Result<(), Error> {
+        on!(self, pool => {
+            sqlx::query("DELETE FROM arr_events WHERE id = $1")
+                .bind(id)
+                .execute(pool)
+                .await?;
+        });
+        Ok(())
+    }
+}
