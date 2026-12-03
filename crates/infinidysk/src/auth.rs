@@ -467,7 +467,7 @@ impl InitialAdmin {
         let known = [ADMIN_USERNAME, ADMIN_PASSWORD];
         let value = |name: &str| vars.iter().find(|(n, _)| n == name).map(|(_, v)| v.clone());
         for (name, _) in vars {
-            let stem = name.strip_suffix("_FILE").unwrap_or(name);
+            let stem = name.trim_suffix("_FILE");
             if name.starts_with("INFINIDYSK_ADMIN_") && !known.contains(&stem) {
                 return Err(input(name, "not an admin account variable"));
             }

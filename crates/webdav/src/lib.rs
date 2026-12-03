@@ -225,7 +225,7 @@ async fn view(
     let Some(path) = decode(uri.path()) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
-    let path = path.strip_prefix("/view").unwrap_or(&path);
+    let path = path.trim_prefix("/view");
     let allowed = {
         let access = dav.access();
         let now = SystemTime::now()
@@ -761,8 +761,7 @@ async fn delete(vfs: &Vfs, queue: &Queue, path: &str) -> Result<Response, infini
 fn content_type(name: &str) -> &'static str {
     let ext = name
         .rsplit_once('.')
-        .map(|(_, ext)| ext.to_ascii_lowercase())
-        .unwrap_or_default();
+        .map_or_default(|(_, ext)| ext.to_ascii_lowercase());
     match ext.as_str() {
         "mkv" => "video/x-matroska",
         "mp4" | "m4v" => "video/mp4",

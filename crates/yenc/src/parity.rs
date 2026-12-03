@@ -28,7 +28,7 @@ impl Rng {
     }
 
     fn bytes(&mut self, len: usize) -> Vec<u8> {
-        (0..len).map(|_| self.byte()).collect()
+        Vec::from_fn(len, |_| self.byte())
     }
 }
 

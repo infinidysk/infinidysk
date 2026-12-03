@@ -133,7 +133,7 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
             params.contains(r#"rel="next""#).then_some(target)
         })?;
     let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
-    let path = target.strip_prefix(REGISTRY).unwrap_or(target);
+    let path = target.trim_prefix(REGISTRY);
     path.starts_with('/').then(|| format!("{REGISTRY}{path}"))
 }
 

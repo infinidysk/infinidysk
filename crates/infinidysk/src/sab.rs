@@ -744,13 +744,9 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
         .map(|(h, dir)| {
             let (status, fail_message) = reported(&h, dir.as_ref());
             let storage = (status == "Completed").then_some(dir).flatten().map(|d| {
-                h.storage.clone().unwrap_or_else(|| {
-                    format!(
-                        "{}{}",
-                        ctx.links_dir,
-                        d.strip_prefix("/content").unwrap_or(&d)
-                    )
-                })
+                h.storage
+                    .clone()
+                    .unwrap_or_else(|| format!("{}{}", ctx.links_dir, d.trim_prefix("/content")))
             });
             json!({
                 "nzo_id": h.id.to_string(),
