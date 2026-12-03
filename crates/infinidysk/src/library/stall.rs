@@ -1141,6 +1141,59 @@ async fn key_retirement_waits_for_an_excluded_folder() {
     assert!(keys[0].rewritten_ms.is_some());
 }
 
+/// A key replaced while a run walks the library signs what that run writes, so the run
+/// starts the retirement of only the keys it read STRMs with when it started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_key_replaced_during_a_run_is_not_retired_by_it() {
+    let f = Fixture::new().await;
+    seed_old_strm(&f).await;
+    let hung = Hung::new(&f.tv);
+    f.library.start(Run::default()).await;
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let pass = tokio::spawn({
+        let library = Arc::clone(&f.library);
+        async move { library.convert(&cancel).await }
+    });
+    tokio::time::timeout(LIMIT, hung.entered())
+        .await
+        .expect("the conversion never walked the library folder");
+    // A confirmation replaces the key the run writes with.
+    let mut keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    keys.push(PreviousKey {
+        key: "written".to_owned(),
+        added_ms: 2,
+        uses: 0,
+        last_used_ms: None,
+        rewritten_ms: None,
+    });
+    f.library.store(KEYS_KEY, &keys).await;
+    drop(hung);
+    tokio::time::timeout(LIMIT, pass)
+        .await
+        .expect("the pass did not finish")
+        .unwrap();
+
+    assert!(
+        f.tv.join("a.mkv").is_symlink(),
+        "the run converted the STRM"
+    );
+    let keys: Vec<PreviousKey> = f.library.stored(KEYS_KEY).await.unwrap();
+    let rewritten = |key: &str| {
+        keys.iter()
+            .find(|k| k.key == key)
+            .and_then(|k| k.rewritten_ms)
+    };
+    assert!(
+        rewritten("old").is_some(),
+        "the run rewrote the library away from it"
+    );
+    assert_eq!(
+        rewritten("written"),
+        None,
+        "it was replaced after the run read its keys"
+    );
+}
+
 /// Replaced keys revoked while a finished run waits behind a write pause to start their
 /// grace period stay revoked: the run does not save the list it read before the wait.
 /// Revoking does not wait for the pause.

@@ -635,7 +635,7 @@ impl Library {
     }
 
     /// Starts the grace period of the replaced keys a run rewrote the library away from:
-    /// those of `seen`, the keys it read when it finished, that are still saved.
+    /// those of `seen`, the keys it read STRMs with when it started, that are still saved.
     async fn rewritten(&self, seen: &[PreviousKey]) {
         // The write permit first: revoking saves without one.
         let _writing = self.parts.db.write_permit().await;
@@ -1125,7 +1125,15 @@ impl Library {
                 "symlinks need the mount, which is not up".to_owned(),
             ));
         }
-        let known = self.known(settings).await;
+        // The replaced keys this pass reads STRMs with, and so the only ones it can rewrite
+        // the library away from. A key replaced after this read signs what the pass writes.
+        let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+        let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
+        let known = self.known_from(settings, keys.clone(), confirmed).await;
+        let keys: Vec<PreviousKey> = keys
+            .into_iter()
+            .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
+            .collect();
         let mut arr_files = ArrFiles::default();
         if run.is_some() {
             self.progress(|p| *p = Progress::default());
@@ -1253,11 +1261,10 @@ impl Library {
                 }
                 self.forget(RUN_KEY).await;
             }
-            let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             if let Some(reason) = unread_reason {
                 // A STRM that could not be read may still be signed with a replaced key,
                 // so their retirement waits for a run that reads every file.
-                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                if !keys.is_empty() {
                     warn!(
                         files = unread,
                         %reason,
@@ -1266,7 +1273,7 @@ impl Library {
                 }
             } else if let Some(reason) = kept.reason {
                 // So may a STRM that could not be converted: it still holds what it held.
-                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                if !keys.is_empty() {
                     warn!(
                         files = kept.files,
                         %reason,
@@ -1275,14 +1282,14 @@ impl Library {
                 }
             } else if !run.excluded.is_empty() {
                 // So may a STRM in a folder the run left out, until a run includes it.
-                if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+                if !keys.is_empty() {
                     warn!(
                         folders = run.excluded.len(),
                         reason = "library folders were left out of the conversion",
                         "replaced keys stay accepted until a conversion includes every folder"
                     );
                 }
-            } else if keys.iter().any(|k| k.rewritten_ms.is_none()) {
+            } else if !keys.is_empty() {
                 self.rewritten(&keys).await;
             }
             let p = self.lock().progress.clone();
