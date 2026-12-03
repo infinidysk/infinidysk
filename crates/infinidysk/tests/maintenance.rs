@@ -26,6 +26,7 @@ use tokio_util::sync::CancellationToken;
 
 const JOB: &str = "/api/v1/maintenance/remove-unlinked";
 const DEAD: &str = "/api/v1/maintenance/remove-dead-links";
+const UNREAD: &str = "/api/v1/maintenance/remove-unread-downloads";
 const HOUR_MS: i64 = 60 * 60 * 1000;
 
 /// Calls the fake Sonarr received that change something: (method and path, body).
@@ -136,23 +137,46 @@ async fn start(
 
 /// A finished download with `names` in its folder under `/content/tv`.
 async fn download(db: &Db, folder: &str, names: &[&str]) -> (JobId, Vec<Item>) {
-    let tv = db.item_by_path("/content/tv").await.unwrap().unwrap();
-    let mut dir = Item::child(&tv, folder, ItemKind::Directory).unwrap();
+    download_in(db, "tv", folder, names, 1).await
+}
+
+/// A finished download with `names` in its folder under category folder `/content/<cat>`,
+/// made if missing, finished at `at`.
+async fn download_in(
+    db: &Db,
+    cat: &str,
+    folder: &str,
+    names: &[&str],
+    at: i64,
+) -> (JobId, Vec<Item>) {
+    let path = format!("/content/{cat}");
+    let category = if let Some(found) = db.item_by_path(&path).await.unwrap() {
+        found
+    } else {
+        let content = db.item_by_path("/content").await.unwrap().unwrap();
+        let category = Item::child(&content, cat, ItemKind::Directory).unwrap();
+        db.insert(std::slice::from_ref(&category), &[])
+            .await
+            .unwrap();
+        category
+    };
+    let mut dir = Item::child(&category, folder, ItemKind::Directory).unwrap();
     // Older than any run, so the cleanup may consider them.
-    dir.created_at = 1;
+    dir.created_at = at;
     let mut items = vec![dir.clone()];
     for name in names {
         let mut file = Item::child(&dir, name, ItemKind::NzbFile).unwrap();
-        file.created_at = 1;
+        file.created_at = at;
+        file.size = Some(1_000);
         items.push(file);
     }
     let job = JobId::new();
     let history = HistoryEntry {
         id: job,
-        created_at: 1,
+        created_at: at,
         file_name: format!("{folder}.nzb"),
         job_name: folder.to_owned(),
-        category: "tv".to_owned(),
+        category: cat.to_owned(),
         status: JobStatus::Completed,
         total_bytes: 1,
         download_seconds: 1,
@@ -946,6 +970,132 @@ async fn dead_links_wait_for_review(root: &Path) {
             "a confirmed run removed a link whose name only looks the same"
         );
     }
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
+/// Remove unread downloads: a dry run lists whole downloads in the chosen category folder
+/// that nobody read for the window; confirming it removes only those it listed and still
+/// unread; a run removes at most 100, oldest first.
+#[tokio::test]
+async fn unread_preview_and_confirm() {
+    let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", ItemId::new()));
+    fs::create_dir_all(root.join("mnt")).unwrap();
+    let db_path = root.join("infinidysk.sqlite");
+    let url = format!("sqlite:{}", db_path.display());
+    // Reads were recorded long before any of these downloads, and the import from 1.x
+    // is done.
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(
+        &[
+            ("maintenance.unread_observed_since_ms", "1"),
+            ("upgrade.state", "\"done\""),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    db.close().await;
+    let (addr, server, cancel) = start(&root, &[]).await;
+
+    let (_, view) = admin(addr, "GET", "/api/v1/maintenance", "").await;
+    let job = view["jobs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|j| j["job"] == "remove-unread-downloads")
+        .unwrap()
+        .clone();
+    assert_eq!(job["scheduled"], false, "off by default: {job}");
+    assert_eq!(job["has_dry_run"], true);
+    assert!(
+        job["unavailable_reason"].is_null(),
+        "no library folders needed"
+    );
+
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["maintenance"]["unread_categories"] = json!(["Old"]);
+    settings["health"]["enabled"] = json!(false);
+    let (code, saved) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+
+    let db = Db::connect(&url).await.unwrap();
+    let exists = async |item: &Item| db.item(item.id).await.unwrap().is_some();
+    let (_, read) = download_in(&db, "old", "read", &["a.mkv", "b.mkv"], 1).await;
+    let (_, kept) = download_in(&db, "old", "kept", &["c.mkv"], 2).await;
+    let (pruned_job, pruned) = download_in(&db, "old", "pruned", &["d.mkv"], 3).await;
+    db.delete_history(&[pruned_job]).await.unwrap();
+    let (_, other) = download_in(&db, "other", "elsewhere", &["e.mkv"], 1).await;
+
+    let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": true })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["unlinked"], 3, "{report}");
+    assert_eq!(report["unlinked_bytes"], 4_000);
+    assert_eq!(report["removed"], 0);
+    let (_, page) = admin(addr, "GET", &format!("{UNREAD}/report"), "").await;
+    let listed: Vec<&str> = page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        listed,
+        [
+            "/content/old/read",
+            "/content/old/kept",
+            "/content/old/pruned"
+        ],
+        "whole downloads, oldest first, only in the chosen folder"
+    );
+    assert!(exists(&read[0]).await, "a dry run removes nothing");
+
+    // Played since the preview: confirming skips it, and a newer download is not listed.
+    db.note_external_read(read[1].id, infinidysk_db::now_ms())
+        .await
+        .unwrap();
+    let (_, newer) = download_in(&db, "old", "newer", &["f.mkv"], 4).await;
+    let confirm = json!({ "at_ms": report["at_ms"] });
+    let report = run(addr, &format!("{UNREAD}/report/confirm"), confirm).await;
+    assert_eq!(report["trigger"], "review", "{report}");
+    assert_eq!(report["removed"], 2, "{report}");
+    assert_eq!(report["removed_bytes"], 2_000);
+    assert!(!exists(&kept[0]).await);
+    assert!(
+        db.item_by_path("/content/old/kept")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(!exists(&pruned[0]).await, "pruned history still qualifies");
+    for item in read.iter().chain(&newer).chain(&other) {
+        assert!(exists(item).await, "{} was removed", item.path);
+    }
+    assert!(db.item_by_path("/content/old").await.unwrap().is_some());
+    db.delete_item(newer[0].id).await.unwrap();
+
+    // At most 100 a run, oldest first; the read download ahead of them takes no slot.
+    let mut packs = Vec::new();
+    for n in 0..101 {
+        let (_, items) = download_in(&db, "old", &format!("p{n:03}"), &["x.mkv"], 10 + n).await;
+        packs.push(items);
+    }
+    let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["outcome"], "finished", "{report}");
+    assert_eq!(report["removed"], 100, "{report}");
+    assert!(!exists(&packs[99][0]).await);
+    assert!(
+        exists(&packs[100][0]).await,
+        "the newest waits for the next run"
+    );
+    assert!(exists(&read[0]).await);
+    let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(!exists(&packs[100][0]).await);
 
     db.close().await;
     cancel.cancel();

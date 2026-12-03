@@ -3020,6 +3020,20 @@ export interface components {
              */
             scheduled: components["schemas"]["MaintenanceJob"][];
             /**
+             * @description Remove unread downloads: the category folders under `/content` it may remove from,
+             *     matched case-insensitively as literal folder names; empty means every folder no Arr
+             *     downloads into.
+             * @default []
+             */
+            unread_categories: string[];
+            /**
+             * Format: int32
+             * @description Remove unread downloads: a download goes once none of its files was read through
+             *     FUSE or `WebDAV` for this many days.
+             * @default 30
+             */
+            unread_days: number;
+            /**
              * @default {
              *       "end": "06:00",
              *       "start": "03:00"
@@ -3062,7 +3076,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-dead-links" | "compact-database";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -4571,6 +4585,8 @@ export interface components {
              *       "scheduled": [
              *         "remove-dead-links"
              *       ],
+             *       "unread_categories": [],
+             *       "unread_days": 30,
              *       "window": {
              *         "end": "06:00",
              *         "start": "03:00"

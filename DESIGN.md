@@ -525,7 +525,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
-| Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList`, `TagInput` (`pages/settings.tsx`) |
+| Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
 | Navigation | `Sidebar`, `InnerSideMenu` | `Nav` (`layout.tsx`), `CategoryNav` (`pages/settings.tsx`) |
 | Skip link | `SkipToContent` | The first child of the shell (`layout.tsx`) |
 | Browser title | Page titles | `useTitle`; `PageHeader` sets it from `title` or `tab` (`ui/src/ui.tsx`) |

@@ -439,6 +439,23 @@ fn roll_back(p: &Paths, steps: &mut Steps) {
 }
 
 /// The next boot of a rollback scenario: rolls back again when the crash left `swapped`.
+#[test]
+fn a_swapped_or_opened_database_restarts_read_recording() {
+    for (phase, replaced) in [
+        (Phase::Swapped, true),
+        // A start after the swap that stopped before recording it replays `opened`.
+        (Phase::Opened, true),
+        (Phase::RolledBack, false),
+    ] {
+        for action in [Action::Restore, Action::Undo] {
+            let pending = Pending::Open(intent(action, phase));
+            assert_eq!(pending.replaced(), replaced, "{action:?} {phase:?}");
+        }
+    }
+    assert!(!Pending::Open(intent(Action::Restore, Phase::Opened)).swapped());
+    assert!(!Pending::None.replaced());
+}
+
 fn roll_back_next_boot(p: &Paths) -> Intent {
     let mut pending = apply(p);
     if pending.swapped() {

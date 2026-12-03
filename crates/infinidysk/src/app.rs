@@ -388,6 +388,9 @@ pub async fn serve(
         crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
         return Ok(Exit::Restart);
     }
+    // `finish` records the switch; startup below also starts read recording over, in
+    // case recording it failed.
+    let replaced = pending.replaced();
     crate::backup::boot::finish(&db, boot, pending).await?;
     let booted = crate::database::serve_cutover(
         listener,
@@ -413,6 +416,7 @@ pub async fn serve(
         return Ok(Exit::Stopped);
     }
     crate::upgrade::fill_handoff_jobs_migrated(&db, &boot.config_dir).await;
+    let unread = crate::metrics::unread::Unread::load(&db, replaced).await;
     let mut store = ConfigStore::load_overrides(db.clone(), &overrides, default_cache_dir.clone())
         .await
         .context("loading settings")?;
@@ -690,6 +694,11 @@ pub async fn serve(
         fuse.then(|| settings.mount.dir.clone().into()),
         worker.abort_handle(),
     ));
+    let unread_saver = crate::metrics::unread::UnreadSaver::start(
+        db.clone(),
+        Arc::clone(&unread),
+        Arc::clone(vfs.sessions()),
+    );
     let metrics = Arc::new(Metrics::new(
         &boot.metrics_path,
         Sources {
@@ -701,6 +710,7 @@ pub async fn serve(
             maintenance: Arc::clone(&maintenance_live),
             mount: mount_rx.clone(),
         },
+        unread,
     ));
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
@@ -954,6 +964,8 @@ pub async fn serve(
     if let Some(mount) = mount {
         let _ = mount.await;
     }
+    // Nothing reads files anymore: save the last read times before the database closes.
+    unread_saver.finish(DRAIN).await;
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
