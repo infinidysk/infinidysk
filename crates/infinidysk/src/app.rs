@@ -1287,7 +1287,7 @@ fn cache_config(tuning: &Tuning) -> CacheConfig {
     }
 }
 
-fn access(settings: &Settings) -> Access {
+pub(crate) fn access(settings: &Settings) -> Access {
     let webdav = &settings.webdav;
     Access {
         auth: DavAuth::Basic {

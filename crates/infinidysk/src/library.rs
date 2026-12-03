@@ -3,12 +3,12 @@
 //! STRM key, the public URL, the mount directory), tells the Arrs, and retires C#'s
 //! earlier STRM key form and replaced keys once nothing uses them.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -35,6 +35,11 @@ use crate::config::{self, ConfigStore, ImportStrategy, Settings};
 use crate::confined::{Entry, Root};
 use crate::handoff::{self, MAX_STRM_BYTES, MAX_SUBTITLE_BYTES};
 use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm};
+use gate::{Gated, Gates, folder_of};
+
+mod gate;
+#[cfg(test)]
+mod stall;
 
 /// Config key: the [`Confirmed`] form.
 const FORM_KEY: &str = "library.form";
@@ -180,8 +185,6 @@ struct Known {
     /// Folders a walk does not enter: the mount and the completed STRM directory, which
     /// may sit inside a library folder.
     skip: Vec<PathBuf>,
-    /// A walk fails on a link or STRM file it cannot read instead of skipping it.
-    strict: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -257,6 +260,19 @@ struct Owned {
 enum Stop {
     Cancelled,
     Wait(String),
+    /// A folder did not answer; the others go on.
+    Stalled(String),
+}
+
+/// `result`, with a folder that did not answer noted in `waiting` instead.
+fn defer(result: Result<(), Stop>, waiting: &mut Option<String>) -> Result<(), Stop> {
+    match result {
+        Err(Stop::Stalled(reason)) => {
+            waiting.get_or_insert(reason);
+            Ok(())
+        }
+        other => other,
+    }
 }
 
 /// What the job loop does next.
@@ -508,6 +524,22 @@ pub struct Library {
     parts: Parts,
     job: Mutex<Job>,
     wake: Notify,
+    /// Every filesystem call goes through these.
+    gates: Gates,
+    /// Targets this process wrote for a conversion whose journal row is still open. Only
+    /// these are taken back: a target that was already there, or one an earlier process
+    /// may have written, could be the only pointer left.
+    // ponytail: kept in memory, so after a restart no target is taken back and a stray
+    // pointer can stay beside a replaced source; a journal column would carry it across.
+    wrote: Arc<Mutex<HashSet<PathBuf>>>,
+    /// Held while the saved run is written. `start` and `cancel` save under it and then
+    /// cancel the pass in flight, so a finishing pass that finds its pass not cancelled
+    /// under it clears only the run it ran.
+    saving: tokio::sync::Mutex<()>,
+    /// Held while the replaced keys are read, changed and saved, so one change does not
+    /// save over another: keys revoked meanwhile stay revoked. Taken after a write
+    /// permit, never before one, so revoking does not wait behind a write pause.
+    keys: tokio::sync::Mutex<()>,
 }
 
 impl Library {
@@ -520,6 +552,10 @@ impl Library {
             parts,
             job: Mutex::default(),
             wake: Notify::new(),
+            gates: Gates::new(gate::STALL),
+            wrote: Arc::default(),
+            saving: tokio::sync::Mutex::new(()),
+            keys: tokio::sync::Mutex::new(()),
         };
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
@@ -598,6 +634,38 @@ impl Library {
             .collect();
     }
 
+    /// Starts the grace period of the replaced keys a run rewrote the library away from:
+    /// those of `seen`, the keys it read STRMs with when it started, that are still saved.
+    async fn rewritten(&self, seen: &[PreviousKey]) {
+        // The write permit first: revoking saves without one.
+        let _writing = self.parts.db.write_permit().await;
+        let _saving = self.keys.lock().await;
+        // Read again: the permit may have waited behind a write pause. A key revoked or
+        // retired since stays gone, and one replaced since was not rewritten by this run.
+        let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+        let now = now_ms();
+        let mut changed = false;
+        for k in keys.iter_mut().filter(|k| k.rewritten_ms.is_none()) {
+            if seen
+                .iter()
+                .any(|s| s.key == k.key && s.added_ms == k.added_ms)
+            {
+                k.rewritten_ms = Some(now);
+                changed = true;
+            }
+        }
+        if changed {
+            self.store(KEYS_KEY, &keys).await;
+        }
+    }
+
+    /// Stops accepting every replaced key, now and after a restart.
+    async fn revoke_keys(&self) {
+        let _saving = self.keys.lock().await;
+        self.store(KEYS_KEY, &Vec::<PreviousKey>::new()).await;
+        self.publish_keys(&[]);
+    }
+
     fn legacy_accepted(&self) -> bool {
         self.parts
             .dav
@@ -624,10 +692,7 @@ impl Library {
         let confirmed: Confirmed = try_stored(&self.parts.db, FORM_KEY)
             .await?
             .unwrap_or_default();
-        Ok(Known {
-            strict: true,
-            ..self.known_from(settings, keys, confirmed).await
-        })
+        Ok(self.known_from(settings, keys, confirmed).await)
     }
 
     async fn known_from(
@@ -645,16 +710,12 @@ impl Library {
             .chain(std::iter::once(&settings.imports.strm_dir))
             .map(PathBuf::from)
             .collect();
-        let raw = skip.clone();
-        skip.extend(
-            tokio::task::spawn_blocking(move || {
-                raw.iter()
-                    .filter_map(|p| fs::canonicalize(p).ok())
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap_or_default(),
-        );
+        for raw in skip.clone() {
+            let path = raw.clone();
+            if let Ok(resolved) = self.gates.run(&raw, move |_| fs::canonicalize(path)).await {
+                skip.push(resolved);
+            }
+        }
         Known {
             mount_dirs,
             keys: std::iter::once(settings.imports.strm_key.0.clone())
@@ -663,12 +724,13 @@ impl Library {
                 .collect(),
             legacy: self.legacy_accepted(),
             skip,
-            strict: false,
         }
     }
 
-    /// Our pointers in the library folders, in path order; any unreadable folder fails.
-    /// With `strict`, so does any link or STRM file that cannot be read.
+    /// Our pointers in the library folders, in path order; any unreadable folder or file,
+    /// or a folder that stops answering, fails. A pointer left unread would pass for one
+    /// that is not there. With `strict`, so does a saved key or former mount folder that
+    /// cannot be read.
     pub(crate) async fn pointers(
         &self,
         settings: &Settings,
@@ -681,10 +743,19 @@ impl Library {
         };
         let mut all = Vec::new();
         for dir in &settings.imports.library_dirs {
-            let found = walk_root(&dir.path, &known)
+            let walked = walked(&self.gates, &dir.path, &known)
                 .await
-                .map_err(|e| format!("library folder {}: {e}", dir.path))?;
-            all.extend(found);
+                .map_err(|e| match e {
+                    Gated::Failed(e) => format!("library folder {}: {e}", dir.path),
+                    Gated::Stalled(reason) => reason,
+                })?;
+            if let Some(reason) = walked.reason {
+                return Err(format!(
+                    "library folder {}: {} files could not be read: {reason}",
+                    dir.path, walked.unread
+                ));
+            }
+            all.extend(walked.found);
         }
         Ok(all)
     }
@@ -712,8 +783,6 @@ impl Library {
                     .await;
                 Next::Again
             } else {
-                // A whole conversion run holds it, so compaction waits for or skips one.
-                let _writing = self.parts.db.write_permit().await;
                 self.convert(&cancel).await
             };
             if next == Next::Idle {
@@ -731,6 +800,14 @@ impl Library {
     fn interrupt(&self) {
         self.lock().cancel.cancel();
         self.wake.notify_one();
+    }
+
+    /// Runs one unit of database writes under a write permit, so a write pause waits for
+    /// that unit only. Filesystem and Arr calls stay outside: a hung mount or a slow
+    /// rescan would hold every new permit back behind the waiting pause.
+    async fn writing<F: Future>(&self, write: F) -> F::Output {
+        let _writing = self.parts.db.write_permit().await;
+        write.await
     }
 
     /// Why library pointers may be between two places now: a conversion runs or left
@@ -754,6 +831,7 @@ impl Library {
     /// Saves replaced-key use and retires keys and C#'s earlier form when due.
     async fn tick(&self) {
         let now = now_ms();
+        let saving = self.keys.lock().await;
         let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let mut changed = false;
         {
@@ -787,6 +865,7 @@ impl Library {
             self.store(KEYS_KEY, &keys).await;
             self.publish_keys(&keys);
         }
+        drop(saving);
         if let Some(view) = self.legacy_view().await
             && view.retires_ms.is_some_and(|at| at <= now)
         {
@@ -886,6 +965,7 @@ impl Library {
         let now = now_ms();
         let (old, new) = (&before.imports.strm_key.0, &after.imports.strm_key.0);
         if old != new && !old.is_empty() {
+            let _saving = self.keys.lock().await;
             let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
             keys.retain(|k| k.key != *new);
             keys.push(PreviousKey {
@@ -913,17 +993,21 @@ impl Library {
     }
 
     async fn start(&self, run: Run) {
+        let _saving = self.saving.lock().await;
         self.store(RUN_KEY, &run).await;
         {
             let mut job = self.lock();
             job.state = ConversionState::Running;
             job.reason = None;
             job.progress = Progress::default();
+            // With the state, so the pass in flight does not publish over it.
+            job.cancel.cancel();
         }
-        self.interrupt();
+        self.wake.notify_one();
     }
 
     async fn cancel(&self) -> bool {
+        let _saving = self.saving.lock().await;
         let Some(mut run) = self.stored::<Run>(RUN_KEY).await else {
             return false;
         };
@@ -933,8 +1017,10 @@ impl Library {
             let mut job = self.lock();
             job.state = ConversionState::Cancelled;
             job.reason = None;
+            // With the state, so the pass in flight does not publish over it.
+            job.cancel.cancel();
         }
-        self.interrupt();
+        self.wake.notify_one();
         true
     }
 
@@ -943,7 +1029,7 @@ impl Library {
     async fn convert(&self, cancel: &CancellationToken) -> Next {
         let run: Option<Run> = self.stored(RUN_KEY).await;
         let run = run.filter(|r| !r.cancelled);
-        let imported: Vec<String> = std::mem::take(
+        let mut imported: Vec<String> = std::mem::take(
             &mut *self
                 .parts
                 .discovery
@@ -970,18 +1056,21 @@ impl Library {
         {
             let mut job = self.lock();
             job.target = Some(settings.imports.strategy);
-            if run.is_some() {
+            // `start` and `cancel` set the state and cancel under this lock: a run they
+            // cancelled since it was read keeps their state.
+            if run.is_some() && !cancel.is_cancelled() {
                 job.state = ConversionState::Running;
                 job.reason = None;
             }
         }
         let result = self
-            .convert_once(&settings, run.as_ref(), &imported, cancel)
+            .convert_once(&settings, run.as_ref(), &mut imported, cancel)
             .await;
         let mut job = self.lock();
         match result {
             Ok(left) => {
-                if run.is_some() {
+                // A pass `start` or `cancel` cancelled leaves their state alone.
+                if run.is_some() && !cancel.is_cancelled() {
                     job.state = ConversionState::Idle;
                     job.reason = None;
                 }
@@ -989,16 +1078,19 @@ impl Library {
                 if left { Next::Later } else { Next::Again }
             }
             Err(Stop::Cancelled) => Next::Again,
-            Err(Stop::Wait(reason)) => {
-                if run.is_some() {
+            Err(Stop::Wait(reason) | Stop::Stalled(reason)) => {
+                if run.is_none() {
+                    warn!(%reason, "converting newly imported library files waits");
+                } else if !cancel.is_cancelled() {
+                    // `start` and `cancel` set the state and cancel under this lock: a
+                    // pass they cancelled leaves their state alone.
                     warn!(%reason, "the library conversion waits");
                     job.state = ConversionState::Waiting;
                     job.reason = Some(reason);
-                } else {
-                    warn!(%reason, "converting newly imported library files waits");
                 }
                 drop(job);
-                // Left for the next look; the walk would find them anyway.
+                // What a folder that waits did not finish is left for the next look; the
+                // walk would find it anyway.
                 self.parts
                     .discovery
                     .imported
@@ -1010,11 +1102,13 @@ impl Library {
         }
     }
 
+    /// One pass. Takes from `imported` the Arr-side paths it is done with: what is left
+    /// still needs converting, which is all of them when the pass stops before it looks.
     async fn convert_once(
         &self,
         settings: &Settings,
         run: Option<&Run>,
-        imported: &[String],
+        imported: &mut Vec<String>,
         cancel: &CancellationToken,
     ) -> Result<bool, Stop> {
         let target = Target::of(settings);
@@ -1024,17 +1118,34 @@ impl Library {
                 target.mount_dir
             )));
         }
-        if target.strategy == ImportStrategy::Symlinks && !mount_up(&target.mount_dir).await {
+        if target.strategy == ImportStrategy::Symlinks
+            && !matches!(mount_up(&self.gates, &target.mount_dir).await, Ok(true))
+        {
             return Err(Stop::Wait(
                 "symlinks need the mount, which is not up".to_owned(),
             ));
         }
-        let known = self.known(settings).await;
+        // The replaced keys this pass reads STRMs with, and so the only ones it can rewrite
+        // the library away from. A key replaced after this read signs what the pass writes.
+        let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
+        let confirmed: Confirmed = self.stored(FORM_KEY).await.unwrap_or_default();
+        let known = self.known_from(settings, keys.clone(), confirmed).await;
+        let keys: Vec<PreviousKey> = keys
+            .into_iter()
+            .filter(|k| k.key != settings.imports.strm_key.0 && k.rewritten_ms.is_none())
+            .collect();
         let mut arr_files = ArrFiles::default();
         if run.is_some() {
             self.progress(|p| *p = Progress::default());
         }
-        let left = self.finish_unfinished(settings, cancel).await?;
+        // A folder that does not answer waits; the others go on, and the run stays.
+        let mut waiting = None;
+        // Library files the run could not read, and why the first could not be.
+        let (mut unread, mut unread_reason) = (0, None);
+        let mut kept = Kept::default();
+        let left = self
+            .finish_unfinished(settings, &mut waiting, cancel)
+            .await?;
         if let Some(run) = run {
             let roots: Vec<_> = settings
                 .imports
@@ -1047,47 +1158,139 @@ impl Library {
                     "walking".clone_into(&mut p.phase);
                     p.folder = Some(dir.path.clone());
                 });
-                let found = walk_root(&dir.path, &known)
-                    .await
-                    .map_err(|e| Stop::Wait(format!("library folder {}: {e}", dir.path)))?;
+                let found = match walked(&self.gates, &dir.path, &known).await {
+                    Ok(walked) => {
+                        unread += walked.unread;
+                        unread_reason = unread_reason.or(walked.reason);
+                        walked.found
+                    }
+                    Err(Gated::Stalled(reason)) => {
+                        waiting.get_or_insert(reason);
+                        continue;
+                    }
+                    Err(Gated::Failed(e)) => {
+                        // The run waits, but what the other folders converted is rescanned.
+                        waiting.get_or_insert_with(|| format!("library folder {}: {e}", dir.path));
+                        continue;
+                    }
+                };
                 self.progress(|p| {
                     "converting".clone_into(&mut p.phase);
                     p.total += found.len() as u64;
                 });
-                self.convert_found(settings, &target, found, false, &mut arr_files, cancel)
-                    .await?;
-            }
-            if dir_exists(&settings.imports.strm_dir).await {
-                self.progress(|p| p.folder = Some(settings.imports.strm_dir.clone()));
-                let found = walk_root(&settings.imports.strm_dir, &known)
+                let converted = self
+                    .convert_found(settings, &target, found, false, &mut arr_files, cancel)
                     .await
-                    .map_err(|e| {
-                        Stop::Wait(format!("STRM directory {}: {e}", settings.imports.strm_dir))
-                    })?;
-                self.progress(|p| p.total += found.len() as u64);
-                self.convert_found(settings, &target, found, true, &mut arr_files, cancel)
-                    .await?;
+                    .map(|k| kept.add(k));
+                defer(converted, &mut waiting)?;
+            }
+            let strm_dir = &settings.imports.strm_dir;
+            let found = match dir_exists(&self.gates, strm_dir).await {
+                Ok(false) => Ok(Walked::default()),
+                Ok(true) => {
+                    self.progress(|p| p.folder = Some(strm_dir.clone()));
+                    walked(&self.gates, strm_dir, &known).await
+                }
+                Err(gated) => Err(gated),
+            };
+            match found {
+                Ok(walked) => {
+                    unread += walked.unread;
+                    unread_reason = unread_reason.or(walked.reason);
+                    let found = walked.found;
+                    self.progress(|p| p.total += found.len() as u64);
+                    let converted = self
+                        .convert_found(settings, &target, found, true, &mut arr_files, cancel)
+                        .await
+                        .map(|k| kept.add(k));
+                    defer(converted, &mut waiting)?;
+                }
+                Err(Gated::Stalled(reason)) => {
+                    waiting.get_or_insert(reason);
+                }
+                Err(Gated::Failed(e)) => {
+                    // The run waits, but what the library folders converted is rescanned.
+                    waiting.get_or_insert_with(|| format!("STRM directory {strm_dir}: {e}"));
+                }
             }
         }
-        let stragglers = self.stragglers(settings, imported, &known).await;
-        if !stragglers.is_empty() {
+        let stragglers = self
+            .stragglers(settings, imported, &known, &mut waiting)
+            .await;
+        let files: usize = stragglers.iter().map(|(_, found)| found.len()).sum();
+        if files > 0 {
             info!(
-                files = stragglers.len(),
+                files,
                 "converting files an Arr imported in the earlier form"
             );
-            self.convert_found(settings, &target, stragglers, false, &mut arr_files, cancel)
-                .await?;
         }
-        self.remap(settings, run.is_some(), cancel).await?;
-        if run.is_some() {
-            self.forget(RUN_KEY).await;
-            let mut keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
-            if keys.iter().any(|k| k.rewritten_ms.is_none()) {
-                let now = now_ms();
-                for k in &mut keys {
-                    k.rewritten_ms.get_or_insert(now);
+        // One folder at a time, as the walk does: a folder that stalls waits, the next goes on.
+        let mut stragglers = stragglers.into_iter();
+        while let Some((paths, found)) = stragglers.next() {
+            let converted = self
+                .convert_found(settings, &target, found, false, &mut arr_files, cancel)
+                .await
+                .map(|k| kept.add(k));
+            if converted.is_err() {
+                // The folder stopped partway, so its paths stay for the next look.
+                imported.extend(paths);
+            }
+            if let Err(stop) = defer(converted, &mut waiting) {
+                // So do those of the folders the pass did not get to.
+                imported.extend(stragglers.flat_map(|(paths, _)| paths));
+                return Err(stop);
+            }
+        }
+        // What did convert is rescanned while another folder waits; rows that an earlier
+        // rescan did not pick up are retried only once the run can finish.
+        self.remap(settings, run.is_some() && waiting.is_none(), cancel)
+            .await?;
+        if let Some(reason) = waiting {
+            return Err(Stop::Wait(reason));
+        }
+        if let Some(run) = run {
+            {
+                // The write permit first: `start` and `cancel` save without one, so they
+                // never wait behind a write pause.
+                let _writing = self.parts.db.write_permit().await;
+                let _saving = self.saving.lock().await;
+                // A run saved after this pass started cancelled it; that run stays for
+                // the next pass, which converts again.
+                if cancel.is_cancelled() {
+                    return Err(Stop::Cancelled);
                 }
-                self.store(KEYS_KEY, &keys).await;
+                self.forget(RUN_KEY).await;
+            }
+            if let Some(reason) = unread_reason {
+                // A STRM that could not be read may still be signed with a replaced key,
+                // so their retirement waits for a run that reads every file.
+                if !keys.is_empty() {
+                    warn!(
+                        files = unread,
+                        %reason,
+                        "could not read some library files, so replaced keys stay accepted"
+                    );
+                }
+            } else if let Some(reason) = kept.reason {
+                // So may a STRM that could not be converted: it still holds what it held.
+                if !keys.is_empty() {
+                    warn!(
+                        files = kept.files,
+                        %reason,
+                        "could not convert some library STRMs, so replaced keys stay accepted"
+                    );
+                }
+            } else if !run.excluded.is_empty() {
+                // So may a STRM in a folder the run left out, until a run includes it.
+                if !keys.is_empty() {
+                    warn!(
+                        folders = run.excluded.len(),
+                        reason = "library folders were left out of the conversion",
+                        "replaced keys stay accepted until a conversion includes every folder"
+                    );
+                }
+            } else if !keys.is_empty() {
+                self.rewritten(&keys).await;
             }
             let p = self.lock().progress.clone();
             info!(
@@ -1110,36 +1313,57 @@ impl Library {
         f(&mut self.lock().progress);
     }
 
-    /// Library pointers at the local paths of `imported` (Arr-side) not in the form.
+    /// Library pointers at the local paths of `imported` (Arr-side) not in the form, one
+    /// list per folder, with the Arr-side paths of that folder. A folder that does not
+    /// answer is noted in `waiting`, and only its paths are left in `imported`.
     async fn stragglers(
         &self,
         settings: &Settings,
-        imported: &[String],
+        imported: &mut Vec<String>,
         known: &Known,
-    ) -> Vec<Found> {
-        let paths: Vec<PathBuf> = imported
-            .iter()
-            .filter_map(|p| local(&settings.imports.library_dirs, p))
-            .collect();
-        if paths.is_empty() {
-            return Vec::new();
+        waiting: &mut Option<String>,
+    ) -> Vec<(Vec<String>, Vec<Found>)> {
+        let folders = folders(settings);
+        let mut by_folder: BTreeMap<PathBuf, (Vec<String>, Vec<PathBuf>)> = BTreeMap::new();
+        for arr_path in std::mem::take(imported) {
+            let Some(path) = local(&settings.imports.library_dirs, &arr_path) else {
+                continue;
+            };
+            let (arr_paths, paths) = by_folder.entry(folder_of(&folders, &path)).or_default();
+            arr_paths.push(arr_path);
+            paths.push(path);
         }
-        let known = known.clone();
-        tokio::task::spawn_blocking(move || {
-            paths
-                .iter()
-                .filter_map(|p| {
-                    let meta = fs::symlink_metadata(p).ok()?;
-                    classify(p, &meta, &known)
+        let mut found = Vec::new();
+        for (folder, (arr_paths, paths)) in by_folder {
+            let known = known.clone();
+            let classified = self
+                .gates
+                .run(&folder, move |progress| {
+                    Ok(paths
+                        .iter()
+                        .filter_map(|p| {
+                            progress.fetch_add(1, Ordering::Relaxed);
+                            let meta = fs::symlink_metadata(p).ok()?;
+                            classify(p, &meta, &known).ok()?
+                        })
+                        .collect::<Vec<_>>())
                 })
-                .collect()
-        })
-        .await
-        .unwrap_or_default()
+                .await;
+            match classified {
+                Ok(classified) if classified.is_empty() => {}
+                Ok(classified) => found.push((arr_paths, classified)),
+                Err(Gated::Stalled(reason)) => {
+                    waiting.get_or_insert(reason);
+                    imported.extend(arr_paths);
+                }
+                Err(Gated::Failed(_)) => {}
+            }
+        }
+        found
     }
 
     /// Applies the plan of each of `found`; `in_place` only rewrites (the completed STRM
-    /// directory, whose STRMs Arrs import later).
+    /// directory, whose STRMs Arrs import later). Returns the STRMs it could not convert.
     async fn convert_found(
         &self,
         settings: &Settings,
@@ -1148,8 +1372,9 @@ impl Library {
         in_place: bool,
         arr_files: &mut ArrFiles,
         cancel: &CancellationToken,
-    ) -> Result<(), Stop> {
-        let mut stems = Stems::default();
+    ) -> Result<Kept, Stop> {
+        let mut kept = Kept::default();
+        let mut stems = Stems::new(folders(settings));
         for f in found {
             if cancel.is_cancelled() {
                 return Err(Stop::Cancelled);
@@ -1173,10 +1398,11 @@ impl Library {
                     Pointer::Link(_) => Action::Keep,
                 },
                 Some(item) => {
-                    let action = planned(&f, item, target, &mut stems).await;
-                    self.hold(&settings.arr_instances, target, &f, action)
+                    let action = planned(&self.gates, &f, item, target, &mut stems)
                         .await
-                        .map_err(Stop::Wait)?
+                        .map_err(Stop::Stalled)?;
+                    self.hold(&settings.arr_instances, target, &f, action)
+                        .await?
                 }
                 None => Action::Dangling,
             };
@@ -1195,14 +1421,20 @@ impl Library {
             match outcome {
                 Ok(()) => {}
                 Err(Fault::Wait(reason)) => return Err(Stop::Wait(reason)),
+                Err(Fault::Stalled(reason)) => return Err(Stop::Stalled(reason)),
                 Err(Fault::File(reason)) => {
                     warn!(path = %f.path.display(), %reason, "could not convert a library file");
+                    if matches!(f.pointer, Pointer::Strm(_)) {
+                        kept.files += 1;
+                        kept.reason
+                            .get_or_insert_with(|| format!("{}: {reason}", f.path.display()));
+                    }
                     self.progress(|p| p.problem(&f.path, reason));
                 }
             }
             self.progress(|p| p.done += 1);
         }
-        Ok(())
+        Ok(kept)
     }
 
     /// Keeps a symlink Lidarr or Chaptarr owns, enabled or not: they import symlinks only.
@@ -1212,7 +1444,7 @@ impl Library {
         target: &Target,
         f: &Found,
         action: Action,
-    ) -> Result<Action, String> {
+    ) -> Result<Action, Stop> {
         if !matches!(action, Action::Move(_, Pointer::Strm(_))) {
             return Ok(action);
         }
@@ -1221,7 +1453,7 @@ impl Library {
             .db
             .item_owners(f.item)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| Stop::Wait(e.to_string()))?;
         let stays = owners.iter().any(|(instance, _)| {
             arrs.iter().any(|a| {
                 a.id == *instance
@@ -1231,11 +1463,13 @@ impl Library {
                     )
             })
         });
-        Ok(if stays {
-            kept_link(f, target, "its Arr keeps symlinks").await
+        if stays {
+            kept_link(&self.gates, f, target, "its Arr keeps symlinks")
+                .await
+                .map_err(Stop::Stalled)
         } else {
-            action
-        })
+            Ok(action)
+        }
     }
 
     async fn rewrite(&self, settings: &Settings, f: &Found, to: Pointer) -> Result<(), Fault> {
@@ -1245,15 +1479,18 @@ impl Library {
             self.parts.handoff.owner(),
             folders(settings),
         );
-        let rewritten = blocking(move || {
-            let root = Root::below(&folders, &path)?;
-            if holds(&root, &path, &from)? != Some(true) {
-                return Ok(false);
-            }
-            put(&root, &path, &to, owner)?;
-            Ok(true)
-        })
-        .await?;
+        let folder = folder_of(&folders, &path);
+        let rewritten = self
+            .gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &path)?;
+                if holds(&root, &path, &from)? != Some(true) {
+                    return Ok(false);
+                }
+                put(&root, &path, &to, owner)?;
+                Ok(true)
+            })
+            .await?;
         if rewritten {
             self.progress(|p| p.rewritten += 1);
         }
@@ -1285,15 +1522,18 @@ impl Library {
             self.parts.handoff.owner(),
             folders(settings),
         );
-        let copied = blocking(move || {
-            let root = Root::below(&folders, &path)?;
-            if holds(&root, &path, &from)? != Some(true) {
-                return Ok(false);
-            }
-            root.write(&path, &bytes, owner)?;
-            Ok(true)
-        })
-        .await?;
+        let folder = folder_of(&folders, &path);
+        let copied = self
+            .gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &path)?;
+                if holds(&root, &path, &from)? != Some(true) {
+                    return Ok(false);
+                }
+                root.write(&path, &bytes, owner)?;
+                Ok(true)
+            })
+            .await?;
         if copied {
             self.progress(|p| p.copied += 1);
         }
@@ -1373,7 +1613,7 @@ impl Library {
             owners: serde_json::to_string(&owned).unwrap_or_default(),
             reason: None,
         };
-        db.put_conversion(&c)
+        self.writing(db.put_conversion(&c))
             .await
             .map_err(|e| Fault::Wait(e.to_string()))?;
         if self.steps(c, owned, false, &folders(settings)).await? {
@@ -1383,10 +1623,12 @@ impl Library {
     }
 
     /// Finishes journal rows a restart or failure interrupted. Returns whether some are
-    /// left for a later look.
+    /// left for a later look; rows in a folder that does not answer stay, noted in
+    /// `waiting`.
     async fn finish_unfinished(
         &self,
         settings: &Settings,
+        waiting: &mut Option<String>,
         cancel: &CancellationToken,
     ) -> Result<bool, Stop> {
         let folders = folders(settings);
@@ -1406,6 +1648,10 @@ impl Library {
             match self.steps(c, owned, true, &folders).await {
                 Ok(_) => {}
                 Err(Fault::Wait(reason)) => return Err(Stop::Wait(reason)),
+                Err(Fault::Stalled(reason)) => {
+                    left = true;
+                    waiting.get_or_insert(reason);
+                }
                 Err(Fault::File(reason)) => {
                     left = true;
                     self.progress(|p| p.problem(&source, reason));
@@ -1417,8 +1663,9 @@ impl Library {
 
     /// Runs the journal steps of `c` from its state. Returns whether it converted; when
     /// the source changed meanwhile, what was done is undone. `resumed`: after a restart,
-    /// a missing source was removed by us. Source and target share a folder, which lies
-    /// in one of `folders`.
+    /// a source missing after the move was removed by us, and a target in the new form
+    /// may be the late write of an earlier attempt. Source and target share a folder, which
+    /// lies in one of `folders`.
     async fn steps(
         &self,
         mut c: Conversion,
@@ -1432,74 +1679,134 @@ impl Library {
         let to = Pointer::new(c.to_link, c.written.clone());
         let owner = self.parts.handoff.owner();
         if c.state == INTENT {
-            let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
-            let (item, folders) = (c.item, folders.to_vec());
-            let written = blocking(move || {
-                let root = Root::below(&folders, &s)?;
-                if holds(&root, &s, &from)? != Some(true) {
-                    return Ok(Err(None));
-                }
-                match fs::symlink_metadata(&t) {
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                    Err(e) => return Err(e),
-                    Ok(meta) => {
-                        let same = holds(&root, &t, &to)? == Some(true)
-                            || classify(&t, &meta, &Known::any()).is_some_and(|f| f.item == item);
-                        if !same {
-                            return Ok(Err(Some(format!(
-                                "{} already exists and is not ours",
-                                t.display()
-                            ))));
+            // The pointers and folders the write takes; `to` and `folders` stay for undoing.
+            let written = {
+                let (s, t, from, to) = (source.clone(), target.clone(), from.clone(), to.clone());
+                let (item, folders, wrote) = (c.item, folders.to_vec(), Arc::clone(&self.wrote));
+                let folder = folder_of(&folders, &s);
+                self.gates
+                    .run(&folder, move |_| {
+                        let root = Root::below(&folders, &s)?;
+                        match holds(&root, &s, &from)? {
+                            Some(true) => {}
+                            Some(false) => return Ok(Write::SourceChanged),
+                            None => return Ok(Write::SourceGone),
                         }
-                        return Ok(Ok(()));
+                        match fs::symlink_metadata(&t) {
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                            Err(e) => return Err(e),
+                            Ok(meta) => {
+                                let same = holds(&root, &t, &to)? == Some(true)
+                                    || classify(&t, &meta, &Known::any())
+                                        .is_ok_and(|f| f.is_some_and(|f| f.item == item));
+                                if !same {
+                                    return Ok(Write::Taken(format!(
+                                        "{} already exists and is not ours",
+                                        t.display()
+                                    )));
+                                }
+                                // An earlier write may have landed without its folder's
+                                // sync. The source goes only once the target is durable; a
+                                // failed sync keeps the row at its intent, and the source.
+                                #[cfg(test)]
+                                let synced = stall::sync_point(&t, || root.sync(&t));
+                                #[cfg(not(test))]
+                                let synced = root.sync(&t);
+                                synced?;
+                                return Ok(Write::Done);
+                            }
+                        }
+                        #[cfg(test)]
+                        let put = stall::fail_point(&t, || put(&root, &t, &to, owner));
+                        #[cfg(not(test))]
+                        let put = put(&root, &t, &to, owner);
+                        match put {
+                            Ok(()) => {}
+                            // The target is in place; only its folder's sync failed.
+                            Err(error) if crate::confined::landed(&error) => {
+                                wrote
+                                    .lock()
+                                    .unwrap_or_else(PoisonError::into_inner)
+                                    .insert(t);
+                                return Ok(Write::Published(error.to_string()));
+                            }
+                            // Nothing was put in place, so the target is not ours.
+                            Err(error) => return Err(error),
+                        }
+                        wrote
+                            .lock()
+                            .unwrap_or_else(PoisonError::into_inner)
+                            .insert(t);
+                        Ok(Write::Done)
+                    })
+                    .await
+            };
+            match written.map_err(Fault::from) {
+                Ok(Write::Done) => {}
+                // The target may be in place: the row stays at its intent, so the next run
+                // looks at what the target holds before it goes on.
+                Ok(Write::Published(reason)) => return Err(Fault::File(reason)),
+                Ok(conflict) => {
+                    // The source was replaced after an earlier attempt, whose write may
+                    // have landed after it gave up: that target is taken back too, when
+                    // this process wrote it. A source that is gone may have been moved to
+                    // the target by an Arr or a user while we were down, so its target
+                    // stays.
+                    if matches!(conflict, Write::SourceChanged) {
+                        self.take_back(&c, &to, folders).await?;
                     }
-                }
-                put(&root, &t, &to, owner)?;
-                Ok(Ok(()))
-            })
-            .await;
-            match written {
-                Ok(Ok(())) => {}
-                Ok(Err(conflict)) => {
-                    db.forget_conversion(&c.source)
+                    self.writing(db.forget_conversion(&c.source))
                         .await
                         .map_err(|e| Fault::Wait(e.to_string()))?;
-                    return conflict.map_or(Ok(false), |reason| Err(Fault::File(reason)));
+                    self.forget_wrote(&target);
+                    return match conflict {
+                        Write::Taken(reason) => Err(Fault::File(reason)),
+                        _ => Ok(false),
+                    };
                 }
+                // The write may still land: the row stays at its intent, and the next run
+                // looks at what the target holds before it goes on.
+                Err(Fault::Stalled(reason)) => return Err(Fault::Stalled(reason)),
+                // So may an earlier attempt's: the row stays until the source can be read,
+                // and its folder is reported as a problem on each run until then.
+                Err(error) if resumed => return Err(error),
                 Err(error) => {
-                    db.forget_conversion(&c.source)
+                    self.writing(db.forget_conversion(&c.source))
                         .await
                         .map_err(|e| Fault::Wait(e.to_string()))?;
                     return Err(error);
                 }
             }
             c.state = WRITTEN;
-            db.put_conversion(&c)
+            self.writing(db.put_conversion(&c))
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
         }
         if c.state == WRITTEN {
             for o in &owned {
-                db.move_owner(o.instance, c.item, &o.from, &o.to, o.media.is_some())
+                self.writing(db.move_owner(o.instance, c.item, &o.from, &o.to, o.media.is_some()))
                     .await
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             }
             c.state = MOVED;
-            db.put_conversion(&c)
+            self.writing(db.put_conversion(&c))
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
         }
         if c.state == MOVED {
             let (s, owned_folders) = (source.clone(), folders.to_vec());
-            let removed = blocking(move || {
-                let root = Root::below(&owned_folders, &s)?;
-                match holds(&root, &s, &from)? {
-                    Some(true) => root.remove(&s, usize::MAX).map(|()| true),
-                    None if resumed => Ok(true),
-                    _ => Ok(false),
-                }
-            })
-            .await;
+            let removed = self
+                .gates
+                .run(&folder_of(folders, &source), move |_| {
+                    let root = Root::below(&owned_folders, &s)?;
+                    match holds(&root, &s, &from)? {
+                        Some(true) => root.remove(&s, usize::MAX).map(|()| true),
+                        None if resumed => Ok(true),
+                        _ => Ok(false),
+                    }
+                })
+                .await
+                .map_err(Fault::from);
             match removed {
                 Ok(true) => {}
                 Ok(false) => {
@@ -1511,20 +1818,21 @@ impl Library {
             }
             if owned.iter().any(|o| o.media.is_some()) {
                 c.state = CONVERTED;
-                db.put_conversion(&c)
+                self.writing(db.put_conversion(&c))
                     .await
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             } else {
-                db.forget_conversion(&c.source)
+                self.writing(db.forget_conversion(&c.source))
                     .await
                     .map_err(|e| Fault::Wait(e.to_string()))?;
             }
+            self.forget_wrote(&target);
         }
         Ok(true)
     }
 
-    /// Removes the target if it still holds what we wrote and gives the owners their
-    /// source path back. When the target cannot be reached, the journal and owners stay
+    /// Removes the target if this process wrote it and it still holds what we wrote, and
+    /// gives the owners their source path back. When the target cannot be reached, the journal and owners stay
     /// for a later run.
     async fn undo(
         &self,
@@ -1533,24 +1841,55 @@ impl Library {
         to: &Pointer,
         folders: &[PathBuf],
     ) -> Result<(), Fault> {
-        let (t, to, folders) = (PathBuf::from(&c.target), to.clone(), folders.to_vec());
-        blocking(move || {
-            let root = Root::below(&folders, &t)?;
-            if holds(&root, &t, &to)? == Some(true) {
-                root.remove(&t, usize::MAX)?;
-            }
-            Ok(())
-        })
-        .await?;
+        self.take_back(c, to, folders).await?;
         let db = &self.parts.db;
         for o in owned {
-            db.move_owner(o.instance, c.item, &o.to, &o.from, false)
+            self.writing(db.move_owner(o.instance, c.item, &o.to, &o.from, false))
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
         }
-        db.forget_conversion(&c.source)
+        self.writing(db.forget_conversion(&c.source))
             .await
-            .map_err(|e| Fault::Wait(e.to_string()))
+            .map_err(|e| Fault::Wait(e.to_string()))?;
+        self.forget_wrote(Path::new(&c.target));
+        Ok(())
+    }
+
+    /// Removes the target of `c` if this process wrote it and it still holds `to`, the
+    /// pointer the conversion writes. Any other target stays: who wrote it is unknown, and
+    /// it may be the only pointer left.
+    async fn take_back(
+        &self,
+        c: &Conversion,
+        to: &Pointer,
+        folders: &[PathBuf],
+    ) -> Result<(), Fault> {
+        let t = PathBuf::from(&c.target);
+        if !self.wrote().contains(&t) {
+            return Ok(());
+        }
+        let (at, to, folders) = (t.clone(), to.clone(), folders.to_vec());
+        let folder = folder_of(&folders, &at);
+        self.gates
+            .run(&folder, move |_| {
+                let root = Root::below(&folders, &at)?;
+                if holds(&root, &at, &to)? == Some(true) {
+                    root.remove(&at, usize::MAX)?;
+                }
+                Ok(())
+            })
+            .await?;
+        self.forget_wrote(&t);
+        Ok(())
+    }
+
+    fn wrote(&self) -> std::sync::MutexGuard<'_, HashSet<PathBuf>> {
+        self.wrote.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The journal row of a target is done with; it is no longer one to take back.
+    fn forget_wrote(&self, target: &Path) {
+        self.wrote().remove(target);
     }
 
     /// Asks each Arr to rescan what was converted, then gives its re-imported files the
@@ -1608,7 +1947,7 @@ impl Library {
                 for i in medias.into_values().flatten() {
                     let (c, owned) = &mut rows[i];
                     for o in owned.iter_mut().filter(|o| o.instance == instance) {
-                        db.move_owner(instance, c.item, &o.to, &o.to, false)
+                        self.writing(db.move_owner(instance, c.item, &o.to, &o.to, false))
                             .await
                             .map_err(|e| Stop::Wait(e.to_string()))?;
                         o.settled = true;
@@ -1632,11 +1971,11 @@ impl Library {
         }
         for (c, owned) in &rows {
             let result = if owned.iter().all(|o| o.settled || o.media.is_none()) {
-                db.forget_conversion(&c.source).await
+                self.writing(db.forget_conversion(&c.source)).await
             } else {
                 let mut c = c.clone();
                 c.owners = serde_json::to_string(owned).unwrap_or_default();
-                db.put_conversion(&c).await
+                self.writing(db.put_conversion(&c)).await
             };
             result.map_err(|e| Stop::Wait(e.to_string()))?;
         }
@@ -1689,9 +2028,7 @@ impl Library {
                     ));
                     continue;
                 };
-                self.parts
-                    .db
-                    .settle_owner(arr.id, c.item, file.id)
+                self.writing(self.parts.db.settle_owner(arr.id, c.item, file.id))
                     .await
                     .map_err(|e| Stop::Wait(e.to_string()))?;
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
@@ -1724,8 +2061,9 @@ impl Library {
         let settings = self.settings().await;
         let mut next = settings.clone();
         req.apply(&mut next, key);
-        let result = self.preview_of(&settings, &next, req, cancel).await;
-        let saved = req.strategy.is_none()
+        let (result, complete) = self.preview_of(&settings, &next, req, cancel).await;
+        let saved = complete
+            && req.strategy.is_none()
             && req.public_url.is_none()
             && req.mount_dir.is_none()
             && !req.new_key;
@@ -1751,13 +2089,15 @@ impl Library {
         }
     }
 
+    /// The preview, and whether the completed STRM directory and every file the walks
+    /// met were read: an unread directory or file must not pass for an empty one.
     async fn preview_of(
         &self,
         settings: &Settings,
         next: &Settings,
         req: &PreviewRequest,
         cancel: &CancellationToken,
-    ) -> Preview {
+    ) -> (Preview, bool) {
         let target = Target::of(next);
         let known = self.known(settings).await;
         let arrs = crate::app::arr_instances(&settings.arr_instances);
@@ -1786,7 +2126,9 @@ impl Library {
             warnings: warnings(settings, next),
         };
         let mut per_arr: BTreeMap<Uuid, u64> = BTreeMap::new();
-        let mut stems = Stems::default();
+        let mut stems = Stems::new(folders(next));
+        // Files the walks could not read; the rest of their folders is still counted.
+        let (mut unread, mut unread_reason) = (0, None);
         for dir in &next.imports.library_dirs {
             if cancel.is_cancelled() {
                 break;
@@ -1811,6 +2153,7 @@ impl Library {
                     .collect(),
             };
             let probe = probe_folder(
+                &self.gates,
                 dir.path.clone(),
                 next.mount.dir.clone(),
                 next.imports.strm_dir.clone(),
@@ -1818,7 +2161,9 @@ impl Library {
             )
             .await;
             let found = match probe {
-                Ok(()) => walk_root(&dir.path, &known).await,
+                Ok(()) => walked(&self.gates, &dir.path, &known)
+                    .await
+                    .map_err(|e| e.to_string()),
                 Err(reason) => Err(reason),
             };
             match found {
@@ -1826,14 +2171,38 @@ impl Library {
                     check.ok = false;
                     check.reason = Some(reason);
                 }
-                Ok(found) => {
-                    for f in &found {
+                Ok(walked) => {
+                    unread += walked.unread;
+                    unread_reason = unread_reason.or(walked.reason);
+                    for f in &walked.found {
                         let action = match self.parts.db.item(f.item).await {
                             Ok(Some(item)) => {
-                                let action = planned(f, &item, &target, &mut stems).await;
-                                self.hold(&next.arr_instances, &target, f, action)
-                                    .await
-                                    .unwrap_or(Action::Skip("database unavailable"))
+                                match planned(&self.gates, f, &item, &target, &mut stems).await {
+                                    Ok(action) => {
+                                        match self
+                                            .hold(&next.arr_instances, &target, f, action)
+                                            .await
+                                        {
+                                            Ok(action) => action,
+                                            Err(Stop::Stalled(_)) => {
+                                                Action::Skip("the mount did not answer")
+                                            }
+                                            Err(_) => Action::Skip("database unavailable"),
+                                        }
+                                    }
+                                    // Names the folder that did not answer: the library
+                                    // folder or the mount.
+                                    Err(reason) => {
+                                        p.skipped_total += 1;
+                                        if p.skipped.len() < LISTED {
+                                            p.skipped.push(Problem {
+                                                path: f.path.display().to_string(),
+                                                reason,
+                                            });
+                                        }
+                                        continue;
+                                    }
+                                }
                             }
                             Ok(None) => Action::Dangling,
                             Err(_) => Action::Skip("database unavailable"),
@@ -1863,15 +2232,24 @@ impl Library {
                                         }
                                     }
                                 }
-                                if taken(&path, f.item).await {
+                                let conflict =
+                                    match taken(&self.gates, &stems.folders, &path, f.item).await {
+                                        Ok(false) => None,
+                                        Ok(true) => Some(format!(
+                                            "name conflict: {} exists",
+                                            path.display()
+                                        )),
+                                        Err(reason) => Some(format!(
+                                            "could not check whether {} exists: {reason}",
+                                            path.display()
+                                        )),
+                                    };
+                                if let Some(reason) = conflict {
                                     p.skipped_total += 1;
                                     if p.skipped.len() < LISTED {
                                         p.skipped.push(Problem {
                                             path: f.path.display().to_string(),
-                                            reason: format!(
-                                                "name conflict: {} exists",
-                                                path.display()
-                                            ),
+                                            reason,
                                         });
                                     }
                                 }
@@ -1884,18 +2262,43 @@ impl Library {
             p.rewrite += check.rewrite;
             p.folders.push(check);
         }
-        if dir_exists(&next.imports.strm_dir).await
-            && let Ok(found) = walk_root(&next.imports.strm_dir, &known).await
-        {
-            for f in &found {
-                if let (Pointer::Strm(text), Ok(Some(item))) =
-                    (&f.pointer, self.parts.db.item(f.item).await)
-                    && text.trim() != target.strm(item.id, &item.name).text()
-                {
-                    p.strm_dir_rewrite += 1;
+        let strm_dir = &next.imports.strm_dir;
+        let found = match dir_exists(&self.gates, strm_dir).await {
+            Ok(false) => Ok(Walked::default()),
+            Ok(true) => walked(&self.gates, strm_dir, &known).await,
+            Err(gated) => Err(gated),
+        };
+        let complete = match found {
+            Ok(walked) => {
+                unread += walked.unread;
+                unread_reason = unread_reason.or(walked.reason);
+                for f in &walked.found {
+                    if let (Pointer::Strm(text), Ok(Some(item))) =
+                        (&f.pointer, self.parts.db.item(f.item).await)
+                        && text.trim() != target.strm(item.id, &item.name).text()
+                    {
+                        p.strm_dir_rewrite += 1;
+                    }
                 }
+                true
             }
-        }
+            Err(reason) => {
+                p.warnings.push(format!(
+                    "The completed STRM directory {strm_dir} could not be read, so its STRM files are not counted: {reason}"
+                ));
+                false
+            }
+        };
+        // An unread file may still be in an earlier form, so the saved form is not confirmed.
+        let complete = match unread_reason {
+            Some(reason) => {
+                p.warnings.push(format!(
+                    "{unread} library files could not be read, so they are not counted: {reason}"
+                ));
+                false
+            }
+            None => complete,
+        };
         p.arrs = per_arr
             .into_iter()
             .map(|(id, files)| ArrCount {
@@ -1907,7 +2310,7 @@ impl Library {
                 files,
             })
             .collect();
-        p
+        (p, complete)
     }
 
     /// Rewrites STRMs in C#'s earlier key form in place, a few at a time while nothing
@@ -1921,35 +2324,63 @@ impl Library {
         if now < state.next_ms {
             return;
         }
+        // A pass that goes on from saved positions passes over files an earlier pass saw,
+        // and one may have changed since, so only a pass from the start can be clean.
+        let resumed = !state.positions.is_empty();
         let settings = self.settings().await;
         let known = self.known(&settings).await;
         let target = Target::of(&settings);
         let mut roots = Vec::new();
-        for root in settings
+        // A library folder that is gone, as on a volume that went offline, may still hold
+        // STRMs in the earlier form; only the completed STRM directory may be absent.
+        let mut absent = false;
+        let library_dirs = settings
             .imports
             .library_dirs
             .iter()
-            .map(|d| d.path.clone())
-            .chain(std::iter::once(settings.imports.strm_dir.clone()))
+            .map(|d| (d.path.clone(), true));
+        for (root, required) in
+            library_dirs.chain(std::iter::once((settings.imports.strm_dir.clone(), false)))
         {
-            if dir_exists(&root).await {
-                roots.push(root);
+            match dir_exists(&self.gates, &root).await {
+                Ok(true) => roots.push(root),
+                Ok(false) => absent |= required,
+                Err(_) => {
+                    // A folder that does not answer is not a clean one either.
+                    state.clean_ms = None;
+                    state.next_ms = now + HOUR_MS;
+                    self.writing(self.store(SWEEP_KEY, &state)).await;
+                    return;
+                }
             }
         }
+        let (mut unread, mut reason) = (0, None);
         for root in &roots {
-            let Ok(found) = walk_root(root, &known).await else {
+            let Ok(walked) = walked(&self.gates, root, &known).await else {
                 // An unreadable folder is not a clean one; the next pass tries again.
+                state.clean_ms = None;
                 state.next_ms = now + HOUR_MS;
-                self.store(SWEEP_KEY, &state).await;
+                self.writing(self.store(SWEEP_KEY, &state)).await;
                 return;
             };
+            // A folder with a file it could not read keeps no position, so a later pass
+            // walks all of it again instead of passing over that file once it reads.
+            let checked = walked.unread == 0;
+            if !checked {
+                state.positions.remove(root);
+            }
+            unread += walked.unread;
+            reason = reason.or(walked.reason);
             let after = state.positions.get(root).cloned().unwrap_or_default();
-            for f in found
+            for f in walked
+                .found
                 .into_iter()
                 .filter(|f| f.legacy && f.path.to_string_lossy().as_ref() > after.as_str())
             {
                 if cancel.is_cancelled() || (self.parts.busy)() {
-                    self.store(SWEEP_KEY, &state).await;
+                    // An earlier-form STRM is left, so the pass is not a clean one.
+                    state.clean_ms = None;
+                    self.writing(self.store(SWEEP_KEY, &state)).await;
                     return;
                 }
                 state.found += 1;
@@ -1959,73 +2390,122 @@ impl Library {
                 let rewritten = rekey(text, &target.key);
                 let owner = self.parts.handoff.owner();
                 let (path, from, folders) = (f.path.clone(), f.pointer.clone(), folders(&settings));
-                let done = blocking(move || {
-                    let root = Root::below(&folders, &path)?;
-                    if holds(&root, &path, &from)? != Some(true) {
-                        return Ok(false);
-                    }
-                    put(&root, &path, &Pointer::Strm(rewritten), owner)?;
-                    Ok(true)
-                })
-                .await;
+                let folder = folder_of(&folders, &path);
+                let done = self
+                    .gates
+                    .run(&folder, move |_| {
+                        let root = Root::below(&folders, &path)?;
+                        if holds(&root, &path, &from)? != Some(true) {
+                            return Ok(false);
+                        }
+                        put(&root, &path, &Pointer::Strm(rewritten), owner)?;
+                        Ok(true)
+                    })
+                    .await;
                 match done {
                     Ok(true) => state.rewritten += 1,
                     Ok(false) => {}
-                    Err(Fault::File(reason) | Fault::Wait(reason)) => {
+                    Err(Gated::Stalled(_)) => {
+                        // The gate warned once; the folder waits for a later pass.
+                        state.clean_ms = None;
+                        state.next_ms = now + HOUR_MS;
+                        self.writing(self.store(SWEEP_KEY, &state)).await;
+                        return;
+                    }
+                    Err(Gated::Failed(reason)) => {
                         warn!(path = %f.path.display(), %reason, "could not rewrite a STRM in C#'s earlier key form");
                     }
                 }
-                state
-                    .positions
-                    .insert(root.clone(), f.path.to_string_lossy().into_owned());
+                if checked {
+                    state
+                        .positions
+                        .insert(root.clone(), f.path.to_string_lossy().into_owned());
+                }
                 tokio::time::sleep(SWEEP_PACE).await;
             }
-            state.positions.insert(root.clone(), char::MAX.to_string());
+            if checked {
+                state.positions.insert(root.clone(), char::MAX.to_string());
+            }
         }
-        if state.found == 0 {
-            state.clean_ms.get_or_insert(now);
-        } else {
+        if state.found > 0 {
             info!(
                 files = state.found,
                 "rewrote STRMs in C#'s earlier key form"
             );
         }
+        if absent {
+            state.clean_ms = None;
+            warn!(
+                reason = "a library folder is missing",
+                "could not look at every library folder, so C#'s earlier STRM key form stays accepted"
+            );
+        } else if let Some(reason) = reason {
+            // A STRM that could not be read may still use the earlier form.
+            state.clean_ms = None;
+            warn!(
+                files = unread,
+                %reason,
+                "could not read some library files, so C#'s earlier STRM key form stays accepted"
+            );
+        } else if state.found > 0 || resumed {
+            // An earlier-form STRM was found (one that could not be rewritten still needs
+            // the earlier form), or not every file was looked at: the quiet period starts
+            // again from a later pass that finds none.
+            state.clean_ms = None;
+        } else {
+            state.clean_ms.get_or_insert(now);
+        }
         state.found = 0;
         state.positions.clear();
         state.next_ms = now + 24 * HOUR_MS;
-        self.store(SWEEP_KEY, &state).await;
+        self.writing(self.store(SWEEP_KEY, &state)).await;
     }
 }
 
-/// Why a file was not converted: `Wait` stops the job until later, `File` skips the file.
+/// Why a file was not converted: `Wait` stops the job until later, `Stalled` its folder,
+/// `File` skips the file.
 enum Fault {
     Wait(String),
+    Stalled(String),
     File(String),
 }
 
-impl From<io::Error> for Fault {
-    fn from(error: io::Error) -> Self {
-        Self::File(error.to_string())
+impl From<Gated> for Fault {
+    fn from(gated: Gated) -> Self {
+        match gated {
+            Gated::Failed(reason) => Self::File(reason),
+            Gated::Stalled(reason) => Self::Stalled(reason),
+        }
     }
 }
 
-async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> io::Result<T> + Send + 'static,
-) -> Result<T, Fault> {
-    tokio::task::spawn_blocking(f)
+/// Whether `path` is a folder; an error when it does not answer or cannot be looked at.
+async fn dir_exists(gates: &Gates, path: &str) -> Result<bool, Gated> {
+    let at = PathBuf::from(path);
+    gates
+        .run(Path::new(path), move |_| match fs::metadata(at) {
+            Ok(meta) => Ok(meta.is_dir()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                ) =>
+            {
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        })
         .await
-        .map_err(|e| Fault::Wait(e.to_string()))?
-        .map_err(Fault::from)
 }
 
-// ponytail: a hung mount stalls the library task (and a conversion's write permit), not
-// a worker; a handoff::bounded-style gate would let it give up.
-async fn dir_exists(path: impl AsRef<Path>) -> bool {
-    tokio::fs::metadata(path).await.is_ok_and(|m| m.is_dir())
-}
-
-async fn mount_up(mount_dir: &str) -> bool {
-    dir_exists(Path::new(mount_dir).join(".ids")).await
+/// Whether the mount at `mount_dir` is up; an error when it does not answer.
+async fn mount_up(gates: &Gates, mount_dir: &str) -> Result<bool, Gated> {
+    let ids = Path::new(mount_dir).join(".ids");
+    gates
+        .run(Path::new(mount_dir), move |_| {
+            Ok(fs::metadata(ids).is_ok_and(|m| m.is_dir()))
+        })
+        .await
 }
 
 /// Arr libraries fetched once per run.
@@ -2076,30 +2556,49 @@ impl ArrFiles {
 
 /// Lower-case video stems per folder, to name STRMs as handoff does.
 #[derive(Default)]
-struct Stems(HashMap<PathBuf, HashMap<String, usize>>);
+struct Stems {
+    /// The library folders, whose gates the reads take.
+    folders: Vec<PathBuf>,
+    dirs: HashMap<PathBuf, HashMap<String, usize>>,
+}
 
 impl Stems {
+    fn new(folders: Vec<PathBuf>) -> Self {
+        Self {
+            folders,
+            dirs: HashMap::new(),
+        }
+    }
+
     /// Whether another video in `dir` has `stem`; `None` until `dir` is loaded.
     fn shared(&self, dir: &Path, stem: &str) -> Option<bool> {
-        let stems = self.0.get(dir)?;
+        let stems = self.dirs.get(dir)?;
         Some(stems.get(&stem.to_lowercase()).copied().unwrap_or_default() > 1)
     }
 
-    async fn load(&mut self, dir: PathBuf) {
+    /// Reads the stems of `dir`; an error when its folder does not answer.
+    async fn load(&mut self, gates: &Gates, dir: PathBuf) -> Result<(), String> {
         let read = dir.clone();
-        let stems = tokio::task::spawn_blocking(move || {
-            let mut stems: HashMap<String, usize> = HashMap::new();
-            for entry in fs::read_dir(read).into_iter().flatten().flatten() {
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if media::is_video(&name) {
-                    *stems.entry(stem_of(&name).to_lowercase()).or_default() += 1;
+        let stems = gates
+            .run(&folder_of(&self.folders, &dir), move |progress| {
+                let mut stems: HashMap<String, usize> = HashMap::new();
+                for entry in fs::read_dir(read).into_iter().flatten().flatten() {
+                    progress.fetch_add(1, Ordering::Relaxed);
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if media::is_video(&name) {
+                        *stems.entry(stem_of(&name).to_lowercase()).or_default() += 1;
+                    }
                 }
-            }
-            stems
-        })
-        .await
-        .unwrap_or_default();
-        self.0.insert(dir, stems);
+                Ok(stems)
+            })
+            .await;
+        let stems = match stems {
+            Ok(stems) => stems,
+            Err(Gated::Failed(_)) => HashMap::new(),
+            Err(Gated::Stalled(reason)) => return Err(reason),
+        };
+        self.dirs.insert(dir, stems);
+        Ok(())
     }
 }
 
@@ -2111,13 +2610,20 @@ enum Needs {
     KeptLink(&'static str),
 }
 
-/// [`plan`], with what it needs read off the async workers.
-async fn planned(f: &Found, item: &Item, target: &Target, stems: &mut Stems) -> Action {
+/// [`plan`], with what it needs read off the async workers; an error when a folder it
+/// reads does not answer.
+async fn planned(
+    gates: &Gates,
+    f: &Found,
+    item: &Item,
+    target: &Target,
+    stems: &mut Stems,
+) -> Result<Action, String> {
     loop {
         match plan(f, item, target, stems) {
-            Ok(action) => return action,
-            Err(Needs::KeptLink(reason)) => return kept_link(f, target, reason).await,
-            Err(Needs::Stems(dir)) => stems.load(dir).await,
+            Ok(action) => return Ok(action),
+            Err(Needs::KeptLink(reason)) => return kept_link(gates, f, target, reason).await,
+            Err(Needs::Stems(dir)) => stems.load(gates, dir).await?,
         }
     }
 }
@@ -2194,26 +2700,45 @@ fn plan(f: &Found, item: &Item, target: &Target, stems: &Stems) -> Result<Action
 }
 
 /// A symlink that stays one under STRM, pointed at the current mount once it is up.
-async fn kept_link(f: &Found, target: &Target, reason: &'static str) -> Action {
+async fn kept_link(
+    gates: &Gates,
+    f: &Found,
+    target: &Target,
+    reason: &'static str,
+) -> Result<Action, String> {
     let want = target.link(f.item);
     if f.pointer == want {
-        Action::Skip(reason)
-    } else if !mount_up(&target.mount_dir).await {
-        Action::Skip("the mount is not up; the symlink keeps its target")
-    } else {
-        Action::Rewrite(want)
+        return Ok(Action::Skip(reason));
+    }
+    match mount_up(gates, &target.mount_dir).await {
+        Ok(true) => Ok(Action::Rewrite(want)),
+        // The mount did not answer: the link waits for a later run instead of being skipped.
+        Err(Gated::Stalled(reason)) => Err(reason),
+        Ok(false) | Err(Gated::Failed(_)) => Ok(Action::Skip(
+            "the mount is not up; the symlink keeps its target",
+        )),
     }
 }
 
-/// Whether something other than a pointer to `item` is at `path`.
-async fn taken(path: &Path, item: ItemId) -> bool {
-    let path = path.to_owned();
-    tokio::task::spawn_blocking(move || {
-        fs::symlink_metadata(&path)
-            .is_ok_and(|meta| classify(&path, &meta, &Known::any()).is_none_or(|f| f.item != item))
-    })
-    .await
-    .unwrap_or_default()
+/// Whether something other than a pointer to `item` is at `path`, in one of `folders`;
+/// an error when that could not be checked.
+async fn taken(
+    gates: &Gates,
+    folders: &[PathBuf],
+    path: &Path,
+    item: ItemId,
+) -> Result<bool, Gated> {
+    let at = path.to_owned();
+    gates
+        .run(
+            &folder_of(folders, path),
+            move |_| match fs::symlink_metadata(&at) {
+                Ok(meta) => Ok(classify(&at, &meta, &Known::any())?.is_none_or(|f| f.item != item)),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+                Err(e) => Err(e),
+            },
+        )
+        .await
 }
 
 /// The local path of the Arr-side `path`, inside a library folder.
@@ -2294,22 +2819,16 @@ pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
     } else {
         Known::any()
     };
-    classify(path, &meta, &known).map(|f| f.item)
+    classify(path, &meta, &known).ok()?.map(|f| f.item)
 }
 
 /// One of our pointers at `path`, if it is one. With [`Known::any`], any link into a
-/// `.ids` folder and any STRM naming an item count.
-fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> Option<Found> {
-    read_pointer(path, meta, known).ok().flatten()
-}
-
-/// Like [`classify`], but a link or STRM file that cannot be read is an error, not
-/// "not ours". A STRM file that is not UTF-8 is not ours.
-fn read_pointer(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Option<Found>> {
-    let Some(name) = path.file_name() else {
+/// `.ids` folder and any STRM naming an item count. A link or STRM that could not be read
+/// is an error, so a caller can tell it from one that is not ours.
+fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Option<Found>> {
+    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
         return Ok(None);
     };
-    let name = name.to_string_lossy();
     if name.starts_with('.') && name.ends_with(".partial") {
         return Ok(None);
     }
@@ -2330,13 +2849,19 @@ fn read_pointer(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<O
     }
     let text = match fs::read_to_string(path) {
         Ok(text) => text,
-        Err(error) if error.kind() == io::ErrorKind::InvalidData => return Ok(None),
-        Err(error) => return Err(error),
+        // Not UTF-8, so not a STRM we wrote.
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
+        Err(e) => return Err(e),
     };
-    Ok(strm_found(path, text, known))
+    Ok(strm_item(&text, known).map(|(item, legacy)| Found {
+        path: path.to_path_buf(),
+        item,
+        pointer: Pointer::Strm(text),
+        legacy,
+    }))
 }
 
-/// The item a symlink at `path` with target `text` names, if it points into the mount.
+/// The item a link at `path` reading `text` points to, when it points into a known `.ids`.
 fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
     let resolved = normalize(&path.parent()?.join(text));
     if known.mount_dirs.is_empty() {
@@ -2351,10 +2876,10 @@ fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
     }
 }
 
-/// The pointer a STRM file at `path` holding `text` is, if it names an item with a key
-/// `known` accepts.
-fn strm_found(path: &Path, text: String, known: &Known) -> Option<Found> {
-    let (item, ids, got) = parse_strm(&text)?;
+/// The item a STRM reading `text` names and whether its key is in C#'s earlier form,
+/// when its key is one we accept.
+fn strm_item(text: &str, known: &Known) -> Option<(ItemId, bool)> {
+    let (item, ids, got) = parse_strm(text)?;
     let any = known.keys.is_empty() && known.mount_dirs.is_empty();
     let current = || {
         known
@@ -2372,12 +2897,7 @@ fn strm_found(path: &Path, text: String, known: &Known) -> Option<Found> {
     {
         return None;
     }
-    Some(Found {
-        path: path.to_path_buf(),
-        item,
-        pointer: Pointer::Strm(text),
-        legacy,
-    })
+    Some((item, legacy))
 }
 
 /// The item, `.ids/…` path and `downloadKey` of a STRM's URL.
@@ -2469,72 +2989,172 @@ pub(crate) fn folders(settings: &Settings) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Our pointers below `root`, in path order. Directory symlinks are not followed.
-async fn walk_root(root: &str, known: &Known) -> Result<Vec<Found>, String> {
-    let (root, known) = (PathBuf::from(root), known.clone());
-    tokio::task::spawn_blocking(move || {
-        let mut found = Vec::new();
-        walk(&root, &known, &mut found).map(|()| found)
-    })
-    .await
-    .map_err(|e| e.to_string())?
-    .map_err(|e| e.to_string())
+/// STRMs a conversion run found but could not convert, and why the first could not be.
+/// Each still holds what it held, which may be signed with a replaced key.
+#[derive(Default)]
+struct Kept {
+    files: usize,
+    reason: Option<String>,
 }
 
-fn walk(dir: &Path, known: &Known, found: &mut Vec<Found>) -> io::Result<()> {
-    let mut entries: Vec<_> = fs::read_dir(dir)?.collect::<Result<_, _>>()?;
-    entries.sort_by_key(fs::DirEntry::file_name);
-    for entry in entries {
-        let path = entry.path();
-        let meta = fs::symlink_metadata(&path)?;
+impl Kept {
+    fn add(&mut self, other: Self) {
+        self.files += other.files;
+        self.reason = self.reason.take().or(other.reason);
+    }
+}
+
+/// What the write step of a conversion found.
+enum Write {
+    /// The target holds the new pointer.
+    Done,
+    /// The source holds something other than the pointer the conversion started from.
+    SourceChanged,
+    /// The source is not there.
+    SourceGone,
+    /// The target is in place, but writing it failed after that (its folder's sync).
+    Published(String),
+    /// The target holds something that is not ours.
+    Taken(String),
+}
+
+/// What a walk found, and the links and STRMs it could not read.
+#[derive(Debug, Default)]
+struct Walked {
+    found: Vec<Found>,
+    /// Files that could not be read are skipped, so one of them does not hold up its
+    /// whole folder; the legacy sweep does not count a pass with any as a clean one.
+    unread: usize,
+    /// Why the first of them could not be read.
+    reason: Option<String>,
+}
+
+/// Our pointers below `root`, in path order, and the files it could not read. Directory
+/// symlinks are not followed. A walk that did not finish is an error, never an empty
+/// folder.
+async fn walked(gates: &Gates, root: &str, known: &Known) -> Result<Walked, Gated> {
+    let (dir, known) = (PathBuf::from(root), known.clone());
+    gates
+        .run(Path::new(root), move |progress| {
+            let mut walked = Walked::default();
+            walk(&dir, &known, &mut walked, progress).map(|()| walked)
+        })
+        .await
+}
+
+fn walk(dir: &Path, known: &Known, walked: &mut Walked, progress: &AtomicUsize) -> io::Result<()> {
+    let mut paths = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        paths.push(entry?.path());
+        progress.fetch_add(1, Ordering::Relaxed);
+    }
+    // All share `dir`, so this is file name order.
+    paths.sort();
+    walk_listed(paths, known, walked, progress)
+}
+
+/// Walks the entries a folder listed. An entry removed after the listing (an Arr renamed
+/// or deleted it) is passed by: nothing is left to read, so the walk is still complete.
+/// Every other error still fails the walk.
+fn walk_listed(
+    paths: Vec<PathBuf>,
+    known: &Known,
+    walked: &mut Walked,
+    progress: &AtomicUsize,
+) -> io::Result<()> {
+    for path in paths {
+        // Before its metadata: a skipped folder may be another mount that does not
+        // answer, and it has its own gate.
+        if known.skip.contains(&path) {
+            continue;
+        }
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        progress.fetch_add(1, Ordering::Relaxed);
         if meta.is_dir() {
-            if !known.skip.contains(&path) {
-                walk(&path, known, found)?;
+            match walk(&path, known, walked, progress) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                other => other?,
             }
-        } else if known.strict {
-            let read = read_pointer(&path, &meta, known).map_err(|e| {
-                io::Error::new(e.kind(), format!("could not read {}: {e}", path.display()))
-            })?;
-            found.extend(read);
         } else {
-            found.extend(classify(&path, &meta, known));
+            read_entry(&path, &meta, known, walked);
         }
     }
     Ok(())
 }
 
+/// Reads the file at `path` into `walked`. A file removed after its metadata (an Arr
+/// renamed or deleted it) is passed by, as one removed before it; any other error counts
+/// it as unread.
+fn read_entry(path: &Path, meta: &fs::Metadata, known: &Known, walked: &mut Walked) {
+    match classify(path, meta, known) {
+        Ok(Some(f)) => walked.found.push(f),
+        Ok(None) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            walked.unread += 1;
+            walked
+                .reason
+                .get_or_insert_with(|| format!("{}: {error}", path.display()));
+        }
+    }
+}
+
 /// Checks a library folder can be converted: it resolves, lies inside neither the mount
-/// nor the completed STRM directory, is readable and takes a file.
+/// nor the completed STRM directory, is readable and takes a file. Each folder is read
+/// under its own gate, so a hung mount does not count against the library folder.
 async fn probe_folder(
+    gates: &Gates,
     dir: String,
     mount_dir: String,
     strm_dir: String,
     (uid, gid): (u32, u32),
 ) -> Result<(), String> {
-    tokio::task::spawn_blocking(move || {
-        let resolved = fs::canonicalize(&dir).map_err(|e| format!("unreadable: {e}"))?;
-        for (other, what) in [
-            (&mount_dir, "the mount"),
-            (&strm_dir, "the completed STRM directory"),
-        ] {
-            let other = fs::canonicalize(other).unwrap_or_else(|_| PathBuf::from(other));
-            if resolved.starts_with(&other) {
-                return Err(format!(
+    let mut others = Vec::new();
+    for (other, what) in [
+        (mount_dir, "the mount"),
+        (strm_dir, "the completed STRM directory"),
+    ] {
+        let at = PathBuf::from(&other);
+        let resolved = gates
+            .run(Path::new(&other), move |_| fs::canonicalize(at))
+            .await
+            .unwrap_or_else(|_| PathBuf::from(&other));
+        others.push((resolved, what));
+    }
+    let folder = PathBuf::from(&dir);
+    let probed = gates
+        .run(&folder, move |_| {
+            let resolved = match fs::canonicalize(&dir) {
+                Ok(resolved) => resolved,
+                Err(e) => return Ok(Err(format!("unreadable: {e}"))),
+            };
+            if let Some((_, what)) = others.iter().find(|(o, _)| resolved.starts_with(o)) {
+                return Ok(Err(format!(
                     "resolves to {}, which is inside {what}",
                     resolved.display()
-                ));
+                )));
             }
-        }
-        fs::read_dir(&resolved).map_err(|e| format!("unreadable: {e}"))?;
-        let probe = resolved.join(format!(".infinidysk-probe-{}", ItemId::new()));
-        fs::write(&probe, b"").map_err(|e| format!("not writable: {e}"))?;
-        if fs::metadata(&probe).is_ok_and(|m| m.uid() == 0) && uid != 0 {
-            let _ = std::os::unix::fs::chown(&probe, Some(uid), Some(gid));
-        }
-        fs::remove_file(&probe).map_err(|e| format!("not writable: {e}"))
-    })
-    .await
-    .map_err(|e| e.to_string())?
+            if let Err(e) = fs::read_dir(&resolved) {
+                return Ok(Err(format!("unreadable: {e}")));
+            }
+            let probe = resolved.join(format!(".infinidysk-probe-{}", ItemId::new()));
+            if let Err(e) = fs::write(&probe, b"") {
+                return Ok(Err(format!("not writable: {e}")));
+            }
+            if fs::metadata(&probe).is_ok_and(|m| m.uid() == 0) && uid != 0 {
+                let _ = std::os::unix::fs::chown(&probe, Some(uid), Some(gid));
+            }
+            Ok(fs::remove_file(&probe).map_err(|e| format!("not writable: {e}")))
+        })
+        .await;
+    match probed {
+        Ok(checked) => checked,
+        Err(gated) => Err(gated.to_string()),
+    }
 }
 
 fn warnings(before: &Settings, after: &Settings) -> Vec<String> {
@@ -2727,11 +3347,7 @@ pub async fn post_library_check(
 pub async fn post_library_revoke_keys(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin
-        .library
-        .store(KEYS_KEY, &Vec::<PreviousKey>::new())
-        .await;
-    admin.library.publish_keys(&[]);
+    admin.library.revoke_keys().await;
     info!("revoked every replaced STRM key");
     Ok(Json(admin.library.view().await?))
 }
@@ -2785,7 +3401,6 @@ mod tests {
             keys: vec!["key".to_owned()],
             legacy: true,
             skip: Vec::new(),
-            strict: false,
         };
         let ids = item.ids_path();
         let link = |name: &str, text: &str| {
@@ -2800,7 +3415,9 @@ mod tests {
         };
         let check = |path: &Path| {
             let meta = fs::symlink_metadata(path).unwrap();
-            classify(path, &meta, &known).map(|f| (f.item, f.legacy))
+            classify(path, &meta, &known)
+                .unwrap()
+                .map(|f| (f.item, f.legacy))
         };
         assert_eq!(
             check(&link("a.mkv", &format!("/mnt/old/{ids}"))),
@@ -2882,38 +3499,91 @@ mod tests {
             skip: vec![strm_dir],
             ..Known::default()
         };
-        let mut found = Vec::new();
-        walk(&library, &known, &mut found).unwrap();
-        let paths: Vec<_> = found.into_iter().map(|f| f.path).collect();
+        let mut walked = Walked::default();
+        walk(&library, &known, &mut walked, &AtomicUsize::new(0)).unwrap();
+        let paths: Vec<_> = walked.found.into_iter().map(|f| f.path).collect();
         assert_eq!(paths, [library.join("a.mkv")]);
         fs::remove_dir_all(library).unwrap();
     }
 
     #[test]
-    fn strict_walks_fail_on_a_strm_file_they_cannot_read() {
+    fn walks_pass_by_entries_removed_after_the_listing() {
+        let library = temp();
+        let ids = ItemId::new().ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/x/{ids}"), library.join("a.mkv")).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt/x".to_owned()],
+            ..Known::default()
+        };
+        // A file and a folder the listing saw, removed before the walk read them.
+        let listed = vec![
+            library.join("a.mkv"),
+            library.join("gone"),
+            library.join("gone.mkv"),
+        ];
+        let mut walked = Walked::default();
+        walk_listed(listed, &known, &mut walked, &AtomicUsize::new(0)).unwrap();
+        let paths: Vec<_> = walked.found.into_iter().map(|f| f.path).collect();
+        assert_eq!(paths, [library.join("a.mkv")]);
+        assert_eq!(walked.unread, 0);
+        // A missing root is still an unfinished walk, never an empty folder.
+        let mut walked = Walked::default();
+        let gone = library.join("gone");
+        assert!(walk(&gone, &known, &mut walked, &AtomicUsize::new(0)).is_err());
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[test]
+    fn walks_pass_by_a_link_removed_after_its_metadata() {
+        let library = temp();
+        let link = library.join("a.mkv");
+        let ids = ItemId::new().ids_path();
+        std::os::unix::fs::symlink(format!("/mnt/x/{ids}"), &link).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt/x".to_owned()],
+            ..Known::default()
+        };
+        let meta = fs::symlink_metadata(&link).unwrap();
+        fs::remove_file(&link).unwrap();
+        let mut walked = Walked::default();
+        read_entry(&link, &meta, &known, &mut walked);
+        assert!(walked.found.is_empty());
+        assert_eq!(walked.unread, 0);
+        assert_eq!(walked.reason, None);
+        fs::remove_dir_all(library).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_strm_is_counted_instead_of_passing_as_clean() {
         use std::os::unix::fs::PermissionsExt as _;
 
         let library = temp();
-        // Not UTF-8, so not a STRM file we wrote: skipped either way.
-        fs::write(library.join("a.strm"), b"\xff\xfe").unwrap();
-        let strict = Known {
-            strict: true,
-            ..Known::default()
+        let item = ItemId::new();
+        let (strm, ids) = (library.join("a.mkv.strm"), item.ids_path());
+        let legacy = infinidysk_webdav::legacy_strm_key("key", &ids);
+        fs::write(&strm, format!("http://x/view/{ids}?downloadKey={legacy}")).unwrap();
+        fs::write(library.join("b.mkv.strm"), [0xff, 0xfe]).unwrap();
+        let known = Known {
+            mount_dirs: vec!["/mnt".to_owned()],
+            keys: vec!["key".to_owned()],
+            legacy: true,
+            skip: Vec::new(),
         };
-        let mut found = Vec::new();
-        walk(&library, &strict, &mut found).unwrap();
-        assert!(found.is_empty());
-
-        let locked = library.join("b.strm");
-        fs::write(&locked, "x").unwrap();
-        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        // Root reads it anyway.
-        if fs::read(&locked).is_err() {
-            walk(&library, &Known::default(), &mut found).unwrap();
-            assert!(found.is_empty(), "a lenient walk skips it");
-            let error = walk(&library, &strict, &mut found).unwrap_err();
-            assert!(error.to_string().contains("b.strm"), "{error}");
+        let gates = Gates::new(gate::STALL);
+        let root = library.display().to_string();
+        // A STRM that is not UTF-8 is not ours; the walk passes it by.
+        let read = walked(&gates, &root, &known).await.unwrap();
+        assert_eq!((read.found.len(), read.unread), (1, 0));
+        assert!(read.found[0].legacy);
+        fs::set_permissions(&strm, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads a mode 000 file; there is nothing to check then.
+        if fs::read(&strm).is_err() {
+            // The rest of the folder is still walked; the sweep sees the unread file.
+            let read = walked(&gates, &root, &known).await.unwrap();
+            assert_eq!((read.found.len(), read.unread), (0, 1));
+            assert!(read.reason.is_some_and(|r| r.contains("a.mkv.strm")));
         }
+        fs::set_permissions(&strm, fs::Permissions::from_mode(0o644)).unwrap();
         fs::remove_dir_all(library).unwrap();
     }
 
@@ -2990,7 +3660,9 @@ mod tests {
             plan(&found, &item, &target, &stems),
             Err(Needs::Stems(d)) if d == dir
         ));
-        let Action::Move(path, _) = planned(&found, &item, &target, &mut stems).await else {
+        let gates = Gates::new(gate::STALL);
+        let Ok(Action::Move(path, _)) = planned(&gates, &found, &item, &target, &mut stems).await
+        else {
             panic!("not a move")
         };
         assert_eq!(path, dir.join("Episode.mkv.strm"));
@@ -3013,16 +3685,51 @@ mod tests {
             key: "k".into(),
             mount_dir: mount.display().to_string(),
         };
+        let gates = Gates::new(Duration::from_millis(200));
         assert!(matches!(
-            kept_link(&found, &target, "kept").await,
-            Action::Skip(r) if r != "kept"
+            kept_link(&gates, &found, &target, "kept").await,
+            Ok(Action::Skip(r)) if r != "kept"
         ));
         fs::create_dir_all(mount.join(".ids")).unwrap();
         assert!(matches!(
-            kept_link(&found, &target, "kept").await,
-            Action::Rewrite(p) if p == target.link(id)
+            kept_link(&gates, &found, &target, "kept").await,
+            Ok(Action::Rewrite(p)) if p == target.link(id)
         ));
+        let hung = stall::Hung::new(&mount);
+        let kept = kept_link(&gates, &found, &target, "kept").await;
+        assert!(
+            kept.is_err(),
+            "a mount that does not answer is not a mount that is down: {kept:?}"
+        );
+        drop(hung);
+        gates.settled(&mount).await;
         fs::remove_dir_all(mount).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_looked_at_is_not_a_missing_one() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let root = std::env::temp_dir().join(format!("infinidysk-dir-{}", ItemId::new()));
+        let (locked, file) = (root.join("locked"), root.join("file"));
+        fs::create_dir_all(locked.join("strm")).unwrap();
+        fs::write(&file, "x").unwrap();
+        let gates = Gates::new(gate::STALL);
+        let at = |p: &Path| p.display().to_string();
+        assert_eq!(dir_exists(&gates, &at(&root.join("gone"))).await, Ok(false));
+        assert_eq!(dir_exists(&gates, &at(&file.join("strm"))).await, Ok(false));
+        assert_eq!(
+            dir_exists(&gates, &at(&locked.join("strm"))).await,
+            Ok(true)
+        );
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root reads through a mode 000 folder; there is nothing to check then.
+        if fs::metadata(locked.join("strm")).is_err() {
+            let looked = dir_exists(&gates, &at(&locked.join("strm"))).await;
+            assert!(matches!(looked, Err(Gated::Failed(_))), "{looked:?}");
+        }
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
