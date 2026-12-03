@@ -996,8 +996,22 @@ impl Maintenance {
         if run.dry_run || found.is_empty() {
             return Ok(());
         }
+        // A link made since the first walk keeps its download: a second walk, as remove
+        // unlinked does, only drops downloads.
         if pointers.is_some() {
+            live.step("Reading library folders again", None);
+            let again = self.read_library(&settings, false, cancel).await?;
             self.library_settled().await?;
+            let linked = |members: &[infinidysk_db::UnreadMember]| {
+                members.iter().any(|m| again.keep(m.id, &m.path))
+            };
+            (found, report.files) = found
+                .into_iter()
+                .zip(std::mem::take(&mut report.files))
+                .filter(|((_, members), _)| !linked(members))
+                .unzip();
+            report.unlinked = report.files.len() as u64;
+            report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
         }
 
         live.step("Removing downloads", Some(report.unlinked));
