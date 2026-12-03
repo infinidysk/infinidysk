@@ -590,6 +590,29 @@ async fn a_run_cancelled_during_a_hung_walk_stays_cancelled() {
     f.library.gates.settled(&f.tv).await;
 }
 
+/// A run cancelled after the pass read it, but before the pass published its state, stays
+/// cancelled: the pass does not publish `Running` over the cancellation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_run_cancelled_as_its_pass_starts_stays_cancelled() {
+    let f = Fixture::new().await;
+    f.library.start(Run::default()).await;
+    let cancel = {
+        let mut job = f.library.lock();
+        job.cancel = tokio_util::sync::CancellationToken::new();
+        job.cancel.clone()
+    };
+    // What `cancel` does under the job lock, while the pass still holds the run it read.
+    {
+        let mut job = f.library.lock();
+        job.state = ConversionState::Cancelled;
+        job.cancel.cancel();
+    }
+    tokio::time::timeout(LIMIT, f.library.convert(&cancel))
+        .await
+        .expect("the pass did not finish");
+    assert_eq!(f.job().0, ConversionState::Cancelled);
+}
+
 /// A legacy STRM sweep that cannot look at a hung library folder drops the clean result
 /// of an earlier pass, so the earlier key form is not retired on its old deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

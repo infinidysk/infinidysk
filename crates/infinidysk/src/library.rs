@@ -1056,7 +1056,9 @@ impl Library {
         {
             let mut job = self.lock();
             job.target = Some(settings.imports.strategy);
-            if run.is_some() {
+            // `start` and `cancel` set the state and cancel under this lock: a run they
+            // cancelled since it was read keeps their state.
+            if run.is_some() && !cancel.is_cancelled() {
                 job.state = ConversionState::Running;
                 job.reason = None;
             }
