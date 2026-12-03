@@ -1104,7 +1104,8 @@ fn gate_health(
 }
 
 /// Records the damage reads report, batched per file so a broken stretch costs one blob
-/// rewrite. Ends when the last sender is gone, which is when the [`Vfs`] is dropped.
+/// rewrite. Runs until the runtime stops: `health` reaches the [`Vfs`] through its gates,
+/// and the [`Vfs`] holds the sender.
 async fn record_playback_damage(
     mut fault_rx: mpsc::UnboundedReceiver<FaultReport>,
     health: Arc<Health>,
