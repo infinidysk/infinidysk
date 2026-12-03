@@ -3954,9 +3954,14 @@ async fn unread_delete_is_atomic() {
         .find(|r| r.dir == items[0].id)
         .expect("listed");
     let members = db.unread_members(&root).await.expect("query");
-    db.delete_unread_download(&root, &members, 1_000)
+    let error = db
+        .delete_unread_download(&root, &members, 1_000)
         .await
         .expect_err("the folder delete fails");
+    assert!(
+        error.to_string().contains("injected"),
+        "failed at the folder delete, not before it: {error}"
+    );
     assert!(db.item(items[0].id).await.expect("query").is_some());
     assert!(db.item(items[1].id).await.expect("query").is_some());
     assert_eq!(

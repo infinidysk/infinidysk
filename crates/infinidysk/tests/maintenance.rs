@@ -1204,8 +1204,15 @@ async fn a_settings_save_during_an_unread_run_stops_its_removals() {
             .is_some_and(|r| r.starts_with("settings were saved")),
         "{report}"
     );
-    // The first removal may have been waiting on the database already; none after it.
-    assert!(report["removed"].as_u64().unwrap() <= 1, "{report}");
+    // The step shows after the first check, so the first removal was already waiting on
+    // the database; the check before the second one stops the run.
+    assert_eq!(report["removed"], 1, "{report}");
+    let (first, items) = &downloads[0];
+    assert!(db.item(items[0].id).await.unwrap().is_none(), "{report}");
+    assert!(
+        db.history_entry(*first).await.unwrap().is_none(),
+        "{report}"
+    );
     for (job, items) in &downloads[1..] {
         assert!(db.item(items[0].id).await.unwrap().is_some(), "{report}");
         assert!(db.history_entry(*job).await.unwrap().is_some(), "{report}");

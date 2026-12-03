@@ -667,24 +667,32 @@ mod tests {
             .expect("insert");
 
         let floor = 1_000;
-        let keep_floor = async || {
-            db.write_config(&[(FLOOR_KEY, &floor.to_string())], &[])
-                .await
-                .expect("write");
+        // The saved floor, with or without the marker of a run that did not save every read.
+        let keep_floor = async |unfinished: bool| {
+            let floor = floor.to_string();
+            let written = if unfinished {
+                db.write_config(&[(FLOOR_KEY, &floor), (RECORDING_KEY, "1")], &[])
+                    .await
+            } else {
+                db.write_config(&[(FLOOR_KEY, &floor)], &[RECORDING_KEY])
+                    .await
+            };
+            written.expect("write");
         };
-        keep_floor().await;
+        keep_floor(false).await;
         let unread = started(&db, false).await.expect("load");
         assert_eq!(unread.lock().floor, floor, "a clean start keeps the floor");
         assert!(!unread.lock().floor_dirty);
+        keep_floor(false).await;
         let reset = started(&db, true).await.expect("load");
         assert!(reset.lock().floor > floor, "a restore starts over");
-        keep_floor().await;
+        keep_floor(true).await;
         let unfinished = started(&db, false).await.expect("load");
         assert!(
             unfinished.lock().floor > floor,
             "a start after a run that did not save every read starts over"
         );
-        keep_floor().await;
+        keep_floor(true).await;
 
         let sessions = Arc::new(Sessions::default());
         let saver = UnreadSaver::start(db.clone(), Arc::clone(&unread), sessions);
@@ -715,7 +723,7 @@ mod tests {
             undrained.lock().floor > floor,
             "a shutdown with an open connection starts over"
         );
-        keep_floor().await;
+        keep_floor(true).await;
         let saver = UnreadSaver::start(db.clone(), undrained, Arc::new(Sessions::default()));
         saver.finish(Duration::from_secs(10), true).await;
         let next = started(&db, false).await.expect("load");
