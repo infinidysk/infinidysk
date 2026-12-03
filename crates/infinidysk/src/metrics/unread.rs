@@ -649,6 +649,38 @@ mod tests {
             floor,
             "a start after a clean finish keeps the floor"
         );
+
+        // The config reads, but the marker cannot be saved: the start stops before any
+        // read is recorded, so a later start may keep the floor.
+        drop(next);
+        db.write_config(&[], &[RECORDING_KEY]).await.expect("write");
+        let raw = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("open");
+        assert_eq!(RECORDING_KEY, "maintenance.unread_recording");
+        sqlx::raw_sql(
+            "CREATE TRIGGER no_marker BEFORE INSERT ON config \
+             WHEN NEW.key = 'maintenance.unread_recording' \
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .execute(&raw)
+        .await
+        .expect("trigger");
+        assert!(
+            Unread::load(&db, false).await.is_err(),
+            "a failed marker write stops the start"
+        );
+        sqlx::raw_sql("DROP TRIGGER no_marker")
+            .execute(&raw)
+            .await
+            .expect("drop trigger");
+        raw.close().await;
+        let restarted = Unread::load(&db, false).await.expect("load");
+        assert_eq!(
+            restarted.lock().floor,
+            floor,
+            "nothing was recorded without the marker"
+        );
         db.close().await;
         assert!(
             Unread::load(&db, false).await.is_err(),
