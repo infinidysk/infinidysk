@@ -1171,12 +1171,30 @@ async fn a_settings_save_during_an_unread_run_stops_its_removals() {
         tokio::spawn(
             async move { admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await },
         );
-    tokio::time::sleep(Duration::from_secs(1)).await;
+    // The save holds the settings lock until its write lands, and a read of the settings
+    // queues behind it: a read that does not answer shows the save reached the lock.
+    let read = loop {
+        let mut read =
+            tokio::spawn(async move { admin(addr, "GET", "/api/v1/settings", "").await });
+        match tokio::time::timeout(Duration::from_millis(250), &mut read).await {
+            Err(_) => break read,
+            Ok(answered) => {
+                let (_, view) = answered.unwrap();
+                assert_eq!(view["settings"]["maintenance"]["unread_days"], 7, "{view}");
+                assert!(Instant::now() < deadline, "the save never waited");
+            }
+        }
+    };
     sqlx::raw_sql("ROLLBACK").execute(&mut *lock).await.unwrap();
     drop(lock);
     raw.close().await;
     let (code, saved) = save.await.unwrap();
     assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+    let (_, view) = read.await.unwrap();
+    assert_eq!(
+        view["settings"]["maintenance"]["unread_days"], 30,
+        "the read did not wait behind the save: {view}"
+    );
 
     let report = ended(addr, "remove-unread-downloads").await;
     assert_eq!(report["outcome"], "stopped", "{report}");
