@@ -52,6 +52,11 @@ async fn run(addr: SocketAddr, path: &str, body: Value) -> Value {
     let job = path.split('/').nth(4).unwrap();
     let (code, started) = admin(addr, "POST", path, &body.to_string()).await;
     assert_eq!(code, "HTTP/1.1 200 OK", "{started}");
+    ended(addr, job).await
+}
+
+/// The report of `job`'s run once it ends.
+async fn ended(addr: SocketAddr, job: &str) -> Value {
     let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         let (_, view) = admin(addr, "GET", "/api/v1/maintenance", "").await;
@@ -1096,6 +1101,97 @@ async fn unread_preview_and_confirm() {
     let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["removed"], 1, "{report}");
     assert!(!exists(&packs[100][0]).await);
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A settings save during a run stops it before the next removal: it chose its downloads
+/// with the old retention and library folders.
+#[tokio::test]
+async fn a_settings_save_during_an_unread_run_stops_its_removals() {
+    let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", ItemId::new()));
+    fs::create_dir_all(root.join("mnt")).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(
+        &[
+            ("maintenance.unread_observed_since_ms", "1"),
+            ("upgrade.state", "\"done\""),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    let (addr, server, cancel) = start(&root, &[]).await;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["maintenance"]["unread_categories"] = json!(["old"]);
+    settings["maintenance"]["unread_days"] = json!(7);
+    settings["health"]["enabled"] = json!(false);
+    let (code, saved) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+
+    // Ten days unread: removable with 7 days, kept with 30.
+    let at = infinidysk_db::now_ms() - 10 * 86_400_000;
+    let mut downloads = Vec::new();
+    for n in 0..3 {
+        downloads.push(download_in(&db, "old", &format!("d{n}"), &["x.mkv"], at + n).await);
+    }
+
+    // Writes wait while this transaction holds the database: the run's first removal,
+    // and the save, which holds the settings until its write lands.
+    let raw = sqlx::SqlitePool::connect(&url).await.unwrap();
+    let mut lock = raw.acquire().await.unwrap();
+    sqlx::raw_sql("BEGIN IMMEDIATE")
+        .execute(&mut *lock)
+        .await
+        .unwrap();
+    let (code, started) = admin(
+        addr,
+        "POST",
+        &format!("{UNREAD}/run"),
+        r#"{"dry_run":false}"#,
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{started}");
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, view) = admin(addr, "GET", "/api/v1/maintenance", "").await;
+        if view["running"]["step"] == "Removing downloads" {
+            break;
+        }
+        assert!(Instant::now() < deadline, "no removal started: {view}");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    settings["maintenance"]["unread_days"] = json!(30);
+    let save =
+        tokio::spawn(
+            async move { admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await },
+        );
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    sqlx::raw_sql("ROLLBACK").execute(&mut *lock).await.unwrap();
+    drop(lock);
+    raw.close().await;
+    let (code, saved) = save.await.unwrap();
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+
+    let report = ended(addr, "remove-unread-downloads").await;
+    assert_eq!(report["outcome"], "stopped", "{report}");
+    assert!(
+        report["reason"]
+            .as_str()
+            .is_some_and(|r| r.starts_with("settings were saved")),
+        "{report}"
+    );
+    // The first removal may have been waiting on the database already; none after it.
+    assert!(report["removed"].as_u64().unwrap() <= 1, "{report}");
+    for (job, items) in &downloads[1..] {
+        assert!(db.item(items[0].id).await.unwrap().is_some(), "{report}");
+        assert!(db.history_entry(*job).await.unwrap().is_some(), "{report}");
+    }
 
     db.close().await;
     cancel.cancel();

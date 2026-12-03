@@ -71,7 +71,7 @@ const NO_LIBRARY: &str = "Set your library folders under Imports first.";
 const UNREAD_LIMIT: usize = 100;
 const UNREAD_UNSAVED: &str = "read times could not be saved, so recent playback is unknown; \
                               the job runs once they are saved again";
-const UNREAD_SCOPE_CHANGED: &str = "the categories to clean or the categories the Arrs use \
+const UNREAD_SCOPE_CHANGED: &str = "settings were saved or the categories the Arrs use \
                                     changed during the run, so it stopped; run it again";
 const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its settings changed, so \
                              the categories they use are unknown; run it again once the Arrs \
@@ -900,7 +900,10 @@ impl Maintenance {
     ) -> Result<(), Stop> {
         let live = &self.parts.live;
         live.step("Checking settings", None);
-        let settings = self.settings().await;
+        let (settings, revision) = {
+            let store = self.parts.config.read().await;
+            (store.settings().clone(), store.revision())
+        };
         let days = settings.maintenance.unread_days;
         let at = run.due_by.map_or(report.at_ms, |by| by.min(report.at_ms));
         let cutoff = at.saturating_sub(i64::from(days) * DAY_MS);
@@ -985,6 +988,8 @@ impl Maintenance {
         // A link made since the first walk keeps its download: a second walk, as remove
         // unlinked does, only drops downloads.
         if pointers.is_some() {
+            // The walk below uses `settings`; a save since would walk old folders.
+            self.unread_unchanged(revision, &scope).await?;
             live.step("Reading library folders again", None);
             let again = self.read_library(&settings, false, cancel).await?;
             self.library_settled().await?;
@@ -1001,7 +1006,7 @@ impl Maintenance {
 
         live.step("Removing downloads", Some(report.unlinked));
         let removed = self
-            .remove_unread(&found, &scope, cutoff, days, cancel, report)
+            .remove_unread(&found, (revision, &scope), cutoff, days, cancel, report)
             .await;
         // Also when the run stopped after a removal: its STRM handoffs go now, not at the
         // daily sweep.
@@ -1030,11 +1035,29 @@ impl Maintenance {
         })
     }
 
-    /// Removes the `found` downloads `report.files` lists, in order, while `scope` holds.
+    /// Stops when settings were saved since `revision` was read, or the Arr categories
+    /// changed since `scope` was built: the run chose its downloads with the old ones.
+    async fn unread_unchanged(&self, revision: Uuid, scope: &UnreadScope) -> Result<(), Stop> {
+        let settings = {
+            let store = self.parts.config.read().await;
+            if store.revision() != revision {
+                return Err(Stop::Reason(UNREAD_SCOPE_CHANGED.to_owned()));
+            }
+            store.settings().clone()
+        };
+        if self.unread_scope(&settings)? == *scope {
+            Ok(())
+        } else {
+            Err(Stop::Reason(UNREAD_SCOPE_CHANGED.to_owned()))
+        }
+    }
+
+    /// Removes the `found` downloads `report.files` lists, in order, while the settings
+    /// at `revision` and the Arr categories in `scope` hold.
     async fn remove_unread(
         &self,
         found: &[(UnreadRoot, Vec<UnreadMember>)],
-        scope: &UnreadScope,
+        (revision, scope): (Uuid, &UnreadScope),
         cutoff: i64,
         days: u16,
         cancel: &CancellationToken,
@@ -1050,16 +1073,9 @@ impl Maintenance {
                 break;
             }
             // Settings saved or Arr categories found since the candidates were chosen.
-            match self.unread_scope(&self.settings().await) {
-                Ok(now) if now == *scope => {}
-                Ok(_) => {
-                    result = Err(Stop::Reason(UNREAD_SCOPE_CHANGED.to_owned()));
-                    break;
-                }
-                Err(stop) => {
-                    result = Err(stop);
-                    break;
-                }
+            if let Err(stop) = self.unread_unchanged(revision, scope).await {
+                result = Err(stop);
+                break;
             }
             let ids: HashSet<ItemId> = members.iter().map(|m| m.id).collect();
             // ponytail: a file opened between this check and the delete's commit loses
