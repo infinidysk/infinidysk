@@ -1103,9 +1103,9 @@ async fn unread_preview_and_confirm() {
     let _ = fs::remove_dir_all(root);
 }
 
-/// Read recording starts just before FUSE serves reads. A start that stops earlier read
-/// nothing, so the next start keeps an old observation floor; so does one that served
-/// and stopped with every connection ended.
+/// Read recording starts just before FUSE, or `WebDAV` without FUSE, serves reads. A start
+/// that stops earlier read nothing, so the next start keeps an old observation floor; so
+/// does one that served and stopped with every connection ended.
 #[tokio::test]
 async fn a_start_that_stops_before_serving_keeps_the_unread_floor() {
     const FLOOR: &str = "maintenance.unread_observed_since_ms";
@@ -1150,10 +1150,36 @@ async fn a_start_that_stops_before_serving_keeps_the_unread_floor() {
         .execute(&raw)
         .await
         .unwrap();
+    assert_eq!(stored().await, (Some("1".to_owned()), None));
+
+    // `WebDAV` only: creating the admin account fails after FUSE would have started and
+    // before HTTP serves, so no read could have been missed either.
+    sqlx::raw_sql(
+        "CREATE TRIGGER no_admin BEFORE INSERT ON accounts \
+         BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+    )
+    .execute(&raw)
+    .await
+    .unwrap();
+    let webdav_only = [
+        ("INFINIDYSK__MOUNT__FUSE", "false"),
+        ("INFINIDYSK_ADMIN_USERNAME", "admin"),
+        ("INFINIDYSK_ADMIN_PASSWORD", "not-a-real-password"),
+    ];
+    let (_, server, _cancel) = start(&root, &webdav_only).await;
+    let error = server.await.unwrap().unwrap_err();
+    assert!(
+        format!("{error:#}").contains("creating the admin account"),
+        "{error:#}"
+    );
+    sqlx::raw_sql("DROP TRIGGER no_admin")
+        .execute(&raw)
+        .await
+        .unwrap();
     raw.close().await;
     assert_eq!(stored().await, (Some("1".to_owned()), None));
 
-    let (addr, server, cancel) = start(&root, &[]).await;
+    let (addr, server, cancel) = start(&root, &[("INFINIDYSK__MOUNT__FUSE", "false")]).await;
     let (code, _) = admin(addr, "GET", "/api/v1/maintenance", "").await;
     assert_eq!(code, "HTTP/1.1 200 OK");
     assert_eq!(stored().await, (Some("1".to_owned()), Some("1".to_owned())));

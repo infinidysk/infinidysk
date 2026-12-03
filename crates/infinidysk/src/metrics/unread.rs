@@ -11,7 +11,7 @@
 //! missed: too many unsaved reads, or more finished reads than the session list keeps.
 //! A start after a shutdown that did not save every read (a crash, a final save that
 //! failed or timed out, or a connection still open when the server stopped) starts the
-//! floor over too: [`RECORDING_KEY`] is set just before FUSE starts serving reads and
+//! floor over too: [`RECORDING_KEY`] is set just before FUSE or `WebDAV` starts serving reads and
 //! cleared only after the last one is saved.
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -229,20 +229,26 @@ impl State {
 pub(crate) struct Unread {
     state: Mutex<State>,
     wake: Notify,
+    /// Why [`Unread::record`] starts the floor over; `None` keeps the stored floor.
+    restart: Option<Restart>,
+}
+
+/// Why recording starts over: a restore, or a previous run that left reads unsaved.
+#[derive(Clone, Copy)]
+struct Restart {
+    reset: bool,
+    unfinished: bool,
 }
 
 impl Unread {
-    /// Loads the floor from the active main database and marks recording as running. A
-    /// missing or invalid floor, `reset_floor` after a restore, or a previous run that
-    /// did not save every read starts recording now.
-    ///
-    /// Fails when the marker cannot be saved: a read recorded without it could be lost
-    /// in a crash while the next start still trusted the old floor.
+    /// Loads the floor from the active main database. A missing or invalid floor,
+    /// `reset_floor` after a restore, or a previous run that did not save every read
+    /// starts recording over when [`Self::record`] marks it running. Saves nothing, so a
+    /// start that stops before serving keeps the stored floor.
     pub(crate) async fn load(
         db: &Db,
         reset_floor: bool,
     ) -> Result<Arc<Self>, infinidysk_db::Error> {
-        let now = now_ms();
         let config = db.config().await?;
         let unfinished = config.iter().any(|(k, _)| k == RECORDING_KEY);
         let stored = config
@@ -250,25 +256,39 @@ impl Unread {
             .find(|(k, _)| k == FLOOR_KEY)
             .and_then(|(_, v)| v.parse::<i64>().ok())
             .filter(|floor| *floor > 0 && !reset_floor && !unfinished);
-        let floor = if let Some(floor) = stored {
-            db.write_config(&[(RECORDING_KEY, "1")], &[]).await?;
-            floor
-        } else {
-            db.write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
-                .await?;
-            info!(
-                reset = reset_floor,
-                unfinished, "recording reads for remove unread downloads from now on"
-            );
-            now
-        };
         Ok(Arc::new(Self {
             state: Mutex::new(State {
-                floor,
+                floor: stored.unwrap_or_else(now_ms),
                 ..State::default()
             }),
             wake: Notify::new(),
+            restart: stored.is_none().then_some(Restart {
+                reset: reset_floor,
+                unfinished,
+            }),
         }))
+    }
+
+    /// Marks recording as running, and starts the floor now when [`Self::load`] found it
+    /// must start over. Call it just before the first delivery path can serve a read.
+    ///
+    /// Fails when the marker cannot be saved: a read recorded without it could be lost
+    /// in a crash while the next start still trusted the old floor.
+    pub(crate) async fn record(&self, db: &Db) -> Result<(), infinidysk_db::Error> {
+        let Some(Restart { reset, unfinished }) = self.restart else {
+            return db.write_config(&[(RECORDING_KEY, "1")], &[]).await;
+        };
+        let now = now_ms();
+        db.write_config(&[(FLOOR_KEY, &now.to_string()), (RECORDING_KEY, "1")], &[])
+            .await?;
+        let mut state = self.lock();
+        state.floor = state.floor.max(now);
+        drop(state);
+        info!(
+            reset,
+            unfinished, "recording reads for remove unread downloads from now on"
+        );
+        Ok(())
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
@@ -491,6 +511,13 @@ mod tests {
         }
     }
 
+    /// A start's recorder: loaded, then marked running as serving begins.
+    async fn started(db: &Db, reset: bool) -> Result<Arc<Unread>, infinidysk_db::Error> {
+        let unread = Unread::load(db, reset).await?;
+        unread.record(db).await?;
+        Ok(unread)
+    }
+
     #[test]
     fn unread_qualifies_one_handle_and_bounds_persists() {
         // 1% of a small file, 10 MB of a large one, inclusive; nothing of an empty one.
@@ -512,6 +539,7 @@ mod tests {
         let unread = Unread {
             state: Mutex::new(state(T - 60 * DAY_MS)),
             wake: Notify::new(),
+            restart: None,
         };
         unread.note_open(file, 2_000 * MB, 10 * MB, 10 * MB, T);
         assert!(unread.lock().pending.is_empty(), "idle");
@@ -642,13 +670,13 @@ mod tests {
                 .expect("write");
         };
         keep_floor().await;
-        let unread = Unread::load(&db, false).await.expect("load");
+        let unread = started(&db, false).await.expect("load");
         assert_eq!(unread.lock().floor, floor, "a clean start keeps the floor");
         assert!(!unread.lock().floor_dirty);
-        let reset = Unread::load(&db, true).await.expect("load");
+        let reset = started(&db, true).await.expect("load");
         assert!(reset.lock().floor > floor, "a restore starts over");
         keep_floor().await;
-        let unfinished = Unread::load(&db, false).await.expect("load");
+        let unfinished = started(&db, false).await.expect("load");
         assert!(
             unfinished.lock().floor > floor,
             "a start after a run that did not save every read starts over"
@@ -668,7 +696,7 @@ mod tests {
             Some(T),
             "the read was saved before the database closed"
         );
-        let next = Unread::load(&db, false).await.expect("load");
+        let next = started(&db, false).await.expect("load");
         assert_eq!(
             next.lock().floor,
             floor,
@@ -679,7 +707,7 @@ mod tests {
         let saver =
             UnreadSaver::start(db.clone(), Arc::clone(&next), Arc::new(Sessions::default()));
         saver.finish(Duration::from_secs(10), false).await;
-        let undrained = Unread::load(&db, false).await.expect("load");
+        let undrained = started(&db, false).await.expect("load");
         assert!(
             undrained.lock().floor > floor,
             "a shutdown with an open connection starts over"
@@ -687,7 +715,7 @@ mod tests {
         keep_floor().await;
         let saver = UnreadSaver::start(db.clone(), undrained, Arc::new(Sessions::default()));
         saver.finish(Duration::from_secs(10), true).await;
-        let next = Unread::load(&db, false).await.expect("load");
+        let next = started(&db, false).await.expect("load");
         assert_eq!(next.lock().floor, floor, "a drained shutdown keeps it");
 
         // The config reads, but the marker cannot be saved: the start stops before any
@@ -707,7 +735,7 @@ mod tests {
         .await
         .expect("trigger");
         assert!(
-            Unread::load(&db, false).await.is_err(),
+            started(&db, false).await.is_err(),
             "a failed marker write stops the start"
         );
         sqlx::raw_sql("DROP TRIGGER no_marker")
@@ -715,7 +743,7 @@ mod tests {
             .await
             .expect("drop trigger");
         raw.close().await;
-        let restarted = Unread::load(&db, false).await.expect("load");
+        let restarted = started(&db, false).await.expect("load");
         assert_eq!(
             restarted.lock().floor,
             floor,
@@ -723,7 +751,7 @@ mod tests {
         );
         db.close().await;
         assert!(
-            Unread::load(&db, false).await.is_err(),
+            started(&db, false).await.is_err(),
             "no recording starts without the marker saved"
         );
         for suffix in ["", "-wal", "-shm"] {

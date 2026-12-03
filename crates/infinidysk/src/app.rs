@@ -658,12 +658,19 @@ pub async fn serve(
             capacity: admin::TRACE_CAPACITY,
         }));
     }
-    // Last before FUSE, the first that serves reads: a start that stops earlier read
-    // nothing, so its recording marker must not cost the next start its floor.
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
         .await
-        .context("starting read recording")?;
+        .context("loading read recording")?;
     let fuse = fuse_enabled(settings.mount.fuse);
+    // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
+    // below. A start that stops earlier read nothing, so its recording marker must not
+    // cost the next start its floor.
+    if fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
     let (mount_tx, mount_rx) = watch::channel(Err(if fuse {
         crate::healthcheck::MOUNTING.to_owned()
     } else {
@@ -714,7 +721,7 @@ pub async fn serve(
             maintenance: Arc::clone(&maintenance_live),
             mount: mount_rx.clone(),
         },
-        unread,
+        Arc::clone(&unread),
     ));
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
@@ -924,6 +931,13 @@ pub async fn serve(
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
 
+    if !fuse {
+        unread
+            .record(&db)
+            .await
+            .context("starting read recording")?;
+    }
+    drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT);
     let server = axum::serve(listener, crate::listener::WithPeer(app))
