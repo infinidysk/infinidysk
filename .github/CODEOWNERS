@@ -2,4 +2,8 @@
 # when the main ruleset requires a code-owner review.
 
 /.github/workflows/ @hoivikaj
+# The release workflow runs these with the signing key.
+/.github/scripts/ @hoivikaj
+# The keys every archive install trusts for its updates.
+/release-keys/ @hoivikaj
 /.github/CODEOWNERS @hoivikaj

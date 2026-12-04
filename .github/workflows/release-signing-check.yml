@@ -1,0 +1,38 @@
+name: Release signing check
+
+# Signs a throwaway file with the release key and checks it against `release-keys/`, as the
+# release workflow does with the archives. Run it by hand after the key, its password or the
+# committed public keys change, so a wrong secret shows here and not in a release.
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    # Holds the signing key. Only `main` may use this environment.
+    environment: release-signing
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            release-keys
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign a throwaway file and check it against the committed keys
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: |
+          set -euo pipefail
+          # No install is ever offered v0.0.0, and the signature does not leave this runner.
+          tag=v0.0.0
+          dir="$RUNNER_TEMP/signing-check"
+          mkdir "$dir"
+          head -c 1048576 /dev/urandom > "$dir/infinidysk-$tag-linux-x64.tar.gz"
+          bash .github/scripts/sign-archives.sh "$tag" "$dir"
+          bash .github/scripts/verify-archives.sh "$tag" "$dir" release-keys

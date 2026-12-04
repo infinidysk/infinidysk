@@ -150,8 +150,10 @@ jobs:
           path: digest-${{ strategy.job-index }}
           retention-days: 1
 
+  # After archives, so a version tag reaches the registry only when its signed archives are on
+  # the release. The server's update check reads the registry, so what it offers can be downloaded.
   image-manifest:
-    needs: [release-please, image]
+    needs: [release-please, image, archives]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -222,21 +224,76 @@ jobs:
             *) exit 1 ;;
           esac
 
-  # After image-manifest, so every attached archive's commit is published as `sha-<12>`.
+  # Signs the archives and attaches them to the release. An archive is out a few minutes before
+  # its commit is published as `sha-<12>`; until then its update check offers nothing.
   archives:
-    needs: [release-please, image-manifest]
+    needs: [release-please, image]
     runs-on: ubuntu-latest
+    # Holds the signing key. Only `main` may use this environment.
+    environment: release-signing
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            release-keys
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archive-*
           merge-multiple: true
-      - env:
+          path: ${{ runner.temp }}/archives
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign the archives
+        if: vars.RELEASE_SIGNING != 'offline'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: bash .github/scripts/sign-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives"
+      # The repository variable RELEASE_SIGNING=offline: the key in this workflow is not used.
+      # The maintainer signs the archives with the offline key and uploads the signatures.
+      - name: Wait for signatures made offline
+        if: vars.RELEASE_SIGNING == 'offline'
+        env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-        run: gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/archives"
+          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          sha256sum infinidysk-*.tar.gz
+          echo "::notice::Offline signing: sign each archive of $RELEASE_TAG and upload <archive>.minisig to the release."
+          # ponytail: waits one hour, then fails. Running this job again picks the signatures
+          # up, for as long as the build artifacts live (one day).
+          for _ in $(seq 60); do
+            rm -f infinidysk-*.tar.gz.minisig
+            gh release download "$RELEASE_TAG" --pattern 'infinidysk-*.tar.gz.minisig' \
+              --repo "$GITHUB_REPOSITORY" 2> /dev/null || true
+            missing=0
+            for archive in infinidysk-*.tar.gz; do
+              [[ -f "$archive.minisig" ]] || missing=1
+            done
+            if (( missing == 0 )); then
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "::error::no signature for every archive after one hour. Upload them, then run this job again."
+          exit 1
+      - name: Check the signatures against the committed keys
+        run: bash .github/scripts/verify-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives" release-keys
+      - name: Attach the archives and their signatures to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/archives"
+          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz infinidysk-*.tar.gz.minisig \
+            --clobber --repo "$GITHUB_REPOSITORY"
 
   # After image-manifest, so the image a chart installs already exists.
   chart:
