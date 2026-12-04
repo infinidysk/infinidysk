@@ -22,7 +22,7 @@ pub const EXPERIMENTS: [Experiment; 4] = [
     Experiment {
         name: "par2-repair",
         title: "Repair original articles with PAR2",
-        description: "Repairs damaged files with their PAR2 recovery data when Arr replacement cannot, and checks degraded files before they fail. Repairs are stored on disk. Kernel and throughput validation is still pending; back up your config before enabling. Applies after restart.",
+        description: "Repairs damaged files with their PAR2 recovery data when Arr replacement cannot, and checks degraded files before they fail. Repairs are stored on disk. Kernel and throughput validation is still pending; back up your config before enabling.",
     },
     Experiment {
         name: "win-floor",

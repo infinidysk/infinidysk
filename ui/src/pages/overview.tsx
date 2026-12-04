@@ -1,9 +1,11 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { ChevronRight, CircleAlert, Info, Star, X } from "lucide-react";
+import { ChevronRight, CircleAlert, Copy, Info, Star, X } from "lucide-react";
 import { type PointerEvent, type ReactNode, memo, useLayoutEffect, useRef, useState } from "react";
 import { Link } from "react-router";
+import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, duration, stamp } from "../format";
+import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -178,7 +180,7 @@ export function Overview() {
 function FirstByteTip() {
   return (
     <InfoTip label="About stream first byte">
-      The stream's wait for the first bytes it returned. Not click-to-play time.
+      The stream’s wait for the first bytes it returned. Not click-to-play time.
     </InfoTip>
   );
 }
@@ -197,7 +199,7 @@ function Attention({ live }: { live?: Live }) {
   const items: { to: string; tone: Tone; text: string }[] = [];
   if (actionNeeded > 0) items.push({ to: "/health", tone: "warning", text: `${count(actionNeeded, "file")} ${actionNeeded === 1 ? "needs" : "need"} action` });
   if (arrIssues > 0) {
-    items.push({ to: "/queue", tone: "warning", text: `${count(arrIssues, "download")} ${arrIssues === 1 ? "needs" : "need"} you in the Arr before it can import` });
+    items.push({ to: "/queue", tone: "warning", text: `${count(arrIssues, "download")} ${arrIssues === 1 ? "needs you in the Arr before it can import" : "need you in the Arr before they can import"}` });
   }
   for (const q of partialQueues) {
     items.push({ to: "/queue", tone: "warning", text: `The ${q.name} queue ${q.total != null ? "is" : "may be"} too long to read in full` });
@@ -331,7 +333,21 @@ export function ImportReportDialog({
         <pre className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">
           {text}
         </pre>
-        {children && <DialogFooter>{children}</DialogFooter>}
+        {/* DESIGN.md › Code, logs and long text: users paste this report into support issues, so it offers Copy. */}
+        <DialogFooter>
+          <Button
+            variant="outline"
+            onClick={() =>
+              void copyText(text)
+                .then(() => toast.success("Copied"))
+                .catch((e: Error) => toast.error(e.message))
+            }
+          >
+            <Copy />
+            Copy
+          </Button>
+          {children}
+        </DialogFooter>
       </DialogContent>
     </Dialog>
   );

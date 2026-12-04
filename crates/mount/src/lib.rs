@@ -598,6 +598,9 @@ struct OpenFile<R = File> {
     moved: Notify,
     /// Lists reads in progress for live status.
     session: Option<Arc<infinidysk_vfs::Session>>,
+    /// Failed reads on this handle. Players retry a failed read many times, so only the
+    /// first logs a warning and the rest log at debug.
+    read_failures: AtomicU64,
 }
 
 struct ReplyBytes {
@@ -1430,6 +1433,7 @@ impl Filesystem for Fs {
                     waiting: Mutex::new(Vec::new()),
                     order_span: self.order_span,
                     moved: Notify::new(),
+                    read_failures: AtomicU64::new(0),
                 },
                 Ok(None) => return Err(Errno::new_not_exist()),
                 Err(error) => {
@@ -1469,7 +1473,12 @@ impl Filesystem for Fs {
             file.read(req.unique, offset, size, started)
                 .await
                 .map_err(|error| {
-                    warn!(path = &*file.path, offset, reason = %error, "FUSE read failed");
+                    let earlier = file.read_failures.fetch_add(1, Ordering::Relaxed);
+                    if earlier == 0 {
+                        warn!(path = &*file.path, offset, reason = %error, "FUSE read failed; repeats on this open file log at debug");
+                    } else {
+                        debug!(path = &*file.path, offset, earlier, reason = %error, "FUSE read failed again");
+                    }
                     Errno::from(libc::EIO)
                 })
         };
@@ -1661,6 +1670,7 @@ mod tests {
             order_span: 1 << 20,
             moved: Notify::new(),
             session: None,
+            read_failures: AtomicU64::new(0),
         };
         let file = open(fence.clone());
         let writing = fence.write().await;
@@ -2125,6 +2135,7 @@ mod tests {
             order_span: 1 << 20,
             moved: Notify::new(),
             session: None,
+            read_failures: AtomicU64::new(0),
         });
         // Another waiter's busy probe, which no `moved` notify follows.
         let probe = file.reader.lock().await;

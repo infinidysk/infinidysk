@@ -94,7 +94,7 @@ export function DatabasePanel({ title, description }: { title: string; descripti
             </p>
             {data.env_managed ? (
               <p className="text-muted-foreground text-xs">
-                Set by <code>INFINIDYSK_DATABASE_URL</code>. Remove it from the container's environment to manage the database here.
+                Set by <code>INFINIDYSK_DATABASE_URL</code>. Remove it from the container’s environment to manage the database here.
               </p>
             ) : data.backend === "sqlite" && !data.migration ? (
               <p className="text-muted-foreground text-xs">
@@ -129,7 +129,7 @@ function Start({ folder }: { folder: string }) {
           type="password"
           className="font-mono"
           {...notAPassword}
-          placeholder="postgres://user:password@host:5432/database"
+          placeholder="postgres://infinidysk:secret@db:5432/infinidysk"
           value={url}
           onChange={(e) => setUrl(e.target.value.trim())}
         />

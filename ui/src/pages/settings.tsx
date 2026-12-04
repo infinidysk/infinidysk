@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
-import { copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
+import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewRequest, previewTitle } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -288,15 +288,34 @@ function SecretField({
   const name = /^[A-Z]{2}/.test(label) ? label : label.toLowerCase();
   // A plain password is a short control; keys with buttons need the full width.
   const short = !generate && !reveal && !action;
-  const show = async () => {
-    if (!reveal) return;
+  const loadKey = async (): Promise<string> => {
+    if (!reveal) throw new Error("This key cannot be revealed");
+    return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }))).value;
+  };
+  const reason = (e: unknown) => (e instanceof Error ? e.message : "Could not reveal the key");
+  const show = () => {
     setFailed(undefined);
-    try {
-      const key = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }));
-      setRevealed(key.value);
-    } catch (e) {
-      setFailed(e instanceof Error ? e.message : "Could not reveal the key");
-    }
+    void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
+  };
+  // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
+  // clipboard write starts inside the click (copyPending), so Safari accepts it.
+  const copy = () => {
+    setFailed(undefined);
+    let keyFailed = false;
+    const copied =
+      plain != null
+        ? copyText(plain)
+        : copyPending(
+            loadKey().catch((e: unknown) => {
+              keyFailed = true;
+              setFailed(reason(e));
+              throw e;
+            }),
+          );
+    void copied
+      .then(() => toast.success("Copied"))
+      // A key that failed to load already shows its reason under the field.
+      .catch((e: Error) => keyFailed || toast.error(e.message));
   };
   return (
     <Field
@@ -327,8 +346,13 @@ function SecretField({
           }}
         />
         {reveal && stored && !revealed && (
-          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={() => void show()}>
+          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={show}>
             <Eye />
+          </IconButton>
+        )}
+        {(plain || (reveal && stored)) && (
+          <IconButton variant="outline" size="icon" label={`Copy ${name}`} onClick={copy}>
+            <Copy />
           </IconButton>
         )}
         {generate && !locked && (
@@ -344,20 +368,6 @@ function SecretField({
             <KeyRound />
             Generate
           </Button>
-        )}
-        {plain && (
-          <IconButton
-            variant="outline"
-            size="icon"
-            label={`Copy ${name}`}
-            onClick={() =>
-              void copyText(plain)
-                .then(() => toast.success("Copied"))
-                .catch((e: Error) => toast.error(e.message))
-            }
-          >
-            <Copy />
-          </IconButton>
         )}
         {!locked && action}
       </div>
@@ -454,6 +464,8 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
           <Input
             aria-label="Folder as the Arrs see it"
             className="order-last col-span-2 font-mono sm:order-none sm:col-span-1"
+            // Empty means the same path, so the folder here is the example.
+            placeholder={d.path || "/tv"}
             pattern="/.*"
             disabled={locked}
             value={d.arr_path}
@@ -686,7 +698,8 @@ export function Settings() {
                     id="sab-url-base"
                     label="URL base"
                     value={address.pathname.replace(/\/+$/, "")}
-                    placeholder="Leave empty"
+                    placeholder="–"
+                    hint={address.pathname.replace(/\/+$/, "") ? undefined : "None. Leave URL base empty in the Arr."}
                   />
                   <SecretField
                     id="sab-key"
@@ -774,7 +787,7 @@ export function Settings() {
                   <p className="text-muted-foreground text-xs">
                     {saved.imports.strategy === "symlinks" ? (
                       <>
-                        Symlinks point into the mount, so it must be up here and on the media server's host (
+                        Symlinks point into the mount, so it must be up here and on the media server’s host (
                         <Link to="/settings/mount" className={inlineLink}>
                           Settings → Mount
                         </Link>
@@ -822,7 +835,7 @@ export function Settings() {
                     <Field
                       id="strm-dir"
                       label={label("Completed STRM directory", "imports.strm_dir")}
-                      hint="An absolute path, shared with your Arrs: each download's STRM files are written here for them to import. Created if missing."
+                      hint="An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing."
                       error={invalid("imports.strm_dir")}
                     >
                       <Input
@@ -1190,7 +1203,7 @@ export function Settings() {
                   <Toggle
                     id="rclone-rc-enabled"
                     label={label("Notify rclone of directory changes", "rclone_rc.enabled")}
-                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Changes take effect after restart."
+                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Takes effect after a restart."
                     disabled={locked("rclone_rc.enabled")}
                     checked={draft.rclone_rc.enabled}
                     onChange={(enabled) => patch("rclone_rc", { enabled })}
@@ -1371,7 +1384,7 @@ export function Settings() {
                     label={label(
                       "Issuer URL",
                       "auth.oidc.issuer",
-                      "Your identity provider's issuer, exactly as it publishes it. Leave empty to turn SSO off.",
+                      "Your identity provider’s issuer, exactly as it publishes it. Leave empty to turn SSO off.",
                     )}
                     hint="Such as https://auth.example.com/application/o/infinidysk/ or https://keycloak.example.com/realms/media."
                     error={invalid("auth.oidc.issuer")}

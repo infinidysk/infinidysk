@@ -337,7 +337,7 @@ WCAG 2 ratios computed from the oklch values (sRGB):
 | `success` | 3.9:1 | 7.7:1 | No; use `success-text`. Icons, dots, borders |
 | `warning` | 2.9:1 | 9.4:1 | No; use `warning-text`. Icons only beside a label in light |
 | `success-text` | 5.5:1 (4.7:1 on its `/15` tint) | 7.7:1 | Yes |
-| `warning-text` | 5.8:1 (5.3:1 on `muted`, 4.8:1 on its `/15` tint over `sidebar`) | 9.4:1 | Yes |
+| `warning-text` | 5.8:1 (5.3:1 on `muted`; on its `/10` tint, 5.0:1 over `sidebar` and 4.6:1 over `sidebar-accent`) | 9.4:1 | Yes |
 | `destructive` | 4.7:1 (4.0:1 on its `/10` tint) | 6.1:1 (4.8:1 on its `/20` tint) | Yes, except on its own tint in light |
 | `chart-imports`, `chart-playback` on `card` | 4.2:1, 3.4:1 | 6.0:1, 7.8:1 | Chart marks |
 | Stall causes, backbone hues on `card` | 2.4–4.0:1 | 4.6–7.8:1 | Chart marks, always labelled |
@@ -520,7 +520,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
 | Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
-| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors |
+| Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
 | Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
@@ -604,7 +604,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 - `Status`: an 8px dot and a label (`gap-2`, no wrap), toned per Colors › Status. Extra detail follows a middle dot in muted text ("Failed · Replacement requested", `CheckStatus`). In table state columns pass `compact`: below `sm` the label drops to `text-xs` with a tighter gap but always shows, and the column head goes `sr-only`.
 - `Badge` (`h-5 rounded-full text-xs font-medium`): static qualifiers of one or two words (Set by environment, Dry run, Backup, Custom, Removed). `outline` for neutral qualifiers, `secondary` for quiet categories, `destructive` for blocking problems (Quota used up). Badges stand out by design, so use them sparingly; never restyle them at the call site (case, radius, size) and never use them for live state (that is `Status`).
-- Nav counters: `min-w-5 rounded-full px-1.5 text-xs leading-5 tabular-nums`; neutral `bg-foreground/10 text-muted-foreground`, needs action `bg-warning/15 text-warning-text`. The pill is `aria-hidden` and `sr-only` text inside the link states the meaning ("Health, 3 need action"); an `aria-label` on a plain `span` is not announced.
+- Nav counters: `min-w-5 rounded-full px-1.5 text-xs leading-5 tabular-nums`; neutral `bg-foreground/10 text-muted-foreground`, needs action `bg-warning/10 text-warning-text` (`/15` drops below 4.5:1 on the active nav row). The pill is `aria-hidden` and `sr-only` text inside the link states the meaning ("Health, 3 need action"); an `aria-label` on a plain `span` is not announced.
 
 ### Alerts
 

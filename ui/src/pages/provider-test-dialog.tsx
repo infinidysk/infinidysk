@@ -89,8 +89,8 @@ export function ProviderTestDialog({ target, onClose }: { target: TestTarget | n
           <DialogDescription>
             {tune
               ? "Measures pipeline depths 1, 4, 8 and 16 on 4 connections per enabled provider for 13 seconds each and saves the fastest. Stops if playback starts."
-              : "Downloads test articles at the provider's saved settings: 5 seconds to warm up, then 20 measured. Stops if playback starts."}{" "}
-            The data counts against a provider's quota; a fast line can use several GB.
+              : "Downloads test articles at the provider’s saved settings: 5 seconds to warm up, then 20 measured. Stops if playback starts."}{" "}
+            The data counts against a provider’s quota; a fast line can use several GB.
           </DialogDescription>
         </DialogHeader>
         {proxied && (

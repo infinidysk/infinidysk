@@ -402,7 +402,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
   const stats: [string, string, boolean?, string?][] = [
     ["Client", `${read.delivery === "fuse" ? "FUSE" : "WebDAV"} · ${read.client || "unknown"}`],
     ["Read", `${bytes(read.served)} of ${bytes(read.size)}`],
-    ["Stream first byte", opt(s.first_byte_ns), false, "From the reader's first prefetch window to its first bytes. Not click-to-play."],
+    ["Stream first byte", opt(s.first_byte_ns), false, "From the reader’s first prefetch window to its first bytes. Not click-to-play."],
     ["Stalls", s.stalls > 0 ? `${s.stalls} · ${ms(s.stall_ns)}` : "none", s.stalls > 0],
     ["Longest stall", s.stalls > 0 ? ms(s.longest_stall_ns) : "–"],
     ["Segments served", s.cached > 0 ? `${s.served} · ${s.cached} cached` : String(s.served)],
@@ -419,7 +419,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
   if (s.open_before_ns != null) {
     stats.push(
       ["Open before stream", opt(s.open_before_ns), false, "Open work before the stream started: path, caller and metadata lookups."],
-      ["Open reply", opt(s.open_reply_ns), false, "From the stream start to the open's reply."],
+      ["Open reply", opt(s.open_reply_ns), false, "From the stream start to the open’s reply."],
     );
   }
   if (requests > 0) {
@@ -435,9 +435,9 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
         failed + pending > 0,
       ],
       ["First request", opt(s.first_request_ns), false, "From the stream start to the first read request reaching infinidysk."],
-      ["First reply", opt(s.first_reply_ns), false, "That first request's time in infinidysk, from arrival to reply."],
+      ["First reply", opt(s.first_reply_ns), false, "That first request’s time in infinidysk, from arrival to reply."],
       ["Ordering wait", wait(s.request_order_ns, s.longest_order_ns), false, "Requests waiting for earlier reads of the same handle. Summed; requests overlap."],
-      ["Handle lock wait", wait(s.request_lock_ns, s.longest_lock_ns), false, "Requests waiting for the handle's reader, busy with another request."],
+      ["Handle lock wait", wait(s.request_lock_ns, s.longest_lock_ns), false, "Requests waiting for the handle’s reader, busy with another request."],
       ["In stream reader", wait(s.request_read_ns, s.longest_read_ns), false, "Requests in the stream reader, including segment waits."],
       [
         "No request in infinidysk",
