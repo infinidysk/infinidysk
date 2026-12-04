@@ -67,6 +67,7 @@ impl Fixture {
                 schema: Schema {
                     sqlite: 1,
                     postgres: 1,
+                    metrics: 1,
                 },
             },
         };
@@ -348,6 +349,34 @@ fn a_plan_that_never_ran_is_dropped_at_the_next_start() {
     assert_eq!(fixture.installed(), FROM);
 }
 
+#[test]
+fn a_new_binary_that_cannot_be_started_brings_the_old_one_back() {
+    let fixture = Fixture::new();
+    fixture.plan(Rollback::Files);
+    assert_eq!(fixture.swap(), Swapped::Start(fixture.exe.clone()));
+    assert_eq!(fixture.installed(), TO);
+    // The old process could not execute the binary it just put in place.
+    let error = io::Error::from(io::ErrorKind::PermissionDenied);
+    let Start::Exec(binary) = not_started(&fixture.config, &fixture.exe, FROM, &error) else {
+        panic!("the old version did not put its files back");
+    };
+    assert_eq!(binary, fixture.exe);
+    assert_eq!(fixture.installed(), FROM);
+    let marker = fixture.marker();
+    assert_eq!(marker.state, State::RolledBack);
+    assert_eq!(marker.reason.as_deref(), Some("does_not_run"));
+    assert!(
+        marker
+            .detail
+            .is_some_and(|detail| detail.starts_with("cannot start the new binary"))
+    );
+    // Only an update in that state is its business.
+    assert!(matches!(
+        not_started(&fixture.config, &fixture.exe, FROM, &error),
+        Start::Serve(None)
+    ));
+}
+
 /// The power goes after each step of the swap that changes the disk. Whatever binary is
 /// at the install path then starts, and the install ends as all of one version.
 #[test]
@@ -546,6 +575,31 @@ fn only_a_marker_of_this_format_inside_the_install_folder_counts() {
         ("stage_dir", fixture.root.display().to_string().into()),
         ("backup_dir", "/".into()),
         ("backup_dir", fixture.install.display().to_string().into()),
+        // `..` names the install folder, though its parent looks right.
+        (
+            "stage_dir",
+            fixture
+                .install
+                .join(STAGING)
+                .join("..")
+                .display()
+                .to_string()
+                .into(),
+        ),
+        (
+            "backup_dir",
+            fixture
+                .install
+                .join(PREVIOUS)
+                .join("..")
+                .display()
+                .to_string()
+                .into(),
+        ),
+        (
+            "exe",
+            fixture.install.join("..").display().to_string().into(),
+        ),
     ];
     for (field, value) in cases {
         let mut changed = json.clone();

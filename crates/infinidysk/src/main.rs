@@ -239,11 +239,16 @@ async fn main() -> anyhow::Result<()> {
             Swapped::Broken => std::process::exit(1),
             Swapped::Start(binary) => {
                 let error = swap::start(&binary);
-                // The binary could not be started at all. The startup rule for an update
-                // that never ran puts the old files back.
-                if let Start::Exec(old) = swap::on_start(&boot.home, &exe, update::running()) {
-                    tracing::warn!(reason = %error, "cannot start the new version; starting this version again");
-                    return Err(swap::start(&old)).context("starting again after a failed update");
+                // The binary could not be started at all: the old files go back, and the
+                // marker keeps why.
+                match swap::not_started(&boot.home, &exe, update::running(), &error) {
+                    Start::Exec(old) => {
+                        tracing::warn!(reason = %error, "cannot start the new version; starting this version again");
+                        return Err(swap::start(&old))
+                            .context("starting again after a failed update");
+                    }
+                    Start::Broken => std::process::exit(1),
+                    Start::Serve(_) | Start::Candidate(_) => {}
                 }
                 return Err(error).context("starting after the update");
             }
@@ -263,7 +268,7 @@ async fn main() -> anyhow::Result<()> {
 /// this start is no new version, or when nothing can go back.
 fn failed_start(candidate: Option<&Guard>, error: &anyhow::Error) {
     if let Some(guard) = candidate {
-        guard
+        let _ = guard
             .candidate()
             .failed(Failure::StartFailed, &format!("{error:#}"));
     }

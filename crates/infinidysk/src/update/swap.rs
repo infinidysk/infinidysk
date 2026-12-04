@@ -22,9 +22,10 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::os::unix::fs::MetadataExt as _;
 use std::os::unix::process::CommandExt as _;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -100,36 +101,51 @@ pub struct Marker {
 
 impl Marker {
     /// The marker in `config`. A file that is missing, damaged, of another format or that
-    /// names folders outside the install folder is no marker.
+    /// names folders outside the install folder is no marker. One warning says why a file
+    /// is ignored.
     pub fn load(config: &Path) -> Option<Self> {
-        let bytes = match fs::read(config.join(MARKER)) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
-            Err(error) => {
-                tracing::warn!(reason = %error, "cannot read update.json; ignoring it");
-                return None;
-            }
-        };
-        let marker = serde_json::from_slice::<Self>(&bytes)
-            .ok()
-            .filter(Self::is_sound);
-        if marker.is_none() {
-            tracing::warn!(
-                reason = "not a marker this version understands",
-                "ignoring update.json"
-            );
-        }
-        marker
+        Self::read(config).unwrap_or_else(|reason| {
+            tracing::warn!(%reason, "ignoring update.json");
+            None
+        })
     }
 
-    /// The folders are removed later, so they must be the two this module creates.
+    /// [`Self::load`] without the warning, for a reader that asks often, such as the API.
+    pub fn peek(config: &Path) -> Option<Self> {
+        Self::read(config).ok().flatten()
+    }
+
+    /// The marker, `None` when there is no file, or why the file is no marker.
+    fn read(config: &Path) -> Result<Option<Self>, String> {
+        let bytes = match fs::read(config.join(MARKER)) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(format!("cannot read it: {error}")),
+        };
+        serde_json::from_slice::<Self>(&bytes)
+            .ok()
+            .filter(Self::is_sound)
+            .map(Some)
+            .ok_or_else(|| "not a marker this version understands".to_owned())
+    }
+
+    /// The folders are removed later, so they must be the two this module creates, each
+    /// named by a plain last part: `.previous/..` is the install folder itself.
     fn is_sound(&self) -> bool {
         let Some(install) = self.exe.parent() else {
             return false;
         };
+        let inside = |dir: &Path, parent: &str| {
+            dir.parent() == Some(install.join(parent).as_path())
+                && matches!(dir.components().next_back(), Some(Component::Normal(_)))
+        };
         self.format == FORMAT
-            && self.stage_dir.parent() == Some(install.join(STAGING).as_path())
-            && self.backup_dir.parent() == Some(install.join(PREVIOUS).as_path())
+            && matches!(
+                self.exe.components().next_back(),
+                Some(Component::Normal(_))
+            )
+            && inside(&self.stage_dir, STAGING)
+            && inside(&self.backup_dir, PREVIOUS)
     }
 
     /// Whether `exe`, the binary of this process, is one of the two binaries of this
@@ -265,8 +281,7 @@ fn place(from: &Path, to: &Path, name: &str, steps: &mut Steps) -> io::Result<()
             _ => {}
         }
         if !links || fs::hard_link(from.join(name), &tmp).is_err() {
-            fs::copy(from.join(name), &tmp)?;
-            File::open(&tmp)?.sync_all()?;
+            copy(&from.join(name), &tmp)?;
         }
         Ok(())
     })?;
@@ -278,6 +293,29 @@ fn place(from: &Path, to: &Path, name: &str, steps: &mut Steps) -> io::Result<()
             _ => Ok(()),
         }
     })
+}
+
+/// Copies `from` to the new file `to` with its mode and, where this user may give files
+/// away, its owner, as a hard link would have them.
+fn copy(from: &Path, to: &Path) -> io::Result<()> {
+    let meta = fs::metadata(from)?;
+    let mut source = File::open(from)?;
+    // Written through a handle that can write: some filesystems refuse to sync a file
+    // opened only for reading.
+    let mut target = File::create(to)?;
+    io::copy(&mut source, &mut target)?;
+    target.set_permissions(meta.permissions())?;
+    give_to(to, &meta)?;
+    target.sync_all()
+}
+
+/// Gives `path` the owner of `meta`. Only root gives files away; without that right the
+/// file stays this user's.
+fn give_to(path: &Path, meta: &fs::Metadata) -> io::Result<()> {
+    match std::os::unix::fs::chown(path, Some(meta.uid()), Some(meta.gid())) {
+        Err(error) if error.kind() != io::ErrorKind::PermissionDenied => Err(error),
+        _ => Ok(()),
+    }
 }
 
 /// Writes the plan for installing `staged` over the binary `exe` of version `from`. The
@@ -412,11 +450,7 @@ fn move_in(marker: &Marker, steps: &mut Steps) -> io::Result<()> {
         if let Ok(meta) = fs::metadata(&old) {
             steps.run(|| {
                 fs::set_permissions(&new, meta.permissions())?;
-                match std::os::unix::fs::chown(&new, Some(meta.uid()), Some(meta.gid())) {
-                    // Only root gives files away; the file then stays this user's.
-                    Err(error) if error.kind() != io::ErrorKind::PermissionDenied => Err(error),
-                    _ => Ok(()),
-                }
+                give_to(&new, &meta)
             })?;
         }
         steps.run(|| fs::rename(&new, &old))?;
@@ -507,14 +541,11 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
             marker.fail(config, Failure::Interrupted, detail, steps);
             Start::Serve(Some(marker))
         }
-        // The swap ended before the new binary was in place, or the new binary could not
-        // be started at all.
+        // The swap ended before the new binary was in place, or the process ended
+        // before it started the new binary.
         State::Pending if old => {
             let detail = "the new version was never started";
-            match recover(&mut marker, config, Failure::Interrupted, detail, steps) {
-                Ok(()) => Start::Exec(marker.exe),
-                Err(_) => Start::Broken,
-            }
+            put_back(&mut marker, config, Failure::Interrupted, detail, steps)
         }
         State::Pending if new => {
             marker.starts += 1;
@@ -530,12 +561,7 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
             }
             Start::Candidate(Guard(Candidate::new(config, marker)))
         }
-        State::RollingBack if old => {
-            match recover(&mut marker, config, Failure::StartFailed, "", steps) {
-                Ok(()) => Start::Exec(marker.exe),
-                Err(_) => Start::Broken,
-            }
-        }
+        State::RollingBack if old => put_back(&mut marker, config, Failure::StartFailed, "", steps),
         State::RollingBack if new => Start::Exec(marker.backup_dir.join(BINARY)),
         // The first start after an update that did not hold: the folders go, once.
         State::RolledBack | State::Failed
@@ -547,6 +573,43 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
         // An ended update, or a binary of a third version, which someone installed by
         // hand: the marker is not this binary's business.
         _ => Start::Serve(None),
+    }
+}
+
+/// The new binary is in place, but this process, the old version, could not start it:
+/// puts the old files back as [`on_start`] would, with `error` as the reason. Any other
+/// state of the marker is left alone, and the answer is [`Start::Serve`].
+pub fn not_started(config: &Path, exe: &Path, me: &str, error: &io::Error) -> Start {
+    not_started_with(config, exe, me, error, &mut Steps::default())
+}
+
+fn not_started_with(
+    config: &Path,
+    exe: &Path,
+    me: &str,
+    error: &io::Error,
+    steps: &mut Steps,
+) -> Start {
+    let planned =
+        Marker::load(config).filter(|m| m.state == State::Pending && m.from == me && m.is_for(exe));
+    let Some(mut marker) = planned else {
+        return Start::Serve(None);
+    };
+    let detail = format!("cannot start the new binary: {error}");
+    put_back(&mut marker, config, Failure::DoesNotRun, &detail, steps)
+}
+
+/// The old version puts its files back and then starts itself from the install path.
+fn put_back(
+    marker: &mut Marker,
+    config: &Path,
+    failure: Failure,
+    detail: &str,
+    steps: &mut Steps,
+) -> Start {
+    match recover(marker, config, failure, detail, steps) {
+        Ok(()) => Start::Exec(marker.exe.clone()),
+        Err(_) => Start::Broken,
     }
 }
 
@@ -576,15 +639,19 @@ pub struct Candidate {
     marker: Mutex<Marker>,
     /// Whether this start is still open: not ready, not failed, not excused.
     open: AtomicBool,
+    /// Dropped when the start closes, which ends the wait of the start timer.
+    timer: Mutex<Option<mpsc::Sender<()>>>,
 }
 
 impl Candidate {
     fn new(config: &Path, marker: Marker) -> Arc<Self> {
         let timed = marker.rollback == Rollback::Files;
+        let (timer, closed) = mpsc::channel::<()>();
         let candidate = Arc::new(Self {
             config: config.to_owned(),
             marker: Mutex::new(marker),
             open: AtomicBool::new(true),
+            timer: Mutex::new(Some(timer)),
         });
         // A start that hangs never fails, so nothing else would end it. With no way back
         // there is no limit: a schema change on a large database may take long.
@@ -592,18 +659,30 @@ impl Candidate {
             let watched = Arc::clone(&candidate);
             let limit = start_limit();
             std::thread::spawn(move || {
-                std::thread::sleep(limit);
+                // Nothing is ever sent: the wait ends early only when the start closes.
+                if !matches!(closed.recv_timeout(limit), Err(RecvTimeoutError::Timeout)) {
+                    return;
+                }
                 let detail = format!("it was not ready after {} seconds", limit.as_secs());
-                watched.failed(Failure::StartTimeout, &detail);
+                // The start still hangs, and the old binary could not be started either.
+                // Ending the process lets a supervisor start it again.
+                if watched.failed(Failure::StartTimeout, &detail) {
+                    std::process::exit(1);
+                }
             });
         }
         candidate
     }
 
     fn close(&self) -> Option<std::sync::MutexGuard<'_, Marker>> {
-        self.open
-            .swap(false, Ordering::SeqCst)
-            .then(|| self.marker.lock().unwrap_or_else(PoisonError::into_inner))
+        if !self.open.swap(false, Ordering::SeqCst) {
+            return None;
+        }
+        self.timer
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        Some(self.marker.lock().unwrap_or_else(PoisonError::into_inner))
     }
 
     /// The new version is ready to serve: the update holds, and nothing goes back
@@ -633,10 +712,11 @@ impl Candidate {
 
     /// This start failed. Starts the old version in this process and does not return
     /// then. Returns after one warning when nothing can go back: the update changed the
-    /// database schema, or the old binary cannot be started.
-    pub fn failed(&self, failure: Failure, detail: &str) {
+    /// database schema, or the old binary cannot be started. Returns `false` at once when
+    /// the start was already closed, and `true` after that warning.
+    pub fn failed(&self, failure: Failure, detail: &str) -> bool {
         let Some(mut marker) = self.close() else {
-            return;
+            return false;
         };
         if marker.rollback == Rollback::None {
             tracing::warn!(
@@ -647,7 +727,7 @@ impl Candidate {
                 marker.to,
                 marker.by_hand()
             );
-            return;
+            return true;
         }
         marker.state = State::RollingBack;
         marker.set_failure(failure, detail);
@@ -668,6 +748,7 @@ impl Candidate {
             marker.from,
             marker.by_hand()
         );
+        true
     }
 }
 
@@ -692,7 +773,8 @@ impl Guard {
 
 impl Drop for Guard {
     fn drop(&mut self) {
-        self.0
+        let _ = self
+            .0
             .failed(Failure::StartFailed, "startup ended before it was ready");
     }
 }
