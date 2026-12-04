@@ -166,7 +166,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                       tone={!n ? "muted" : n.open_for_ms != null ? "destructive" : n.live > 0 ? "success" : "muted"}
                       className="max-w-full min-w-0"
                     >
-                      <span className={cn("truncate font-medium", !n && "text-muted-foreground")} title={name}>
+                      <span className={cn("font-medium whitespace-normal wrap-anywhere sm:truncate", !n && "text-muted-foreground")} title={name}>
                         {name}
                       </span>
                     </Status>
@@ -175,7 +175,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                     {n?.open_for_ms != null && <span className="text-destructive text-xs">paused {Math.ceil(n.open_for_ms / 1000)} s</span>}
                   </div>
                   {s && (s.failures > 0 || s.missing > 0 || s.trips > 0) && (
-                    <div className="text-muted-foreground mt-0.5 font-mono text-xs whitespace-normal tabular-nums md:hidden">
+                    <div className="text-muted-foreground mt-0.5 text-xs whitespace-normal tabular-nums md:hidden">
                       <span className={cn(s.failures > 0 && "text-destructive")}>{count(s.failures, "error")}</span> ·{" "}
                       <span className="whitespace-nowrap">
                         <span className={cn(s.missing > 0 && "text-warning-text")}>{count(s.missing)} missing</span>{" "}
@@ -188,7 +188,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 <TableCell className="hidden 2xl:table-cell">
                   <Spark values={outages(key, name, s, h)} max={1} color="var(--color-destructive)" bars />
                 </TableCell>
-                <TableCell className="text-right font-mono tabular-nums">
+                <TableCell className="text-right tabular-nums">
                   {s ? count(s.attempts) : "–"}
                   {s && (
                     <div className="text-muted-foreground text-xs">
@@ -199,7 +199,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 </TableCell>
                 <TableCell className="hidden xl:table-cell">
                   <Spark values={points.map((p) => p.bytes / secs)} color="var(--color-chart-imports)" />
-                  <div className="text-muted-foreground mt-1 grid grid-cols-[auto_auto] justify-between gap-x-3 font-mono text-xs tabular-nums">
+                  <div className="text-muted-foreground mt-1 grid grid-cols-[auto_auto] justify-between gap-x-3 text-xs tabular-nums">
                     <span>Peak</span>
                     <span>{s ? rate(s.peak_bps) : "–"}</span>
                     <span className="inline-flex items-center gap-1">
@@ -211,15 +211,15 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <Spark values={points.map((p) => p.failures)} color="var(--color-destructive)" />
-                  <div className={cn("font-mono text-xs tabular-nums", s && s.failures > 0 ? "text-destructive" : "text-muted-foreground")}>{failures}</div>
+                  <div className={cn("text-xs tabular-nums", s && s.failures > 0 ? "text-destructive" : "text-muted-foreground")}>{failures}</div>
                   {s && s.retried > 0 && (
-                    <div className="text-muted-foreground flex items-center gap-1 font-mono text-xs tabular-nums">
+                    <div className="text-muted-foreground flex items-center gap-1 text-xs tabular-nums">
                       {count(s.retried)} recovered
                       <InfoTip label="About recovered">Failed attempts that a retry or another provider recovered.</InfoTip>
                     </div>
                   )}
                   {s && (s.trips > 0 || s.connect_failures > 0) && (
-                    <div className="text-muted-foreground flex items-center gap-1 font-mono text-xs tabular-nums">
+                    <div className="text-muted-foreground flex items-center gap-1 text-xs tabular-nums">
                       {count(s.trips, "trip")} · {count(s.connect_failures)} connect
                       <InfoTip label="About trips">Circuit breaker openings, and connections that could not be opened.</InfoTip>
                     </div>
@@ -227,9 +227,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 </TableCell>
                 <TableCell className="hidden md:table-cell">
                   <Spark values={points.map((p) => p.missing)} color="var(--color-warning)" />
-                  <div className={cn("font-mono text-xs tabular-nums", s && s.missing > 0 ? "text-warning-text" : "text-muted-foreground")}>{missing}</div>
+                  <div className={cn("text-xs tabular-nums", s && s.missing > 0 ? "text-warning-text" : "text-muted-foreground")}>{missing}</div>
                 </TableCell>
-                <TableCell className="text-right font-mono tabular-nums">
+                <TableCell className="text-right tabular-nums">
                   {latency(s?.p50_us)}
                   {s?.p95_us != null && (
                     <div className="text-muted-foreground text-xs">
@@ -285,18 +285,19 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
                     {s?.label ?? w.workload}
                   </span>
                 </TableCell>
-                <TableCell className="text-right font-mono tabular-nums">
+                <TableCell className="text-right tabular-nums">
                   {bytes(w.bytes)}
                   <div className="text-muted-foreground text-xs">{pct(w.bytes, total)}</div>
                 </TableCell>
-                <TableCell className="hidden text-right font-mono tabular-nums sm:table-cell">{count(w.requests)}</TableCell>
-                <TableCell className={cn("hidden text-right font-mono tabular-nums md:table-cell", w.failures > 0 && "text-destructive")}>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">{count(w.requests)}</TableCell>
+                <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.failures > 0 && "text-destructive")}>
                   {w.failures > 0 ? `${count(w.failures)} · ${pct(w.failures, w.requests)}` : "0"}
                 </TableCell>
-                <TableCell className={cn("hidden text-right font-mono tabular-nums md:table-cell", w.missing > 0 && "text-warning-text")}>
+                {/* Health checks miss by design: they look for articles a provider lost, so their misses stay neutral. */}
+                <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.missing > 0 && w.workload !== "health" && "text-warning-text")}>
                   {w.missing > 0 ? `${count(w.missing)} · ${pct(w.missing, w.requests)}` : "0"}
                 </TableCell>
-                <TableCell className="text-right font-mono tabular-nums">
+                <TableCell className="text-right tabular-nums">
                   {latency(w.p50_us)}
                   {w.p95_us != null && <div className="text-muted-foreground text-xs">p95 {latency(w.p95_us)}</div>}
                 </TableCell>
@@ -344,8 +345,8 @@ const TopReads = memo(function TopReads({ history: h, span }: { history: History
                   <div className="bg-primary h-full rounded-full" style={{ width: `${most > 0 ? (r.served / most) * 100 : 0}%` }} />
                 </div>
               </TableCell>
-              <TableCell className="text-right font-mono tabular-nums">{bytes(r.served)}</TableCell>
-              <TableCell className="text-right font-mono tabular-nums">{count(r.reads)}</TableCell>
+              <TableCell className="text-right tabular-nums">{bytes(r.served)}</TableCell>
+              <TableCell className="text-right tabular-nums">{count(r.reads)}</TableCell>
               <TableCell className="text-muted-foreground hidden text-right sm:table-cell" title={stamp(r.last_read_at)}>
                 {ago(r.last_read_at)}
               </TableCell>
@@ -393,8 +394,8 @@ const Apps = memo(function Apps({ history: h, span }: { history: History; span: 
                   <div className="bg-primary h-full rounded-full" style={{ width: `${most > 0 ? (a.served / most) * 100 : 0}%` }} />
                 </div>
               </TableCell>
-              <TableCell className="text-right font-mono tabular-nums">{bytes(a.served)}</TableCell>
-              <TableCell className="text-right font-mono tabular-nums">{count(a.reads)}</TableCell>
+              <TableCell className="text-right tabular-nums">{bytes(a.served)}</TableCell>
+              <TableCell className="text-right tabular-nums">{count(a.reads)}</TableCell>
               <TableCell className="text-muted-foreground hidden text-right sm:table-cell">{readTime(a.open_ms)}</TableCell>
             </TableRow>
           ))}
@@ -493,7 +494,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
               {reasons.map(([reason, n], i) => (
                 <span key={reason} className="inline-flex items-center gap-1.5">
                   <span className="size-2 rounded-full" style={{ background: reasonColors[i % reasonColors.length] }} aria-hidden />
-                  {reason} <span className="text-muted-foreground font-mono tabular-nums">{count(n)}</span>
+                  {reason} <span className="text-muted-foreground tabular-nums">{count(n)}</span>
                 </span>
               ))}
             </div>
@@ -511,7 +512,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
                 <div className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
                   <div className="bg-warning/80 h-full rounded-full" style={{ width: `${(n / misses[0]![1]) * 100}%` }} />
                 </div>
-                <span className="w-16 text-right font-mono tabular-nums">{count(n)}</span>
+                <span className="w-16 text-right tabular-nums">{count(n)}</span>
                 <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{pct(n, t.rescues)}</span>
               </div>
             ))}

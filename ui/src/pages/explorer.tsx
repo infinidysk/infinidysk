@@ -37,6 +37,7 @@ import { Switch } from "@/components/ui/switch";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from "@/components/ui/sheet";
 import {
   CheckStatus,
   checkRepairs,
@@ -647,189 +648,193 @@ function Details({
   useEffect(() => {
     if (gone) onClose();
   }, [gone, onClose]);
-  const card = useRef<HTMLDivElement>(null);
-  useEffect(() => {
-    card.current?.scrollIntoView({
-      behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth",
-      block: "nearest",
-    });
-  }, [details.isSuccess]);
+  const entry = details.data?.entry;
+  // Explorer unmounts these details on close, so the sheet cannot hand focus back. Return it to the row that opened
+  // them, unless something else (the player) already took it.
+  const [opener] = useState(() => document.activeElement);
+  useEffect(
+    () => () => {
+      requestAnimationFrame(() => {
+        const lost = !document.activeElement || document.activeElement === document.body;
+        if (lost && opener instanceof HTMLElement && opener.isConnected) opener.focus();
+      });
+    },
+    [opener],
+  );
 
+  // A sheet from the right (DESIGN.md › Modality: detail views), so the list keeps its place.
   return (
-    <Panel ref={card} className="mt-4 scroll-mt-4 p-4">
-      {details.isPending ? (
-        <Loading />
-      ) : details.isError ? (
-        <div className="flex items-start gap-3">
-          <Failure error={details.error} className="min-w-0 flex-1" />
-          <IconButton label="Close details" onClick={onClose}>
-            <X />
-          </IconButton>
-        </div>
-      ) : (
-        (() => {
-          const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
-          const file = entry.kind === "file";
-          return (
-            <div className="space-y-4">
-              <div className="flex items-start justify-between gap-3">
-                <div className="min-w-0">
-                  <h2 className="truncate font-medium" title={entry.name}>
-                    <ReleaseName name={entry.name} />
-                  </h2>
-                  <p className="text-muted-foreground truncate font-mono text-xs" title={entry.path}>
-                    {entry.path}
-                  </p>
-                </div>
-                <IconButton label="Close details" onClick={onClose}>
-                  <X />
-                </IconButton>
-              </div>
-              <div className="flex flex-wrap gap-2">
-                {file && playable(entry.name) && (
-                  <Button size="sm" onClick={() => actions.play(entry)}>
-                    <Play />
-                    Play
-                  </Button>
-                )}
-                {file && (
-                  <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
-                    <Download />
-                    Download
-                  </Button>
-                )}
-                {file && (
-                  <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
-                    <Copy />
-                    Copy stream link
-                  </Button>
-                )}
-                {has_nzb && (
-                  <Button variant="outline" size="sm" asChild>
-                    <a href={`/api/v1/files/${id}/nzb`} download>
-                      <FileArchive />
-                      Export NZB
-                    </a>
-                  </Button>
-                )}
-                {file && (
-                  <>
-                    <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
-                      <Stethoscope />
-                      Re-check
+    <Sheet open onOpenChange={(open) => !open && onClose()}>
+      <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
+        <SheetHeader className="border-b pr-12">
+          <SheetTitle className="wrap-anywhere">{entry ? <ReleaseName name={entry.name} /> : "File details"}</SheetTitle>
+          <SheetDescription className="font-mono text-xs break-all">{entry?.path ?? "\u00a0"}</SheetDescription>
+        </SheetHeader>
+        <div className="min-h-0 flex-1 overflow-y-auto p-4">
+          {details.isPending ? (
+            <Loading />
+          ) : details.isError ? (
+            <Failure error={details.error} />
+          ) : (
+            (() => {
+              const { entry, checks, job, links, segments, contents, has_nzb, media } = details.data;
+              const file = entry.kind === "file";
+              return (
+                <div className="space-y-6">
+                  <div className="flex flex-wrap gap-2">
+                    {file && playable(entry.name) && (
+                      // The player is a dialog of its own; close these details first so modals never stack.
+                      <Button
+                        size="sm"
+                        onClick={() => {
+                          onClose();
+                          actions.play(entry);
+                        }}
+                      >
+                        <Play />
+                        Play
+                      </Button>
+                    )}
+                    {file && (
+                      <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
+                        <Download />
+                        Download
+                      </Button>
+                    )}
+                    {file && (
+                      <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
+                        <Copy />
+                        Copy stream link
+                      </Button>
+                    )}
+                    {has_nzb && (
+                      <Button variant="outline" size="sm" asChild>
+                        <a href={`/api/v1/files/${id}/nzb`} download>
+                          <FileArchive />
+                          Export NZB
+                        </a>
+                      </Button>
+                    )}
+                    {file && (
+                      <>
+                        <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
+                          <Stethoscope />
+                          Re-check
+                        </Button>
+                        <ConfirmButton
+                          variant="outline"
+                          disabled={repair.isPending}
+                          label={
+                            <>
+                              <Wrench />
+                              Repair via Arr
+                            </>
+                          }
+                          title="Repair via Arr?"
+                          message="The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives."
+                          confirm="Repair via Arr"
+                          onConfirm={() => repair.mutate()}
+                        />
+                      </>
+                    )}
+                    {media?.available && (
+                      <Button variant="outline" size="sm" disabled={analyze.isPending || media.pending} onClick={() => analyze.mutate()}>
+                        <ScanSearch />
+                        {media.info || media.outcome ? "Re-analyze" : "Analyze"}
+                      </Button>
+                    )}
+                    <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
+                      <Trash2 />
+                      Remove
                     </Button>
-                    <ConfirmButton
-                      variant="outline"
-                      disabled={repair.isPending}
-                      label={
-                        <>
-                          <Wrench />
-                          Repair via Arr
-                        </>
-                      }
-                      title="Repair via Arr?"
-                      message="The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives."
-                      confirm="Repair via Arr"
-                      onConfirm={() => repair.mutate()}
-                    />
-                  </>
-                )}
-                {media?.available && (
-                  <Button variant="outline" size="sm" disabled={analyze.isPending || media.pending} onClick={() => analyze.mutate()}>
-                    <ScanSearch />
-                    {media.info || media.outcome ? "Re-analyze" : "Analyze"}
-                  </Button>
-                )}
-                <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
-                  <Trash2 />
-                  Remove
-                </Button>
-              </div>
-              {file && <Par2Actions id={id} hasNzb={has_nzb} />}
-              <div className="grid gap-6 lg:grid-cols-2">
-                <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
-                  <Fact label="Kind">
-                    {entry.kind === "directory" ? "Folder" : entry.storage === "multipart" ? "Archive or multipart file" : "File"}
-                  </Fact>
-                  <Fact label="Size">{entry.size != null ? bytes(entry.size) : "–"}</Fact>
-                  {entry.kind !== "directory" && (
-                    <Fact label="Encrypted">{entry.encrypted ? "Yes, decrypted on read" : "No"}</Fact>
-                  )}
-                  {contents && (
-                    <Fact label="Contents">
-                      {contents.files} files in {contents.directories} folders, {bytes(contents.bytes)}
-                    </Fact>
-                  )}
-                  {entry.added && <Fact label="Added">{stamp(entry.added)}</Fact>}
-                  <Fact label="Health">
-                    <HealthStatus entry={entry} />
-                  </Fact>
-                  {entry.last_check && <Fact label="Last check">{stamp(entry.last_check)}</Fact>}
-                  {entry.next_check && <Fact label="Next check">{stamp(entry.next_check)}</Fact>}
-                  {segments && (
-                    <Fact label="Segments">
-                      {segments.segments.toLocaleString()}
-                      {segments.parts > 1 && ` in ${segments.parts} parts`}
-                      {segments.missing > 0 && <span className="text-destructive"> · {segments.missing} missing</span>}
-                      {segments.corrupt > 0 && <span className="text-destructive"> · {segments.corrupt} corrupt</span>}
-                    </Fact>
-                  )}
-                  {job && (
-                    <Fact label="Job">
-                      <span className="break-all">{job.name}</span>
-                      <span className="text-muted-foreground"> · {job.status}</span>
-                    </Fact>
-                  )}
-                  {job && <Fact label="NZB">{job.file_name}</Fact>}
-                  {(job?.category ?? entry.category) && <Fact label="Category">{job?.category ?? entry.category}</Fact>}
-                  <Fact label="ID">
-                    <span className="font-mono text-xs">{id}</span>
-                  </Fact>
-                </dl>
-                <div className="min-w-0 space-y-4">
-                  {media && <Media media={media} />}
-                  {file && <ReadHistory id={id} />}
-                  <div>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Mount paths</h3>
-                    {links.length === 0 ? (
-                      <p className="text-muted-foreground">No stable mount path; library symlinks cannot point here.</p>
-                    ) : (
-                      <ul className="space-y-0.5">
-                        {links.map((l) => (
-                          <li key={l} className="font-mono text-xs break-all">
-                            {l}
-                          </li>
-                        ))}
-                      </ul>
-                    )}
                   </div>
-                  <div>
-                    <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Health history</h3>
-                    {checks.length === 0 ? (
-                      <p className="text-muted-foreground">Not checked yet.</p>
-                    ) : (
-                      <ul className="space-y-1">
-                        {checks.map((c) => (
-                          <li key={c.created_at} className="flex items-baseline gap-3">
-                            <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
-                              {ago(c.created_at)}
-                            </span>
-                            <span className="min-w-0">
-                              <CheckStatus check={c} />
-                              {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
-                            </span>
-                          </li>
-                        ))}
-                      </ul>
-                    )}
+                  {file && <Par2Actions id={id} hasNzb={has_nzb} />}
+                  <div className="grid gap-6">
+                    <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
+                      <Fact label="Kind">
+                        {entry.kind === "directory" ? "Folder" : entry.storage === "multipart" ? "Archive or multipart file" : "File"}
+                      </Fact>
+                      <Fact label="Size">{entry.size != null ? bytes(entry.size) : "–"}</Fact>
+                      {entry.kind !== "directory" && (
+                        <Fact label="Encrypted">{entry.encrypted ? "Yes, decrypted on read" : "No"}</Fact>
+                      )}
+                      {contents && (
+                        <Fact label="Contents">
+                          {contents.files} files in {contents.directories} folders, {bytes(contents.bytes)}
+                        </Fact>
+                      )}
+                      {entry.added && <Fact label="Added">{stamp(entry.added)}</Fact>}
+                      <Fact label="Health">
+                        <HealthStatus entry={entry} />
+                      </Fact>
+                      {entry.last_check && <Fact label="Last check">{stamp(entry.last_check)}</Fact>}
+                      {entry.next_check && <Fact label="Next check">{stamp(entry.next_check)}</Fact>}
+                      {segments && (
+                        <Fact label="Segments">
+                          {segments.segments.toLocaleString()}
+                          {segments.parts > 1 && ` in ${segments.parts} parts`}
+                          {segments.missing > 0 && <span className="text-destructive"> · {segments.missing} missing</span>}
+                          {segments.corrupt > 0 && <span className="text-destructive"> · {segments.corrupt} corrupt</span>}
+                        </Fact>
+                      )}
+                      {job && (
+                        <Fact label="Job">
+                          <span className="break-all">{job.name}</span>
+                          <span className="text-muted-foreground"> · {job.status}</span>
+                        </Fact>
+                      )}
+                      {job && <Fact label="NZB">{job.file_name}</Fact>}
+                      {(job?.category ?? entry.category) && <Fact label="Category">{job?.category ?? entry.category}</Fact>}
+                      <Fact label="ID">
+                        <span className="font-mono text-xs">{id}</span>
+                      </Fact>
+                    </dl>
+                    <div className="min-w-0 space-y-4">
+                      {media && <Media media={media} />}
+                      {file && <ReadHistory id={id} />}
+                      <div>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Mount paths</h3>
+                        {links.length === 0 ? (
+                          <p className="text-muted-foreground">No stable mount path; library symlinks cannot point here.</p>
+                        ) : (
+                          <ul className="space-y-0.5">
+                            {links.map((l) => (
+                              <li key={l} className="font-mono text-xs break-all">
+                                {l}
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                      <div>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Health history</h3>
+                        {checks.length === 0 ? (
+                          <p className="text-muted-foreground">Not checked yet.</p>
+                        ) : (
+                          <ul className="space-y-1">
+                            {checks.map((c) => (
+                              <li key={c.created_at} className="flex items-baseline gap-3">
+                                <span className="text-muted-foreground w-28 shrink-0" title={stamp(c.created_at)}>
+                                  {ago(c.created_at)}
+                                </span>
+                                <span className="min-w-0">
+                                  <CheckStatus check={c} />
+                                  {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
+                                </span>
+                              </li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    </div>
                   </div>
                 </div>
-              </div>
-            </div>
-          );
-        })()
-      )}
-    </Panel>
+              );
+            })()
+          )}
+        </div>
+      </SheetContent>
+    </Sheet>
   );
 }
 

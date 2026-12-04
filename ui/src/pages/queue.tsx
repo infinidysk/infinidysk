@@ -6,6 +6,7 @@ import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bytes, duration, stamp } from "../format";
 import { useSettings } from "../settings";
+import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -95,19 +96,25 @@ function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
   }
 }
 
-/** The release name, with an optional reason under it, such as why an import failed. */
-function Name({ name, href, reason }: { name: string; href?: string; reason?: string }) {
+/**
+ * The release name, with an optional reason under it, such as why an import failed.
+ * Below `sm` the name wraps to two lines and `meta` shows the hidden size and time, so
+ * jobs that share a long prefix stay distinguishable on a phone.
+ */
+function Name({ name, href, reason, meta }: { name: string; href?: string; reason?: string; meta?: string }) {
+  const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
     <TableCell className="w-full max-w-0">
       {href ? (
-        <Link to={href} className="block truncate font-medium hover:underline" title={name}>
+        <Link to={href} className={cn(nameClass, "hover:underline")} title={name}>
           <ReleaseName name={name} />
         </Link>
       ) : (
-        <div className="truncate font-medium" title={name}>
+        <div className={nameClass} title={name}>
           <ReleaseName name={name} />
         </div>
       )}
+      {meta && <div className="text-muted-foreground text-xs tabular-nums sm:hidden">{meta}</div>}
       {reason && (
         <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
           {reason}
@@ -284,7 +291,7 @@ function ArrIssues() {
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {issues.length === 1 ? "1 download needs" : `${issues.length} downloads need`} you in the Arr before it can import
+            {issues.length === 1 ? "1 download needs you in the Arr before it can import" : `${issues.length} downloads need you in the Arr before they can import`}
           </AlertTitle>
           <AlertDescription>
             <div>{instances.map((i) => `${i.downloads.length} in ${i.name}`).join(" · ")}</div>
@@ -505,7 +512,7 @@ export function Queue() {
                   <TableBody>
                     {active.map((job) => (
                       <TableRow key={job.id}>
-                        <Name name={job.name} />
+                        <Name name={job.name} meta={`${bytes(job.total_bytes)} · ${ago(job.created_at)}`} />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
                         <TableCell>
@@ -561,6 +568,7 @@ export function Queue() {
                           name={job.name}
                           href={job.status === "completed" && job.path ? `/explorer?${new URLSearchParams({ search: `${job.path}/` })}` : undefined}
                           reason={job.status === "failed" ? job.fail_message?.split("\n", 1)[0] : undefined}
+                          meta={`${bytes(job.total_bytes)} · ${ago(job.created_at)}`}
                         />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>

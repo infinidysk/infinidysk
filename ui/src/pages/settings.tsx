@@ -288,15 +288,25 @@ function SecretField({
   const name = /^[A-Z]{2}/.test(label) ? label : label.toLowerCase();
   // A plain password is a short control; keys with buttons need the full width.
   const short = !generate && !reveal && !action;
-  const show = async () => {
-    if (!reveal) return;
+  const show = async (): Promise<string | undefined> => {
+    if (!reveal) return undefined;
     setFailed(undefined);
     try {
       const key = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }));
       setRevealed(key.value);
+      return key.value;
     } catch (e) {
       setFailed(e instanceof Error ? e.message : "Could not reveal the key");
+      return undefined;
     }
+  };
+  // A stored key copies without a Reveal first: Copy fetches it, and it stays shown if the clipboard refuses.
+  const copy = async () => {
+    const text = plain ?? (await show());
+    if (text == null) return;
+    await copyText(text)
+      .then(() => toast.success("Copied"))
+      .catch((e: Error) => toast.error(e.message));
   };
   return (
     <Field
@@ -331,6 +341,11 @@ function SecretField({
             <Eye />
           </IconButton>
         )}
+        {(plain || (reveal && stored)) && (
+          <IconButton variant="outline" size="icon" label={`Copy ${name}`} onClick={() => void copy()}>
+            <Copy />
+          </IconButton>
+        )}
         {generate && !locked && (
           <Button
             type="button"
@@ -344,20 +359,6 @@ function SecretField({
             <KeyRound />
             Generate
           </Button>
-        )}
-        {plain && (
-          <IconButton
-            variant="outline"
-            size="icon"
-            label={`Copy ${name}`}
-            onClick={() =>
-              void copyText(plain)
-                .then(() => toast.success("Copied"))
-                .catch((e: Error) => toast.error(e.message))
-            }
-          >
-            <Copy />
-          </IconButton>
         )}
         {!locked && action}
       </div>
@@ -454,6 +455,8 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
           <Input
             aria-label="Folder as the Arrs see it"
             className="order-last col-span-2 font-mono sm:order-none sm:col-span-1"
+            // Empty means the same path, so the folder here is the example.
+            placeholder={d.path || "/tv"}
             pattern="/.*"
             disabled={locked}
             value={d.arr_path}
@@ -686,7 +689,8 @@ export function Settings() {
                     id="sab-url-base"
                     label="URL base"
                     value={address.pathname.replace(/\/+$/, "")}
-                    placeholder="Leave empty"
+                    placeholder="–"
+                    hint={address.pathname.replace(/\/+$/, "") ? undefined : "None. Leave URL base empty in the Arr."}
                   />
                   <SecretField
                     id="sab-key"
@@ -774,7 +778,7 @@ export function Settings() {
                   <p className="text-muted-foreground text-xs">
                     {saved.imports.strategy === "symlinks" ? (
                       <>
-                        Symlinks point into the mount, so it must be up here and on the media server's host (
+                        Symlinks point into the mount, so it must be up here and on the media server’s host (
                         <Link to="/settings/mount" className={inlineLink}>
                           Settings → Mount
                         </Link>
@@ -822,7 +826,7 @@ export function Settings() {
                     <Field
                       id="strm-dir"
                       label={label("Completed STRM directory", "imports.strm_dir")}
-                      hint="An absolute path, shared with your Arrs: each download's STRM files are written here for them to import. Created if missing."
+                      hint="An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing."
                       error={invalid("imports.strm_dir")}
                     >
                       <Input
@@ -1190,7 +1194,7 @@ export function Settings() {
                   <Toggle
                     id="rclone-rc-enabled"
                     label={label("Notify rclone of directory changes", "rclone_rc.enabled")}
-                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Changes take effect after restart."
+                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Takes effect after a restart."
                     disabled={locked("rclone_rc.enabled")}
                     checked={draft.rclone_rc.enabled}
                     onChange={(enabled) => patch("rclone_rc", { enabled })}
@@ -1371,7 +1375,7 @@ export function Settings() {
                     label={label(
                       "Issuer URL",
                       "auth.oidc.issuer",
-                      "Your identity provider's issuer, exactly as it publishes it. Leave empty to turn SSO off.",
+                      "Your identity provider’s issuer, exactly as it publishes it. Leave empty to turn SSO off.",
                     )}
                     hint="Such as https://auth.example.com/application/o/infinidysk/ or https://keycloak.example.com/realms/media."
                     error={invalid("auth.oidc.issuer")}

@@ -313,7 +313,7 @@ export function ProviderSheet({
           </FieldGroup>
 
           <FieldGroup title="Connections">
-            <Field id="connections" label="Connections" layout="horizontal" hint="Your plan's connection limit.">
+            <Field id="connections" label="Connections" layout="horizontal" hint="Your plan’s connection limit.">
               <Input
                 id="connections"
                 type="number"

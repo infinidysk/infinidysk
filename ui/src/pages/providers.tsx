@@ -53,7 +53,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ago } from "../format";
+import { ago, bytes } from "../format";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -66,7 +66,7 @@ type ConnectionStatus = Schemas["ProviderStatus"];
 const USAGE = ["provider-usage"];
 const STATUS = ["provider-status"];
 
-/** Decimal gigabytes, as providers sell quotas. */
+/** Decimal gigabytes, as providers sell quotas; usage without a quota uses `bytes()`. */
 const gb = (n: number) => `${(n / 1e9).toFixed(n < 1e10 ? 2 : 1)} GB`;
 const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
@@ -439,7 +439,7 @@ function UsageLine({ usage }: { usage: Usage }) {
         </div>
       )}
       <span className="text-muted-foreground truncate tabular-nums">
-        {usage.cap != null ? `${gb(usage.used)} of ${gb(usage.cap)}` : `${gb(usage.used)} since ${day(usage.since)}`}
+        {usage.cap != null ? `${gb(usage.used)} of ${gb(usage.cap)}` : `${bytes(usage.used)} since ${day(usage.since)}`}
         {usage.resets_at != null && usage.cap != null && ` · resets ${day(usage.resets_at)}`}
       </span>
       {usage.exhausted && <Badge variant="destructive">Quota used up</Badge>}
@@ -532,7 +532,7 @@ const connection: Record<ConnectionStatus["state"], { tone: Tone; label: string;
   connected: { tone: "success", label: "Connected", hint: "Logged in; the last connection opened fine." },
   waiting: { tone: "muted", label: "Not connected yet", hint: "Nothing has needed this provider since it was saved." },
   paused: { tone: "warning", label: "Paused", hint: "Requests failed, so this provider rests before the next try." },
-  failing: { tone: "destructive", label: "Can't connect", hint: "No connection could be opened; the reason is below." },
+  failing: { tone: "destructive", label: "Can’t connect", hint: "No connection could be opened; the reason is below." },
 };
 
 function ConnectionState({ status }: { status: ConnectionStatus }) {
@@ -623,11 +623,11 @@ function Row({
           )}
           {provider.enabled && status && <ConnectionState status={status} />}
         </div>
-        <div className="text-muted-foreground truncate font-mono text-xs">
+        <div className="text-muted-foreground font-mono text-xs wrap-anywhere sm:truncate">
           {provider.username && `${provider.username}@`}
           {provider.hostname}:{provider.port}
         </div>
-        <div className="text-muted-foreground truncate text-xs">
+        <div className="text-muted-foreground text-xs sm:truncate">
           {provider.max_connections} connections · depth {provider.pipeline_depth}
           {provider.tls ? "" : " · no TLS"}
           {speed && (

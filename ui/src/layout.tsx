@@ -140,7 +140,7 @@ export function NewBuild() {
         {stuck ? (
           <p>
             Reloading still loads the previous version, so a cache between this browser and infinidysk serves an old
-            copy of the page. Clear this site's data in the browser, or the cache of your reverse proxy.
+            copy of the page. Clear this site’s data in the browser, or the cache of your reverse proxy.
           </p>
         ) : (
           <p>This tab still runs the previous version. It reloads when you change pages.</p>
@@ -337,7 +337,7 @@ export function Nav() {
                     aria-hidden
                     className={cn(
                       "min-w-5 rounded-full px-1.5 text-center text-xs leading-5 tabular-nums",
-                      c.warning ? "bg-warning/15 text-warning-text" : "bg-foreground/10 text-muted-foreground",
+                      c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
                     )}
                   >
                     {c.count.toLocaleString()}
