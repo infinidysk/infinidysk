@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -533,12 +534,15 @@ impl Endpoint {
 /// One NNTP connection. BODY and STAT requests may be pipelined: queue with
 /// [`send_body`](Self::send_body) / [`send_stat`](Self::send_stat),
 /// [`flush`](Self::flush), then read the replies in order with
-/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat).
+/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat). A 222 or 223 that
+/// names another article than the one its request asked for fails as
+/// [`Error::WrongArticle`].
 pub struct Connection {
     stream: BufReader<Metered>,
     line: Vec<u8>,
     write_buf: Vec<u8>,
-    pending: usize,
+    /// Message-ids of the requests sent or queued and not yet answered, oldest first.
+    pending: VecDeque<String>,
     timeout: Duration,
     timing: Timing,
     bandwidth: Option<Arc<Bandwidth>>,
@@ -638,7 +642,7 @@ impl Connection {
             ),
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
-            pending: 0,
+            pending: VecDeque::new(),
             timeout: timeout_after,
             timing: Timing::default(),
             // Set after login, so the connect deadline never covers a local limit wait.
@@ -709,8 +713,8 @@ impl Connection {
 
     /// Requests not yet answered by [`read_body`](Self::read_body).
     #[must_use]
-    pub const fn pending(&self) -> usize {
-        self.pending
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     /// Fetches and decodes one body (message-id without angle brackets).
@@ -735,26 +739,24 @@ impl Connection {
         self.write_buf.extend_from_slice(command);
         self.write_buf.extend_from_slice(message_id.as_bytes());
         self.write_buf.extend_from_slice(b">\r\n");
-        self.pending += 1;
+        self.pending.push_back(message_id.to_owned());
         Ok(())
     }
 
     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
     pub async fn read_stat(&mut self) -> Result<(), Error> {
-        self.take_pending()?;
+        let requested = self.take_pending()?;
         match self.read_status().await? {
-            223 => Ok(()),
+            223 => check_reply_id(&self.line, &requested),
             423 | 430 | 451 => Err(Error::NotFound),
             code => Err(self.unexpected(code)),
         }
     }
 
-    fn take_pending(&mut self) -> Result<(), Error> {
-        self.pending = self
-            .pending
-            .checked_sub(1)
-            .ok_or(Error::InvalidArgument("no pending request"))?;
-        Ok(())
+    fn take_pending(&mut self) -> Result<String, Error> {
+        self.pending
+            .pop_front()
+            .ok_or(Error::InvalidArgument("no pending request"))
     }
 
     /// Waits silently on an idle connection until the provider closes it or sends
@@ -778,7 +780,7 @@ impl Connection {
     /// close. Best effort within [`QUIT_WAIT`]. With replies still owed it only closes,
     /// since QUIT would queue behind them.
     pub async fn quit(mut self) {
-        if self.pending > 0 {
+        if !self.pending.is_empty() {
             return;
         }
         self.write_buf.clear();
@@ -825,7 +827,7 @@ impl Connection {
         expect: Option<Expect>,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
-        self.take_pending()?;
+        let requested = self.take_pending()?;
         self.timing = Timing::default();
         let code = self.read_status().await?;
         replied();
@@ -834,7 +836,9 @@ impl Connection {
             link.set(Phase::Transfer);
         }
         match code {
-            222 => {}
+            // Before any line of the article is read, so nothing of another article is
+            // decoded, published or delivered.
+            222 => check_reply_id(&self.line, &requested)?,
             // 451 is a provider-specific "article unavailable".
             423 | 430 | 451 => return Err(Error::NotFound),
             code => return Err(self.unexpected(code)),
@@ -1151,15 +1155,50 @@ impl Connection {
 }
 
 pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
-    if message_id.is_empty()
-        || message_id.len() > MAX_MESSAGE_ID_LEN
-        || !message_id
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
-    {
+    if !is_message_id(message_id.as_bytes()) {
         return Err(Error::InvalidArgument("message-id"));
     }
     Ok(())
+}
+
+/// A message-id without its angle brackets that we would send.
+fn is_message_id(id: &[u8]) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+}
+
+/// Checks the message-id a 222 or 223 status line names against the one requested.
+/// The id is the first word after the code, or the second when the first is the article
+/// number; later words are free text. A reply without one (`222 body follows`, `223 0`)
+/// passes. A named id must match byte for byte: two ids differing only in case are two
+/// articles. A word that starts like an id but is not one we could have sent (`<`, `<>`,
+/// `<a`, `<a><b>`) fails as [`Error::Protocol`], never as another article.
+fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
+    let mut words = line
+        .get(3..)
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    let mut word = words.next();
+    if word.is_some_and(|w| w.iter().all(u8::is_ascii_digit)) {
+        word = words.next();
+    }
+    let Some(word) = word.filter(|w| w.first() == Some(&b'<')) else {
+        return Ok(());
+    };
+    match word.strip_prefix(b"<").and_then(|w| w.strip_suffix(b">")) {
+        Some(id) if is_message_id(id) => {
+            if id == requested.as_bytes() {
+                Ok(())
+            } else {
+                Err(Error::WrongArticle)
+            }
+        }
+        _ => Err(Error::Protocol),
+    }
 }
 
 fn is_terminator(line: &[u8]) -> bool {
@@ -1285,5 +1324,39 @@ mod tests {
         payment.await;
         assert_eq!(conn.stream.get_ref().unpaid, 0);
         assert_eq!(usage.used(), debt);
+    }
+
+    #[test]
+    fn a_reply_id_is_checked_only_where_the_id_belongs() {
+        let check = |line: &str| check_reply_id(line.as_bytes(), "a@test");
+        // Named and matching, with or without the article number.
+        assert!(check("222 0 <a@test> body follows\r\n").is_ok());
+        assert!(check("223 <a@test>\r\n").is_ok());
+        assert!(check("222 12\t<a@test>\r\n").is_ok());
+        // Omitted: short replies pass, and free text after the id field is never read.
+        assert!(check("222 body follows\r\n").is_ok());
+        assert!(check("223 0\r\n").is_ok());
+        assert!(check("222\r\n").is_ok());
+        assert!(check("222 0 body follows <b@test>\r\n").is_ok());
+        // Another article, including one differing only in case.
+        assert!(matches!(
+            check("223 0 <b@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        assert!(matches!(
+            check("222 <A@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        // A damaged id where the server meant to send one.
+        for line in [
+            "222 0 <\r\n",
+            "222 0 <>\r\n",
+            "223 <a@test\r\n",
+            "222 0 <a b>\r\n",
+            "222 0 <a@test><b@test>\r\n",
+            "223 0 <<a@test>>\r\n",
+        ] {
+            assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
+        }
     }
 }
