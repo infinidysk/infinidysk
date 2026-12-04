@@ -164,8 +164,15 @@ impl Error {
     #[must_use]
     pub fn connect_problem(&self) -> String {
         match self {
+            // RFC 4643 481 and 482, and RFC 2980 452, are about the login itself. Other codes
+            // at login, such as `502 Too many connections`, are not, so the server's own text
+            // carries the reason.
+            Self::AuthRejected {
+                code: code @ (452 | 481 | 482),
+                reply,
+            } => format!("The server rejected the username or password: {code} {reply}"),
             Self::AuthRejected { code, reply } => {
-                format!("The server rejected the username or password: {code} {reply}")
+                format!("The server refused the login: {code} {reply}")
             }
             Self::Timeout => "The server did not answer in time.".to_owned(),
             Self::Closed => "The server closed the connection.".to_owned(),
@@ -219,5 +226,29 @@ impl Error {
             self,
             Self::Yenc(_) | Self::CrcMismatch { .. } | Self::TooLarge | Self::Placement(_)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Error;
+
+    #[test]
+    fn only_login_codes_blame_the_username_or_password() {
+        let rejected = |code: u16, reply: &str| {
+            Error::AuthRejected {
+                code,
+                reply: reply.into(),
+            }
+            .connect_problem()
+        };
+        assert_eq!(
+            rejected(481, "Authentication failed"),
+            "The server rejected the username or password: 481 Authentication failed"
+        );
+        assert_eq!(
+            rejected(502, "Too many connections."),
+            "The server refused the login: 502 Too many connections."
+        );
     }
 }
