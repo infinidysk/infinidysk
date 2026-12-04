@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use infinidysk_core::{BlobId, ItemId, ItemKind, name::fold};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteJournalMode, SqliteOpenHandles, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
 };
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast};
 use uuid::Uuid;
@@ -216,40 +217,30 @@ impl Error {
     }
 }
 
-/// Connections one SQLite pool holds.
-const SQLITE_CONNECTIONS: u32 = 10;
-
-/// Opens a SQLite pool with all its connections, and keeps them until the pool closes.
-///
-/// sqlx opens a pool connection inside the query that needs it. When that query's task
-/// stops first, the connection's thread still opens the file and closes it later, after
-/// `close` returned: the WAL file is back for a moment and whoever moves the files next
-/// takes it along. A pool that never opens a connection after this has no such thread.
-// ponytail: a connection whose thread died is replaced inside a query again. Counting
-// open handles needs a hook in sqlx's connection thread.
+/// Opens a SQLite pool whose connections count their handles in the returned counter.
 async fn sqlite_pool(
     pool: SqlitePoolOptions,
     options: SqliteConnectOptions,
-) -> Result<SqlitePool, sqlx::Error> {
-    let pool = pool
-        .max_connections(SQLITE_CONNECTIONS)
-        .idle_timeout(None)
-        .max_lifetime(None)
-        .connect_lazy_with(options);
-    let mut open = Vec::new();
-    for _ in 0..SQLITE_CONNECTIONS {
-        match pool.acquire().await {
-            Ok(connection) => open.push(connection),
-            Err(error) => {
-                for connection in open {
-                    let _ = connection.close().await;
-                }
-                pool.close().await;
-                return Err(error);
-            }
-        }
+) -> Result<(SqlitePool, SqliteOpenHandles), sqlx::Error> {
+    let handles = SqliteOpenHandles::new();
+    let pool = pool.connect_lazy_with(options.open_handles(&handles));
+    // As `connect_with` does: one connection proves the database opens.
+    if let Err(error) = pool.acquire().await {
+        close_sqlite(&pool, &handles).await;
+        return Err(error);
     }
-    Ok(pool)
+    Ok((pool, handles))
+}
+
+/// Closes a SQLite pool and waits until no connection holds the database files open.
+///
+/// `close` alone can return while a connection still closes its handle on its own
+/// thread: one whose connect was abandoned (its query's task stopped, or the acquire
+/// timed out), or one dropped without `close`. Whoever moves the files next would take
+/// the WAL file along.
+async fn close_sqlite(pool: &SqlitePool, handles: &SqliteOpenHandles) {
+    pool.close().await;
+    handles.closed().await;
 }
 
 /// Applies migrations and backfills; returns whether a repair patch exists.
@@ -280,6 +271,9 @@ fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error
 #[derive(Clone, Debug)]
 pub struct Db {
     pool: Pool,
+    /// The SQLite pool's open handles; [`Db::close`] waits for them. Stays empty on
+    /// PostgreSQL.
+    sqlite_handles: SqliteOpenHandles,
     changes: broadcast::Sender<Change>,
     listings: broadcast::Sender<ListingChange>,
     // ponytail: serializes reservations within this process; one process owns the
@@ -712,6 +706,7 @@ impl Db {
     /// Opens `sqlite:<path>` (created if missing) or `postgres://…` and applies migrations.
     pub async fn connect(url: &str) -> Result<Self, Error> {
         check_postgres_url(url)?;
+        let mut sqlite_handles = SqliteOpenHandles::new();
         let pool = if url.starts_with("sqlite:") {
             // A SQLite URL holds no password, so its driver text stays.
             let options = SqliteConnectOptions::from_str(url)
@@ -723,9 +718,10 @@ impl Db {
                 .foreign_keys(true);
             // No server can drop an idle in-process connection, so skip the checkout
             // ping: it nearly doubled single-lookup latency in measurements.
-            Pool::Sqlite(
-                sqlite_pool(SqlitePoolOptions::new().test_before_acquire(false), options).await?,
-            )
+            let (pool, handles) =
+                sqlite_pool(SqlitePoolOptions::new().test_before_acquire(false), options).await?;
+            sqlite_handles = handles;
+            Pool::Sqlite(pool)
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             let options = PgConnectOptions::from_str(url)
                 .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?;
@@ -747,7 +743,7 @@ impl Db {
                 // Closed before the caller moves the files: a dropped pool closes its
                 // connections later, on their own threads.
                 match &pool {
-                    Pool::Sqlite(pool) => pool.close().await,
+                    Pool::Sqlite(pool) => close_sqlite(pool, &sqlite_handles).await,
                     Pool::Postgres(pool) => pool.close().await,
                 }
                 return Err(error);
@@ -755,6 +751,7 @@ impl Db {
         };
         Ok(Self {
             pool,
+            sqlite_handles,
             changes: broadcast::channel(CHANGES).0,
             listings: broadcast::channel(LISTING_EVENTS).0,
             searches: Arc::default(),
@@ -896,8 +893,12 @@ impl Db {
         }
     }
 
+    /// Closes the pool. On SQLite, returns once no connection holds the files open.
     pub async fn close(&self) {
-        on!(self, pool => pool.close().await);
+        match &self.pool {
+            Pool::Sqlite(pool) => close_sqlite(pool, &self.sqlite_handles).await,
+            Pool::Postgres(pool) => pool.close().await,
+        }
     }
 
     /// Starts a transaction that reads, then writes. A deferred SQLite one fails with

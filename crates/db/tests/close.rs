@@ -1,13 +1,15 @@
 #![allow(clippy::unwrap_used)] // Assertions in test helpers.
 
 //! Closing a SQLite database: no connection is still open when `Db::close` or a failed
-//! `Db::connect` returns. SQLite removes the WAL file when the last connection closes, so
-//! a WAL file that remains means a connection is still open.
+//! `Db::connect` returns.
 
 use infinidysk_core::ItemId;
 use infinidysk_db::{Db, Error};
+use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::{Connection as _, SqliteConnection};
 use std::path::{Path, PathBuf};
+use std::str::FromStr as _;
+use std::time::Duration;
 
 fn dir() -> PathBuf {
     let dir = std::env::temp_dir().join(format!("infinidysk-db-close-{}", ItemId::new()));
@@ -23,13 +25,40 @@ fn wal(dir: &Path) -> PathBuf {
     dir.join("db.sqlite-wal")
 }
 
+/// Whether no other connection has the database open.
+///
+/// Leaving WAL mode needs the only connection to the database, and without a busy timeout
+/// the probe does not wait for one. (The WAL file itself is no signal: connections that
+/// close at the same moment can all leave it behind.) `Db::connect` turns WAL back on.
+async fn none_open(dir: &Path) -> bool {
+    let options = SqliteConnectOptions::from_str(&url(dir))
+        .unwrap()
+        .busy_timeout(Duration::ZERO);
+    let mut probe = SqliteConnection::connect_with(&options).await.unwrap();
+    let left = sqlx::query_scalar::<_, String>("PRAGMA journal_mode = DELETE")
+        .fetch_one(&mut probe)
+        .await;
+    probe.close().await.unwrap();
+    match left {
+        Ok(mode) => mode == "delete",
+        Err(sqlx::Error::Database(e)) if e.message().contains("locked") => false,
+        Err(e) => panic!("{e}"),
+    }
+}
+
 #[tokio::test]
 async fn close_waits_for_connections_whose_callers_stopped() {
     let dir = dir();
-    for round in 0..40 {
+    for round in 0..100 {
         let db = Db::connect(&url(&dir)).await.unwrap();
-        // Each task needs its own connection, so the pool opens more.
-        let tasks: Vec<_> = (0..8)
+        // Durable writes retire their connections. Exercise cancellation while
+        // subsequent queries compete for replacements.
+        for _ in 0..10 {
+            db.write_config_durable(&[("close-test", "1")], &[])
+                .await
+                .unwrap();
+        }
+        let tasks: Vec<_> = (0..16)
             .map(|_| {
                 let db = db.clone();
                 tokio::spawn(async move { db.ping().await })
@@ -46,7 +75,7 @@ async fn close_waits_for_connections_whose_callers_stopped() {
             let _ = task.await;
         }
         db.close().await;
-        assert!(!wal(&dir).exists(), "round {round}: a connection is open");
+        assert!(none_open(&dir).await, "round {round}: a connection is open");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -69,7 +98,7 @@ async fn a_failed_connect_leaves_no_connection_open() {
     for round in 0..40 {
         let failed = Db::connect(&url(&dir)).await.unwrap_err();
         assert!(matches!(failed, Error::OtherSchema(_)), "{failed}");
-        assert!(!wal(&dir).exists(), "round {round}: a connection is open");
+        assert!(none_open(&dir).await, "round {round}: a connection is open");
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
