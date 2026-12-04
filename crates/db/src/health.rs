@@ -651,8 +651,13 @@ impl Db {
     /// action. The rest of its bookkeeping is kept, as [`Self::set_health`] keeps it.
     ///
     /// It raises [`HealthStatus::repair_request`], so a routine check of the file that is
-    /// already running cannot write its older state over the reset.
-    pub async fn restart_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
+    /// already running cannot write its older state over the reset. The file's user action
+    /// becomes `request`; `None` clears an earlier one.
+    pub async fn restart_action_needed(
+        &self,
+        id: ItemId,
+        request: Option<UserAction>,
+    ) -> Result<Guarded, Error> {
         // A `repairing` file is never written here, so the blocklist marker clears.
         let sql = "UPDATE items SET health_state = $2, repair_attempts = 0, suspect_since = NULL, \
                    blocklist_arr = NULL, blocklist_since = NULL, repair_request = repair_request + 1, \
@@ -664,8 +669,8 @@ impl Db {
             .bind(HealthState::Unchecked as i16)
             .bind(Recheck::User as i16)
             .bind(HealthState::ActionNeeded as i16)
-            .bind(UserAction::Recheck as i16)
-            .bind(now_ms())
+            .bind(request.map(|r| r as i16))
+            .bind(request.map(|_| now_ms()))
             .execute(pool)
             .await?
             .rows_affected());

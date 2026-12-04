@@ -1563,6 +1563,61 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
     }
 }
 
+/// A patch reset starts a file that needed action over on its own, so the request the
+/// user made for it before no longer waits or shows.
+#[tokio::test]
+async fn a_patch_reset_forgets_the_request_for_a_file_that_needed_action() {
+    use infinidysk_db::{Guarded, HealthState, HealthStatus, Recheck, UserAction};
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let source = fixture.source().await;
+        let repair = patch();
+        assert!(
+            db.publish_patches((), &source, slice::from_ref(&repair))
+                .await
+                .unwrap()
+        );
+        let requested_then_gave_up = || async {
+            let needs_action = || async {
+                let (_, current) = db.health(id).await.unwrap().unwrap();
+                let status = HealthStatus {
+                    state: HealthState::ActionNeeded,
+                    ..current
+                };
+                assert!(db.set_health(id, &status, Recheck::None).await.unwrap());
+            };
+            needs_action().await;
+            assert_eq!(
+                db.restart_action_needed(id, Some(UserAction::Recheck))
+                    .await
+                    .unwrap(),
+                Guarded::Applied
+            );
+            needs_action().await;
+            assert_eq!(
+                db.action_needed(10, 0).await.unwrap().0[0]
+                    .requested
+                    .map(|r| r.action),
+                Some(UserAction::Recheck)
+            );
+        };
+        requested_then_gave_up().await;
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert_eq!(
+            db.health(id).await.unwrap().unwrap().1.state,
+            HealthState::Unchecked
+        );
+        assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
+        requested_then_gave_up().await;
+        assert_eq!(
+            db.evict_patch(repair.id).await.unwrap(),
+            [(id, fixture.file.path.clone())]
+        );
+        assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
+        fixture.close().await;
+    }
+}
+
 #[tokio::test]
 async fn an_idempotent_publication_retry_keeps_later_defect_evidence() {
     for fixture in fixtures().await {

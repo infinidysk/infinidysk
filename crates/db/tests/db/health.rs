@@ -3,7 +3,7 @@ use crate::{remove_set, temp_sqlite};
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction,
 };
 
 pub(super) async fn first_checks(db: &Db) {
@@ -387,7 +387,9 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
     // Re-check: starts over with the budget reset and a check due.
     let (_, running) = db.health(check.id).await.expect("query").expect("file");
     assert_eq!(
-        db.restart_action_needed(check.id).await.expect("write"),
+        db.restart_action_needed(check.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
         Guarded::Applied
     );
     let (_, status) = db.health(check.id).await.expect("query").expect("file");
@@ -405,7 +407,9 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
     let (_, status) = db.health(check.id).await.expect("query").expect("file");
     assert_eq!(unchanged(status), (HealthState::Unchecked, 0));
     assert_eq!(
-        db.restart_action_needed(check.id).await.expect("write"),
+        db.restart_action_needed(check.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
         Guarded::LeftState,
         "a second request finds it unchecked"
     );
@@ -442,7 +446,9 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
 
     // A file that recovered is left alone by every write.
     assert_eq!(
-        db.restart_action_needed(healthy.id).await.expect("write"),
+        db.restart_action_needed(healthy.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
         Guarded::LeftState
     );
     assert_eq!(
@@ -462,7 +468,9 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
 
     // So is an id with no file.
     assert_eq!(
-        db.restart_action_needed(gone).await.expect("write"),
+        db.restart_action_needed(gone, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
         Guarded::NotFound
     );
     assert_eq!(
@@ -484,7 +492,7 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
 /// The Health page actions record what the user asked for; a file that needs action again
 /// shows it, and a file that works again forgets it.
 pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
-    use infinidysk_db::{UserAction, UserRequest};
+    use infinidysk_db::UserRequest;
     let content = db
         .item(ItemId::CONTENT)
         .await
@@ -529,7 +537,9 @@ pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
     let before = db.awaiting_user_action().await.expect("count");
     assert_eq!(requested(recheck.id).await, None, "nothing was asked yet");
 
-    db.restart_action_needed(recheck.id).await.expect("write");
+    db.restart_action_needed(recheck.id, Some(UserAction::Recheck))
+        .await
+        .expect("write");
     db.request_repair_in_state(replace.id, 10, HealthState::ActionNeeded)
         .await
         .expect("write");
@@ -553,8 +563,20 @@ pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
     set(replace.id, HealthState::Healthy).await;
     set(replace.id, HealthState::ActionNeeded).await;
     assert_eq!(requested(replace.id).await, None);
-    // An unguarded request (Explorer) records nothing.
-    db.request_repair(replace.id, 20).await.expect("write");
-    set(replace.id, HealthState::ActionNeeded).await;
-    assert_eq!(requested(replace.id).await, None);
+
+    // Explorer's requests record nothing, and clear what the Health page asked before.
+    db.request_repair(recheck.id, 20).await.expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    set(recheck.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(recheck.id).await, None);
+    db.restart_action_needed(recheck.id, Some(UserAction::Recheck))
+        .await
+        .expect("write");
+    set(recheck.id, HealthState::ActionNeeded).await;
+    db.restart_action_needed(recheck.id, None)
+        .await
+        .expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    set(recheck.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(recheck.id).await, None);
 }
