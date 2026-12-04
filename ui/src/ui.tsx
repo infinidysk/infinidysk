@@ -614,9 +614,6 @@ export function SelectionBar({
   children: ReactNode;
 }) {
   const link = "h-auto p-0";
-  // Selected ids can outlive their rows (a file recovers meanwhile), so a count alone does not prove that every
-  // row is selected.
-  const all = pageSelected && selected === total;
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">
@@ -624,8 +621,10 @@ export function SelectionBar({
           idle
         ) : (
           <>
-            <span>{all ? `All ${total.toLocaleString()} selected` : `${selected.toLocaleString()} selected`}</span>
-            {pageSelected && !all && (
+            {/* Rows come and go while ids stay selected, so equal counts do not prove that every row is selected:
+                the bar never says "all", and Select all stays offered to take the current list again. */}
+            <span>{selected.toLocaleString()} selected</span>
+            {pageSelected && (
               <Button variant="link" size="sm" className={link} disabled={selectingAll} onClick={onSelectAll}>
                 {selectingAll && <Loader2 className="animate-spin" />}
                 Select all {total.toLocaleString()}

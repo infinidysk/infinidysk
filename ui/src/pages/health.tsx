@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useEffect, useState } from "react";
+import { type ReactNode, type SetStateAction, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { CircleAlert, Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
@@ -188,7 +188,8 @@ function Reconcile() {
 }
 
 type Action = Schemas["ActionNeededAction"];
-type ActionResult = Schemas["ActionNeededResult"];
+/** What a run did. `unknown`: a request got no answer, so the server may have handled some of the unfinished ids. */
+type ActionResult = Schemas["ActionNeededResult"] & { unknown?: boolean };
 
 /** The most ids one request may carry; a larger selection is sent in batches, in order. */
 const BATCH = 1000;
@@ -200,6 +201,13 @@ const verb: Record<Action, string> = {
   check: "Re-check requested for",
   repair: "Replacement requested for",
   remove: "Removed",
+};
+
+/** What may have happened to the files a request without an answer left: "may have been removed". */
+const mayBeDone: Record<Action, string> = {
+  check: "re-checked",
+  repair: "sent for a replacement",
+  remove: "removed",
 };
 
 /** What did not happen to the files a failed request left, for one file and for several. */
@@ -220,7 +228,10 @@ const skipReason = (reason: Schemas["SkipReason"], n: number) =>
 
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
-/** Sends `ids` a batch at a time. A failed batch stops the run; its ids and every later id come back unfinished. */
+/**
+ * Sends `ids` a batch at a time. A failed batch stops the run; its ids and every later id come back unfinished. A
+ * request that got no answer may have been handled anyway, so its run comes back `unknown`.
+ */
 async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
   const all: ActionResult = { applied: 0, skipped: [], unfinished: [], error: null };
   for (let at = 0; at < ids.length; at += BATCH) {
@@ -228,7 +239,7 @@ async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
     try {
       result = await body(api.POST("/api/v1/health/action-needed", { body: { action, ids: ids.slice(at, at + BATCH) } }));
     } catch (error) {
-      return { ...all, unfinished: ids.slice(at), error: errorText(error) };
+      return { ...all, unfinished: ids.slice(at), error: errorText(error), unknown: true };
     }
     all.applied += result.applied;
     for (const skip of result.skipped) {
@@ -300,6 +311,19 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
   const skipped = result.skipped
     .filter((skip) => skip.files > 0)
     .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
+  if (result.error && result.unknown) {
+    // Trying again is safe: a file the lost request handled has left the state, and the server skips it.
+    return (
+      <Alert variant="destructive" className="mb-3">
+        <CircleAlert />
+        <AlertDescription className="break-words">
+          {verb[action]} {result.applied.toLocaleString()} of {files(requested)}, then a request failed: {result.error}.
+          Some of the {files(result.unfinished.length)} that are still selected may have been {mayBeDone[action]};
+          trying again skips those. {skipped.join(" ")}
+        </AlertDescription>
+      </Alert>
+    );
+  }
   if (result.error) {
     const one = result.unfinished.length === 1;
     return (
@@ -327,8 +351,14 @@ function Attention() {
   const deletesUnowned = autoRepair && settings?.health.unowned_action === "delete";
   const removesDeadLinks = settings?.maintenance.scheduled.includes("remove-dead-links") ?? true;
   const [offset, setOffset] = useState(0);
-  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selected, setSelectedState] = useState<Set<string>>(() => new Set());
   const [selectingAll, setSelectingAll] = useState(false);
+  /** Counts selection changes, so a Select all that finishes after a later change or action is dropped. */
+  const selection = useRef(0);
+  const setSelected = (next: SetStateAction<Set<string>>) => {
+    selection.current += 1;
+    setSelectedState(next);
+  };
   const [asking, setAsking] = useState<{ action: Action; ids: string[] }>();
   const [outcome, setOutcome] = useState<{ action: Action; requested: number; result: ActionResult }>();
   const query = { limit: PAGE, offset };
@@ -344,7 +374,11 @@ function Attention() {
   }, [list.data]);
   const act = useMutation({
     mutationFn: ({ action, ids }: { action: Action; ids: string[] }) => actOn(action, ids),
-    onMutate: () => setOutcome(undefined),
+    onMutate: () => {
+      // The action owns the selection now; a Select all still reading ids would bring handled files back.
+      selection.current += 1;
+      setOutcome(undefined);
+    },
     onSuccess: (result, { action, ids }) => {
       setOutcome({ action, requested: ids.length, result });
       // Handled and skipped files leave the selection; the ones a failure left stay selected for a retry.
@@ -368,8 +402,10 @@ function Attention() {
     action === "check" && ids.length === 1 ? act.mutate({ action, ids }) : setAsking({ action, ids });
   const selectAll = async () => {
     setSelectingAll(true);
+    const started = selection.current;
     try {
-      setSelected(new Set(await allIds()));
+      const ids = await allIds();
+      if (selection.current === started) setSelected(new Set(ids));
     } catch (error) {
       toast.error(`Could not select every file: ${errorText(error)}`);
     } finally {
