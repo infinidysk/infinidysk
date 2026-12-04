@@ -23,8 +23,9 @@ pub(crate) static SSSE3: Kernel = Kernel {
 };
 
 /// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont and
-/// Goldmont Plus. Tremont takes [`SSSE3_POPCNT_AHEAD`]. It counts the kept bytes of each 16-byte group with `popcnt`
-/// and loads its shuffles before it stores (`compact_block_loads_first`).
+/// Goldmont Plus. Tremont takes [`SSSE3_POPCNT_AHEAD`]. It counts the kept bytes of each
+/// 16-byte group with `popcnt` and loads its shuffles before it stores
+/// (`compact_block_loads_first`).
 pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt,
     tail,
