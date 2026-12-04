@@ -12,7 +12,8 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{BUILD, COMMIT, VERSION};
+use super::stage::BINARY;
+use super::{BUILD, COMMIT};
 
 /// How this install gets a newer version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -36,7 +37,7 @@ pub enum Method {
 pub enum Reason {
     Container,
     Package,
-    /// An edge, nightly or local build.
+    /// An edge, nightly or local build, or a build that trusts no release key.
     TestBuild,
     Prerelease,
     /// The binary is not in the folder of an extracted release archive.
@@ -90,7 +91,14 @@ pub fn blocked(facts: &Facts) -> Option<Reason> {
     if facts.build.is_some() {
         return facts.build;
     }
-    if facts.exe.is_none() || facts.archive_version.as_deref() != Some(&facts.version) {
+    // The swap replaces `<folder>/infinidysk` and starts the binary that runs now, so a
+    // renamed binary would start itself again instead of the new version.
+    let named = facts
+        .exe
+        .as_deref()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == BINARY);
+    if !named || facts.archive_version.as_deref() != Some(&facts.version) {
         return Some(Reason::NotArchive);
     }
     if !facts.writable {
@@ -157,7 +165,7 @@ impl Install {
     pub fn blocked(&self, offered: Option<&str>) -> Option<Reason> {
         self.blocked.or_else(|| {
             let offered = Version::parse(offered?.trim_start_matches('v')).ok()?;
-            let current = Version::parse(VERSION).ok()?;
+            let current = Version::parse(super::running()).ok()?;
             (offered.major != current.major).then_some(Reason::MajorVersion)
         })
     }
@@ -175,12 +183,12 @@ impl Install {
             Reason::Prerelease => {
                 "This is a pre-release build. It does not update itself; update by hand.".to_owned()
             }
-            Reason::NotArchive => "infinidysk does not run from the folder of the release \
-                                   archive. Update by hand."
+            Reason::NotArchive => "infinidysk does not run as the file infinidysk in the folder \
+                                   of the release archive. Update by hand."
                 .to_owned(),
             Reason::NotWritable => format!(
                 "infinidysk cannot write to {}. Give the folder to the user that runs \
-                 infinidysk, or update by hand.",
+                 infinidysk and restart infinidysk, or update by hand.",
                 self.folder()
             ),
             Reason::FileCapabilities => "The binary has file capabilities (setcap), which a \
@@ -217,10 +225,24 @@ async fn facts() -> Facts {
         }
         _ => None,
     };
+    // A build that trusts no release key cannot check a release; it is no release itself.
+    // After the other build rules, so a pre-release still says it is one.
+    let keyless = super::stage::release_keys().is_empty();
+    // The tests of the update bring their own key, and they also run in a container.
+    #[cfg(debug_assertions)]
+    let keyless = keyless && super::hooks::update().is_none();
+    let release = COMMIT.is_some() && BUILD.is_none();
+    #[cfg(debug_assertions)]
+    let release = release || super::hooks::update().is_some();
+    let build =
+        build_blocked(release, super::running()).or_else(|| keyless.then_some(Reason::TestBuild));
+    let container = in_container().await;
+    #[cfg(debug_assertions)]
+    let container = container && super::hooks::update().is_none();
     Facts {
-        build: build_blocked(COMMIT.is_some() && BUILD.is_none(), VERSION),
-        version: VERSION.to_owned(),
-        container: in_container().await,
+        build,
+        version: super::running().to_owned(),
+        container,
         // The effective user decides, as it does for the writes themselves.
         writable: dir.is_some_and(|dir| {
             let needed = AccessFlags::W_OK | AccessFlags::X_OK;
@@ -272,7 +294,7 @@ mod tests {
     #[test]
     fn each_rule_stops_the_update_with_its_own_reason() {
         type Change = fn(&mut Facts);
-        let cases: [(Change, Reason); 8] = [
+        let cases: [(Change, Reason); 9] = [
             (|f| f.container = true, Reason::Container),
             (
                 |f| f.exe = Some(PathBuf::from("/usr/bin/infinidysk")),
@@ -285,6 +307,15 @@ mod tests {
             // Another version's files beside it.
             (
                 |f| f.archive_version = Some("2.0.0".to_owned()),
+                Reason::NotArchive,
+            ),
+            // A renamed binary: the swap replaces `infinidysk`, not this file.
+            (
+                |f| {
+                    f.exe = Some(PathBuf::from(
+                        "/opt/infinidysk-v2.1.0-linux-x64/infinidysk-2",
+                    ));
+                },
                 Reason::NotArchive,
             ),
             (|f| f.writable = false, Reason::NotWritable),
@@ -383,7 +414,7 @@ mod tests {
             container: false,
             blocked: None,
         };
-        let major = Version::parse(VERSION).unwrap().major;
+        let major = Version::parse(crate::update::VERSION).unwrap().major;
         assert_eq!(install.blocked(None), None);
         assert_eq!(install.blocked(Some(&format!("v{major}.999.0"))), None);
         assert_eq!(

@@ -70,6 +70,18 @@ impl From<&sqlx::Error> for ConnectFailure {
 }
 
 impl ConnectFailure {
+    /// Whether the server could not be reached or would not take a connection now: a
+    /// network error, a timeout, too many connections, or a server that is starting or
+    /// stopping. The connection settings and the client may be fine. A bad URL, TLS or
+    /// login are not counted: a new build of the client can cause those.
+    #[must_use]
+    pub const fn is_unreachable(&self) -> bool {
+        matches!(
+            self,
+            Self::Network(_) | Self::TimedOut | Self::Busy | Self::Starting
+        )
+    }
+
     /// A configuration error raised while connecting.
     pub(crate) fn configuration(text: &str) -> Self {
         if text.starts_with(SASLPREP) {
@@ -348,5 +360,28 @@ mod tests {
         let failure = ConnectFailure::from(&other);
         assert_eq!(failure, ConnectFailure::Login);
         assert!(!format!("{failure} {failure:?}").contains("hunter2"));
+    }
+
+    #[test]
+    fn only_a_server_that_is_down_or_busy_is_unreachable() {
+        let unreachable = [
+            ConnectFailure::Network(io::ErrorKind::ConnectionRefused),
+            ConnectFailure::TimedOut,
+            ConnectFailure::Busy,
+            ConnectFailure::Starting,
+        ];
+        assert!(unreachable.iter().all(ConnectFailure::is_unreachable));
+        let the_client = [
+            ConnectFailure::InvalidUrl,
+            ConnectFailure::Tls,
+            ConnectFailure::BadLogin,
+            ConnectFailure::NotAllowed,
+            ConnectFailure::NoDatabase,
+            ConnectFailure::Refused,
+            ConnectFailure::NotSaslprep,
+            ConnectFailure::Login,
+            ConnectFailure::Other("worker crashed"),
+        ];
+        assert!(!the_client.iter().any(ConnectFailure::is_unreachable));
     }
 }

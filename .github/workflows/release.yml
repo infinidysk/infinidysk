@@ -106,6 +106,16 @@ jobs:
             exit 1
           fi
           echo "linux-$ARCH: the binary needs at most GLIBC_$newest (floor GLIBC_$floor)"
+      - name: Check that the binary holds no test hook
+        run: |
+          set -euo pipefail
+          # The in-app update has test hooks (crates/infinidysk/src/update/hooks.rs). They
+          # exist in debug builds only; a release binary must not hold their names.
+          if grep -a -q 'INFINIDYSK_TEST_' "$RUNNER_TEMP/$ARCHIVE/infinidysk"; then
+            echo "::error::linux-$ARCH: the release binary holds a test hook (INFINIDYSK_TEST_)"
+            exit 1
+          fi
+          echo "linux-$ARCH: no test hook in the binary"
       - name: Smoke run on Debian 13 and Ubuntu 24.04
         run: |
           set -euo pipefail
@@ -125,8 +135,7 @@ jobs:
       - name: Pack the release archive
         run: |
           set -euo pipefail
-          # Root-owned entries, so extracting as root does not hand the files to the runner's uid.
-          tar -czf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$RUNNER_TEMP" --owner=0 --group=0 --numeric-owner "$ARCHIVE"
+          bash .github/scripts/pack-archive.sh "$RUNNER_TEMP/$ARCHIVE"
           tar -tvzf "$RUNNER_TEMP/$ARCHIVE.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
