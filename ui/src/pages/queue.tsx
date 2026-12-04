@@ -101,7 +101,16 @@ function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
  * Below `sm` the name wraps to two lines and `meta` shows the hidden size and time, so
  * jobs that share a long prefix stay distinguishable on a phone.
  */
-function Name({ name, href, reason, meta }: { name: string; href?: string; reason?: string; meta?: string }) {
+/** Size and relative time for the phone layout, with the absolute time on hover like the wide-screen cells. */
+function Meta({ bytes: size, at, verb }: { bytes: number; at: number; verb: "Added" | "Finished" }) {
+  return (
+    <>
+      {bytes(size)} · <span title={`${verb} ${stamp(at)}`}>{ago(at)}</span>
+    </>
+  );
+}
+
+function Name({ name, href, reason, meta }: { name: string; href?: string; reason?: string; meta?: ReactNode }) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
     <TableCell className="w-full max-w-0">
@@ -512,7 +521,7 @@ export function Queue() {
                   <TableBody>
                     {active.map((job) => (
                       <TableRow key={job.id}>
-                        <Name name={job.name} meta={`${bytes(job.total_bytes)} · ${ago(job.created_at)}`} />
+                        <Name name={job.name} meta={<Meta bytes={job.total_bytes} at={job.created_at} verb="Added" />} />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
                         <TableCell>
@@ -568,7 +577,7 @@ export function Queue() {
                           name={job.name}
                           href={job.status === "completed" && job.path ? `/explorer?${new URLSearchParams({ search: `${job.path}/` })}` : undefined}
                           reason={job.status === "failed" ? job.fail_message?.split("\n", 1)[0] : undefined}
-                          meta={`${bytes(job.total_bytes)} · ${ago(job.created_at)}`}
+                          meta={<Meta bytes={job.total_bytes} at={job.created_at} verb="Finished" />}
                         />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
