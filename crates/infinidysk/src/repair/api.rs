@@ -101,6 +101,7 @@ async fn owner(admin: &Admin, id: Uuid) -> Result<Owner, Fail> {
     Ok(Owner::Item(item.id))
 }
 
+/// The PAR2 repair and verification jobs of one file.
 #[utoipa::path(get, path = "/api/v1/files/{id}/par2", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 200, body = Par2Status), (status = 404, body = ApiError)))]
 pub async fn get_par2_status(
@@ -153,6 +154,7 @@ async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fa
     Ok(StatusCode::ACCEPTED)
 }
 
+/// Queues a PAR2 repair of one file; needs the `par2-repair` experiment.
 #[utoipa::path(post, path = "/api/v1/files/{id}/par2", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 202), (status = 404, body = ApiError), (status = 409, body = ApiError)))]
 pub async fn post_par2_repair(
@@ -184,6 +186,7 @@ async fn cancel(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fai
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Cancels the PAR2 repair of one file; with none running, nothing changes.
 #[utoipa::path(delete, path = "/api/v1/files/{id}/par2", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = ApiError)))]
 pub async fn delete_par2_repair(
@@ -193,6 +196,7 @@ pub async fn delete_par2_repair(
     cancel(&admin, id, false).await
 }
 
+/// Cancels the PAR2 verification of one file; with none running, nothing changes.
 #[utoipa::path(delete, path = "/api/v1/files/{id}/verify", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = ApiError)))]
 pub async fn delete_par2_verify(
@@ -212,6 +216,7 @@ pub struct Par2Jobs {
     storage_used_bytes: Option<u64>,
 }
 
+/// PAR2 jobs of every file, pending ones first, and the space the repair store uses.
 #[utoipa::path(get, path = "/api/v1/health/par2", tag = "health",
     responses((status = 200, body = Par2Jobs), (status = 500, body = ApiError)))]
 pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2Jobs>, Fail> {
@@ -237,6 +242,7 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
     }))
 }
 
+/// Cancels one PAR2 job.
 #[utoipa::path(delete, path = "/api/v1/health/par2-jobs/{id}", tag = "health",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 500, body = ApiError)))]
 pub async fn delete_par2_job(

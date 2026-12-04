@@ -1232,6 +1232,7 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     let spec: Value = serde_json::from_str(&body).unwrap();
     assert!(spec["paths"]["/api/v1/settings"]["put"].is_object());
+    assert_eq!(spec["info"]["version"], infinidysk::update::VERSION);
     let anonymous = "GET /api/v1/settings HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     assert_eq!(status(addr, anonymous).await, "HTTP/1.1 401 Unauthorized");
 

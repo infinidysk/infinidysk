@@ -521,6 +521,7 @@ fn input(name: &str, reason: &'static str) -> config::Error {
     }
 }
 
+/// Whether this client must sign in, and which sign-in methods the page offers.
 #[utoipa::path(get, path = "/api/v1/auth", tag = "auth", security(()),
     responses((status = 200, body = AuthStatus)))]
 pub(crate) async fn status(
@@ -593,6 +594,7 @@ pub(crate) async fn setup(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs in with the admin username and password and sets the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", security(()), request_body = Login,
     responses(
         (status = 204, description = "Signed in; sets the session cookie"),
@@ -670,6 +672,7 @@ pub(crate) async fn login(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs out by clearing the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth", security(()),
     responses((status = 204, description = "Clears the session cookie")))]
 pub(crate) async fn logout(headers: HeaderMap) -> impl IntoResponse {

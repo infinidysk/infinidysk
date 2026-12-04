@@ -3208,6 +3208,7 @@ fn warnings(before: &Settings, after: &Settings) -> Vec<String> {
     w
 }
 
+/// The library conversion: its state, progress and any pending preview.
 #[utoipa::path(get, path = "/api/v1/library", tag = "library",
     responses((status = 200, body = LibraryView)))]
 pub async fn get_library(State(admin): State<Arc<Admin>>) -> Result<Json<LibraryView>, Fail> {
@@ -3229,6 +3230,7 @@ pub async fn post_library_preview(
     Ok(Json(admin.library.view().await?))
 }
 
+/// Drops the pending preview; nothing is saved or converted.
 #[utoipa::path(delete, path = "/api/v1/library/preview", tag = "library",
     responses((status = 200, body = LibraryView)))]
 pub async fn delete_library_preview(

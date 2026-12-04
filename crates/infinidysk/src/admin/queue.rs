@@ -49,7 +49,7 @@ pub(super) struct QueueJob {
 
 /// Jobs in import order; importing ones first.
 #[utoipa::path(get, path = "/api/v1/queue", tag = "queue",
-    responses((status = 200, body = [QueueJob])))]
+    responses((status = 200, body = [QueueJob], description = "Every queued job")))]
 pub(super) async fn get_queue(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<Vec<QueueJob>>, Fail> {
@@ -92,6 +92,8 @@ pub(super) async fn get_queue(
 #[derive(ToSchema)]
 #[allow(dead_code)] // OpenAPI shape only; `post_queue` reads the form fields itself.
 pub(super) struct Upload {
+    /// The NZB file: plain, gzip or bzip2, at most 256 MB. Its file name names the job;
+    /// `name{{password}}.nzb` also gives the archive password.
     #[schema(value_type = String, format = Binary)]
     nzb: Vec<u8>,
     /// One of the configured categories; the manual category when absent.
@@ -100,13 +102,21 @@ pub(super) struct Upload {
 
 #[derive(Serialize, ToSchema)]
 pub(super) struct Queued {
+    /// The new job, or the queued job with the same NZB.
     pub(super) id: Uuid,
 }
 
 /// Queues an uploaded NZB, like a download client's `addfile`.
+///
+/// The same NZB already queued returns that job. A finished job moves to
+/// `GET /api/v1/history`.
 #[utoipa::path(post, path = "/api/v1/queue", tag = "queue",
     request_body(content = Upload, content_type = "multipart/form-data"),
-    responses((status = 201, body = Queued), (status = 400, body = ApiError)))]
+    responses(
+        (status = 201, body = Queued, description = "Queued"),
+        (status = 400, body = ApiError,
+            description = "No NZB, a bad file name, an NZB that does not parse, or an unknown category"),
+    ))]
 pub(super) async fn post_queue(
     State(admin): State<Arc<Admin>>,
     mut form: Multipart,
@@ -202,9 +212,13 @@ pub(super) async fn put_queue_job_paused(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// Removes a queued job; one importing is cancelled at once.
+///
+/// Files of finished jobs stay; `DELETE /api/v1/files/{id}` removes those.
 #[utoipa::path(delete, path = "/api/v1/queue/{id}", tag = "queue",
-    params(("id" = Uuid, Path)),
-    responses((status = 204), (status = 404, body = ApiError)))]
+    params(("id" = Uuid, Path, description = "The job id that `POST /api/v1/queue` returned, or `id` from `GET /api/v1/queue`")),
+    responses((status = 204, description = "Removed"),
+        (status = 404, body = ApiError, description = "No queued job has this id")))]
 pub(super) async fn delete_queue_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
