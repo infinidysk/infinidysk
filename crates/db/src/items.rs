@@ -138,14 +138,18 @@ impl Db {
     }
 
     /// Deletes file `id` like [`Db::delete_item`] while it is in health state `state`,
-    /// checked in the same transaction, so a file that left the state stays.
+    /// checked in the same transaction, so a file that left the state stays. A folder is
+    /// never deleted here: it reads as [`Guarded::NotFound`].
     pub async fn delete_item_in_state(
         &self,
         id: ItemId,
         state: HealthState,
     ) -> Result<Guarded, Error> {
-        const LOCK: &str = "SELECT health_state FROM items WHERE id = $1 FOR UPDATE";
-        const STATE: &str = "SELECT health_state FROM items WHERE id = $1";
+        // The files `files_in_state!` lists; a folder has no metadata blob.
+        const LOCK: &str = "SELECT health_state FROM items \
+                            WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
+        const STATE: &str = "SELECT health_state FROM items \
+                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL";
         let read = if matches!(self.pool, Pool::Postgres(_)) {
             LOCK
         } else {
@@ -155,6 +159,7 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let stored: Option<i16> = sqlx::query_scalar(read)
                 .bind(id.0)
+                .bind(ItemKind::Directory as i16)
                 .fetch_optional(&mut *tx)
                 .await?;
             match stored {
@@ -169,8 +174,10 @@ impl Db {
         });
         if done == Guarded::Applied {
             self.listing_changed(|| ListingChange::Tree);
-            // A job whose download directory is gone reports as failed.
+            // A job whose download directory is gone reports as failed, and the file left
+            // the list of its health state.
             self.notify(Change::History);
+            self.notify(Change::Health);
         }
         Ok(done)
     }

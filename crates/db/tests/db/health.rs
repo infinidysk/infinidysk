@@ -340,18 +340,29 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
     let mut files = Vec::new();
     let mut blobs = Vec::new();
     let mut items = Vec::new();
+    let mut folders = Vec::new();
     for name in ["check", "repair", "remove", "healthy"] {
-        let dir =
+        // A job folder, so a removal takes the folder it leaves empty with it.
+        let mut dir =
             Item::child(&content, &format!("guarded-{name}"), ItemKind::Directory).expect("valid");
+        dir.nzb_blob = Some(BlobId::new());
         let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
         let blob = BlobId::new();
         file.meta_blob = Some(blob);
         blobs.push((blob, b"meta".as_slice()));
+        folders.push(dir.clone());
         items.push(dir);
         items.push(file.clone());
         files.push(file);
     }
-    db.insert(&items, &blobs).await.expect("insert");
+    let nzbs: Vec<_> = folders
+        .iter()
+        .filter_map(|dir| dir.nzb_blob)
+        .map(|blob| (blob, b"nzb".as_slice()))
+        .collect();
+    db.insert(&items, &[blobs.as_slice(), nzbs.as_slice()].concat())
+        .await
+        .expect("insert");
     let [check, repair, remove, healthy] = [&files[0], &files[1], &files[2], &files[3]];
     for (file, state) in [
         (check, HealthState::ActionNeeded),
@@ -374,6 +385,7 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
     let unchanged = |status: HealthStatus| (status.state, status.repair_attempts);
 
     // Re-check: starts over with the budget reset and a check due.
+    let (_, running) = db.health(check.id).await.expect("query").expect("file");
     assert_eq!(
         db.restart_action_needed(check.id).await.expect("write"),
         Guarded::Applied
@@ -384,6 +396,14 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
         (HealthState::Unchecked, 0, Recheck::User)
     );
     assert_eq!(status.last_check, Some(5), "its history is kept");
+    assert!(
+        !db.set_health(check.id, &running, Recheck::None)
+            .await
+            .expect("write"),
+        "a check that read the file before the request does not undo it"
+    );
+    let (_, status) = db.health(check.id).await.expect("query").expect("file");
+    assert_eq!(unchanged(status), (HealthState::Unchecked, 0));
     assert_eq!(
         db.restart_action_needed(check.id).await.expect("write"),
         Guarded::LeftState,
@@ -408,8 +428,17 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
         Guarded::Applied
     );
     assert_eq!(db.item(remove.id).await.expect("query"), None);
-    assert_eq!(db.item(items[5].id).await.expect("query"), None);
+    assert_eq!(db.item(folders[2].id).await.expect("query"), None);
     assert_eq!(db.blob(blobs[2].0).await.expect("query"), None);
+
+    // A folder is never removed here, whatever its state.
+    assert_eq!(
+        db.delete_item_in_state(folders[3].id, HealthState::Unchecked)
+            .await
+            .expect("write"),
+        Guarded::NotFound
+    );
+    assert!(db.item(folders[3].id).await.expect("query").is_some());
 
     // A file that recovered is left alone by every write.
     assert_eq!(

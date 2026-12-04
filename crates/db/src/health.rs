@@ -123,8 +123,8 @@ pub struct HealthStatus {
     /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
-    /// How many times the user asked to repair the file. Read only: [`Db::request_repair`]
-    /// raises it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
+    /// How many times the user asked to repair or re-check the file. Read only:
+    /// [`Db::request_repair`] and [`Db::restart_action_needed`] raise it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
     /// stores it only while this is unchanged.
     pub repair_request: i64,
 }
@@ -603,10 +603,13 @@ impl Db {
     /// Starts the health work of `id` over, as the user asked for a file that needs action:
     /// unchecked, its repair budget reset and a check due soon, only while it still needs
     /// action. The rest of its bookkeeping is kept, as [`Self::set_health`] keeps it.
+    ///
+    /// It raises [`HealthStatus::repair_request`], so a routine check of the file that is
+    /// already running cannot write its older state over the reset.
     pub async fn restart_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
         // A `repairing` file is never written here, so the blocklist marker clears.
         let sql = "UPDATE items SET health_state = $2, repair_attempts = 0, suspect_since = NULL, \
-                   blocklist_arr = NULL, blocklist_since = NULL, \
+                   blocklist_arr = NULL, blocklist_since = NULL, repair_request = repair_request + 1, \
                    recheck_requested = CASE WHEN recheck_requested < $3 THEN $3 \
                    ELSE recheck_requested END WHERE id = $1 AND health_state = $4";
         let changed = on!(self, pool => sqlx::query(sql)
