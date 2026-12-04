@@ -7,7 +7,7 @@ use std::hash::BuildHasher as _;
 use bytes::Bytes;
 use futures_util::{StreamExt as _, stream};
 use infinidysk_core::media::{self, Exceeded};
-use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segment, Segments, repair::Omitted};
+use infinidysk_core::{BlobId, FileMeta, Par2Proof, Segment, repair::Omitted};
 use infinidysk_nntp::{ArticleFuture, Articles, Client, Error as NntpError, Expect, Workload};
 
 const MP4: &[&str] = &["mp4", "m4v", "mov"];
@@ -186,20 +186,14 @@ pub(super) type Placed<'a> = (&'a Segment, Option<Expect>, bool, Option<&'a Par2
 
 /// Every segment in file order, with the recorded missing and corrupt flat indices.
 pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTreeSet<usize>) {
-    let starts: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![(0, 0..f.segments.size(), f.proof.as_ref())],
-        FileMeta::Multipart(f) => f
-            .parts
-            .iter()
-            .map(|p| (p.offset, p.data.start..p.data.end, p.proof.as_ref()))
-            .collect(),
-    };
     let (mut all, mut missing, mut corrupt) = (Vec::new(), BTreeSet::new(), BTreeSet::new());
-    for (part, (start, data, proof)) in parts(meta).into_iter().zip(starts) {
+    for run in meta.runs() {
+        let (part, start, data, proof) = (run.segments, run.offset, run.data, run.proof);
         let base = all.len();
-        let flat = |i: &u32| base + usize::try_from(*i).unwrap_or(usize::MAX);
-        missing.extend(part.missing.iter().map(flat));
-        corrupt.extend(part.corrupt.iter().map(flat));
+        // An index past its own run would name another run's article, or none.
+        let flat = |i: &u32| part.holds(*i).then(|| base + *i as usize);
+        missing.extend(part.missing.iter().filter_map(flat));
+        corrupt.extend(part.corrupt.iter().filter_map(flat));
         // Invalid posted offsets are kept for the read to reject.
         let expects = Expect::for_run(part, start, data);
         all.extend(
@@ -212,21 +206,10 @@ pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTr
     (all, missing, corrupt)
 }
 
-fn parts(meta: &FileMeta) -> Vec<&Segments> {
-    match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-    }
-}
-
 /// Writes flat `missing`/`corrupt` indices back into each part's own sets.
 fn store(meta: &mut FileMeta, missing: &BTreeSet<usize>, corrupt: &BTreeSet<usize>) {
-    let parts: Vec<&mut Segments> = match meta {
-        FileMeta::Nzb(f) => vec![&mut f.segments],
-        FileMeta::Multipart(f) => f.parts.iter_mut().map(|p| &mut p.segments).collect(),
-    };
     let mut base = 0;
-    for part in parts {
+    for part in meta.segment_lists_mut() {
         let end = base + part.items.len();
         let local = |set: &BTreeSet<usize>| -> Vec<u32> {
             set.range(base..end)
@@ -315,7 +298,7 @@ fn classify(
     damaged: &[usize],
     head: Option<&[u8]>,
 ) -> Result<String, String> {
-    let total: usize = parts(meta).iter().map(|p| p.items.len()).sum();
+    let total: usize = meta.segment_lists().iter().map(|p| p.items.len()).sum();
     let summary = format!("{} of {total} segments missing or corrupt", damaged.len());
     let FileMeta::Nzb(file) = meta else {
         return Err(format!("{summary} in a file stored inside archive volumes"));
@@ -392,6 +375,7 @@ mod tests {
     use infinidysk_core::NzbFile;
 
     use super::*;
+    use infinidysk_core::Segments;
 
     /// A provider whose only copy of every article is another post's.
     struct Misplaced;
@@ -471,6 +455,38 @@ mod tests {
         let (probe, data) = fetch(&ShortRepair, &segment, expect, false, None).await;
         assert!(matches!(probe, Probe::Present));
         assert_eq!(data.unwrap().len(), 900);
+    }
+
+    #[test]
+    fn damage_indices_past_their_run_are_ignored() {
+        let run = |missing| infinidysk_core::FilePart {
+            segments: Segments {
+                items: (0..2)
+                    .map(|i| Segment {
+                        id: format!("{missing:?}{i}"),
+                        size: 1000,
+                        fallbacks: Vec::new(),
+                    })
+                    .collect(),
+                missing,
+                ..Segments::default()
+            },
+            offset: 0,
+            data: infinidysk_core::ByteRange {
+                start: 0,
+                end: 2000,
+            },
+            split_after: false,
+            proof: None,
+        };
+        // Index 2 of the first run must not become the second run's first segment.
+        let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts: vec![run(vec![2, u32::MAX]), run(vec![0])],
+            crypt: None,
+        });
+        let (all, missing, _) = flatten(&meta);
+        assert_eq!(all.len(), 4);
+        assert_eq!(missing.into_iter().collect::<Vec<_>>(), [2]);
     }
 
     fn file(n: usize) -> FileMeta {

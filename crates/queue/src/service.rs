@@ -1224,7 +1224,9 @@ fn tree(
         }
         let kind = match output.meta {
             infinidysk_core::FileMeta::Nzb(_) => ItemKind::NzbFile,
-            infinidysk_core::FileMeta::Multipart(_) => ItemKind::Multipart,
+            infinidysk_core::FileMeta::Multipart(_) | infinidysk_core::FileMeta::Sliced(_) => {
+                ItemKind::Multipart
+            }
         };
         let mut item = Item::child(&items[parent], file, kind)?;
         let id = BlobId::new();

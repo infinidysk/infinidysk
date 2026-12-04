@@ -1915,10 +1915,11 @@ impl Health {
                 .take(REJECT_IDS)
                 .map(|s| s.id)
                 .collect(),
-            Some((_, FileMeta::Multipart(f))) => {
+            Some((_, meta @ (FileMeta::Multipart(_) | FileMeta::Sliced(_)))) => {
                 // Each volume's first article, which the queue compares.
-                let firsts = f.parts.iter().filter_map(|p| p.segments.items.first());
-                let rest = f.parts.iter().flat_map(|p| &p.segments.items);
+                let parts = meta.file_parts();
+                let firsts = parts.iter().filter_map(|p| p.segments.items.first());
+                let rest = parts.iter().flat_map(|p| &p.segments.items);
                 firsts
                     .chain(rest)
                     .take(REJECT_IDS)

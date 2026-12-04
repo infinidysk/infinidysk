@@ -41,7 +41,7 @@ fn segments(articles: &[Article], len: usize) -> Segments {
 fn file(parent: &Item, name: &str, meta: &FileMeta, blobs: &mut Vec<(BlobId, Vec<u8>)>) -> Item {
     let kind = match meta {
         FileMeta::Nzb(_) => ItemKind::NzbFile,
-        FileMeta::Multipart(_) => ItemKind::Multipart,
+        FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
     };
     let mut item = Item::child(parent, name, kind).unwrap();
     let id = BlobId::new();

@@ -16,7 +16,10 @@ use std::str::FromStr;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-pub use meta::{FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments};
+pub use meta::{
+    FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Run, Segment, Segments, Slice,
+    SlicedFile,
+};
 
 // ponytail: temporary A/B switches so one image runs every benchmark arm; each is
 // deleted once its winner becomes the default.
