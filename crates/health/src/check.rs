@@ -190,9 +190,10 @@ pub(super) fn flatten(meta: &FileMeta) -> (Vec<Placed<'_>>, BTreeSet<usize>, BTr
     for run in meta.runs() {
         let (part, start, data, proof) = (run.segments, run.offset, run.data, run.proof);
         let base = all.len();
-        let flat = |i: &u32| base + usize::try_from(*i).unwrap_or(usize::MAX);
-        missing.extend(part.missing.iter().map(flat));
-        corrupt.extend(part.corrupt.iter().map(flat));
+        // An index past its own run would name another run's article, or none.
+        let flat = |i: &u32| part.holds(*i).then(|| base + *i as usize);
+        missing.extend(part.missing.iter().filter_map(flat));
+        corrupt.extend(part.corrupt.iter().filter_map(flat));
         // Invalid posted offsets are kept for the read to reject.
         let expects = Expect::for_run(part, start, data);
         all.extend(
@@ -454,6 +455,38 @@ mod tests {
         let (probe, data) = fetch(&ShortRepair, &segment, expect, false, None).await;
         assert!(matches!(probe, Probe::Present));
         assert_eq!(data.unwrap().len(), 900);
+    }
+
+    #[test]
+    fn damage_indices_past_their_run_are_ignored() {
+        let run = |missing| infinidysk_core::FilePart {
+            segments: Segments {
+                items: (0..2)
+                    .map(|i| Segment {
+                        id: format!("{missing:?}{i}"),
+                        size: 1000,
+                        fallbacks: Vec::new(),
+                    })
+                    .collect(),
+                missing,
+                ..Segments::default()
+            },
+            offset: 0,
+            data: infinidysk_core::ByteRange {
+                start: 0,
+                end: 2000,
+            },
+            split_after: false,
+            proof: None,
+        };
+        // Index 2 of the first run must not become the second run's first segment.
+        let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts: vec![run(vec![2, u32::MAX]), run(vec![0])],
+            crypt: None,
+        });
+        let (all, missing, _) = flatten(&meta);
+        assert_eq!(all.len(), 4);
+        assert_eq!(missing.into_iter().collect::<Vec<_>>(), [2]);
     }
 
     fn file(n: usize) -> FileMeta {

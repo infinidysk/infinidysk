@@ -196,8 +196,9 @@ fn gaps(
     let parts = meta.segment_lists();
     let (mut known, mut base) = (BTreeSet::new(), 0);
     for part in parts {
-        let flat = |index: &u32| base + usize::try_from(*index).unwrap_or(usize::MAX);
-        known.extend(part.missing.iter().chain(&part.corrupt).map(flat));
+        // An index past its own run would name another run's segment, or none.
+        let flat = |index: &u32| part.holds(*index).then(|| base + *index as usize);
+        known.extend(part.missing.iter().chain(&part.corrupt).filter_map(flat));
         base += part.items.len();
     }
     let budget =

@@ -227,6 +227,21 @@ impl Segments {
     pub fn size(&self) -> u64 {
         self.items.iter().map(|s| u64::from(s.size)).sum()
     }
+
+    /// Whether stored index `i` names one of the items.
+    #[must_use]
+    pub fn holds(&self, i: u32) -> bool {
+        usize::try_from(i).is_ok_and(|i| i < self.items.len())
+    }
+
+    /// Whether every stored missing and corrupt index names one of the items.
+    #[must_use]
+    pub fn damage_in_range(&self) -> bool {
+        self.missing
+            .iter()
+            .chain(&self.corrupt)
+            .all(|&i| self.holds(i))
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]

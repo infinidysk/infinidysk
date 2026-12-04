@@ -494,13 +494,7 @@ mod tests {
             seen_at: 1,
         };
         assert_eq!(
-            judge(
-                Some(held.clone()),
-                &Structure::Unrecognized,
-                held.source,
-                500,
-                50
-            ),
+            judge(Some(held), &Structure::Unrecognized, held.source, 500, 50),
             Verdict::Keep(held)
         );
         assert_eq!(
