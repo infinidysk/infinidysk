@@ -191,11 +191,12 @@ function Attention() {
     queryFn: () => body(api.GET("/api/v1/health/action-needed", { params: { query } })),
     placeholderData: keepPreviousData,
   });
-  const total = list.data?.total ?? 0;
+  const data = list.data;
+  const total = data?.total ?? 0;
   // Handled files leave the list; once a page empties, show the one before it.
   useEffect(() => {
-    if (list.data) setOffset((current) => pageWithin(current, list.data.total));
-  }, [list.data]);
+    if (data) setOffset((current) => pageWithin(current, data.total));
+  }, [data]);
   const act = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "check" | "repair" }) =>
       action === "check"
@@ -207,8 +208,17 @@ function Attention() {
       void client.invalidateQueries({ queryKey: ["files"] });
     },
   });
-  if (!list.data || total === 0) return null;
-  const files = list.data.files;
+  // The list has nothing to say until it has files, so it shows no loading state; a failure it does show.
+  if (!data) {
+    return list.isError ? (
+      <section className="mb-6">
+        <h2 className="mb-3 font-medium">Needs action</h2>
+        <Failure error={list.error} />
+      </section>
+    ) : null;
+  }
+  if (total === 0) return null;
+  const files = data.files;
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">
@@ -237,7 +247,8 @@ function Attention() {
           </TableHeader>
           <TableBody>
             {files.map((file) => {
-              const why = file.reason ?? file.latest?.message;
+              // Once the check that gave up is pruned, the newest check says something else: label it.
+              const why = file.reason ?? (file.latest?.message && `Last check: ${file.latest.message}`);
               return (
                 <TableRow key={file.item_id}>
                   <Item name={file.name} category={file.category} id={file.item_id}>
