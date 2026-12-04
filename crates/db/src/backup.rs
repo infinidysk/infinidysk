@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions as _, Connection as _};
 
-use crate::{Db, Error, Pool, SQLITE_MIGRATOR};
+use crate::{Db, Error, POSTGRES_MIGRATOR, Pool, SQLITE_MIGRATOR};
 
 /// VM steps between two calls of a long statement's `stop` check.
 const PROGRESS_OPS: i32 = 100_000;
@@ -104,6 +104,16 @@ impl FileCheck {
 #[must_use]
 pub fn latest_sqlite_schema() -> i64 {
     SQLITE_MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+}
+
+/// Highest PostgreSQL migration this build applies.
+#[must_use]
+pub fn latest_postgres_schema() -> i64 {
+    POSTGRES_MIGRATOR
+        .iter()
+        .map(|m| m.version)
+        .max()
+        .unwrap_or(0)
 }
 
 /// Opens `path` read-only and immutable (nothing may write it meanwhile), checks this
