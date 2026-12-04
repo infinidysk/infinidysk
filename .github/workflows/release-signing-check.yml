@@ -35,4 +35,10 @@ jobs:
           mkdir "$dir"
           head -c 1048576 /dev/urandom > "$dir/infinidysk-$tag-linux-x64.tar.gz"
           bash .github/scripts/sign-archives.sh "$tag" "$dir"
-          bash .github/scripts/verify-archives.sh "$tag" "$dir" release-keys
+          bash .github/scripts/verify-archives.sh "$tag" "$dir" release-keys | tee "$RUNNER_TEMP/verify.log"
+          # Any committed key passes the check above. The secret must be the CI key: the backup
+          # key stays offline, so it still signs when the CI key is lost or leaks.
+          if ! grep -q ': signed by ci.pub$' "$RUNNER_TEMP/verify.log"; then
+            echo "::error::MINISIGN_SECRET_KEY is not the key of release-keys/ci.pub"
+            exit 1
+          fi
