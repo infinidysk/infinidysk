@@ -649,18 +649,6 @@ function Details({
     if (gone) onClose();
   }, [gone, onClose]);
   const entry = details.data?.entry;
-  // Explorer unmounts these details on close, so the sheet cannot hand focus back. Return it to the row that opened
-  // them, unless something else (the player) already took it.
-  const [opener] = useState(() => document.activeElement);
-  useEffect(
-    () => () => {
-      requestAnimationFrame(() => {
-        const lost = !document.activeElement || document.activeElement === document.body;
-        if (lost && opener instanceof HTMLElement && opener.isConnected) opener.focus();
-      });
-    },
-    [opener],
-  );
 
   // A sheet from the right (DESIGN.md › Modality: detail views), so the list keeps its place.
   return (
@@ -857,6 +845,27 @@ export function Explorer() {
   const [offset, setOffset] = useState(0);
   const [selected, setSelected] = useState<string | undefined>(params.get("item") ?? undefined);
   const [playing, setPlaying] = useState<Entry>();
+  // Details and the player unmount on close, so Radix cannot hand focus back. Keep the row control that opened the
+  // first of them, and return focus to it once both are closed: Details → Play → Escape lands on the row too.
+  const returnTo = useRef<Element | null>(null);
+  const remember = () => {
+    if (selected || playing) return;
+    const active = document.activeElement;
+    // An item in a row's More actions menu unmounts with the menu; its trigger stays.
+    const trigger = active?.closest('[role="menu"]')?.getAttribute("aria-labelledby");
+    returnTo.current = (trigger && document.getElementById(trigger)) || active;
+  };
+  const layered = !!selected || !!playing;
+  useEffect(() => {
+    if (layered) return;
+    const target = returnTo.current;
+    returnTo.current = null;
+    if (!(target instanceof HTMLElement)) return;
+    requestAnimationFrame(() => {
+      const lost = !document.activeElement || document.activeElement === document.body;
+      if (lost && target.isConnected) target.focus();
+    });
+  }, [layered]);
   const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
@@ -914,9 +923,15 @@ export function Explorer() {
     void client.invalidateQueries({ queryKey: ["removal"] });
   };
   const actions: Actions = {
-    play: setPlaying,
+    play: (e) => {
+      remember();
+      setPlaying(e);
+    },
     remove: (e) => setRemoving(e.item_id ?? undefined),
-    select: (e) => setSelected(e.item_id ?? undefined),
+    select: (e) => {
+      remember();
+      setSelected(e.item_id ?? undefined);
+    },
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
         .then(() => {
