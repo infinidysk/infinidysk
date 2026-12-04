@@ -8008,7 +8008,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `sab.api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
+                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
                 name: string;
             };
             cookie?: never;

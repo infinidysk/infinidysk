@@ -133,6 +133,12 @@ Repairs for articles omitted from an NZB require a saved PAR2 recovery-set ident
 
 When staging saved 1.x repair data, unusable candidates are reported and kept in the original directory. Valid candidates still migrate. Previously staged copies are checked and kept if their originals become unusable. Retries replace corrupt saved copies from usable originals. Saved bytes become repairs only after complete PAR2 verification.
 
+### Unread downloads in shared SAB categories
+
+To remove unread downloads that a streaming client adds to a category an Arr also uses, set an **Unread cleanup key** in **Settings → Download client** (or `INFINIDYSK__SAB__UNREAD_API_KEY`). It must differ from the API key. Enter it as the streaming client's SAB API key and keep the Arrs on the regular key. The unread cleanup key can add URLs and read the queue and history, nothing else.
+
+Enable **Remove unread downloads** and choose the retention window and category folders. Consent applies to new downloads added with the unread cleanup key. A regular submission of the same queued NZB keeps that job protected in a shared category. Library pointers, Arr ownership, recent reads and active playback still protect the download.
+
 ## Reporting problems
 
 See [Reporting a bug](https://www.infinidysk.com/v2/help/reporting/): the image tag, a support pack from the System page, and for playback problems a read trace. Never post provider passwords or API keys. Release names are not needed; describe the file instead (for example "stored RAR5 episode").
@@ -181,16 +187,3 @@ Then set your fork's default branch to `v1` and sync that branch from now on. A 
 ## License
 
 MIT
-
-### Unread downloads in shared SAB categories
-
-To expire unread downloads from a streaming client that shares an Arr category,
-set `INFINIDYSK__SAB__UNREAD_API_KEY` to a distinct secret. Enter it as the
-streaming client's SAB API key. Keep Arr clients on the regular SAB key.
-The optional key supports URL submissions and queue and history listings.
-
-Enable **Remove unread downloads** and choose the retention window and category
-folders. Consent applies to new downloads submitted with the optional key.
-A regular submission of the same queued NZB keeps that job protected in a
-shared category. Library pointers, Arr ownership, recent reads and active
-playback still protect the download.

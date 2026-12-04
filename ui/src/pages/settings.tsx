@@ -272,7 +272,7 @@ function SecretField({
   readOnly?: boolean;
   generate?: boolean;
   /** Settings path of a key the server may reveal. */
-  reveal?: "sab.api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key";
+  reveal?: "sab.api_key" | "sab.unread_api_key" | "auth.api_key" | "webdav.download_key" | "imports.strm_key";
   /** Not a sign-in password, so password managers stay away. */
   noAutofill?: boolean;
   hint?: string;
@@ -751,6 +751,25 @@ export function Settings() {
                     generate
                     reveal="sab.api_key"
                     onChange={(api_key) => patch("sab", { api_key })}
+                  />
+                  <SecretField
+                    id="sab-unread-key"
+                    label="Unread cleanup key"
+                    value={draft.sab.unread_api_key}
+                    locked={locked("sab.unread_api_key")}
+                    generate
+                    reveal="sab.unread_api_key"
+                    hint="Optional. Use it in streaming clients only; Arrs keep the API key."
+                    tip="URLs a client adds with this key may be removed by Remove unread downloads, even in category folders an Arr uses. The key can add URLs and read the queue and history, nothing else."
+                    error={invalid("sab.unread_api_key")}
+                    action={
+                      draft.sab.unread_api_key === MASK && (
+                        <Button type="button" variant="outline" onClick={() => patch("sab", { unread_api_key: "" })}>
+                          Clear saved key
+                        </Button>
+                      )
+                    }
+                    onChange={(unread_api_key) => patch("sab", { unread_api_key })}
                   />
                 </SettingsPanel>
                 <SettingsPanel title="Categories">

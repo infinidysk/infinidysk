@@ -489,6 +489,13 @@ impl Settings {
                 "Default category must not be empty".to_owned(),
             ));
         }
+        // The SAB API would treat the shared key as the regular one and record no consent.
+        if !self.sab.unread_api_key.0.is_empty() && self.sab.unread_api_key == self.sab.api_key {
+            return Err(invalid(
+                "sab.unread_api_key",
+                "Unread cleanup key must differ from the API key".to_owned(),
+            ));
+        }
         check(
             "health.check_percent",
             "Check percent",

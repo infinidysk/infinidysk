@@ -289,7 +289,8 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
         {
             authorize(state, &ctx.sab, key, mode)?;
         }
-        if let Some(Probe(nonce)) = probe {
+        // Arr discovery only counts a caller with the regular key.
+        if !unread_client && let Some(Probe(nonce)) = probe {
             state.probes.arrived(&nonce);
         }
     }
