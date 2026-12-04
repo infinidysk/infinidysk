@@ -92,12 +92,21 @@ function problemOf(view: View) {
   return null;
 }
 
+/** The install was accepted, but the new version has not answered: installing again cannot help. */
+class NotBack extends Error {}
+
 /** System page notice: the release on offer, its download and install, and how the last update ended. */
 export function UpdateNotice() {
   const client = useQueryClient();
   const view = useUpdate().data;
-  const [seen, setSeen] = useState(() => Number(localStorage.getItem(SEEN) ?? 0));
+  const [seen, setSeen] = useState(() => Number(localStorage.getItem(SEEN)) || 0);
+  // The download the dialog asks about. Kept after the restart clears `job`, so an error still names it.
+  const [target, setTarget] = useState<Job | null>(null);
   const [open, setOpen] = useState(false);
+  const ask = (ready: Job) => {
+    setTarget(ready);
+    setOpen(true);
+  };
   const download = useMutation({
     mutationFn: (version: string) => body(api.POST("/api/v1/update", { body: { version } })),
     onSuccess: (next) => client.setQueryData(["update"], next),
@@ -110,65 +119,90 @@ export function UpdateNotice() {
       try {
         outcome = await waitForRestart(before, { deadlineMs: RESTART_WAIT_MS });
       } catch {
-        throw new Error("infinidysk has not come back after 15 minutes; check its logs");
+        throw new NotBack("infinidysk has not come back after 15 minutes; check its logs");
       }
       if (outcome === "signed-out") {
         window.location.reload();
         return null;
       }
-      return body(api.GET("/api/v1/update"));
+      // The new process answered; a failed read here is refetched below and is not an install error.
+      return body(api.GET("/api/v1/update")).catch(() => null);
     },
     onSuccess: (next, version) => {
       setOpen(false);
-      if (next?.last?.outcome === "updated") toast.success(`Updated to ${release(version)}`);
+      if (next) client.setQueryData(["update"], next);
+      if (next?.last?.outcome === "updated" && release(next.last.to) === release(version)) toast.success(`Updated to ${release(version)}`);
       void client.invalidateQueries();
     },
   });
   // Asks to install when a download this tab watched gets ready.
-  const step = view?.job?.step;
-  const was = useRef(step);
+  const current = view?.job ?? null;
+  const was = useRef(current?.step);
   useEffect(() => {
-    if (step === "ready" && was.current && was.current !== "ready") setOpen(true);
-    was.current = step;
-  }, [step]);
+    if (current?.step === "ready" && was.current && was.current !== "ready") ask(current);
+    was.current = current?.step;
+  }, [current]);
 
   if (!view) return null;
   const { offered, job } = view;
   const can = !view.reason;
   const problem = problemOf(view);
   const retry = offered && can ? () => download.mutate(offered.version) : undefined;
+  const dialog =
+    target && (job?.step === "ready" || install.isPending || install.isError) ? (
+      <InstallDialog
+        job={target}
+        open={open}
+        pending={install.isPending}
+        error={install.error}
+        onOpenChange={(next) => {
+          if (install.isPending) return;
+          setOpen(next);
+          if (!next) install.reset();
+        }}
+        onInstall={() => install.mutate(target.version)}
+      />
+    ) : null;
 
   if (problem && problem.at > seen && !job && !install.isPending) {
     const dismiss = () => {
       localStorage.setItem(SEEN, String(problem.at));
       setSeen(problem.at);
+      download.reset();
     };
     return (
-      <Alert variant="destructive" className="mb-6">
-        <CircleAlert />
-        <AlertTitle>{problem.title}</AlertTitle>
-        <AlertDescription>
-          <p>
-            {reasons[problem.reason as Schemas["UpdateFailure"]] ?? "The update did not finish."}
-            {problem.detail && <span className="mt-1 block font-mono text-xs break-words">{problem.detail}</span>}
-          </p>
-          <div className="flex flex-wrap gap-2">
-            {retry && (
-              <Button size="sm" variant="outline" disabled={download.isPending} onClick={retry}>
-                {download.isPending && <Loader2 className="animate-spin" />}
-                Try again
+      <>
+        <Alert variant="destructive" className="mb-6">
+          <CircleAlert />
+          <AlertTitle>{problem.title}</AlertTitle>
+          <AlertDescription>
+            <p>
+              {reasons[problem.reason as Schemas["UpdateFailure"]] ?? "The update did not finish."}
+              {problem.detail && <span className="mt-1 block font-mono text-xs break-words">{problem.detail}</span>}
+            </p>
+            <div className="flex flex-wrap gap-2">
+              {retry && (
+                <Button size="sm" variant="outline" disabled={download.isPending} onClick={retry}>
+                  {download.isPending && <Loader2 className="animate-spin" />}
+                  Try again
+                </Button>
+              )}
+              <Button size="sm" variant="ghost" onClick={dismiss}>
+                Dismiss
               </Button>
+            </div>
+            {download.isError && (
+              <p role="alert" className="mt-2">
+                {download.error.message}
+              </p>
             )}
-            <Button size="sm" variant="ghost" onClick={dismiss}>
-              Dismiss
-            </Button>
-          </div>
-          {download.isError && <p role="alert">{download.error.message}</p>}
-        </AlertDescription>
-      </Alert>
+          </AlertDescription>
+        </Alert>
+        {dialog}
+      </>
     );
   }
-  if (!offered && !job) return null;
+  if (!offered && !job) return dialog;
 
   const version = release(job?.version ?? offered!.version);
   const restarting = install.isPending || job?.step === "restarting";
@@ -199,7 +233,7 @@ export function UpdateNotice() {
             <>
               <p>{version} is downloaded and checked. Installing it restarts infinidysk.</p>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+                <Button size="sm" variant="outline" onClick={() => ask(job)}>
                   Install
                 </Button>
                 {viewRelease}
@@ -224,28 +258,22 @@ export function UpdateNotice() {
           )}
         </AlertDescription>
       </Alert>
-      {job?.step === "ready" || install.isPending || install.isError ? (
-        <InstallDialog
-          view={view}
-          version={version}
-          open={open}
-          pending={install.isPending}
-          error={install.error}
-          onOpenChange={(next) => {
-            if (install.isPending) return;
-            setOpen(next);
-            if (!next) install.reset();
-          }}
-          onInstall={() => job && install.mutate(job.version)}
-        />
-      ) : null}
+      {dialog}
     </>
   );
 }
 
+const steps: Record<Job["step"], string> = {
+  downloading: "Downloading",
+  verifying: "Verifying",
+  checking: "Checking",
+  ready: "Downloaded",
+  restarting: "Installing",
+};
+
 function Progress({ job }: { job: Job }) {
   const downloading = job.step === "downloading";
-  const percent = downloading && job.total_bytes ? Math.min(100, (job.done_bytes / job.total_bytes) * 100) : undefined;
+  const percent = downloading && job.total_bytes ? Math.min(100, Math.round((job.done_bytes / job.total_bytes) * 100)) : undefined;
   const label = !downloading
     ? job.step === "verifying"
       ? "Verifying the signature…"
@@ -259,7 +287,7 @@ function Progress({ job }: { job: Job }) {
       <div
         className="bg-muted h-1.5 overflow-hidden rounded-full"
         role="progressbar"
-        aria-label={`Downloading ${release(job.version)}`}
+        aria-label={`${steps[job.step]} ${release(job.version)}`}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
@@ -274,30 +302,35 @@ function Progress({ job }: { job: Job }) {
 }
 
 function InstallDialog({
-  view,
-  version,
+  job,
   open,
   pending,
   error,
   onOpenChange,
   onInstall,
 }: {
-  view: View;
-  version: string;
+  job: Job;
   open: boolean;
   pending: boolean;
   error: Error | null;
   onOpenChange: (open: boolean) => void;
   onInstall: () => void;
 }) {
+  const version = release(job.version);
   // Kept fresh by the `live` server-sent event.
   const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
   const current = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data?.version;
-  const postgres =
-    useQuery({ queryKey: ["database"], queryFn: () => body(api.GET("/api/v1/database")), enabled: open }).data?.backend === "postgres";
+  const view = useUpdate().data;
+  // Only a schema change needs to know where the backup comes from.
+  const database = useQuery({
+    queryKey: ["database"],
+    queryFn: () => body(api.GET("/api/v1/database")),
+    enabled: open && Boolean(job.schema_changed),
+  }).data;
   const reads = live?.reads.length ?? 0;
   const imports = live?.imports.length ?? 0;
-  const backup = view.newest_backup_ms;
+  const backup = view?.newest_backup_ms;
+  const notBack = error instanceof NotBack;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-md" showCloseButton={!pending}>
@@ -315,7 +348,7 @@ function InstallDialog({
                   .join(" ")}
           </DialogDescription>
         </DialogHeader>
-        {view.job?.schema_changed ? (
+        {job.schema_changed ? (
           <Alert>
             <TriangleAlert className="text-warning-text" />
             <AlertTitle>{version} changes the database</AlertTitle>
@@ -323,9 +356,9 @@ function InstallDialog({
               <p>
                 If it does not start, infinidysk cannot go back by itself. To go back you need a backup made before this update.
               </p>
-              {postgres ? (
+              {database?.backend === "postgres" ? (
                 <p>Take a database dump first.</p>
-              ) : (
+              ) : database ? (
                 <p>
                   {backup ? (
                     <>
@@ -333,10 +366,15 @@ function InstallDialog({
                     </>
                   ) : (
                     "You have no backup."
-                  )}{" "}
-                  <Link to="/settings/backups">Open backups</Link>
+                  )}
+                  {!pending && (
+                    <>
+                      {" "}
+                      <Link to="/settings/backups">Open backups</Link>
+                    </>
+                  )}
                 </p>
-              )}
+              ) : null}
             </AlertDescription>
           </Alert>
         ) : (
@@ -347,17 +385,23 @@ function InstallDialog({
         {error && <Failure error={error} />}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
-            Cancel
+            {notBack ? "Close" : "Cancel"}
           </Button>
-          <Button type="button" disabled={pending} onClick={onInstall}>
-            {pending ? (
-              <>
-                <Loader2 className="animate-spin" /> Restarting…
-              </>
-            ) : (
-              "Install and restart"
-            )}
-          </Button>
+          {notBack ? (
+            <Button type="button" onClick={() => window.location.reload()}>
+              Reload page
+            </Button>
+          ) : (
+            <Button type="button" disabled={pending} onClick={onInstall}>
+              {pending ? (
+                <>
+                  <Loader2 className="animate-spin" /> Restarting…
+                </>
+              ) : (
+                "Install and restart"
+              )}
+            </Button>
+          )}
         </DialogFooter>
       </DialogContent>
     </Dialog>

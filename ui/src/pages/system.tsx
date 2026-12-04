@@ -102,7 +102,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
         {status.build && <span className="text-muted-foreground text-xs">built after {status.version}</span>}
         {status.commit && <span className="text-muted-foreground font-mono text-xs">{status.commit.slice(0, 7)}</span>}
       </div>
-      <div className="mt-0.5 flex flex-wrap items-center gap-x-4">
+      <div className="mt-0.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <UpdateMethod />
         <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
           View release notes

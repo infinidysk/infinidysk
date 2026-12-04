@@ -24,12 +24,15 @@
   const idle = { method: "in_app", offered };
   const job = (step, more = {}) => ({ version: "v2.1.0", step, done_bytes: 0, total_bytes: null, ...more });
   // What the server answers; the test changes it between steps.
-  const server = { update: idle, started: 1, backend: "sqlite", posts: [] };
+  // `reject` maps a POST path to the status and message it fails with; `database` holds back that answer.
+  const server = { update: idle, started: 1, backend: "sqlite", posts: [], reject: {}, database: null };
   globalThis.fetch = async (request) => {
     const { pathname } = new URL(request.url);
     if (request.method === "POST") {
       const sent = await request.json();
       server.posts.push([pathname, sent.version]);
+      const reject = server.reject[pathname];
+      if (reject) return Response.json({ error: reject[1] }, { status: reject[0] });
       if (pathname === "/api/v1/update") {
         server.update = { ...idle, job: job("downloading", { done_bytes: 9_200_000, total_bytes: 15_900_000 }) };
         return Response.json(server.update, { status: 202 });
@@ -44,7 +47,10 @@
     if (pathname === "/api/v1/update") return Response.json(server.update);
     if (pathname === "/api/v1/status") return Response.json({ started_ms: server.started, version: "2.0.0" });
     if (pathname === "/api/v1/live") return Response.json({ reads: [{}], imports: [] });
-    if (pathname === "/api/v1/database") return Response.json({ backend: server.backend, env_managed: false });
+    if (pathname === "/api/v1/database") {
+      await server.database;
+      return Response.json({ backend: server.backend, env_managed: false });
+    }
     if (pathname === "/api/v1/maintenance") return Response.json({ running: null, jobs: [], runs: [] });
     throw new Error(`Unexpected request: ${request.method} ${pathname}`);
   };
@@ -133,11 +139,25 @@
     await show(ready({ schema_changed: true }));
     check(dialog().textContent.includes("You have no backup."), "A missing backup must be said");
     check(button(dialog(), "Install and restart") && !button(dialog(), "Install and restart").disabled, "The admin may go on without a backup");
-    // A schema change, on PostgreSQL.
-    await act(async () => client.setQueryData(["database"], { backend: "postgres", env_managed: true }));
+    // A schema change, on PostgreSQL: nothing about backups until the backend is known.
+    await click(button(dialog(), "Cancel"), "Cancel");
+    client.removeQueries({ queryKey: ["database"] });
+    server.backend = "postgres";
+    let answer;
+    server.database = new Promise((resolve) => (answer = resolve));
+    await click(button(notice(), "Install"), "The Install button");
+    check(!dialog().textContent.includes("You have no backup."), "PostgreSQL must not be told it has no backup while loading");
+    answer();
     await settle();
     check(dialog().textContent.includes("Take a database dump first."), "PostgreSQL needs a dump");
     check(!dialog().textContent.includes("You have no backup."), "PostgreSQL has no built-in backup to name");
+
+    // A refused install keeps the dialog, says why and can be tried again.
+    server.reject["/api/v1/update/install"] = [409, "Another update is running."];
+    await click(button(dialog(), "Install and restart"), "The confirm button");
+    check(dialog()?.textContent.includes("Another update is running."), "A refused install must say why in the dialog");
+    check(!button(dialog(), "Install and restart").disabled, "A refused install can be tried again");
+    delete server.reject["/api/v1/update/install"];
 
     // Install: waits for the new process, then the notice is gone.
     await click(button(dialog(), "Install and restart"), "The confirm button");
@@ -156,8 +176,13 @@
     check(notice().textContent.includes("does not match its signature"), "The reason must be in plain words");
     check(notice().textContent.includes(failure.detail), "The detail must be shown");
     check(button(notice(), "Try again"), "A failed download can be retried");
+    server.reject["/api/v1/update"] = [409, "A download is already running."];
+    await click(button(notice(), "Try again"), "Try again");
+    check(notice().textContent.includes("A download is already running."), "A refused retry must say why");
+    delete server.reject["/api/v1/update"];
     await click(button(notice(), "Dismiss"), "Dismiss");
     check(notice().textContent.includes("is available") && button(notice(), "Update"), "Dismissed, the offer is back");
+    check(!notice().textContent.includes("A download is already running."), "Dismiss must clear the refused retry");
     check(localStorage.getItem(SEEN) === "10", "The dismissal must be kept");
 
     // The new version did not start and the old one came back.
