@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::install::{Install, Method, Reason};
-use super::stage::{self, About, Progress, Source, Staged};
+use super::stage::{self, About, Progress, Schema, Source, Staged};
 use super::swap::{self, Marker, Rollback};
 use super::{Failure, Update};
 use crate::admin::{Admin, ApiError, Fail};
@@ -46,8 +46,10 @@ struct Job {
     step: Step,
     done_bytes: u64,
     total_bytes: Option<u64>,
-    /// Set from `ready` on.
+    /// Set at `ready`, and taken by the install call.
     staged: Option<Staged>,
+    /// Set at `ready`, and kept while the install call restarts.
+    schema_changed: Option<bool>,
 }
 
 impl Updater {
@@ -83,13 +85,7 @@ impl Updater {
     /// store, which is a SQLite file with either database. The old version cannot open
     /// them after that, so nothing goes back by itself.
     fn schema_changed(&self, about: &About) -> bool {
-        let own = About::own().schema;
-        let database = if self.postgres {
-            about.schema.postgres != own.postgres
-        } else {
-            about.schema.sqlite != own.sqlite
-        };
-        database || about.schema.metrics != own.metrics
+        schema_changes(&About::own().schema, &about.schema, self.postgres)
     }
 
     fn job(&self) -> Option<JobView> {
@@ -98,10 +94,7 @@ impl Updater {
             step: job.step,
             done_bytes: job.done_bytes,
             total_bytes: job.total_bytes,
-            schema_changed: job
-                .staged
-                .as_ref()
-                .map(|staged| self.schema_changed(&staged.about)),
+            schema_changed: job.schema_changed,
         })
     }
 
@@ -127,6 +120,7 @@ impl Updater {
                 tracing::info!(version = tag, "the update is downloaded and checked");
                 if let Some(job) = &mut state.job {
                     job.step = Step::Ready;
+                    job.schema_changed = Some(self.schema_changed(&staged.about));
                     job.staged = Some(staged);
                 }
             }
@@ -148,6 +142,17 @@ impl Updater {
             }
         }
     }
+}
+
+/// Whether `new`, the schema numbers of another binary, changes the database in use or
+/// the metrics store, which is a SQLite file with either database.
+fn schema_changes(own: &Schema, new: &Schema, postgres: bool) -> bool {
+    let database = if postgres {
+        new.postgres != own.postgres
+    } else {
+        new.sqlite != own.sqlite
+    };
+    database || new.metrics != own.metrics
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -345,6 +350,7 @@ pub async fn post_update(
             done_bytes: 0,
             total_bytes: None,
             staged: None,
+            schema_changed: None,
         });
     }
     let (worker, dir) = (Arc::clone(&admin), dir.to_owned());
@@ -424,4 +430,33 @@ pub async fn post_install(
     updater.installing.store(true, Ordering::Relaxed);
     admin.cancel.cancel();
     Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_schema_change_counts_for_the_database_in_use_and_the_metrics_store() {
+        let own = Schema {
+            sqlite: 7,
+            postgres: 5,
+            metrics: 4,
+        };
+        let with = |change: fn(&mut Schema)| {
+            let mut new = own;
+            change(&mut new);
+            new
+        };
+        for postgres in [false, true] {
+            assert!(!schema_changes(&own, &with(|_| {}), postgres));
+            // The metrics store is SQLite with either database.
+            assert!(schema_changes(&own, &with(|s| s.metrics += 1), postgres));
+        }
+        // Only the database in use counts.
+        assert!(schema_changes(&own, &with(|s| s.sqlite += 1), false));
+        assert!(!schema_changes(&own, &with(|s| s.sqlite += 1), true));
+        assert!(schema_changes(&own, &with(|s| s.postgres += 1), true));
+        assert!(!schema_changes(&own, &with(|s| s.postgres += 1), false));
+    }
 }
