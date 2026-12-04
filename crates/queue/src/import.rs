@@ -869,7 +869,7 @@ async fn plan(
     let sources: Vec<NameSource> = inputs.iter().map(|input| input.source).collect();
     drop(inputs);
     job.step(Step::Archives, sets.len() + downstream);
-    for ((kind, _), mut members) in sets {
+    for ((kind, name), mut members) in sets {
         members.sort_unstable();
         let vols: Vec<Volume> = members
             .iter()
@@ -883,7 +883,7 @@ async fn plan(
         };
         let set = job.open_set(archive, 0, &[])?;
         let found = match kind {
-            0 => rar_set(job, vols, set).await?,
+            0 => rar_set(job, vols, set, !name.is_empty()).await?,
             1 => sevenzip_set(job, vols, &numbers, set).await?,
             _ => {
                 let origin = Origin {
