@@ -115,7 +115,7 @@ pub(super) struct Queued {
     responses(
         (status = 201, body = Queued, description = "Queued"),
         (status = 400, body = ApiError,
-            description = "No NZB, a bad file name, an NZB that does not parse, or an unknown category"),
+            description = "No NZB, a bad file name, an NZB over 256 MB, one that does not parse, or an unknown category"),
     ))]
 pub(super) async fn post_queue(
     State(admin): State<Arc<Admin>>,

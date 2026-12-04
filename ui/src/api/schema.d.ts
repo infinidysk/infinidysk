@@ -567,7 +567,7 @@ export interface paths {
         put?: never;
         /** Queues a PAR2 repair of one file; needs the `par2-repair` experiment. */
         post: operations["post_par2_repair"];
-        /** Cancels the PAR2 repair of one file; with none running, nothing changes. */
+        /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
         options?: never;
         head?: never;
@@ -640,7 +640,7 @@ export interface paths {
         put?: never;
         /** Check every article's availability with bounded body spot checks. Never downloads a full file for hashing. */
         post: operations["post_par2_verify"];
-        /** Cancels the PAR2 verification of one file; with none running, nothing changes. */
+        /** Cancels the PAR2 verification of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_verify"];
         options?: never;
         head?: never;
@@ -1463,8 +1463,8 @@ export interface paths {
             cookie?: never;
         };
         /**
-         * Every setting with secrets masked, which ones the environment locks and which wait
-         *     for a restart.
+         * Every setting with secrets masked, which ones the environment locks, and whether saved
+         *     changes wait for a restart.
          */
         get: operations["get_settings"];
         /** Replaces every setting; provider, `WebDAV` and Arr changes apply at once. */
@@ -7225,7 +7225,7 @@ export interface operations {
                     "application/json": components["schemas"]["NzbInspection"];
                 };
             };
-            /** @description No NZB, or one that does not parse */
+            /** @description No NZB, a bad file name, an NZB over 256 MB, or one that does not parse */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7603,7 +7603,7 @@ export interface operations {
                     "application/json": components["schemas"]["Queued"];
                 };
             };
-            /** @description No NZB, a bad file name, an NZB that does not parse, or an unknown category */
+            /** @description No NZB, a bad file name, an NZB over 256 MB, one that does not parse, or an unknown category */
             400: {
                 headers: {
                     [name: string]: unknown;

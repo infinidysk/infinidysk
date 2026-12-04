@@ -584,3 +584,45 @@ impl Page {
             .collect()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
+    /// A new endpoint or tag must arrive documented: the API browser lists operations by
+    /// summary and groups them under described tags.
+    #[test]
+    fn spec_has_a_version_summaries_and_described_tags() {
+        let spec: Value = serde_json::from_str(&super::openapi_json().unwrap()).unwrap();
+        assert_eq!(spec["info"]["version"], crate::update::VERSION);
+        assert!(
+            spec["info"]["description"]
+                .as_str()
+                .is_some_and(|d| !d.is_empty())
+        );
+
+        let mut used = BTreeSet::new();
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in operations.as_object().unwrap() {
+                let summary = operation["summary"].as_str().unwrap_or_default();
+                assert!(!summary.trim().is_empty(), "{method} {path} has no summary");
+                for tag in operation["tags"].as_array().into_iter().flatten() {
+                    used.insert(tag.as_str().unwrap().to_owned());
+                }
+            }
+        }
+        let mut described = BTreeSet::new();
+        for tag in spec["tags"].as_array().unwrap() {
+            let name = tag["name"].as_str().unwrap();
+            let description = tag["description"].as_str().unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "tag {name} has no description"
+            );
+            described.insert(name.to_owned());
+        }
+        assert_eq!(used, described, "operation tags and described tags differ");
+    }
+}

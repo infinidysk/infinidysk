@@ -186,7 +186,7 @@ async fn cancel(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fai
     Ok(StatusCode::NO_CONTENT)
 }
 
-/// Cancels the PAR2 repair of one file; with none running, nothing changes.
+/// Cancels the PAR2 repair of one file; with none queued or running, nothing changes.
 #[utoipa::path(delete, path = "/api/v1/files/{id}/par2", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = ApiError)))]
 pub async fn delete_par2_repair(
@@ -196,7 +196,7 @@ pub async fn delete_par2_repair(
     cancel(&admin, id, false).await
 }
 
-/// Cancels the PAR2 verification of one file; with none running, nothing changes.
+/// Cancels the PAR2 verification of one file; with none queued or running, nothing changes.
 #[utoipa::path(delete, path = "/api/v1/files/{id}/verify", tag = "files",
     params(("id" = Uuid, Path)), responses((status = 204), (status = 404, body = ApiError)))]
 pub async fn delete_par2_verify(
