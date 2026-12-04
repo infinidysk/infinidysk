@@ -288,21 +288,20 @@ function SecretField({
   const name = /^[A-Z]{2}/.test(label) ? label : label.toLowerCase();
   // A plain password is a short control; keys with buttons need the full width.
   const short = !generate && !reveal && !action;
-  const show = async (): Promise<string | undefined> => {
+  const fetchKey = async (): Promise<string | undefined> => {
     if (!reveal) return undefined;
     setFailed(undefined);
     try {
-      const key = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }));
-      setRevealed(key.value);
-      return key.value;
+      return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }))).value;
     } catch (e) {
       setFailed(e instanceof Error ? e.message : "Could not reveal the key");
       return undefined;
     }
   };
-  // A stored key copies without a Reveal first: Copy fetches it, and it stays shown if the clipboard refuses.
+  const show = async () => setRevealed(await fetchKey());
+  // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it.
   const copy = async () => {
-    const text = plain ?? (await show());
+    const text = plain ?? (await fetchKey());
     if (text == null) return;
     await copyText(text)
       .then(() => toast.success("Copied"))
