@@ -87,10 +87,16 @@ impl Reader {
                             iv: crypt.iv,
                             cipher: 0,
                         };
+                        // An empty file has no chain; its reads end at once.
+                        let chains = if crypt.size == 0 {
+                            Vec::new()
+                        } else {
+                            vec![chain]
+                        };
                         Self::Crypt(Box::new(CryptReader::new(
                             parts,
                             vec![Cipher::new(&crypt.key)],
-                            vec![chain],
+                            chains,
                         )?))
                     }
                 }
@@ -529,11 +535,10 @@ impl CryptReader {
                 .size
                 .checked_next_multiple_of(BLOCK as u64)
                 .and_then(|end| chain.at.checked_add(end));
-            if chain.start != size
-                || chain.skip >= chain.size
-                || chain.cipher >= ciphers.len()
-                || cipher_end.is_none_or(|end| end > inner.len)
-            {
+            if chain.start != size || chain.skip >= chain.size || chain.cipher >= ciphers.len() {
+                return Err(Error::Corrupt("an encrypted chain holds no plaintext"));
+            }
+            if cipher_end.is_none_or(|end| end > inner.len) {
                 return Err(Error::Corrupt("ciphertext is shorter than the file"));
             }
             size = chain
@@ -1223,5 +1228,26 @@ mod tests {
             queued.contains(&next),
             "segment {next} of the next slice is queued before the read reaches it: {queued:?}"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_empty_encrypted_file_opens_and_reads_nothing() {
+        let (_server, client) = loopback(Vec::new()).await;
+        let budget = Budget::new(1 << 20);
+        let meta = FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts: Vec::new(),
+            crypt: Some(infinidysk_core::crypt::Crypt {
+                key: infinidysk_core::crypt::Key::Aes256([1; 32]),
+                iv: [2; BLOCK],
+                size: 0,
+            }),
+        });
+        let mut reader = Reader::new(&meta, None, &client, &budget, None, 0, None, None).unwrap();
+        reader.set_end(10);
+        let mut all = Vec::new();
+        reader.read_to_end(&mut all).await.unwrap();
+        assert_eq!(all, Vec::<u8>::new());
+        reader.seek(SeekFrom::Start(5)).await.unwrap();
+        assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0);
     }
 }
