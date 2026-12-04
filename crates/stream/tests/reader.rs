@@ -1012,10 +1012,9 @@ async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
 async fn a_read_continues_after_a_connection_drops_mid_body() {
     const SIZE: usize = 64 * 1024;
     // The paused clock stays still while this blocking task runs, so the 500 ms hedge
-    // never races the retry. It gives up after 10 s of wall time, so a stuck read
-    // fails on a timeout or the BODY count instead of hanging.
+    // never races the retry. It ends after 10 s of wall time, which fails the test.
     let (frozen, until) = std::sync::mpsc::channel::<()>();
-    let clock = tokio::task::spawn_blocking(move || {
+    let mut clock = tokio::task::spawn_blocking(move || {
         let _ = until.recv_timeout(Duration::from_secs(10));
     });
     let corpus = Corpus::generate(1025, 1, SIZE);
@@ -1026,19 +1025,26 @@ async fn a_read_continues_after_a_connection_drops_mid_body() {
     let (client, layout) = setup(&corpus, &server);
     let mut reader = SegmentReader::new(client, layout, 1);
 
-    let mut head = vec![0; 1024];
-    let n = reader.read(&mut head).await.unwrap();
-    assert!(n > 0, "streamed bytes are read before the connection drops");
-    assert_eq!(head[..n], corpus.data[..n], "the first copy's bytes");
-    arrived.await.unwrap();
-    release.send(()).unwrap();
+    let read = async {
+        let mut head = vec![0; 1024];
+        let n = reader.read(&mut head).await.unwrap();
+        assert!(n > 0, "streamed bytes are read before the connection drops");
+        assert_eq!(head[..n], corpus.data[..n], "the first copy's bytes");
+        arrived.await.unwrap();
+        release.send(()).unwrap();
 
-    let mut rest = Vec::new();
-    reader.read_to_end(&mut rest).await.unwrap();
-    assert!(
-        [&head[..n], &rest[..]].concat() == corpus.data,
-        "whole file"
-    );
+        let mut rest = Vec::new();
+        reader.read_to_end(&mut rest).await.unwrap();
+        head.truncate(n);
+        head.extend_from_slice(&rest);
+        head
+    };
+    tokio::select! {
+        all = read => {
+            assert!(all == corpus.data, "whole file");
+        }
+        _ = &mut clock => panic!("the read did not finish within 10 s of wall time"),
+    }
     assert_eq!(server.body_commands(), 2, "one drop, one retry, no hedge");
     drop(frozen);
     clock.await.unwrap();
