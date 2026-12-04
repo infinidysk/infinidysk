@@ -608,10 +608,7 @@ mod tests {
             for (method, operation) in operations.as_object().unwrap() {
                 let summary = operation["summary"].as_str().unwrap_or_default();
                 assert!(!summary.trim().is_empty(), "{method} {path} has no summary");
-                let tags = operation["tags"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default();
+                let tags = operation["tags"].as_array().map_or_default(Vec::as_slice);
                 assert!(!tags.is_empty(), "{method} {path} has no tag");
                 for tag in tags {
                     used.insert(tag.as_str().unwrap().to_owned());
