@@ -7,8 +7,13 @@
 //! then computes the CRC below rapidyenc. The loop of this file is at 100% there, and that
 //! row at 102%. On a Celeron J4125 (Goldmont Plus), where the multiply runs from microcode
 //! too, `crc32fast` was at 83% on those chunks and that row at 95%. The loop of this file
-//! is at 102% there, and that row at 103%. On a Skylake Xeon the same loop is at 101% of
-//! rapidyenc and `crc32fast` at 106 to 109%, so only the CPUs of [`slow_multiply`] take it.
+//! is at 102% there, and that row at 103%. On a Xeon E5-2699 v4 (Broadwell), where the
+//! multiply is one micro-operation, `crc32fast` was still at 86 to 88% on those chunks and
+//! that row at 99%; the loop of this file is at 102 to 103% there, and that row at 100%.
+//!
+//! The loop is not faster everywhere. On a Skylake Xeon it is at 101% of rapidyenc and
+//! `crc32fast` at 106 to 109%, and a Core i7-6700HQ (Skylake) has `crc32fast` at 111 to
+//! 112%. So only the CPUs of [`measured_faster`] take it.
 //!
 //! This file folds the aligned middle of the data and leaves the rest to `crc32fast`: the
 //! four accumulators are 64 bytes that have the same CRC as all the data folded so far, so
@@ -35,23 +40,24 @@ pub(crate) fn fold(crc: u32, data: &[u8]) -> Option<u32> {
         let (vendor, version) = (__cpuid(0), __cpuid(1).eax);
         has!("pclmulqdq")
             && has!("sse2")
-            && slow_multiply([vendor.ebx, vendor.edx, vendor.ecx], version)
+            && measured_faster([vendor.ebx, vendor.edx, vendor.ecx], version)
     });
     // SAFETY: `USE` is true only when the CPU has `pclmulqdq` and `sse2`.
     (data.len() >= MIN && *USE).then(|| unsafe { fold_long(crc, data) })
 }
 
 /// Whether the CPU with this vendor string and this version (leaf 1 of `cpuid`) is one on
-/// which the loop of this file was measured to be faster than `crc32fast`: Ivy Bridge and
-/// Goldmont Plus.
-fn slow_multiply(vendor: [u32; 3], version: u32) -> bool {
+/// which the loop of this file was measured to be faster than `crc32fast`: Ivy Bridge,
+/// Broadwell and Goldmont Plus.
+fn measured_faster(vendor: [u32; 3], version: u32) -> bool {
     // "GenuineIntel", four characters to a register.
     let intel = vendor == [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
     let family = (version >> 8) & 0xf;
     let model = ((version >> 4) & 0xf) | ((version >> 12) & 0xf0);
-    // 58 is the Ivy Bridge client core, 62 the same core in the server CPUs. 122 is
-    // Goldmont Plus.
-    intel && family == 6 && matches!(model, 58 | 62 | 122)
+    // 58 is the Ivy Bridge client core, 62 the same core in the server CPUs. 79 is the
+    // Broadwell server core that was measured; 61, 71 and 86 are the same core in the
+    // client CPUs and in the Xeon D. 122 is Goldmont Plus.
+    intel && family == 6 && matches!(model, 58 | 62 | 61 | 71 | 79 | 86 | 122)
 }
 
 /// SAFETY: the CPU has `pclmulqdq` and `sse2`, and `data` has at least [`MIN`] bytes.
@@ -76,7 +82,8 @@ unsafe fn fold_long(crc: u32, data: &[u8]) -> u32 {
 ///
 /// The loop is in assembly because its speed depends on its form: it has the instruction
 /// order and the registers of the loop that GCC made for rapidyenc. The same loop from
-/// intrinsics, as the compiler arranged it, was at 97% of rapidyenc on Ivy Bridge.
+/// intrinsics, as the compiler arranged it, was at 97% of rapidyenc on Ivy Bridge and at
+/// 86% on Broadwell.
 ///
 /// SAFETY: the CPU has `pclmulqdq` and `sse2`. `middle` starts at a 16-byte boundary, and
 /// its length is a multiple of 64 and at least 64.
@@ -148,22 +155,28 @@ mod tests {
         let intel = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
         let amd = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
         // Leaf 1 of a Xeon E3-1270 v2 and of an Ivy Bridge server CPU.
-        assert!(slow_multiply(intel, 0x0003_06a9));
-        assert!(slow_multiply(intel, 0x0003_06e4));
+        assert!(measured_faster(intel, 0x0003_06a9));
+        assert!(measured_faster(intel, 0x0003_06e4));
+        // Leaf 1 of a Xeon E5-2699 v4, and of a Broadwell client CPU, a Broadwell-H and a
+        // Xeon D.
+        for version in [0x0004_06f1, 0x0003_06d4, 0x0004_0671, 0x0005_0663] {
+            assert!(measured_faster(intel, version), "{version:#x}");
+        }
         // Leaf 1 of a Celeron J4125 (Goldmont Plus).
-        assert!(slow_multiply(intel, 0x0007_06a8));
-        // Sandy Bridge, Haswell, Skylake server, Goldmont, Tremont.
+        assert!(measured_faster(intel, 0x0007_06a8));
+        // Sandy Bridge, Haswell, Skylake client and server, Goldmont, Tremont.
         for version in [
             0x0002_06a7,
             0x0003_06c3,
+            0x0005_06e3,
             0x0005_0654,
             0x0005_06c9,
             0x0009_0661,
         ] {
-            assert!(!slow_multiply(intel, version), "{version:#x}");
+            assert!(!measured_faster(intel, version), "{version:#x}");
         }
         // The same family and model numbers from another vendor are another CPU.
-        assert!(!slow_multiply(amd, 0x0003_06a9));
+        assert!(!measured_faster(amd, 0x0003_06a9));
     }
 
     #[test]
