@@ -211,7 +211,7 @@ function Attention() {
     },
   });
   // The list has nothing to say until it has files, so it shows no loading state; a failure it does show.
-  if (!data) {
+  if (!data || total === 0) {
     return list.isError ? (
       <section className="mb-6">
         <h2 className="mb-3 font-medium">Needs action</h2>
@@ -219,7 +219,6 @@ function Attention() {
       </section>
     ) : null;
   }
-  if (total === 0) return null;
   const files = data.files;
   return (
     <section className="mb-6">
@@ -230,6 +229,7 @@ function Attention() {
         Automatic repair gave up on these files. Re-check starts the check and repair again. Try another replacement asks
         the Arr for a different release now.
       </p>
+      {list.isError && <Failure error={list.error} className="mb-3" />}
       {act.isError && <Failure error={act.error} className="mb-3" />}
       {files.length > 0 && (
         <p className="text-muted-foreground mb-2 tabular-nums">
