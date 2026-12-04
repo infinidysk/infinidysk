@@ -814,7 +814,7 @@ fn file_item(
         path: row.path,
         kind: match meta {
             FileMeta::Nzb(_) => ItemKind::NzbFile,
-            FileMeta::Multipart(_) => ItemKind::Multipart,
+            FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
         },
         size: Some(meta.size()),
         meta_blob: Some(BlobId::new()),

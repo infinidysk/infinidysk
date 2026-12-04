@@ -171,22 +171,17 @@ impl<'a> Bytes<'a> {
             base += segments.items.len();
             true
         };
-        let ok = match meta {
-            FileMeta::Nzb(f) => push(&f.segments, 0, 0, f.segments.size(), f.proof.as_ref()),
-            FileMeta::Multipart(f) => f.parts.iter().all(|p| {
-                push(
-                    &p.segments,
-                    p.offset,
-                    p.data.start,
-                    p.data.end,
-                    p.proof.as_ref(),
-                )
-            }),
-        };
         let crypt = match meta {
             FileMeta::Multipart(f) => f.crypt.as_ref(),
             FileMeta::Nzb(_) => None,
+            // ponytail: the walk decrypts one CBC chain, so a file of several is not
+            // assessed and keeps its evidence; give `Bytes` one chain per slice to walk it.
+            FileMeta::Sliced(_) => return None,
         };
+        let ok = meta
+            .runs()
+            .into_iter()
+            .all(|r| push(r.segments, r.offset, r.data.start, r.data.end, r.proof));
         if crypt.is_some_and(|c| c.size.next_multiple_of(BLOCK as u64) > len) {
             return None;
         }
@@ -326,19 +321,8 @@ pub fn source(meta: &FileMeta) -> i64 {
                 write(&[1]);
             }
         };
-    match meta {
-        FileMeta::Nzb(f) => part(&f.segments, 0, 0, f.segments.size(), f.proof.as_ref()),
-        FileMeta::Multipart(f) => {
-            for p in &f.parts {
-                part(
-                    &p.segments,
-                    p.offset,
-                    p.data.start,
-                    p.data.end,
-                    p.proof.as_ref(),
-                );
-            }
-        }
+    for r in meta.runs() {
+        part(r.segments, r.offset, r.data.start, r.data.end, r.proof);
     }
     hash.cast_signed()
 }
@@ -486,6 +470,44 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(check.status.state, infinidysk_db::HealthState::Healthy);
+        // A sliced file has several CBC chains; the walk does not assess it and its
+        // stored evidence stays.
+        let sliced = FileMeta::Sliced(infinidysk_core::SlicedFile {
+            slices: vec![infinidysk_core::Slice {
+                parts: vec![part(1), part(2)],
+                crypt: infinidysk_core::crypt::Crypt {
+                    key: infinidysk_core::crypt::Key::Aes256([5; 32]),
+                    iv: [6; 16],
+                    size: 30,
+                },
+                skip: 3,
+            }],
+        });
+        assert_eq!(
+            walk(&articles, &sliced, "source.mp4", None).await,
+            Structure::Unrecognized
+        );
+        let held = Defect {
+            source: source(&sliced),
+            offset: 16,
+            size: 4,
+            seen_at: 1,
+        };
+        assert_eq!(
+            judge(
+                Some(held.clone()),
+                &Structure::Unrecognized,
+                held.source,
+                500,
+                50
+            ),
+            Verdict::Keep(held)
+        );
+        assert_eq!(
+            source(&sliced),
+            source(&meta),
+            "the source is the posted runs"
+        );
         let prior = source(&meta);
         let FileMeta::Multipart(file) = &mut meta else {
             unreachable!()

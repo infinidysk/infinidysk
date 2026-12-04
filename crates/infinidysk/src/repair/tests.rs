@@ -2375,3 +2375,243 @@ async fn a_backup_keeps_an_embedded_payload_when_the_store_cannot_open() {
     drop(client);
     f.close().await;
 }
+
+/// A sliced file over two encrypted volumes the PAR2 fixtures protect: availability finds
+/// the article missing from the second slice, repair restores it, and the file reads back
+/// as the expected plaintext.
+#[tokio::test]
+async fn repair_restores_a_sliced_file_and_its_plaintext() {
+    use infinidysk_core::crypt::{BLOCK, Cipher, Crypt, Key};
+    use infinidysk_core::{Slice, SlicedFile};
+    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+    use std::fmt::Write as _;
+    use std::time::Duration;
+    use tokio::io::AsyncReadExt as _;
+    use tokio::sync::watch;
+    let f = Fixture::new().await;
+    // The bytes `repair.par2` protects; posted here as ciphertext.
+    let data = |length: usize| {
+        let mut data = (0..length)
+            .map(|i| ((i * 31 + i / 251) % 256).to_le_bytes()[0])
+            .collect::<Vec<_>>();
+        if length == 100_000 {
+            data[..4].copy_from_slice(&[0x1a, 0x45, 0xdf, 0xa3]);
+        }
+        data
+    };
+    let (a_bytes, b_bytes) = (data(100_000), data(8192));
+    let a = post("sliced-a", "a.bin", &a_bytes, 7000);
+    let b = post("sliced-b", "b.bin", &b_bytes, 3000);
+    let index = post(
+        "sliced-p",
+        "proof.par2",
+        include_bytes!("../../tests/fixtures/repair.par2"),
+        7000,
+    );
+    let volume = post(
+        "sliced-v",
+        "proof.vol0+3.par2",
+        include_bytes!("../../tests/fixtures/repair.vol0+3.par2"),
+        7000,
+    );
+    let mut xml = "<nzb>".to_owned();
+    for (name, articles) in [
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("proof.par2", &index),
+        ("proof.vol0+3.par2", &volume),
+    ] {
+        write!(xml, "<file subject=\"{name}\"><segments>").unwrap();
+        for (i, article) in articles.iter().enumerate() {
+            write!(
+                xml,
+                "<segment bytes=\"1\" number=\"{}\">{}</segment>",
+                i + 1,
+                article.message_id
+            )
+            .unwrap();
+        }
+        xml.push_str("</segments></file>");
+    }
+    xml.push_str("</nzb>");
+
+    let segments = |articles: &[infinidysk_testkit::Article], len: usize, size: usize| Segments {
+        items: articles
+            .iter()
+            .enumerate()
+            .map(|(i, article)| Segment {
+                id: article.message_id.clone(),
+                size: u32::try_from((len - i * size).min(size)).unwrap(),
+                fallbacks: vec![],
+            })
+            .collect(),
+        sizes_trusted: true,
+        missing: vec![],
+        corrupt: vec![],
+    };
+    let part = |segments: Segments, start: u64, end: u64| FilePart {
+        segments,
+        offset: 0,
+        data: ByteRange { start, end },
+        split_after: false,
+        proof: None,
+    };
+    let (key_b, iv_b) = (Key::Aes256([4; 32]), [5; BLOCK]);
+    let key_a = Key::Aes256([6; 32]);
+    // b.bin: plaintext 5..8189 from the member IV. a.bin: plaintext 37..99_991, seeded
+    // from the ciphertext block before block 32.
+    let iv_a: [u8; BLOCK] = a_bytes[16..32].try_into().unwrap();
+    let meta = FileMeta::Sliced(SlicedFile {
+        slices: vec![
+            Slice {
+                parts: vec![part(segments(&b, 8192, 3000), 0, 8192)],
+                crypt: Crypt {
+                    key: key_b.clone(),
+                    iv: iv_b,
+                    size: 8189,
+                },
+                skip: 5,
+            },
+            Slice {
+                parts: vec![part(segments(&a, 100_000, 7000), 32, 100_000)],
+                crypt: Crypt {
+                    key: key_a.clone(),
+                    iv: iv_a,
+                    size: 99_991 - 32,
+                },
+                skip: 5,
+            },
+        ],
+    });
+    let mut plain_b = b_bytes.clone();
+    Cipher::new(&key_b).decrypt(&mut iv_b.clone(), &mut plain_b);
+    let mut plain_a = a_bytes[32..].to_vec();
+    Cipher::new(&key_a).decrypt(&mut iv_a.clone(), &mut plain_a);
+    let expected = [&plain_b[5..8189], &plain_a[5..99_991 - 32]].concat();
+    assert_eq!(meta.size(), expected.len() as u64);
+
+    let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "sliced.bin", ItemKind::Multipart).unwrap();
+    let (nzb, meta_id) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta_id);
+    item.size = Some(meta.size());
+    item.encrypted = true;
+    f.db.insert(
+        &[item.clone()],
+        &[
+            (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
+            (meta_id, &blob::encode_meta(&meta).unwrap()),
+        ],
+    )
+    .await
+    .unwrap();
+    // Article 3 of a.bin is only in the second slice.
+    let missing_article = a[3].message_id.clone();
+    let server = LoopbackServer::start(
+        a.into_iter()
+            .enumerate()
+            .filter_map(|(i, article)| (i != 3).then_some(article))
+            .chain(b)
+            .chain(index)
+            .chain(volume),
+    )
+    .await
+    .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(3),
+            min_connections: 0,
+        },
+        Downloads::new(32),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let vfs = Arc::new(
+        infinidysk_vfs::Vfs::new(
+            f.db.clone(),
+            Arc::clone(&client),
+            infinidysk_stream::Budget::new(1_000_000),
+            0,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let publisher = Publisher::new(Arc::clone(&repairs), Arc::clone(&vfs)).unwrap();
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health =
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
+
+    f.db.request_par2(Owner::Item(item.id), false, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = f.db.claim_par2(1).await.unwrap().unwrap();
+    let (state, reason, _, _) = settle(
+        repairs
+            .perform(
+                &client,
+                &publisher,
+                &health,
+                &job,
+                &tokio_util::sync::CancellationToken::new(),
+                &worker::Progress::default(),
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(state, 3, "repaired: {reason}");
+    let FileMeta::Sliced(file) =
+        blob::decode_meta(&f.db.blob(meta_id).await.unwrap().unwrap()).unwrap()
+    else {
+        panic!("still a sliced file")
+    };
+    let second = &file.slices[1].parts[0];
+    assert!(second.proof.as_ref().unwrap().set_id.is_some());
+    assert_eq!(second.segments.missing, [] as [u32; 0]);
+    let patch = f.db.article_repairs(&missing_article).await.unwrap().pop();
+    assert!(patch.is_some(), "the missing article was restored");
+
+    let node = vfs.lookup("/content/sliced.bin").await.unwrap().unwrap();
+    let mut read = Vec::new();
+    vfs.open(
+        &node,
+        infinidysk_vfs::Origin {
+            delivery: infinidysk_vfs::Delivery::WebDav,
+            client: "test".into(),
+            player: None,
+        },
+    )
+    .await
+    .unwrap()
+    .unwrap()
+    .read_to_end(&mut read)
+    .await
+    .unwrap();
+    assert!(read == expected, "the repaired range decrypts as posted");
+    drop(publisher);
+    drop(vfs);
+    drop(repairs);
+    drop(client);
+    f.close().await;
+}

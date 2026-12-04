@@ -74,65 +74,125 @@ impl Reader {
                 Self::Segments(reader(segments, omitted)?)
             }
             FileMeta::Multipart(file) => {
-                let (mut starts, mut ats) = (Vec::new(), Vec::new());
-                let (mut len, mut at) = (0, 0);
-                for part in &file.parts {
-                    let span = part.segments.size();
-                    if part.data.start < part.offset
-                        || part
-                            .offset
-                            .checked_add(span)
-                            .is_none_or(|end| part.data.end > end)
-                    {
-                        return Err(Error::Corrupt("part data lies outside its segments"));
-                    }
-                    if !part.data.is_empty() {
-                        starts.push(len);
-                        ats.push(at + part.data.start - part.offset);
-                        len += part.data.len();
-                    }
-                    at += span;
-                    append_layout(
-                        &mut segments,
-                        &mut omitted,
-                        &part.segments,
-                        part.offset,
-                        part.data.start..part.data.end,
-                        part.proof.as_ref(),
-                        source,
-                    )?;
-                }
-                let parts = PartsReader {
-                    inner: reader(segments, omitted)?,
-                    starts,
-                    ats,
-                    len,
-                    pos: 0,
-                    inner_pos: 0,
-                };
+                let parts = parts_reader(file.parts.iter(), &mut segments, &mut omitted, source)?;
+                let parts = parts.over(reader(segments, omitted)?);
                 match &file.crypt {
                     None => Self::Parts(parts),
                     Some(crypt) => {
-                        if len < crypt.size.next_multiple_of(BLOCK as u64) {
-                            return Err(Error::Corrupt("ciphertext is shorter than the file"));
-                        }
-                        Self::Crypt(Box::new(CryptReader {
-                            inner: parts,
-                            cipher: Cipher::new(&crypt.key),
-                            first_iv: crypt.iv,
+                        let chain = Chain {
+                            at: 0,
+                            start: 0,
+                            skip: 0,
                             size: crypt.size,
-                            pos: 0,
-                            plain: Vec::new(),
-                            plain_at: 0,
-                            chain_at: None,
-                            seed: false,
                             iv: crypt.iv,
-                            pending: Vec::new(),
-                        }))
+                            cipher: 0,
+                        };
+                        Self::Crypt(Box::new(CryptReader::new(
+                            parts,
+                            vec![Cipher::new(&crypt.key)],
+                            vec![chain],
+                        )?))
                     }
                 }
             }
+            FileMeta::Sliced(file) => {
+                let parts = parts_reader(
+                    file.slices.iter().flat_map(|s| &s.parts),
+                    &mut segments,
+                    &mut omitted,
+                    source,
+                )?;
+                let parts = parts.over(reader(segments, omitted)?);
+                let (mut keys, mut ciphers) = (Vec::new(), Vec::new());
+                let (mut chains, mut at, mut start) = (Vec::new(), 0u64, 0u64);
+                for slice in &file.slices {
+                    let cipher = if let Some(i) = keys.iter().position(|k| *k == &slice.crypt.key) {
+                        i
+                    } else {
+                        keys.push(&slice.crypt.key);
+                        ciphers.push(Cipher::new(&slice.crypt.key));
+                        ciphers.len() - 1
+                    };
+                    let skip = u64::from(slice.skip);
+                    if skip >= BLOCK as u64 || slice.crypt.size <= skip {
+                        return Err(Error::Corrupt("slice holds no plaintext"));
+                    }
+                    let posted = slice.posted();
+                    if posted < slice.crypt.size.next_multiple_of(BLOCK as u64) {
+                        return Err(Error::Corrupt("ciphertext is shorter than the file"));
+                    }
+                    chains.push(Chain {
+                        at,
+                        start,
+                        skip,
+                        size: slice.crypt.size,
+                        iv: slice.crypt.iv,
+                        cipher,
+                    });
+                    at += posted;
+                    start += slice.size();
+                }
+                Self::Crypt(Box::new(CryptReader::new(parts, ciphers, chains)?))
+            }
         })
+    }
+}
+
+/// Lays out the segments of `parts` and maps file offsets onto them.
+fn parts_reader<'a>(
+    parts: impl Iterator<Item = &'a infinidysk_core::FilePart>,
+    segments: &mut Vec<Segment>,
+    omitted: &mut Vec<(usize, Omitted)>,
+    source: Option<(BlobId, i64)>,
+) -> Result<Spans, Error> {
+    let (mut starts, mut ats) = (Vec::new(), Vec::new());
+    let (mut len, mut at) = (0, 0);
+    for part in parts {
+        let span = part.segments.size();
+        if part.data.start < part.offset
+            || part
+                .offset
+                .checked_add(span)
+                .is_none_or(|end| part.data.end > end)
+        {
+            return Err(Error::Corrupt("part data lies outside its segments"));
+        }
+        if !part.data.is_empty() {
+            starts.push(len);
+            ats.push(at + part.data.start - part.offset);
+            len += part.data.len();
+        }
+        at += span;
+        append_layout(
+            segments,
+            omitted,
+            &part.segments,
+            part.offset,
+            part.data.start..part.data.end,
+            part.proof.as_ref(),
+            source,
+        )?;
+    }
+    Ok(Spans { starts, ats, len })
+}
+
+/// File-to-layout offsets of a [`PartsReader`], before its segment reader exists.
+struct Spans {
+    starts: Vec<u64>,
+    ats: Vec<u64>,
+    len: u64,
+}
+
+impl Spans {
+    fn over(self, inner: SegmentReader) -> PartsReader {
+        PartsReader {
+            inner,
+            starts: self.starts,
+            ats: self.ats,
+            len: self.len,
+            pos: 0,
+            inner_pos: 0,
+        }
     }
 }
 
@@ -288,9 +348,7 @@ impl Reader {
             Self::Live(r) => r.set_end(end),
             Self::Segments(r) => r.set_end(end),
             Self::Parts(r) => r.set_end(end),
-            Self::Crypt(r) => r
-                .inner
-                .set_end(end.min(r.size).next_multiple_of(BLOCK as u64)),
+            Self::Crypt(r) => r.set_end(end),
         }
     }
 }
@@ -416,19 +474,41 @@ impl AsyncSeek for PartsReader {
     }
 }
 
-/// AES-CBC plaintext over a [`PartsReader`] of ciphertext. A seek costs one extra
-/// block: the ciphertext block before the target is its IV.
+/// One CBC chain of a [`CryptReader`]: plaintext `skip..size` of the chain is file
+/// bytes `start..`, and its ciphertext starts at block 0 of the chain.
+#[derive(Clone, Copy, Debug)]
+struct Chain {
+    /// Offset of the chain's first ciphertext block in the [`PartsReader`].
+    at: u64,
+    /// File offset of the chain's first plaintext byte after `skip`.
+    start: u64,
+    /// Plaintext bytes before the file's in the chain's first block.
+    skip: u64,
+    /// Plaintext bytes in the chain, `skip` included.
+    size: u64,
+    iv: [u8; BLOCK],
+    /// Index into [`CryptReader::ciphers`].
+    cipher: usize,
+}
+
+/// AES-CBC plaintext over a [`PartsReader`] of ciphertext, in one or more chains laid end
+/// to end. A seek costs one extra block: the ciphertext block before the target is its
+/// IV. All chains share the one segment reader, so read-ahead runs across them.
 pub struct CryptReader {
     inner: PartsReader,
-    cipher: Cipher,
-    first_iv: [u8; BLOCK],
-    /// Plaintext length; the ciphertext pads it to whole blocks.
+    ciphers: Vec<Cipher>,
+    /// In file order, starting at file offset 0, each holding plaintext.
+    chains: Vec<Chain>,
+    /// Plaintext length; the ciphertext pads each chain to whole blocks.
     size: u64,
     pos: u64,
-    /// Decrypted bytes starting at file offset `plain_at`.
+    /// Decrypted bytes of chain `plain_chain`, starting at its offset `plain_at`.
     plain: Vec<u8>,
     plain_at: u64,
-    /// Ciphertext offset `pending` starts at. `None` until the first read positions it.
+    plain_chain: usize,
+    /// The chain `chain_at`, `seed`, `iv` and `pending` belong to.
+    chain: usize,
+    /// Chain offset `pending` starts at. `None` until the first read positions it.
     chain_at: Option<u64>,
     /// `pending` starts with the block that seeds `iv`, not with data.
     seed: bool,
@@ -442,38 +522,115 @@ impl CryptReader {
     /// Reads further than the caller asks so small reads still decrypt in batches.
     const MIN_READ: usize = 64 * 1024;
 
+    fn new(inner: PartsReader, ciphers: Vec<Cipher>, chains: Vec<Chain>) -> Result<Self, Error> {
+        let mut size = 0u64;
+        for chain in &chains {
+            let cipher_end = chain
+                .size
+                .checked_next_multiple_of(BLOCK as u64)
+                .and_then(|end| chain.at.checked_add(end));
+            if chain.start != size
+                || chain.skip >= chain.size
+                || chain.cipher >= ciphers.len()
+                || cipher_end.is_none_or(|end| end > inner.len)
+            {
+                return Err(Error::Corrupt("ciphertext is shorter than the file"));
+            }
+            size = chain
+                .start
+                .checked_add(chain.size - chain.skip)
+                .ok_or(Error::Corrupt("file size overflows"))?;
+        }
+        Ok(Self {
+            inner,
+            ciphers,
+            chains,
+            size,
+            pos: 0,
+            plain: Vec::new(),
+            plain_at: 0,
+            plain_chain: usize::MAX,
+            chain: usize::MAX,
+            chain_at: None,
+            seed: false,
+            iv: [0; BLOCK],
+            pending: Vec::new(),
+        })
+    }
+
+    /// The chain holding file offset `pos`, which must be below `size`.
+    fn chain_of(&self, pos: u64) -> usize {
+        self.chains.partition_point(|c| c.start <= pos) - 1
+    }
+
+    fn set_end(&mut self, end: u64) {
+        let end = end.min(self.size);
+        let inner_end = match end.checked_sub(1) {
+            Some(last) => {
+                let c = self.chains[self.chain_of(last)];
+                c.at + (last - c.start + c.skip + 1).next_multiple_of(BLOCK as u64)
+            }
+            None => 0,
+        };
+        self.inner.set_end(inner_end);
+    }
+
     fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        let block_len = BLOCK as u64;
         loop {
             if self.pos >= self.size || buf.remaining() == 0 {
                 return Poll::Ready(Ok(()));
             }
-            if let Some(within) = self.pos.checked_sub(self.plain_at)
+            let index = self.chain_of(self.pos);
+            let chain = self.chains[index];
+            // The chain offset of `pos`.
+            let at = self.pos - chain.start + chain.skip;
+            if self.plain_chain == index
+                && let Some(within) = at.checked_sub(self.plain_at)
                 && let Ok(within) = usize::try_from(within)
                 && within < self.plain.len()
             {
-                let left = usize::try_from(self.size - self.pos).unwrap_or(usize::MAX);
+                let left = usize::try_from(chain.size - at).unwrap_or(usize::MAX);
                 let n = (self.plain.len() - within).min(buf.remaining()).min(left);
                 buf.put_slice(&self.plain[within..within + n]);
                 self.pos += n as u64;
                 return Poll::Ready(Ok(()));
             }
-            let block = self.pos - self.pos % BLOCK as u64;
+            let block = at - at % block_len;
             let next = self
                 .chain_at
-                .map(|at| at + if self.seed { BLOCK as u64 } else { 0 });
+                .filter(|_| self.chain == index)
+                .map(|at| at + if self.seed { block_len } else { 0 });
             if next != Some(block) {
-                // Restart the chain: at 0 from the first IV, else one block early to seed it.
+                // Restart the chain: at 0 from its IV, else one block early to seed it.
                 self.pending.clear();
                 self.seed = block > 0;
-                let from = block.saturating_sub(BLOCK as u64);
+                let from = block.saturating_sub(block_len);
                 if !self.seed {
-                    self.iv = self.first_iv;
+                    self.iv = chain.iv;
                 }
+                self.chain = index;
                 self.chain_at = Some(from);
-                Pin::new(&mut self.inner).start_seek(SeekFrom::Start(from))?;
+                Pin::new(&mut self.inner).start_seek(SeekFrom::Start(chain.at + from))?;
             }
             let have = self.pending.len();
-            let want = buf.remaining().max(Self::MIN_READ).next_multiple_of(BLOCK);
+            // Never read into the next chain: its bytes are not this chain's ciphertext.
+            let read_at = self.chain_at.unwrap_or(0) + have as u64;
+            let left = chain
+                .size
+                .next_multiple_of(block_len)
+                .saturating_sub(read_at);
+            let want = buf
+                .remaining()
+                .max(Self::MIN_READ)
+                .next_multiple_of(BLOCK)
+                .min(usize::try_from(left).unwrap_or(usize::MAX));
+            if want == 0 {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "ciphertext ends before the file",
+                )));
+            }
             self.pending.resize(have + want, 0);
             let mut read = ReadBuf::new(&mut self.pending[have..]);
             let polled = self.inner.read_into(cx, &mut read);
@@ -491,7 +648,7 @@ impl CryptReader {
                 self.iv.copy_from_slice(&self.pending[..BLOCK]);
                 self.pending.drain(..BLOCK);
                 self.seed = false;
-                at += BLOCK as u64;
+                at += block_len;
             }
             let whole = if self.seed {
                 0
@@ -502,8 +659,9 @@ impl CryptReader {
                 self.plain.clear();
                 self.plain.extend_from_slice(&self.pending[..whole]);
                 self.pending.drain(..whole);
-                self.cipher.decrypt(&mut self.iv, &mut self.plain);
+                self.ciphers[chain.cipher].decrypt(&mut self.iv, &mut self.plain);
                 self.plain_at = at;
+                self.plain_chain = index;
                 at += whole as u64;
             }
             self.chain_at = Some(at);
@@ -751,5 +909,319 @@ mod tests {
         );
         drop(analysis);
         released().await;
+    }
+
+    const SLICED: usize = 4096;
+
+    /// One posted volume: its articles, its bytes, and the ciphertext range it holds.
+    struct Posted {
+        articles: Vec<infinidysk_testkit::Article>,
+        len: usize,
+        cipher: Range<usize>,
+    }
+
+    /// Posts `bytes` as a volume of [`SLICED`]-byte articles.
+    fn posted(name: &str, bytes: &[u8], cipher: Range<usize>) -> Posted {
+        Posted {
+            articles: infinidysk_testkit::post(name, name, bytes, SLICED),
+            len: bytes.len(),
+            cipher,
+        }
+    }
+
+    fn volume_segments(v: &Posted) -> Segments {
+        Segments {
+            items: v
+                .articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| MetaSegment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(SLICED.min(v.len - i * SLICED)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        }
+    }
+
+    /// The slice for plaintext `s..e` of a member whose ciphertext `cipher` is spread
+    /// over `vols`, cut the way the importer cuts it.
+    fn slice_of(
+        key: &infinidysk_core::crypt::Key,
+        iv: [u8; BLOCK],
+        cipher: &[u8],
+        vols: &[&Posted],
+        s: usize,
+        e: usize,
+    ) -> infinidysk_core::Slice {
+        let b = s - s % BLOCK;
+        let end = e.next_multiple_of(BLOCK);
+        let iv = if b == 0 {
+            iv
+        } else {
+            cipher[b - BLOCK..b].try_into().unwrap()
+        };
+        let (mut parts, mut at) = (Vec::new(), 0);
+        for v in vols {
+            let len = v.cipher.len();
+            let (lo, hi) = (b.max(at), end.min(at + len));
+            if lo < hi {
+                parts.push(infinidysk_core::FilePart {
+                    segments: volume_segments(v),
+                    offset: 0,
+                    data: infinidysk_core::ByteRange {
+                        start: (v.cipher.start + lo - at) as u64,
+                        end: (v.cipher.start + hi - at) as u64,
+                    },
+                    split_after: false,
+                    proof: None,
+                });
+            }
+            at += len;
+        }
+        infinidysk_core::Slice {
+            parts,
+            crypt: infinidysk_core::crypt::Crypt {
+                key: key.clone(),
+                iv,
+                size: (e - b) as u64,
+            },
+            skip: u8::try_from(s - b).unwrap(),
+        }
+    }
+
+    struct SlicedFixture {
+        meta: FileMeta,
+        expected: Vec<u8>,
+        articles: Vec<infinidysk_testkit::Article>,
+        /// File offset where each slice starts.
+        starts: Vec<usize>,
+        /// Layout index of each slice's first segment.
+        first_segments: Vec<u32>,
+    }
+
+    /// Three members with their own IVs and two keys. Their plaintext slices start at
+    /// 37 (seeded from the ciphertext), 5 (the member IV) and 16 (block aligned); the
+    /// second member crosses a volume boundary off the block grid. The ciphertext is
+    /// random, so the expected plaintext is what it decrypts to.
+    fn sliced_fixture() -> SlicedFixture {
+        use infinidysk_core::crypt::Key;
+        let random = |seed, len: usize| {
+            Corpus::generate(seed, len.div_ceil(SLICED), SLICED).data[..len].to_vec()
+        };
+        let keys = [
+            Key::Aes256([1; 32]),
+            Key::Aes256([2; 32]),
+            Key::Aes256([1; 32]),
+        ];
+        let ivs = [[7; BLOCK], [8; BLOCK], [9; BLOCK]];
+        let ciphers = [
+            random(11, 12 * SLICED),
+            random(12, 3 * SLICED + 160),
+            random(13, 2 * SLICED),
+        ];
+        // (start, end) of the file's bytes in each member's plaintext.
+        let spans = [
+            (37, 12 * SLICED - 40),
+            (5, 3 * SLICED + 157),
+            (16, 2 * SLICED - 9),
+        ];
+
+        let c0 = &ciphers[0];
+        let v0 = posted(
+            "v0",
+            &[random(20, 50), c0.clone(), random(21, 30)].concat(),
+            50..50 + c0.len(),
+        );
+        let c1 = &ciphers[1];
+        let cut = 5007;
+        let v1a = posted(
+            "v1a",
+            &[random(22, 11), c1[..cut].to_vec()].concat(),
+            11..11 + cut,
+        );
+        let v1b = posted(
+            "v1b",
+            &[c1[cut..].to_vec(), random(23, 20)].concat(),
+            0..c1.len() - cut,
+        );
+        let v2 = posted("v2", &ciphers[2], 0..ciphers[2].len());
+        let vols: [Vec<&Posted>; 3] = [vec![&v0], vec![&v1a, &v1b], vec![&v2]];
+
+        let (mut slices, mut expected, mut starts, mut first_segments) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let mut segments = 0;
+        for i in 0..3 {
+            let (s, e) = spans[i];
+            let mut plain = ciphers[i].clone();
+            Cipher::new(&keys[i]).decrypt(&mut ivs[i].clone(), &mut plain);
+            starts.push(expected.len());
+            expected.extend_from_slice(&plain[s..e]);
+            first_segments.push(segments);
+            for v in &vols[i] {
+                segments += u32::try_from(v.articles.len()).unwrap();
+            }
+            slices.push(slice_of(&keys[i], ivs[i], &ciphers[i], &vols[i], s, e));
+        }
+        let articles = [v0, v1a, v1b, v2]
+            .into_iter()
+            .flat_map(|v| v.articles)
+            .collect();
+        SlicedFixture {
+            meta: FileMeta::Sliced(infinidysk_core::SlicedFile { slices }),
+            expected,
+            articles,
+            starts,
+            first_segments,
+        }
+    }
+
+    async fn loopback(articles: Vec<infinidysk_testkit::Article>) -> (LoopbackServer, Arc<Client>) {
+        let server = LoopbackServer::start(articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pool = Pool::new(
+            endpoint,
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: String::new(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        (server, client)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn sliced_files_read_the_plaintext_of_every_chain() {
+        let fx = sliced_fixture();
+        let (_server, client) = loopback(fx.articles.clone()).await;
+        let budget = Budget::new(1 << 20);
+        let open = || {
+            Reader::new(
+                &fx.meta,
+                None,
+                &client,
+                &budget,
+                None,
+                8 * SLICED as u64,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let len = fx.expected.len();
+        assert_eq!(fx.meta.size(), len as u64);
+
+        let mut all = Vec::new();
+        open().read_to_end(&mut all).await.unwrap();
+        assert!(all == fx.expected, "sequential read");
+
+        // Odd read sizes from starts around every chain boundary.
+        let (b1, b2) = (fx.starts[1], fx.starts[2]);
+        for start in [
+            0,
+            1,
+            4095,
+            b1 - 1,
+            b1,
+            b1 + 3,
+            b1 + 5000,
+            b2 - 17,
+            b2,
+            len - 1,
+            len,
+        ] {
+            let mut reader = open();
+            reader.seek(SeekFrom::Start(start as u64)).await.unwrap();
+            let mut got = Vec::new();
+            for size in [1, 7, 4095, 16, 4097, 33, 15].into_iter().cycle() {
+                let mut buf = vec![0; size];
+                let n = reader.read(&mut buf).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got.extend_from_slice(&buf[..n]);
+            }
+            assert!(got == fx.expected[start..], "odd reads from {start}");
+        }
+
+        // Seeks forward and back on one handle, and single reads across boundaries.
+        let mut reader = open();
+        for (at, n) in [
+            (b2 + 100, 64),
+            (10, 64),
+            (b1 - 7, 30),
+            (b2 - 1, 2),
+            (b1 + 1, 9),
+            (b1 - 20, 40),
+        ] {
+            reader.seek(SeekFrom::Start(at as u64)).await.unwrap();
+            let mut buf = vec![0; n];
+            reader.read_exact(&mut buf).await.unwrap();
+            assert!(buf == fx.expected[at..at + n], "read {n} at {at}");
+        }
+        reader.seek(SeekFrom::End(-3)).await.unwrap();
+        let mut tail = Vec::new();
+        reader.read_to_end(&mut tail).await.unwrap();
+        assert_eq!(tail, fx.expected[len - 3..]);
+        assert_eq!(reader.read(&mut [0; 8]).await.unwrap(), 0, "EOF");
+
+        // A bounded reader still serves a read across the boundary it ends past.
+        let mut bounded = open();
+        bounded.set_end((b1 + 10) as u64);
+        bounded
+            .seek(SeekFrom::Start((b1 - 10) as u64))
+            .await
+            .unwrap();
+        let mut buf = [0; 20];
+        bounded.read_exact(&mut buf).await.unwrap();
+        assert_eq!(buf, fx.expected[b1 - 10..b1 + 10]);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn read_ahead_runs_into_the_next_slice_before_the_read_does() {
+        let fx = sliced_fixture();
+        let (_server, client) = loopback(fx.articles.clone()).await;
+        let budget = Budget::new(1 << 20);
+        let trace = Arc::new(Trace::new(10_000));
+        let mut reader = Reader::new(
+            &fx.meta,
+            None,
+            &client,
+            &budget,
+            None,
+            4 * SLICED as u64,
+            Some(&trace),
+            None,
+        )
+        .unwrap();
+        let next = fx.first_segments[1];
+        // Stop one byte before the second slice; no cache, so a queued segment is a fetch.
+        let mut head = vec![0; fx.starts[1] - 1];
+        reader.read_exact(&mut head).await.unwrap();
+        assert!(head == fx.expected[..head.len()]);
+        let queued = queued(&trace);
+        assert!(
+            queued.contains(&next),
+            "segment {next} of the next slice is queued before the read reaches it: {queued:?}"
+        );
     }
 }

@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 
 use crate::ByteRange;
@@ -8,6 +10,8 @@ use crate::crypt::Crypt;
 pub enum FileMeta {
     Nzb(NzbFile),
     Multipart(MultipartFile),
+    /// Blob version 5 only.
+    Sliced(SlicedFile),
 }
 
 impl FileMeta {
@@ -17,24 +21,112 @@ impl FileMeta {
         match self {
             Self::Nzb(f) => f.segments.size(),
             Self::Multipart(f) => f.size(),
+            Self::Sliced(f) => f.size(),
         }
     }
 
     /// Whether reads go through AES.
     #[must_use]
     pub const fn encrypted(&self) -> bool {
-        matches!(self, Self::Multipart(MultipartFile { crypt: Some(_), .. }))
+        matches!(
+            self,
+            Self::Multipart(MultipartFile { crypt: Some(_), .. }) | Self::Sliced(_)
+        )
     }
 
     /// Whether a segment has an empty id: an article the NZB never listed.
     #[must_use]
     pub fn has_placeholders(&self) -> bool {
-        let any = |s: &Segments| s.items.iter().any(|s| s.id.is_empty());
+        self.segment_lists()
+            .iter()
+            .any(|s| s.items.iter().any(|s| s.id.is_empty()))
+    }
+
+    /// The volume slices in file order; empty for an NZB file, which has none.
+    #[must_use]
+    pub fn file_parts(&self) -> Vec<&FilePart> {
         match self {
-            Self::Nzb(f) => any(&f.segments),
-            Self::Multipart(f) => f.parts.iter().any(|p| any(&p.segments)),
+            Self::Nzb(_) => Vec::new(),
+            Self::Multipart(f) => f.parts.iter().collect(),
+            Self::Sliced(f) => f.slices.iter().flat_map(|s| &s.parts).collect(),
         }
     }
+
+    /// [`Self::file_parts`], mutable.
+    pub fn file_parts_mut(&mut self) -> Vec<&mut FilePart> {
+        match self {
+            Self::Nzb(_) => Vec::new(),
+            Self::Multipart(f) => f.parts.iter_mut().collect(),
+            Self::Sliced(f) => f.slices.iter_mut().flat_map(|s| &mut s.parts).collect(),
+        }
+    }
+
+    /// Every posted run of segments in file order, one per volume slice.
+    #[must_use]
+    pub fn runs(&self) -> Vec<Run<'_>> {
+        match self {
+            Self::Nzb(f) => vec![Run {
+                segments: &f.segments,
+                offset: 0,
+                data: 0..f.segments.size(),
+                proof: f.proof.as_ref(),
+            }],
+            _ => self
+                .file_parts()
+                .into_iter()
+                .map(|p| Run {
+                    segments: &p.segments,
+                    offset: p.offset,
+                    data: p.data.start..p.data.end,
+                    proof: p.proof.as_ref(),
+                })
+                .collect(),
+        }
+    }
+
+    /// The segment list of each run, in [`Self::runs`] order.
+    #[must_use]
+    pub fn segment_lists(&self) -> Vec<&Segments> {
+        match self {
+            Self::Nzb(f) => vec![&f.segments],
+            _ => self.file_parts().into_iter().map(|p| &p.segments).collect(),
+        }
+    }
+
+    /// [`Self::segment_lists`], mutable.
+    pub fn segment_lists_mut(&mut self) -> Vec<&mut Segments> {
+        match self {
+            Self::Nzb(f) => vec![&mut f.segments],
+            _ => self
+                .file_parts_mut()
+                .into_iter()
+                .map(|p| &mut p.segments)
+                .collect(),
+        }
+    }
+
+    /// The PAR2 proof slot of each run, in [`Self::runs`] order.
+    pub fn proofs_mut(&mut self) -> Vec<&mut Option<Par2Proof>> {
+        match self {
+            Self::Nzb(f) => vec![&mut f.proof],
+            _ => self
+                .file_parts_mut()
+                .into_iter()
+                .map(|p| &mut p.proof)
+                .collect(),
+        }
+    }
+}
+
+/// One posted run of segments and the bytes a file takes from it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Run<'a> {
+    pub segments: &'a Segments,
+    /// Volume offset where the first segment starts.
+    pub offset: u64,
+    /// The file's bytes, as volume offsets inside the segments' span.
+    pub data: Range<u64>,
+    pub proof: Option<&'a Par2Proof>,
 }
 
 /// A file that is exactly the decoded segments of one NZB file entry.
@@ -60,6 +152,46 @@ impl MultipartFile {
             Some(c) => c.size,
             None => self.parts.iter().map(|p| p.data.len()).sum(),
         }
+    }
+}
+
+/// A file joined from plaintext slices of separately encrypted members, such as stored
+/// RAR volumes that are each an encrypted 7z member (blob version 5).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlicedFile {
+    pub slices: Vec<Slice>,
+}
+
+impl SlicedFile {
+    /// Plaintext size in bytes.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.slices.iter().map(Slice::size).sum()
+    }
+}
+
+/// Plaintext bytes `skip..crypt.size` of one CBC chain. `parts` hold its ciphertext from
+/// a block boundary, so `crypt.iv` is the ciphertext block before them (or the member's
+/// IV at its start) and no read needs a block outside the slice.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Slice {
+    pub parts: Vec<FilePart>,
+    pub crypt: Crypt,
+    /// Plaintext bytes before the slice's data in its first block; under 16.
+    pub skip: u8,
+}
+
+impl Slice {
+    /// Plaintext bytes the slice adds to the file.
+    #[must_use]
+    pub fn size(&self) -> u64 {
+        self.crypt.size.saturating_sub(u64::from(self.skip))
+    }
+
+    /// Ciphertext bytes in `parts`.
+    #[must_use]
+    pub fn posted(&self) -> u64 {
+        self.parts.iter().map(|p| p.data.len()).sum()
     }
 }
 

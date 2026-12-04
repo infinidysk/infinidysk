@@ -552,10 +552,7 @@ pub async fn get_file(
 }
 
 fn segment_stats(meta: &FileMeta) -> SegmentStats {
-    let lists: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-    };
+    let lists = meta.segment_lists();
     SegmentStats {
         segments: lists.iter().map(|s| s.items.len() as u64).sum(),
         missing: lists.iter().map(|s| s.missing.len() as u64).sum(),

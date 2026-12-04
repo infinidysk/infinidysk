@@ -193,10 +193,7 @@ fn gaps(
     }
     let gaps = Arc::clone(gaps);
     drop(all);
-    let parts = match meta {
-        FileMeta::Nzb(file) => vec![&file.segments],
-        FileMeta::Multipart(file) => file.parts.iter().map(|part| &part.segments).collect(),
-    };
+    let parts = meta.segment_lists();
     let (mut known, mut base) = (BTreeSet::new(), 0);
     for part in parts {
         let flat = |index: &u32| base + usize::try_from(*index).unwrap_or(usize::MAX);

@@ -18,7 +18,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher, Crypt};
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments,
-    media, name::fold, repair::Omitted,
+    SlicedFile, media, name::fold, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
 use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
@@ -523,6 +523,19 @@ struct Volume {
     starts: Vec<u64>,
     /// Set when the parts hold ciphertext; reads return plaintext.
     crypt: Option<Crypt>,
+    /// Set instead of `crypt` when the parts hold several CBC chains.
+    slices: Vec<Chain>,
+}
+
+/// One slice of a sliced file as the importer reads it.
+#[derive(Clone)]
+struct Chain {
+    /// Plaintext offset in the file where the slice's bytes start.
+    start: u64,
+    /// Posted offset of the slice's first ciphertext block.
+    at: u64,
+    crypt: Crypt,
+    skip: u64,
 }
 
 /// Articles held by the job and the size at which to check for cache evictions again.
@@ -1609,6 +1622,7 @@ impl Volume {
             parts,
             starts,
             crypt: None,
+            slices: Vec::new(),
         }
     }
 
@@ -1629,9 +1643,30 @@ impl Volume {
                 None,
             ),
             FileMeta::Multipart(m) => (m.parts.clone(), m.crypt.clone()),
+            FileMeta::Sliced(f) => return Self::sliced(name, f),
         };
         Self {
             crypt,
+            ..Self::new(name, parts)
+        }
+    }
+
+    /// The sliced file `f`, read as `name`.
+    fn sliced(name: String, f: &SlicedFile) -> Self {
+        let (mut slices, mut start, mut at) = (Vec::new(), 0, 0);
+        for s in &f.slices {
+            slices.push(Chain {
+                start,
+                at,
+                crypt: s.crypt.clone(),
+                skip: u64::from(s.skip),
+            });
+            start += s.size();
+            at += s.posted();
+        }
+        let parts = f.slices.iter().flat_map(|s| s.parts.clone()).collect();
+        Self {
+            slices,
             ..Self::new(name, parts)
         }
     }
@@ -1643,6 +1678,9 @@ impl Volume {
 
     /// Bytes [`Self::read`] returns.
     fn plain_size(&self) -> u64 {
+        if let Some(last) = self.slices.last() {
+            return last.start + last.crypt.size - last.skip;
+        }
         self.crypt.as_ref().map_or_else(|| self.size(), |c| c.size)
     }
 
@@ -1661,9 +1699,38 @@ impl Volume {
 
     /// Bytes `offset..offset + len`, cut at the end of the file; decrypted when encrypted.
     async fn read(&self, job: &Job, offset: u64, len: u64) -> Result<Vec<u8>, Error> {
+        if !self.slices.is_empty() {
+            let end = offset.saturating_add(len).min(self.plain_size());
+            let mut out = Vec::new();
+            for (i, s) in self.slices.iter().enumerate() {
+                let next = self
+                    .slices
+                    .get(i + 1)
+                    .map_or_else(|| self.plain_size(), |n| n.start);
+                let (lo, hi) = (offset.max(s.start), end.min(next));
+                if lo < hi {
+                    let from = lo - s.start + s.skip;
+                    out.extend(self.read_chain(job, s.at, &s.crypt, from, hi - lo).await?);
+                }
+            }
+            return Ok(out);
+        }
         let Some(crypt) = &self.crypt else {
             return self.read_raw(job, offset, len).await;
         };
+        self.read_chain(job, 0, crypt, offset, len).await
+    }
+
+    /// Plaintext `offset..offset + len` of the CBC chain whose ciphertext starts at
+    /// posted offset `at`, cut at the chain's end.
+    async fn read_chain(
+        &self,
+        job: &Job,
+        at: u64,
+        crypt: &Crypt,
+        offset: u64,
+        len: u64,
+    ) -> Result<Vec<u8>, Error> {
         let end = offset.saturating_add(len).min(crypt.size);
         if offset >= end {
             return Ok(Vec::new());
@@ -1672,7 +1739,7 @@ impl Volume {
         let block = offset - offset % BLOCK as u64;
         let from = block.saturating_sub(BLOCK as u64);
         let to = end.next_multiple_of(BLOCK as u64);
-        let mut data = self.read_raw(job, from, to - from).await?;
+        let mut data = self.read_raw(job, at + from, to - from).await?;
         if (data.len() as u64) < to - from {
             return Err(Error::Missing(format!(
                 "{}: archive volumes end before the encrypted file",
@@ -2293,7 +2360,9 @@ fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outputs<'_> {
             };
             // ponytail: archives inside encrypted members stay files; mapping their
             // members needs reads of decrypted volumes threaded through `Volume::part`.
-            if matches!(&o.meta, FileMeta::Multipart(m) if m.crypt.is_some()) {
+            if matches!(&o.meta, FileMeta::Multipart(m) if m.crypt.is_some())
+                || matches!(&o.meta, FileMeta::Sliced(_))
+            {
                 job.opaque(std::slice::from_ref(&o));
                 out.push(o);
                 continue;
@@ -2449,14 +2518,11 @@ enum Checked<'a> {
 }
 
 fn segment_keys(meta: &FileMeta, source: Option<(BlobId, i64)>) -> Result<Vec<Checked<'_>>, Error> {
-    let spans: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![(&f.segments, 0, f.proof.as_ref())],
-        FileMeta::Multipart(m) => m
-            .parts
-            .iter()
-            .map(|p| (&p.segments, p.offset, p.proof.as_ref()))
-            .collect(),
-    };
+    let spans: Vec<_> = meta
+        .runs()
+        .into_iter()
+        .map(|r| (r.segments, r.offset, r.proof))
+        .collect();
     let mut keys = Vec::with_capacity(spans.iter().map(|(s, _, _)| s.items.len()).sum());
     for (segments, mut at, proof) in spans {
         for segment in &segments.items {
