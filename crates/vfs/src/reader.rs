@@ -165,7 +165,7 @@ fn parts_reader<'a>(
         }
         if !part.data.is_empty() {
             starts.push(len);
-            ats.push(at + part.data.start - part.offset);
+            ats.push(at + (part.data.start - part.offset));
             len += part.data.len();
         }
         at += span;

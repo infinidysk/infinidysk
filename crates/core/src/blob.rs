@@ -244,6 +244,9 @@ fn check_slices(file: &SlicedFile) -> Result<(), Error> {
             {
                 return Err(Error::Slices("part data lies outside its segments"));
             }
+            if !part.segments.damage_in_range() {
+                return Err(Error::Slices("a damage index names no segment"));
+            }
             posted = posted
                 .checked_add(part.data.len())
                 .ok_or(Error::Slices("ciphertext size overflows"))?;
@@ -497,7 +500,7 @@ mod tests {
             md5_16k: [3; 16],
         };
         let part = |start, end, set| FilePart {
-            segments: segments(2),
+            segments: segments(3),
             offset: 0,
             data: ByteRange { start, end },
             split_after: false,
@@ -559,12 +562,13 @@ mod tests {
 
     #[test]
     fn malformed_slices_are_refused_both_ways() {
-        let cases: [fn(&mut crate::Slice); 5] = [
+        let cases: [fn(&mut crate::Slice); 6] = [
             |s| s.skip = 16,
             |s| s.crypt.size = u64::from(s.skip),
             |s| s.crypt.size = 1_000_001,
-            |s| s.parts[0].data.end = 2 * 768_000 + 1,
+            |s| s.parts[0].data.end = 3 * 768_000 + 1,
             |s| s.parts[0].offset = u64::MAX,
+            |s| s.parts[0].segments.corrupt = vec![3],
         ];
         for (i, case) in cases.iter().enumerate() {
             let mut meta = sliced();
