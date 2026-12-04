@@ -922,6 +922,7 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
   - **infinidysk** is always lowercase, even at the start of a sentence.
   - **Arr** and **Arrs** for Sonarr, Radarr, Lidarr, Chaptarr, Whisparr and the rest; "Arr instance".
   - **SABnzbd**, **WebDAV**, **NZB**/**NZBs**, **STRM file**, **PAR2**, **yEnc**, **Usenet**, provider, backbone, mount, library.
+  - **Needs action** for a file automatic repair gave up on (`action_needed`): the state label, the Health page list and its counters. "Needs attention" names only the Overview list of every open problem.
   - **Unowned** (no Arr imported it) and **unlinked** (no symlink or STRM file points to it and it's no longer in the download history). Never "orphan".
   - **Sign in**, **Sign out** in the UI; "login" only in code and routes.
 - Numbers and units:
