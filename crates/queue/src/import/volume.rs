@@ -10,7 +10,7 @@ use infinidysk_core::{
 use infinidysk_nntp::{Articles, Expect};
 
 use super::articles::fetch;
-use super::{Chain, Error, Held, Job, Volume, failed, missing};
+use super::{Chain, Error, Held, Job, Volume, failed, misplaced, missing};
 
 impl Volume {
     pub(super) fn new(name: String, parts: Vec<FilePart>) -> Self {
@@ -239,8 +239,20 @@ impl Volume {
                     infinidysk_nntp::Error::CrcMismatch { .. }
                     | infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_)
-                    | infinidysk_nntp::Error::Placement(_) => missing(&self.name),
+                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                    // Every copy is posted at another place: the layout or the NZB is
+                    // wrong, not the providers.
+                    infinidysk_nntp::Error::Placement(placement) => {
+                        tracing::debug!(
+                            target: "infinidysk_queue::import",
+                            file = %self.name,
+                            expected_offset = begin,
+                            offset = placement.offset,
+                            len = placement.len,
+                            "no copy of a segment is posted where the layout puts it"
+                        );
+                        misplaced(&self.name)
+                    }
                     error => Error::Retry(error),
                 })?
         };

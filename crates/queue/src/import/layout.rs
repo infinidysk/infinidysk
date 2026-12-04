@@ -1,7 +1,7 @@
 //! Segment layouts: the decoded size and offset of every segment of a posted file, from
 //! yEnc headers.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use infinidysk_core::{ByteRange, FilePart, Par2Proof, Segment, Segments};
@@ -14,7 +14,8 @@ use super::{Error, First, HEAD, Held, Job, Volume, lacks, missing, tail_from};
 /// and the file size give every offset; the last segment's yEnc header confirms it. Some
 /// posters write a wrong `=ybegin size=` but right offsets: a last segment ending past it
 /// counts when the file is a RAR volume or matches its PAR2 length. `gap`: the NZB skips
-/// part numbers.
+/// part numbers. A file listing an article twice is measured: the extra entry can stand
+/// where a part is lacking while the count and both ends still fit.
 pub(super) async fn layout(
     job: &Arc<Job>,
     name: String,
@@ -35,6 +36,21 @@ pub(super) async fn layout(
     // Known short: measuring it would download every segment only to fail.
     let mut short = gap || first.total.is_some_and(|t| u64::from(t) > n);
     let tail = usize::try_from(n - 1).expect("segment count came from a Vec");
+    // The listing is then not the posted order, and only decoded offsets can place it.
+    // The last article is still read: it can show the posted size and part count wrong.
+    let repeated = {
+        let mut seen = HashSet::with_capacity(ids.len());
+        !ids.iter().all(|id| seen.insert(id.as_str()))
+    };
+    if repeated {
+        tracing::debug!(
+            target: "infinidysk_queue::import",
+            file = name,
+            segments = n,
+            reason = "the NZB lists the same article more than once",
+            "placing segments by their decoded offsets"
+        );
+    }
     let uniform = |ids: Vec<String>, last: u64| -> Vec<(String, u64)> {
         ids.into_iter()
             .zip(1..)
@@ -62,7 +78,7 @@ pub(super) async fn layout(
         _ if n > 1 && first.offset == 0 && (last.is_some() || archive || proven.is_some()) => {
             match (last, fetch(job, &ids[tail], None).await?) {
                 (Some(last), Some(b))
-                    if b.offset == part * (n - 1) && b.data.len() as u64 == last =>
+                    if !repeated && b.offset == part * (n - 1) && b.data.len() as u64 == last =>
                 {
                     cached.push((ids[tail].clone(), last_held(b)));
                     trusted = true;
@@ -71,7 +87,8 @@ pub(super) async fn layout(
                 // The STAT check confirms the miss and drops the file.
                 (Some(last), None) => uniform(ids, last),
                 (_, Some(b))
-                    if b.offset == part * (n - 1)
+                    if !repeated
+                        && b.offset == part * (n - 1)
                         && (1..=part).contains(&(b.data.len() as u64))
                         && b.offset + b.data.len() as u64 > total
                         && complete(b.offset + b.data.len() as u64) =>

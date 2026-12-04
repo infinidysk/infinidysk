@@ -183,6 +183,12 @@ fn missing(name: &str) -> Error {
     ))
 }
 
+fn misplaced(name: &str) -> Error {
+    Error::Missing(format!(
+        "{name}: no provider has a segment posted where the layout puts it"
+    ))
+}
+
 fn lacks(name: &str) -> Error {
     Error::Missing(format!("{name}: the NZB lacks segments of this file"))
 }

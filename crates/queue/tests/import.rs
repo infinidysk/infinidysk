@@ -3,8 +3,8 @@
 
 use std::fmt::Write as _;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use infinidysk_core::{FileMeta, ItemId, blob, media};
@@ -12,6 +12,7 @@ use infinidysk_db::{Db, Handoff, JobStatus};
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
+use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
 use infinidysk_yenc::crc32;
 
@@ -1495,6 +1496,247 @@ async fn a_wrong_article_asked_at_another_offset_is_still_found_at_its_own() {
         let got: Vec<_> = f.segments.items.iter().map(|s| s.size).collect();
         assert_eq!(got, [1000, 1500, 500, 2000], "{wrong:?}");
     }
+}
+
+/// A video posted in `count` articles of 1000 bytes, each holding other bytes, so a part
+/// read in another part's place shows.
+fn distinct_parts(seed: u64, count: usize) -> (Vec<u8>, Vec<Article>) {
+    let data = noisy_mkv(seed, count * 1000);
+    let articles = post("d", "Clip.mkv", &data, 1000);
+    (data, articles)
+}
+
+/// The NZB entries listing `parts` in `order`: each entry the part at that index.
+fn listing(parts: &[Article], order: &[usize]) -> Vec<Article> {
+    order.iter().map(|&i| parts[i].clone()).collect()
+}
+
+/// Every byte of the imported clip through the shared reader, and the segments it filled.
+async fn read_clip(server: &LoopbackServer, db: &Db) -> (Vec<u8>, Vec<(usize, Fault)>) {
+    use tokio::io::AsyncReadExt as _;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let sink = Arc::clone(&seen);
+    let vfs = vfs_on(server, db).with_report(Arc::new(move |_, _, index, fault| {
+        sink.lock().unwrap().push((index, fault));
+    }));
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    drop(reader);
+    let mut filled = seen.lock().unwrap().clone();
+    filled.sort_unstable_by_key(|&(index, _)| index);
+    filled.dedup();
+    (bytes, filled)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_in_order_imports_with_the_first_and_last_article_and_the_sample() {
+    let (_, c) = distinct_parts(51, 10);
+    let (server, queue) = setup(c.clone()).await;
+    let db = queue.db().clone();
+
+    let history = run(&queue, &db, &nzb(&[("Clip.mkv", &c, 10_000, 1000)])).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+        panic!("clip imported")
+    };
+    assert!(f.segments.sizes_trusted);
+    // The fast path: BODY for the first and the last article, STAT for the sample.
+    assert_eq!(server.body_commands(), 2);
+    assert_eq!(
+        server.stat_commands(),
+        media::sample(10, media::SAMPLE_PERCENT).len()
+    );
+}
+
+/// Imports `order` of a post of `parts` parts: an article listed twice in place of a
+/// part the NZB lacks, under part numbers that run on without a gap.
+async fn import_with_a_repeated_article(order: &[usize], parts: usize) {
+    let (_, c) = distinct_parts(52, parts);
+    let listed = listing(&c, order);
+    let (server, queue) = setup(c.clone()).await;
+    let db = queue.db().clone();
+
+    let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Failed, "{order:?}");
+    let reason = history.fail_message.unwrap();
+    assert!(
+        reason.contains("the NZB lacks segments"),
+        "{order:?}: {reason}"
+    );
+    // Each entry once, and at most one more request per entry, as for any listing that
+    // needs its articles placed.
+    let bodies = server.body_commands();
+    assert!(
+        bodies <= 2 * listed.len() + 1,
+        "{order:?}: {bodies} BODY commands"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_article_listed_twice_before_a_lacking_part_fails_the_import() {
+    import_with_a_repeated_article(&[0, 4, 1, 3, 4], 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_article_listed_twice_after_a_lacking_part_fails_the_import() {
+    import_with_a_repeated_article(&[0, 1, 3, 4, 4], 5).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_articles_listed_twice_in_place_of_lacking_parts_fail_the_import() {
+    import_with_a_repeated_article(&[0, 1, 5, 3, 4, 5, 6, 8, 9, 9], 10).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_article_listed_twice_with_no_part_lacking_imports_each_part_once() {
+    let (data, c) = distinct_parts(53, 5);
+    let listed = listing(&c, &[0, 1, 2, 2, 3, 4]);
+    let (server, queue) = setup(c.clone()).await;
+    let db = queue.db().clone();
+
+    let history = run(&queue, &db, &nzb(&[("Clip.mkv", &listed, 6000, 1000)])).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+        panic!("clip imported")
+    };
+    let ids: Vec<_> = f.segments.items.iter().map(|s| s.id.as_str()).collect();
+    let posted: Vec<_> = c.iter().map(|a| a.message_id.as_str()).collect();
+    assert_eq!(ids, posted);
+    let (bytes, filled) = read_clip(&server, &db).await;
+    assert!(bytes == data, "the clip reads back");
+    assert!(filled.is_empty(), "{filled:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports() {
+    use tokio::io::AsyncReadExt as _;
+    let (data, c) = distinct_parts(54, 5);
+    // The NZB lists the fifth article twice and not the third. The second provider
+    // holds the third part under the fifth article's id.
+    let listed = listing(&c, &[0, 4, 1, 3, 4]);
+    let mut backup = c.clone();
+    backup[4].wire.clone_from(&c[2].wire);
+    let first = LoopbackServer::start(c.clone()).await.unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let queue = queue_on(&[&first, &second]).await;
+    let db = queue.db().clone();
+
+    let history = run(&queue, &db, &nzb(&[("Clip.mkv", &listed, 5000, 1000)])).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let Some(FileMeta::Nzb(f)) = meta(&db, "/content/tv/job/job.mkv").await else {
+        panic!("clip imported")
+    };
+    let got: Vec<_> = f.segments.items.iter().map(|s| s.size).collect();
+    assert_eq!(got, [1000; 5]);
+    // Each offset from the provider that holds it.
+    let vfs = vfs_on(&first, &db);
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert_eq!(bytes[..2000], data[..2000]);
+    assert_eq!(bytes[3000..], data[3000..]);
+}
+
+/// Imports a post of `parts` parts whose NZB leaves out the parts in `lacking` and lists
+/// a repost of part `part` at listing position `at` for each `(part, at)` in `reposts`.
+/// The part numbers run on without a gap. Returns the posted bytes, the listing order
+/// (a repost `i` as `parts + i`) and the server.
+// ponytail: the import cannot tell such a listing from a clean one without reading every
+// article (#2026), so it completes; the first read finds the slots.
+async fn import_with_reposts(
+    parts: usize,
+    lacking: &[usize],
+    reposts: &[(usize, usize)],
+) -> (Vec<u8>, Vec<usize>, LoopbackServer, Db) {
+    let (data, mut c) = distinct_parts(55, parts);
+    let mut order: Vec<usize> = (0..parts).filter(|i| !lacking.contains(i)).collect();
+    for (i, &(part, at)) in reposts.iter().enumerate() {
+        let mut repost = c[part].clone();
+        repost.message_id = format!("repost-{i}@test");
+        c.push(repost);
+        order.insert(at, parts + i);
+    }
+    let listed = listing(&c, &order);
+    let (server, queue) = setup(c.clone()).await;
+    let db = queue.db().clone();
+
+    let xml = nzb(&[("Clip.mkv", &listed, listed.len() * 1000, 1000)]);
+    let history = run(&queue, &db, &xml).await;
+    assert_eq!(history.status, JobStatus::Completed, "{reposts:?}");
+    (data, order, server, db)
+}
+
+/// [`import_with_reposts`], then reads the clip back: a segment whose listed article is
+/// posted elsewhere is filled and reported, and never serves another part's bytes.
+async fn read_with_reposts(parts: usize, lacking: &[usize], reposts: &[(usize, usize)]) {
+    let (data, order, server, db) = import_with_reposts(parts, lacking, reposts).await;
+    let posted_at = |i: usize| if i < parts { i } else { reposts[i - parts].0 };
+    let shifted: Vec<usize> = order
+        .iter()
+        .enumerate()
+        .filter(|&(slot, &i)| posted_at(i) != slot)
+        .map(|(slot, _)| slot)
+        .collect();
+    assert!(!shifted.is_empty(), "{reposts:?}");
+    let (bytes, filled) = read_clip(&server, &db).await;
+    assert_eq!(bytes.len(), data.len());
+    for (slot, (read, posted)) in bytes.chunks(1000).zip(data.chunks(1000)).enumerate() {
+        if shifted.contains(&slot) {
+            assert!(
+                read.iter().all(|&b| b == 0),
+                "{reposts:?}: slot {slot} filled"
+            );
+        } else {
+            assert!(read == posted, "{reposts:?}: slot {slot} as posted");
+        }
+    }
+    let corrupt: Vec<_> = shifted.iter().map(|&slot| (slot, Fault::Corrupt)).collect();
+    assert_eq!(filled, corrupt, "{reposts:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repost_listed_before_a_lacking_part_reads_as_filled_segments() {
+    read_with_reposts(200, &[100], &[(199, 98)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repost_listed_after_a_lacking_part_reads_as_filled_segments() {
+    read_with_reposts(200, &[100], &[(199, 102)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn several_reposts_listed_in_place_of_lacking_parts_read_as_filled_segments() {
+    read_with_reposts(300, &[50, 250], &[(10, 48), (299, 251)]).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_repost_far_from_a_lacking_part_fails_the_read_past_the_damage_caps() {
+    use tokio::io::AsyncReadExt as _;
+    // The issue's listing: 5 parts, the third left out, a repost of the fifth after the
+    // first. Two of five segments are filled, past what playback tolerates.
+    let (_, _, server, db) = import_with_reposts(5, &[2], &[(4, 1)]).await;
+    let vfs = vfs_on(&server, &db);
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut bytes = Vec::new();
+    let error = reader.read_to_end(&mut bytes).await.unwrap_err();
+    assert!(error.to_string().contains("unavailable"), "{error}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
