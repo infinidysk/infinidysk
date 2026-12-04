@@ -65,6 +65,16 @@ async fn pipelined_fetch(server: &LoopbackServer, tls: TlsMode, corpus: &Corpus)
 /// Connects to a server that greets with `greeting` and answers `AUTHINFO USER` with
 /// `user` and `AUTHINFO PASS` with `pass`; the error the connect ends with.
 async fn refused(greeting: &'static str, user: &'static str, pass: &'static str) -> Error {
+    refused_with("hunter22", greeting, user, pass).await
+}
+
+/// [`refused`] with `password` as the login's password.
+async fn refused_with(
+    password: &'static str,
+    greeting: &'static str,
+    user: &'static str,
+    pass: &'static str,
+) -> Error {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
@@ -89,7 +99,7 @@ async fn refused(greeting: &'static str, user: &'static str, pass: &'static str)
     });
     let credentials = Credentials {
         username: "user".into(),
-        password: "hunter22".into(),
+        password: password.into(),
     };
     let endpoint = Endpoint::new(
         "127.0.0.1",
@@ -178,6 +188,34 @@ async fn a_greeting_counts_only_explicit_connection_limit_text() {
         let error = refused(greeting, "281 ok", "281 ok").await;
         assert_eq!(kind(&error), Kind::Unexplained, "{greeting}");
     }
+}
+
+#[tokio::test]
+async fn a_password_echoed_where_the_reply_is_cut_is_masked() {
+    // 113 bytes before the password: cutting first would keep "hunter2".
+    const PASS: &str = concat!(
+        "481 ",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "hunter22 rejected"
+    );
+    let error = refused("200 ready", "381 Password required", PASS).await;
+    for text in [error.to_string(), error.connect_problem()] {
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_password_that_matches_reply_words_never_changes_the_refusal() {
+    let error = refused_with(
+        "connections",
+        "200 ready",
+        "381 Password required",
+        "481 Too many connections",
+    )
+    .await;
+    assert_eq!(kind(&error), Kind::Limit);
+    assert!(!error.to_string().contains("connections"), "{error}");
 }
 
 #[tokio::test]

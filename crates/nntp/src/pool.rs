@@ -106,6 +106,8 @@ struct State {
     /// New connects wait: the provider refused the login, or had no free connection,
     /// while none of ours was open. Cleared when a connect succeeds.
     pause: Option<Pause>,
+    /// Numbers probes, so only the probe that holds a pause's flag can release it.
+    probes: u64,
 }
 
 struct Pause {
@@ -114,8 +116,8 @@ struct Pause {
     until: Instant,
     delay: Duration,
     reason: Arc<str>,
-    /// The one connect allowed after the pause ended is still running.
-    probing: bool,
+    /// The one connect allowed after the pause ended, while it runs.
+    probing: Option<u64>,
 }
 
 impl PauseKind {
@@ -153,20 +155,21 @@ impl State {
     fn may_dial(&self, now: Instant) -> bool {
         self.pause
             .as_ref()
-            .is_none_or(|pause| now >= pause.until && !pause.probing)
+            .is_none_or(|pause| now >= pause.until && pause.probing.is_none())
     }
 
-    /// Takes up to `want` connects, and whether the first is the probe: after a pause
-    /// ends, one connect goes alone and decides.
-    fn take_dials(&mut self, want: usize, now: Instant) -> (usize, bool) {
+    /// Takes up to `want` connects, and the probe id when the first is the probe: after
+    /// a pause ends, one connect goes alone and decides.
+    fn take_dials(&mut self, want: usize, now: Instant) -> (usize, Option<u64>) {
         match &mut self.pause {
-            _ if want == 0 => (0, false),
-            None => (want, false),
-            Some(pause) if now >= pause.until && !pause.probing => {
-                pause.probing = true;
-                (1, true)
+            _ if want == 0 => (0, None),
+            None => (want, None),
+            Some(pause) if now >= pause.until && pause.probing.is_none() => {
+                self.probes += 1;
+                pause.probing = Some(self.probes);
+                (1, Some(self.probes))
             }
-            Some(_) => (0, false),
+            Some(_) => (0, None),
         }
     }
 
@@ -194,15 +197,18 @@ impl State {
             until: now + delay,
             delay,
             reason: reason.into(),
-            probing: false,
+            probing: None,
         });
         (new_run, delay)
     }
 
-    /// The probe of a pause ended; if it failed, the pause was already set again.
-    const fn end_probe(&mut self) {
-        if let Some(pause) = &mut self.pause {
-            pause.probing = false;
+    /// Probe `id` ended; if it failed, the pause was already set again. A newer probe
+    /// keeps its flag.
+    fn end_probe(&mut self, id: u64) {
+        if let Some(pause) = &mut self.pause
+            && pause.probing == Some(id)
+        {
+            pause.probing = None;
         }
     }
 
@@ -519,7 +525,7 @@ impl Pool {
                     .failed_at
                     .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
             let (reserved, probe) = if backoff || state.held(open).is_some() {
-                (0, false)
+                (0, None)
             } else {
                 let want = connections.min(self.limit(&state)).saturating_sub(open);
                 state.take_dials(want, Instant::now())
@@ -530,7 +536,7 @@ impl Pool {
         };
         let (reserved, probe) = reserved;
         // Dropping a new connection's load leaves it idle in the pool.
-        join_all((0..reserved).map(|i| self.open(self.slot(probe && i == 0), None))).await;
+        join_all((0..reserved).map(|i| self.open(self.slot(probe.filter(|_| i == 0)), None))).await;
     }
 
     /// Ends every connection now, abandoning the requests on them.
@@ -609,7 +615,7 @@ impl Pool {
                 if !state.workers.is_empty() {
                     return Ok(());
                 }
-                let probing = state.pause.as_ref().is_some_and(|p| p.probing);
+                let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some());
                 let busy = probing || state.slots >= self.config.max_connections;
                 if joined && !busy {
                     // The probe this joined ended without opening a connection.
@@ -1065,7 +1071,7 @@ impl Pool {
                     let refusal = match &error {
                         Error::AuthRejected { .. } => Some(PauseKind::Login),
                         Error::ConnectionLimit { .. } => Some(PauseKind::Limit),
-                        _ if slot.probe => state.pause.as_ref().map(|pause| pause.kind),
+                        _ if slot.probe.is_some() => state.pause.as_ref().map(|pause| pause.kind),
                         _ => None,
                     };
                     if let Some(kind) = refusal.filter(|_| live == 0 && !route) {
@@ -1237,7 +1243,7 @@ impl Pool {
 
     /// Reserves nothing itself: the caller already counted the slot in `connecting`.
     /// A `probe` slot was taken by [`State::take_dials`] after a pause.
-    fn slot(&self, probe: bool) -> Slot {
+    fn slot(&self, probe: Option<u64>) -> Slot {
         Slot {
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
@@ -1285,8 +1291,8 @@ struct Slot {
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     connecting: bool,
-    /// The one connect after a pause; ending it in any way lets the next one go.
-    probe: bool,
+    /// The one connect after a pause, by id; ending it in any way lets the next one go.
+    probe: Option<u64>,
 }
 
 impl Slot {
@@ -1304,8 +1310,8 @@ impl Slot {
     ) -> (mpsc::Sender<Request>, Load, u32) {
         state.connecting -= 1;
         self.connecting = false;
-        if std::mem::take(&mut self.probe) {
-            state.end_probe();
+        if let Some(id) = self.probe.take() {
+            state.end_probe(id);
         }
         let (tx, rx) = mpsc::channel(config.pipeline_depth);
         let load = Arc::new(AtomicUsize::new(0));
@@ -1349,8 +1355,8 @@ impl Drop for Slot {
         if self.connecting {
             state.connecting -= 1;
         }
-        if self.probe {
-            state.end_probe();
+        if let Some(id) = self.probe {
+            state.end_probe(id);
         }
         drop(state);
         self.changed.notify_waiters();
@@ -1587,14 +1593,14 @@ mod tests {
         assert!(!new_run);
         assert_eq!(state.pause.as_ref().map(|p| p.delay), Some(LOGIN_PAUSE));
         assert!(!state.may_dial(at(30)));
-        assert_eq!(state.take_dials(4, at(30)), (0, false));
+        assert_eq!(state.take_dials(4, at(30)), (0, None));
 
         // One probe once the pause ends; the rest wait for it.
-        assert_eq!(state.take_dials(4, at(61)), (1, true));
-        assert_eq!(state.take_dials(4, at(61)), (0, false));
+        assert_eq!(state.take_dials(4, at(61)), (1, Some(1)));
+        assert_eq!(state.take_dials(4, at(61)), (0, None));
         let mut probe = at(61);
         for expected in [120, 240, 480, 600, 600] {
-            state.end_probe();
+            state.end_probe(state.probes);
             let (new_run, wait) = state.pause(PauseKind::Login, "no", probe, probe);
             assert!(!new_run);
             assert_eq!(wait, Duration::from_secs(expected));
@@ -1605,6 +1611,26 @@ mod tests {
             state.pause(PauseKind::Limit, "full", probe, probe),
             (true, LIMIT_PAUSE)
         );
+    }
+
+    #[test]
+    fn a_finished_probe_never_releases_a_newer_one() {
+        let now = Instant::now();
+        let mut state = State::default();
+        state.pause(PauseKind::Login, "no", now, now);
+        state.pause.as_mut().unwrap().until = now;
+        let (_, old) = state.take_dials(1, now);
+        // The old probe is refused: a new pause, and a retry takes the next probe
+        // before the old slot is dropped.
+        state.pause(PauseKind::Login, "no", now, now);
+        state.pause.as_mut().unwrap().until = now;
+        let (_, new) = state.take_dials(1, now);
+        assert_ne!(old, new);
+        state.end_probe(old.unwrap());
+        assert!(!state.may_dial(now), "the newer probe still runs");
+        assert_eq!(state.take_dials(1, now), (0, None));
+        state.end_probe(new.unwrap());
+        assert!(state.may_dial(now));
     }
 
     /// Accepts two connects: the first logs in after `slow`, the second is refused at once.
@@ -1695,7 +1721,12 @@ mod tests {
         pool.lapse_pause();
         let cancelled = tokio::time::timeout(Duration::from_millis(50), pool.retry()).await;
         assert!(cancelled.is_err());
-        assert!(pool.lock().pause.as_ref().is_some_and(|p| !p.probing));
+        assert!(
+            pool.lock()
+                .pause
+                .as_ref()
+                .is_some_and(|p| p.probing.is_none())
+        );
         assert!(!pool.blocked(), "the next connect may still probe");
         assert_eq!(pool.retry().await, Ok(()));
         assert!(pool.paused().is_none());

@@ -1126,13 +1126,17 @@ impl Connection {
     }
 
     /// A failed AUTHINFO reply as a rejected login, a connection limit, or an
-    /// unexplained status. The password is masked in case the server echoes it.
+    /// unexplained status. Classified on the server's own words; the password is masked
+    /// in the whole reply before it is cut to length, in case the server echoes it.
     fn login_failed(&self, code: u16, password: &str) -> Error {
-        let mut reply = self.reply();
-        if !password.is_empty() && reply.contains(password) {
-            reply = reply.replace(password, "***").into();
-        }
-        match login_reply(code, &reply) {
+        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
+        let refusal = login_reply(code, &text);
+        let reply = if password.is_empty() {
+            clean_reply(&text)
+        } else {
+            clean_reply(&text.replace(password, "***"))
+        };
+        match refusal {
             Refusal::Limit => Error::ConnectionLimit { code, reply },
             Refusal::Login => Error::AuthRejected { code, reply },
             Refusal::Unexplained => Error::Status { code, reply },
@@ -1141,14 +1145,9 @@ impl Connection {
 
     /// Text of the status line just read, cleaned for logs.
     fn reply(&self) -> Box<str> {
-        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
-        let reply: String = text.chars().filter(|c| !c.is_control()).collect();
-        let reply = reply.trim();
-        let mut end = reply.len().min(MAX_REPLY_LEN);
-        while !reply.is_char_boundary(end) {
-            end -= 1;
-        }
-        reply[..end].into()
+        clean_reply(&String::from_utf8_lossy(
+            self.line.get(3..).unwrap_or_default(),
+        ))
     }
 
     /// Skips lines through the article terminator.
@@ -1165,6 +1164,17 @@ impl Connection {
         self.drain().await?;
         Err(error)
     }
+}
+
+/// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
+fn clean_reply(text: &str) -> Box<str> {
+    let reply: String = text.chars().filter(|c| !c.is_control()).collect();
+    let reply = reply.trim();
+    let mut end = reply.len().min(MAX_REPLY_LEN);
+    while !reply.is_char_boundary(end) {
+        end -= 1;
+    }
+    reply[..end].into()
 }
 
 /// What a refused greeting or login says about the provider.
