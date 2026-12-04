@@ -137,11 +137,16 @@ export function UpdateNotice() {
   });
   // Asks to install when a download this tab watched gets ready.
   const current = view?.job ?? null;
+  const busy = install.isPending || install.isError;
   const was = useRef(current?.step);
   useEffect(() => {
-    if (current?.step === "ready" && was.current && was.current !== "ready") ask(current);
-    was.current = current?.step;
-  }, [current]);
+    const step = current?.step;
+    if (current && step === "ready" && was.current && was.current !== "ready") ask(current);
+    // Another tab installed or replaced the download: the dialog must not come back later for the old one.
+    else if (!busy && step !== "ready") setOpen(false);
+    else if (!busy && current && (current.version !== target?.version || current.schema_changed !== target.schema_changed)) setTarget(current);
+    was.current = step;
+  }, [current, busy, target]);
 
   if (!view) return null;
   const { offered, job } = view;

@@ -127,6 +127,13 @@
     check(server.posts.length === 1, "Cancel must not install");
     check(button(notice(), "Install"), "The notice must keep the Install action");
 
+    // Another tab installs while the dialog is open: it closes and does not come back for that download.
+    await click(button(notice(), "Install"), "The Install button");
+    await show(idle);
+    check(!dialog(), "A download installed elsewhere must close the dialog");
+    await show(ready());
+    check(!dialog(), "A ready download this tab did not watch must not reopen the dialog");
+
     // A schema change, with a backup.
     await show({ ...ready({ schema_changed: true }), newest_backup_ms: Date.now() - 3_600_000 });
     await click(button(notice(), "Install"), "The Install button");
