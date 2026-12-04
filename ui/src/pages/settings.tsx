@@ -16,7 +16,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
-import { copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
+import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewRequest, previewTitle } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -288,24 +288,34 @@ function SecretField({
   const name = /^[A-Z]{2}/.test(label) ? label : label.toLowerCase();
   // A plain password is a short control; keys with buttons need the full width.
   const short = !generate && !reveal && !action;
-  const fetchKey = async (): Promise<string | undefined> => {
-    if (!reveal) return undefined;
-    setFailed(undefined);
-    try {
-      return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }))).value;
-    } catch (e) {
-      setFailed(e instanceof Error ? e.message : "Could not reveal the key");
-      return undefined;
-    }
+  const loadKey = async (): Promise<string> => {
+    if (!reveal) throw new Error("This key cannot be revealed");
+    return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }))).value;
   };
-  const show = async () => setRevealed(await fetchKey());
-  // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it.
-  const copy = async () => {
-    const text = plain ?? (await fetchKey());
-    if (text == null) return;
-    await copyText(text)
+  const reason = (e: unknown) => (e instanceof Error ? e.message : "Could not reveal the key");
+  const show = () => {
+    setFailed(undefined);
+    void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
+  };
+  // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
+  // clipboard write starts inside the click (copyPending), so Safari accepts it.
+  const copy = () => {
+    setFailed(undefined);
+    let keyFailed = false;
+    const copied =
+      plain != null
+        ? copyText(plain)
+        : copyPending(
+            loadKey().catch((e: unknown) => {
+              keyFailed = true;
+              setFailed(reason(e));
+              throw e;
+            }),
+          );
+    void copied
       .then(() => toast.success("Copied"))
-      .catch((e: Error) => toast.error(e.message));
+      // A key that failed to load already shows its reason under the field.
+      .catch((e: Error) => keyFailed || toast.error(e.message));
   };
   return (
     <Field
@@ -336,12 +346,12 @@ function SecretField({
           }}
         />
         {reveal && stored && !revealed && (
-          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={() => void show()}>
+          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={show}>
             <Eye />
           </IconButton>
         )}
         {(plain || (reveal && stored)) && (
-          <IconButton variant="outline" size="icon" label={`Copy ${name}`} onClick={() => void copy()}>
+          <IconButton variant="outline" size="icon" label={`Copy ${name}`} onClick={copy}>
             <Copy />
           </IconButton>
         )}

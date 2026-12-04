@@ -138,6 +138,19 @@ export function uuid(): string {
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`;
 }
 
+/**
+ * Copies text that is still loading, such as a stored key. Safari refuses a clipboard write that starts after an
+ * await, so the write starts now, inside the click, and the text fills it in when it arrives. Without
+ * `ClipboardItem` (plain-HTTP LAN addresses, older browsers) it falls back to `copyText` once the text is in.
+ */
+export async function copyPending(text: Promise<string>): Promise<void> {
+  if (navigator.clipboard?.write && typeof ClipboardItem !== "undefined") {
+    const blob = text.then((t) => new Blob([t], { type: "text/plain" }));
+    return navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
+  }
+  return copyText(await text);
+}
+
 /** Copies `text`; `navigator.clipboard` is missing on plain-HTTP LAN addresses. */
 export async function copyText(text: string): Promise<void> {
   if (navigator.clipboard) return navigator.clipboard.writeText(text);
