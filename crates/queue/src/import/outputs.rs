@@ -1,0 +1,157 @@
+//! The final output list: blocked files and samples dropped, the kinds the Arr imports
+//! required, obfuscated names replaced.
+
+use std::collections::HashSet;
+
+use infinidysk_core::{media, name::fold};
+
+use super::{Error, Job, Output, SAMPLE_FRACTION};
+use crate::names::{self};
+
+/// Drops blocked files and video samples.
+pub(super) fn filter(outputs: Vec<Output>, job: &Job) -> Vec<Output> {
+    let video_size = |o: &Output| {
+        o.path
+            .last()
+            .filter(|n| names::is_video(n))
+            .map(|_| o.meta.size())
+    };
+    let largest = outputs.iter().filter_map(video_size).max().unwrap_or(0);
+    outputs
+        .into_iter()
+        .filter(|output| {
+            let (file, dirs) = output.path.split_last().expect("paths are never empty");
+            if job.blocks(file) {
+                return false;
+            }
+            let Some(size) = video_size(output) else {
+                return true;
+            };
+            let in_sample_dir = dirs
+                .iter()
+                .any(|d| d.eq_ignore_ascii_case("sample") || d.eq_ignore_ascii_case("samples"));
+            let stem = file.rsplit_once('.').map_or(file.as_str(), |(s, _)| s);
+            let small = size.saturating_mul(SAMPLE_FRACTION) < largest;
+            !(in_sample_dir || (names::is_sample(stem) && small))
+        })
+        .collect()
+}
+
+/// Fails unless some file is of a kind the category's Arr imports; no kinds means any.
+/// Video Arrs cannot import full Blu-ray or DVD discs: they pick a stream, often an extra.
+/// Otherwise a `dropped` missing file stands in for the failure: it may have been the
+/// wanted media under an obfuscated name.
+pub(super) fn require(
+    outputs: &[Output],
+    kinds: &[media::Kind],
+    dropped: Option<Error>,
+) -> Result<(), Error> {
+    let disc = |o: &Output| {
+        o.path.split_last().is_some_and(|(_, dirs)| {
+            dirs.iter()
+                .any(|d| d.eq_ignore_ascii_case("BDMV") || d.eq_ignore_ascii_case("VIDEO_TS"))
+        })
+    };
+    if kinds.contains(&media::Kind::Video) && outputs.iter().any(disc) {
+        return Err(Error::Unrepairable(
+            "Full disc releases are not supported.".to_owned(),
+        ));
+    }
+    if outputs.is_empty() {
+        return Err(
+            dropped.unwrap_or_else(|| Error::Unrepairable("No importable files found.".to_owned()))
+        );
+    }
+    if kinds.is_empty()
+        || outputs
+            .iter()
+            .filter_map(|o| o.path.last())
+            .any(|n| kinds.iter().any(|&k| media::fits(n, k)))
+    {
+        return Ok(());
+    }
+    if let Some(error) = dropped {
+        return Err(error);
+    }
+    let wanted: Vec<&str> = [
+        (media::Kind::Video, "video"),
+        (media::Kind::Audio, "audio"),
+        (media::Kind::Book, "book"),
+    ]
+    .into_iter()
+    .filter(|(k, _)| kinds.contains(k))
+    .map(|(_, word)| word)
+    .collect();
+    let message = format!("No {} files found.", wanted.join(" or "));
+    // A name PAR2 could not resolve may hide the wanted media; damage that kept PAR2 from
+    // naming it stays eligible for repair.
+    let unresolved = outputs
+        .iter()
+        .filter_map(|o| o.path.last())
+        .any(|n| names::is_obfuscated(n.rsplit_once('.').map_or(n.as_str(), |(stem, _)| stem)));
+    Err(if unresolved {
+        Error::Failed(message)
+    } else {
+        Error::Unrepairable(message)
+    })
+}
+
+/// Renames obfuscated videos and gives duplicate paths a ` (n)` suffix. Deobfuscates the
+/// whole list before limiting the output, yielding so inspections can time out.
+pub(super) async fn name(outputs: Vec<Output>, release: &str, limit: usize) -> Vec<Output> {
+    let mut kept = outputs;
+    deobfuscate(&mut kept, release).await;
+    let mut taken = HashSet::new();
+    let mut out = Vec::new();
+    for mut output in kept.into_iter().take(limit) {
+        tokio::task::consume_budget().await;
+        let base = output.path.last().cloned().unwrap_or_default();
+        let mut n = 1;
+        // Case-insensitive, as Windows clients see the tree.
+        while !taken.insert(fold(&output.path.join("/"))) {
+            tokio::task::consume_budget().await;
+            n += 1;
+            let renamed = match base.rsplit_once('.') {
+                Some((stem, ext)) if !stem.is_empty() => format!("{stem} ({n}).{ext}"),
+                _ => format!("{base} ({n})"),
+            };
+            if let Some(file) = output.path.last_mut() {
+                *file = renamed;
+            }
+        }
+        out.push(output);
+    }
+    out
+}
+
+/// Names obfuscated videos, and files sharing their stem such as subtitles, after the
+/// nearest folder with a readable name, or the release.
+async fn deobfuscate(outputs: &mut [Output], release: &str) {
+    let mut renames: Vec<(Vec<String>, String, String)> = Vec::new();
+    for output in outputs.iter() {
+        tokio::task::consume_budget().await;
+        let (file, dirs) = output.path.split_last().expect("paths are never empty");
+        let Some((stem, _)) = file.rsplit_once('.') else {
+            continue;
+        };
+        if names::is_video(file) && names::is_obfuscated(stem) {
+            let name = dirs
+                .iter()
+                .rev()
+                .find(|d| !names::is_obfuscated(d))
+                .map_or(release, String::as_str);
+            renames.push((dirs.to_vec(), format!("{stem}."), name.to_owned()));
+        }
+    }
+    for output in outputs {
+        tokio::task::consume_budget().await;
+        let (file, dirs) = output.path.split_last_mut().expect("paths are never empty");
+        for (dir, prefix, name) in &renames {
+            tokio::task::consume_budget().await;
+            if dir == dirs && file.starts_with(prefix.as_str()) {
+                *file = format!("{name}.{}", &file[prefix.len()..]);
+                break;
+            }
+        }
+    }
+}
