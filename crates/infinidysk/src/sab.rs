@@ -26,8 +26,8 @@ use crate::arr::{Probe, Probes};
 use crate::config::{ConfigStore, ImportStrategy, Sab as SabSettings, Settings};
 use crate::fetch::Fetcher;
 
-/// The SABnzbd version we answer as.
-const VERSION: &str = "4.5.1";
+/// The SABnzbd version we answer as. `assets/api-docs/sab.json` states it too.
+pub(crate) const VERSION: &str = "4.5.1";
 pub(crate) const MAX_NZB: usize = infinidysk_queue::nzb::MAX_UPLOAD;
 const MAX_NAME: usize = 255;
 const HISTORY_CAP: usize = 10_000;

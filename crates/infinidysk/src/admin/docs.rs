@@ -67,6 +67,7 @@ async fn sab() -> impl IntoResponse {
         [
             (header::CONTENT_TYPE, "application/json"),
             (header::CACHE_CONTROL, "no-cache"),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         SAB,
     )
@@ -120,5 +121,33 @@ mod tests {
             .chain(std::iter::once("config"))
             .collect();
         assert_eq!(documented, answered);
+    }
+
+    #[test]
+    fn the_sab_document_states_our_version_and_its_refs_resolve() {
+        let spec: serde_json::Value = serde_json::from_str(super::SAB).unwrap();
+        assert_eq!(spec["info"]["version"], crate::sab::VERSION);
+        let mut refs = Vec::new();
+        collect_refs(&spec, &mut refs);
+        assert!(!refs.is_empty());
+        for target in refs {
+            let pointer = target
+                .strip_prefix('#')
+                .unwrap_or_else(|| panic!("{target}"));
+            assert!(spec.pointer(pointer).is_some(), "{target} does not resolve");
+        }
+    }
+
+    fn collect_refs<'a>(value: &'a serde_json::Value, refs: &mut Vec<&'a str>) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if let Some(target) = map.get("$ref").and_then(serde_json::Value::as_str) {
+                    refs.push(target);
+                }
+                map.values().for_each(|v| collect_refs(v, refs));
+            }
+            serde_json::Value::Array(items) => items.iter().for_each(|v| collect_refs(v, refs)),
+            _ => {}
+        }
     }
 }

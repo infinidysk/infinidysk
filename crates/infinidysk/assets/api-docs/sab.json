@@ -290,7 +290,7 @@
           {
             "name": "nzbname",
             "in": "query",
-            "description": "The job name. Without it the name comes from the file (`addfile`) or the server's answer (`addurl`). `name{{password}}` also gives the archive password.",
+            "description": "The job name. Without it the name comes from the uploaded file. `name{{password}}` also gives the archive password.",
             "schema": {
               "type": "string"
             }
@@ -410,7 +410,7 @@
           {
             "name": "nzbname",
             "in": "query",
-            "description": "The job name. Without it the name comes from the file (`addfile`) or the server's answer (`addurl`). `name{{password}}` also gives the archive password.",
+            "description": "The job name. Without it the name comes from the server's answer or an NZB file name in the URL path, else from the time. `name{{password}}` also gives the archive password.",
             "schema": {
               "type": "string"
             }
@@ -612,7 +612,7 @@
           {
             "name": "cat",
             "in": "query",
-            "description": "With `value=all`: only jobs in this category.",
+            "description": "With `value=all`: only jobs in this category. `*` or absent means every category. `category` is accepted too.",
             "schema": {
               "type": "string"
             }
@@ -709,7 +709,6 @@
           "Queue"
         ],
         "summary": "Release held jobs",
-        "description": "",
         "parameters": [
           {
             "name": "mode",
@@ -815,7 +814,6 @@
           "Queue"
         ],
         "summary": "Release the whole queue",
-        "description": "",
         "parameters": [
           {
             "name": "mode",
@@ -946,7 +944,7 @@
           {
             "name": "pageSize",
             "in": "query",
-            "description": "At most this many jobs; at most 10,000.",
+            "description": "At most this many jobs, up to 10,000; `0` or absent for 10,000.",
             "schema": {
               "type": "integer",
               "minimum": 0
@@ -1102,7 +1100,7 @@
           "History"
         ],
         "summary": "Queue failed jobs again",
-        "description": "Each job is queued again from its stored NZB, as a new job. The request fails only when no job could be queued.",
+        "description": "Each job is queued again from its stored NZB, as a new job. The request fails only when no job could be queued. A JSON body `{\"nzo_ids\": [...]}` also names jobs.",
         "parameters": [
           {
             "name": "mode",
