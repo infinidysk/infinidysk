@@ -5,5 +5,12 @@
 set -euo pipefail
 
 dir="${1:?usage: pack-archive.sh <folder>}"
+# `release/` packs as `release.tar.gz` beside the folder, as `release` does.
+dir="${dir%"${dir##*[!/]}"}"
+if [[ -z "$dir" ]]; then
+  echo "pack-archive.sh: cannot pack /" >&2
+  exit 2
+fi
 # Root-owned entries, so extracting as root does not hand the files to the runner's uid.
-tar -czf "$dir.tar.gz" -C "$(dirname "$dir")" --owner=0 --group=0 --numeric-owner "$(basename "$dir")"
+# ustar has no extension records, which infinidysk refuses; a name too long for it fails here.
+tar -czf "$dir.tar.gz" -C "$(dirname "$dir")" --format=ustar --owner=0 --group=0 --numeric-owner "$(basename "$dir")"

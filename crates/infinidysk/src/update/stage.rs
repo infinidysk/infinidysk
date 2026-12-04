@@ -4,9 +4,11 @@
 use std::ffi::OsStr;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufReader, Read as _, Write as _};
-use std::os::unix::fs::OpenOptionsExt as _;
+use std::os::unix::fs::{DirBuilderExt as _, OpenOptionsExt as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use flate2::read::GzDecoder;
@@ -15,7 +17,8 @@ use reqwest::header::RETRY_AFTER;
 use reqwest::{Response, StatusCode};
 use semver::Version;
 use serde::{Deserialize, Serialize};
-use tokio::io::AsyncWriteExt as _;
+use tokio::io::{AsyncRead, AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::task::JoinHandle;
 
 use super::{COMMIT, Failure, VERSION};
 
@@ -28,7 +31,18 @@ pub const STAGING: &str = ".update";
 pub const BINARY: &str = "infinidysk";
 /// The files of a release archive, all in its one top folder.
 pub const FILES: [&str; 4] = [BINARY, "LICENSE", "version.txt", "commit.txt"];
-const MAX_SIGNATURE: u64 = 4096;
+const MAX_SIGNATURE: u64 = 4_000;
+/// Entries in a release archive, its top folder included. A release has five; the rest
+/// leaves room for files a later release adds.
+const MAX_ENTRIES: usize = 64;
+/// Bytes after the last entry of an archive: the end blocks and record padding of tar.
+const MAX_TAIL: u64 = 1_000_000;
+/// Bytes of `version.txt`. It holds one version.
+const MAX_VERSION_TXT: u64 = 128;
+/// Bytes the first run may write to stdout, and to stderr. `version` writes one line.
+const MAX_OUTPUT: u64 = 64_000;
+/// Characters of stderr that go into the error of a failed first run.
+const MAX_SAID: usize = 200;
 const CONNECT: Duration = Duration::from_secs(10);
 /// Another process may still hold the new binary open for writing for a moment (a child
 /// between `fork` and `exec` holds every open file of its parent).
@@ -151,6 +165,8 @@ pub struct About {
 pub struct Schema {
     pub sqlite: i64,
     pub postgres: i64,
+    /// The metrics store, a SQLite file of its own.
+    pub metrics: i64,
 }
 
 impl About {
@@ -159,11 +175,13 @@ impl About {
         let schema = Schema {
             sqlite: infinidysk_db::latest_sqlite_schema(),
             postgres: infinidysk_db::latest_postgres_schema(),
+            metrics: infinidysk_db::latest_metrics_schema(),
         };
         #[cfg(debug_assertions)]
         let schema = Schema {
             sqlite: schema.sqlite + super::hooks::schema_change(),
             postgres: schema.postgres + super::hooks::schema_change(),
+            metrics: schema.metrics + super::hooks::schema_change(),
         };
         Self {
             version: super::running().to_owned(),
@@ -241,9 +259,11 @@ impl Error {
     }
 }
 
-/// `4 KB`, `256 MB`: decimal, as everywhere a user reads a size.
+/// `128 bytes`, `4 KB`, `256 MB`: decimal, as everywhere a user reads a size.
 fn size(bytes: u64) -> String {
-    if bytes < 1_000_000 {
+    if bytes < 1000 {
+        format!("{bytes} bytes")
+    } else if bytes < 1_000_000 {
         format!("{} KB", bytes / 1000)
     } else {
         format!("{} MB", bytes / 1_000_000)
@@ -278,8 +298,12 @@ fn network(error: reqwest::Error) -> Error {
 }
 
 /// Downloads release `tag` for this CPU into `<install>/.update/<version>/`, checks its
-/// signature and its files, and runs the new binary once. A release that fails a check
-/// leaves nothing behind.
+/// signature and its files, and runs the new binary once. A release that fails a check,
+/// or a call that is dropped before it ends, leaves nothing behind.
+///
+/// Every call uses the same `<install>/.update/` and starts by removing it. The caller
+/// runs one `stage` per install at a time, and swaps the release in before the next. The
+/// file work of a dropped call ends within one read of the archive.
 ///
 /// # Errors
 ///
@@ -291,22 +315,74 @@ pub async fn stage(
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<Staged, Error> {
     let release = Release::new(tag)?;
-    let root = install.join(STAGING);
-    let result = stage_in(source, &root, &release, progress).await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_dir_all(&root).await;
+    let cleanup = Cleanup::new(install.join(STAGING));
+    let staged = stage_in(source, &cleanup, &release, progress).await?;
+    cleanup.keep();
+    Ok(staged)
+}
+
+/// Removes the staging folder on drop: after a failed check, and when the caller drops
+/// [`stage`] before it ends.
+struct Cleanup {
+    root: PathBuf,
+    /// Set on drop. File work on the blocking pool goes on after a drop, and reads it.
+    dropped: Arc<AtomicBool>,
+    keep: bool,
+}
+
+impl Cleanup {
+    fn new(root: PathBuf) -> Self {
+        Self {
+            root,
+            dropped: Arc::new(AtomicBool::new(false)),
+            keep: false,
+        }
     }
-    result
+
+    fn keep(mut self) {
+        self.keep = true;
+    }
+
+    /// Runs `work` on the blocking pool. Dropping [`stage`] does not stop it, so it may
+    /// create a file after the drop removed the staging folder. It then removes the folder
+    /// itself when it ends. `work` reads the flag it gets to stop early.
+    fn blocking<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&AtomicBool) -> T + Send + 'static,
+    ) -> JoinHandle<T> {
+        let root = self.root.clone();
+        let dropped = Arc::clone(&self.dropped);
+        tokio::task::spawn_blocking(move || {
+            let result = work(&dropped);
+            // The drop sets the flag before it removes the folder. Unset here, that removal
+            // comes after every file `work` made; set, it may have come before some.
+            if dropped.load(Ordering::SeqCst) {
+                let _ = fs::remove_dir_all(&root);
+            }
+            result
+        })
+    }
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.dropped.store(true, Ordering::SeqCst);
+            // Blocking, as `Drop` cannot wait: it unlinks a handful of files.
+            let _ = fs::remove_dir_all(&self.root);
+        }
+    }
 }
 
 async fn stage_in(
     source: &Source,
-    root: &Path,
+    cleanup: &Cleanup,
     release: &Release,
     progress: &(dyn Fn(Progress) + Send + Sync),
 ) -> Result<Staged, Error> {
+    let root = cleanup.root.as_path();
     let dir = root.join(&release.version);
-    fresh(root, &dir).await?;
+    fresh(cleanup, &dir).await?;
     let http = reqwest::Client::builder()
         .user_agent(format!("infinidysk/{VERSION}"))
         .connect_timeout(CONNECT)
@@ -318,7 +394,7 @@ async fn stage_in(
 
     // The signature first: it is small, and it tells whether this binary can check the
     // archive at all. The archive is then hashed while it downloads.
-    let signature = fetch(&http, &format!("{url}.minisig"), "a signature").await?;
+    let signature = fetch(&http, &format!("{url}.minisig"), "signature").await?;
     let signature = small(signature, MAX_SIGNATURE).await?;
     let signature = std::str::from_utf8(&signature)
         .ok()
@@ -329,9 +405,10 @@ async fn stage_in(
     let mut verifier = source.verifier(&signature)?;
 
     let archive = root.join(&asset);
-    let response = fetch(&http, &url, "an archive for this system").await?;
+    let response = fetch(&http, &url, "archive for this system").await?;
     download(
         response,
+        cleanup,
         &archive,
         source.limits.archive,
         &mut verifier,
@@ -359,7 +436,8 @@ async fn stage_in(
         release.version.clone(),
     );
     let max = source.limits.expanded;
-    tokio::task::spawn_blocking(move || extract(&from, &into, &name, &version, max))
+    cleanup
+        .blocking(move |dropped| extract(&from, &into, &name, &version, max, dropped))
         .await
         .map_err(|error| Error::BadArchive(format!("reading the archive stopped: {error}")))??;
     tokio::fs::remove_file(&archive).await.map_err(disk(root))?;
@@ -369,15 +447,26 @@ async fn stage_in(
     Ok(Staged { dir, about })
 }
 
-/// An empty `dir` under `root` that only this user can enter. An earlier download goes.
-async fn fresh(root: &Path, dir: &Path) -> Result<(), Error> {
-    match tokio::fs::remove_dir_all(root).await {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(disk(root)(error)),
-        _ => {}
-    }
-    let mut builder = tokio::fs::DirBuilder::new();
-    builder.recursive(true).mode(0o700);
-    builder.create(dir).await.map_err(disk(root))
+/// An empty `dir` in the staging folder that only this user can enter. An earlier download
+/// goes.
+async fn fresh(cleanup: &Cleanup, dir: &Path) -> Result<(), Error> {
+    let (root, dir) = (cleanup.root.clone(), dir.to_owned());
+    cleanup
+        .blocking(move |_| {
+            match fs::remove_dir_all(&root) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                    return Err(disk(&root)(error));
+                }
+                _ => {}
+            }
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)
+                .map_err(disk(&root))
+        })
+        .await
+        .map_err(|error| disk(&cleanup.root)(io::Error::other(error)))?
 }
 
 /// Asks for `url`; `what` names the asset when the release does not have it.
@@ -420,6 +509,7 @@ async fn small(mut response: Response, limit: u64) -> Result<Vec<u8>, Error> {
 /// Writes the body to `path` and feeds it to `verifier`, up to `limit` bytes.
 async fn download(
     mut response: Response,
+    cleanup: &Cleanup,
     path: &Path,
     limit: u64,
     verifier: &mut StreamVerifier<'_>,
@@ -434,7 +524,14 @@ async fn download(
         return Err(too_large);
     }
     let dir = path.parent().unwrap_or(path);
-    let mut file = tokio::fs::File::create(path).await.map_err(disk(dir))?;
+    let created = path.to_owned();
+    let file = cleanup
+        .blocking(move |_| File::create(created))
+        .await
+        .map_err(io::Error::other)
+        .flatten()
+        .map_err(disk(dir))?;
+    let mut file = tokio::fs::File::from_std(file);
     let mut done = 0_u64;
     progress(Progress::Downloading { done, total });
     while let Some(chunk) = response.chunk().await.map_err(network)? {
@@ -446,15 +543,28 @@ async fn download(
         file.write_all(&chunk).await.map_err(disk(dir))?;
         progress(Progress::Downloading { done, total });
     }
+    // `write_all` hands the last chunk to a blocking task; only `flush` returns its error.
+    // `sync_all` waits for that write but drops its error, so a full disk would pass here.
+    file.flush().await.map_err(disk(dir))?;
     file.sync_all().await.map_err(disk(dir))
 }
 
-/// Writes the four files of the archive into `into`. The archive holds its top folder
-/// `top` and [`FILES`] in it, each once, and nothing else. No entry decides where a file
-/// goes or who owns it.
-fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> Result<(), Error> {
+/// Writes the four files of the archive into `into`. The archive holds [`FILES`] in its top
+/// folder `top`, each once, and may hold an entry for `top` itself, once and empty. Another
+/// plain file in `top` is skipped, so a later release may add one without stopping the
+/// update of older installs; anything else is refused. No entry decides where a file goes
+/// or who owns it. It stops when `dropped` is set.
+fn extract(
+    archive: &Path,
+    into: &Path,
+    top: &str,
+    version: &str,
+    max: u64,
+    dropped: &AtomicBool,
+) -> Result<(), Error> {
     let unreadable =
         |error: io::Error| Error::BadArchive(format!("the archive cannot be read: {error}"));
+    let stopped = || Error::BadArchive("the update was stopped".to_owned());
     let file = File::open(archive).map_err(disk(into))?;
     let mut tar = tar::Archive::new(GzDecoder::new(BufReader::new(file)));
     let mut top_seen = false;
@@ -462,27 +572,42 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
     let mut left = max;
     // Raw: a long name or PAX record comes as an entry of its own kind, and is refused below
     // like any other. Not raw, the reader loads such a record into memory whole, however large.
-    for entry in tar.entries().map_err(unreadable)?.raw(true) {
+    for (count, entry) in tar.entries().map_err(unreadable)?.raw(true).enumerate() {
+        if dropped.load(Ordering::Relaxed) {
+            return Err(stopped());
+        }
+        // Each entry costs a header to unpack, also a skipped empty file.
+        if count == MAX_ENTRIES {
+            return Err(Error::BadArchive(format!(
+                "the archive holds more than {MAX_ENTRIES} entries"
+            )));
+        }
         let mut entry = entry.map_err(unreadable)?;
         let path = entry.path().map_err(unreadable)?.into_owned();
         let kind = entry.header().entry_type();
         let mut parts = path.components();
         let inside = parts.next() == Some(Component::Normal(OsStr::new(top)));
-        let file = match (parts.next(), parts.next()) {
-            (None, _) if inside && kind.is_dir() && !top_seen => {
+        let name = match (parts.next(), parts.next()) {
+            // Empty: the size check below does not see the body of this entry.
+            (None, _) if inside && kind.is_dir() && entry.size() == 0 && !top_seen => {
                 top_seen = true;
                 continue;
             }
-            (Some(Component::Normal(name)), None) if inside && kind.is_file() => {
-                FILES.iter().position(|file| name.to_str() == Some(*file))
+            (Some(Component::Normal(name)), None) if inside && kind.is_file() => name,
+            _ => {
+                return Err(Error::BadArchive(format!(
+                    "the archive holds {}, which no release has",
+                    path.display()
+                )));
             }
-            _ => None,
         };
-        let Some(file) = file else {
-            return Err(Error::BadArchive(format!(
-                "the archive holds {}, which no release has",
-                path.display()
-            )));
+        // Skipped files count too: the reader still unpacks them to get past them.
+        left = left.checked_sub(entry.size()).ok_or(Error::TooLarge {
+            what: "the content of the archive",
+            limit: max,
+        })?;
+        let Some(file) = FILES.iter().position(|file| name.to_str() == Some(*file)) else {
+            continue;
         };
         if std::mem::replace(&mut written[file], true) {
             return Err(Error::BadArchive(format!(
@@ -490,10 +615,6 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
                 FILES[file]
             )));
         }
-        left = left.checked_sub(entry.size()).ok_or(Error::TooLarge {
-            what: "the content of the archive",
-            limit: max,
-        })?;
         let mode = if FILES[file] == BINARY { 0o755 } else { 0o644 };
         let mut out = OpenOptions::new()
             .write(true)
@@ -504,13 +625,27 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
         // Not `io::copy`: a read error is a bad archive, a write error is the disk.
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let n = entry.read(&mut buffer).map_err(unreadable)?;
-            if n == 0 {
-                break;
+            if dropped.load(Ordering::Relaxed) {
+                return Err(stopped());
             }
+            let n = match entry.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(unreadable(error)),
+            };
             out.write_all(&buffer[..n]).map_err(disk(into))?;
         }
         out.sync_all().map_err(disk(into))?;
+    }
+    // tar stops at its first end block. The gzip trailer comes after the padding, and the
+    // decoder checks its checksum and length only when it reads that far.
+    let tail =
+        io::copy(&mut tar.into_inner().take(MAX_TAIL + 1), &mut io::sink()).map_err(unreadable)?;
+    if tail > MAX_TAIL {
+        return Err(Error::BadArchive(
+            "the archive goes on after its last entry".to_owned(),
+        ));
     }
     if let Some(missing) = written.iter().position(|written| !written) {
         return Err(Error::BadArchive(format!(
@@ -518,7 +653,18 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
             FILES[missing]
         )));
     }
-    let named = fs::read_to_string(into.join("version.txt")).map_err(disk(into))?;
+    let mut named = Vec::new();
+    File::open(into.join("version.txt"))
+        .and_then(|file| file.take(MAX_VERSION_TXT + 1).read_to_end(&mut named))
+        .map_err(disk(into))?;
+    if named.len() as u64 > MAX_VERSION_TXT {
+        return Err(Error::BadArchive(format!(
+            "the version.txt of the archive is longer than {}",
+            size(MAX_VERSION_TXT)
+        )));
+    }
+    let named = String::from_utf8(named)
+        .map_err(|_| Error::BadArchive("the version.txt of the archive is not text".to_owned()))?;
     if named.trim() != version {
         return Err(Error::BadArchive(format!(
             "the archive holds version {}, not {version}",
@@ -535,7 +681,7 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
 /// forbids programs and a damaged file all stop here, while the old version still serves.
 async fn first_run(binary: &Path, version: &str, limit: Duration) -> Result<About, Error> {
     let mut tries = 0;
-    let child = loop {
+    let mut child = loop {
         let spawned = tokio::process::Command::new(binary)
             .arg("version")
             .stdin(Stdio::null())
@@ -554,25 +700,42 @@ async fn first_run(binary: &Path, version: &str, limit: Duration) -> Result<Abou
             Err(error) => return Err(Error::DoesNotRun(error.to_string())),
         }
     };
-    let output = match tokio::time::timeout(limit, child.wait_with_output()).await {
-        Ok(Ok(output)) => output,
-        Ok(Err(error)) => return Err(Error::DoesNotRun(error.to_string())),
-        Err(_) => {
-            return Err(Error::DoesNotRun(format!(
-                "it did not answer in {} seconds",
-                limit.as_secs()
-            )));
+    let (stdout, stderr) = (child.stdout.take(), child.stderr.take());
+    let run = async {
+        // Both at once: a child blocked on a full stderr pipe never closes stdout.
+        let said = tokio::try_join!(capped(stdout), capped(stderr))?;
+        let status = child
+            .wait()
+            .await
+            .map_err(|error| Error::DoesNotRun(error.to_string()))?;
+        Ok((status, said))
+    };
+    let output = tokio::time::timeout(limit, run).await.unwrap_or_else(|_| {
+        Err(Error::DoesNotRun(format!(
+            "it did not answer in {} seconds",
+            limit.as_secs()
+        )))
+    });
+    let (status, (stdout, stderr)) = match output {
+        Ok(output) => output,
+        Err(error) => {
+            // Killed and reaped before the error returns, not left to `kill_on_drop`.
+            let _ = child.kill().await;
+            return Err(error);
         }
     };
-    if !output.status.success() {
-        let said = String::from_utf8_lossy(&output.stderr);
+    if !status.success() {
+        let said = String::from_utf8_lossy(&stderr);
         let said = said.lines().find(|line| !line.trim().is_empty());
         return Err(Error::DoesNotRun(said.map_or_else(
-            || output.status.to_string(),
-            |line| format!("{}: {}", output.status, line.trim()),
+            || status.to_string(),
+            |line| {
+                let line: String = line.trim().chars().take(MAX_SAID).collect();
+                format!("{status}: {line}")
+            },
         )));
     }
-    let about: About = serde_json::from_slice(&output.stdout)
+    let about: About = serde_json::from_slice(&stdout)
         .map_err(|_| Error::DoesNotRun("it did not say which version it is".to_owned()))?;
     if about.version != version {
         return Err(Error::DoesNotRun(format!(
@@ -581,6 +744,24 @@ async fn first_run(binary: &Path, version: &str, limit: Duration) -> Result<Abou
         )));
     }
     Ok(about)
+}
+
+/// What the first run writes to `pipe`, up to [`MAX_OUTPUT`] bytes.
+async fn capped(pipe: Option<impl AsyncRead + Unpin>) -> Result<Vec<u8>, Error> {
+    let mut said = Vec::new();
+    if let Some(pipe) = pipe {
+        pipe.take(MAX_OUTPUT + 1)
+            .read_to_end(&mut said)
+            .await
+            .map_err(|error| Error::DoesNotRun(error.to_string()))?;
+    }
+    if said.len() as u64 > MAX_OUTPUT {
+        return Err(Error::DoesNotRun(format!(
+            "it wrote more than {}",
+            size(MAX_OUTPUT)
+        )));
+    }
+    Ok(said)
 }
 
 #[cfg(test)]

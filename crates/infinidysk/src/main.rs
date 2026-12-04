@@ -138,6 +138,9 @@ async fn main() -> anyhow::Result<()> {
             exit_on_bad_input(&error);
         }
         Err(error) => {
+            // No logs are kept yet. Without this, the warning of a new version that
+            // cannot go back, with the steps to take by hand, would reach no one.
+            tracing_subscriber::fmt().init();
             failed_start(candidate.as_ref(), &error);
             return Err(error);
         }
@@ -176,6 +179,9 @@ async fn main() -> anyhow::Result<()> {
     let stop = cancel.clone();
     let signalled = Arc::new(AtomicBool::new(false));
     let signal_seen = Arc::clone(&signalled);
+    let stopped = candidate
+        .as_ref()
+        .map(|guard| Arc::clone(guard.candidate()));
     tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -183,6 +189,11 @@ async fn main() -> anyhow::Result<()> {
         }
         tracing::info!("shutting down");
         signal_seen.store(true, Ordering::Relaxed);
+        // A stop before the new version is ready is no failed start, even when startup
+        // does not end in time: the start timer must not bring the old version back.
+        if let Some(candidate) = stopped {
+            candidate.excuse();
+        }
         stop.cancel();
     });
     let ready = {
@@ -239,11 +250,16 @@ async fn main() -> anyhow::Result<()> {
             Swapped::Broken => std::process::exit(1),
             Swapped::Start(binary) => {
                 let error = swap::start(&binary);
-                // The binary could not be started at all. The startup rule for an update
-                // that never ran puts the old files back.
-                if let Start::Exec(old) = swap::on_start(&boot.home, &exe, update::running()) {
-                    tracing::warn!(reason = %error, "cannot start the new version; starting this version again");
-                    return Err(swap::start(&old)).context("starting again after a failed update");
+                // The binary could not be started at all: the old files go back, and the
+                // marker keeps why.
+                match swap::not_started(&boot.home, &exe, update::running(), &error) {
+                    Start::Exec(old) => {
+                        tracing::warn!(reason = %error, "cannot start the new version; starting this version again");
+                        return Err(swap::start(&old))
+                            .context("starting again after a failed update");
+                    }
+                    Start::Broken => std::process::exit(1),
+                    Start::Serve(_) | Start::Candidate(_) => {}
                 }
                 return Err(error).context("starting after the update");
             }
@@ -263,7 +279,7 @@ async fn main() -> anyhow::Result<()> {
 /// this start is no new version, or when nothing can go back.
 fn failed_start(candidate: Option<&Guard>, error: &anyhow::Error) {
     if let Some(guard) = candidate {
-        guard
+        let _ = guard
             .candidate()
             .failed(Failure::StartFailed, &format!("{error:#}"));
     }

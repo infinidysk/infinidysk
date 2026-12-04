@@ -462,6 +462,7 @@ async fn the_binary_says_which_version_it_is() {
     );
     assert!(about["schema"]["sqlite"].as_i64().is_some_and(|n| n > 0));
     assert!(about["schema"]["postgres"].as_i64().is_some_and(|n| n > 0));
+    assert!(about["schema"]["metrics"].as_i64().is_some_and(|n| n > 0));
     assert!(output.stderr.is_empty(), "{output:?}");
 }
 

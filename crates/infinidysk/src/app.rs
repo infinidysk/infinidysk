@@ -351,8 +351,9 @@ pub enum Exit {
     Update,
 }
 
-/// The PostgreSQL server could not be reached at startup. Nothing about this binary
-/// caused that, so a new version that meets it is not put back.
+/// The PostgreSQL server could not be reached at startup, or would not take a connection
+/// yet. Nothing about this binary caused that, so a new version that meets it is not put
+/// back.
 #[derive(Debug, thiserror::Error)]
 #[error("{0}")]
 pub struct DatabaseUnreachable(String);
@@ -849,7 +850,12 @@ async fn open(
     let db = match Db::connect(&boot.database_url).await {
         Ok(db) => db,
         Err(error) => {
-            let unreachable = matches!(error, infinidysk_db::Error::PostgresConnect(_));
+            // Only a server that is down or busy excuses a new version. A URL, TLS or login
+            // failure can be its fault, so that still puts the old version back.
+            let unreachable = matches!(
+                &error,
+                infinidysk_db::Error::PostgresConnect(failure) if failure.is_unreachable()
+            );
             // Only text leaves here: the URL can hold a password.
             let reason = crate::database::reason(&error.into(), &boot.database_url);
             if pending.swapped() {
