@@ -193,10 +193,12 @@ function Attention() {
   });
   const data = list.data;
   const total = data?.total ?? 0;
-  // Handled files leave the list; once a page empties, show the one before it.
+  // Handled files leave the list; once a page empties, show the one before it. Only a settled response
+  // clamps: a cached or placeholder page can carry an older total than the list has now.
+  const settled = !list.isFetching;
   useEffect(() => {
-    if (data) setOffset((current) => pageWithin(current, data.total));
-  }, [data]);
+    if (data && settled) setOffset((current) => pageWithin(current, data.total));
+  }, [data, settled]);
   const act = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "check" | "repair" }) =>
       action === "check"
