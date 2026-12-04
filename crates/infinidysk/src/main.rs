@@ -19,6 +19,12 @@ async fn main() -> anyhow::Result<()> {
         println!("{}", infinidysk::admin::openapi_json()?);
         return Ok(());
     }
+    // An update runs this on the new binary before it replaces the old one.
+    if std::env::args().nth(1).as_deref() == Some("version") {
+        let about = infinidysk::update::stage::About::own();
+        println!("{}", serde_json::to_string(&about)?);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("import-report") {
         let home = app::home_from_env()?;
         let config = std::env::args()

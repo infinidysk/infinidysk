@@ -1,6 +1,7 @@
 //! Makes sure `ui/dist` holds a page to embed: the web UI build, else a placeholder.
 
 use std::error::Error;
+use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::{env, fs};
 
@@ -18,6 +19,7 @@ fn main() -> Result<(), Box<dyn Error>> {
         fs::write(index, PLACEHOLDER)?;
     }
     println!("cargo::rerun-if-changed={}", dist.display());
+    release_keys()?;
     println!("cargo::rerun-if-env-changed=INFINIDYSK_COMMIT");
     if let Ok(commit) = env::var("INFINIDYSK_COMMIT")
         && !commit.is_empty()
@@ -37,6 +39,40 @@ fn main() -> Result<(), Box<dyn Error>> {
             format!("INFINIDYSK_BUILD must look like edge-20261203.1530, not {build:?}").into(),
         );
     }
+    Ok(())
+}
+
+/// Lists every `release-keys/*.pub` file of the repository for `update/stage.rs` to embed:
+/// the keys this binary trusts for its own updates. No file means no key.
+fn release_keys() -> Result<(), Box<dyn Error>> {
+    let dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR")?).join("../../release-keys");
+    println!("cargo::rerun-if-changed={}", dir.display());
+    let mut keys: Vec<PathBuf> = fs::read_dir(&dir).map_or_else(
+        |_| Vec::new(),
+        |entries| {
+            entries
+                .filter_map(|entry| Some(entry.ok()?.path()))
+                .collect()
+        },
+    );
+    keys.retain(|path| path.extension().is_some_and(|extension| extension == "pub"));
+    keys.sort();
+    let mut list = String::from("&[\n");
+    for key in keys {
+        let key = key.canonicalize()?;
+        // As text, so `{:?}` writes them as Rust string literals.
+        let (Some(name), Some(path)) =
+            (key.file_name().and_then(|name| name.to_str()), key.to_str())
+        else {
+            return Err(format!("{} is not a UTF-8 path", key.display()).into());
+        };
+        writeln!(list, "    ({name:?}, include_str!({path:?})),")?;
+    }
+    list.push(']');
+    fs::write(
+        PathBuf::from(env::var("OUT_DIR")?).join("release_keys.rs"),
+        list,
+    )?;
     Ok(())
 }
 

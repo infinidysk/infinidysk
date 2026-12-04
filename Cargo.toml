@@ -19,10 +19,12 @@ anyhow = "1"
 argon2 = "0.6.0"
 axum = { version = "0.8.9", default-features = false }
 base64 = "0.23.1"
+blake2 = "0.11.0"
 bytes = "1.12.1"
 bzip2 = "0.6.1"
 cmake = "0.1"
 crc32fast = "1.5.2"
+ed25519-dalek = { version = "3.0.0", default-features = false }
 encoding_rs = "0.8.42"
 flate2 = "1.1.10"
 futures-util = { version = "0.3.34", default-features = false }
@@ -34,6 +36,7 @@ ipnet = "2.12.2"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
 lzma-rs = { version = "0.3.0", default-features = false }
 md-5 = "0.11.0"
+minisign-verify = "0.3.0"
 nix = { version = "0.32.0", default-features = false, features = ["mount", "user"] }
 openidconnect = { version = "4.1.0", default-features = false }
 percent-encoding = "2.3.2"
@@ -61,6 +64,7 @@ sqlx = { version = "0.9.0", default-features = false, features = [
     "tls-rustls-aws-lc-rs",
     "uuid",
 ] }
+tar = { version = "0.4.46", default-features = false }
 thiserror = "2"
 tokio = "1"
 tokio-rustls = "0.26.6"
