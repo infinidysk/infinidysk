@@ -531,7 +531,7 @@ function Attention() {
                       </TableCell>
                       <Item name={file.name} category={file.category} id={id}>
                         {file.requested && (
-                          <div className="text-muted-foreground text-xs" title={stamp(file.requested.at)}>
+                          <div className="text-muted-foreground text-xs whitespace-normal" title={stamp(file.requested.at)}>
                             {file.requested.action === "check" ? "Re-check requested" : "Replacement requested"}{" "}
                             {ago(file.requested.at)}
                           </div>
