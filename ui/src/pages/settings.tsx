@@ -570,8 +570,11 @@ function RestartBanner({ required }: { required: boolean }) {
 
 const API_DOCS = "https://www.infinidysk.com/v2/reference/api/";
 
-/** Where scripts find the admin API: the docs, the OpenAPI spec and, when on, the API browser. */
-function ApiReference({ browser }: { browser: boolean }) {
+/**
+ * Where scripts find the admin API: the docs, the OpenAPI spec and, when on, the API browser.
+ * `browser` is undefined while the status loads, so neither the button nor the hint flashes.
+ */
+function ApiReference({ browser }: { browser: boolean | undefined }) {
   const links: [string, string][] = [
     [API_DOCS, "Read the API docs"],
     ["/api/v1/openapi.json", "Open the OpenAPI spec"],
@@ -583,7 +586,7 @@ function ApiReference({ browser }: { browser: boolean }) {
       hint={
         <>
           Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in.
-          {!browser && (
+          {browser === false && (
             <>
               {" "}
               Start infinidysk with <code>INFINIDYSK_API_DOCS=true</code> to try calls in the API browser.
@@ -1533,7 +1536,7 @@ export function Settings() {
                     hint="For scripts and scrapers calling the admin API."
                     onChange={(api_key) => patch("auth", { api_key })}
                   />
-                  <ApiReference browser={status?.api_docs ?? false} />
+                  <ApiReference browser={status?.api_docs} />
                   <Toggle
                     id="prometheus"
                     label={label("Prometheus metrics", "metrics.prometheus")}

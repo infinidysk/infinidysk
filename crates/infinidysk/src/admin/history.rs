@@ -52,7 +52,7 @@ pub(super) struct HistoryJob {
 
 /// Finished jobs, newest first.
 #[utoipa::path(get, path = "/api/v1/history", tag = "history", params(Page, HistoryFilter),
-    responses((status = 200, body = [HistoryJob])))]
+    responses((status = 200, body = [HistoryJob], description = "One page of finished jobs")))]
 pub(super) async fn get_history(
     State(admin): State<Arc<Admin>>,
     Query(page): Query<Page>,
@@ -95,8 +95,9 @@ pub(super) async fn get_history(
 
 /// Forgets a finished job; its files stay.
 #[utoipa::path(delete, path = "/api/v1/history/{id}", tag = "history",
-    params(("id" = Uuid, Path)),
-    responses((status = 204), (status = 404, body = ApiError)))]
+    params(("id" = Uuid, Path, description = "`id` from `GET /api/v1/history`")),
+    responses((status = 204, description = "Forgotten"),
+        (status = 404, body = ApiError, description = "No finished job has this id")))]
 pub(super) async fn delete_history_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,

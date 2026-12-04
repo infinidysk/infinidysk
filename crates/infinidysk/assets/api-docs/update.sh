@@ -2,7 +2,7 @@
 # Replaces the vendored Scalar API reference with another npm release.
 # Usage: ./update.sh <version>, for example ./update.sh 1.87.0
 set -eu
-version=$1
+version=${1:?usage: ./update.sh <version>}
 here=$(cd "$(dirname "$0")" && pwd)
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT

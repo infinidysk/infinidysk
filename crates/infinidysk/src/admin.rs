@@ -87,7 +87,30 @@ pub struct Admin {
 
 #[derive(OpenApi)]
 #[openapi(
-    info(title = "infinidysk admin API"),
+    info(
+        title = "infinidysk admin API",
+        description = "The API the web UI uses. Scripts send the admin API key from Settings / Access \
+            in the `X-Api-Key` header; a browser signed in to the web UI sends its session cookie. \
+            Sizes are decimal bytes and times are Unix milliseconds unless a field says otherwise."
+    ),
+    tags(
+        (name = "arr", description = "Arr instances: discovery, connection tests and the daily reconciliation"),
+        (name = "auth", description = "Signing in and out, first-time setup and the admin password"),
+        (name = "backups", description = "Database backups: list, download, upload, verify and restore"),
+        (name = "database", description = "Which database runs, and the move from SQLite to PostgreSQL"),
+        (name = "events", description = "Server-sent events that say which list changed"),
+        (name = "files", description = "Files under `/content`: details, health checks, repair, analysis and removal"),
+        (name = "health", description = "Health check results, the check schedule and rejected releases"),
+        (name = "history", description = "Finished import jobs"),
+        (name = "library", description = "Converting library folders between symlinks and STRM files"),
+        (name = "maintenance", description = "Maintenance jobs, their window and their reports"),
+        (name = "metrics", description = "Throughput, provider scores, reads and Prometheus metrics"),
+        (name = "queue", description = "Adding, inspecting, pausing and removing NZB import jobs"),
+        (name = "settings", description = "Settings, providers, provider tests and quotas"),
+        (name = "status", description = "Version, mount and cache state, logs, restart and support packs"),
+        (name = "tracing", description = "Open reads and read traces for bug reports"),
+        (name = "upgrade", description = "The one-time import from 1.x and the 1.x data it left behind"),
+    ),
     paths(
         settings::get_settings,
         settings::put_settings,
@@ -204,7 +227,7 @@ pub struct Admin {
         backup::api::delete_last_restore,
         backup::api::put_upload,
     ),
-    modifiers(&Security),
+    modifiers(&Security, &Version),
     security(("session" = []), ("api_key" = []))
 )]
 struct ApiDoc;
@@ -222,6 +245,15 @@ impl Modify for Security {
             "api_key",
             SecurityScheme::ApiKey(ApiKey::Header(ApiKeyValue::new("X-Api-Key"))),
         );
+    }
+}
+
+/// The product version; the macro would take the crate's `0.0.0`.
+struct Version;
+
+impl Modify for Version {
+    fn modify(&self, openapi: &mut utoipa::openapi::OpenApi) {
+        crate::update::VERSION.clone_into(&mut openapi.info.version);
     }
 }
 
@@ -555,5 +587,52 @@ impl Page {
             .skip(self.offset.unwrap_or(0))
             .take(self.limit.unwrap_or(DEFAULT_PAGE).min(MAX_PAGE))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    use serde_json::Value;
+
+    /// A new endpoint or tag must arrive documented: the API browser lists operations by
+    /// summary and groups them under described tags.
+    #[test]
+    fn spec_has_a_version_summaries_and_described_tags() {
+        let spec: Value = serde_json::from_str(&super::openapi_json().unwrap()).unwrap();
+        assert_eq!(spec["info"]["version"], crate::update::VERSION);
+        assert!(
+            spec["info"]["description"]
+                .as_str()
+                .is_some_and(|d| !d.trim().is_empty())
+        );
+
+        let mut used = BTreeSet::new();
+        for (path, operations) in spec["paths"].as_object().unwrap() {
+            for (method, operation) in operations.as_object().unwrap() {
+                let summary = operation["summary"].as_str().unwrap_or_default();
+                assert!(!summary.trim().is_empty(), "{method} {path} has no summary");
+                let tags = operation["tags"].as_array().map_or_default(Vec::as_slice);
+                assert!(!tags.is_empty(), "{method} {path} has no tag");
+                for tag in tags {
+                    used.insert(tag.as_str().unwrap().to_owned());
+                }
+            }
+        }
+        let mut described = BTreeSet::new();
+        for tag in spec["tags"].as_array().unwrap() {
+            let name = tag["name"].as_str().unwrap();
+            let description = tag["description"].as_str().unwrap_or_default();
+            assert!(
+                !description.trim().is_empty(),
+                "tag {name} has no description"
+            );
+            assert!(
+                described.insert(name.to_owned()),
+                "tag {name} is listed twice"
+            );
+        }
+        assert_eq!(used, described, "operation tags and described tags differ");
     }
 }

@@ -154,15 +154,26 @@ async fn serves_the_api_browser_only_when_switched_on() {
             assert!(page.contains("/api/v1/docs/boot.js"), "{page}");
             let (head, script) = exchange(addr, &get("/api/v1/docs/scalar.js", admin)).await;
             assert!(head.contains("content-encoding: gzip"), "{head}");
+            assert!(head.contains("cache-control: private,"), "{head}");
             assert_eq!(script[..2], [0x1f, 0x8b]);
             let (head, _) = exchange(addr, &get("/api/v1/docs/boot.js", admin)).await;
             assert!(head.starts_with("http/1.1 200 ok"), "{head}");
             let (_, sab) = send(addr, &get("/api/v1/docs/sab.json", admin)).await;
             let sab: Value = serde_json::from_str(&sab).unwrap();
             assert_eq!(sab["info"]["title"], "SABnzbd API");
+
+            // No path under /api/v1/docs reaches WebDAV and its password prompt.
+            let (head, _) = exchange(addr, &get("/api/v1/docs/", "")).await;
+            assert!(head.starts_with("http/1.1 308"), "{head}");
+            assert!(head.contains("\r\nlocation: /api/v1/docs\r\n"), "{head}");
+            let missing = get("/api/v1/docs/missing.js", "");
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 401 Unauthorized");
+            let missing = get("/api/v1/docs/missing.js", admin);
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 404 Not Found");
         } else {
             for path in [
                 "/api/v1/docs",
+                "/api/v1/docs/",
                 "/api/v1/docs/scalar.js",
                 "/api/v1/docs/boot.js",
                 "/api/v1/docs/sab.json",
@@ -1311,6 +1322,7 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     let spec: Value = serde_json::from_str(&body).unwrap();
     assert!(spec["paths"]["/api/v1/settings"]["put"].is_object());
+    assert_eq!(spec["info"]["version"], infinidysk::update::VERSION);
     let anonymous = "GET /api/v1/settings HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     assert_eq!(status(addr, anonymous).await, "HTTP/1.1 401 Unauthorized");
 
