@@ -1851,6 +1851,7 @@ mod tests {
             home: dir.to_path_buf(),
             config_dir: dir.join("csharp"),
             ffprobe: "ffprobe".to_owned(),
+            api_docs: false,
         }
     }
 

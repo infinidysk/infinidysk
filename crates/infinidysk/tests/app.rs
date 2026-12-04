@@ -60,6 +60,15 @@ async fn start_with(
     csharp_db: Option<&[u8]>,
     extra: impl IntoIterator<Item = (&str, String)>,
 ) -> (SocketAddr, CancellationToken, Server, String) {
+    launch(csharp_db, extra, false).await
+}
+
+/// Like [`start_with`], with the API browser switched on or off.
+async fn launch(
+    csharp_db: Option<&[u8]>,
+    extra: impl IntoIterator<Item = (&str, String)>,
+    api_docs: bool,
+) -> (SocketAddr, CancellationToken, Server, String) {
     let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
     if let Some(data) = csharp_db {
         std::fs::create_dir_all(path.with_extension("config")).unwrap();
@@ -79,6 +88,7 @@ async fn start_with(
         home: path.with_extension("config"),
         config_dir: path.with_extension("config"),
         ffprobe: "ffprobe".to_owned(),
+        api_docs,
     };
     // No providers: a fresh install starts and is configured from the UI.
     let vars = [
@@ -99,6 +109,80 @@ async fn start_with(
         async move { serve(listener, &boot, vars, cancel).await }
     });
     (addr, cancel, server, database_url)
+}
+
+/// The response head, lowercased, and the body as bytes.
+async fn exchange(addr: SocketAddr, request: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(response[..end].to_vec()).unwrap();
+    (head.to_ascii_lowercase(), response[end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn serves_the_api_browser_only_when_switched_on() {
+    let get = |path: &str, key: &str| {
+        format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{key}\r\n")
+    };
+    let admin = "X-Api-Key: adminkey\r\n";
+    for api_docs in [false, true] {
+        let (addr, cancel, server, _) = launch(None, [], api_docs).await;
+        let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["api_docs"],
+            api_docs
+        );
+        if api_docs {
+            // A browser without a session goes to the sign-in form; scripts get a 401.
+            let (head, _) = exchange(addr, &get("/api/v1/docs", "")).await;
+            assert!(head.starts_with("http/1.1 303 see other"), "{head}");
+            assert!(head.contains("\r\nlocation: /\r\n"), "{head}");
+            let anonymous = get("/api/v1/docs/scalar.js", "");
+            assert_eq!(status(addr, &anonymous).await, "HTTP/1.1 401 Unauthorized");
+
+            let (head, page) = exchange(addr, &get("/api/v1/docs", admin)).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            assert!(
+                head.contains("content-security-policy: default-src 'self'"),
+                "{head}"
+            );
+            let page = String::from_utf8(page).unwrap();
+            assert!(page.contains("/api/v1/docs/scalar.js?v="), "{page}");
+            assert!(page.contains("/api/v1/docs/boot.js"), "{page}");
+            let (head, script) = exchange(addr, &get("/api/v1/docs/scalar.js", admin)).await;
+            assert!(head.contains("content-encoding: gzip"), "{head}");
+            assert!(head.contains("cache-control: private,"), "{head}");
+            assert_eq!(script[..2], [0x1f, 0x8b]);
+            let (head, _) = exchange(addr, &get("/api/v1/docs/boot.js", admin)).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+
+            // No path under /api/v1/docs reaches WebDAV and its password prompt.
+            let (head, _) = exchange(addr, &get("/api/v1/docs/", "")).await;
+            assert!(head.starts_with("http/1.1 308"), "{head}");
+            assert!(head.contains("\r\nlocation: /api/v1/docs\r\n"), "{head}");
+            let missing = get("/api/v1/docs/missing.js", "");
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 401 Unauthorized");
+            let missing = get("/api/v1/docs/missing.js", admin);
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 404 Not Found");
+        } else {
+            for path in [
+                "/api/v1/docs",
+                "/api/v1/docs/",
+                "/api/v1/docs/scalar.js",
+                "/api/v1/docs/boot.js",
+            ] {
+                assert_eq!(
+                    status(addr, &get(path, admin)).await,
+                    "HTTP/1.1 404 Not Found"
+                );
+            }
+        }
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    }
 }
 
 #[tokio::test]
@@ -129,6 +213,7 @@ async fn a_refused_postgres_login_stops_startup_without_the_password() {
         home: path.clone(),
         config_dir: path.join("csharp"),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let result = serve(listener, &boot, Vec::new(), CancellationToken::new()).await;
     let _ = std::fs::remove_dir_all(&path);
@@ -362,6 +447,7 @@ async fn keeps_the_boot_file_and_disk_cache_in_the_config_folder() {
         home: home.clone(),
         config_dir: home.clone(),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let vars = [
         ("INFINIDYSK__WEBDAV__PASSWORD".to_owned(), "pw".to_owned()),

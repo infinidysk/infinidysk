@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, CircleArrowUp, Cpu, Database, Download, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Archive, CircleArrowUp, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
 import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -52,6 +52,14 @@ export function System() {
   return (
     <>
       <PageHeader title="System" description="Version, mount and disk cache status, CPU and memory use, read traces and recent logs">
+        {status.data?.api_docs && (
+          <Button variant="outline" size="sm" asChild>
+            <a href="/api/v1/docs" target="_blank" rel="noreferrer">
+              <ExternalLink />
+              Open the API browser
+            </a>
+          </Button>
+        )}
         <SupportPack />
       </PageHeader>
       {/* A lone last card spans the row instead of leaving a hole. */}

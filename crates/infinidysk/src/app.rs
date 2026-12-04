@@ -79,6 +79,8 @@ pub struct Boot {
     pub config_dir: std::path::PathBuf,
     /// The ffprobe binary for media analysis.
     pub ffprobe: String,
+    /// Serve the API browser at `/api/v1/docs`.
+    pub api_docs: bool,
 }
 
 impl Boot {
@@ -87,8 +89,8 @@ impl Boot {
     /// `INFINIDYSK_DATABASE_URL` or `INFINIDYSK_DATABASE_URL_FILE` (default: the URL in `<home>/database.toml`, else
     /// `<home>/infinidysk.sqlite`), `PUID`, `PGID`, `INFINIDYSK_TRACE_MINUTES`,
     /// `INFINIDYSK_METRICS_PATH` (default: `metrics.sqlite` in `config_dir`),
-    /// `INFINIDYSK_LOG_DIR` (default: `logs` in `config_dir`) and `INFINIDYSK_FFPROBE`
-    /// (default: `ffprobe` on `PATH`).
+    /// `INFINIDYSK_LOG_DIR` (default: `logs` in `config_dir`), `INFINIDYSK_FFPROBE`
+    /// (default: `ffprobe` on `PATH`) and `INFINIDYSK_API_DOCS` (default: `false`).
     pub fn from_env(setting: Option<&Path>) -> anyhow::Result<Self> {
         check_env_is_text()?;
         let home = home(setting);
@@ -112,6 +114,7 @@ impl Boot {
             gid: var("PGID", 1000)?,
             trace_minutes: var("INFINIDYSK_TRACE_MINUTES", 0)?,
             ffprobe: var("INFINIDYSK_FFPROBE", "ffprobe".to_owned())?,
+            api_docs: var("INFINIDYSK_API_DOCS", false)?,
         })
     }
 }
@@ -151,6 +154,7 @@ pub fn validate_deployment() -> anyhow::Result<()> {
     var("PUID", 1000_u32)?;
     var("PGID", 1000_u32)?;
     var("INFINIDYSK_TRACE_MINUTES", 0_u32)?;
+    var("INFINIDYSK_API_DOCS", false)?;
     let settings = config::fresh(&overrides, &home.join("cache").display().to_string())?;
     check_endpoints(&settings.providers).map_err(anyhow::Error::from)
 }
@@ -705,6 +709,7 @@ pub async fn serve(
         )),
         cancel: cancel.clone(),
         restart: Arc::clone(&restart),
+        api_docs: boot.api_docs,
     });
     let app = routes(sab, healthcheck, admin, auth, dav).await;
     // Before routing, so probe calls reach the SAB route.

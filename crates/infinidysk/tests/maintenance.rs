@@ -115,6 +115,7 @@ async fn start(
         home: root.join("config"),
         config_dir: root.join("config"),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let mut vars = vec![
         (
