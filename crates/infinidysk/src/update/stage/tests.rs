@@ -430,6 +430,13 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
     other_version.push(file(&format!("{top}/version.txt"), b"2.0.9\n"));
     let mut not_text = without("version.txt");
     not_text.push(file(&format!("{top}/version.txt"), b"2.1.0\xff\n"));
+    let mut long_version = without("version.txt");
+    long_version.push(file(
+        &format!("{top}/version.txt"),
+        format!("2.1.0{}\n", " ".repeat(200)).as_bytes(),
+    ));
+    let mut many = release_entries(&answers());
+    many.extend((0..MAX_ENTRIES).map(|n| file(&format!("{top}/later-{n}"), b"")));
     let cases: Vec<(&str, Vec<Entry>, &str)> = vec![
         (
             "a file outside the top folder",
@@ -474,6 +481,15 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
             "holds infinidysk twice",
         ),
         (
+            "a top folder entry with a body",
+            {
+                let mut entries = release_entries(&answers());
+                entries[0].data = vec![0; 1000];
+                entries
+            },
+            "which no release has",
+        ),
+        (
             "the top folder twice",
             with(Entry {
                 path: format!("{top}/"),
@@ -493,6 +509,12 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
             not_text,
             "version.txt of the archive is not text",
         ),
+        (
+            "a version file longer than a version",
+            long_version,
+            "version.txt of the archive is longer than 128 bytes",
+        ),
+        ("too many entries", many, "more than 64 entries"),
     ];
     for (what, entries, says) in cases {
         let fixture = Fixture::new().await;
@@ -506,6 +528,16 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
     fixture.publish(b"this is not gzip");
     let error = fixture.refused().await;
     assert_eq!(error.failure(), Failure::BadArchive, "{error}");
+
+    // A damaged gzip checksum, past the end of the tar entries.
+    let mut damaged = release_archive();
+    let at = damaged.len() - 8;
+    damaged[at] ^= 0xff;
+    let fixture = Fixture::new().await;
+    fixture.publish(&damaged);
+    let error = fixture.refused().await;
+    assert_eq!(error.failure(), Failure::BadArchive, "{error}");
+    assert!(error.to_string().contains("cannot be read"), "{error}");
 }
 
 /// A record that renames or describes the entry after it. The archive library reads such a
@@ -587,9 +619,10 @@ async fn the_archive_the_release_workflow_packs_is_a_release() {
         env!("CARGO_MANIFEST_DIR"),
         "/../../.github/scripts/pack-archive.sh"
     );
+    // With a slash, as a shell completes a folder name: the archive still goes beside it.
     let packed = std::process::Command::new("bash")
         .arg(script)
-        .arg(&folder)
+        .arg(format!("{}/", folder.display()))
         .status()
         .unwrap();
     assert!(packed.success());
@@ -733,6 +766,25 @@ async fn a_dropped_update_leaves_nothing_behind() {
     assert!(!staging.exists(), "a dropped update left files behind");
 }
 
+/// File work on the blocking pool goes on after `stage` is dropped. What it makes after the
+/// drop removed the staging folder goes too.
+#[tokio::test]
+async fn file_work_that_ends_after_a_drop_leaves_nothing_behind() {
+    let fixture = Fixture::new().await;
+    let staging = fixture.install.join(STAGING);
+    let cleanup = Cleanup::new(staging.clone());
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    let dir = staging.join("2.1.0");
+    let work = cleanup.blocking(move |_| {
+        wait.recv().unwrap();
+        fs::create_dir_all(dir).unwrap();
+    });
+    drop(cleanup);
+    go.send(()).unwrap();
+    work.await.unwrap();
+    assert!(!staging.exists(), "work after a drop left files behind");
+}
+
 #[tokio::test]
 async fn a_new_binary_that_does_not_answer_stops_the_update() {
     let cases = [
@@ -752,6 +804,16 @@ async fn a_new_binary_that_does_not_answer_stops_the_update() {
             "it did not say which version it is",
         ),
         ("it hangs", script("exec sleep 30"), "it did not answer in"),
+        (
+            "it writes without end",
+            script("exec yes"),
+            "it wrote more than 64 KB",
+        ),
+        (
+            "it writes errors without end",
+            script("exec yes >&2"),
+            "it wrote more than 64 KB",
+        ),
         // A binary for another CPU: no program this system can start.
         ("it is no program", vec![0x7f, b'E', b'L', b'F', 0, 0], ""),
     ];
