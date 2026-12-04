@@ -47,8 +47,8 @@ pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
 pub use health::{
-    Blocklisted, CheckVerdict, Finish, FirstCheck, HealthCheck, HealthFilter, HealthResult,
-    HealthState, HealthStatus, Recheck, RejectedRelease, Repair, Structural,
+    ActionNeeded, Blocklisted, CheckVerdict, Finish, FirstCheck, HealthCheck, HealthFilter,
+    HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease, Repair, Structural,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::Conversion;

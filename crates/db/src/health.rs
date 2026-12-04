@@ -4,6 +4,7 @@
 use infinidysk_core::{ItemId, ItemKind, name::fold};
 use uuid::Uuid;
 
+use crate::files::latest_check;
 use crate::{
     Change, Db, Defect, Error, Item, ItemRow, ListingChange, Pool, health_result, item_columns,
     like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
@@ -12,6 +13,31 @@ use crate::{
 /// Files per health state; `items_health_summary` covers it.
 const HEALTH_SUMMARY: &str = "SELECT health_state, CAST(COUNT(*) AS BIGINT) FROM items \
                               WHERE kind <> $1 AND meta_blob IS NOT NULL GROUP BY health_state";
+
+/// `FROM … WHERE …` of the files in state `$1`, directories (`$2`) left out: the files
+/// [`HEALTH_SUMMARY`] counts in that state, so `items_health_summary` covers it too.
+macro_rules! files_in_state {
+    () => {
+        "FROM items WHERE health_state = $1 AND kind <> $2 AND meta_blob IS NOT NULL"
+    };
+}
+
+const STATE_COUNT: &str = concat!("SELECT CAST(COUNT(*) AS BIGINT) ", files_in_state!());
+
+/// One page of the files in state `$1` (`$3` rows from `$4`), newest first, each with its
+/// newest check and the message of its newest check whose repair step is `$5`.
+const STATE_PAGE: &str = concat!(
+    "SELECT i.*, h.created_at AS h_created_at, h.result AS h_result, h.repair AS h_repair, \
+     h.message AS h_message, (SELECT g.message FROM health_checks g \
+     WHERE g.item_id = i.id AND g.repair = $5 ORDER BY g.created_at DESC, g.id DESC LIMIT 1) \
+     AS reason FROM (SELECT ",
+    item_columns!(),
+    " ",
+    files_in_state!(),
+    " ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4) i LEFT JOIN health_checks h ON h.id = ",
+    latest_check!("i.id"),
+    " ORDER BY i.created_at DESC, i.id DESC"
+);
 
 /// Where an item is in the health state machine. Stored as `SMALLINT`; values must never
 /// change.
@@ -574,6 +600,38 @@ impl Db {
             .collect()
     }
 
+    /// One page of the files that need action (`limit` rows from `offset`), newest first,
+    /// and how many there are. The count is the one [`Self::health_summary`] gives.
+    pub async fn action_needed(
+        &self,
+        limit: i64,
+        offset: i64,
+    ) -> Result<(Vec<ActionNeeded>, u64), Error> {
+        let state = HealthState::ActionNeeded as i16;
+        let directory = ItemKind::Directory as i16;
+        let (rows, total): (Vec<ActionNeededRow>, i64) = on!(self, pool => {
+            let rows = sqlx::query_as(STATE_PAGE)
+                .bind(state)
+                .bind(directory)
+                .bind(limit)
+                .bind(offset)
+                .bind(Repair::ActionNeeded as i16)
+                .fetch_all(pool)
+                .await?;
+            let total = sqlx::query_scalar(STATE_COUNT)
+                .bind(state)
+                .bind(directory)
+                .fetch_one(pool)
+                .await?;
+            (rows, total)
+        });
+        let files = rows
+            .into_iter()
+            .map(ActionNeeded::try_from)
+            .collect::<Result<_, _>>()?;
+        Ok((files, total.cast_unsigned()))
+    }
+
     /// Remembers, at `now`, a release we asked an Arr to replace until `expires_at`, by
     /// name and article ids. A name is remembered once while it is rejected: rejecting it
     /// again adds the ids to what is remembered and only moves its expiry later, so a
@@ -857,6 +915,51 @@ pub struct FirstCheck {
     pub analyze: bool,
 }
 
+/// A file that needs action, as [`Db::action_needed`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionNeeded {
+    pub item: Item,
+    /// The message of the newest check that gave up on the file: why it needs action.
+    /// `None` once that check was pruned.
+    pub reason: Option<String>,
+    pub latest: Option<HealthCheck>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ActionNeededRow {
+    #[sqlx(flatten)]
+    item: ItemRow,
+    h_created_at: Option<i64>,
+    h_result: Option<i16>,
+    h_repair: Option<i16>,
+    h_message: Option<String>,
+    reason: Option<String>,
+}
+
+impl TryFrom<ActionNeededRow> for ActionNeeded {
+    type Error = Error;
+
+    fn try_from(r: ActionNeededRow) -> Result<Self, Error> {
+        let item = Item::try_from(r.item)?;
+        let latest = match (r.h_created_at, r.h_result, r.h_repair) {
+            (Some(created_at), Some(result), Some(repair)) => Some(HealthCheck {
+                created_at,
+                item_id: item.id,
+                path: item.path.clone(),
+                result: health_result(result)?,
+                repair: repair_action(repair)?,
+                message: r.h_message,
+            }),
+            _ => None,
+        };
+        Ok(Self {
+            item,
+            reason: r.reason,
+            latest,
+        })
+    }
+}
+
 /// A release we asked an Arr to replace; matching NZBs fail until `expires_at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedRelease {
@@ -871,8 +974,8 @@ pub struct RejectedRelease {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn the_health_summary_reads_its_index() {
+    /// The query plan of `sql` on a new SQLite database, one row per step.
+    async fn plan(sql: &str, binds: &[i64]) -> Vec<String> {
         let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
         let db = Db::connect(&format!("sqlite:{}", path.display()))
             .await
@@ -880,19 +983,35 @@ mod tests {
         let Pool::Sqlite(pool) = &db.pool else {
             unreachable!("the test opens SQLite")
         };
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {HEALTH_SUMMARY}"
-        )))
-        .bind(ItemKind::Directory as i16)
-        .fetch_all(pool)
-        .await
-        .expect("plan");
-        let plan: Vec<_> = plan.into_iter().map(|row| row.3).collect();
-        assert_eq!(plan, ["SCAN items USING INDEX items_health_summary"]);
-
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(explain));
+        for bind in binds {
+            query = query.bind(*bind);
+        }
+        let plan: Vec<(i64, i64, i64, String)> = query.fetch_all(pool).await.expect("plan");
         db.close().await;
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+        plan.into_iter().map(|row| row.3).collect()
+    }
+
+    #[tokio::test]
+    async fn the_health_summary_reads_its_index() {
+        let plan = plan(HEALTH_SUMMARY, &[ItemKind::Directory as i64]).await;
+        assert_eq!(plan, ["SCAN items USING INDEX items_health_summary"]);
+    }
+
+    /// The Health page refreshes this list on every health event, so it must not scan the
+    /// library.
+    #[tokio::test]
+    async fn the_files_in_one_state_are_read_through_the_summary_index() {
+        let search = "SEARCH items USING INDEX items_health_summary (health_state=?)";
+        let state = HealthState::ActionNeeded as i64;
+        let directory = ItemKind::Directory as i64;
+        assert_eq!(plan(STATE_COUNT, &[state, directory]).await, [search]);
+        let page = plan(STATE_PAGE, &[state, directory, 50, 0, 3]).await;
+        assert!(page.iter().any(|step| step == search), "{page:?}");
+        assert!(!page.iter().any(|step| step == "SCAN items"), "{page:?}");
     }
 }

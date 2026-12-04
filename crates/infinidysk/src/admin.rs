@@ -49,8 +49,8 @@ mod support;
 mod traces;
 
 pub use health::{
-    CheckRepair, CheckResult, HealthCheckView, HealthHistoryEntry, ItemHealth, ScheduledCheck,
-    StateCount,
+    ActionNeededFile, ActionNeededPage, CheckRepair, CheckResult, HealthCheckView,
+    HealthHistoryEntry, ItemHealth, ScheduledCheck, StateCount,
 };
 pub use traces::TRACE_CAPACITY;
 
@@ -100,7 +100,7 @@ pub struct Admin {
         (name = "database", description = "Which database runs, and the move from SQLite to PostgreSQL"),
         (name = "events", description = "Server-sent events that say which list changed"),
         (name = "files", description = "Files under `/content`: details, health checks, repair, analysis and removal"),
-        (name = "health", description = "Health check results, the check schedule and rejected releases"),
+        (name = "health", description = "Files that need action, health check results, the check schedule and rejected releases"),
         (name = "history", description = "Finished import jobs"),
         (name = "library", description = "Converting library folders between symlinks and STRM files"),
         (name = "maintenance", description = "Maintenance jobs, their window and their reports"),
@@ -143,6 +143,7 @@ pub struct Admin {
         health::get_health_summary,
         health::get_health_schedule,
         health::get_rejected_releases,
+        health::get_action_needed,
         files::get_files,
         files::get_file,
         files::post_check,
@@ -348,6 +349,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/health/rejected",
             get(health::get_rejected_releases),
+        )
+        .route(
+            "/api/v1/health/action-needed",
+            get(health::get_action_needed),
         )
         .route("/api/v1/files", get(files::get_files))
         .route(

@@ -1,4 +1,4 @@
-//! Health states, check history, schedule and rejected releases.
+//! Health states, files that need action, check history, schedule and rejected releases.
 
 use std::sync::Arc;
 
@@ -180,6 +180,77 @@ impl From<HealthCheck> for HealthCheckView {
             message: c.message,
         }
     }
+}
+
+/// Rows per page of files that need action, unless asked otherwise.
+const ACTION_NEEDED_PAGE: u32 = 50;
+/// Enough to read every id of a large list in a few requests.
+const ACTION_NEEDED_MAX: u32 = 1000;
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct ActionNeededQuery {
+    /// Default 50, at most 1000.
+    limit: Option<u32>,
+    offset: Option<u32>,
+}
+
+/// A file that automatic repair gave up on.
+#[derive(Serialize, ToSchema)]
+pub struct ActionNeededFile {
+    item_id: Uuid,
+    name: String,
+    path: String,
+    category: Option<String>,
+    size_bytes: u64,
+    /// Unix milliseconds.
+    added: i64,
+    /// Why automatic repair gave up: the message of the newest check that moved the file
+    /// here. `null` once that check is older than the 30 days history keeps.
+    reason: Option<String>,
+    /// The newest check, which may be a later routine one.
+    latest: Option<HealthCheckView>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ActionNeededPage {
+    /// Newest first.
+    files: Vec<ActionNeededFile>,
+    /// Files that need action, across all pages.
+    total: u64,
+}
+
+/// Files that need action, newest first.
+#[utoipa::path(get, path = "/api/v1/health/action-needed", tag = "health",
+    params(ActionNeededQuery),
+    responses((status = 200, body = ActionNeededPage)))]
+pub(super) async fn get_action_needed(
+    State(admin): State<Arc<Admin>>,
+    Query(q): Query<ActionNeededQuery>,
+) -> Result<Json<ActionNeededPage>, Fail> {
+    let limit = q.limit.unwrap_or(ACTION_NEEDED_PAGE).min(ACTION_NEEDED_MAX);
+    let offset = q.offset.unwrap_or(0);
+    let (files, total) = admin
+        .queue
+        .db()
+        .action_needed(i64::from(limit), i64::from(offset))
+        .await?;
+    Ok(Json(ActionNeededPage {
+        files: files
+            .into_iter()
+            .map(|f| ActionNeededFile {
+                item_id: f.item.id.0,
+                category: files::category(&f.item.path),
+                size_bytes: f.item.size.unwrap_or(0),
+                added: f.item.created_at,
+                reason: f.reason,
+                latest: f.latest.map(Into::into),
+                name: f.item.name,
+                path: f.item.path,
+            })
+            .collect(),
+        total,
+    }))
 }
 
 /// A health check result in the history.

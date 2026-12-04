@@ -528,7 +528,7 @@ export interface paths {
         get?: never;
         put?: never;
         /**
-         * Queues a health check ahead of schedule; a file needing attention starts over as
+         * Queues a health check ahead of schedule; a file that needs action starts over as
          *     unchecked. The result lands in `checks`.
          */
         post: operations["post_check"];
@@ -656,6 +656,23 @@ export interface paths {
         };
         /** Recent health check results, newest first; kept for 30 days. */
         get: operations["get_health"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/health/action-needed": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Files that need action, newest first. */
+        get: operations["get_action_needed"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1794,6 +1811,36 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /** @description A file that automatic repair gave up on. */
+        ActionNeededFile: {
+            /**
+             * Format: int64
+             * @description Unix milliseconds.
+             */
+            added: number;
+            category?: string | null;
+            /** Format: uuid */
+            item_id: string;
+            latest?: components["schemas"]["HealthCheckView"] | null;
+            name: string;
+            path: string;
+            /**
+             * @description Why automatic repair gave up: the message of the newest check that moved the file
+             *     here. `null` once that check is older than the 30 days history keeps.
+             */
+            reason?: string | null;
+            /** Format: int64 */
+            size_bytes: number;
+        };
+        ActionNeededPage: {
+            /** @description Newest first. */
+            files: components["schemas"]["ActionNeededFile"][];
+            /**
+             * Format: int64
+             * @description Files that need action, across all pages.
+             */
+            total: number;
+        };
         /** @enum {string} */
         AnalysisOutcome: "discovered" | "no_streams" | "unsupported" | "inconclusive";
         /** @description Every API error body. */
@@ -3948,7 +3995,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a20524-58a4-72fe-af6b-311eb9d473e8
+             * @default 01a242b1-3f63-762b-96e6-11f8bd52f945
              */
             id: string;
             /**
@@ -6621,6 +6668,29 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["HealthHistoryEntry"][];
+                };
+            };
+        };
+    };
+    get_action_needed: {
+        parameters: {
+            query?: {
+                /** @description Default 50, at most 1000. */
+                limit?: number;
+                offset?: number;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionNeededPage"];
                 };
             };
         };

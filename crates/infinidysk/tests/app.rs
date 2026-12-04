@@ -2837,3 +2837,70 @@ async fn a_proxy_patch_changes_only_the_proxy_and_refuses_a_stale_revision() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+/// Adds `n` files that need action in one download folder, oldest first.
+async fn files_that_need_action(db: &infinidysk_db::Db, n: i64) -> Vec<ItemId> {
+    use infinidysk_db::{HealthState, HealthStatus, Recheck};
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let dir = Item::child(&content, "needs-action", ItemKind::Directory).unwrap();
+    let mut items = vec![dir.clone()];
+    let mut blobs = Vec::new();
+    for i in 0..n {
+        let mut file = Item::child(&dir, &format!("f{i}.mkv"), ItemKind::NzbFile).unwrap();
+        file.created_at = 1_000 + i;
+        file.size = Some(2_000_000);
+        let blob = infinidysk_core::BlobId::new();
+        file.meta_blob = Some(blob);
+        items.push(file);
+        blobs.push((blob, b"meta".as_slice()));
+    }
+    db.insert(&items, &blobs).await.unwrap();
+    let status = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..HealthStatus::default()
+    };
+    for file in &items[1..] {
+        db.set_health(file.id, &status, Recheck::None)
+            .await
+            .unwrap();
+    }
+    items[1..].iter().map(|f| f.id).collect()
+}
+
+fn listed(page: &Value) -> Vec<String> {
+    page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["item_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn lists_the_files_that_need_action_a_page_at_a_time() {
+    let (addr, cancel, server, database_url) = start().await;
+    // Answering means the server finished its migrations.
+    let all = admin_request("GET", "/api/v1/health/action-needed", "");
+    let (_, body) = send(addr, &all).await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!((page["total"].as_u64(), listed(&page).len()), (Some(0), 0));
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let ids = files_that_need_action(&db, 3).await;
+
+    let get = admin_request("GET", "/api/v1/health/action-needed?limit=2&offset=1", "");
+    let (code, body) = send(addr, &get).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["total"], 3);
+    assert_eq!(listed(&page), [ids[1].to_string(), ids[0].to_string()]);
+    let file = &page["files"][0];
+    assert_eq!(file["name"], "f1.mkv");
+    assert_eq!(file["category"], "needs-action");
+    assert_eq!(file["size_bytes"], 2_000_000);
+    assert_eq!(file["added"], 1_001);
+    assert_eq!(file["reason"], Value::Null);
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
