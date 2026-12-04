@@ -1,4 +1,8 @@
-//! Tells whether the public image registry has a release newer than this build.
+//! Tells whether the public image registry has a release newer than this build, and how
+//! this install gets it.
+
+pub mod api;
+pub mod install;
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;

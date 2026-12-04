@@ -1581,6 +1581,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** How this install is updated, and the newer release when one is out. */
+        get: operations["get_update"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/upgrade/leftovers": {
         parameters: {
             query?: never;
@@ -4959,6 +4976,24 @@ export interface components {
             /** @description Image tag of the newer release. */
             version: string;
         };
+        /**
+         * @description How this install gets a newer version.
+         * @enum {string}
+         */
+        UpdateMethod: "in_app" | "container" | "package" | "manual";
+        /**
+         * @description Why infinidysk does not update itself.
+         * @enum {string}
+         */
+        UpdateReason: "container" | "package" | "test_build" | "prerelease" | "not_archive" | "not_writable" | "file_capabilities" | "major_version";
+        UpdateView: {
+            /** @description What to do instead, as one sentence; set with `reason`. */
+            advice?: string | null;
+            /** @description How this install gets a newer version. */
+            method: components["schemas"]["UpdateMethod"];
+            offered?: components["schemas"]["Update"] | null;
+            reason?: components["schemas"]["UpdateReason"] | null;
+        };
         UpgradeProgress: {
             /**
              * Format: int64
@@ -8022,6 +8057,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateView"];
                 };
             };
         };

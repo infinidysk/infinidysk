@@ -214,6 +214,27 @@ async fn a_restart_request_stops_the_server_for_a_restart() {
     assert_eq!(server.await.unwrap().unwrap(), Exit::Restart);
 }
 
+/// A build that is no release never replaces its own binary, and says what to do instead.
+#[tokio::test]
+async fn a_test_build_says_how_it_is_updated() {
+    let (addr, cancel, server, _) = start().await;
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/update", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    // A test run inside a container reports the container first.
+    let reason = view["reason"].as_str().unwrap();
+    assert!(matches!(reason, "test_build" | "container"), "{reason}");
+    assert_ne!(view["method"], "in_app");
+    assert!(
+        view["advice"]
+            .as_str()
+            .is_some_and(|advice| !advice.is_empty())
+    );
+    assert_eq!(view["offered"], Value::Null);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
 /// After an import from 1.x, the System page lists 1.x data still on disk; signed in only.
 #[tokio::test]
 async fn lists_1x_data_left_after_the_import() {

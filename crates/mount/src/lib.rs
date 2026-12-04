@@ -241,12 +241,7 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
 /// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
 /// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
 async fn warn_if_private(dir: &Path) {
-    let environ = read_init_environ().await;
-    let Some(container) = container(
-        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
-        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
-        environ.as_deref(),
-    ) else {
+    let Some(container) = detect().await else {
         return;
     };
     let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
@@ -281,6 +276,30 @@ async fn read_init_environ() -> Option<Vec<u8>> {
         .await
         .ok()?;
     Some(bytes)
+}
+
+/// Whether this process runs in a container. The mount warning, the support pack and the
+/// update check share this one answer.
+pub async fn in_container() -> bool {
+    detect().await.is_some()
+}
+
+/// The image sets this, for runtimes that leave no other sign (plain containerd).
+const IMAGE_ENV: &str = "INFINIDYSK_CONTAINER";
+
+/// The container this process runs in, read from its environment and `/proc`.
+async fn detect() -> Option<Container> {
+    let environ = read_init_environ().await;
+    container(
+        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        environ.as_deref(),
+    )
+    .or_else(|| is_set(std::env::var_os(IMAGE_ENV).as_deref()).then_some(Container::Other))
+}
+
+fn is_set(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
 }
 
 /// The kind of container we run in, which decides how a private mount is fixed.
@@ -323,7 +342,7 @@ fn container(
     marker: bool,
     init_environ: Option<&[u8]>,
 ) -> Option<Container> {
-    if kubernetes_host.is_some_and(|host| !host.is_empty()) {
+    if is_set(kubernetes_host) {
         return Some(Container::Kubernetes);
     }
     if marker {

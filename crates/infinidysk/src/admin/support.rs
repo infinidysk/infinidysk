@@ -521,7 +521,7 @@ fn system(admin: &Admin) -> Value {
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "cpus": std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
-        "container": std::path::Path::new("/.dockerenv").exists(),
+        "container": admin.install.container,
         "database": database,
         "mount": {
             "dir": admin.live.mount_dir(),

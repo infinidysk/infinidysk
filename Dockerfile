@@ -56,6 +56,8 @@ LABEL org.opencontainers.image.title="infinidysk" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="$COMMIT" \
       org.opencontainers.image.version="$VERSION"
+# Tells infinidysk it runs from this image, so it never offers to replace its own binary.
+ENV INFINIDYSK_CONTAINER=1
 VOLUME /config
 EXPOSE 3000
 # Healthy once the database, the FUSE mount (when /dev/fuse is there) and the import worker
