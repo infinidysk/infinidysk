@@ -517,12 +517,13 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
 | Help icon | `InfoTooltip` | `InfoTip` |
-| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled); `Dialog` for richer confirmations |
+| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled; `variant="default"` for a confirmation that deletes nothing); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
 | Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
 | Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
-| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |
+| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows); `pageWithin` moves to the last page when the current one empties |
+| Row selection | Data table row selection | `SelectionBar`, `PageCheckbox` (`ui/src/ui.tsx`), `Checkbox` per row; the page keeps the selected ids in a `Set` (Health › Needs action) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
 | Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
@@ -754,6 +755,7 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Sorting**: sortable heads are buttons with an arrow (`ArrowUp`, `ArrowDown`, `ChevronsUpDown` when unsorted) (Supabase `TableHeadSort`). Lists without heads, such as the tree view, use a Sort select and an order button.
 - **Narrow screens**: hide tertiary columns with `hidden sm:table-cell`, `md:table-cell` or `xl:table-cell` on both head and cells; keep name, state and actions. The name cell takes the slack (`w-full max-w-0` with a `truncate` name and the full name in `title`); secondary lines under a name or value may wrap (`whitespace-normal`), and badges beside a name wrap below it (`flex flex-wrap`). Fold a hidden column into a muted line under the name when it matters on phones. Wide tables also hide columns up to `xl` and `2xl` so they fit at 1280px. The panel scrolls sideways as a last resort.
 - **Paging**: `Pager` below the panel, right-aligned ("Page N", Previous, Next as `outline sm`), hidden when everything fits; 50 rows per page, fetching one extra row to learn whether there is a next page.
+- **Bulk selection**: a checkbox column first (`w-8`); the head checkbox selects or clears the rows on this page and shows a dash when only some are selected. Selected rows set `data-state="selected"`. The selection is a set of ids that survives paging; it is never a filter. The toolbar is a `SelectionBar`: with nothing selected it shows the count ("93 files · showing 1–50"); with a selection, "N selected", a link "Select all N" once the whole page is selected (it reads every id from the server first), and "Clear selection"; the bulk actions sit at the right as `outline sm` buttons with icons, disabled with no selection, and the toolbar wraps on phones. It is not sticky. A bulk action acts on the ids the user confirmed, never on "everything that matches now": the server checks each file in the same write and reports what it skipped. After the action, a result line above the toolbar says what was done and what was skipped and why, and stays until the next action, also when the list is empty; files a failed request left stay selected for a retry.
 - **Feeds** on dashboards (Overview › Recent reads) show 10 rows; below the panel, right-aligned, a muted "10 of N", a ghost Show fewer once expanded, and an `outline sm` Show more that adds 10. System › Logs works the same in steps of 50, and shows only the time below `sm` (full timestamp on hover).
 
 ### Empty states

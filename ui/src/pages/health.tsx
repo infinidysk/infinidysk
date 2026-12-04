@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Search, Stethoscope, TriangleAlert, Wrench } from "lucide-react";
+import { Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, stamp } from "../format";
@@ -10,23 +10,28 @@ import { Par2Jobs } from "../par2";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   CheckStatus,
   checkResults,
+  ConfirmDialog,
   Failure,
   healthStates,
-  IconButton,
   InfoTip,
   Loading,
   PAGE,
+  PageCheckbox,
   PageHeader,
   Pager,
   pageWithin,
   Panel,
   ReleaseName,
+  RowActions,
+  SelectionBar,
   Status,
   TextConfirmDialog,
 } from "../ui";
@@ -182,9 +187,140 @@ function Reconcile() {
   );
 }
 
+type Action = Schemas["ActionNeededAction"];
+type ActionResult = Schemas["ActionNeededResult"];
+
+/** The most ids one request may carry; a larger selection is sent in batches, in order. */
+const BATCH = 1000;
+
+const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"}`;
+
+/** What an action did, before a count of files: "Removed 3 files". */
+const verb: Record<Action, string> = {
+  check: "Re-check requested for",
+  repair: "Replacement requested for",
+  remove: "Removed",
+};
+
+/** What did not happen to the files a failed request left. */
+const notDone: Record<Action, string> = {
+  check: "were not re-checked",
+  repair: "got no replacement request",
+  remove: "were not removed",
+};
+
+const skipReason = (reason: Schemas["SkipReason"], n: number) =>
+  reason === "left_state"
+    ? n === 1
+      ? "it no longer needs action"
+      : "they no longer need action"
+    : n === 1
+      ? "it is no longer in the library"
+      : "they are no longer in the library";
+
+const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
+
+/** Sends `ids` a batch at a time. A failed batch stops the run; its ids and every later id come back unfinished. */
+async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
+  const all: ActionResult = { applied: 0, skipped: [], unfinished: [], error: null };
+  for (let at = 0; at < ids.length; at += BATCH) {
+    let result: ActionResult;
+    try {
+      result = await body(api.POST("/api/v1/health/action-needed", { body: { action, ids: ids.slice(at, at + BATCH) } }));
+    } catch (error) {
+      return { ...all, unfinished: ids.slice(at), error: errorText(error) };
+    }
+    all.applied += result.applied;
+    for (const skip of result.skipped) {
+      const same = all.skipped.find((s) => s.reason === skip.reason);
+      if (same) same.files += skip.files;
+      else all.skipped.push({ ...skip });
+    }
+    if (result.error) return { ...all, unfinished: [...result.unfinished, ...ids.slice(at + BATCH)], error: result.error };
+  }
+  return all;
+}
+
+/** Every id in the list, read a batch at a time, for "Select all". */
+async function allIds() {
+  const ids: string[] = [];
+  for (let offset = 0; ; offset += BATCH) {
+    const page = await body(api.GET("/api/v1/health/action-needed", { params: { query: { limit: BATCH, offset } } }));
+    ids.push(...page.files.map((file) => file.item_id));
+    if (page.files.length < BATCH || ids.length >= page.total) return ids;
+  }
+}
+
+/** The confirmation for `action` on `n` files. */
+function confirmation(action: Action, n: number, deletesUnowned: boolean, removesDeadLinks: boolean) {
+  const one = n === 1;
+  const unowned = deletesUnowned
+    ? one
+      ? " If no Arr imported this file, it is deleted, as set in Health settings."
+      : " Files that no Arr imported are deleted, as set in Health settings."
+    : "";
+  switch (action) {
+    case "check":
+      return {
+        title: one ? "Re-check this file?" : `Re-check ${files(n)}?`,
+        message: `A file that is still broken goes through automatic repair again.${unowned}`,
+        confirm: one ? "Re-check file" : "Re-check files",
+      };
+    case "repair":
+      return {
+        title: one ? "Try another replacement for this file?" : `Try another replacement for ${files(n)}?`,
+        message: one
+          ? `The file's Arr is asked for a different release. The file is hidden until its replacement arrives.${unowned}`
+          : `Each file's Arr is asked for a different release. A file is hidden until its replacement arrives.${unowned}`,
+        confirm: "Try another replacement",
+      };
+    case "remove":
+      return {
+        title: one ? "Remove this file?" : `Remove ${files(n)}?`,
+        message: `Library links that point to ${one ? "this file" : "these files"} stop working. ${
+          removesDeadLinks
+            ? "The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media."
+            : "Remove dead links is not scheduled, so the links stay until you run it."
+        } This cannot be undone.`,
+        confirm: one ? "Remove file" : "Remove files",
+      };
+  }
+}
+
+/** What the last action did; it stays until the next action, also when the list is empty. */
+function Outcome({ action, requested, result }: { action: Action; requested: number; result: ActionResult }) {
+  const skipped = result.skipped
+    .filter((skip) => skip.files > 0)
+    .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
+  if (result.error) {
+    return (
+      <Alert variant="destructive" className="mb-3">
+        <TriangleAlert />
+        <AlertDescription className="break-words">
+          {verb[action]} {result.applied.toLocaleString()} of {files(requested)}. {result.unfinished.length.toLocaleString()}{" "}
+          {notDone[action]}: {result.error}. They are still selected. {skipped.join(" ")}
+        </AlertDescription>
+      </Alert>
+    );
+  }
+  return (
+    <p role="status" className="text-muted-foreground mb-3">
+      {verb[action]} {files(result.applied)}. {skipped.join(" ")}
+    </p>
+  );
+}
+
 function Attention() {
   const client = useQueryClient();
+  const settings = useSettings().data?.settings;
+  const autoRepair = settings?.health.auto_repair ?? true;
+  const deletesUnowned = autoRepair && settings?.health.unowned_action === "delete";
+  const removesDeadLinks = settings?.maintenance.scheduled.includes("remove-dead-links") ?? true;
   const [offset, setOffset] = useState(0);
+  const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [selectingAll, setSelectingAll] = useState(false);
+  const [asking, setAsking] = useState<{ action: Action; ids: string[] }>();
+  const [outcome, setOutcome] = useState<{ action: Action; requested: number; result: ActionResult }>();
   const query = { limit: PAGE, offset };
   const list = useQuery({
     queryKey: ["health", "action-needed", query],
@@ -197,80 +333,192 @@ function Attention() {
     if (list.data) setOffset((current) => pageWithin(current, list.data.total));
   }, [list.data]);
   const act = useMutation({
-    mutationFn: ({ id, action }: { id: string; action: "check" | "repair" }) =>
-      action === "check"
-        ? body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
-        : body(api.POST("/api/v1/files/{id}/repair", { params: { path: { id } } })),
-    onSuccess: (_, { action }) => {
-      toast.success(action === "check" ? "Health check started" : "Repair started");
+    mutationFn: ({ action, ids }: { action: Action; ids: string[] }) => actOn(action, ids),
+    onMutate: () => setOutcome(undefined),
+    onSuccess: (result, { action, ids }) => {
+      setOutcome({ action, requested: ids.length, result });
+      // Handled and skipped files leave the selection; the ones a failure left stay selected for a retry.
+      const left = new Set(result.unfinished);
+      setSelected((current) => {
+        const next = new Set(current);
+        for (const id of ids) if (!left.has(id)) next.delete(id);
+        for (const id of left) next.add(id);
+        return next;
+      });
+      if (result.applied > 0) toast.success(`${verb[action]} ${files(result.applied)}`);
+    },
+    onSettled: () => {
       void client.invalidateQueries({ queryKey: ["health"] });
       void client.invalidateQueries({ queryKey: ["files"] });
     },
   });
-  if (!list.data || total === 0) return null;
-  const files = list.data.files;
+  /** A single re-check runs at once; every other action asks first and acts on the ids it asked about. */
+  const start = (action: Action, ids: string[]) =>
+    action === "check" && ids.length === 1 ? act.mutate({ action, ids }) : setAsking({ action, ids });
+  const selectAll = async () => {
+    setSelectingAll(true);
+    try {
+      setSelected(new Set(await allIds()));
+    } catch (error) {
+      toast.error(`Could not select every file: ${errorText(error)}`);
+    } finally {
+      setSelectingAll(false);
+    }
+  };
+  if (!list.data || (total === 0 && !outcome)) return null;
+  const page = list.data.files;
+  const ids = page.map((file) => file.item_id);
+  const chosen = [...selected];
+  const busy = act.isPending;
+  const pending = (action: Action) => busy && act.variables.action === action;
+  const dialog = asking && confirmation(asking.action, asking.ids.length, deletesUnowned, removesDeadLinks);
+  const closeDialog = (open: boolean) => !open && setAsking(undefined);
+  const confirmAsked = () => asking && act.mutate(asking);
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">
         Needs action <span className="text-muted-foreground tabular-nums">{total.toLocaleString()}</span>
       </h2>
       <p className="text-muted-foreground mb-3">
-        Automatic repair gave up on these files. Re-check starts the check and repair again. Try another replacement asks
-        the Arr for a different release now.
+        Automatic repair gave up on these files.{" "}
+        {autoRepair ? (
+          "Re-check starts the check and repair again. Try another replacement asks the Arr for a different release now."
+        ) : (
+          <>
+            <Link to="/settings/health" className="text-foreground underline underline-offset-4">
+              Automatic repair
+            </Link>{" "}
+            is off, so Re-check only checks the files again and replacements are not offered.
+          </>
+        )}{" "}
+        Remove deletes the file.{deletesUnowned && " A file that no Arr imported is deleted when it is still broken."}
       </p>
-      {act.isError && <Failure error={act.error} className="mb-3" />}
-      {files.length > 0 && (
-        <p className="text-muted-foreground mb-2 tabular-nums">
-          {total.toLocaleString()} {total === 1 ? "file" : "files"} · showing {offset + 1}–{offset + files.length}
-        </p>
-      )}
-      <Panel className={cn(list.isFetching && "opacity-80")}>
-        <Table>
-          <TableHeader>
-            <TableRow>
-              <TableHead>Item</TableHead>
-              <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
-              <TableHead className="w-20">
-                <span className="sr-only">Actions</span>
-              </TableHead>
-            </TableRow>
-          </TableHeader>
-          <TableBody>
-            {files.map((file) => {
-              const why = file.reason ?? file.latest?.message;
-              return (
-                <TableRow key={file.item_id}>
-                  <Item name={file.name} category={file.category} id={file.item_id}>
-                    {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
-                  </Item>
-                  <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
-                    {ago(file.added)}
-                  </TableCell>
-                  <TableCell>
-                    <div className="flex justify-end gap-2">
-                      <IconButton
-                        label="Re-check health"
-                        disabled={act.isPending}
-                        onClick={() => act.mutate({ id: file.item_id, action: "check" })}
-                      >
-                        <Stethoscope />
-                      </IconButton>
-                      <IconButton
-                        label="Try another replacement"
-                        disabled={act.isPending}
-                        onClick={() => act.mutate({ id: file.item_id, action: "repair" })}
-                      >
-                        <Wrench />
-                      </IconButton>
-                    </div>
-                  </TableCell>
+      {outcome && <Outcome {...outcome} />}
+      {page.length > 0 && (
+        <>
+          <SelectionBar
+            selected={selected.size}
+            total={total}
+            pageSelected={ids.every((id) => selected.has(id))}
+            onSelectAll={() => void selectAll()}
+            onClear={() => setSelected(new Set())}
+            selectingAll={selectingAll}
+            idle={
+              <span>
+                {files(total)} · showing {offset + 1}–{offset + page.length}
+              </span>
+            }
+          >
+            <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("check", chosen)}>
+              {pending("check") ? <Loader2 className="animate-spin" /> : <Stethoscope />}
+              Re-check
+            </Button>
+            {autoRepair ? (
+              <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("repair", chosen)}>
+                {pending("repair") ? <Loader2 className="animate-spin" /> : <Wrench />}
+                Try another replacement
+              </Button>
+            ) : (
+              <Tooltip>
+                <TooltipTrigger asChild>
+                  <Button variant="outline" size="sm" aria-disabled="true" className="aria-disabled:opacity-50">
+                    <Wrench />
+                    Try another replacement
+                  </Button>
+                </TooltipTrigger>
+                <TooltipContent className="max-w-xs text-pretty">
+                  Automatic repair is off, so replacements are not offered.
+                </TooltipContent>
+              </Tooltip>
+            )}
+            <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("remove", chosen)}>
+              {pending("remove") ? <Loader2 className="animate-spin" /> : <Trash2 />}
+              Remove
+            </Button>
+          </SelectionBar>
+          <Panel className={cn(list.isFetching && "opacity-80")}>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead className="w-8">
+                    <PageCheckbox ids={ids} selected={selected} onChange={setSelected} />
+                  </TableHead>
+                  <TableHead>Item</TableHead>
+                  <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
+                  <TableHead className="w-20">
+                    <span className="sr-only">Actions</span>
+                  </TableHead>
                 </TableRow>
-              );
-            })}
-          </TableBody>
-        </Table>
-      </Panel>
-      <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
+              </TableHeader>
+              <TableBody>
+                {page.map((file) => {
+                  const id = file.item_id;
+                  const why = file.reason ?? file.latest?.message;
+                  return (
+                    <TableRow key={id} data-state={selected.has(id) ? "selected" : undefined}>
+                      <TableCell className="w-8">
+                        <Checkbox
+                          aria-label={`Select ${file.name}`}
+                          checked={selected.has(id)}
+                          onCheckedChange={(on) =>
+                            setSelected((current) => {
+                              const next = new Set(current);
+                              if (on === true) next.add(id);
+                              else next.delete(id);
+                              return next;
+                            })
+                          }
+                        />
+                      </TableCell>
+                      <Item name={file.name} category={file.category} id={id}>
+                        {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
+                      </Item>
+                      <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
+                        {ago(file.added)}
+                      </TableCell>
+                      <TableCell>
+                        <RowActions
+                          name={file.name}
+                          actions={[
+                            { label: "Re-check health", icon: <Stethoscope />, disabled: busy, onSelect: () => start("check", [id]) },
+                            autoRepair && {
+                              label: "Try another replacement",
+                              icon: <Wrench />,
+                              disabled: busy,
+                              onSelect: () => start("repair", [id]),
+                            },
+                            { label: "Remove", icon: <Trash2 />, destructive: true, disabled: busy, onSelect: () => start("remove", [id]) },
+                          ]}
+                        />
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </Panel>
+          <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
+        </>
+      )}
+      {asking &&
+        dialog &&
+        (asking.action === "remove" && asking.ids.length > 1 ? (
+          <TextConfirmDialog
+            open
+            onOpenChange={closeDialog}
+            {...dialog}
+            expected={String(asking.ids.length)}
+            onConfirm={confirmAsked}
+          />
+        ) : (
+          <ConfirmDialog
+            open
+            onOpenChange={closeDialog}
+            {...dialog}
+            variant={asking.action === "check" ? "default" : "destructive"}
+            onConfirm={confirmAsked}
+          />
+        ))}
     </section>
   );
 }
