@@ -151,6 +151,8 @@ pub struct About {
 pub struct Schema {
     pub sqlite: i64,
     pub postgres: i64,
+    /// The metrics store, a SQLite file of its own.
+    pub metrics: i64,
 }
 
 impl About {
@@ -159,11 +161,13 @@ impl About {
         let schema = Schema {
             sqlite: infinidysk_db::latest_sqlite_schema(),
             postgres: infinidysk_db::latest_postgres_schema(),
+            metrics: infinidysk_db::latest_metrics_schema(),
         };
         #[cfg(debug_assertions)]
         let schema = Schema {
             sqlite: schema.sqlite + super::hooks::schema_change(),
             postgres: schema.postgres + super::hooks::schema_change(),
+            metrics: schema.metrics + super::hooks::schema_change(),
         };
         Self {
             version: super::running().to_owned(),
@@ -278,8 +282,11 @@ fn network(error: reqwest::Error) -> Error {
 }
 
 /// Downloads release `tag` for this CPU into `<install>/.update/<version>/`, checks its
-/// signature and its files, and runs the new binary once. A release that fails a check
-/// leaves nothing behind.
+/// signature and its files, and runs the new binary once. A release that fails a check,
+/// or a call that is dropped before it ends, leaves nothing behind.
+///
+/// Every call uses the same `<install>/.update/` and starts by removing it. The caller
+/// runs one `stage` per install at a time, and swaps the release in before the next.
 ///
 /// # Errors
 ///
@@ -292,11 +299,29 @@ pub async fn stage(
 ) -> Result<Staged, Error> {
     let release = Release::new(tag)?;
     let root = install.join(STAGING);
-    let result = stage_in(source, &root, &release, progress).await;
-    if result.is_err() {
-        let _ = tokio::fs::remove_dir_all(&root).await;
+    let cleanup = Cleanup(Some(root.clone()));
+    let staged = stage_in(source, &root, &release, progress).await?;
+    cleanup.keep();
+    Ok(staged)
+}
+
+/// Removes the staging folder on drop: after a failed check, and when the caller drops
+/// [`stage`] before it ends. A running extraction then fails, as its folder is gone.
+struct Cleanup(Option<PathBuf>);
+
+impl Cleanup {
+    fn keep(mut self) {
+        self.0 = None;
     }
-    result
+}
+
+impl Drop for Cleanup {
+    fn drop(&mut self) {
+        if let Some(root) = self.0.take() {
+            // Blocking, as `Drop` cannot wait: it unlinks a handful of files.
+            let _ = fs::remove_dir_all(root);
+        }
+    }
 }
 
 async fn stage_in(
@@ -318,7 +343,7 @@ async fn stage_in(
 
     // The signature first: it is small, and it tells whether this binary can check the
     // archive at all. The archive is then hashed while it downloads.
-    let signature = fetch(&http, &format!("{url}.minisig"), "a signature").await?;
+    let signature = fetch(&http, &format!("{url}.minisig"), "signature").await?;
     let signature = small(signature, MAX_SIGNATURE).await?;
     let signature = std::str::from_utf8(&signature)
         .ok()
@@ -329,7 +354,7 @@ async fn stage_in(
     let mut verifier = source.verifier(&signature)?;
 
     let archive = root.join(&asset);
-    let response = fetch(&http, &url, "an archive for this system").await?;
+    let response = fetch(&http, &url, "archive for this system").await?;
     download(
         response,
         &archive,
@@ -446,12 +471,16 @@ async fn download(
         file.write_all(&chunk).await.map_err(disk(dir))?;
         progress(Progress::Downloading { done, total });
     }
+    // `write_all` hands the last chunk to a blocking task; only `flush` returns its error.
+    // `sync_all` waits for that write but drops its error, so a full disk would pass here.
+    file.flush().await.map_err(disk(dir))?;
     file.sync_all().await.map_err(disk(dir))
 }
 
 /// Writes the four files of the archive into `into`. The archive holds its top folder
-/// `top` and [`FILES`] in it, each once, and nothing else. No entry decides where a file
-/// goes or who owns it.
+/// `top` and [`FILES`] in it, each once. Another plain file in `top` is skipped, so a later
+/// release may add one without stopping the update of older installs; anything else is
+/// refused. No entry decides where a file goes or who owns it.
 fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> Result<(), Error> {
     let unreadable =
         |error: io::Error| Error::BadArchive(format!("the archive cannot be read: {error}"));
@@ -468,21 +497,26 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
         let kind = entry.header().entry_type();
         let mut parts = path.components();
         let inside = parts.next() == Some(Component::Normal(OsStr::new(top)));
-        let file = match (parts.next(), parts.next()) {
+        let name = match (parts.next(), parts.next()) {
             (None, _) if inside && kind.is_dir() && !top_seen => {
                 top_seen = true;
                 continue;
             }
-            (Some(Component::Normal(name)), None) if inside && kind.is_file() => {
-                FILES.iter().position(|file| name.to_str() == Some(*file))
+            (Some(Component::Normal(name)), None) if inside && kind.is_file() => name,
+            _ => {
+                return Err(Error::BadArchive(format!(
+                    "the archive holds {}, which no release has",
+                    path.display()
+                )));
             }
-            _ => None,
         };
-        let Some(file) = file else {
-            return Err(Error::BadArchive(format!(
-                "the archive holds {}, which no release has",
-                path.display()
-            )));
+        // Skipped files count too: the reader still unpacks them to get past them.
+        left = left.checked_sub(entry.size()).ok_or(Error::TooLarge {
+            what: "the content of the archive",
+            limit: max,
+        })?;
+        let Some(file) = FILES.iter().position(|file| name.to_str() == Some(*file)) else {
+            continue;
         };
         if std::mem::replace(&mut written[file], true) {
             return Err(Error::BadArchive(format!(
@@ -490,10 +524,6 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
                 FILES[file]
             )));
         }
-        left = left.checked_sub(entry.size()).ok_or(Error::TooLarge {
-            what: "the content of the archive",
-            limit: max,
-        })?;
         let mode = if FILES[file] == BINARY { 0o755 } else { 0o644 };
         let mut out = OpenOptions::new()
             .write(true)
@@ -504,10 +534,12 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
         // Not `io::copy`: a read error is a bad archive, a write error is the disk.
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            let n = entry.read(&mut buffer).map_err(unreadable)?;
-            if n == 0 {
-                break;
-            }
+            let n = match entry.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => n,
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(unreadable(error)),
+            };
             out.write_all(&buffer[..n]).map_err(disk(into))?;
         }
         out.sync_all().map_err(disk(into))?;
@@ -518,7 +550,9 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
             FILES[missing]
         )));
     }
-    let named = fs::read_to_string(into.join("version.txt")).map_err(disk(into))?;
+    let named = fs::read(into.join("version.txt")).map_err(disk(into))?;
+    let named = String::from_utf8(named)
+        .map_err(|_| Error::BadArchive("the version.txt of the archive is not text".to_owned()))?;
     if named.trim() != version {
         return Err(Error::BadArchive(format!(
             "the archive holds version {}, not {version}",

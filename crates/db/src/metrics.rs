@@ -25,6 +25,14 @@ const KEEP_SESSIONS_MS: i64 = 90 * DAY_MS;
 // Outages draw beside the hour rows in every window, so they last as long.
 const KEEP_EVENTS_MS: i64 = KEEP_HOURS_MS;
 
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/metrics");
+
+/// Highest metrics store migration this build applies.
+#[must_use]
+pub fn latest_metrics_schema() -> i64 {
+    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+}
+
 const UPSERT_COUNTER: &str = "INSERT INTO counters (grain, ts, key, value) VALUES ($1, $2, $3, $4) \
     ON CONFLICT (grain, ts, key) DO UPDATE SET value = CASE WHEN excluded.key LIKE 'peak.%' \
     THEN MAX(counters.value, excluded.value) ELSE counters.value + excluded.value END";
@@ -503,7 +511,7 @@ async fn connect(path: &Path) -> Result<(SqlitePool, SqliteOpenHandles), Error> 
         if check.0 != "ok" {
             return Err(Error::Corrupt("metrics store failed its integrity check"));
         }
-        sqlx::migrate!("./migrations/metrics").run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
         Ok(())
     }
     .await;

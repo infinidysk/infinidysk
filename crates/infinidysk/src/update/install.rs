@@ -36,7 +36,7 @@ pub enum Method {
 pub enum Reason {
     Container,
     Package,
-    /// An edge, nightly or local build.
+    /// An edge, nightly or local build, or a build that trusts no release key.
     TestBuild,
     Prerelease,
     /// The binary is not in the folder of an extracted release archive.
@@ -218,15 +218,21 @@ async fn facts() -> Facts {
         _ => None,
     };
     // A build that trusts no release key cannot check a release; it is no release itself.
-    let release = COMMIT.is_some() && BUILD.is_none() && !super::stage::release_keys().is_empty();
+    // After the other build rules, so a pre-release still says it is one.
+    let keyless = super::stage::release_keys().is_empty();
+    // The tests of the update bring their own key, and they also run in a container.
+    #[cfg(debug_assertions)]
+    let keyless = keyless && super::hooks::update().is_none();
+    let release = COMMIT.is_some() && BUILD.is_none();
     #[cfg(debug_assertions)]
     let release = release || super::hooks::update().is_some();
+    let build = build_blocked(release, super::running())
+        .or_else(|| keyless.then_some(Reason::TestBuild));
     let container = in_container().await;
-    // The tests of the update also run in a container.
     #[cfg(debug_assertions)]
     let container = container && super::hooks::update().is_none();
     Facts {
-        build: build_blocked(release, super::running()),
+        build,
         version: super::running().to_owned(),
         container,
         // The effective user decides, as it does for the writes themselves.
