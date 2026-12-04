@@ -7,7 +7,8 @@ use axum::Json;
 use axum::extract::{Query, State};
 use infinidysk_core::ItemId;
 use infinidysk_db::{
-    Guarded, HealthCheck, HealthFilter, HealthResult, HealthState, Recheck, Repair,
+    Guarded, HealthCheck, HealthFilter, HealthResult, HealthState, Recheck, Repair, UserAction,
+    UserRequest,
 };
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
@@ -214,6 +215,36 @@ pub struct ActionNeededFile {
     reason: Option<String>,
     /// The newest check, which may be a later routine one.
     latest: Option<HealthCheckView>,
+    /// What you last asked for this file from the Health page, when the file came back
+    /// after it. `null` when nothing was asked, or the file worked again since.
+    requested: Option<UserRequestView>,
+}
+
+/// A re-check or replacement asked for from the Health page.
+#[derive(Serialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum UserRequestAction {
+    Check,
+    Repair,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct UserRequestView {
+    action: UserRequestAction,
+    /// When it was asked, Unix milliseconds.
+    at: i64,
+}
+
+impl From<UserRequest> for UserRequestView {
+    fn from(r: UserRequest) -> Self {
+        Self {
+            action: match r.action {
+                UserAction::Recheck => UserRequestAction::Check,
+                UserAction::Replacement => UserRequestAction::Repair,
+            },
+            at: r.at,
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -222,6 +253,9 @@ pub struct ActionNeededPage {
     files: Vec<ActionNeededFile>,
     /// Files that need action, across all pages.
     total: u64,
+    /// Files still being re-checked or replaced after a request from the Health page. They
+    /// are not in `files`; one that needs action again comes back with `requested` set.
+    in_progress: u64,
 }
 
 /// Files that need action, newest first.
@@ -239,6 +273,7 @@ pub(super) async fn get_action_needed(
         .db()
         .action_needed(i64::from(limit), i64::from(offset))
         .await?;
+    let in_progress = admin.queue.db().awaiting_user_action().await?;
     Ok(Json(ActionNeededPage {
         files: files
             .into_iter()
@@ -249,11 +284,13 @@ pub(super) async fn get_action_needed(
                 added: f.item.created_at,
                 reason: f.reason,
                 latest: f.latest.map(Into::into),
+                requested: f.requested.map(Into::into),
                 name: f.item.name,
                 path: f.item.path,
             })
             .collect(),
         total,
+        in_progress,
     }))
 }
 

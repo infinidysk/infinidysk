@@ -1840,12 +1840,19 @@ export interface components {
              *     here. `null` once that check is older than the 30 days history keeps.
              */
             reason?: string | null;
+            requested?: components["schemas"]["UserRequestView"] | null;
             /** Format: int64 */
             size_bytes: number;
         };
         ActionNeededPage: {
             /** @description Newest first. */
             files: components["schemas"]["ActionNeededFile"][];
+            /**
+             * Format: int64
+             * @description Files still being re-checked or replaced after a request from the Health page. They
+             *     are not in `files`; one that needs action again comes back with `requested` set.
+             */
+            in_progress: number;
             /**
              * Format: int64
              * @description Files that need action, across all pages.
@@ -4028,7 +4035,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a242bc-30f2-773f-b259-5b9db53c4b2f
+             * @default 01a242c9-afb9-7346-8e86-6a186aea7de3
              */
             id: string;
             /**
@@ -5267,6 +5274,19 @@ export interface components {
             providers: {
                 [key: string]: components["schemas"]["ProviderUsage"];
             };
+        };
+        /**
+         * @description A re-check or replacement asked for from the Health page.
+         * @enum {string}
+         */
+        UserRequestAction: "check" | "repair";
+        UserRequestView: {
+            action: components["schemas"]["UserRequestAction"];
+            /**
+             * Format: int64
+             * @description When it was asked, Unix milliseconds.
+             */
+            at: number;
         };
         /** @description `WebDAV` login, separate from the UI login. */
         WebDav: {

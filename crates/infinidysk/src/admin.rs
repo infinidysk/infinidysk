@@ -50,7 +50,7 @@ mod traces;
 
 pub use health::{
     ActionNeededFile, ActionNeededPage, CheckRepair, CheckResult, HealthCheckView,
-    HealthHistoryEntry, ItemHealth, ScheduledCheck, StateCount,
+    HealthHistoryEntry, ItemHealth, ScheduledCheck, StateCount, UserRequestAction, UserRequestView,
 };
 pub use traces::TRACE_CAPACITY;
 
