@@ -3110,8 +3110,7 @@ export interface components {
             scheduled: components["schemas"]["MaintenanceJob"][];
             /**
              * @description Remove unread downloads: the category folders under `/content` it may remove from,
-             *     matched case-insensitively as literal folder names; empty means every folder no Arr
-             *     downloads into.
+             *     matched case-insensitively as literal folder names; empty means every eligible folder.
              * @default []
              */
             unread_categories: string[];
@@ -4563,6 +4562,11 @@ export interface components {
              * @default uncategorized
              */
             manual_category: string;
+            /**
+             * @description Optional, distinct key for clients that opt their URL submissions into unread cleanup.
+             * @default
+             */
+            unread_api_key: components["schemas"]["Secret"];
         };
         /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
         Sample: {
@@ -4776,7 +4780,8 @@ export interface components {
              *         "tv",
              *         "movies"
              *       ],
-             *       "manual_category": "uncategorized"
+             *       "manual_category": "uncategorized",
+             *       "unread_api_key": ""
              *     }
              */
             sab: components["schemas"]["Sab"];

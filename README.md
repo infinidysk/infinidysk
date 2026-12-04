@@ -181,3 +181,16 @@ Then set your fork's default branch to `v1` and sync that branch from now on. A 
 ## License
 
 MIT
+
+### Unread downloads in shared SAB categories
+
+To expire unread downloads from a streaming client that shares an Arr category,
+set `INFINIDYSK__SAB__UNREAD_API_KEY` to a distinct secret. Enter it as the
+streaming client's SAB API key. Keep Arr clients on the regular SAB key.
+The optional key supports URL submissions and queue and history listings.
+
+Enable **Remove unread downloads** and choose the retention window and category
+folders. Consent applies to new downloads submitted with the optional key.
+A regular submission of the same queued NZB keeps that job protected in a
+shared category. Library pointers, Arr ownership, recent reads and active
+playback still protect the download.

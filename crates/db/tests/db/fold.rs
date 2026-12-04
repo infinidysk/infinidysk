@@ -139,6 +139,8 @@ async fn names_written_before_the_folded_columns_are_folded_on_upgrade() {
          ALTER TABLE items DROP COLUMN blocklist_since; \
          ALTER TABLE items DROP COLUMN repair_request; \
          ALTER TABLE items DROP COLUMN last_read_at; \
+         ALTER TABLE items DROP COLUMN unread_consent; \
+         ALTER TABLE queue DROP COLUMN unread_consent; \
          DELETE FROM _sqlx_migrations WHERE version >= 13;",
     )
     .execute(&pool)

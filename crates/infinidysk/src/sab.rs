@@ -279,13 +279,16 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
     if !known {
         return Err(bad("Invalid mode"));
     }
+    let key = header_key.as_deref().or_else(|| p.get("apikey"));
+    let unread_client = !ctx.sab.unread_api_key.0.is_empty()
+        && ctx.sab.unread_api_key != ctx.sab.api_key
+        && key.is_some_and(|k| same(k.as_bytes(), ctx.sab.unread_api_key.0.as_bytes()));
     if mode != "version" {
-        authorize(
-            state,
-            &ctx.sab,
-            header_key.as_deref().or_else(|| p.get("apikey")),
-            mode,
-        )?;
+        if !(unread_client
+            && (mode == "addurl" || (matches!(mode, "queue" | "history") && name.is_empty())))
+        {
+            authorize(state, &ctx.sab, key, mode)?;
+        }
         if let Some(Probe(nonce)) = probe {
             state.probes.arrived(&nonce);
         }
@@ -306,7 +309,7 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
             "speedlimit_abs": "0",
         }})),
         ("addfile", _) => add_file(state, &ctx, p).await,
-        ("addurl", _) => add_url(state, &ctx, &p).await,
+        ("addurl", _) => add_url(state, &ctx, &p, unread_client).await,
         ("pause" | "resume", _) => {
             state
                 .queue
@@ -447,7 +450,7 @@ async fn add_file(state: &Sab, ctx: &Ctx, mut p: Params) -> Result<Value, Fail> 
 
 /// Fetches the NZB at `name` and queues it. Like SABnzbd, it answers with a job id even
 /// when the fetch or the NZB fails; that job is in history as failed with the reason.
-async fn add_url(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
+async fn add_url(state: &Sab, ctx: &Ctx, p: &Params, unread_client: bool) -> Result<Value, Fail> {
     let Some(url) = p.get("name").map(str::trim) else {
         return Err(bad("Invalid URL"));
     };
@@ -475,7 +478,12 @@ async fn add_url(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     };
     let writing = state.queue.db().write_permit().await;
     let queued = match fetched {
-        Ok(fetched) => state.queue.enqueue_owned(&job, fetched.body).await,
+        Ok(fetched) => {
+            state
+                .queue
+                .enqueue_with_unread_consent(&job, fetched.body, unread_client)
+                .await
+        }
         Err(reason) => state.queue.refuse(&job, 0, reason).await,
     };
     drop(writing);

@@ -8,6 +8,8 @@ use utoipa::ToSchema;
 #[serde(default)]
 pub struct Sab {
     pub api_key: Secret,
+    /// Optional, distinct key for clients that opt their URL submissions into unread cleanup.
+    pub unread_api_key: Secret,
     pub categories: Vec<String>,
     /// Category for NZBs submitted without one, or with `*`.
     pub manual_category: String,
@@ -17,6 +19,7 @@ impl Default for Sab {
     fn default() -> Self {
         Self {
             api_key: Secret::default(),
+            unread_api_key: Secret::default(),
             categories: ["audio", "software", "tv", "movies"]
                 .map(str::to_owned)
                 .into(),

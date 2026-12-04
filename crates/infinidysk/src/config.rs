@@ -226,6 +226,7 @@ impl Settings {
     #[must_use]
     pub fn masked(&self) -> Self {
         let mut out = self.clone();
+        out.sab.unread_api_key = out.sab.unread_api_key.masked();
         out.sab.api_key = out.sab.api_key.masked();
         out.auth.api_key = out.auth.api_key.masked();
         out.auth.session_key = out.auth.session_key.masked();
@@ -246,6 +247,7 @@ impl Settings {
 
     /// Replaces [`MASK`] placeholders with the secrets in `current`.
     fn restore_secrets(&mut self, current: &Self) {
+        self.sab.unread_api_key.restore(&current.sab.unread_api_key);
         self.sab.api_key.restore(&current.sab.api_key);
         self.auth.api_key.restore(&current.auth.api_key);
         self.auth.session_key.restore(&current.auth.session_key);

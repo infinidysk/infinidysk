@@ -1,4 +1,4 @@
-//! Remove unread downloads: whole downloads in unowned category folders that nothing read.
+//! Remove unread downloads: whole downloads that nothing read during the retention window.
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -28,7 +28,7 @@ const UNREAD_OWNERS: &str = "not every enabled Arr was checked since its setting
                              run it again once the Arrs page shows them checked";
 
 impl Maintenance {
-    /// Removes whole downloads in category folders no Arr uses once none of their files
+    /// Removes eligible downloads once none of their files
     /// was read through FUSE or `WebDAV` for `maintenance.unread_days`, with their history.
     /// A download any library pointer, Arr owner or other job's history leads into stays
     /// whole. At most [`UNREAD_LIMIT`] per run, oldest first.
@@ -285,8 +285,7 @@ struct UnreadScope {
 }
 
 impl UnreadScope {
-    /// Whether `root` lies in a chosen folder no Arr uses, by its folder and its SAB
-    /// category.
+    /// Shared category folders require explicit consent from every submitter.
     fn allows(&self, root: &UnreadRoot) -> bool {
         let folder = root.folder_category.to_lowercase();
         let arr_folder = self.protected.contains(&folder)
@@ -294,7 +293,8 @@ impl UnreadScope {
                 .history_category
                 .as_ref()
                 .is_some_and(|c| self.protected.contains(&c.to_lowercase()));
-        !arr_folder && (self.targets.is_empty() || self.targets.contains(&folder))
+        (!arr_folder || root.unread_consent)
+            && (self.targets.is_empty() || self.targets.contains(&folder))
     }
 }
 
@@ -335,6 +335,7 @@ mod tests {
             job: infinidysk_core::JobId::new(),
             path: format!("/content/{folder}/job"),
             folder_category: folder.to_owned(),
+            unread_consent: false,
             history_category: history.map(str::to_owned),
             completed_ms: 1,
         };
@@ -352,6 +353,9 @@ mod tests {
             !all.allows(&root("old", Some("TV"))),
             "its SAB category is an Arr's"
         );
+        let mut opted_in = root("TV", Some("TV"));
+        opted_in.unread_consent = true;
+        assert!(all.allows(&opted_in));
         assert_eq!(scope(&["TV"], &[]), all);
 
         let narrowed = scope(&["TV"], &["other"]);
