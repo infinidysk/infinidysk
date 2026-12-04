@@ -1,0 +1,360 @@
+//! The library walk the jobs share: what the library's symlinks and STRM files lead to.
+
+use std::collections::HashSet;
+use std::fs;
+use std::io;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use infinidysk_core::ItemId;
+use percent_encoding::percent_decode_str;
+use tokio_util::sync::CancellationToken;
+
+use super::{Maintenance, Stop};
+use crate::config::Settings;
+use crate::handoff::MAX_STRM_BYTES;
+use crate::library;
+
+impl Maintenance {
+    /// Walks the library folders for pointers; with `include_handoff` also the STRM
+    /// folder, which is otherwise skipped even inside a library folder.
+    pub(super) async fn read_library(
+        &self,
+        settings: &Settings,
+        include_handoff: bool,
+        cancel: &CancellationToken,
+    ) -> Result<Pointers, Stop> {
+        let roots: Vec<PathBuf> = settings
+            .imports
+            .library_dirs
+            .iter()
+            .map(|d| PathBuf::from(&d.path))
+            .collect();
+        let mut skip = vec![
+            (PathBuf::from(&settings.mount.dir), "the mount"),
+            (PathBuf::from(&self.parts.mount_dir), "the mount"),
+        ];
+        let strm_dir = if include_handoff {
+            PathBuf::from(&settings.imports.strm_dir)
+        } else {
+            skip.push((PathBuf::from(&settings.imports.strm_dir), "the STRM folder"));
+            PathBuf::new()
+        };
+        let (cancel, live) = (cancel.clone(), Arc::clone(&self.parts.live));
+        tokio::task::spawn_blocking(move || {
+            read_folders(&roots, &strm_dir, &skip, &cancel, &|n| live.done(n))
+        })
+        .await
+        .map_err(|e| Stop::Reason(format!("reading the library folders failed: {e}")))?
+    }
+}
+
+/// What the library's symlinks and STRM files lead to.
+#[derive(Default)]
+pub struct Pointers {
+    ids: HashSet<ItemId>,
+    /// `/content` paths; a file under one is kept.
+    paths: HashSet<String>,
+}
+
+impl Pointers {
+    /// Records what a STRM URL names. Its query and fragment are cut off before the path
+    /// is decoded, so an encoded `#` stays part of a name.
+    fn add_url(&mut self, url: &str) {
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        self.add_path(&percent_decode_str(path).decode_utf8_lossy());
+    }
+
+    /// Records what a symlink target names, as it is: `#` and `?` are part of a name. An
+    /// id under `/.ids/`, and paths under `/content/` or `/completed-symlinks/`.
+    fn add_path(&mut self, target: &str) {
+        if let Some((_, rest)) = target.rsplit_once("/.ids/")
+            && let Some(name) = Path::new(rest).file_stem().and_then(|name| name.to_str())
+            && let Ok(id) = name.parse()
+        {
+            self.ids.insert(id);
+        }
+        for root in ["/content/", "/completed-symlinks/"] {
+            for (at, _) in target.match_indices(root) {
+                let rest = target[at + root.len()..].trim_end_matches('/');
+                if !rest.is_empty() {
+                    self.paths.insert(format!("/content/{rest}"));
+                }
+            }
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        self.ids.len() + self.paths.len()
+    }
+
+    pub fn keep(&self, id: ItemId, path: &str) -> bool {
+        if self.ids.contains(&id) {
+            return true;
+        }
+        let mut path = path;
+        loop {
+            if self.paths.contains(path) {
+                return true;
+            }
+            match path.rfind('/') {
+                Some(at) if at > 0 => path = &path[..at],
+                _ => return false,
+            }
+        }
+    }
+}
+
+/// Walks the library folders and the STRM folder for pointers, not entering the `skip`
+/// folders, each with what it is. Stops on any read error, an empty or missing library
+/// folder, or one inside a `skip` folder.
+fn read_folders(
+    roots: &[PathBuf],
+    strm_dir: &Path,
+    skip: &[(PathBuf, &str)],
+    cancel: &CancellationToken,
+    tick: &dyn Fn(u64),
+) -> Result<Pointers, Stop> {
+    let mount_paths: Vec<(PathBuf, &str)> = skip
+        .iter()
+        .filter(|(m, _)| !m.as_os_str().is_empty())
+        .flat_map(|(m, what)| {
+            [fs::canonicalize(m).ok(), Some(m.clone())]
+                .into_iter()
+                .flatten()
+                .map(move |m| (m, *what))
+        })
+        .collect();
+    let mut walk = Walk {
+        skip: mount_paths
+            .iter()
+            .filter_map(|(m, _)| fs::metadata(m).ok())
+            .map(|m| (m.dev(), m.ino()))
+            .collect(),
+        pointers: Pointers::default(),
+        seen: 0,
+        cancel,
+        tick,
+    };
+    for root in roots {
+        let shown = root.display();
+        let unreadable = |e: io::Error| Stop::Reason(format!("library folder {shown}: {e}"));
+        let resolved = fs::canonicalize(root).map_err(unreadable)?;
+        if let Some((_, what)) = mount_paths.iter().find(|(m, _)| resolved.starts_with(m)) {
+            return Err(Stop::Reason(format!(
+                "library folder {shown} is inside {what}"
+            )));
+        }
+        if fs::read_dir(&resolved)
+            .map_err(unreadable)?
+            .next()
+            .is_none()
+        {
+            return Err(Stop::Reason(format!("library folder {shown} is empty")));
+        }
+        walk.dir(&resolved)?;
+    }
+    if strm_dir.is_dir() && !roots.iter().any(|r| strm_dir.starts_with(r)) {
+        walk.dir(strm_dir)?;
+    }
+    Ok(walk.pointers)
+}
+
+struct Walk<'a> {
+    /// `(device, inode)` of folders not to enter.
+    skip: Vec<(u64, u64)>,
+    pointers: Pointers,
+    seen: u64,
+    cancel: &'a CancellationToken,
+    tick: &'a dyn Fn(u64),
+}
+
+impl Walk<'_> {
+    fn dir(&mut self, dir: &Path) -> Result<(), Stop> {
+        if self.cancel.is_cancelled() {
+            return Err(Stop::Cancelled);
+        }
+        let failed = |e: io::Error, path: &Path| {
+            Stop::Reason(format!("could not read {}: {e}", path.display()))
+        };
+        for entry in fs::read_dir(dir).map_err(|e| failed(e, dir))? {
+            let path = entry.map_err(|e| failed(e, dir))?.path();
+            let meta = fs::symlink_metadata(&path).map_err(|e| failed(e, &path))?;
+            self.seen += 1;
+            if self.seen.is_multiple_of(1000) {
+                (self.tick)(self.seen);
+            }
+            if meta.is_symlink() {
+                let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
+                self.pointers
+                    .add_path(&library::normalize(&dir.join(target)).to_string_lossy());
+            } else if meta.is_dir() {
+                if !self.skip.contains(&(meta.dev(), meta.ino())) {
+                    self.dir(&path)?;
+                }
+            } else if meta.is_file()
+                && meta.len() <= MAX_STRM_BYTES
+                && path
+                    .extension()
+                    .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
+            {
+                let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
+                let url = String::from_utf8_lossy(&bytes);
+                self.pointers.add_url(url.trim());
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::symlink;
+
+    use uuid::Uuid;
+
+    use super::*;
+
+    #[test]
+    fn unread_walk_skips_handoffs_but_keeps_library_pointers() {
+        let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", Uuid::new_v4()));
+        let (library, handoff) = (root.join("library"), root.join("library/handoff"));
+        fs::create_dir_all(library.join("show")).unwrap();
+        fs::create_dir_all(&handoff).unwrap();
+        let member = ItemId(Uuid::new_v4());
+        let strm = format!("https://h/view/.ids/a/b/c/d/e/{}.strm", member.0);
+        fs::write(handoff.join("a.strm"), &strm).unwrap();
+        let path = "/content/movies/job/a.mkv";
+        let cancel = CancellationToken::new();
+        // As remove unread downloads reads: the handoff folder is skipped, even nested.
+        let unread = || {
+            read_folders(
+                std::slice::from_ref(&library),
+                Path::new(""),
+                &[(handoff.clone(), "the STRM folder")],
+                &cancel,
+                &|_| {},
+            )
+        };
+        let Ok(found) = unread() else {
+            panic!("walk stopped")
+        };
+        assert!(!found.keep(member, path), "a handoff does not protect");
+        // As remove unlinked files reads, it does.
+        let Ok(all) = read_folders(
+            std::slice::from_ref(&library),
+            &handoff,
+            &[],
+            &cancel,
+            &|_| {},
+        ) else {
+            panic!("walk stopped")
+        };
+        assert!(all.keep(member, path));
+        // A library STRM to the same file protects it.
+        fs::write(library.join("show/a.strm"), &strm).unwrap();
+        let Ok(found) = unread() else {
+            panic!("walk stopped")
+        };
+        assert!(found.keep(member, path));
+        // A library folder reached through the STRM folder is refused, named as such.
+        let into = root.join("into");
+        symlink(&handoff, &into).unwrap();
+        let refused = read_folders(
+            &[into],
+            Path::new(""),
+            &[(handoff.clone(), "the STRM folder")],
+            &cancel,
+            &|_| {},
+        );
+        let Err(Stop::Reason(why)) = refused else {
+            panic!("walked a library folder inside the STRM folder")
+        };
+        assert!(why.ends_with("is inside the STRM folder"), "{why}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn library_pointers_keep_their_files() {
+        let item = ItemId(Uuid::new_v4());
+        for suffix in ["", ".mkv", ".strm?k=1", ".mkv#fragment"] {
+            let mut pointers = Pointers::default();
+            pointers.add_url(&format!("https://h/view/.ids/a/b/c/d/e/{}{suffix}", item.0));
+            assert!(pointers.keep(item, "/content/job/file.mkv"), "{suffix}");
+        }
+        // A `#` in a name: literal in a symlink, encoded in a STRM URL.
+        let member = "/content/tv/Show #1/x.mkv";
+        let mut linked = Pointers::default();
+        linked.add_path("/mnt/x/content/tv/Show #1");
+        let mut streamed = Pointers::default();
+        streamed.add_url("https://h/view/content/tv/Show%20%231/x.mkv?k=1#t=10");
+        for pointers in [linked, streamed] {
+            assert!(pointers.keep(ItemId(Uuid::nil()), member));
+            assert!(!pointers.keep(ItemId(Uuid::nil()), "/content/tv/Show /x.mkv"));
+        }
+        let root = std::env::temp_dir().join(format!("infinidysk-maint-{}", Uuid::new_v4()));
+        let (library, mount) = (root.join("library"), root.join("library/mount"));
+        fs::create_dir_all(library.join("show")).unwrap();
+        fs::create_dir_all(&mount).unwrap();
+        let (linked, streamed, inside) = (
+            ItemId(Uuid::new_v4()),
+            ItemId(Uuid::new_v4()),
+            ItemId(Uuid::new_v4()),
+        );
+        symlink(
+            format!("/mnt/x/.ids/a/b/c/d/e/{}.mkv", linked.0),
+            library.join("show/a.mkv"),
+        )
+        .unwrap();
+        symlink(
+            "../../mnt/x/completed-symlinks/tv/job",
+            library.join("show/b"),
+        )
+        .unwrap();
+        fs::write(
+            library.join("show/c.STRM"),
+            format!("https://h/view/.ids/a/b/c/d/e/{}.strm?k=1", streamed.0),
+        )
+        .unwrap();
+        fs::write(
+            library.join("show/d.strm"),
+            "https://h/view/content/movies/My%20Job/f.mkv",
+        )
+        .unwrap();
+        symlink("/mnt/x/content/other", library.join("e")).unwrap();
+        // The mount is skipped even inside a library folder.
+        symlink(format!("/mnt/x/.ids/{}", inside.0), mount.join("f")).unwrap();
+
+        let cancel = CancellationToken::new();
+        let read = |roots: &[PathBuf]| {
+            read_folders(
+                roots,
+                Path::new(""),
+                &[(mount.clone(), "the mount")],
+                &cancel,
+                &|_| {},
+            )
+        };
+        let Ok(found) = read(std::slice::from_ref(&library)) else {
+            panic!("walk stopped")
+        };
+        assert!(found.keep(linked, "/content/a/x.mkv"));
+        assert!(found.keep(streamed, "/content/b/x.mkv"));
+        assert!(found.keep(ItemId(Uuid::nil()), "/content/tv/job/x.mkv"));
+        assert!(found.keep(ItemId(Uuid::nil()), "/content/movies/My Job/f.mkv"));
+        assert!(!found.keep(inside, "/content/tv/jobs/x.mkv"));
+        assert!(!found.keep(ItemId(Uuid::nil()), "/content/movies/My Job/g.mkv"));
+
+        fs::create_dir(root.join("empty")).unwrap();
+        assert!(matches!(read(&[root.join("empty")]), Err(Stop::Reason(r)) if r.contains("empty")));
+        assert!(matches!(
+            read(&[root.join("missing")]),
+            Err(Stop::Reason(_))
+        ));
+        assert!(
+            matches!(read(std::slice::from_ref(&mount)), Err(Stop::Reason(r)) if r.contains("mount"))
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
