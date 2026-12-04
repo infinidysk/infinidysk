@@ -3,6 +3,7 @@
 
 pub mod api;
 pub mod install;
+pub mod stage;
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -40,6 +41,30 @@ pub struct Update {
     pub version: String,
     /// The GitHub release notes of that release.
     pub url: String,
+}
+
+/// Why an update did not happen. The log line and the API carry the same word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = UpdateFailure)]
+pub enum Failure {
+    /// The download host could not be reached, or the download stopped.
+    NoNetwork,
+    /// The release has no archive or signature for this system.
+    NotPublished,
+    RateLimited,
+    TooLarge,
+    /// The signature does not match the archive.
+    BadSignature,
+    /// The release is signed with a key this binary does not trust.
+    UnknownKey,
+    /// The signature belongs to another release or another archive.
+    WrongRelease,
+    BadArchive,
+    /// The new binary did not run on this system.
+    DoesNotRun,
+    NotWritable,
+    NoSpace,
 }
 
 #[derive(Default)]
