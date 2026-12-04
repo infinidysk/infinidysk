@@ -7,7 +7,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::http::{StatusCode, header};
 use axum::middleware::from_fn_with_state;
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Redirect};
 use axum::routing::get;
 
 use crate::auth::{self, Auth};
@@ -19,21 +19,28 @@ const SCALAR: &[u8] = include_bytes!("../../assets/api-docs/scalar.js.gz");
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 
 /// The page and its scripts, all behind the admin sign-in. A browser without a session is
-/// sent from the page to the sign-in form. When the browser is off, its paths say so instead
-/// of falling through to `WebDAV`, whose 401 would make a browser ask for a password.
+/// sent from the page to the sign-in form. Every path under `/api/v1/docs` answers here, on
+/// or off, instead of falling through to `WebDAV`, whose 401 would make a browser ask for a
+/// password. A `{*file}` route does not match the bare trailing slash, so it has its own.
 pub(super) fn router<S: Clone + Send + Sync + 'static>(auth: &Arc<Auth>, on: bool) -> Router<S> {
     if !on {
         return Router::new()
             .route("/api/v1/docs", get(off))
+            .route("/api/v1/docs/", get(off))
             .route("/api/v1/docs/{*file}", get(off));
     }
     let scripts = Router::new()
         .route("/api/v1/docs/scalar.js", get(scalar))
         .route("/api/v1/docs/boot.js", get(boot))
+        .route("/api/v1/docs/{*file}", get(StatusCode::NOT_FOUND))
         .route_layer(from_fn_with_state(Arc::clone(auth), auth::require));
     Router::new()
         .route("/api/v1/docs", get(page))
         .route_layer(from_fn_with_state(Arc::clone(auth), auth::require_page))
+        .route(
+            "/api/v1/docs/",
+            get(|| async { Redirect::permanent("/api/v1/docs") }),
+        )
         .merge(scripts)
 }
 
@@ -69,7 +76,8 @@ async fn boot() -> impl IntoResponse {
     )
 }
 
-/// The page asks for `scalar.js?v=<version>`, so a new version is a new URL.
+/// The page asks for `scalar.js?v=<version>`, so a new version is a new URL. `private`
+/// because the file sits behind the sign-in: a shared cache must not hand it out.
 // ponytail: always gzipped, since every browser accepts gzip. Inflate with `flate2` when
 // `Accept-Encoding` lacks it, if a client without gzip ever matters.
 async fn scalar() -> impl IntoResponse {
@@ -77,7 +85,10 @@ async fn scalar() -> impl IntoResponse {
         [
             (header::CONTENT_TYPE, JAVASCRIPT),
             (header::CONTENT_ENCODING, "gzip"),
-            (header::CACHE_CONTROL, "public, max-age=31536000, immutable"),
+            (
+                header::CACHE_CONTROL,
+                "private, max-age=31536000, immutable",
+            ),
             (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
         ],
         SCALAR,
