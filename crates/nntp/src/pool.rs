@@ -852,9 +852,14 @@ impl Pool {
                 Some(Err(Error::Timeout)) if stream => {
                     return Err(Failure::Request(Error::Timeout));
                 }
-                // A 400 ends the session (RFC 3977 §3.2.1); the server closes after it.
+                // A 400 ends the session (RFC 3977 §3.2.1); the server closes after it. A
+                // wrong article retires a connection out of step; another one answers.
                 Some(Err(
-                    Error::Closed | Error::Io(_) | Error::Timeout | Error::Status { code: 400, .. },
+                    Error::Closed
+                    | Error::Io(_)
+                    | Error::Timeout
+                    | Error::WrongArticle
+                    | Error::Status { code: 400, .. },
                 )) if failed < MAX_RETRIES => {
                     failed += 1;
                 }
@@ -1695,6 +1700,199 @@ mod tests {
         assert_eq!(pool.retry().await, Ok(()));
         assert!(pool.paused().is_none());
         pool.abort();
+    }
+
+    /// A STAT pool on `listener`'s port: one connection, four requests deep.
+    fn stat_pool(listener: &tokio::net::TcpListener) -> Arc<Pool> {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            listener.local_addr().unwrap().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        Arc::new(Pool::new(endpoint, config, Downloads::new(8)).unwrap())
+    }
+
+    /// A tag whose steps land in `trace` under `segment` and whose permit is counted.
+    fn traced(trace: &Arc<infinidysk_core::trace::Trace>, segment: u32) -> Tag {
+        Tag {
+            workload: Workload::Health,
+            probe: Some(Probe {
+                trace: Some(Arc::clone(trace)),
+                wait: None,
+                watch: None,
+                segment,
+                hedge: false,
+                size: 0,
+                held: Some(Arc::new(AtomicUsize::new(0))),
+            }),
+            ..Tag::UNTRACKED
+        }
+    }
+
+    /// Each attempt of `segment`: its permit grant and how it ended, exactly once each.
+    fn attempts(trace: &infinidysk_core::trace::Trace, segment: u32) -> (usize, Vec<Outcome>) {
+        let (records, dropped) = trace.records();
+        assert_eq!(dropped, 0);
+        let (mut permitted, mut done) = (0, Vec::new());
+        for record in records {
+            match record.event {
+                infinidysk_core::trace::Event::Segment {
+                    segment: s,
+                    step: Step::Permitted { .. },
+                    ..
+                } if s == segment => permitted += 1,
+                infinidysk_core::trace::Event::Segment {
+                    segment: s,
+                    step: Step::Done { outcome, .. },
+                    ..
+                } if s == segment => done.push(outcome),
+                _ => {}
+            }
+        }
+        (permitted, done)
+    }
+
+    /// Every permit is back and no request still counts one as held.
+    async fn released(pool: &Pool, tags: &[&Tag]) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while pool.free_permits() != pool.total_permits() || pool.busy() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("every permit is released");
+        for tag in tags {
+            let held = tag.probe.as_ref().and_then(|p| p.held.as_ref()).unwrap();
+            assert_eq!(held.load(Ordering::Relaxed), 0);
+        }
+    }
+
+    /// Greets, then answers each STAT with `223 0 <answer(id)>` until the socket closes.
+    async fn answer_stats(
+        stream: tokio::net::TcpStream,
+        answer: impl Fn(&str) -> String,
+    ) -> Vec<String> {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let (read, mut write) = stream.into_split();
+        write.write_all(b"200 ready\r\n").await.unwrap();
+        let mut lines = tokio::io::BufReader::new(read).lines();
+        let mut seen = Vec::new();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let id = line
+                .strip_prefix("STAT <")
+                .and_then(|l| l.strip_suffix('>'));
+            let id = id.expect("only STAT is sent").to_owned();
+            let reply = format!("223 0 <{}>\r\n", answer(&id));
+            if write.write_all(reply.as_bytes()).await.is_err() {
+                break;
+            }
+            seen.push(id);
+        }
+        seen
+    }
+
+    #[tokio::test]
+    async fn a_swapped_reply_retires_the_socket_and_each_request_completes_once() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = stat_pool(&listener);
+        let server = {
+            let pool = Arc::clone(&pool);
+            tokio::spawn(async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = tokio::io::BufReader::new(read).lines();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), "STAT <h@test>");
+                // `h` holds the connection until `x` and `y` are queued behind it, so the
+                // worker sends both before it reads a reply to either.
+                while pool.busy() < 3 {
+                    tokio::task::yield_now().await;
+                }
+                write.write_all(b"223 0 <h@test>\r\n").await.unwrap();
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), "STAT <x@test>");
+                assert_eq!(lines.next_line().await.unwrap().unwrap(), "STAT <y@test>");
+                // `y`'s reply first: `x` must not take it as its own.
+                write.write_all(b"223 0 <y@test>\r\n").await.unwrap();
+                // The client drops this socket rather than read on.
+                assert!(lines.next_line().await.unwrap().is_none());
+                let (fresh, _) = listener.accept().await.unwrap();
+                let mut seen = answer_stats(fresh, str::to_owned).await;
+                seen.sort();
+                assert_eq!(seen, ["x@test", "y@test"]);
+                assert!(
+                    tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                        .await
+                        .is_err()
+                );
+            })
+        };
+        pool.prewarm(1).await;
+
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+        let (h, x, y) = (traced(&trace, 0), traced(&trace, 1), traced(&trace, 2));
+        let (rh, rx, ry) = tokio::join!(
+            pool.fetch(Command::Stat, "h@test", &h),
+            pool.fetch(Command::Stat, "x@test", &x),
+            pool.fetch(Command::Stat, "y@test", &y),
+        );
+        assert!(matches!((rh, rx, ry), (Ok(None), Ok(None), Ok(None))));
+        released(&pool, &[&h, &x, &y]).await;
+        pool.abort();
+        server.await.unwrap();
+
+        assert_eq!(attempts(&trace, 0), (1, vec![Outcome::Retrieved]));
+        // `x` got the wrong article; `y`, queued behind it, was lost with the socket.
+        let wrong = Outcome::NotRetrieved(Reason::Protocol);
+        assert_eq!(attempts(&trace, 1), (2, vec![wrong, Outcome::Retrieved]));
+        let lost = Outcome::NotRetrieved(Reason::Network);
+        assert_eq!(attempts(&trace, 2), (2, vec![lost, Outcome::Retrieved]));
+    }
+
+    #[tokio::test]
+    async fn a_provider_that_keeps_answering_another_article_stops_at_the_retry_limit() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = stat_pool(&listener);
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let server = {
+            let accepts = Arc::clone(&accepts);
+            tokio::spawn(async move {
+                while let Ok((stream, _)) = listener.accept().await {
+                    accepts.fetch_add(1, Ordering::SeqCst);
+                    tokio::spawn(answer_stats(stream, |_| "other@test".to_owned()));
+                }
+            })
+        };
+
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
+        let tag = traced(&trace, 0);
+        // Bounded, so retries that never stop fail the test instead of hanging it.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.fetch(Command::Stat, "x@test", &tag),
+        )
+        .await
+        .expect("retries stop at the limit");
+        assert!(matches!(result, Err(Failure::Request(Error::WrongArticle))));
+        released(&pool, &[&tag]).await;
+        pool.abort();
+        server.abort();
+
+        assert_eq!(accepts.load(Ordering::SeqCst), MAX_RETRIES + 1);
+        let wrong = Outcome::NotRetrieved(Reason::Protocol);
+        assert_eq!(
+            attempts(&trace, 0),
+            (MAX_RETRIES + 1, vec![wrong; MAX_RETRIES + 1])
+        );
     }
 
     #[test]

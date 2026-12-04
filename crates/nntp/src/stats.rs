@@ -208,7 +208,7 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
         | Error::Proxy(_)
         | Error::Tunnel(_)
         | Error::ConnectionLimit { .. } => Reason::Network,
-        Error::Protocol | Error::Status { .. } => Reason::Protocol,
+        Error::Protocol | Error::WrongArticle | Error::Status { .. } => Reason::Protocol,
         // ponytail: a misplaced copy counts as corrupt; give it its own reason if the
         // provider page needs to tell them apart.
         Error::Yenc(_) | Error::CrcMismatch { .. } | Error::TooLarge | Error::Placement(_) => {

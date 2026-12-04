@@ -810,8 +810,9 @@ impl Client {
                     ..base.clone()
                 };
                 let result = entry.provider.pool.fetch(command, message_id, &tag).await;
-                if let Err(Failure::Request(error @ (Error::Status { .. } | Error::Protocol))) =
-                    &result
+                if let Err(Failure::Request(
+                    error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
+                )) = &result
                 {
                     let code = match error {
                         Error::Status { code, .. } => Some(*code),

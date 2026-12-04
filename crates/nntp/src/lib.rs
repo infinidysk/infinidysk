@@ -62,6 +62,10 @@ pub enum Error {
     Closed,
     #[error("malformed server response")]
     Protocol,
+    /// A 222 or 223 named another article than the one requested: the connection is
+    /// out of step with its requests. Carries no ids, since they can name a release.
+    #[error("server answered with a different article than requested")]
+    WrongArticle,
     #[error("article not found")]
     NotFound,
     /// Some provider was skipped or unreachable, so a miss is not conclusive.
