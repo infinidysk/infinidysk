@@ -75,6 +75,7 @@ pub fn start_limit() -> Option<Duration> {
 /// The test asked for a failed start.
 pub async fn start() -> anyhow::Result<()> {
     if names_running(HANG_START) {
+        tracing::info!("a test holds this start");
         std::future::pending::<()>().await;
     }
     anyhow::ensure!(!names_running(FAIL_START), "a test made this start fail");

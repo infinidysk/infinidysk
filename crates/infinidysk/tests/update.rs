@@ -4,6 +4,8 @@
 //!
 //! One binary plays both versions. With the test hook set it takes its version from the
 //! `version.txt` beside it, which the update moves together with the binary.
+// The tests use the update's test hooks, which exist in debug builds only.
+#![cfg(debug_assertions)]
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
 use std::collections::HashMap;
@@ -475,6 +477,40 @@ async fn a_new_version_that_hangs_is_replaced_after_the_limit() {
     assert_eq!(site.get("/api/v1/status").await["version"], from());
     assert_eq!(site.installed(), from());
     assert!(site.alive());
+}
+
+#[tokio::test]
+async fn a_stop_signal_to_a_new_version_that_hangs_brings_no_old_version_back() {
+    let mut site = Site::new(true).await;
+    site.start(&[
+        ("INFINIDYSK_TEST_HANG_START", to()),
+        ("INFINIDYSK_TEST_START_LIMIT_MS", "1500".to_owned()),
+    ])
+    .await;
+    site.download().await;
+    site.install().await;
+    site.until("the new version hangs", async || {
+        site.log().contains("a test holds this start").then_some(())
+    })
+    .await;
+    // The same process: the update starts the new version in place.
+    let pid = site.child.as_ref().unwrap().id().unwrap();
+    let killed = std::process::Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(killed.success());
+
+    // Past the limit, the start timer has not started the old version.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_eq!(site.installed(), to(), "{}", site.log());
+    let marker = site.marker();
+    assert_eq!(
+        (&marker["state"], &marker["starts"]),
+        (&json!("pending"), &json!(0)),
+        "{marker}"
+    );
+    assert!(!site.log().contains("going back to"), "{}", site.log());
 }
 
 #[tokio::test]

@@ -179,6 +179,9 @@ async fn main() -> anyhow::Result<()> {
     let stop = cancel.clone();
     let signalled = Arc::new(AtomicBool::new(false));
     let signal_seen = Arc::clone(&signalled);
+    let stopped = candidate
+        .as_ref()
+        .map(|guard| Arc::clone(guard.candidate()));
     tokio::spawn(async move {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => {}
@@ -186,6 +189,11 @@ async fn main() -> anyhow::Result<()> {
         }
         tracing::info!("shutting down");
         signal_seen.store(true, Ordering::Relaxed);
+        // A stop before the new version is ready is no failed start, even when startup
+        // does not end in time: the start timer must not bring the old version back.
+        if let Some(candidate) = stopped {
+            candidate.excuse();
+        }
         stop.cancel();
     });
     let ready = {
