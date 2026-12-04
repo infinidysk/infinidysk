@@ -112,7 +112,7 @@ Next steps in the docs:
 
 **Not in 2.x yet**
 
-Addon routes are not in 2.x yet. Search, indexers, Prowlarr, Watchtower, Preflight and Warden are not planned. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
+Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
 
