@@ -737,7 +737,7 @@ unsafe fn drive(
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and `lut` is the compaction table.
-#[inline]
+#[inline(never)] // A function of its own: see `plain_run_dense`.
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
     let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
@@ -858,6 +858,25 @@ fn cluster_switch() {
     unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
 }
 
+/// `value`, with its origin hidden from the compiler.
+///
+/// A bit mask that goes from one turn of a loop to the next must pass through this.
+/// Otherwise the compiler carries the compare result as a vector of single bits and
+/// rebuilds the mask bit by bit: `plain_run_dense` then ran at 1250 MB/s instead of 7000 on
+/// a Skylake Xeon.
+#[expect(
+    clippy::inline_always,
+    reason = "it exists only to shape the caller's code"
+)]
+#[inline(always)]
+fn opaque(mut value: u64) -> u64 {
+    // SAFETY: the template holds no instruction.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) value, options(pure, nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 /// The dense loop of the AVX2 kernel, for article data, where almost every block has a
 /// `=`, CR or LF. It has no test for blocks without them and keeps no line state between
 /// blocks. It looks at the byte after each CR and LF for a `.`, and after each `=` for a
@@ -866,10 +885,30 @@ fn cluster_switch() {
 /// is short of that transfer, and with a mask each for `=`, CR and LF, and `.`, the loop
 /// was 15% slower there. Returns whether it stopped at a block that is not plain.
 ///
+/// The loop runs one block ahead: each turn loads and tests the next block, and only then
+/// stores the current one. The address of a store depends on how many bytes the blocks
+/// before it kept. If the loads of a block followed the stores of the block before, the
+/// CPU would have to guess that they do not read what those stores write. Linux can forbid
+/// that guess (Speculative Store Bypass Disable; kernels before 5.16 do so for every
+/// process with a seccomp filter, which a Docker container has by default): every load
+/// then waits for the address of every earlier store, and the blocks no longer overlap.
+/// On a Skylake Xeon that took the loop without the look-ahead from 6800 to 5200 MB/s,
+/// the speed of rapidyenc there. With the look-ahead it ran at 7900 MB/s without the
+/// mitigation and at 7100 with it. With the mitigation, the look-ahead was 51% faster on
+/// an N100 (Gracemont), about 55% on Golden Cove and Raptor Cove, 74% on Skymont and 82%
+/// on Lion Cove. Without it: 10% faster on the N100, 6 to 7% on Zen 3 and Zen 4, 2 to 5%
+/// on the other Intel cores, level on Emerald Rapids, and 6% slower on a Zen 5, which
+/// runs the VBMI2 kernel unless a virtual machine hides AVX-512.
+///
+/// The loop is a function of its own, and so is `plain_run_sparse`. Inside one function
+/// the compiler shares the registers between the two loops, and a change in one loop
+/// changed the code of the other: the row without escapes ran 3 to 8% faster on the
+/// Skylake Xeon and 7% faster on Zen 3 with the loops apart.
+///
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and `lut` is the compaction table.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
     // The constants come from memory the compiler cannot see through. Otherwise it
@@ -904,33 +943,52 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
         let remove = u64::from(_mm256_movemask_epi8(special).cast_unsigned());
         (rare, remove, out)
     };
-    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
-    // The output is never longer than the input, so every store ends inside the first
-    // `pos + 64` bytes of the output.
+    // What marks the block at `at` as not plain, its bytes to remove, and its decoded
+    // halves. One 32-byte half at a time, so that few values are live at once.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, remove_a, out_a) = half(at);
+        cluster_switch();
+        let (rare_b, remove_b, out_b) = half(at.add(32));
+        (
+            _mm256_or_si256(rare_a, rare_b),
+            opaque(remove_a | remove_b << 32),
+            out_a,
+            out_b,
+        )
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
     unsafe {
         let first = src.add(cur.pos);
         if dense_must_wait(cur, first) {
             return true;
         }
         let end = src.add(stop);
+        if first > end {
+            return false;
+        }
         let mut block = first;
         let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut remove, mut out_a, mut out_b) = look(block);
         let rare = loop {
-            if block > end {
-                break false;
-            }
-            // One 32-byte half at a time, so that few values are live at once.
-            let (rare_a, remove_a, out_a) = half(block);
-            cluster_switch();
-            let (rare_b, remove_b, out_b) = half(block.add(32));
-            let rare = _mm256_or_si256(rare_a, rare_b);
             if _mm256_testz_si256(rare, rare) == 0 {
                 break true;
             }
-            let remove = remove_a | remove_b << 32;
+            let next = block.add(BLOCK);
+            if next > end {
+                out = compact_avx2(out, lut, remove, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
             cluster_switch();
             out = compact_avx2(out, lut, remove, out_a, out_b);
-            block = block.add(BLOCK);
+            block = next;
+            (rare, remove, out_a, out_b) = ahead;
         };
         if block != first {
             dense_leave(cur, src, block, out);
