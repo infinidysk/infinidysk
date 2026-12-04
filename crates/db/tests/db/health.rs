@@ -480,3 +480,81 @@ pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
     // The unguarded request keeps its answer.
     assert!(!db.request_repair(gone, 10).await.expect("write"));
 }
+
+/// The Health page actions record what the user asked for; a file that needs action again
+/// shows it, and a file that works again forgets it.
+pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
+    use infinidysk_db::{UserAction, UserRequest};
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let mut items = Vec::new();
+    let mut blobs = Vec::new();
+    let mut files = Vec::new();
+    for name in ["recheck", "replace"] {
+        let dir = Item::child(&content, &format!("requested-{name}"), ItemKind::Directory)
+            .expect("valid");
+        let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        blobs.push((blob, b"meta".as_slice()));
+        items.push(dir);
+        items.push(file.clone());
+        files.push(file);
+    }
+    db.insert(&items, &blobs).await.expect("insert");
+    let [recheck, replace] = [&files[0], &files[1]];
+    // A health step writes with the request counter it read.
+    let set = |id: ItemId, state: HealthState| async move {
+        let (_, current) = db.health(id).await.expect("query").expect("file");
+        let status = HealthStatus { state, ..current };
+        assert!(
+            db.set_health(id, &status, Recheck::None)
+                .await
+                .expect("state")
+        );
+    };
+    let requested = |id: ItemId| async move {
+        let (files, _) = db.action_needed(1_000, 0).await.expect("list");
+        files
+            .into_iter()
+            .find(|file| file.item.id == id)
+            .expect("listed")
+            .requested
+    };
+    set(recheck.id, HealthState::ActionNeeded).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    let before = db.awaiting_user_action().await.expect("count");
+    assert_eq!(requested(recheck.id).await, None, "nothing was asked yet");
+
+    db.restart_action_needed(recheck.id).await.expect("write");
+    db.request_repair_in_state(replace.id, 10, HealthState::ActionNeeded)
+        .await
+        .expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before + 2);
+
+    // Repair gives up again: the request stays on record.
+    set(recheck.id, HealthState::ActionNeeded).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    let asked = requested(recheck.id).await.expect("kept");
+    assert_eq!(asked.action, UserAction::Recheck);
+    assert_eq!(
+        requested(replace.id).await,
+        Some(UserRequest {
+            action: UserAction::Replacement,
+            at: 10
+        })
+    );
+
+    // A file that works again forgets it.
+    set(replace.id, HealthState::Healthy).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(replace.id).await, None);
+    // An unguarded request (Explorer) records nothing.
+    db.request_repair(replace.id, 20).await.expect("write");
+    set(replace.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(replace.id).await, None);
+}

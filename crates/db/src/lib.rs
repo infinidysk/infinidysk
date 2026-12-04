@@ -49,7 +49,7 @@ pub use handoffs::Handoff;
 pub use health::{
     ActionNeeded, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded, HealthCheck,
     HealthFilter, HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease, Repair,
-    Structural,
+    Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::Conversion;
