@@ -6,7 +6,10 @@ const dark = theme === "dark" || (theme !== "light" && matchMedia("(prefers-colo
 const offline = { agent: { disabled: true } };
 
 Scalar.createApiReference("#app", {
-  sources: [{ title: "Admin REST API", slug: "admin", url: "/api/v1/openapi.json", default: true, ...offline }],
+  sources: [
+    { title: "Admin REST API", slug: "admin", url: "/api/v1/openapi.json", default: true, ...offline },
+    { title: "SABnzbd API", slug: "sab", url: "/api/v1/docs/sab.json", ...offline },
+  ],
   ...offline,
   telemetry: false,
   withDefaultFonts: false,

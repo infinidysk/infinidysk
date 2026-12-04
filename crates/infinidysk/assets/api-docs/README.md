@@ -9,6 +9,10 @@ these files. It is on only with `INFINIDYSK_API_DOCS=true`.
 - `index.html`: the page. It loads `scalar.js`, then `boot.js`.
 - `boot.js`: our Scalar options. Every feature that calls Scalar's servers stays off, and the
   page's content security policy blocks requests to other hosts.
+- `sab.json`: the SABnzbd API at `/api`, written by hand because its handlers build JSON
+  without types. Each mode is its own path key, such as `/api?mode=queue&name=delete`; OpenAPI
+  allows no query in a path, but Scalar merges it into the request. A test checks that it
+  documents every mode in `sab::MODES`. Change it with `src/sab.rs`.
 
 | Upstream | Value |
 |---|---|
