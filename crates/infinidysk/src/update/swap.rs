@@ -99,6 +99,10 @@ pub struct Marker {
     /// Starts of the new version that did not get ready.
     #[serde(default)]
     pub starts: u32,
+    /// Whether the new version started at least once. An excused start no longer counts in
+    /// `starts`, but it may have changed the database all the same.
+    #[serde(default)]
+    pub started: bool,
     /// The word of a [`Failure`]. Text, because another version may write a word this one
     /// does not know.
     #[serde(default)]
@@ -161,14 +165,13 @@ impl Marker {
     /// update. The marker names binaries to start and folders to remove, so it counts
     /// only for the install it was written for.
     fn is_for(&self, exe: &Path) -> bool {
-        let same = |other: &Path| {
-            exe == other
-                || matches!(
-                    (fs::canonicalize(exe), fs::canonicalize(other)),
-                    (Ok(a), Ok(b)) if a == b
-                )
-        };
-        same(&self.exe) || same(&self.backup_dir.join(BINARY))
+        same_file(exe, &self.exe) || self.is_kept(exe)
+    }
+
+    /// Whether `exe` is the kept old binary in `backup_dir`. Only the new version starts
+    /// it, on its way back.
+    fn is_kept(&self, exe: &Path) -> bool {
+        same_file(exe, &self.backup_dir.join(BINARY))
     }
 
     fn install(&self) -> &Path {
@@ -227,6 +230,15 @@ impl Marker {
             self.install().display()
         )
     }
+}
+
+/// Whether `a` and `b` name the same file.
+fn same_file(a: &Path, b: &Path) -> bool {
+    a == b
+        || matches!(
+            (fs::canonicalize(a), fs::canonicalize(b)),
+            (Ok(a), Ok(b)) if a == b
+        )
 }
 
 /// Every change to the disk goes through here, one step at a time, so a test can cut the
@@ -357,6 +369,7 @@ pub fn plan(
         rollback,
         state: State::Staged,
         starts: 0,
+        started: false,
         reason: None,
         detail: None,
         at_ms: 0,
@@ -421,6 +434,7 @@ fn swap_with(
     // always come back from `backup_dir`.
     marker.state = State::Pending;
     marker.starts = 0;
+    marker.started = false;
     if let Err(error) = marker.save(config, steps) {
         let detail = format!("cannot write update.json: {error}");
         marker.fail(config, Failure::SwapFailed, &detail, steps);
@@ -556,9 +570,15 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
             marker.fail(config, Failure::Interrupted, detail, steps);
             Start::Serve(Some(marker))
         }
+        // The new version gave up and started the kept binary, but could not write
+        // `rolling_back` first.
+        State::Pending if old && marker.is_kept(exe) => {
+            let detail = "it did not get ready";
+            put_back(&mut marker, config, Failure::StartFailed, detail, steps)
+        }
         // The swap ended before the new binary was in place, or the process ended
         // before it started the new binary.
-        State::Pending if old && marker.starts == 0 => {
+        State::Pending if old && !marker.started => {
             let detail = "the new version was never started";
             put_back(&mut marker, config, Failure::Interrupted, detail, steps)
         }
@@ -570,6 +590,7 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
         }
         State::Pending if new => {
             marker.starts += 1;
+            marker.started = true;
             if marker.rollback == Rollback::Files && marker.starts > MAX_STARTS {
                 marker.state = State::RollingBack;
                 let detail = format!("it stopped {MAX_STARTS} times before it was ready");
