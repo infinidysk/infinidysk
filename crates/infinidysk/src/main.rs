@@ -138,6 +138,9 @@ async fn main() -> anyhow::Result<()> {
             exit_on_bad_input(&error);
         }
         Err(error) => {
+            // No logs are kept yet. Without this, the warning of a new version that
+            // cannot go back, with the steps to take by hand, would reach no one.
+            tracing_subscriber::fmt().init();
             failed_start(candidate.as_ref(), &error);
             return Err(error);
         }
