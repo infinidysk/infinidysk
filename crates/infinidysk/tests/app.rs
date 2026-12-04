@@ -102,6 +102,48 @@ async fn start_with(
 }
 
 #[tokio::test]
+async fn a_refused_postgres_login_stops_startup_without_the_password() {
+    // Short, and in none of the fixed texts.
+    const SHORT: &str = "qz7";
+    let postgres = infinidysk_testkit::FakePostgres::start(infinidysk_testkit::Login::Reject {
+        code: "28P01".to_owned(),
+        message: format!("password {SHORT} is wrong"),
+    })
+    .await
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}", ItemId::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let boot = Boot {
+        listen: listener.local_addr().unwrap(),
+        // Pinned against `PGSSLMODE` and `PGHOSTADDR`.
+        database_url: format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            postgres.addr()
+        ),
+        database_source: infinidysk::database::Source::Env,
+        uid: 0,
+        gid: 0,
+        trace_minutes: 0,
+        metrics_path: path.join("metrics.sqlite"),
+        log_dir: path.join("logs"),
+        home: path.clone(),
+        config_dir: path.join("csharp"),
+        ffprobe: "ffprobe".to_owned(),
+    };
+    let result = serve(listener, &boot, Vec::new(), CancellationToken::new()).await;
+    let _ = std::fs::remove_dir_all(&path);
+    let error = result.expect_err("the login is refused");
+    // `main` prints the Debug form.
+    let shown = format!("{error:#} | {error:?}");
+    assert!(shown.contains("opening the database"), "{shown}");
+    assert!(
+        shown.contains("rejected the user name or password"),
+        "{shown}"
+    );
+    assert!(!shown.contains(SHORT), "{shown}");
+}
+
+#[tokio::test]
 async fn a_failed_csharp_import_serves_only_the_ui_and_why() {
     let (addr, cancel, server, _) = start_from(Some(b"not a database")).await;
     let request = |method: &str, path: &str| {

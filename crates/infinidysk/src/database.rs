@@ -19,6 +19,7 @@ use axum::routing::get;
 use axum::{Json, Router};
 use infinidysk_db::Db;
 use infinidysk_db::transfer::{self, PgConnection};
+use percent_encoding::{NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -329,37 +330,131 @@ fn display(url: &str) -> String {
     transfer::describe(url).unwrap_or_else(|_| "PostgreSQL".to_owned())
 }
 
-/// Replaces `url` and its password in `text`; sqlx messages can contain the URL.
+/// Masks `url` and every form of its password in `text`.
+///
+/// This is the second layer. The db crate already gives a failed PostgreSQL connection a
+/// fixed text without the driver's output, and that layer also covers passwords this one
+/// cannot see (`PGPASSWORD`, `.pgpass`). A password of 8 or more bytes is masked wherever
+/// it appears. A shorter one is masked where it is not part of a longer word, so `abc`
+/// leaves `abcdef` readable. A short password that is also a common word masks that word
+/// too: a harder message is better than a missed password.
 fn redact(text: &str, url: &str) -> String {
-    let mut out = text.replace(url, MASK);
-    if let Some(password) = password(url) {
-        let decoded = percent_encoding::percent_decode_str(password).decode_utf8_lossy();
-        for p in [password, decoded.as_ref()] {
-            if !p.is_empty() {
-                out = out
-                    .replace(&format!(":{p}@"), &format!(":{MASK}@"))
-                    .replace(&format!("={p}"), &format!("={MASK}"));
-                // ponytail: a bare short password is left alone, replacing it would
-                // garble the message; sqlx quotes it only inside the URL.
-                if p.len() >= 8 {
-                    out = out.replace(p, MASK);
-                }
+    let mut needles = secrets(url);
+    needles.push(url.to_owned());
+    needles.retain(|needle| !needle.is_empty());
+    needles.sort_unstable();
+    needles.dedup();
+    // Every match is found in the original text and masked as a union, so overlapping
+    // matches are all covered and a `*` password cannot hit the mask.
+    let mut masked = vec![false; text.len()];
+    for needle in &needles {
+        let anywhere = needle == url || needle.len() >= 8;
+        let mut from = 0;
+        while let Some(found) = text[from..].find(needle.as_str()) {
+            let at = from + found;
+            if anywhere || standalone(text, at, needle) {
+                masked[at..at + needle.len()].fill(true);
             }
+            from = at + text[at..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut in_mask = false;
+    for (at, c) in text.char_indices() {
+        if masked[at] {
+            if !in_mask {
+                out.push_str(MASK);
+            }
+            in_mask = true;
+        } else {
+            out.push(c);
+            in_mask = false;
         }
     }
     out
 }
 
-fn password(url: &str) -> Option<&str> {
-    let rest = url.split_once("://")?.1;
-    let authority = rest.split(['/', '?']).next()?;
-    let (userinfo, _) = authority.rsplit_once('@')?;
-    userinfo.split_once(':').map(|(_, p)| p)
+/// `needle` at byte `at` of `text` is not part of a longer word: on each side, the
+/// needle's edge or its neighbor is not a word character.
+fn standalone(text: &str, at: usize, needle: &str) -> bool {
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let free = |edge: Option<char>, neighbor: Option<char>| {
+        !(edge.is_some_and(is_word) && neighbor.is_some_and(is_word))
+    };
+    free(needle.chars().next(), text[..at].chars().next_back())
+        && free(
+            needle.chars().next_back(),
+            text[at + needle.len()..].chars().next(),
+        )
 }
 
-/// The whole error chain, redacted.
-fn reason(error: &anyhow::Error, url: &str) -> String {
-    redact(&format!("{error:#}"), url)
+/// Every form a password in `url` can take in text: as written, as the driver's URL
+/// parser reads it, decoded, and encoded the way the driver writes it into a URL.
+fn secrets(url: &str) -> Vec<String> {
+    // The parser drops leading and trailing control characters and spaces, and every tab
+    // and newline.
+    let parsed: String = url
+        .trim_matches(|c: char| c <= ' ')
+        .chars()
+        .filter(|c| !matches!(c, '\t' | '\n' | '\r'))
+        .collect();
+    let mut written: Vec<String> = Vec::new();
+    let mut decoded: Vec<String> = Vec::new();
+    for url in [url, parsed.as_str()] {
+        if let Some(password) = userinfo_password(url) {
+            written.push(password.to_owned());
+            decoded.push(
+                percent_decode_str(password)
+                    .decode_utf8_lossy()
+                    .into_owned(),
+            );
+        }
+        for password in query_passwords(url) {
+            written.push(password.to_owned());
+            // Query values decode `+` as a space; userinfo keeps it literal.
+            let spaced = password.replace('+', " ");
+            decoded.push(percent_decode_str(&spaced).decode_utf8_lossy().into_owned());
+        }
+    }
+    let encoded: Vec<String> = decoded
+        .iter()
+        .map(|password| utf8_percent_encode(password, NON_ALPHANUMERIC).to_string())
+        .collect();
+    written.into_iter().chain(decoded).chain(encoded).collect()
+}
+
+/// The password in `scheme://user:password@host`, as written.
+fn userinfo_password(url: &str) -> Option<&str> {
+    let rest = url.split_once("://")?.1;
+    let authority = rest.split(['/', '?', '#']).next()?;
+    let (userinfo, _) = authority.rsplit_once('@')?;
+    userinfo.split_once(':').map(|(_, password)| password)
+}
+
+/// Every `password=` query value, as written. Names decode as `check_postgres_url`
+/// reads them.
+fn query_passwords(url: &str) -> impl Iterator<Item = &str> {
+    let query = url
+        .split('#')
+        .next()
+        .and_then(|url| url.split_once('?'))
+        .map_or("", |(_, query)| query);
+    query.split('&').filter_map(|pair| {
+        let (name, value) = pair.split_once('=')?;
+        let name = name.replace('+', " ");
+        (percent_decode_str(&name).decode_utf8_lossy() == "password").then_some(value)
+    })
+}
+
+/// The whole error chain, redacted when `url` is PostgreSQL. A SQLite URL holds no
+/// password, and its path helps explain the error.
+pub(crate) fn reason(error: &anyhow::Error, url: &str) -> String {
+    let text = format!("{error:#}");
+    if is_postgres_url(url) {
+        redact(&text, url)
+    } else {
+        text
+    }
 }
 
 fn needs_full_copy(error: &anyhow::Error) -> bool {
@@ -1358,7 +1453,228 @@ pub async fn get_cutover_none() -> impl IntoResponse {
 mod tests {
     use std::path::PathBuf;
 
+    use infinidysk_testkit::{FakePostgres, Login};
+
     use super::*;
+
+    /// Short, and in none of the fixed texts.
+    const SHORT: &str = "qz7";
+
+    #[test]
+    fn redact_masks_a_long_password_everywhere() {
+        let url = "postgres://user:longsecret12@host/db";
+        assert_eq!(
+            redact("x longsecret12 and xlongsecret12y", url),
+            format!("x {MASK} and x{MASK}y")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_short_password_only_as_a_token() {
+        let url = "postgres://user:abc@host/db";
+        assert_eq!(
+            redact(r#"u:abc@h password=abc "abc" for abc, abcdef xabc"#, url),
+            format!(r#"u:{MASK}@h password={MASK} "{MASK}" for {MASK}, abcdef xabc"#)
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_one_character_password() {
+        let url = "postgres://user:a@host/db";
+        assert_eq!(
+            redact("user a failed on database", url),
+            format!("user {MASK} failed on database")
+        );
+    }
+
+    #[test]
+    fn redact_masks_url_encoded_forms() {
+        let url = "postgres://user:p%40ss@host/db";
+        assert_eq!(redact("p%40ss or p@ss", url), format!("{MASK} or {MASK}"));
+        // In userinfo `+` is a literal plus; the driver writes it as `%2B`.
+        let url = "postgres://user:a+b@host/db";
+        assert_eq!(
+            redact("a+b, a%2Bb, a b", url),
+            format!("{MASK}, {MASK}, a b")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_query_string_password() {
+        // In a query value `+` is a space.
+        let url = "postgres://user@host/db?sslmode=require&password=a+b";
+        assert_eq!(
+            redact(&format!("a b, a+b, a%20b, {url}"), url),
+            format!("{MASK}, {MASK}, {MASK}, {MASK}")
+        );
+        let url = "postgres://user@host/db?password=s%2Bc";
+        assert_eq!(redact("s+c and s%2Bc", url), format!("{MASK} and {MASK}"));
+    }
+
+    #[test]
+    fn redact_masks_a_symbol_only_password() {
+        let url = "postgres://user:%21%40%23@host/db";
+        assert_eq!(
+            redact("!@# x!@#y %21%40%23", url),
+            format!("{MASK} x{MASK}y {MASK}")
+        );
+    }
+
+    #[test]
+    fn redact_masks_a_digits_only_password() {
+        let url = "postgres://user:1234@host/db";
+        assert_eq!(
+            redact("port 1234, rows 12345", url),
+            format!("port {MASK}, rows 12345")
+        );
+    }
+
+    #[test]
+    fn redact_does_not_mask_its_own_mask() {
+        let url = "postgres://user:%2A@host/db";
+        assert_eq!(redact("a * b", url), format!("a {MASK} b"));
+    }
+
+    #[test]
+    fn redact_masks_a_long_multibyte_password_everywhere() {
+        // Four characters, eight bytes.
+        let url = "postgres://user:%C3%A9%C3%B1%C3%B8%C3%BC@host/db";
+        assert_eq!(
+            redact("x\u{e9}\u{f1}\u{f8}\u{fc}y", url),
+            format!("x{MASK}y")
+        );
+    }
+
+    #[test]
+    fn redact_masks_overlapping_passwords_whole() {
+        let url = "postgres://user:Prefix-x@host/db?password=xTail987";
+        assert_eq!(
+            redact("got Prefix-xTail987 back", url),
+            format!("got {MASK} back")
+        );
+    }
+
+    #[test]
+    fn redact_reads_the_url_as_the_driver_parses_it() {
+        // The driver trims the trailing space; an explicit `%20` stays in the password.
+        let url = "postgres://user@host/db?password=sample987 ";
+        assert_eq!(
+            redact(r#"got "sample987""#, url),
+            format!(r#"got "{MASK}""#)
+        );
+        let url = "postgres://user@host/db?password=sample%20";
+        assert_eq!(
+            redact("got sample  and sample", url),
+            format!("got {MASK} and sample")
+        );
+    }
+
+    #[test]
+    fn redact_masks_the_whole_url() {
+        let url = "postgres://user:abc@host/db";
+        assert_eq!(
+            redact(&format!("connecting to {url} failed"), url),
+            format!("connecting to {MASK} failed")
+        );
+    }
+
+    #[test]
+    fn reason_keeps_a_sqlite_path() {
+        let url = "sqlite:/data/infinidysk.sqlite";
+        let error = anyhow::anyhow!("cannot open {url}");
+        assert_eq!(reason(&error, url), format!("cannot open {url}"));
+    }
+
+    /// The fake server's URL, pinned against `PGSSLMODE` and `PGHOSTADDR`.
+    fn loopback(server: &FakePostgres) -> String {
+        format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            server.addr()
+        )
+    }
+
+    async fn rejecting() -> FakePostgres {
+        FakePostgres::start(Login::Reject {
+            code: "28P01".to_owned(),
+            message: format!("password {SHORT} is wrong"),
+        })
+        .await
+        .expect("bind loopback")
+    }
+
+    #[tokio::test]
+    async fn database_check_reply_hides_a_short_password() {
+        let server = rejecting().await;
+        let url = loopback(&server);
+        let Json(check) = post_database_check(Json(DatabaseUrl { url }))
+            .await
+            .unwrap_or_else(|_| panic!("a check reply"));
+        let error = check.error.expect("an error");
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn worker_error_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let target = loopback(&server);
+        let (_db, migrator) =
+            setup(&dir.0, in_state(&target, MigrationState::Copying), short()).await;
+        migrator.resume().await;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let error = loop {
+            if let Some(error) = migrator.view().migration.and_then(|m| m.error) {
+                break error;
+            }
+            assert!(Instant::now() < deadline, "no error reported");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        migrator.stop().await;
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn failed_cutover_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let db = sqlite(&dir.0).await;
+        db.start_capture().await.expect("capture");
+        let target = loopback(&server);
+        request(&db, &dir.0, &target, MigrationState::Cutover).await;
+        let booted = cut(db, &boot(&dir.0), &dir.0, short()).await.expect("boot");
+        assert!(!booted.db.is_postgres());
+        let error = booted.error.expect("error");
+        booted.db.close().await;
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
+
+    #[tokio::test]
+    async fn start_reply_hides_a_short_password() {
+        let server = rejecting().await;
+        let dir = Dir::new();
+        let (_db, migrator) = setup(&dir.0, BootFile::default(), short()).await;
+        let url = loopback(&server);
+        let Err(Fail::Bad(error)) = migrator.start(url).await else {
+            panic!("expected a bad request");
+        };
+        assert!(
+            error.contains("rejected the user name or password"),
+            "{error}"
+        );
+        assert!(!error.contains(SHORT), "{error}");
+    }
 
     struct Dir(PathBuf);
 

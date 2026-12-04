@@ -223,22 +223,7 @@ impl LoopbackServer {
 
     /// Implicit TLS with a fresh self-signed certificate for `localhost`.
     pub async fn start_tls(articles: impl IntoIterator<Item = Article>) -> io::Result<Self> {
-        let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
-            .map_err(io::Error::other)?;
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
-        let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
-            .with_safe_default_protocol_versions()
-            .and_then(|b| {
-                b.with_no_client_auth()
-                    .with_single_cert(vec![cert.cert.der().clone()], key)
-            })
-            .map_err(io::Error::other)?;
-        Self::start_with(
-            articles,
-            Some(TlsAcceptor::from(Arc::new(config))),
-            Behavior::default(),
-        )
-        .await
+        Self::start_with(articles, Some(self_signed()?), Behavior::default()).await
     }
 
     async fn start_with(
@@ -572,4 +557,19 @@ async fn serve<S: AsyncRead + AsyncWrite>(
         write.flush().await?;
     }
     write.flush().await
+}
+
+/// A TLS acceptor with a fresh self-signed certificate for `localhost`.
+pub(crate) fn self_signed() -> io::Result<TlsAcceptor> {
+    let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()])
+        .map_err(io::Error::other)?;
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der()));
+    let config = ServerConfig::builder_with_provider(Arc::new(aws_lc_rs::default_provider()))
+        .with_safe_default_protocol_versions()
+        .and_then(|b| {
+            b.with_no_client_auth()
+                .with_single_cert(vec![cert.cert.der().clone()], key)
+        })
+        .map_err(io::Error::other)?;
+    Ok(TlsAcceptor::from(Arc::new(config)))
 }

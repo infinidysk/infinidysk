@@ -816,13 +816,16 @@ async fn open(
     let default_cache_dir = boot.home.join("cache").display().to_string();
     let db = match Db::connect(&boot.database_url).await {
         Ok(db) => db,
-        Err(error) if pending.swapped() => {
-            let reason = format!("{:#}", anyhow::Error::from(error));
-            warn!(%reason, "the restored database did not open; putting the previous one back");
-            crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
-            return Ok(ControlFlow::Break(Exit::Restart));
+        Err(error) => {
+            // Only text leaves here: the URL can hold a password.
+            let reason = crate::database::reason(&error.into(), &boot.database_url);
+            if pending.swapped() {
+                warn!(%reason, "the restored database did not open; putting the previous one back");
+                crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
+                return Ok(ControlFlow::Break(Exit::Restart));
+            }
+            return Err(anyhow::anyhow!(reason).context("opening the database"));
         }
-        Err(error) => return Err(anyhow::Error::from(error).context("opening the database")),
     };
     // Past `finish` a restore no longer rolls back, so its settings must load first.
     // Providers are built after `finish`, so their endpoints are checked here too.

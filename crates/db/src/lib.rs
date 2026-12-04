@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use infinidysk_core::{BlobId, ItemId, ItemKind, name::fold};
-use sqlx::postgres::{PgPool, PgPoolOptions};
+use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{
     SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
 };
@@ -21,6 +21,7 @@ use uuid::Uuid;
 
 mod arr;
 mod backup;
+mod connect;
 mod files;
 mod fold;
 mod handoffs;
@@ -41,6 +42,7 @@ pub mod transfer;
 
 pub use arr::{ArrOwner, OwnedFile};
 pub use backup::{FileCheck, check_file, latest_sqlite_schema};
+pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
 pub use health::{
@@ -113,10 +115,20 @@ async fn sqlite_compact(pool: &SqlitePool) -> Result<(), Error> {
 pub enum Error {
     /// Shows what the driver reported (e.g. `(code: 517) database is locked`,
     /// `pool timed out …`); a fixed text hid the cause from logs and run reports.
+    /// `From<sqlx::Error>` never puts a configuration error here (see [`Error::Settings`]).
+    /// Build this variant directly only for SQLite, whose settings hold no password.
     #[error(transparent)]
-    Sqlx(#[from] sqlx::Error),
+    Sqlx(sqlx::Error),
+    /// The driver refused its settings. Its text stays out: the driver builds it from
+    /// the settings, which hold the password.
+    #[error("the database driver refused its settings")]
+    Settings,
+    /// A PostgreSQL connection failed. Holds no driver text; see [`ConnectFailure`].
+    #[error("{0}")]
+    PostgresConnect(ConnectFailure),
+    /// `From<MigrateError>` never puts a configuration error here.
     #[error("database migration failed")]
-    Migrate(#[from] sqlx::migrate::MigrateError),
+    Migrate(#[source] sqlx::migrate::MigrateError),
     #[error(
         "the database was created by another build: one from an earlier pre-release must be \
          recreated (back it up first), one from a newer version needs that version"
@@ -159,7 +171,38 @@ pub enum Error {
     RepairConflict,
 }
 
+impl From<sqlx::Error> for Error {
+    fn from(error: sqlx::Error) -> Self {
+        match error {
+            // A pool can open a connection at any query, so a login refused by SASLprep
+            // can surface here too.
+            sqlx::Error::Configuration(e) => match ConnectFailure::configuration(&e.to_string()) {
+                ConnectFailure::NotSaslprep => Self::PostgresConnect(ConnectFailure::NotSaslprep),
+                _ => Self::Settings,
+            },
+            error => Self::Sqlx(error),
+        }
+    }
+}
+
+impl From<sqlx::migrate::MigrateError> for Error {
+    fn from(error: sqlx::migrate::MigrateError) -> Self {
+        use sqlx::migrate::MigrateError;
+        match error {
+            // A configuration error keeps its text out, as in `From<sqlx::Error>`.
+            MigrateError::Execute(e @ sqlx::Error::Configuration(_))
+            | MigrateError::ExecuteMigration(e @ sqlx::Error::Configuration(_), _) => e.into(),
+            error => Self::Migrate(error),
+        }
+    }
+}
+
 impl Error {
+    /// A failed PostgreSQL connection attempt, as a fixed text.
+    fn postgres_connect(error: &sqlx::Error) -> Self {
+        Self::PostgresConnect(ConnectFailure::from(error))
+    }
+
     /// The target may differ from SQLite in a way only a full copy repairs.
     #[must_use]
     pub fn needs_full_copy(&self) -> bool {
@@ -620,7 +663,9 @@ impl Db {
     pub async fn connect(url: &str) -> Result<Self, Error> {
         check_postgres_url(url)?;
         let pool = if url.starts_with("sqlite:") {
-            let options = SqliteConnectOptions::from_str(url)?
+            // A SQLite URL holds no password, so its driver text stays.
+            let options = SqliteConnectOptions::from_str(url)
+                .map_err(Error::Sqlx)?
                 .create_if_missing(true)
                 .journal_mode(SqliteJournalMode::Wal)
                 .synchronous(SqliteSynchronous::Normal)
@@ -635,7 +680,17 @@ impl Db {
                     .await?,
             )
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
-            Pool::Postgres(PgPoolOptions::new().connect(url).await?)
+            let options = PgConnectOptions::from_str(url)
+                .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?;
+            // The pool returns connect errors without logging them. With `min_connections`
+            // set, sqlx's maintenance task would log raw connect errors (at debug), which
+            // can hold a character of the password.
+            Pool::Postgres(
+                PgPoolOptions::new()
+                    .connect_with(options)
+                    .await
+                    .map_err(|e| Error::postgres_connect(&e))?,
+            )
         } else {
             return Err(Error::UnsupportedUrl);
         };
