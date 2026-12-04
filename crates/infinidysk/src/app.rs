@@ -695,6 +695,7 @@ pub async fn serve(
         maintenance,
         backups,
         updates,
+        install: crate::update::install::Install::detect().await,
         database: Arc::clone(&database),
         leftovers: Arc::new(crate::upgrade::leftovers::Leftovers::new(
             boot.config_dir.clone(),
