@@ -783,7 +783,9 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
     Ok(json!({ "status": true, "error": null }))
 }
 
-/// Queues failed jobs again from their stored NZB, as new jobs. Fails only when none could.
+/// Queues failed jobs again from their stored NZB, as new jobs. A job that cannot be retried
+/// is reported in `failed`; the call fails when none could be queued, or at once on an
+/// internal error, which leaves jobs queued before it in place.
 async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
     let ids = job_ids(p.values());
     if ids.is_empty() {
