@@ -28,6 +28,40 @@ pub enum Entry {
     Other,
 }
 
+/// A write or link that is in place, but whose folder could not be synced, so it may not
+/// survive a crash. Every other error of [`Root::write`] and [`Root::link`] leaves the
+/// path as it was.
+#[derive(Debug)]
+struct Unsynced(io::Error);
+
+impl std::fmt::Display for Unsynced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "in place, but its folder could not be synced: {}",
+            self.0
+        )
+    }
+}
+
+impl std::error::Error for Unsynced {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// `error`, for a write that is in place but whose folder could not be synced.
+pub fn unsynced(error: impl Into<io::Error>) -> io::Error {
+    io::Error::other(Unsynced(error.into()))
+}
+
+/// Whether a failed [`Root::write`] or [`Root::link`] is in place anyway.
+pub fn landed(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|e| e.downcast_ref::<Unsynced>().is_some())
+}
+
 pub struct Root {
     path: PathBuf,
     fd: OwnedFd,
@@ -81,7 +115,7 @@ impl Root {
             let _ = unlinkat(dir, tmp.as_os_str(), UnlinkatFlags::NoRemoveDir);
         }
         written?;
-        Ok(fsync(dir)?)
+        fsync(dir).map_err(unsynced)
     }
 
     /// Points the symlink `path` at `target` through a temporary link, durably.
@@ -109,7 +143,15 @@ impl Root {
             let _ = unlinkat(dir, tmp.as_os_str(), UnlinkatFlags::NoRemoveDir);
         }
         linked?;
-        Ok(fsync(dir)?)
+        fsync(dir).map_err(unsynced)
+    }
+
+    /// Syncs the folder of `path`, so what is at `path` survives a crash: for a write or
+    /// link found in place whose own sync may have failed.
+    pub fn sync(&self, path: &Path) -> io::Result<()> {
+        let (dirs, _) = self.split(path)?;
+        let chain = self.dirs(&dirs, None)?;
+        fsync(last(&chain)).map_err(unsynced)
     }
 
     /// Removes the file at `path` if there, then the folders this empties, keeping the

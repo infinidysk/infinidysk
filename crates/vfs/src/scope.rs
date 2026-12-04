@@ -44,13 +44,8 @@ impl Scope {
                     .map(|segment| segment.id.clone()),
             );
         };
-        match meta.as_ref() {
-            FileMeta::Nzb(file) => add(&file.segments),
-            FileMeta::Multipart(file) => {
-                for part in &file.parts {
-                    add(&part.segments);
-                }
-            }
+        for segments in meta.segment_lists() {
+            add(segments);
         }
     }
 }
@@ -73,13 +68,9 @@ impl Effects {
         let Some(meta) = scope.meta.upgrade() else {
             return false;
         };
-        match meta.as_ref() {
-            FileMeta::Nzb(file) => file.segments.items.iter().any(|s| self.contains(&s.id)),
-            FileMeta::Multipart(file) => file
-                .parts
-                .iter()
-                .any(|part| part.segments.items.iter().any(|s| self.contains(&s.id))),
-        }
+        meta.segment_lists()
+            .iter()
+            .any(|segments| segments.items.iter().any(|s| self.contains(&s.id)))
     }
 
     pub(crate) fn contains(&self, id: &str) -> bool {
@@ -102,13 +93,8 @@ impl Effects {
                     .map(|segment| segment.id.clone()),
             );
         };
-        match meta.as_ref() {
-            FileMeta::Nzb(file) => remember(&file.segments),
-            FileMeta::Multipart(file) => {
-                for part in &file.parts {
-                    remember(&part.segments);
-                }
-            }
+        for segments in meta.segment_lists() {
+            remember(segments);
         }
     }
 

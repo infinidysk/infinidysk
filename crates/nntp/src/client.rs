@@ -109,8 +109,8 @@ impl Entry {
     /// Request order: lower first.
     fn preference(&self) -> (u32, bool, bool, usize) {
         // A due probe goes first on its level, or a peer serving every request
-        // keeps it from ever being sent.
-        let due = self.breaker.probe_due();
+        // keeps it from ever being sent. So does the probe after a refused login.
+        let due = self.breaker.probe_due() || self.provider.pool.probe_due();
         (
             self.provider.priority,
             self.breaker.is_open() && !due,
@@ -320,6 +320,7 @@ impl Client {
                     open_for: e.breaker.open_for(),
                     connected,
                     connect_error,
+                    paused: pool.paused(),
                     workloads,
                 }
             })
@@ -388,6 +389,7 @@ impl Client {
             .iter()
             .filter(|entry| {
                 !entry.provider.pool.exhausted()
+                    && !entry.provider.pool.blocked()
                     && (!entry.breaker.is_open() || entry.breaker.probe_due())
             })
             .min_by_key(|entry| entry.preference())
@@ -421,9 +423,9 @@ impl Client {
         self.cancel_lease();
         let providers = self.snapshot();
         let healthy = || {
-            providers
-                .iter()
-                .filter(|e| !e.breaker.is_open() && !e.provider.pool.exhausted())
+            providers.iter().filter(|e| {
+                !e.breaker.is_open() && !e.provider.pool.exhausted() && !e.provider.pool.blocked()
+            })
         };
         let Some(level) = healthy().map(|e| e.provider.priority).min() else {
             return;
@@ -456,10 +458,30 @@ impl Client {
                     e.provider.pool.min_connections() > 0
                         && !e.breaker.is_open()
                         && !e.provider.pool.exhausted()
+                        && !e.provider.pool.blocked()
                 })
                 .map(|e| e.provider.pool.prewarm(e.provider.pool.min_connections())),
         )
         .await;
+    }
+
+    /// Tries a login to the provider with settings id `key` now, ending its pause when
+    /// it works, and closes its circuit once a connection is open. Shares a login
+    /// already being tried. Refused while a [`Lease`] is held, as the login could take
+    /// a connection the diagnostic counts on. `None` when no provider in use has that id.
+    pub async fn retry(&self, key: &str) -> Option<Result<(), Arc<str>>> {
+        let providers = self.snapshot();
+        let entry = providers.iter().find(|e| e.provider.key == key)?;
+        let Ok(_open) = self.gate.try_read() else {
+            return Some(Err(
+                "A speed test or tuning run is using the providers; try again when it ends.".into(),
+            ));
+        };
+        let result = entry.provider.pool.retry().await;
+        if result.is_ok() {
+            entry.breaker.reset();
+        }
+        Some(result)
     }
 
     /// Stops provider pools from accepting work. Waits up to `wait` for handshakes
@@ -777,6 +799,11 @@ impl Client {
                     first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
                     continue;
                 }
+                // Never forced either: its pause, not the circuit breaker, paces logins.
+                if entry.provider.pool.blocked() {
+                    skipped = true;
+                    continue;
+                }
                 let Some(attempt) = entry.breaker.attempt(force) else {
                     skipped = true;
                     continue;
@@ -789,8 +816,9 @@ impl Client {
                     ..base.clone()
                 };
                 let result = entry.provider.pool.fetch(command, message_id, &tag).await;
-                if let Err(Failure::Request(error @ (Error::Status { .. } | Error::Protocol))) =
-                    &result
+                if let Err(Failure::Request(
+                    error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
+                )) = &result
                 {
                     let code = match error {
                         Error::Status { code, .. } => Some(*code),
@@ -807,8 +835,12 @@ impl Client {
                 }
                 let (outcome, mut error) = match result {
                     // No slot in time, or a failed SOCKS5 proxy, says nothing about the
-                    // provider: the attempt drops unrecorded.
-                    Err(Failure::Request(Error::Unavailable) | Failure::Route(_)) => {
+                    // provider: the attempt drops unrecorded. A pause paces its own logins.
+                    Err(
+                        Failure::Request(Error::Unavailable)
+                        | Failure::Route(_)
+                        | Failure::Paused(_),
+                    ) => {
                         skipped = true;
                         continue;
                     }
@@ -926,7 +958,7 @@ fn same_place(a: &Placement, b: &Placement) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Downloads, Endpoint, PoolConfig, TlsMode};
+    use crate::{Downloads, Endpoint, PauseKind, PoolConfig, TlsMode};
     use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
@@ -954,6 +986,189 @@ mod tests {
             backbone: None,
         }
     }
+
+    #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
+    fn login_provider(
+        server: &LoopbackServer,
+        downloads: &Arc<Downloads>,
+        priority: u32,
+    ) -> Provider {
+        let mut provider = provider(server, downloads);
+        let credentials = crate::Credentials {
+            username: "user".into(),
+            password: "secret".into(),
+        };
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            Some(credentials),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 2,
+        };
+        provider.pool = Pool::new(endpoint, config, Arc::clone(downloads)).unwrap();
+        provider.priority = priority;
+        provider
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_pauses_the_provider_and_one_probe_decides() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let refusing = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        refusing.refuse_logins(Some("481 Authentication failed"));
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&refusing, &downloads, 0),
+            login_provider(&fallback, &downloads, 1),
+        ]);
+
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let first = refusing.logins();
+        assert!(first >= 1);
+        let stats = client.stats();
+        let paused = stats[0].paused.as_ref().expect("paused");
+        assert_eq!(paused.kind, PauseKind::Login);
+        assert!(
+            paused.reason.contains("rejected the login"),
+            "{}",
+            paused.reason
+        );
+        assert!(
+            !client.snapshot()[0].breaker.is_open(),
+            "the pause paces logins"
+        );
+
+        // Playback, background work, warm-up and the forced pass add no login.
+        for workload in [Workload::Stream, Workload::Queue, Workload::Health] {
+            client.body(id, workload, None).await.unwrap();
+        }
+        client.warm().await;
+        client.prewarm(4).await;
+        for entry in client.snapshot().iter() {
+            assert!(entry.breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        }
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(refusing.logins(), first);
+        for entry in client.snapshot().iter() {
+            entry.breaker.reset();
+        }
+
+        // When the pause ends, racing callers and a retry send exactly one login.
+        client.snapshot()[0].provider.pool.lapse_pause();
+        let key = client.snapshot()[0].provider.key.clone();
+        let (retried, ..) = tokio::join!(
+            client.retry(&key),
+            client.body(id, Workload::Stream, None),
+            client.body(id, Workload::Queue, None),
+            client.warm(),
+        );
+        let reason = retried.expect("provider").expect_err("still refused");
+        assert!(reason.contains("rejected the login"), "{reason}");
+        assert_eq!(refusing.logins(), first + 1);
+        let retry_in = client.stats()[0].paused.as_ref().unwrap().retry_in;
+        assert!(retry_in > Duration::from_secs(100), "{retry_in:?}");
+
+        // Fixed at the provider: a retry ends the pause before it would have.
+        refusing.refuse_logins(None);
+        assert_eq!(client.retry(&key).await, Some(Ok(())));
+        assert_eq!(refusing.logins(), first + 2);
+        assert!(client.stats()[0].paused.is_none());
+        assert!(client.stats()[0].connect_error.is_none());
+        let served = refusing.body_commands();
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(refusing.body_commands(), served + 1);
+        assert_eq!(client.retry("unknown").await, None);
+    }
+
+    #[tokio::test]
+    async fn a_full_connection_limit_with_none_open_pauses_briefly() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let full = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        full.refuse_logins(Some("481 Too many connections for this user"));
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&full, &downloads, 0),
+            login_provider(&fallback, &downloads, 1),
+        ]);
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let paused = client.stats()[0].paused.clone().expect("paused");
+        assert_eq!(paused.kind, PauseKind::Limit);
+        assert!(paused.retry_in <= LIMIT_PAUSE_FOR_TESTS);
+        let logins = full.logins();
+        client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(full.logins(), logins);
+    }
+
+    #[tokio::test]
+    async fn a_due_login_probe_goes_before_a_serving_peer() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let refusing = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        refusing.refuse_logins(Some("481 Authentication failed"));
+        let peer = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&peer, &downloads, 0),
+            login_provider(&refusing, &downloads, 0),
+        ]);
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let key = client.snapshot()[1].provider.key.clone();
+        assert!(client.retry(&key).await.unwrap().is_err());
+        assert!(client.stats()[1].paused.is_some());
+
+        refusing.refuse_logins(None);
+        client.snapshot()[1].provider.pool.lapse_pause();
+        let logins = refusing.logins();
+        for _ in 0..8 {
+            client.body(id, Workload::Stream, None).await.unwrap();
+        }
+        assert!(refusing.logins() > logins, "the probe was sent");
+        assert!(client.stats()[1].paused.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_for_no_diagnostic() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let client = Client::new([login_provider(&server, &Downloads::new(4), 0)]);
+        let key = client.snapshot()[0].provider.key.clone();
+        let lease = client
+            .exclusive(&key, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let reason = client.retry(&key).await.unwrap().expect_err("busy");
+        assert!(reason.contains("speed test"), "{reason}");
+        assert_eq!(server.logins(), 0);
+        drop(lease);
+        assert_eq!(client.retry(&key).await, Some(Ok(())));
+        assert_eq!(server.logins(), 1);
+    }
+
+    const LIMIT_PAUSE_FOR_TESTS: Duration = Duration::from_secs(5);
 
     #[tokio::test]
     async fn a_stat_probe_closes_without_resetting_the_back_off() {

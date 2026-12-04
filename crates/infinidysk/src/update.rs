@@ -1,11 +1,20 @@
-//! Tells whether the public image registry has a release newer than this build.
+//! Tells whether the public image registry has a release newer than this build, and how
+//! this install gets it.
 
-use std::sync::{Mutex, PoisonError};
+pub mod api;
+#[cfg(debug_assertions)]
+pub mod hooks;
+pub mod install;
+pub mod stage;
+pub mod swap;
+
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, LINK};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
@@ -14,6 +23,12 @@ pub const VERSION: &str = include_str!("../../../version.txt").trim_ascii();
 /// The full commit this binary was built from, when the build passed one.
 pub const COMMIT: Option<&str> = match option_env!("INFINIDYSK_COMMIT") {
     Some(commit) if !commit.is_empty() => Some(commit),
+    _ => None,
+};
+/// The name of an unreleased build, `edge-<YYYYMMDD>.<HHMM>` or `nightly-<YYYYMMDD>.<HHMM>`;
+/// `None` for a release. `build.rs` checks the form.
+pub const BUILD: Option<&str> = match option_env!("INFINIDYSK_BUILD") {
+    Some(build) if !build.is_empty() => Some(build),
     _ => None,
 };
 const CHECK_EVERY: Duration = Duration::from_hours(1);
@@ -32,20 +47,141 @@ pub struct Update {
     pub url: String,
 }
 
-#[derive(Default)]
-pub struct Updates(Mutex<Option<Update>>);
+/// Why an update did not happen. The log line and the API carry the same word.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
+#[serde(rename_all = "snake_case")]
+#[schema(as = UpdateFailure)]
+pub enum Failure {
+    /// The download host could not be reached, or the download stopped.
+    NoNetwork,
+    /// The release has no archive or signature for this system.
+    NotPublished,
+    RateLimited,
+    TooLarge,
+    /// The signature does not match the archive.
+    BadSignature,
+    /// The release is signed with a key this binary does not trust.
+    UnknownKey,
+    /// The signature belongs to another release or another archive.
+    WrongRelease,
+    BadArchive,
+    /// The new binary did not run on this system.
+    DoesNotRun,
+    NotWritable,
+    NoSpace,
+    /// The new version did not start after it changed the database; nothing goes back by
+    /// itself.
+    NoWayBack,
+    /// A stop signal or a power loss ended the update before the files changed.
+    Interrupted,
+    /// A file could not be kept, put in place or put back.
+    SwapFailed,
+    /// The new version did not start; the old one is back.
+    StartFailed,
+    /// The new version was not ready in time; the old one is back.
+    StartTimeout,
+}
+
+impl Failure {
+    /// The word as the API writes it, for the `reason` field of a log line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNetwork => "no_network",
+            Self::NotPublished => "not_published",
+            Self::RateLimited => "rate_limited",
+            Self::TooLarge => "too_large",
+            Self::BadSignature => "bad_signature",
+            Self::UnknownKey => "unknown_key",
+            Self::WrongRelease => "wrong_release",
+            Self::BadArchive => "bad_archive",
+            Self::DoesNotRun => "does_not_run",
+            Self::NotWritable => "not_writable",
+            Self::NoSpace => "no_space",
+            Self::NoWayBack => "no_way_back",
+            Self::Interrupted => "interrupted",
+            Self::SwapFailed => "swap_failed",
+            Self::StartFailed => "start_failed",
+            Self::StartTimeout => "start_timeout",
+        }
+    }
+}
+
+/// The version this process runs as: [`VERSION`], always, in a release build.
+pub fn running() -> &'static str {
+    #[cfg(debug_assertions)]
+    if let Some(version) = hooks::version() {
+        return version;
+    }
+    VERSION
+}
+
+/// The newer release on offer, kept current by [`Updates::run`].
+pub struct Updates {
+    offer: Mutex<Offer>,
+    /// Wakes the check when the setting changes.
+    changed: Notify,
+}
+
+struct Offer {
+    /// The `update.check` setting.
+    check: bool,
+    update: Option<Update>,
+}
 
 impl Updates {
-    pub fn get(&self) -> Option<Update> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub fn new(check: bool) -> Self {
+        Self {
+            offer: Mutex::new(Offer {
+                check,
+                update: None,
+            }),
+            changed: Notify::new(),
+        }
     }
 
-    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit.
+    fn offer(&self) -> MutexGuard<'_, Offer> {
+        self.offer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self) -> Option<Update> {
+        self.offer().update.clone()
+    }
+
+    /// Applies the `update.check` setting. Off drops what is on offer; on checks at once.
+    pub fn set_check(&self, check: bool) {
+        let mut offer = self.offer();
+        if offer.check == check {
+            return;
+        }
+        offer.check = check;
+        if !check {
+            offer.update = None;
+        }
+        drop(offer);
+        self.changed.notify_one();
+    }
+
+    /// Keeps `update` when the check is still on.
+    fn set(&self, update: Option<Update>) {
+        let mut offer = self.offer();
+        if offer.check {
+            offer.update = update;
+        }
+    }
+
+    /// Checks at once and then hourly until `cancel`, while the `update.check` setting is
+    /// on; does nothing for a build without a commit or for an unreleased build, which may
+    /// share its commit with a published release.
     pub async fn run(&self, cancel: CancellationToken) {
-        let Some(commit) = COMMIT else {
+        #[cfg(debug_assertions)]
+        if let Some(hook) = hooks::update() {
+            self.set(Some(Update {
+                version: hook.offered.clone(),
+                url: format!("{RELEASE_URL}{}", hook.offered),
+            }));
+            return;
+        }
+        let (Some(commit), None) = (COMMIT, BUILD) else {
             return;
         };
         let current = match Version::parse(VERSION) {
@@ -72,9 +208,13 @@ impl Updates {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 _ = tick.tick() => {}
+                () = self.changed.notified() => {}
+            }
+            if !self.offer().check {
+                continue;
             }
             match check(&http, commit, &current).await {
-                Ok(update) => *self.0.lock().unwrap_or_else(PoisonError::into_inner) = update,
+                Ok(update) => self.set(update),
                 Err(error) => tracing::warn!(reason = %error, "could not check for a newer build"),
             }
         }
@@ -133,14 +273,15 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
             params.contains(r#"rel="next""#).then_some(target)
         })?;
     let target = target.trim().strip_prefix('<')?.strip_suffix('>')?;
-    let path = target.strip_prefix(REGISTRY).unwrap_or(target);
+    let path = target.trim_prefix(REGISTRY);
     path.starts_with('/').then(|| format!("{REGISTRY}{path}"))
 }
 
 /// The newest release tag past `current`, only for a build the registry published as `sha-<commit>`.
 /// A stable build is not offered prereleases. Comparing versions is enough because the release
-/// workflow only pushes an image together with a new version tag; `edge` never moves on its own.
-/// The nightly workflow pushes no `sha-<commit>` tag, so a nightly build never checks.
+/// workflow only pushes a `sha-<commit>` tag together with a new version tag. Nightly and edge
+/// builds never check: `Updates::run` skips any build with a `BUILD` name, since one built from
+/// a release commit would otherwise find that release's `sha-<commit>` tag.
 fn update(commit: &str, current: &Version, tags: &[String]) -> Option<Update> {
     let own = format!("sha-{}", commit.get(..12)?);
     if !tags.contains(&own) {
@@ -168,6 +309,30 @@ mod tests {
     fn newest(current: &str, tags: &[&str]) -> Option<String> {
         let tags: Vec<String> = tags.iter().map(|&tag| tag.to_owned()).collect();
         update(COMMIT, &Version::parse(current).unwrap(), &tags).map(|u| u.version)
+    }
+
+    #[test]
+    fn turning_the_check_off_drops_the_offer_and_keeps_a_late_answer_out() {
+        let found = || {
+            Some(Update {
+                version: "v2.1.0".to_owned(),
+                url: String::new(),
+            })
+        };
+        let offered = |updates: &Updates| updates.get().map(|update| update.version);
+        let updates = Updates::new(true);
+        updates.set(found());
+        assert_eq!(offered(&updates).as_deref(), Some("v2.1.0"));
+
+        updates.set_check(false);
+        assert_eq!(offered(&updates), None);
+        // A check that was on its way when the setting changed.
+        updates.set(found());
+        assert_eq!(offered(&updates), None);
+
+        updates.set_check(true);
+        updates.set(found());
+        assert_eq!(offered(&updates).as_deref(), Some("v2.1.0"));
     }
 
     #[test]

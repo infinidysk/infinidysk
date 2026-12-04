@@ -47,6 +47,9 @@ jobs:
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The test of the release signature in `update/stage` skips where minisign is missing.
+      - if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
   test-postgres:
@@ -87,6 +90,15 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/test-post-discord-messages.sh
+
+  release-signing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - run: bash .github/scripts/test-sign-archives.sh
 
   # The yEnc tests on emulated Intel CPUs (Intel SDE), because the hosted runners have no
   # old or small cores. Each CPU must select the kernel named after it and pass every

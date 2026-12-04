@@ -7,7 +7,10 @@
 use std::path::{Path, PathBuf};
 
 use infinidysk_core::ItemId;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqliteOpenHandles, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
+};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -21,6 +24,14 @@ const KEEP_HOURS_MS: i64 = 400 * DAY_MS;
 const KEEP_SESSIONS_MS: i64 = 90 * DAY_MS;
 // Outages draw beside the hour rows in every window, so they last as long.
 const KEEP_EVENTS_MS: i64 = KEEP_HOURS_MS;
+
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/metrics");
+
+/// Highest metrics store migration this build applies.
+#[must_use]
+pub fn latest_metrics_schema() -> i64 {
+    MIGRATOR.iter().map(|m| m.version).max().unwrap_or(0)
+}
 
 const UPSERT_COUNTER: &str = "INSERT INTO counters (grain, ts, key, value) VALUES ($1, $2, $3, $4) \
     ON CONFLICT (grain, ts, key) DO UPDATE SET value = CASE WHEN excluded.key LIKE 'peak.%' \
@@ -114,6 +125,8 @@ pub struct BreakerEvent {
 
 pub struct Metrics {
     pool: SqlitePool,
+    /// See [`Metrics::close`].
+    handles: SqliteOpenHandles,
     recreated: bool,
     /// Writes share it; [`Metrics::compact`] holds it alone.
     writes: RwLock<()>,
@@ -125,9 +138,10 @@ impl Metrics {
     /// this build cannot migrate is left alone and returned as an error.
     pub async fn open(path: &Path) -> Result<Self, Error> {
         match connect(path).await {
-            Ok(pool) => {
+            Ok((pool, handles)) => {
                 return Ok(Self {
                     pool,
+                    handles,
                     recreated: false,
                     writes: RwLock::default(),
                 });
@@ -152,8 +166,10 @@ impl Metrics {
                 _ => {}
             }
         }
+        let (pool, handles) = connect(path).await?;
         Ok(Self {
-            pool: connect(path).await?,
+            pool,
+            handles,
             recreated: true,
             writes: RwLock::default(),
         })
@@ -164,8 +180,9 @@ impl Metrics {
         self.recreated
     }
 
+    /// Returns once no connection holds the files open.
     pub async fn close(&self) {
-        self.pool.close().await;
+        crate::close_sqlite(&self.pool, &self.handles).await;
     }
 
     /// See [`crate::Db::optimize`].
@@ -479,14 +496,14 @@ pub struct Records {
     pub first_hour: Option<i64>,
 }
 
-async fn connect(path: &Path) -> Result<SqlitePool, Error> {
+async fn connect(path: &Path) -> Result<(SqlitePool, SqliteOpenHandles), Error> {
     let options = SqliteConnectOptions::new()
         .filename(path)
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(BUSY_TIMEOUT);
-    let pool = SqlitePool::connect_with(options).await?;
+    let (pool, handles) = crate::sqlite_pool(SqlitePoolOptions::new(), options).await?;
     let ready = async {
         let check: (String,) = sqlx::query_as("PRAGMA quick_check")
             .fetch_one(&pool)
@@ -494,16 +511,16 @@ async fn connect(path: &Path) -> Result<SqlitePool, Error> {
         if check.0 != "ok" {
             return Err(Error::Corrupt("metrics store failed its integrity check"));
         }
-        sqlx::migrate!("./migrations/metrics").run(&pool).await?;
+        MIGRATOR.run(&pool).await?;
         Ok(())
     }
     .await;
     // Closed before the caller moves the files.
     if let Err(error) = ready {
-        pool.close().await;
+        crate::close_sqlite(&pool, &handles).await;
         return Err(error);
     }
-    Ok(pool)
+    Ok((pool, handles))
 }
 
 /// Whether `error` means the file is corrupt, rather than unreachable or written by a

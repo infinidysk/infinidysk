@@ -16,10 +16,7 @@ pub(super) fn restore(
         Some(FileMeta::Nzb(file)) => Some((&file.segments, file.proof.as_ref(), 0)),
         _ => None,
     };
-    let parts = match meta {
-        Some(FileMeta::Multipart(file)) => file.parts.as_slice(),
-        _ => &[],
-    };
+    let parts = meta.map_or_else(Vec::new, FileMeta::file_parts);
     let mut matched = None;
     for (segments, proof, offset) in plain.into_iter().chain(
         parts
@@ -191,9 +188,9 @@ pub fn refresh_metadata(
                 true,
             )]
         }
-        FileMeta::Multipart(file) => file
-            .parts
-            .iter_mut()
+        FileMeta::Multipart(_) | FileMeta::Sliced(_) => meta
+            .file_parts_mut()
+            .into_iter()
             .map(|part| {
                 let end = part.data.end;
                 refresh(

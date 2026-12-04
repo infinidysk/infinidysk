@@ -404,6 +404,17 @@ impl Backups {
         self.parts.live.clone().map(|live| boot::Paths { live })
     }
 
+    /// When the newest backup was made; `None` when there is none.
+    pub(crate) fn newest_ms(&self) -> Option<i64> {
+        let newest = self.newest_ms.load(Ordering::Relaxed);
+        (newest > 0).then_some(newest)
+    }
+
+    /// Whether a restore or an undo waits for the next start.
+    pub(crate) fn restore_waiting(&self) -> bool {
+        self.paths().is_some_and(|paths| paths.intent().exists())
+    }
+
     fn set_attempt(
         &self,
         id: Uuid,

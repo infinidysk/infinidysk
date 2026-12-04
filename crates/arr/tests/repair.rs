@@ -8,7 +8,7 @@ use axum::Json;
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use infinidysk_arr::{Arr, Error, Profile, owner, owner_of_file, replace};
+use infinidysk_arr::{Arr, Error, Profile, Requested, owner, owner_of_file, replace};
 use serde_json::json;
 use tokio::net::TcpListener;
 
@@ -40,6 +40,8 @@ enum Search {
 enum Grab {
     /// No grab of it.
     Missing,
+    /// A replacement is in the queue before anything is asked.
+    AlreadyQueued,
     /// A grab whose blocklist call fails.
     BlocklistFails,
     /// A grab it blocklists; the Arr then searches movie 3 as given.
@@ -91,7 +93,9 @@ async fn radarr(State((grab, calls)): State<Shared>, req: Request) -> Response {
             Json(json!({ "id": 7, "movieId": 3, "path": "/movies/A/a.mkv" })).into_response()
         }
         "GET /api/v3/queue/details?movieId=3" => {
-            if matches!(search, Some(Search::Queues | Search::QueuesLate)) && reads > 0 {
+            if matches!(search, Some(Search::Queues | Search::QueuesLate)) && reads > 0
+                || matches!(grab, Grab::AlreadyQueued)
+            {
                 Json(json!([{ "downloadId": "other" }])).into_response()
             } else {
                 Json(json!([])).into_response()
@@ -160,7 +164,7 @@ async fn repair(
     grab: Grab,
     wait: Duration,
     mut resume: Option<i64>,
-) -> (Result<(), Error>, Option<i64>, Vec<String>, Duration) {
+) -> (Result<Requested, Error>, Option<i64>, Vec<String>, Duration) {
     let calls = Arc::new(Mutex::new(Calls::default()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -192,7 +196,7 @@ async fn repair(
 #[tokio::test(flavor = "multi_thread")]
 async fn without_a_grab_it_searches_at_once() {
     let (result, _, calls, _) = repair(Grab::Missing, Duration::from_secs(60), None).await;
-    result.unwrap();
+    assert_eq!(result.unwrap(), Requested::Asked);
     assert_eq!(
         calls,
         [
@@ -201,6 +205,19 @@ async fn without_a_grab_it_searches_at_once() {
             "GET /api/v3/history?downloadId=job&eventType=1&pageSize=1",
             "DELETE /api/v3/moviefile/7",
             "POST /api/v3/command",
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_already_queued_asks_for_nothing() {
+    let (result, _, calls, _) = repair(Grab::AlreadyQueued, Duration::from_secs(60), None).await;
+    assert_eq!(result.unwrap(), Requested::Underway);
+    assert_eq!(
+        calls,
+        [
+            "GET /api/v3/moviefile/7",
+            "GET /api/v3/queue/details?movieId=3",
         ]
     );
 }

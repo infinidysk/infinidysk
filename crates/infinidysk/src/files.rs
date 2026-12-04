@@ -485,11 +485,7 @@ pub async fn get_file(
 ) -> Result<Json<FileDetails>, Fail> {
     let item = item(&admin, id).await?;
     let db = admin.vfs.db();
-    let status = db
-        .health(item.id)
-        .await?
-        .map(|(_, s)| s)
-        .unwrap_or_default();
+    let status = db.health(item.id).await?.map_or_default(|(_, s)| s);
     let (last_check, next_check) = (status.last_check, status.next_check);
     let checks = db.item_checks(item.id, CHECKS).await?;
     let job = job_of(&admin, &item).await?;
@@ -556,10 +552,7 @@ pub async fn get_file(
 }
 
 fn segment_stats(meta: &FileMeta) -> SegmentStats {
-    let lists: Vec<_> = match meta {
-        FileMeta::Nzb(f) => vec![&f.segments],
-        FileMeta::Multipart(f) => f.parts.iter().map(|p| &p.segments).collect(),
-    };
+    let lists = meta.segment_lists();
     SegmentStats {
         segments: lists.iter().map(|s| s.items.len() as u64).sum(),
         missing: lists.iter().map(|s| s.missing.len() as u64).sum(),
@@ -585,7 +578,8 @@ pub async fn post_check(
 }
 
 /// Starts a repair now, whatever the checks found: the Arr that imported the file is
-/// asked for a replacement and the file is hidden meanwhile. The repair budget applies.
+/// asked for a replacement and the file is hidden meanwhile. The file's repair budget
+/// applies; the per-media replacement limit allows this one request past it.
 #[utoipa::path(post, path = "/api/v1/files/{id}/repair", tag = "files",
     params(("id" = Uuid, Path)),
     responses((status = 202), (status = 400, body = ApiError), (status = 404, body = ApiError)))]

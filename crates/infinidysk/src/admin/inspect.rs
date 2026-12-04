@@ -337,8 +337,8 @@ fn view(report: Inspection) -> NzbInspection {
 #[utoipa::path(post, path = "/api/v1/nzb/inspect", tag = "queue",
     request_body(content = InspectUpload, content_type = "multipart/form-data"),
     responses(
-        (status = 200, body = NzbInspection),
-        (status = 400, body = ApiError, description = "No NZB, or one that does not parse"),
+        (status = 200, body = NzbInspection, description = "What an import would publish"),
+        (status = 400, body = ApiError, description = "No NZB, a bad file name, an NZB over 256 MB, or one that does not parse"),
         (status = 409, body = ApiError, description = "An inspection is already running"),
     ))]
 pub(super) async fn post_nzb_inspect(

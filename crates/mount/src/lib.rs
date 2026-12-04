@@ -241,12 +241,7 @@ pub fn answers(dir: &Path) -> std::io::Result<()> {
 /// Warns when we run in a container and the mount holding `dir` is private, so the FUSE
 /// mount would stay invisible outside it. Diagnostic only: unreadable proc files keep quiet.
 async fn warn_if_private(dir: &Path) {
-    let environ = read_init_environ().await;
-    let Some(container) = container(
-        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
-        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
-        environ.as_deref(),
-    ) else {
+    let Some(container) = detect().await else {
         return;
     };
     let Ok(mountinfo) = tokio::fs::read_to_string("/proc/self/mountinfo").await else {
@@ -281,6 +276,30 @@ async fn read_init_environ() -> Option<Vec<u8>> {
         .await
         .ok()?;
     Some(bytes)
+}
+
+/// Whether this process runs in a container. The mount warning, the support pack and the
+/// update check share this one answer.
+pub async fn in_container() -> bool {
+    detect().await.is_some()
+}
+
+/// The image sets this, for runtimes that leave no other sign (plain containerd).
+const IMAGE_ENV: &str = "INFINIDYSK_CONTAINER";
+
+/// The container this process runs in, read from its environment and `/proc`.
+async fn detect() -> Option<Container> {
+    let environ = read_init_environ().await;
+    container(
+        std::env::var_os("KUBERNETES_SERVICE_HOST").as_deref(),
+        Path::new("/.dockerenv").exists() || Path::new("/run/.containerenv").exists(),
+        environ.as_deref(),
+    )
+    .or_else(|| is_set(std::env::var_os(IMAGE_ENV).as_deref()).then_some(Container::Other))
+}
+
+fn is_set(value: Option<&OsStr>) -> bool {
+    value.is_some_and(|v| !v.is_empty())
 }
 
 /// The kind of container we run in, which decides how a private mount is fixed.
@@ -323,7 +342,7 @@ fn container(
     marker: bool,
     init_environ: Option<&[u8]>,
 ) -> Option<Container> {
-    if kubernetes_host.is_some_and(|host| !host.is_empty()) {
+    if is_set(kubernetes_host) {
         return Some(Container::Kubernetes);
     }
     if marker {
@@ -598,6 +617,9 @@ struct OpenFile<R = File> {
     moved: Notify,
     /// Lists reads in progress for live status.
     session: Option<Arc<infinidysk_vfs::Session>>,
+    /// Failed reads on this handle. Players retry a failed read many times, so only the
+    /// first logs a warning and the rest log at debug.
+    read_failures: AtomicU64,
 }
 
 struct ReplyBytes {
@@ -1430,6 +1452,7 @@ impl Filesystem for Fs {
                     waiting: Mutex::new(Vec::new()),
                     order_span: self.order_span,
                     moved: Notify::new(),
+                    read_failures: AtomicU64::new(0),
                 },
                 Ok(None) => return Err(Errno::new_not_exist()),
                 Err(error) => {
@@ -1469,7 +1492,12 @@ impl Filesystem for Fs {
             file.read(req.unique, offset, size, started)
                 .await
                 .map_err(|error| {
-                    warn!(path = &*file.path, offset, reason = %error, "FUSE read failed");
+                    let earlier = file.read_failures.fetch_add(1, Ordering::Relaxed);
+                    if earlier == 0 {
+                        warn!(path = &*file.path, offset, reason = %error, "FUSE read failed; repeats on this open file log at debug");
+                    } else {
+                        debug!(path = &*file.path, offset, earlier, reason = %error, "FUSE read failed again");
+                    }
                     Errno::from(libc::EIO)
                 })
         };
@@ -1661,6 +1689,7 @@ mod tests {
             order_span: 1 << 20,
             moved: Notify::new(),
             session: None,
+            read_failures: AtomicU64::new(0),
         };
         let file = open(fence.clone());
         let writing = fence.write().await;
@@ -2125,6 +2154,7 @@ mod tests {
             order_span: 1 << 20,
             moved: Notify::new(),
             session: None,
+            read_failures: AtomicU64::new(0),
         });
         // Another waiter's busy probe, which no `moved` notify follows.
         let probe = file.reader.lock().await;

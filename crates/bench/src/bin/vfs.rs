@@ -339,7 +339,7 @@ async fn seed(port: u16, metas: &[(&str, FileMeta)]) -> Result<(Arc<Vfs>, Router
     for (name, meta) in metas {
         let kind = match meta {
             FileMeta::Nzb(_) => ItemKind::NzbFile,
-            FileMeta::Multipart(_) => ItemKind::Multipart,
+            FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
         };
         let mut item = Item::child(&job, name, kind)?;
         let id = BlobId::new();

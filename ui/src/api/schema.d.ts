@@ -119,6 +119,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** Whether this client must sign in, and which sign-in methods the page offers. */
         get: operations["status"];
         put?: never;
         post?: never;
@@ -137,6 +138,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Signs in with the admin username and password and sets the session cookie. */
         post: operations["login"];
         delete?: never;
         options?: never;
@@ -153,6 +155,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Signs out by clearing the session cookie. */
         post: operations["logout"];
         delete?: never;
         options?: never;
@@ -559,9 +562,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** The PAR2 repair and verification jobs of one file. */
         get: operations["get_par2_status"];
         put?: never;
+        /** Queues a PAR2 repair of one file; needs the `par2-repair` experiment. */
         post: operations["post_par2_repair"];
+        /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
         options?: never;
         head?: never;
@@ -613,7 +619,8 @@ export interface paths {
         put?: never;
         /**
          * Starts a repair now, whatever the checks found: the Arr that imported the file is
-         *     asked for a replacement and the file is hidden meanwhile. The repair budget applies.
+         *     asked for a replacement and the file is hidden meanwhile. The file's repair budget
+         *     applies; the per-media replacement limit allows this one request past it.
          */
         post: operations["post_repair"];
         delete?: never;
@@ -633,6 +640,7 @@ export interface paths {
         put?: never;
         /** Check every article's availability with bounded body spot checks. Never downloads a full file for hashing. */
         post: operations["post_par2_verify"];
+        /** Cancels the PAR2 verification of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_verify"];
         options?: never;
         head?: never;
@@ -663,6 +671,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** PAR2 jobs of every file, pending ones first, and the space the repair store uses. */
         get: operations["get_par2_jobs"];
         put?: never;
         post?: never;
@@ -682,6 +691,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /** Cancels one PAR2 job. */
         delete: operations["delete_par2_job"];
         options?: never;
         head?: never;
@@ -814,6 +824,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** The library conversion: its state, progress and any pending preview. */
         get: operations["get_library"];
         put?: never;
         post?: never;
@@ -925,6 +936,7 @@ export interface paths {
         put?: never;
         /** Previews converting the library to the saved settings changed by the request. */
         post: operations["post_library_preview"];
+        /** Drops the pending preview; nothing is saved or converted. */
         delete: operations["delete_library_preview"];
         options?: never;
         head?: never;
@@ -1241,6 +1253,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/providers/{id}/retry": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Tries a login to a provider in use now, as its next automatic try would, and ends its
+         *     pause when that works. Shares a login already being tried. Changes no settings.
+         */
+        post: operations["post_provider_retry"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/providers/{id}/speed-test": {
         parameters: {
             query?: never;
@@ -1285,7 +1317,11 @@ export interface paths {
         /** Jobs in import order; importing ones first. */
         get: operations["get_queue"];
         put?: never;
-        /** Queues an uploaded NZB, like a download client's `addfile`. */
+        /**
+         * Queues an uploaded NZB, like a download client's `addfile`.
+         * @description The same NZB already queued returns that job. A finished job moves to
+         *     `GET /api/v1/history`.
+         */
         post: operations["post_queue"];
         delete?: never;
         options?: never;
@@ -1321,6 +1357,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /**
+         * Removes a queued job; one importing is cancelled at once.
+         * @description Files of finished jobs stay; `DELETE /api/v1/files/{id}` removes those.
+         */
         delete: operations["delete_queue_job"];
         options?: never;
         head?: never;
@@ -1422,6 +1462,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * Every setting with secrets masked, which ones the environment locks, and whether saved
+         *     changes wait for a restart.
+         */
         get: operations["get_settings"];
         /** Replaces every setting; provider, `WebDAV` and Arr changes apply at once. */
         put: operations["put_settings"];
@@ -1560,6 +1604,50 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/update": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * How this install is updated, the newer release when one is out, and the update in
+         *     progress.
+         */
+        get: operations["get_update"];
+        put?: never;
+        /**
+         * Downloads and checks the offered release. Nothing is interrupted; the install call
+         *     restarts into it.
+         */
+        post: operations["post_update"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/update/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restarts into the downloaded release. Open files and running imports are interrupted,
+         *     as for a restart.
+         */
+        post: operations["post_install"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/upgrade/leftovers": {
         parameters: {
             query?: never;
@@ -1618,6 +1706,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** What the import from 1.x carried over and left behind, and whether it was seen. */
         get: operations["get_upgrade_report"];
         put?: never;
         post?: never;
@@ -1636,6 +1725,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Marks the report of the import from 1.x as seen. */
         post: operations["post_upgrade_report_seen"];
         delete?: never;
         options?: never;
@@ -2083,7 +2173,7 @@ export interface components {
         /** @enum {string} */
         CheckResult: "healthy" | "missing" | "degraded" | "inconclusive" | "damaged";
         /** @enum {string} */
-        ConnectionState: "connected" | "waiting" | "paused" | "failing";
+        ConnectionState: "connected" | "waiting" | "paused" | "failing" | "login_rejected";
         Contents: {
             /** Format: int64 */
             bytes: number;
@@ -3019,6 +3109,20 @@ export interface components {
              */
             scheduled: components["schemas"]["MaintenanceJob"][];
             /**
+             * @description Remove unread downloads: the category folders under `/content` it may remove from,
+             *     matched case-insensitively as literal folder names; empty means every folder no Arr
+             *     downloads into.
+             * @default []
+             */
+            unread_categories: string[];
+            /**
+             * Format: int32
+             * @description Remove unread downloads: a download goes once none of its files was read through
+             *     FUSE or `WebDAV` for this many days.
+             * @default 30
+             */
+            unread_days: number;
+            /**
              * @default {
              *       "end": "06:00",
              *       "start": "03:00"
@@ -3061,7 +3165,7 @@ export interface components {
          * @description A maintenance job, in the order the window runs them.
          * @enum {string}
          */
-        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-dead-links" | "compact-database";
+        MaintenanceJob: "backup-database" | "remove-unlinked" | "remove-unread-downloads" | "remove-dead-links" | "compact-database";
         MaintenanceJobView: {
             /** @description Runs in every window; `scheduled` cannot be turned off. */
             always_scheduled: boolean;
@@ -3983,7 +4087,7 @@ export interface components {
             trips: number;
         };
         ProviderStatus: {
-            /** @description Why connecting fails, when `failing`. */
+            /** @description Why connecting fails, when `failing` or `login_rejected`. */
             error?: string | null;
             /** @description The provider's settings id. */
             id: string;
@@ -3992,6 +4096,11 @@ export interface components {
              * @description Pause left, when `paused`.
              */
             open_for_ms?: number | null;
+            /**
+             * Format: int64
+             * @description Time until the next login try, while new connections wait after a refusal.
+             */
+            retry_in_ms?: number | null;
             state: components["schemas"]["ConnectionState"];
         };
         ProviderUsage: {
@@ -4100,7 +4209,10 @@ export interface components {
         /** @enum {string} */
         QueueStatus: "importing" | "queued" | "paused" | "waiting";
         Queued: {
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description The new job, or the queued job with the same NZB.
+             */
             id: string;
         };
         Quota: {
@@ -4452,12 +4564,13 @@ export interface components {
              */
             manual_category: string;
         };
-        /** @description Decoded article data downloaded in a timed run: a warm-up, then the measured window. */
+        /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
         Sample: {
             articles: number;
             /**
              * Format: int64
-             * @description Downloaded so far, warm-up included; it counts against a quota.
+             * @description NNTP bytes received since the first request, warm-up included; they count against
+             *     the quota.
              */
             bytes: number;
             depth: number;
@@ -4471,7 +4584,8 @@ export interface components {
             failed: number;
             /**
              * Format: double
-             * @description Over the measured window.
+             * @description Decimal MB per second of NNTP data received during the measured window; since
+             *     the start while warming up.
              */
             mb_per_s: number;
             /** @description Still warming up; `mb_per_s` is then the rate since the start. */
@@ -4570,6 +4684,8 @@ export interface components {
              *       "scheduled": [
              *         "remove-dead-links"
              *       ],
+             *       "unread_categories": [],
+             *       "unread_days": 30,
              *       "window": {
              *         "end": "06:00",
              *         "start": "03:00"
@@ -4666,6 +4782,12 @@ export interface components {
             sab: components["schemas"]["Sab"];
             /**
              * @default {
+             *       "check": true
+             *     }
+             */
+            update: components["schemas"]["UpdateSettings"];
+            /**
+             * @default {
              *       "download_key": "",
              *       "password": "",
              *       "user": "admin"
@@ -4713,7 +4835,10 @@ export interface components {
              * @description Unix milliseconds.
              */
             at: number;
-            /** Format: double */
+            /**
+             * Format: double
+             * @description Decimal MB per second of NNTP data received during the measured window.
+             */
             mb_per_s: number;
             route?: components["schemas"]["Route"] | null;
         };
@@ -4727,8 +4852,15 @@ export interface components {
             state: components["schemas"]["ItemHealth"];
         };
         Status: {
+            /** @description The API browser is served at `/api/v1/docs` (`INFINIDYSK_API_DOCS=true`). */
+            api_docs: boolean;
             /** @description Why scheduled backups need a look; absent when they are fine or off. */
             backup_warning?: string | null;
+            /**
+             * @description The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`, `nightly-<YYYYMMDD>.<HHMM>`);
+             *     absent for a release. Such a build has `main` changes past `version`.
+             */
+            build?: string | null;
             /** @description The full commit this build came from, when known. */
             commit?: string | null;
             disk_cache?: components["schemas"]["DiskCacheStatus"] | null;
@@ -4907,6 +5039,90 @@ export interface components {
             /** @description Image tag of the newer release. */
             version: string;
         };
+        /**
+         * @description Why an update did not happen. The log line and the API carry the same word.
+         * @enum {string}
+         */
+        UpdateFailure: "no_network" | "not_published" | "rate_limited" | "too_large" | "bad_signature" | "unknown_key" | "wrong_release" | "bad_archive" | "does_not_run" | "not_writable" | "no_space" | "no_way_back" | "interrupted" | "swap_failed" | "start_failed" | "start_timeout";
+        UpdateFailureView: {
+            /** Format: int64 */
+            at_ms: number;
+            /** @description One line for the admin. */
+            detail: string;
+            reason: components["schemas"]["UpdateFailure"];
+            /** @description The release tag. */
+            version: string;
+        };
+        UpdateJob: {
+            /** Format: int64 */
+            done_bytes: number;
+            /**
+             * @description Whether the new version changes the database, so that infinidysk cannot go back
+             *     by itself when it does not start. Known from `ready` on.
+             */
+            schema_changed?: boolean | null;
+            step: components["schemas"]["UpdateStep"];
+            /**
+             * Format: int64
+             * @description Absent when the download host does not tell.
+             */
+            total_bytes?: number | null;
+            /** @description The release tag. */
+            version: string;
+        };
+        UpdateLast: {
+            /** Format: int64 */
+            at_ms: number;
+            detail?: string | null;
+            from: string;
+            outcome: components["schemas"]["UpdateOutcome"];
+            /** @description The word for why; absent for `updated`. */
+            reason?: string | null;
+            to: string;
+        };
+        /**
+         * @description How this install gets a newer version.
+         * @enum {string}
+         */
+        UpdateMethod: "in_app" | "container" | "package" | "manual";
+        /** @enum {string} */
+        UpdateOutcome: "updated" | "rolled_back" | "failed";
+        /**
+         * @description Why infinidysk does not update itself.
+         * @enum {string}
+         */
+        UpdateReason: "container" | "package" | "test_build" | "prerelease" | "not_archive" | "not_writable" | "file_capabilities" | "major_version";
+        UpdateRequest: {
+            /** @description The release tag, as `offered.version` gives it. */
+            version: string;
+        };
+        UpdateSettings: {
+            /**
+             * @description Look for a newer release every hour. Off: no request is made and no update is
+             *     offered.
+             * @default true
+             */
+            check: boolean;
+        };
+        /** @enum {string} */
+        UpdateStep: "downloading" | "verifying" | "checking" | "ready" | "restarting";
+        UpdateView: {
+            /** @description What to do instead, as one sentence; set with `reason`. */
+            advice?: string | null;
+            failure?: components["schemas"]["UpdateFailureView"] | null;
+            job?: components["schemas"]["UpdateJob"] | null;
+            last?: components["schemas"]["UpdateLast"] | null;
+            /** @description How this install gets a newer version. */
+            method: components["schemas"]["UpdateMethod"];
+            /**
+             * Format: int64
+             * @description When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+             *     is none; uploaded and added backups do not count.
+             */
+            newest_backup_ms?: number | null;
+            offered?: components["schemas"]["Update"] | null;
+            reason?: components["schemas"]["UpdateReason"] | null;
+        };
         UpgradeProgress: {
             /**
              * Format: int64
@@ -4950,7 +5166,11 @@ export interface components {
         Upload: {
             /** @description One of the configured categories; the manual category when absent. */
             category?: string | null;
-            /** Format: binary */
+            /**
+             * Format: binary
+             * @description The NZB file: plain, gzip or bzip2, at most 256 MB. Its file name names the job;
+             *     `name{{password}}.nzb` also gives the archive password.
+             */
             nzb: string;
         };
         UsageStatus: {
@@ -6529,6 +6749,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One page of finished jobs */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6544,18 +6765,21 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description `id` from `GET /api/v1/history` */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
+            /** @description Forgotten */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
+            /** @description No finished job has this id */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -7093,6 +7317,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description What an import would publish */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7101,7 +7326,7 @@ export interface operations {
                     "application/json": components["schemas"]["NzbInspection"];
                 };
             };
-            /** @description No NZB, or one that does not parse */
+            /** @description No NZB, a bad file name, an NZB over 256 MB, or one that does not parse */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7337,6 +7562,35 @@ export interface operations {
             };
         };
     };
+    post_provider_retry: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ProviderCheck"];
+                };
+            };
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     post_speed_test: {
         parameters: {
             query?: never;
@@ -7417,6 +7671,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Every queued job */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7440,6 +7695,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Queued */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -7448,6 +7704,7 @@ export interface operations {
                     "application/json": components["schemas"]["Queued"];
                 };
             };
+            /** @description No NZB, a bad file name, an NZB over 256 MB, one that does not parse, or an unknown category */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7505,18 +7762,21 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The job id that `POST /api/v1/queue` returned, or `id` from `GET /api/v1/queue` */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
+            /** @description Removed */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
+            /** @description No queued job has this id */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -7936,6 +8196,110 @@ export interface operations {
                 };
             };
             400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateView"];
+                };
+            };
+        };
+    };
+    post_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_install: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Restarting into the new version */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
                 headers: {
                     [name: string]: unknown;
                 };

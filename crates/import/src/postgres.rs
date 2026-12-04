@@ -14,6 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use futures_util::TryStreamExt as _;
+use infinidysk_db::ConnectFailure;
 use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::query::Query;
 use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
@@ -489,7 +490,7 @@ fn target(
         if let Some(file) = file {
             let text =
                 std::fs::read_to_string(file).map_err(ConnectionError::PassfileUnreadable)?;
-            let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+            let text = text.trim_prefix('\u{feff}');
             password = passfile(text, &host, port, database_key.as_deref(), &username)?;
         }
     }
@@ -664,9 +665,10 @@ async fn connect(target: &Target) -> Result<PgConnection, Error> {
         Ok(conn) => return Ok(conn),
         Err(error) => error,
     };
+    let failed = |error: sqlx::Error| Error::Connect(ConnectFailure::from(&error));
     match retry(target.ssl_mode, &error) {
-        Some(mode) => attempt(mode).await?.map_err(Error::Connect),
-        None => Err(Error::Connect(error)),
+        Some(mode) => attempt(mode).await?.map_err(failed),
+        None => Err(failed(error)),
     }
 }
 
@@ -1277,7 +1279,7 @@ mod tests {
         let (port, seen) = scripted(SslReply::No).await;
         assert!(matches!(
             attempt(port, "Prefer").await,
-            Err(Error::Connect(sqlx::Error::Database(_)))
+            Err(Error::Connect(ConnectFailure::NotAllowed))
         ));
         assert_eq!(
             *seen.lock().unwrap(),

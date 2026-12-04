@@ -31,7 +31,9 @@ COPY . .
 COPY --from=ui /ui/dist ui/dist
 # The full commit hash, so the server can tell when `main` has moved on.
 ARG COMMIT=""
-RUN INFINIDYSK_COMMIT="$COMMIT" cargo build --release --locked -p infinidysk \
+# The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`), shown in the UI; empty for a release.
+ARG BUILD=""
+RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" cargo build --release --locked -p infinidysk \
     && cp target/release/infinidysk /usr/local/bin/infinidysk
 
 # Only the binary, for the release archives (`--target binary --output type=local,dest=<dir>`).
@@ -54,6 +56,8 @@ LABEL org.opencontainers.image.title="infinidysk" \
       org.opencontainers.image.licenses="MIT" \
       org.opencontainers.image.revision="$COMMIT" \
       org.opencontainers.image.version="$VERSION"
+# Tells infinidysk it runs from this image, so it never offers to replace its own binary.
+ENV INFINIDYSK_CONTAINER=1
 VOLUME /config
 EXPOSE 3000
 # Healthy once the database, the FUSE mount (when /dev/fuse is there) and the import worker

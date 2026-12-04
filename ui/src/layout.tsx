@@ -23,6 +23,7 @@ import {
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   DropdownMenu,
@@ -37,7 +38,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { bytes } from "./format";
+import { buildChannel, bytes } from "./format";
 import { LibraryBanner } from "./library";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
@@ -139,7 +140,7 @@ export function NewBuild() {
         {stuck ? (
           <p>
             Reloading still loads the previous version, so a cache between this browser and infinidysk serves an old
-            copy of the page. Clear this site's data in the browser, or the cache of your reverse proxy.
+            copy of the page. Clear this site’s data in the browser, or the cache of your reverse proxy.
           </p>
         ) : (
           <p>This tab still runs the previous version. It reloads when you change pages.</p>
@@ -164,11 +165,15 @@ function Brand() {
 function Version() {
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
   if (!status) return null;
-  const label = status.version;
+  // An unreleased build (edge, nightly) has changes past `version`, so it shows its own name.
+  const label = status.build ?? status.version;
+  const channel = status.build ? buildChannel(status.build) : undefined;
+  const commit = status.commit?.slice(0, 7);
+  const detail = status.build ? `${status.build}, built after ${status.version}${commit ? ` from ${commit}` : ""}` : label;
   return (
     <Link
       to="/system"
-      aria-label={`infinidysk ${label}. System${status.update ? ". Update available" : ""}`}
+      aria-label={`infinidysk ${channel ? `${channel} build ` : ""}${label}. System${status.update ? ". Update available" : ""}`}
       className={cn(
         "hover:bg-sidebar-accent/60 flex items-center gap-2.5 rounded-md border px-2 py-1.5",
         status.update ? "border-warning" : "border-transparent",
@@ -176,8 +181,11 @@ function Version() {
     >
       <HardDrive className="text-muted-foreground size-4 shrink-0" />
       <span className="min-w-0 flex-1">
-        <span className="block text-xs font-medium">infinidysk</span>
-        <span className="text-muted-foreground block truncate font-mono text-xs" title={label}>
+        <span className="flex items-center gap-1.5 text-xs font-medium">
+          infinidysk
+          {channel && <Badge variant="outline">{channel}</Badge>}
+        </span>
+        <span className="text-muted-foreground block truncate font-mono text-xs" title={detail}>
           {label}
         </span>
       </span>
@@ -329,7 +337,7 @@ export function Nav() {
                     aria-hidden
                     className={cn(
                       "min-w-5 rounded-full px-1.5 text-center text-xs leading-5 tabular-nums",
-                      c.warning ? "bg-warning/15 text-warning-text" : "bg-foreground/10 text-muted-foreground",
+                      c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
                     )}
                   >
                     {c.count.toLocaleString()}

@@ -1,3 +1,4 @@
+use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
@@ -533,12 +534,15 @@ impl Endpoint {
 /// One NNTP connection. BODY and STAT requests may be pipelined: queue with
 /// [`send_body`](Self::send_body) / [`send_stat`](Self::send_stat),
 /// [`flush`](Self::flush), then read the replies in order with
-/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat).
+/// [`read_body`](Self::read_body) / [`read_stat`](Self::read_stat). A 222 or 223 that
+/// names another article than the one its request asked for fails as
+/// [`Error::WrongArticle`].
 pub struct Connection {
     stream: BufReader<Metered>,
     line: Vec<u8>,
     write_buf: Vec<u8>,
-    pending: usize,
+    /// Message-ids of the requests sent or queued and not yet answered, oldest first.
+    pending: VecDeque<String>,
     timeout: Duration,
     timing: Timing,
     bandwidth: Option<Arc<Bandwidth>>,
@@ -638,7 +642,7 @@ impl Connection {
             ),
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
-            pending: 0,
+            pending: VecDeque::new(),
             timeout: timeout_after,
             timing: Timing::default(),
             // Set after login, so the connect deadline never covers a local limit wait.
@@ -647,7 +651,13 @@ impl Connection {
         *stage = Stage::Greeting;
         match conn.read_status().await? {
             200 | 201 => {}
-            code => return Err(conn.unexpected(code)),
+            code => {
+                let reply = conn.reply();
+                return Err(match greeting_reply(code, &reply) {
+                    Refusal::Limit => Error::ConnectionLimit { code, reply },
+                    _ => Error::Status { code, reply },
+                });
+            }
         }
         let greeted = Instant::now();
         *stage = Stage::Auth;
@@ -709,8 +719,8 @@ impl Connection {
 
     /// Requests not yet answered by [`read_body`](Self::read_body).
     #[must_use]
-    pub const fn pending(&self) -> usize {
-        self.pending
+    pub fn pending(&self) -> usize {
+        self.pending.len()
     }
 
     /// Fetches and decodes one body (message-id without angle brackets).
@@ -735,26 +745,24 @@ impl Connection {
         self.write_buf.extend_from_slice(command);
         self.write_buf.extend_from_slice(message_id.as_bytes());
         self.write_buf.extend_from_slice(b">\r\n");
-        self.pending += 1;
+        self.pending.push_back(message_id.to_owned());
         Ok(())
     }
 
     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
     pub async fn read_stat(&mut self) -> Result<(), Error> {
-        self.take_pending()?;
+        let requested = self.take_pending()?;
         match self.read_status().await? {
-            223 => Ok(()),
+            223 => check_reply_id(&self.line, &requested),
             423 | 430 | 451 => Err(Error::NotFound),
             code => Err(self.unexpected(code)),
         }
     }
 
-    fn take_pending(&mut self) -> Result<(), Error> {
-        self.pending = self
-            .pending
-            .checked_sub(1)
-            .ok_or(Error::InvalidArgument("no pending request"))?;
-        Ok(())
+    fn take_pending(&mut self) -> Result<String, Error> {
+        self.pending
+            .pop_front()
+            .ok_or(Error::InvalidArgument("no pending request"))
     }
 
     /// Waits silently on an idle connection until the provider closes it or sends
@@ -778,7 +786,7 @@ impl Connection {
     /// close. Best effort within [`QUIT_WAIT`]. With replies still owed it only closes,
     /// since QUIT would queue behind them.
     pub async fn quit(mut self) {
-        if self.pending > 0 {
+        if !self.pending.is_empty() {
             return;
         }
         self.write_buf.clear();
@@ -815,9 +823,9 @@ impl Connection {
 
     /// [`read_body`](Self::read_body), sending decoded bytes to `progress` as they arrive
     /// once it is wanted.
-    /// With `expect`, an article posted elsewhere (its `=ypart` offset or announced length
+    /// With `expect`, an article posted elsewhere (its `=ypart` offset
     /// does not fit) fails as [`Error::Placement`] before any byte reaches `progress`, and
-    /// so does one whose decoded length does not fit, once it is read to its end.
+    /// a mismatched announced length withholds progress until decoded length is known.
     /// `replied` runs once the status line is in.
     pub async fn read_body_with(
         &mut self,
@@ -825,7 +833,7 @@ impl Connection {
         expect: Option<Expect>,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
-        self.take_pending()?;
+        let requested = self.take_pending()?;
         self.timing = Timing::default();
         let code = self.read_status().await?;
         replied();
@@ -834,7 +842,9 @@ impl Connection {
             link.set(Phase::Transfer);
         }
         match code {
-            222 => {}
+            // Before any line of the article is read, so nothing of another article is
+            // decoded, published or delivered.
+            222 => check_reply_id(&self.line, &requested)?,
             // 451 is a provider-specific "article unavailable".
             423 | 430 | 451 => return Err(Error::NotFound),
             code => return Err(self.unexpected(code)),
@@ -857,6 +867,7 @@ impl Connection {
             return self.fail_drained(Error::Yenc("missing =ybegin size")).await;
         };
 
+        let wrong_offset = |offset| expect.is_some_and(|expect| expect.offset != offset);
         let misplaced = |offset: u64, len: usize| {
             expect.is_some_and(|expect| !expect.admits(offset, len as u64))
         };
@@ -884,7 +895,7 @@ impl Connection {
                 Some((begin, len)) => (offset, expected) = (begin, len),
                 None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
             }
-            if misplaced(offset, expected) {
+            if wrong_offset(offset) {
                 return self.fail_drained(placement(offset, expected, None)).await;
             }
             checked = true;
@@ -916,7 +927,7 @@ impl Connection {
                 crc = crc32(crc, &data[decoded..]);
                 if !checked && data.len() > decoded {
                     checked = true;
-                    wrong = misplaced(offset, expected);
+                    wrong = wrong_offset(offset);
                 }
                 // Before anything of it is published: `checked` is set by the first
                 // decoded byte, and nothing is published before that.
@@ -929,6 +940,7 @@ impl Connection {
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
             if !wrong
+                && !misplaced(offset, expected)
                 && let Some(progress) = progress
                 && len > sent
                 && progress.wanted.load(Ordering::Relaxed)
@@ -940,7 +952,7 @@ impl Connection {
             match end {
                 DecodeEnd::None => {}
                 DecodeEnd::Article => {
-                    if wrong || (!checked && misplaced(offset, expected)) {
+                    if wrong || (!checked && wrong_offset(offset)) {
                         return Err(placement(offset, expected, None));
                     }
                     // Without `=yend`, only the length shows the article is whole.
@@ -963,7 +975,7 @@ impl Connection {
                         }
                     } else if self.line.starts_with(b"part ") {
                         match parse_ypart(&self.line) {
-                            Some((begin, len)) if misplaced(begin, len) => {
+                            Some((begin, len)) if wrong_offset(begin) => {
                                 return self.fail_drained(placement(begin, len, None)).await;
                             }
                             Some((begin, len)) => {
@@ -985,7 +997,7 @@ impl Connection {
                         let key: &[u8] = if part.is_some() { b"pcrc32" } else { b"crc32" };
                         let posted = crc_field(&self.line, key);
                         self.drain().await?;
-                        if !checked && misplaced(offset, expected) {
+                        if !checked && wrong_offset(offset) {
                             return Err(placement(offset, expected, None));
                         }
                         if let Some(expected) = posted
@@ -1032,7 +1044,7 @@ impl Connection {
         match self.read_status().await? {
             281 => return Ok(()),
             381 => {}
-            code => return Err(self.rejected(code)),
+            code => return Err(self.login_failed(code, password)),
         }
         self.write_buf.extend_from_slice(b"AUTHINFO PASS ");
         self.write_buf.extend_from_slice(password.as_bytes());
@@ -1040,7 +1052,7 @@ impl Connection {
         self.flush().await?;
         match self.read_status().await? {
             281 => Ok(()),
-            code => Err(self.rejected(code)),
+            code => Err(self.login_failed(code, password)),
         }
     }
 
@@ -1113,23 +1125,29 @@ impl Connection {
         }
     }
 
-    fn rejected(&self, code: u16) -> Error {
-        Error::AuthRejected {
-            code,
-            reply: self.reply(),
+    /// A failed AUTHINFO reply as a rejected login, a connection limit, or an
+    /// unexplained status. Classified on the server's own words; the password is masked
+    /// in the whole reply before it is cut to length, in case the server echoes it.
+    fn login_failed(&self, code: u16, password: &str) -> Error {
+        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
+        let refusal = login_reply(code, &text);
+        let reply = if password.is_empty() {
+            clean_reply(&text)
+        } else {
+            clean_reply(&text.replace(password, "***"))
+        };
+        match refusal {
+            Refusal::Limit => Error::ConnectionLimit { code, reply },
+            Refusal::Login => Error::AuthRejected { code, reply },
+            Refusal::Unexplained => Error::Status { code, reply },
         }
     }
 
     /// Text of the status line just read, cleaned for logs.
     fn reply(&self) -> Box<str> {
-        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
-        let reply: String = text.chars().filter(|c| !c.is_control()).collect();
-        let reply = reply.trim();
-        let mut end = reply.len().min(MAX_REPLY_LEN);
-        while !reply.is_char_boundary(end) {
-            end -= 1;
-        }
-        reply[..end].into()
+        clean_reply(&String::from_utf8_lossy(
+            self.line.get(3..).unwrap_or_default(),
+        ))
     }
 
     /// Skips lines through the article terminator.
@@ -1148,16 +1166,143 @@ impl Connection {
     }
 }
 
-pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
-    if message_id.is_empty()
-        || message_id.len() > MAX_MESSAGE_ID_LEN
-        || !message_id
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+/// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
+fn clean_reply(text: &str) -> Box<str> {
+    let reply: String = text.chars().filter(|c| !c.is_control()).collect();
+    let reply = reply.trim();
+    let mut end = reply.len().min(MAX_REPLY_LEN);
+    while !reply.is_char_boundary(end) {
+        end -= 1;
+    }
+    reply[..end].into()
+}
+
+/// What a refused greeting or login says about the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// No free connection for this account; the login itself may be fine.
+    Limit,
+    /// The credentials or the account were refused.
+    Login,
+    /// Nothing definite: treated like any other failed connect.
+    Unexplained,
+}
+
+/// A greeting other than 200 or 201: only explicit connection-limit text is definite.
+fn greeting_reply(code: u16, reply: &str) -> Refusal {
+    if matches!(code, 400 | 481 | 482 | 502) && names_connection_limit(reply) {
+        Refusal::Limit
+    } else {
+        Refusal::Unexplained
+    }
+}
+
+/// A refused `AUTHINFO USER` or `AUTHINFO PASS`. Connection-limit text comes first:
+/// providers send it with 481 too (as SABnzbd and the C# client also treat it).
+fn login_reply(code: u16, reply: &str) -> Refusal {
+    match code {
+        400 | 481 | 482 | 502 if names_connection_limit(reply) => Refusal::Limit,
+        // RFC 4643 §2.3.2: 481 rejected, 482 out of sequence; RFC 2980: 452 rejected.
+        452 | 481 | 482 => Refusal::Login,
+        500 | 502 if names_login_problem(reply) => Refusal::Login,
+        _ => Refusal::Unexplained,
+    }
+}
+
+/// "Too many connections", "connection limit (8) reached", "maximum 20 connections".
+/// Byte and download quotas are account problems, not connection limits.
+fn names_connection_limit(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    if ["quota", "byte", "download"]
+        .iter()
+        .any(|w| lower.contains(w))
     {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let connections = |w: &&str| matches!(*w, "connection" | "connections" | "sessions" | "logins");
+    words.iter().enumerate().any(|(i, word)| {
+        let ahead = |skip: usize, within: usize| words.iter().skip(i + skip).take(within);
+        match *word {
+            "connection" | "connections" => words.get(i + 1) == Some(&"limit"),
+            "too" if words.get(i + 1) == Some(&"many") => {
+                ahead(2, 3).any(|w| connections(w) || *w == "users")
+            }
+            "max" | "maximum" => ahead(1, 3).any(connections),
+            _ => false,
+        }
+    })
+}
+
+/// Words a 500 or 502 to AUTHINFO uses for refused credentials or a closed account.
+fn names_login_problem(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    [
+        "username",
+        "password",
+        "authen",
+        "invalid",
+        "access denied",
+        "account",
+        "expired",
+        "suspended",
+        "disabled",
+        "credits",
+        "paym",
+        "quota",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
+}
+
+pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
+    if !is_message_id(message_id.as_bytes()) {
         return Err(Error::InvalidArgument("message-id"));
     }
     Ok(())
+}
+
+/// A message-id without its angle brackets that we would send.
+fn is_message_id(id: &[u8]) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && b != b'<' && b != b'>')
+}
+
+/// Checks the message-id a 222 or 223 status line names against the one requested.
+/// The id is the first word after the code, or the second when the first is the article
+/// number; later words are free text. A reply without one (`222 body follows`, `223 0`)
+/// passes. A named id must match byte for byte: two ids differing only in case are two
+/// articles. A word that starts like an id but is not one we could have sent (`<`, `<>`,
+/// `<a`, `<a><b>`) fails as [`Error::Protocol`], never as another article.
+fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
+    let mut words = line
+        .get(3..)
+        .unwrap_or_default()
+        .split(u8::is_ascii_whitespace)
+        .filter(|word| !word.is_empty());
+    let mut word = words.next();
+    if word.is_some_and(|w| w.iter().all(u8::is_ascii_digit)) {
+        word = words.next();
+    }
+    let Some(word) = word.filter(|w| w.first() == Some(&b'<')) else {
+        return Ok(());
+    };
+    match word.strip_prefix(b"<").and_then(|w| w.strip_suffix(b">")) {
+        Some(id) if is_message_id(id) => {
+            if id == requested.as_bytes() {
+                Ok(())
+            } else {
+                Err(Error::WrongArticle)
+            }
+        }
+        _ => Err(Error::Protocol),
+    }
 }
 
 fn is_terminator(line: &[u8]) -> bool {
@@ -1283,5 +1428,39 @@ mod tests {
         payment.await;
         assert_eq!(conn.stream.get_ref().unpaid, 0);
         assert_eq!(usage.used(), debt);
+    }
+
+    #[test]
+    fn a_reply_id_is_checked_only_where_the_id_belongs() {
+        let check = |line: &str| check_reply_id(line.as_bytes(), "a@test");
+        // Named and matching, with or without the article number.
+        assert!(check("222 0 <a@test> body follows\r\n").is_ok());
+        assert!(check("223 <a@test>\r\n").is_ok());
+        assert!(check("222 12\t<a@test>\r\n").is_ok());
+        // Omitted: short replies pass, and free text after the id field is never read.
+        assert!(check("222 body follows\r\n").is_ok());
+        assert!(check("223 0\r\n").is_ok());
+        assert!(check("222\r\n").is_ok());
+        assert!(check("222 0 body follows <b@test>\r\n").is_ok());
+        // Another article, including one differing only in case.
+        assert!(matches!(
+            check("223 0 <b@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        assert!(matches!(
+            check("222 <A@test>\r\n"),
+            Err(Error::WrongArticle)
+        ));
+        // A damaged id where the server meant to send one.
+        for line in [
+            "222 0 <\r\n",
+            "222 0 <>\r\n",
+            "223 <a@test\r\n",
+            "222 0 <a b>\r\n",
+            "222 0 <a@test><b@test>\r\n",
+            "223 0 <<a@test>>\r\n",
+        ] {
+            assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
+        }
     }
 }

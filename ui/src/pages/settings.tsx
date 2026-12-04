@@ -4,6 +4,7 @@ import {
   ArrowRight,
   CircleAlert,
   Copy,
+  ExternalLink,
   Eye,
   KeyRound,
   Loader2,
@@ -16,7 +17,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
-import { copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
+import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewRequest, previewTitle } from "../library";
 import { BackupsPanel } from "../backups";
 import { MaintenancePanel } from "../maintenance";
@@ -54,6 +55,7 @@ import {
   SettingsSection,
   SettingsPanel,
   Status,
+  TextList,
   Toggle,
   useDiscardGuard,
 } from "../ui";
@@ -156,7 +158,7 @@ const categories = [
     group: "System",
     slug: "network",
     title: "Network",
-    description: "How Arrs and browsers reach infinidysk, and how it identifies clients behind a reverse proxy",
+    description: "How Arrs and browsers reach infinidysk, how it identifies clients behind a reverse proxy, and whether it looks for new versions",
   },
   {
     group: "System",
@@ -287,15 +289,34 @@ function SecretField({
   const name = /^[A-Z]{2}/.test(label) ? label : label.toLowerCase();
   // A plain password is a short control; keys with buttons need the full width.
   const short = !generate && !reveal && !action;
-  const show = async () => {
-    if (!reveal) return;
+  const loadKey = async (): Promise<string> => {
+    if (!reveal) throw new Error("This key cannot be revealed");
+    return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }))).value;
+  };
+  const reason = (e: unknown) => (e instanceof Error ? e.message : "Could not reveal the key");
+  const show = () => {
     setFailed(undefined);
-    try {
-      const key = await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal } } }));
-      setRevealed(key.value);
-    } catch (e) {
-      setFailed(e instanceof Error ? e.message : "Could not reveal the key");
-    }
+    void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
+  };
+  // A stored key copies without a Reveal first. Copy fetches it but leaves it masked; only Reveal shows it. The
+  // clipboard write starts inside the click (copyPending), so Safari accepts it.
+  const copy = () => {
+    setFailed(undefined);
+    let keyFailed = false;
+    const copied =
+      plain != null
+        ? copyText(plain)
+        : copyPending(
+            loadKey().catch((e: unknown) => {
+              keyFailed = true;
+              setFailed(reason(e));
+              throw e;
+            }),
+          );
+    void copied
+      .then(() => toast.success("Copied"))
+      // A key that failed to load already shows its reason under the field.
+      .catch((e: Error) => keyFailed || toast.error(e.message));
   };
   return (
     <Field
@@ -326,8 +347,13 @@ function SecretField({
           }}
         />
         {reveal && stored && !revealed && (
-          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={() => void show()}>
+          <IconButton variant="outline" size="icon" label={`Reveal ${name}`} onClick={show}>
             <Eye />
+          </IconButton>
+        )}
+        {(plain || (reveal && stored)) && (
+          <IconButton variant="outline" size="icon" label={`Copy ${name}`} onClick={copy}>
+            <Copy />
           </IconButton>
         )}
         {generate && !locked && (
@@ -343,20 +369,6 @@ function SecretField({
             <KeyRound />
             Generate
           </Button>
-        )}
-        {plain && (
-          <IconButton
-            variant="outline"
-            size="icon"
-            label={`Copy ${name}`}
-            onClick={() =>
-              void copyText(plain)
-                .then(() => toast.success("Copied"))
-                .catch((e: Error) => toast.error(e.message))
-            }
-          >
-            <Copy />
-          </IconButton>
         )}
         {!locked && action}
       </div>
@@ -453,6 +465,8 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
           <Input
             aria-label="Folder as the Arrs see it"
             className="order-last col-span-2 font-mono sm:order-none sm:col-span-1"
+            // Empty means the same path, so the folder here is the example.
+            placeholder={d.path || "/tv"}
             pattern="/.*"
             disabled={locked}
             value={d.arr_path}
@@ -554,6 +568,47 @@ function RestartBanner({ required }: { required: boolean }) {
   );
 }
 
+const API_DOCS = "https://www.infinidysk.com/v2/reference/api/";
+
+/**
+ * Where scripts find the admin API: the docs, the OpenAPI spec and, when on, the API browser.
+ * `browser` is undefined while the status loads, so neither the button nor the hint flashes.
+ */
+function ApiReference({ browser }: { browser: boolean | undefined }) {
+  const links: [string, string][] = [
+    [API_DOCS, "Read the API docs"],
+    ["/api/v1/openapi.json", "Open the OpenAPI spec"],
+  ];
+  if (browser) links.push(["/api/v1/docs", "Open the API browser"]);
+  return (
+    <Field
+      label="API reference"
+      hint={
+        <>
+          Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in.
+          {browser === false && (
+            <>
+              {" "}
+              Start infinidysk with <code>INFINIDYSK_API_DOCS=true</code> to try calls in the API browser.
+            </>
+          )}
+        </>
+      }
+    >
+      <div className="flex flex-wrap gap-2">
+        {links.map(([href, text]) => (
+          <Button key={href} variant="outline" size="sm" asChild>
+            <a href={href} target="_blank" rel="noreferrer">
+              <ExternalLink />
+              {text}
+            </a>
+          </Button>
+        ))}
+      </div>
+    </Field>
+  );
+}
+
 export function Settings() {
   const { category: slug } = useParams();
   const category = categories.find((c) => c.slug === slug);
@@ -563,7 +618,7 @@ export function Settings() {
   const status = useQuery({
     queryKey: ["status"],
     queryFn: () => body(api.GET("/api/v1/status")),
-    enabled: slug === "mount",
+    enabled: slug === "mount" || slug === "access",
   }).data;
   const [draft, setDraft] = useState<Doc | null>(null);
   const [preview, setPreview] = useState<PreviewRequest | null>(null);
@@ -685,7 +740,8 @@ export function Settings() {
                     id="sab-url-base"
                     label="URL base"
                     value={address.pathname.replace(/\/+$/, "")}
-                    placeholder="Leave empty"
+                    placeholder="–"
+                    hint={address.pathname.replace(/\/+$/, "") ? undefined : "None. Leave URL base empty in the Arr."}
                   />
                   <SecretField
                     id="sab-key"
@@ -773,7 +829,7 @@ export function Settings() {
                   <p className="text-muted-foreground text-xs">
                     {saved.imports.strategy === "symlinks" ? (
                       <>
-                        Symlinks point into the mount, so it must be up here and on the media server's host (
+                        Symlinks point into the mount, so it must be up here and on the media server’s host (
                         <Link to="/settings/mount" className={inlineLink}>
                           Settings → Mount
                         </Link>
@@ -821,7 +877,7 @@ export function Settings() {
                     <Field
                       id="strm-dir"
                       label={label("Completed STRM directory", "imports.strm_dir")}
-                      hint="An absolute path, shared with your Arrs: each download's STRM files are written here for them to import. Created if missing."
+                      hint="An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing."
                       error={invalid("imports.strm_dir")}
                     >
                       <Input
@@ -1096,6 +1152,11 @@ export function Settings() {
                 <MaintenancePanel
                   value={draft.maintenance}
                   locked={locked}
+                  invalid={invalid}
+                  unreadScopeDirty={
+                    draft.maintenance.unread_days !== saved.maintenance.unread_days ||
+                    !same(draft.maintenance.unread_categories, saved.maintenance.unread_categories)
+                  }
                   onChange={(maintenance) => setDraft((d) => (d ? { ...d, maintenance } : d))}
                 />
               </Section>
@@ -1184,7 +1245,7 @@ export function Settings() {
                   <Toggle
                     id="rclone-rc-enabled"
                     label={label("Notify rclone of directory changes", "rclone_rc.enabled")}
-                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Changes take effect after restart."
+                    hint="For an external WebDAV mount when the built-in FUSE mount is not available. Takes effect after a restart."
                     disabled={locked("rclone_rc.enabled")}
                     checked={draft.rclone_rc.enabled}
                     onChange={(enabled) => patch("rclone_rc", { enabled })}
@@ -1365,7 +1426,7 @@ export function Settings() {
                     label={label(
                       "Issuer URL",
                       "auth.oidc.issuer",
-                      "Your identity provider's issuer, exactly as it publishes it. Leave empty to turn SSO off.",
+                      "Your identity provider’s issuer, exactly as it publishes it. Leave empty to turn SSO off.",
                     )}
                     hint="Such as https://auth.example.com/application/o/infinidysk/ or https://keycloak.example.com/realms/media."
                     error={invalid("auth.oidc.issuer")}
@@ -1475,6 +1536,7 @@ export function Settings() {
                     hint="For scripts and scrapers calling the admin API."
                     onChange={(api_key) => patch("auth", { api_key })}
                   />
+                  <ApiReference browser={status?.api_docs} />
                   <Toggle
                     id="prometheus"
                     label={label("Prometheus metrics", "metrics.prometheus")}
@@ -1550,6 +1612,21 @@ export function Settings() {
                     />
                   </Field>
                 </SettingsPanel>
+                <SettingsPanel title="Updates">
+                  <Toggle
+                    id="update-check"
+                    label={label("Check for new versions", "update.check")}
+                    hint={
+                      <>
+                        Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no
+                        request is made and System offers no update.
+                      </>
+                    }
+                    disabled={locked("update.check")}
+                    checked={draft.update.check}
+                    onChange={(check) => patch("update", { check })}
+                  />
+                </SettingsPanel>
               </Section>
             )}
           </form>
@@ -1595,53 +1672,6 @@ export function Settings() {
         </div>
       )}
     </>
-  );
-}
-
-function TextList({
-  value,
-  locked,
-  onChange,
-  item,
-  placeholder,
-  empty,
-}: {
-  value: string[];
-  locked: boolean;
-  onChange: (value: string[]) => void;
-  item: string;
-  placeholder: string;
-  empty: string;
-}) {
-  return (
-    <div className="space-y-2">
-      {value.map((entry, i) => (
-        <div key={i} className="flex gap-2">
-          <Input
-            aria-label={`${item} ${i + 1}`}
-            className="font-mono"
-            placeholder={placeholder}
-            spellCheck={false}
-            autoCapitalize="off"
-            disabled={locked}
-            value={entry}
-            onChange={(e) => onChange(value.map((p, j) => (j === i ? e.target.value : p)))}
-          />
-          {!locked && (
-            <IconButton size="icon" label={`Remove ${item.toLowerCase()} ${i + 1}`} onClick={() => onChange(value.filter((_, j) => j !== i))}>
-              <Trash2 />
-            </IconButton>
-          )}
-        </div>
-      ))}
-      {value.length === 0 && <p className="text-muted-foreground">{empty}</p>}
-      {!locked && (
-        <Button type="button" variant="outline" size="sm" onClick={() => onChange([...value, ""])}>
-          <Plus />
-          Add {item.split(" ").pop()?.toLowerCase()}
-        </Button>
-      )}
-    </div>
   );
 }
 

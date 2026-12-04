@@ -103,11 +103,12 @@ pub struct Run {
     error: Option<String>,
 }
 
-/// Decoded article data downloaded in a timed run: a warm-up, then the measured window.
+/// NNTP data received in a timed run: a warm-up, then the measured window.
 #[derive(Clone, Copy, Debug, Default, Serialize, ToSchema)]
 pub struct Sample {
     depth: usize,
-    /// Downloaded so far, warm-up included; it counts against a quota.
+    /// NNTP bytes received since the first request, warm-up included; they count against
+    /// the quota.
     bytes: u64,
     elapsed_ms: u64,
     /// Planned length of the run, warm-up included.
@@ -116,12 +117,14 @@ pub struct Sample {
     warming: bool,
     articles: usize,
     failed: usize,
-    /// Over the measured window.
+    /// Decimal MB per second of NNTP data received during the measured window; since
+    /// the start while warming up.
     mb_per_s: f64,
 }
 
 #[derive(Clone, Serialize, Deserialize, ToSchema)]
 pub struct Speed {
+    /// Decimal MB per second of NNTP data received during the measured window.
     mb_per_s: f64,
     /// Unix milliseconds.
     at: i64,
@@ -498,8 +501,8 @@ async fn run(
                     });
                 };
                 let phase = |text: String| edit(index, &|r| r.phase.clone_from(&text));
-                let usage = admin.live.quotas().usage(provider.id);
-                let measured = measure(kind, provider, proxy, usage, &ids, &progress, &phase);
+                let quota = admin.live.quotas().usage(provider.id);
+                let measured = measure(kind, provider, proxy, &quota, &ids, &progress, &phase);
                 tokio::select! {
                     biased;
                     reason = test_cancelled(cancel, &mut routes, generation) => Err(Stop::Cancelled(reason)),
@@ -591,21 +594,19 @@ async fn measure(
     kind: Kind,
     provider: &config::Provider,
     proxy: &ProviderRoute,
-    usage: Arc<Usage>,
+    quota: &Arc<Usage>,
     ids: &[String],
     progress: &(dyn Fn(Sample) + Sync),
     phase: &(dyn Fn(String) + Sync),
 ) -> Result<Measured, String> {
-    let endpoint = app::endpoint(provider, proxy)
-        .map_err(|e| e.to_string())?
-        .with_usage(usage);
+    let endpoint = app::endpoint(provider, proxy).map_err(|e| e.to_string())?;
     let connections = usize::from(provider.max_connections);
     match kind {
         Kind::Speed => {
             phase("measuring download speed".to_owned());
             let depth = provider.pipeline_depth.into();
             let timing = (0, SPEED_WARMUP, SPEED_WINDOW);
-            sample(endpoint, connections, depth, ids, timing, progress)
+            sample(endpoint, quota, connections, depth, ids, timing, progress)
                 .await
                 .map(Measured::Speed)
         }
@@ -616,8 +617,16 @@ async fn measure(
                 let connections = TUNE_CONNECTIONS.min(connections);
                 // Each depth starts on other articles than the last.
                 let timing = (i * ids.len() / DEPTHS.len(), TUNE_WARMUP, TUNE_WINDOW);
-                let sample =
-                    sample(endpoint.clone(), connections, depth, ids, timing, progress).await?;
+                let sample = sample(
+                    endpoint.clone(),
+                    quota,
+                    connections,
+                    depth,
+                    ids,
+                    timing,
+                    progress,
+                )
+                .await?;
                 samples.push(sample);
             }
             Ok(best_depth(&samples)
@@ -636,14 +645,37 @@ impl Drop for Abort<'_> {
     }
 }
 
+/// Bytes this test's connections had read, and when.
+#[derive(Clone, Copy)]
+struct Reading {
+    at: Instant,
+    bytes: u64,
+}
+
+impl Reading {
+    fn of(meter: &Usage) -> Self {
+        Self {
+            at: Instant::now(),
+            bytes: meter.used(),
+        }
+    }
+
+    /// Decimal MB per second from `self` to `to`.
+    fn rate_to(self, to: Self) -> f64 {
+        rate(to.bytes - self.bytes, to.at.duration_since(self.at))
+    }
+}
+
 /// Downloads `ids` round and round from `offset` through a pool of its own, with
-/// `connections × depth` requests in flight, for `warmup` then `window`. Handshakes are
-/// not timed. Fails once the provider's quota is used up.
-// ponytail: counts decoded bytes of whole articles, so yEnc overhead and the article cut
-// off by the window are left out; meter the socket if that skew ever matters.
+/// `connections × depth` requests in flight, for `warmup` then `window`. Rates the NNTP
+/// bytes its own connections read between two readings, so yEnc framing and the article
+/// the window cuts off count, and TLS overhead does not. Those bytes count against
+/// `quota` too. Prewarmed connections log in before the run; one opened later logs in
+/// inside it. Stops early once the provider's quota is used up.
 #[allow(clippy::significant_drop_tightening)] // False positive: `_abort` borrows `pool` to the end.
 async fn sample(
     endpoint: Endpoint,
+    quota: &Arc<Usage>,
     connections: usize,
     depth: usize,
     ids: &[String],
@@ -656,6 +688,10 @@ async fn sample(
         idle_timeout: warmup + window,
         min_connections: connections,
     };
+    // Only this pool's connections add to `meter`; production traffic on the provider
+    // adds to `quota` alone.
+    let meter = Arc::new(Usage::within(Arc::clone(quota)));
+    let endpoint = endpoint.with_usage(Arc::clone(&meter));
     let pool = Pool::new(endpoint, config, Downloads::new(connections * depth))
         .map_err(|e| e.to_string())?;
     let _abort = Abort(&pool);
@@ -667,11 +703,11 @@ async fn sample(
     let in_flight = connections * depth;
     let mut ids = ids.iter().cycle().skip(offset);
     let mut fetches = FuturesUnordered::new();
+    // Nothing is requested before the first poll below, so `opened` holds no article bytes.
     fetches.extend(ids.by_ref().take(in_flight).map(|id| pool.body(id)));
-    let start = Instant::now();
-    let warmed = start + warmup;
-    let warm = tokio::time::sleep_until(warmed.into());
-    let deadline = tokio::time::sleep_until((warmed + window).into());
+    let opened = Reading::of(&meter);
+    let warm = tokio::time::sleep_until((opened.at + warmup).into());
+    let deadline = tokio::time::sleep_until((opened.at + warmup + window).into());
     tokio::pin!(warm, deadline);
     let mut sample = Sample {
         depth,
@@ -679,23 +715,24 @@ async fn sample(
         warming: true,
         ..Sample::default()
     };
-    // Bytes downloaded during the warm-up.
-    let mut base = None;
+    // Taken when the warm-up actually ended, so a late wake-up does not stretch the window.
+    let mut warmed = None;
     let mut last_error = None;
-    loop {
-        tokio::select! {
+    let end = loop {
+        let now = tokio::select! {
             biased;
-            () = &mut warm, if base.is_none() => {
-                base = Some(sample.bytes);
+            () = &mut warm, if warmed.is_none() => {
+                // Also this round's reading: a second one, nanoseconds later, would rate
+                // one socket read over almost no time.
+                let now = Reading::of(&meter);
+                warmed = Some(now);
                 sample.warming = false;
+                now
             }
-            () = &mut deadline => break,
+            () = &mut deadline => break Reading::of(&meter),
             Some(next) = fetches.next() => {
                 match next {
-                    Ok(body) => {
-                        sample.articles += 1;
-                        sample.bytes += body.data.len() as u64;
-                    }
+                    Ok(_) => sample.articles += 1,
                     // The pool's last connect failure names the proxy when that failed.
                     Err(NntpError::Unavailable) => {
                         return Err(pool.connect_error().map_or_else(
@@ -706,7 +743,10 @@ async fn sample(
                     Err(error @ (NntpError::Proxy(_) | NntpError::Tunnel(_))) => {
                         return Err(error.connect_problem());
                     }
-                    Err(error @ NntpError::AuthRejected { .. }) => return Err(error.to_string()),
+                    Err(
+                        error @ (NntpError::AuthRejected { .. }
+                        | NntpError::ConnectionLimit { .. }),
+                    ) => return Err(error.connect_problem()),
                     Err(error) => {
                         sample.failed += 1;
                         last_error = Some(error);
@@ -718,17 +758,17 @@ async fn sample(
                 if let Some(id) = ids.next() {
                     fetches.push(pool.body(id));
                 }
+                Reading::of(&meter)
             }
-        }
-        sample.elapsed_ms = millis(start.elapsed());
-        sample.mb_per_s = match base {
-            None => rate(sample.bytes, start.elapsed()),
-            Some(base) => rate(sample.bytes - base, warmed.elapsed()),
         };
+        sample.bytes = now.bytes - opened.bytes;
+        sample.elapsed_ms = millis(now.at.duration_since(opened.at));
+        sample.mb_per_s = warmed.unwrap_or(opened).rate_to(now);
         progress(sample);
-    }
-    sample.elapsed_ms = millis(start.elapsed());
-    sample.mb_per_s = rate(sample.bytes - base.unwrap_or(0), warmed.elapsed());
+    };
+    sample.bytes = end.bytes - opened.bytes;
+    sample.elapsed_ms = millis(end.at.duration_since(opened.at));
+    sample.mb_per_s = warmed.unwrap_or(opened).rate_to(end);
     if sample.articles == 0 || sample.failed * 10 > sample.articles + sample.failed {
         let reason = last_error.map_or_else(|| "no article arrived".to_owned(), |e| e.to_string());
         return Err(format!(
@@ -737,6 +777,9 @@ async fn sample(
             sample.articles + sample.failed
         ));
     }
+    // The final reading can hold bytes no progress update showed, such as the cut-off
+    // article's.
+    progress(sample);
     Ok(sample)
 }
 
@@ -833,6 +876,9 @@ async fn save_depth(
 
 #[cfg(test)]
 mod tests {
+    use infinidysk_nntp::TlsMode;
+    use infinidysk_testkit::{Corpus, LoopbackServer};
+
     use super::*;
 
     #[test]
@@ -884,5 +930,129 @@ mod tests {
             serde_json::to_value(&new).ok(),
             Some(serde_json::json!({ "mb_per_s": 1.0, "at": 2, "route": "socks5" }))
         );
+    }
+
+    /// Two test articles, the provider's quota counter, and a plain endpoint to the server.
+    async fn loopback() -> (
+        LoopbackServer,
+        Vec<infinidysk_testkit::Article>,
+        Arc<Usage>,
+        Endpoint,
+    ) {
+        let corpus = Corpus::generate(1025, 2, 100_000);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .expect("the loopback server starts");
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("a plain loopback endpoint is valid");
+        (
+            server,
+            corpus.articles,
+            Arc::new(Usage::default()),
+            endpoint,
+        )
+    }
+
+    fn status_line(id: &str) -> u64 {
+        format!("222 0 <{id}> body follows\r\n").len() as u64
+    }
+
+    const WARM_UP: Duration = Duration::from_millis(100);
+
+    #[tokio::test]
+    async fn the_window_counts_wire_bytes_and_the_article_it_cuts_off() {
+        let (server, articles, quota, endpoint) = loopback().await;
+        let [a, b] = [&articles[0], &articles[1]];
+        // a is held until well after the warm-up, so every byte arrives in the window.
+        let (asked, release) = server.hold_article(&a.message_id);
+        let held = WARM_UP * 5;
+        tokio::spawn(async move {
+            let _ = asked.await;
+            tokio::time::sleep(held).await;
+            let _ = release.send(());
+        });
+        // b's data lines arrive; its `=yend` trailer is held past the window.
+        let (_arrived, _release) = server.hold_trailer(&b.message_id);
+        let ids = [a.message_id.clone(), b.message_id.clone()];
+        // Production traffic on the same provider while the test runs.
+        let shown = Mutex::new(None);
+        let production = |update: Sample| {
+            quota.set_used(quota.used() + 5_000_000);
+            *shown.lock().unwrap_or_else(PoisonError::into_inner) = Some(update);
+        };
+        // Long enough for a loaded machine to read both articles' data.
+        let window = Duration::from_secs(2);
+        let sample = sample(
+            endpoint,
+            &quota,
+            1,
+            1,
+            &ids,
+            (0, WARM_UP, window),
+            &production,
+        )
+        .await
+        .expect("the sample succeeds");
+
+        let cut = b
+            .wire
+            .windows(5)
+            .rposition(|w| w == b"=yend")
+            .expect("a yEnc article has a trailer");
+        let expected = status_line(&a.message_id)
+            + a.wire.len() as u64
+            + status_line(&b.message_id)
+            + cut as u64;
+        assert_eq!(sample.bytes, expected);
+        let shown = shown
+            .into_inner()
+            .unwrap_or_else(PoisonError::into_inner)
+            .expect("progress was shown");
+        assert_eq!(
+            (shown.bytes, shown.mb_per_s.to_bits()),
+            (sample.bytes, sample.mb_per_s.to_bits()),
+            "the job shows the final sample"
+        );
+        assert!(expected > 2 * 100_000, "yEnc framing counts");
+        assert_eq!((sample.articles, sample.failed), (1, 0));
+        assert!(
+            quota.used() >= 5_000_000 + expected,
+            "the quota counts the test"
+        );
+        assert!(sample.elapsed_ms >= 2100, "{}", sample.elapsed_ms);
+        // The window runs from the warm-up reading, taken on time while a is held.
+        let observed = rate(
+            expected,
+            Duration::from_millis(sample.elapsed_ms).saturating_sub(WARM_UP),
+        );
+        assert!(
+            (sample.mb_per_s - observed).abs() <= observed * 0.02,
+            "{} MB/s rated, {observed} MB/s observed",
+            sample.mb_per_s
+        );
+    }
+
+    #[tokio::test]
+    async fn bytes_from_the_warm_up_do_not_raise_the_rate() {
+        let (server, articles, quota, endpoint) = loopback().await;
+        let [a, b] = [&articles[0], &articles[1]];
+        // Nothing of b arrives, so all bytes are a's, read during the warm-up.
+        let (_arrived, _release) = server.hold_article(&b.message_id);
+        let ids = [a.message_id.clone(), b.message_id.clone()];
+        let timing = (0, Duration::from_secs(2), Duration::from_millis(300));
+        let sample = sample(endpoint, &quota, 1, 1, &ids, timing, &|_| {})
+            .await
+            .expect("the sample succeeds");
+        assert_eq!(
+            sample.bytes,
+            status_line(&a.message_id) + a.wire.len() as u64
+        );
+        assert!(sample.mb_per_s.abs() < f64::EPSILON, "{}", sample.mb_per_s);
     }
 }

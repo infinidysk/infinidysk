@@ -24,7 +24,7 @@ const BACKEND: [&str; 9] = [
     "/completed-symlinks",
     crate::healthcheck::PATH,
 ];
-const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
+pub(crate) const CSP: &str = "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; \
                    frame-ancestors 'none'; base-uri 'none'; form-action 'self'";
 
 /// The fingerprinted entry script `index.html` loads; it changes with every UI build.

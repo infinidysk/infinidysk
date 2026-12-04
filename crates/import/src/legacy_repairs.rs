@@ -153,7 +153,7 @@ pub async fn stage(config: &Path, db: &Db) -> Result<(), crate::Error> {
             for entry in entries {
                 let entry = match entry { Ok(entry) => entry, Err(error) => { record_error(error); continue; } };
                 let name = entry.file_name();
-                let Some(hash) = name.to_str().map(|name| name.strip_suffix(".h").unwrap_or(name)).filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())) else { continue };
+                let Some(hash) = name.to_str().map(|name| name.trim_suffix(".h")).filter(|name| name.len() == 64 && name.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_lowercase())) else { continue };
                 candidates.insert(hash.to_owned());
             }
             for hash in candidates {

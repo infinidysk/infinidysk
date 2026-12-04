@@ -1,0 +1,274 @@
+//! Checks on the planned outputs: the STAT sample, the first health check and the media
+//! container checks.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::Arc;
+
+use futures_util::{StreamExt as _, stream};
+use infinidysk_core::{BlobId, FileMeta, media, repair::Omitted};
+use infinidysk_db::FirstCheck;
+use infinidysk_nntp::Articles;
+
+use super::articles::{join_all, stat};
+use super::progress::Step;
+use super::{CONCURRENCY, Error, Job, Output, Verifier, Volume, failed, missing};
+
+/// STATs a sample of the outputs' segments; after a confirmed miss outside media, samples
+/// every output as well. An output with a miss is dropped, or fails the import when it is
+/// media; the first miss in media ends the check.
+pub(super) async fn check_articles(
+    job: &Arc<Job>,
+    outputs: Vec<Output>,
+    percent: u8,
+) -> Result<Vec<Output>, Error> {
+    // Each distinct segment once; archive members can share a volume's segments.
+    let keys = outputs
+        .iter()
+        .map(|o| segment_keys(&o.meta, job.source))
+        .collect::<Result<Vec<_>, _>>()?;
+    let total = keys.iter().map(Vec::len).sum();
+    let mut ids = Vec::with_capacity(total);
+    let mut index = HashMap::with_capacity(total);
+    let uses: Vec<Vec<usize>> = keys
+        .into_iter()
+        .map(|keys| {
+            let mut used: Vec<usize> = keys
+                .into_iter()
+                .map(|id| {
+                    *index.entry(id.clone()).or_insert_with(|| {
+                        ids.push(id);
+                        ids.len() - 1
+                    })
+                })
+                .collect();
+            used.dedup();
+            used
+        })
+        .collect();
+    drop(index);
+    // Indexed by key: a set of every media segment cost more than the STATs.
+    let mut fatal = vec![false; ids.len()];
+    for (_, used) in outputs
+        .iter()
+        .zip(&uses)
+        .filter(|(o, _)| o.path.last().and_then(|n| media::kind(n)).is_some())
+    {
+        for &k in used {
+            fatal[k] = true;
+        }
+    }
+    let mut first = media::sample(ids.len(), percent);
+    first.extend(ids.iter().enumerate().filter_map(|(i, key)| {
+        (match key {
+            Checked::Omitted(_) => true,
+            Checked::Named(id) => id.is_empty(),
+        })
+        .then_some(i)
+    }));
+    first.sort_unstable();
+    first.dedup();
+    job.step(Step::Checking, first.len() + 2 * media_outputs(&outputs));
+    let mut missed = stat_all(job, &ids, &first, &fatal).await?;
+    if !missed.is_empty() && !missed.iter().any(|&k| fatal[k]) {
+        let probed: HashSet<usize> = first.into_iter().collect();
+        let more: Vec<usize> = uses
+            .iter()
+            .flat_map(|u| {
+                let n = u.len();
+                media::spread(n, 1, 1, 2 + n / 100)
+                    .into_iter()
+                    .map(|s| u[s])
+            })
+            .filter(|k| !probed.contains(k))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        missed.extend(stat_all(job, &ids, &more, &fatal).await?);
+    }
+    let mut kept = Vec::with_capacity(outputs.len());
+    let mut dropped = None;
+    for (output, used) in outputs.into_iter().zip(&uses) {
+        if !used.iter().any(|k| missed.contains(k)) {
+            kept.push(output);
+            continue;
+        }
+        let name = output.path.join("/");
+        if output.path.last().and_then(|n| media::kind(n)).is_some() {
+            return Err(missing(&name));
+        }
+        tracing::warn!(target: "infinidysk_queue::import", file = %name, reason = "articles missing on every provider", "dropping file");
+        dropped.get_or_insert_with(|| missing(&name));
+    }
+    match dropped {
+        Some(error) if kept.is_empty() => Err(error),
+        _ => Ok(kept),
+    }
+}
+
+/// A segment as the check names it, borrowed from the outputs: a release can list tens of
+/// thousands of segments, and owning each id cost more than the few STATs it samples.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum Checked<'a> {
+    Named(&'a str),
+    /// Boxed: omitted articles are rare, and a small key keeps the index small.
+    Omitted(Box<Omitted>),
+}
+
+fn segment_keys(meta: &FileMeta, source: Option<(BlobId, i64)>) -> Result<Vec<Checked<'_>>, Error> {
+    let spans: Vec<_> = meta
+        .runs()
+        .into_iter()
+        .map(|r| (r.segments, r.offset, r.proof))
+        .collect();
+    let mut keys = Vec::with_capacity(spans.iter().map(|(s, _, _)| s.items.len()).sum());
+    for (segments, mut at, proof) in spans {
+        for segment in &segments.items {
+            let key =
+                Omitted::for_segment(source, segment, segments.sizes_trusted.then_some(at), proof)
+                    .map_err(|_| {
+                        Error::Retry(infinidysk_nntp::Error::Repair(
+                            "invalid omitted article layout",
+                        ))
+                    })?;
+            keys.push(key.map_or_else(
+                || Checked::Named(&segment.id),
+                |key| Checked::Omitted(Box::new(key)),
+            ));
+            at = at
+                .checked_add(u64::from(segment.size))
+                .ok_or_else(|| failed("segment range overflow"))?;
+        }
+    }
+    Ok(keys)
+}
+
+/// Which of `probes`, indices into `ids`, are missing on every provider. Returns at the
+/// first miss in `fatal`, which fails the import whatever the other probes find.
+async fn stat_all(
+    job: &Arc<Job>,
+    ids: &[Checked<'_>],
+    probes: &[usize],
+    fatal: &[bool],
+) -> Result<HashSet<usize>, Error> {
+    // Owned indices: a closure over `&usize` makes the spawned import future fail `Send`.
+    let mut pending = stream::iter(probes.iter().copied().enumerate().map(
+        |(position, index)| async move {
+            let found = match &ids[index] {
+                Checked::Named(id) => stat(job, id).await,
+                Checked::Omitted(key) => match job.omitted(key).await {
+                    Ok(_) => Ok(true),
+                    Err(infinidysk_nntp::Error::NotFound) => Ok(false),
+                    Err(error) => Err(Error::Retry(error)),
+                },
+            };
+            (position, index, found)
+        },
+    ))
+    .buffer_unordered(CONCURRENCY);
+    let mut missed = HashSet::new();
+    let mut inconclusive: Option<(usize, Error)> = None;
+    while let Some((position, index, found)) = pending.next().await {
+        match found {
+            Ok(true) => {}
+            Ok(false) => {
+                missed.insert(index);
+                if fatal[index] {
+                    return Ok(missed);
+                }
+            }
+            Err(error) => {
+                if inconclusive
+                    .as_ref()
+                    .is_none_or(|(first, _)| position < *first)
+                {
+                    inconclusive = Some((position, error));
+                }
+            }
+        }
+    }
+    if let Some((_, error)) = inconclusive {
+        return Err(error);
+    }
+    Ok(missed)
+}
+
+pub(super) fn media_outputs(outputs: &[Output]) -> usize {
+    outputs.iter().filter(|o| is_media(o)).count()
+}
+
+fn is_media(output: &Output) -> bool {
+    output.path.last().and_then(|n| media::kind(n)).is_some()
+}
+
+/// Each output's first health check, by output index. Damage fails the import only for
+/// media; another damaged file just gets no check.
+pub(super) async fn verify(
+    job: &Job,
+    outputs: &[Output],
+    verifier: &dyn Verifier,
+    posted: Option<i64>,
+) -> Result<Vec<Option<FirstCheck>>, Error> {
+    futures_util::future::try_join_all(outputs.iter().map(|output| async move {
+        match verifier.verify(job, output, posted).await {
+            Err(Error::Missing(_) | Error::Failed(_)) if !is_media(output) => Ok(None),
+            result => result,
+        }
+    }))
+    .await
+}
+
+/// Checks each media file's last segment and the container signature at its start.
+pub(super) async fn ready(job: &Arc<Job>, outputs: &[Output]) -> Result<(), Error> {
+    let checks = join_all(
+        outputs
+            .iter()
+            .filter(|o| o.path.last().and_then(|n| media::kind(n)).is_some())
+            .map(|o| {
+                let job = Arc::clone(job);
+                let file = Volume::of(o.path.join("/"), &o.meta);
+                async move { check_ready(&job, &file).await }
+            }),
+    )
+    .await;
+    checks.into_iter().collect()
+}
+
+pub(super) async fn check_ready(job: &Job, file: &Volume) -> Result<(), Error> {
+    let name = &file.name;
+    if let Some((need, valid)) = signature(name)
+        && !valid(&file.read(job, 0, need).await?)
+    {
+        let ext = name.rsplit_once('.').map_or("", |(_, e)| e);
+        if file.crypt.is_some() {
+            return Err(failed(format!(
+                "Not a valid {ext} file after decryption; the archive password is likely \
+                 wrong: {name}"
+            )));
+        }
+        return Err(failed(format!("Not a valid {ext} file: {name}")));
+    }
+    let size = file.plain_size();
+    if size > 0 {
+        file.read(job, size - 1, 1).await?;
+    }
+    Ok(())
+}
+
+/// How many leading bytes show a container's signature, and the check on them.
+fn signature(name: &str) -> Option<(u64, Signature)> {
+    let ext = name.rsplit_once('.')?.1.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "mkv" | "mk3d" | "mka" | "webm" => (4, |b| b.starts_with(&[0x1A, 0x45, 0xDF, 0xA3])),
+        "mp4" | "m4v" | "mov" | "m4a" | "m4b" => (8, |b| {
+            b.len() == 8 && {
+                let size = u32::from_be_bytes([b[0], b[1], b[2], b[3]]);
+                (size >= 8 || size <= 1) && b[4..].iter().all(|c| (0x20..=0x7E).contains(c))
+            }
+        }),
+        "ts" => (189, |b| b.len() == 189 && b[0] == 0x47 && b[188] == 0x47),
+        "m2ts" | "mts" => (197, |b| b.len() == 197 && b[4] == 0x47 && b[196] == 0x47),
+        _ => return None,
+    })
+}
+
+type Signature = fn(&[u8]) -> bool;

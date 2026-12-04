@@ -17,8 +17,8 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub use repair::{
-    Blocklist, Import, Owner, Replacement, all_imports, imports, owner, owner_of_file, replace,
-    replacement_failed, search_again,
+    FailedReplacement, Grabbed, Import, Owner, Plan, Replacement, Requested, Underway, all_imports,
+    current_download, imports, owner, owner_of_file, replace, replacement_failed, resume_search,
 };
 
 /// What the Arr shows in place of a stored secret.
@@ -170,6 +170,9 @@ pub struct SabClient {
     pub enabled: bool,
     /// The categories it downloads into, each with the media the Arr imports from it.
     pub categories: Vec<(String, &'static [Kind])>,
+    /// A route of it sends no category, so SABnzbd files those downloads under its
+    /// default category (`*`).
+    pub uncategorized: bool,
     pub host: String,
     pub port: u16,
     pub use_ssl: bool,
@@ -232,7 +235,7 @@ pub async fn sab_clients(http: &reqwest::Client, arr: &Arr) -> Result<Vec<SabCli
 
 /// Reads one download client: Servarr resources keep settings in `fields`, Sportarr's
 /// native ones at the top level.
-fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
+pub fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
     let native = profile == Profile::Sportarr;
     let sab = if native {
         client["type"].as_i64() == Some(5)
@@ -258,34 +261,36 @@ fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
         }
     };
     let text = |name: &str| get(name).as_str().unwrap_or_default().to_owned();
-    let category = |keys: &[&str]| {
-        keys.iter()
-            .find_map(|k| get(k).as_str())
-            .filter(|c| !c.is_empty())
-            .map(str::to_owned)
-    };
     let mut categories: Vec<(String, &'static [Kind])> = Vec::new();
+    let mut uncategorized = false;
     if profile == Profile::Chaptarr {
-        // Each falls back to the hidden `musicCategory`; one category may serve both.
+        // Each route resolves on its own: a blank one sends the hidden `musicCategory`,
+        // and no category when that is blank too. One category may serve both.
+        let set = |key: &str| get(key).as_str().filter(|c| !c.trim().is_empty());
         for (key, media) in [
             ("audiobookCategory", &[Kind::Audio][..]),
             ("ebookCategory", &[Kind::Book][..]),
         ] {
-            let Some(name) = category(&[key, "musicCategory"]) else {
+            let Some(name) = set(key).or_else(|| set("musicCategory")) else {
+                uncategorized = true;
                 continue;
             };
             match categories
                 .iter_mut()
-                .find(|(c, _)| c.eq_ignore_ascii_case(&name))
+                .find(|(c, _)| c.eq_ignore_ascii_case(name))
             {
                 Some(both) => both.1 = profile.media(),
-                None => categories.push((name, media)),
+                None => categories.push((name.to_owned(), media)),
             }
         }
-    } else if let Some(name) =
-        category(&["category", "tvCategory", "movieCategory", "musicCategory"])
-    {
-        categories.push((name, profile.media()));
+    } else {
+        match ["category", "tvCategory", "movieCategory", "musicCategory"]
+            .iter()
+            .find_map(|k| get(k).as_str())
+        {
+            Some(name) if !name.is_empty() => categories.push((name.to_owned(), profile.media())),
+            _ => uncategorized = true,
+        }
     }
     let api_key = text("apiKey");
     Some(SabClient {
@@ -295,6 +300,7 @@ fn sab_client(client: &Value, profile: Profile) -> Option<SabClient> {
             .as_bool()
             .unwrap_or(false),
         categories,
+        uncategorized,
         host: text("host"),
         port: get("port")
             .as_u64()
@@ -580,6 +586,7 @@ mod tests {
                 name: "sab".to_owned(),
                 enabled: true,
                 categories: vec![("sports".to_owned(), &[Kind::Video][..])],
+                uncategorized: false,
                 host: "h".to_owned(),
                 port: 3000,
                 use_ssl: true,
@@ -592,28 +599,76 @@ mod tests {
 
     #[test]
     fn chaptarr_clients_split_audiobook_and_ebook_categories() {
-        let sab = |audio: &str, ebook: &str| {
+        let sab = |audio: &str, ebook: &str, music: &str| {
             let client = json!({
                 "id": 1, "name": "sab", "implementation": "Sabnzbd", "enable": true,
                 "fields": [
                     { "name": "audiobookCategory", "value": audio },
                     { "name": "ebookCategory", "value": ebook },
-                    { "name": "musicCategory", "value": "books" },
+                    { "name": "musicCategory", "value": music },
                 ],
             });
-            sab_client(&client, Profile::Chaptarr).unwrap().categories
+            let client = sab_client(&client, Profile::Chaptarr).unwrap();
+            (client.categories, client.uncategorized)
         };
         assert_eq!(
-            sab("audiobooks", "ebooks"),
-            [
-                ("audiobooks".to_owned(), &[Kind::Audio][..]),
-                ("ebooks".to_owned(), &[Kind::Book][..]),
-            ]
+            sab("audiobooks", "ebooks", "books"),
+            (
+                vec![
+                    ("audiobooks".to_owned(), &[Kind::Audio][..]),
+                    ("ebooks".to_owned(), &[Kind::Book][..]),
+                ],
+                false
+            )
         );
         assert_eq!(
-            sab("books", "Books"),
-            [("books".to_owned(), &[Kind::Book, Kind::Audio][..])]
+            sab("books", "Books", ""),
+            (
+                vec![("books".to_owned(), &[Kind::Book, Kind::Audio][..])],
+                false
+            )
         );
-        assert_eq!(sab("", ""), []);
+        assert_eq!(
+            sab("", " ", "books"),
+            (
+                vec![("books".to_owned(), &[Kind::Book, Kind::Audio][..])],
+                false
+            ),
+            "a blank route sends the music category"
+        );
+        assert_eq!(
+            sab("audio", "", ""),
+            (vec![("audio".to_owned(), &[Kind::Audio][..])], true),
+            "a named audio route does not hide the blank ebook route"
+        );
+        assert_eq!(
+            sab("audio", "", "shared"),
+            (
+                vec![
+                    ("audio".to_owned(), &[Kind::Audio][..]),
+                    ("shared".to_owned(), &[Kind::Book][..]),
+                ],
+                false
+            )
+        );
+        assert_eq!(sab("", "", ""), (vec![], true));
+    }
+
+    #[test]
+    fn a_blank_category_sends_none() {
+        let sab = |category: Value| {
+            let client = json!({
+                "id": 1, "name": "sab", "implementation": "Sabnzbd", "enable": true,
+                "fields": [{ "name": "tvCategory", "value": category }],
+            });
+            let client = sab_client(&client, Profile::Sonarr).unwrap();
+            (client.categories, client.uncategorized)
+        };
+        assert_eq!(
+            sab(json!("tv")),
+            (vec![("tv".to_owned(), &[Kind::Video][..])], false)
+        );
+        assert_eq!(sab(json!("")), (vec![], true));
+        assert_eq!(sab(Value::Null), (vec![], true));
     }
 }

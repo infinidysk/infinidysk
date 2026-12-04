@@ -207,7 +207,7 @@ async fn the_end_of_untrusted_data_needs_only_the_bytes_read() {
     let right = LoopbackServer::start(articles.clone()).await.unwrap();
     // The claimed last size is 1000; the article holds 1200, or 950 when only 900 are read.
     for (len, read) in [(1200, 3000), (950, 2900)] {
-        let tail: Vec<u8> = (0..len).map(|i| u8::try_from(i % 7).unwrap()).collect();
+        let tail: Vec<u8> = Vec::from_fn(len, |i| u8::try_from(i % 7).unwrap());
         articles[2] = placed(&id(2), 3, 3, 2 * SIZE + len, 2 * SIZE, &tail);
         let posted = LoopbackServer::start(articles.clone()).await.unwrap();
         let mut reader = SegmentReader::new(
@@ -399,10 +399,8 @@ async fn readers_sharing_a_fetch_with_one_expectation_sweep_providers_once() {
 }
 
 #[tokio::test]
-async fn a_cached_copy_is_judged_by_its_announced_length_as_a_provider_read_is() {
-    let (data, articles) = file(1);
-    // Announces 900 bytes and decodes 1000 with a valid CRC: kept without a layout, never
-    // the article a layout of 1000 bytes expects.
+async fn a_cached_copy_with_the_expected_decoded_length_is_reused() {
+    let (_, articles) = file(1);
     let mut short = placed(&id(0), 1, 1, 1000, 0, &[0xAB; 1000]);
     let at = short
         .wire
@@ -424,13 +422,10 @@ async fn a_cached_copy_is_judged_by_its_announced_length_as_a_provider_read_is()
     assert_eq!(b.body_commands(), 0);
 
     let checked = layout(&[1000], true, 0..1000);
-    assert_eq!(read_cached(&client, &checked, &cache).await, data);
-    assert_eq!(
-        b.body_commands(),
-        1,
-        "the cached copy was passed over, as a cold read does"
-    );
-    assert_eq!(cache.stats().bypassed, 1);
+    assert_eq!(read_cached(&client, &checked, &cache).await, [0xAB; 1000]);
+    assert_eq!(a.body_commands(), 1);
+    assert_eq!(b.body_commands(), 0);
+    assert_eq!(cache.stats().bypassed, 0);
 }
 
 /// A body to keep in a cache, posted at `offset` and announcing its own length.

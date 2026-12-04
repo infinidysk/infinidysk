@@ -50,7 +50,7 @@ A new install. Coming from 1.x? Follow [Upgrade from 1.x](https://www.infinidysk
 ```yaml
 services:
   infinidysk:
-    image: ghcr.io/infinidysk/infinidysk-next:edge
+    image: ghcr.io/infinidysk/infinidysk-next:latest
     container_name: infinidysk
     restart: unless-stopped
     environment:
@@ -75,6 +75,8 @@ Open `http://<host>:3000`, create the admin account, then add your providers. Do
 
 For [environment-based setup](https://www.infinidysk.com/v2/reference/environment/), `id` is optional in `INFINIDYSK__PROVIDERS` and `INFINIDYSK__ARR_INSTANCES`. Give entries distinct names within each list. An unnamed provider uses its catalog profile ID or, for a custom provider, its hostname. Reordering entries or rotating credentials does not change their IDs. Reusing a name for a replacement account or instance reuses its ID; choose a new name if it should have separate history.
 
+The [admin API](https://www.infinidysk.com/v2/reference/api/) behind the UI is open to scripts with the admin API key; its OpenAPI spec is at `/api/v1/openapi.json`. Set `INFINIDYSK_API_DOCS=true` to add an API browser at `/api/v1/docs`.
+
 To keep quota counters and Arr webhook URLs when moving settings from the UI, upgrading an older ID-less deployment, or renaming an entry, copy its current `id` from authenticated `GET /api/v1/settings` **before** the change. Keep the original credentials, not the masked values from that response.
 
 | | |
@@ -82,7 +84,7 @@ To keep quota counters and Arr webhook URLs when moving settings from the UI, up
 | **Port** | `3000`, shared by the UI, the SABnzbd API and WebDAV |
 | **Mount** | The library is mounted at `/mnt/infinidysk` |
 | **Image** | `ghcr.io/infinidysk/infinidysk-next`, for Linux x64 and arm64 |
-| **Tags** | `edge` follows the newest 2.x release. Every release also has its own `v2.x.y` tag. `nightly` is built from `main` every day; it is unreleased and shows no update notice. |
+| **Tags** | `latest` and `v2` follow the newest stable 2.x release. `v2.<minor>`, such as `v2.0`, follows the newest release of that minor version only. Every release also has its own `v2.x.y` tag. `edge` is never older than `latest`. It is either the newest release, described in its release notes, or a newer test build of the next release, posted with its changes to the Discord dev-announcements channel. Each test build also has its own `edge-<date>` tag. `nightly` is built from `main` every day. Test builds and `nightly` show no update notice. |
 
 Next steps in the docs:
 
@@ -108,11 +110,12 @@ Next steps in the docs:
 - Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
 - Backup and restore for SQLite, scheduled maintenance jobs and Prometheus metrics
 - Read traces and support packs for playback problems
+- Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
 - A one-time import of your 1.x config, library and history
 
 **Not in 2.x yet**
 
-Addon routes are not in 2.x yet. Search, indexers, Prowlarr, Watchtower, Preflight and Warden are not planned. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
+Addon routes, search, indexers, Prowlarr, Watchtower, Preflight and Warden are not in 2.x yet. The [feature comparison](https://www.infinidysk.com/v2/whats-new/#feature-comparison) has the full list.
 
 Compressed archives cannot be streamed. infinidysk detects them and fails the import with a clear reason.
 

@@ -60,6 +60,15 @@ async fn start_with(
     csharp_db: Option<&[u8]>,
     extra: impl IntoIterator<Item = (&str, String)>,
 ) -> (SocketAddr, CancellationToken, Server, String) {
+    launch(csharp_db, extra, false).await
+}
+
+/// Like [`start_with`], with the API browser switched on or off.
+async fn launch(
+    csharp_db: Option<&[u8]>,
+    extra: impl IntoIterator<Item = (&str, String)>,
+    api_docs: bool,
+) -> (SocketAddr, CancellationToken, Server, String) {
     let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
     if let Some(data) = csharp_db {
         std::fs::create_dir_all(path.with_extension("config")).unwrap();
@@ -79,6 +88,7 @@ async fn start_with(
         home: path.with_extension("config"),
         config_dir: path.with_extension("config"),
         ffprobe: "ffprobe".to_owned(),
+        api_docs,
     };
     // No providers: a fresh install starts and is configured from the UI.
     let vars = [
@@ -99,6 +109,127 @@ async fn start_with(
         async move { serve(listener, &boot, vars, cancel).await }
     });
     (addr, cancel, server, database_url)
+}
+
+/// The response head, lowercased, and the body as bytes.
+async fn exchange(addr: SocketAddr, request: &str) -> (String, Vec<u8>) {
+    let mut stream = TcpStream::connect(addr).await.unwrap();
+    stream.write_all(request.as_bytes()).await.unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.unwrap();
+    let end = response.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+    let head = String::from_utf8(response[..end].to_vec()).unwrap();
+    (head.to_ascii_lowercase(), response[end + 4..].to_vec())
+}
+
+#[tokio::test]
+async fn serves_the_api_browser_only_when_switched_on() {
+    let get = |path: &str, key: &str| {
+        format!("GET {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{key}\r\n")
+    };
+    let admin = "X-Api-Key: adminkey\r\n";
+    for api_docs in [false, true] {
+        let (addr, cancel, server, _) = launch(None, [], api_docs).await;
+        let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+        assert_eq!(
+            serde_json::from_str::<Value>(&body).unwrap()["api_docs"],
+            api_docs
+        );
+        if api_docs {
+            // A browser without a session goes to the sign-in form; scripts get a 401.
+            let (head, _) = exchange(addr, &get("/api/v1/docs", "")).await;
+            assert!(head.starts_with("http/1.1 303 see other"), "{head}");
+            assert!(head.contains("\r\nlocation: /\r\n"), "{head}");
+            let anonymous = get("/api/v1/docs/scalar.js", "");
+            assert_eq!(status(addr, &anonymous).await, "HTTP/1.1 401 Unauthorized");
+
+            let (head, page) = exchange(addr, &get("/api/v1/docs", admin)).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            assert!(
+                head.contains("content-security-policy: default-src 'self'"),
+                "{head}"
+            );
+            let page = String::from_utf8(page).unwrap();
+            assert!(page.contains("/api/v1/docs/scalar.js?v="), "{page}");
+            assert!(page.contains("/api/v1/docs/boot.js"), "{page}");
+            let (head, script) = exchange(addr, &get("/api/v1/docs/scalar.js", admin)).await;
+            assert!(head.contains("content-encoding: gzip"), "{head}");
+            assert!(head.contains("cache-control: private,"), "{head}");
+            assert_eq!(script[..2], [0x1f, 0x8b]);
+            let (head, _) = exchange(addr, &get("/api/v1/docs/boot.js", admin)).await;
+            assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            let (_, sab) = send(addr, &get("/api/v1/docs/sab.json", admin)).await;
+            let sab: Value = serde_json::from_str(&sab).unwrap();
+            assert_eq!(sab["info"]["title"], "SABnzbd API");
+
+            // No path under /api/v1/docs reaches WebDAV and its password prompt.
+            let (head, _) = exchange(addr, &get("/api/v1/docs/", "")).await;
+            assert!(head.starts_with("http/1.1 308"), "{head}");
+            assert!(head.contains("\r\nlocation: /api/v1/docs\r\n"), "{head}");
+            let missing = get("/api/v1/docs/missing.js", "");
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 401 Unauthorized");
+            let missing = get("/api/v1/docs/missing.js", admin);
+            assert_eq!(status(addr, &missing).await, "HTTP/1.1 404 Not Found");
+        } else {
+            for path in [
+                "/api/v1/docs",
+                "/api/v1/docs/",
+                "/api/v1/docs/scalar.js",
+                "/api/v1/docs/boot.js",
+                "/api/v1/docs/sab.json",
+            ] {
+                assert_eq!(
+                    status(addr, &get(path, admin)).await,
+                    "HTTP/1.1 404 Not Found"
+                );
+            }
+        }
+        cancel.cancel();
+        server.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test]
+async fn a_refused_postgres_login_stops_startup_without_the_password() {
+    // Short, and in none of the fixed texts.
+    const SHORT: &str = "qz7";
+    let postgres = infinidysk_testkit::FakePostgres::start(infinidysk_testkit::Login::Reject {
+        code: "28P01".to_owned(),
+        message: format!("password {SHORT} is wrong"),
+    })
+    .await
+    .unwrap();
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}", ItemId::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let boot = Boot {
+        listen: listener.local_addr().unwrap(),
+        // Pinned against `PGSSLMODE` and `PGHOSTADDR`.
+        database_url: format!(
+            "postgres://user:{SHORT}@{}/db?sslmode=disable&hostaddr=127.0.0.1",
+            postgres.addr()
+        ),
+        database_source: infinidysk::database::Source::Env,
+        uid: 0,
+        gid: 0,
+        trace_minutes: 0,
+        metrics_path: path.join("metrics.sqlite"),
+        log_dir: path.join("logs"),
+        home: path.clone(),
+        config_dir: path.join("csharp"),
+        ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
+    };
+    let result = serve(listener, &boot, Vec::new(), CancellationToken::new()).await;
+    let _ = std::fs::remove_dir_all(&path);
+    let error = result.expect_err("the login is refused");
+    // `main` prints the Debug form.
+    let shown = format!("{error:#} | {error:?}");
+    assert!(shown.contains("opening the database"), "{shown}");
+    assert!(
+        shown.contains("rejected the user name or password"),
+        "{shown}"
+    );
+    assert!(!shown.contains(SHORT), "{shown}");
 }
 
 #[tokio::test]
@@ -170,6 +301,30 @@ async fn a_restart_request_stops_the_server_for_a_restart() {
     let (code, _) = send(addr, &admin_request("POST", "/api/v1/restart", "")).await;
     assert_eq!(code, "HTTP/1.1 202 Accepted");
     assert_eq!(server.await.unwrap().unwrap(), Exit::Restart);
+}
+
+/// A build that is no release never replaces its own binary, and says what to do instead.
+#[tokio::test]
+async fn a_test_build_says_how_it_is_updated() {
+    let (addr, cancel, server, _) = start().await;
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/update", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let view: Value = serde_json::from_str(&body).unwrap();
+    // A test run inside a container reports the container first. A build that names its
+    // commit and holds a release key counts as a release, which this binary in `target/`
+    // is not installed as.
+    let reason = view["reason"].as_str().unwrap();
+    let expected = matches!(reason, "test_build" | "container" | "not_archive");
+    assert!(expected, "{reason}");
+    assert_ne!(view["method"], "in_app");
+    assert!(
+        view["advice"]
+            .as_str()
+            .is_some_and(|advice| !advice.is_empty())
+    );
+    assert_eq!(view["offered"], Value::Null);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
 }
 
 /// After an import from 1.x, the System page lists 1.x data still on disk; signed in only.
@@ -299,6 +454,7 @@ async fn keeps_the_boot_file_and_disk_cache_in_the_config_folder() {
         home: home.clone(),
         config_dir: home.clone(),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let vars = [
         ("INFINIDYSK__WEBDAV__PASSWORD".to_owned(), "pw".to_owned()),
@@ -384,6 +540,22 @@ fn binary() -> tokio::process::Command {
     command
 }
 
+/// An update asks the new binary what it is before it replaces the old one.
+#[tokio::test]
+async fn the_binary_says_which_version_it_is() {
+    let output = binary().arg("version").output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let about: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        about["version"],
+        include_str!("../../../version.txt").trim()
+    );
+    assert!(about["schema"]["sqlite"].as_i64().is_some_and(|n| n > 0));
+    assert!(about["schema"]["postgres"].as_i64().is_some_and(|n| n > 0));
+    assert!(about["schema"]["metrics"].as_i64().is_some_and(|n| n > 0));
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// A config folder or saved settings that cannot be used stop startup with one warning,
 /// even with backtraces on.
 #[tokio::test]
@@ -446,9 +618,7 @@ async fn api(
     key: Option<&str>,
     body: &str,
 ) -> (String, String) {
-    let key = key
-        .map(|k| format!("X-Api-Key: {k}\r\n"))
-        .unwrap_or_default();
+    let key = key.map_or_default(|k| format!("X-Api-Key: {k}\r\n"));
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n{key}\
          Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
@@ -1171,6 +1341,7 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     let spec: Value = serde_json::from_str(&body).unwrap();
     assert!(spec["paths"]["/api/v1/settings"]["put"].is_object());
+    assert_eq!(spec["info"]["version"], infinidysk::update::VERSION);
     let anonymous = "GET /api/v1/settings HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n";
     assert_eq!(status(addr, anonymous).await, "HTTP/1.1 401 Unauthorized");
 
@@ -2042,8 +2213,8 @@ async fn rclone_forget_finishes_before_the_owning_arr_is_told() {
 /// Downloads stuck in an Arr queue for a known reason are removed; others are shown.
 async fn queue_management(addr: SocketAddr, database_url: &str) {
     let db = infinidysk_db::Db::connect(database_url).await.unwrap();
-    let (sample, unknown) = (JobId::new(), JobId::new());
-    for job in [sample, unknown] {
+    let (sample, unknown, single, pack) = (JobId::new(), JobId::new(), JobId::new(), JobId::new());
+    for job in [sample, unknown, single, pack] {
         let history = HistoryEntry {
             id: job,
             created_at: 1,
@@ -2091,7 +2262,9 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
         json!([{ "kind": "download", "title": "release", "messages": ["Unknown Series"] }])
     );
 
-    // A queue longer than one poll reads shows as read in part until a poll reads all of it.
+    // A queue longer than one poll reads shows as read in part until a poll reads all of
+    // it. Meanwhile a download whose entries are all in view is still settled, and one
+    // split at the end of the read is shown if it needs the user but otherwise waits.
     let other = |id: i64| {
         json!({
             "id": id, "title": "other", "downloadId": format!("other {id}"),
@@ -2099,12 +2272,45 @@ async fn queue_management(addr: SocketAddr, database_url: &str) {
             "trackedDownloadState": "downloading", "statusMessages": [],
         })
     };
-    *QUEUE.lock().unwrap() = (100..10_101).map(other).collect();
-    let partial = json!([{ "kind": "partial_queue", "read": 10_000, "total": 10_001 }]);
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(25);
-    series_queue_issues(addr, deadline, |issues| *issues == partial).await;
-    QUEUE.lock().unwrap().truncate(3);
-    series_queue_issues(addr, deadline, |issues| *issues == json!([])).await;
+    *QUEUE.lock().unwrap() = std::iter::once(record(20, single, "sab 1", "Sample"))
+        .chain((100..10_098).map(other))
+        .chain((30..33).map(|id| record(id, pack, "sab 1", "Sample")))
+        .collect();
+    let removed = |id: i64| {
+        format!(
+            "/sonarr/api/v3/queue/{id}?removeFromClient=true&blocklist=true&skipRedownload=false"
+        )
+    };
+    // Each step waits for up to two polls of 50 pages each, 10 s apart.
+    let step = || std::time::Instant::now() + std::time::Duration::from_secs(45);
+    // The first poll removes the single download and reads one entry of the pack; the next
+    // reads two entries of the pack and reports the 10,001 left.
+    let partial = |total: usize| json!({ "kind": "partial_queue", "read": 10_000, "total": total });
+    series_queue_issues(addr, step(), |issues| *issues == json!([partial(10_001)])).await;
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
+    // A download split at the end that needs the user is shown.
+    QUEUE.lock().unwrap().splice(
+        9_998..9_998,
+        (40..42).map(|id| record(id, unknown, "sab 1", "Unknown Series")),
+    );
+    let user = json!({ "kind": "download", "title": "release", "messages": ["Unknown Series"] });
+    series_queue_issues(addr, step(), |issues| {
+        *issues == json!([user, partial(10_003)])
+    })
+    .await;
+    assert_eq!(*REMOVED.lock().unwrap(), [removed(7), removed(20)]);
+
+    QUEUE.lock().unwrap().retain(|r| r["title"] != "other");
+    let deadline = step();
+    while !REMOVED.lock().unwrap().contains(&removed(30)) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the whole pack was not settled"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    series_queue_issues(addr, deadline, |issues| *issues == json!([user])).await;
 }
 
 /// The `queue_issues` of the Arr named `series` once `done` accepts them.

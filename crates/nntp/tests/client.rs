@@ -582,8 +582,9 @@ async fn a_corrupt_copy_is_damage_only_when_no_provider_failed() {
             matches!(r, Err(Error::Unavailable))
         }),
         (&[Corrupt, Dropping], |r, _| matches!(r, Err(Error::Closed))),
+        // At its connection limit, the second provider may still hold an intact copy.
         (&[Corrupt, Refusing], |r, _| {
-            matches!(r, Err(Error::Status { code: 502, .. }))
+            matches!(r, Err(Error::Unavailable))
         }),
         (&[Dropping, Corrupt, Full], |r, data| {
             r.as_deref().ok() == Some(data)
@@ -957,6 +958,7 @@ async fn a_decoded_length_is_checked_only_against_a_layout() {
         &*fetch(Some(Expect::at_least(0, 8))).await.unwrap().data,
         data
     );
+    assert_eq!(&*fetch(Some(Expect::exact(0, 9))).await.unwrap().data, data);
     let Err(Error::Placement(placement)) = fetch(Some(Expect::exact(0, 8))).await else {
         panic!("9 decoded bytes are not the 8 the layout holds");
     };

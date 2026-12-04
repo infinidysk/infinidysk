@@ -1,0 +1,412 @@
+//! Settings, revealed keys, the provider catalog and performance tuning.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, Query, State};
+use infinidysk_nntp::catalog;
+use serde::{Deserialize, Serialize};
+use utoipa::{IntoParams, ToSchema};
+use uuid::Uuid;
+
+use super::{Admin, ApiError, Fail};
+use crate::config::{self, ConfigStore, ImportStrategy, Settings};
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct SettingsView {
+    /// Secrets are masked; send the mask back to keep them.
+    settings: Settings,
+    /// Dotted paths fixed by environment variables.
+    locked: Vec<String>,
+    /// Saved changes that apply only after a restart (mount directory, built-in FUSE
+    /// mount on or off, read-ahead memory, FUSE tuning, experiments, remote rclone mount).
+    restart_required: bool,
+    /// What `settings.experiments` may name.
+    experiments: &'static [config::Experiment],
+    /// Experiments `INFINIDYSK_EXPERIMENTS` switches on whatever the settings say.
+    env_experiments: Vec<String>,
+    /// Changes on every save and restart; send it with `PATCH` to write only these settings.
+    revision: Uuid,
+}
+
+fn view(admin: &Admin, store: &ConfigStore) -> SettingsView {
+    SettingsView {
+        revision: store.revision(),
+        settings: store.settings().masked(),
+        locked: store.locked().collect(),
+        restart_required: admin.live.restart_required(store.settings()),
+        experiments: &config::EXPERIMENTS,
+        env_experiments: infinidysk_core::env_experiments(),
+    }
+}
+
+/// Every setting with secrets masked, which ones the environment locks, and whether saved
+/// changes wait for a restart.
+#[utoipa::path(get, path = "/api/v1/settings", tag = "settings",
+    responses((status = 200, body = SettingsView)))]
+pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<SettingsView> {
+    let store = admin.config.read().await;
+    Json(view(&admin, &store))
+}
+
+/// Replaces every setting; provider, `WebDAV` and Arr changes apply at once.
+#[utoipa::path(put, path = "/api/v1/settings", tag = "settings", request_body = Settings,
+    responses(
+        (status = 200, body = SettingsView),
+        (status = 400, body = ApiError, description = "Invalid or locked by the environment"),
+    ))]
+pub(super) async fn put_settings(
+    State(admin): State<Arc<Admin>>,
+    Json(settings): Json<Settings>,
+) -> Result<Json<SettingsView>, Fail> {
+    write_settings(&admin, settings, None).await
+}
+
+const STALE: &str = "the settings changed after this revision was read; read them again";
+
+#[derive(Deserialize, ToSchema)]
+#[serde(deny_unknown_fields)]
+pub(super) struct SettingsPatch {
+    /// The `revision` of the settings the changes were made against.
+    revision: Uuid,
+    /// Settings to change, shaped like `settings`. Objects merge; values and lists
+    /// replace. A list entry that keeps its `id` keeps a secret it leaves out.
+    #[schema(value_type = HashMap<String, serde_json::Value>)]
+    changes: serde_json::Map<String, serde_json::Value>,
+}
+
+/// Changes only the given settings, if none changed since `revision` was read.
+#[utoipa::path(patch, path = "/api/v1/settings", tag = "settings", request_body = SettingsPatch,
+    responses(
+        (status = 200, body = SettingsView),
+        (status = 400, body = ApiError, description = "Invalid or locked by the environment"),
+        (status = 409, body = ApiError, description = "The settings changed after `revision`"),
+    ))]
+pub(super) async fn patch_settings(
+    State(admin): State<Arc<Admin>>,
+    body: Result<Json<SettingsPatch>, axum::extract::rejection::JsonRejection>,
+) -> Result<Json<SettingsView>, Fail> {
+    let Ok(Json(mut patch)) = body else {
+        return Err(Fail::Bad(
+            "expected a JSON object with a UUID revision and an object of changes".to_owned(),
+        ));
+    };
+    let mut snapshot = {
+        let store = admin.config.read().await;
+        if store.revision() != patch.revision {
+            return Err(Fail::Conflict(STALE.to_owned()));
+        }
+        keep_list_secrets(&mut patch.changes, store.settings())?;
+        serde_json::to_value(store.settings().masked()).map_err(|_| Fail::Internal)?
+    };
+    let changes = serde_json::Value::Object(patch.changes);
+    config::check_lists(&changes)?;
+    config::merge(&mut snapshot, changes.clone());
+    let candidate = config::decode_settings(snapshot)?;
+    let decoded = serde_json::to_value(&candidate).map_err(|_| Fail::Internal)?;
+    config::check_input("", &changes, &decoded)?;
+    write_settings(&admin, candidate, Some(patch.revision)).await
+}
+
+/// A replaced list keeps the secret of every entry that stays and takes none for a new one.
+fn keep_list_secrets(
+    changes: &mut serde_json::Map<String, serde_json::Value>,
+    current: &Settings,
+) -> Result<(), Fail> {
+    use serde_json::Value;
+    let bad = |path: String, reason: &str| Fail::Setting(path, reason.to_owned());
+    for (list, secret) in [("providers", "password"), ("arr_instances", "api_key")] {
+        let Some(Value::Array(entries)) = changes.get_mut(list) else {
+            continue;
+        };
+        for (index, entry) in entries.iter_mut().enumerate() {
+            let Value::Object(entry) = entry else {
+                continue;
+            };
+            let id = entry
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| Uuid::parse_str(id).ok())
+                .ok_or_else(|| bad(format!("{list}[{index}].id"), "expected a UUID"))?;
+            let stays = if list == "providers" {
+                current.providers.iter().any(|p| p.id == id)
+            } else {
+                current.arr_instances.iter().any(|a| a.id == id)
+            };
+            match entry.get(secret) {
+                None if stays => {
+                    entry.insert(secret.to_owned(), Value::String(config::MASK.to_owned()));
+                }
+                Some(Value::String(text)) if text == config::MASK && !stays => {
+                    return Err(bad(
+                        format!("{list}[{index}].{secret}"),
+                        "enter the secret for a new entry",
+                    ));
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Saves `settings` and applies them; with `expected`, only if the revision is still that.
+/// Refuses settings whose enabled providers startup could not build. Saving them would
+/// pass validation, fail to apply, and then stop the next start before the admin API.
+fn check_candidate_endpoints(settings: &Settings) -> Result<(), Fail> {
+    let mut providers = settings.providers.clone();
+    for (i, p) in providers.iter_mut().enumerate() {
+        // An entry that does not resolve fails validation when it is saved.
+        if p.resolve(&config::Provider::label(i)).is_err() {
+            return Ok(());
+        }
+    }
+    match crate::app::check_endpoints(&providers) {
+        Ok(()) => Ok(()),
+        Err(crate::app::EndpointCheck::Host(error)) => Err(error.into()),
+        Err(crate::app::EndpointCheck::Other(error)) => {
+            tracing::warn!(
+                target: "infinidysk::admin",
+                reason = %error,
+                "could not configure Usenet providers",
+            );
+            Err(Fail::Failed(
+                "could not configure Usenet providers".to_owned(),
+            ))
+        }
+    }
+}
+
+pub(super) async fn write_settings(
+    admin: &Admin,
+    settings: Settings,
+    expected: Option<Uuid>,
+) -> Result<Json<SettingsView>, Fail> {
+    // The probe can hang on a dead share, so it runs before the settings lock.
+    let wanted = |current: &config::Imports| {
+        let next = &settings.imports;
+        let dir = next.strm_dir.trim();
+        (next.strategy == ImportStrategy::Strm
+            && dir.starts_with('/')
+            && (current.strategy != next.strategy || current.strm_dir != dir))
+            .then(|| dir.to_owned())
+    };
+    check_candidate_endpoints(&settings)?;
+    let probed = wanted(&admin.config.read().await.settings().imports);
+    if let Some(dir) = &probed
+        && let Err(reason) = admin.live.probe_strm_dir(dir).await
+    {
+        return Err(Fail::Setting(
+            "imports.strm_dir".to_owned(),
+            format!("Cannot write STRM files in {dir:?}: {reason}"),
+        ));
+    }
+    let mut store = admin.config.write().await;
+    if expected.is_some_and(|revision| revision != store.revision()) {
+        return Err(Fail::Conflict(STALE.to_owned()));
+    }
+    if let Some(dir) = wanted(&store.settings().imports)
+        && probed.as_ref() != Some(&dir)
+    {
+        return Err(Fail::Setting(
+            "imports.strm_dir".to_owned(),
+            "Settings changed while the STRM folder was checked; save again".to_owned(),
+        ));
+    }
+    store.save(settings).await?;
+    store.generate_missing_secrets().await?;
+    if let Err(error) = admin.live.apply(store.settings()).await {
+        return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
+    }
+    let view = view(admin, &store);
+    drop(store);
+    Ok(Json(view))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct RevealedKey {
+    value: String,
+}
+
+/// A stored key in plain text, so it can be copied. Passwords are never revealed.
+#[utoipa::path(get, path = "/api/v1/settings/keys/{name}", tag = "settings",
+    params(("name" = String, Path, description = "`sab.api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key`")),
+    responses((status = 200, body = RevealedKey), (status = 404, body = ApiError)))]
+pub(super) async fn get_key(
+    State(admin): State<Arc<Admin>>,
+    Path(name): Path<String>,
+) -> Result<Json<RevealedKey>, Fail> {
+    let settings = admin.config.read().await.settings().clone();
+    let key = match name.as_str() {
+        "sab.api_key" => settings.sab.api_key,
+        "auth.api_key" => settings.auth.api_key,
+        "webdav.download_key" => settings.webdav.download_key,
+        "imports.strm_key" => settings.imports.strm_key,
+        _ => return Err(Fail::NotFound),
+    };
+    Ok(Json(RevealedKey { value: key.0 }))
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct Catalog {
+    backbones: Vec<CatalogBackbone>,
+    profiles: Vec<CatalogProfile>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct CatalogBackbone {
+    id: &'static str,
+    name: &'static str,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct CatalogProfile {
+    id: &'static str,
+    name: &'static str,
+    website: &'static str,
+    /// The first is the default.
+    servers: Vec<CatalogServer>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct CatalogServer {
+    hostname: &'static str,
+    /// ISO 3166 alpha-2; absent for geo-balanced hostnames.
+    region: Option<&'static str>,
+    port: u16,
+    backbone: &'static str,
+}
+
+/// Known providers to pick from.
+#[utoipa::path(get, path = "/api/v1/catalog", tag = "settings",
+    responses((status = 200, body = Catalog)))]
+pub(super) async fn get_catalog() -> Json<Catalog> {
+    Json(Catalog {
+        backbones: catalog::BACKBONES
+            .iter()
+            .map(|b| CatalogBackbone {
+                id: b.id,
+                name: b.name,
+            })
+            .collect(),
+        profiles: catalog::PROFILES
+            .iter()
+            .map(|p| CatalogProfile {
+                id: p.id,
+                name: p.name,
+                website: p.website,
+                servers: p
+                    .servers
+                    .iter()
+                    .map(|s| CatalogServer {
+                        hostname: s.hostname,
+                        region: s.region,
+                        port: s.port,
+                        backbone: s.backbone,
+                    })
+                    .collect(),
+            })
+            .collect(),
+    })
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PerformanceView {
+    /// Every preset's values, to show what picking one changes.
+    presets: Vec<PresetView>,
+    /// Saved settings with overrides applied.
+    effective: config::Tuning,
+    cache: CacheView,
+    /// Requests that skipped a provider because it recently lacked the article.
+    missing_hits: u64,
+    /// Free bytes on the volume of `dir` (default: the effective disk cache directory).
+    free_bytes: Option<u64>,
+}
+
+#[derive(Deserialize, IntoParams)]
+#[into_params(parameter_in = Query)]
+pub(super) struct PerformanceQuery {
+    /// Directory to report free space for, before it is saved.
+    pub(super) dir: Option<String>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub(super) struct PresetView {
+    preset: config::Preset,
+    tuning: config::Tuning,
+}
+
+/// Counters since start; sizes are bytes.
+#[derive(Serialize, ToSchema)]
+pub(super) struct CacheView {
+    memory_enabled: bool,
+    memory_bytes: u64,
+    memory_capacity: u64,
+    memory_items: u64,
+    memory_hits: u64,
+    /// Whether the disk tier is running (enabled and its directory writable).
+    disk_enabled: bool,
+    disk_bytes: u64,
+    disk_capacity: u64,
+    disk_items: u64,
+    disk_hits: u64,
+    /// Segments taken from a fetch another reader already had in flight.
+    joined: u64,
+    /// Segments fetched from providers.
+    misses: u64,
+    /// Bytes served without a provider request of their own.
+    bytes_served: u64,
+}
+
+/// Presets, effective tuning and live cache counters.
+#[utoipa::path(get, path = "/api/v1/performance", tag = "settings", params(PerformanceQuery),
+    responses((status = 200, body = PerformanceView)))]
+pub(super) async fn get_performance(
+    State(admin): State<Arc<Admin>>,
+    Query(query): Query<PerformanceQuery>,
+) -> Json<PerformanceView> {
+    let default_cache_dir = admin.live.default_cache_dir();
+    let effective = crate::app::effective_tuning(
+        &admin.config.read().await.settings().performance,
+        default_cache_dir,
+    );
+    let dir = query
+        .dir
+        .unwrap_or_else(|| effective.disk_cache_dir.clone());
+    let free_bytes = std::path::Path::new(&dir)
+        .is_absolute()
+        .then(|| infinidysk_stream::free_space(dir.as_ref()))
+        .flatten();
+    let s = admin.live.cache().stats();
+    let disk = s.disk.as_ref();
+    Json(PerformanceView {
+        presets: config::Preset::ALL
+            .into_iter()
+            .map(|preset| PresetView {
+                preset,
+                tuning: config::Tuning {
+                    disk_cache_dir: default_cache_dir.to_owned(),
+                    ..preset.tuning()
+                },
+            })
+            .collect(),
+        effective,
+        cache: CacheView {
+            memory_enabled: s.memory_enabled,
+            memory_bytes: s.memory_bytes,
+            memory_capacity: s.memory_capacity,
+            memory_items: s.memory_items,
+            memory_hits: s.memory_hits,
+            disk_enabled: disk.is_some(),
+            disk_bytes: disk.map_or(0, |d| d.bytes),
+            disk_capacity: disk.map_or(0, |d| d.capacity),
+            disk_items: disk.map_or(0, |d| d.items),
+            disk_hits: s.disk_hits,
+            joined: s.joined,
+            misses: s.misses,
+            bytes_served: s.bytes_served,
+        },
+        missing_hits: admin.client.missing_hits(),
+        free_bytes,
+    })
+}

@@ -1,30 +1,22 @@
 //! Maintenance jobs (`infinidysk-lab:docs/maintenance-policy.md`): each runs by hand, as a dry
 //! run, or once per daily window; one runs at a time.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io;
-use std::os::unix::fs::MetadataExt as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::Json;
 use axum::extract::{Path as UrlPath, Query, State};
 use axum::http::StatusCode;
-use infinidysk_arr::Arr;
-use infinidysk_arr::library::{self as arr_library, Media, MediaFile};
 use infinidysk_core::ItemId;
-use infinidysk_db::metrics::Metrics as Store;
-use infinidysk_db::{BUSY_TIMEOUT, Db, SqliteStats, now_ms};
+use infinidysk_db::{Db, now_ms};
 use infinidysk_queue::Queue;
 use infinidysk_vfs::Vfs;
 use jiff::Timestamp;
 use jiff::civil::Date;
 use jiff::tz::TimeZone;
-use percent_encoding::percent_decode_str;
 use serde::{Deserialize, Serialize};
 use tokio::sync::RwLock;
 use tokio_util::sync::CancellationToken;
@@ -34,94 +26,28 @@ use uuid::Uuid;
 
 use crate::admin::{Admin, ApiError, Fail};
 use crate::arr::Discovery;
-use crate::config::{ConfigStore, LibraryDir, MaintenanceJob, Settings};
-use crate::handoff::{self, MAX_STRM_BYTES};
-use crate::library::{self, Library};
+use crate::config::{ConfigStore, MaintenanceJob, Settings};
+use crate::handoff;
+use crate::library::Library;
 
+mod compact;
+mod dead_links;
+mod pointers;
+mod unlinked;
+mod unread;
+
+pub(crate) use dead_links::DEAD_LINKS_REVIEW_KEY;
+pub use dead_links::schedule_dead_links;
+
+/// The tracing target of every maintenance event; the job modules log under it too.
+const TARGET: &str = module_path!();
 const RUNS_KEY: &str = "maintenance.runs";
 const WINDOW_KEY: &str = "maintenance.window";
 const RUNS_KEPT: usize = 20;
 const TICK: Duration = Duration::from_secs(30);
-/// Fewer distinct pointers than this means the library folders are probably wrong.
-const MIN_POINTERS: usize = 5;
-/// A run that finds more than this share of the files it checked newly unlinked waits for
-/// review.
-const HOLD_PERCENT: u64 = 90;
-/// A file goes only once two runs at least this far apart saw it unlinked. Under a day, so a
-/// daily window that starts its run a little earlier still removes it the next day.
-const UNLINKED_GRACE_MS: i64 = 20 * 60 * 60 * 1000;
-/// A file no run saw unlinked for this long starts over: an old sighting says little now.
-const UNLINKED_EXPIRE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
-/// A run that finds more newly unlinked files than this share of the files the last run kept
-/// waits for review, when they are more than [`SHRINK_MIN_FILES`]: part of the library is
-/// probably out of view.
-const SHRINK_PERCENT: u64 = 10;
-const SHRINK_MIN_FILES: u64 = 20;
-/// What the last remove unlinked files run that finished saw, to compare the next one with.
-const UNLINKED_BASELINE_KEY: &str = "maintenance.unlinked_baseline";
-/// A remove dead links run that finds more than this share of the links dead waits for
-/// review.
-const DEAD_HOLD_PERCENT: u64 = 5;
-const DEAD_LINKS_REVIEW: &str = "Some may point at files the import from 1.x skipped, so nothing \
-                                 is removed until you review the list.";
 const PAGE_MAX: usize = 1000;
 const NO_LIBRARY: &str = "Set your library folders under Imports first.";
-const MB: u64 = 1_000_000;
-/// The window compacts a database once this share of it is unused, and at least
-/// [`COMPACT_MIN_FREE_BYTES`].
-const COMPACT_MIN_FREE_PERCENT: u64 = 25;
-const COMPACT_MIN_FREE_BYTES: u64 = 100 * MB;
 const IMPORTING: &str = "Imports are running; compacting waits until they finish.";
-/// How long compacting waits for background work to pause before it skips.
-const PAUSE_WAIT: Duration = Duration::from_mins(2);
-
-/// Config key set once remove dead links was scheduled; turning it off afterwards sticks.
-const DEAD_LINKS_SCHEDULED_KEY: &str = "maintenance.dead_links_scheduled";
-/// Config key set while remove dead links holds every dead link it finds for review.
-/// An import from 1.x that skips files sets it with its done state, and migration 0015
-/// sets it on installs whose import skipped files or never finished bringing them back:
-/// library links to those files look dead, and removing them would delete the Arr's
-/// records and search for the media again.
-pub(crate) const DEAD_LINKS_REVIEW_KEY: &str = "maintenance.dead_links_review";
-
-/// Schedules remove dead links once on installs that saved their own job list before
-/// it existed; new installs have it by default.
-pub async fn schedule_dead_links(db: &Db, store: &mut ConfigStore) {
-    match db.config().await {
-        Ok(stored) if stored.iter().any(|(k, _)| k == DEAD_LINKS_SCHEDULED_KEY) => return,
-        Ok(_) => {}
-        Err(error) => {
-            warn!(reason = %error, "could not read the maintenance schedule");
-            return;
-        }
-    }
-    let mut next = store.settings().clone();
-    if !next
-        .maintenance
-        .scheduled
-        .contains(&MaintenanceJob::RemoveDeadLinks)
-    {
-        next.maintenance
-            .scheduled
-            .push(MaintenanceJob::RemoveDeadLinks);
-        match store.save(next).await {
-            Ok(()) => info!("scheduled removing dead library links in the maintenance window"),
-            Err(error @ crate::config::Error::Locked(_)) => {
-                info!(reason = %error, "kept the configured maintenance schedule");
-            }
-            Err(error) => {
-                warn!(reason = %error, "could not schedule removing dead library links");
-                return;
-            }
-        }
-    }
-    if let Err(error) = db
-        .write_config(&[(DEAD_LINKS_SCHEDULED_KEY, "true")], &[])
-        .await
-    {
-        warn!(reason = %error, "could not record the maintenance schedule change");
-    }
-}
 
 pub struct Parts {
     pub db: Db,
@@ -339,15 +265,6 @@ pub struct MaintenanceRun {
     deferred: u64,
 }
 
-/// What the last finished remove unlinked files run saw.
-#[derive(Serialize, Deserialize)]
-struct UnlinkedBaseline {
-    /// Files outside the download history that a library pointer kept.
-    kept: u64,
-    /// The library folders it walked.
-    library_dirs: Vec<String>,
-}
-
 /// What the window has run so far.
 #[derive(Default, Serialize, Deserialize)]
 struct WindowRun {
@@ -426,8 +343,7 @@ impl Maintenance {
             .stored::<WindowRun>(WINDOW_KEY)
             .await
             .filter(|w| w.start_ms == start_ms)
-            .map(|w| w.done)
-            .unwrap_or_default();
+            .map_or_default(|w| w.done);
         // Compacting blocks writes, so it never starts under an import.
         let importing = !self.parts.queue.active().is_empty();
         let job = MaintenanceJob::ALL.into_iter().find(|j| {
@@ -494,8 +410,8 @@ impl Maintenance {
         Ok((Slot(Arc::clone(self)), cancel))
     }
 
-    /// Takes the slot for backup work outside a job run (verify, restore); the live view
-    /// shows it under the backup job with `step`.
+    /// Takes the slot for backup work outside a job run (verify, restore) and for the
+    /// install of an update; the live view shows it under the backup job with `step`.
     pub(crate) fn claim(
         self: &Arc<Self>,
         step: &'static str,
@@ -581,6 +497,10 @@ impl Maintenance {
                     .map(|backup| report.backup = Some(backup))
             }
             MaintenanceJob::RemoveUnlinked => self.remove_unlinked(&run, cancel, &mut report).await,
+            MaintenanceJob::RemoveUnreadDownloads => {
+                self.remove_unread_downloads(&run, cancel, &mut report)
+                    .await
+            }
             MaintenanceJob::RemoveDeadLinks => {
                 self.remove_dead_links(&run, cancel, &mut report).await
             }
@@ -665,550 +585,11 @@ impl Maintenance {
         outcome
     }
 
-    async fn remove_unlinked(
-        &self,
-        run: &Order,
-        cancel: &CancellationToken,
-        report: &mut MaintenanceReport,
-    ) -> Result<(), Stop> {
-        let live = &self.parts.live;
-        live.step("Checking settings", None);
-        let settings = self.settings().await;
-        let dirs = &settings.imports.library_dirs;
-        if dirs.is_empty() {
-            return Err(Stop::Reason(NO_LIBRARY.to_owned()));
-        }
-        self.library_settled().await?;
-        for arr in crate::app::arr_instances(&settings.arr_instances) {
-            let roots = infinidysk_arr::library::root_folders(self.parts.discovery.http(), &arr)
-                .await
-                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-            for root in roots {
-                if !dirs
-                    .iter()
-                    .any(|d| Path::new(&root).starts_with(d.arr_path()))
-                {
-                    let problem = format!(
-                        "{}'s root folder {root} is not inside a library folder",
-                        arr.name
-                    );
-                    if !run.dry_run {
-                        return Err(Stop::Reason(problem));
-                    }
-                    report.warnings.push(problem);
-                }
-            }
-        }
-
-        live.step("Listing downloads", None);
-        let files = self.parts.db.files_outside_history(report.at_ms).await?;
-        report.checked = files.len() as u64;
-
-        live.step("Reading library folders", None);
-        let pointers = self.read_library(&settings, cancel).await?;
-        // A file is seen unlinked when the walk ends, not when the run started, so a slow
-        // walk does not shorten the wait.
-        let seen_at = now_ms();
-        if pointers.len() < MIN_POINTERS {
-            return Err(Stop::Reason(format!(
-                "found {} links or STRM files in your library folders; expected at least \
-                 {MIN_POINTERS}",
-                pointers.len()
-            )));
-        }
-        let at = report.at_ms;
-        let (last_kept, changed) = match self.unlinked_baseline().await? {
-            Last::None => (None, None),
-            Last::Unreadable(error) => (
-                None,
-                Some(format!("what the last run saw could not be read ({error})")),
-            ),
-            Last::Seen(last) => (Some(last.kept), removed_dir(&last, dirs)),
-        };
-        // Sightings made with library folders that are gone, or that cannot be compared,
-        // prove nothing now: every file starts over.
-        let sightings: HashMap<ItemId, i64> = if changed.is_some() {
-            HashMap::new()
-        } else {
-            self.parts
-                .db
-                .unlinked_records()
-                .await?
-                .into_iter()
-                .filter(|r| r.last_seen_at >= at - UNLINKED_EXPIRE_MS)
-                .map(|r| (r.id, r.first_seen_at))
-                .collect()
-        };
-        let mut unlinked: Vec<_> = files
-            .into_iter()
-            .filter(|f| !pointers.keep(f.id, &f.path))
-            .collect();
-        let new = unlinked
-            .iter()
-            .filter(|f| !sightings.contains_key(&f.id))
-            .count() as u64;
-        report.files = unlinked
-            .iter()
-            .filter(|f| {
-                run.only
-                    .as_ref()
-                    .is_none_or(|only| only.contains(&(f.id, PathBuf::from(&f.path))))
-            })
-            .map(|f| MaintenanceFile {
-                id: f.id.0,
-                exact: PathBuf::from(&f.path),
-                path: f.path.clone(),
-                size_bytes: f.size.unwrap_or(0),
-                created_ms: f.created_at,
-                removed: false,
-                removable_ms: sightings.get(&f.id).map(|first| first + UNLINKED_GRACE_MS),
-                arrs: Vec::new(),
-            })
-            .collect();
-        let due_at = run.due_by.map_or(at, |by| by.min(at));
-        let due = |f: &MaintenanceFile| f.removable_ms.is_some_and(|ms| ms <= due_at);
-        let count = |report: &mut MaintenanceReport| {
-            report.unlinked = report.files.len() as u64;
-            report.unlinked_bytes = report.files.iter().map(|f| f.size_bytes).sum();
-            report.deferred = report.files.iter().filter(|f| !due(f)).count() as u64;
-        };
-        count(report);
-        report.newly_unlinked = new;
-        // A review accepts its files; the runs it confirmed held already.
-        if run.only.is_none()
-            && let Some(why) = hold(new, report.checked, last_kept, changed.as_deref())
-        {
-            report.reason = Some(why);
-            return Err(Stop::Held);
-        }
-        // With no files left, a stopped run's empty folders still go.
-        if run.dry_run {
-            return Ok(());
-        }
-        self.library_settled().await?;
-
-        // Files old enough to go are checked against a second walk, so a link put back
-        // since the first one keeps its file and loses its sighting. The second walk only
-        // keeps files: one that sees fewer links than the first changes nothing.
-        if report.files.iter().any(due) {
-            live.step("Reading library folders again", None);
-            let again = self.read_library(&settings, cancel).await?;
-            unlinked.retain(|f| !again.keep(f.id, &f.path));
-            report.files.retain(|f| !again.keep(ItemId(f.id), &f.path));
-            count(report);
-            self.library_settled().await?;
-        }
-        if cancel.is_cancelled() {
-            return Err(Stop::Cancelled);
-        }
-        // Only a run that passed every check records what it saw.
-        for file in report.files.iter_mut().filter(|f| f.removable_ms.is_none()) {
-            file.removable_ms = Some(seen_at + UNLINKED_GRACE_MS);
-        }
-        let all: Vec<ItemId> = unlinked.iter().map(|f| f.id).collect();
-        let stale_before = if changed.is_some() {
-            i64::MAX
-        } else {
-            at - UNLINKED_EXPIRE_MS
-        };
-        let seen: Vec<ItemId> = report.files.iter().map(|f| ItemId(f.id)).collect();
-        self.parts
-            .db
-            .note_unlinked(&all, &seen, seen_at, stale_before)
-            .await?;
-
-        live.step("Removing files", Some(report.unlinked - report.deferred));
-        let baseline = UnlinkedBaseline {
-            kept: report.checked - all.len() as u64,
-            library_dirs: dirs.iter().map(|d| d.path.clone()).collect(),
-        };
-        let mut n = 0;
-        for file in report.files.iter_mut().filter(|f| due(f)) {
-            if cancel.is_cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            n += 1;
-            let id = ItemId(file.id);
-            if self
-                .parts
-                .vfs
-                .sessions()
-                .open()
-                .iter()
-                .any(|s| s.item == id)
-            {
-                report.skipped_open += 1;
-            } else if self
-                .parts
-                .db
-                .delete_unlinked(id, at, due_at - UNLINKED_GRACE_MS)
-                .await?
-            {
-                info!(path = %file.path, "removed an unlinked file");
-                file.removed = true;
-                report.removed += 1;
-                report.removed_bytes += file.size_bytes;
-            }
-            live.done(n);
-        }
-        live.step("Removing empty folders", None);
-        loop {
-            if cancel.is_cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            let removed = self.parts.db.delete_empty_dirs(report.at_ms).await?;
-            if removed == 0 {
-                break;
-            }
-            report.folders_removed += removed;
-            live.done(report.folders_removed);
-        }
-        self.parts.handoff.sweep(&self.parts.db).await;
-        // The baseline must be saved for a review to count: a run that cannot save it
-        // fails, so the next run does not hold again on the old folder set.
-        let value = serde_json::to_string(&baseline)
-            .map_err(|e| Stop::Reason(format!("saving the unlinked baseline failed: {e}")))?;
-        self.parts
-            .db
-            .write_config(&[(UNLINKED_BASELINE_KEY, &value)], &[])
-            .await?;
-        Ok(())
-    }
-
-    /// Removes library links and STRM files whose download is gone. An Arr listing one as
-    /// a library file gets that record deleted and its monitored media searched; the link
-    /// goes first, so the Arr never deletes a real file at that path.
-    // ponytail: a crash between removing a link and telling the Arr leaves the media in
-    // its Missing list without a search; journal the step if that shows up in practice.
-    async fn remove_dead_links(
-        &self,
-        run: &Order,
-        cancel: &CancellationToken,
-        report: &mut MaintenanceReport,
-    ) -> Result<(), Stop> {
-        let live = &self.parts.live;
-        live.step("Checking settings", None);
-        let settings = self.settings().await;
-        let dirs = &settings.imports.library_dirs;
-        if dirs.is_empty() {
-            return Err(Stop::Reason(NO_LIBRARY.to_owned()));
-        }
-        self.library_settled().await?;
-        let review = self
-            .parts
-            .db
-            .config()
-            .await?
-            .iter()
-            .any(|(k, _)| k == DEAD_LINKS_REVIEW_KEY);
-        // An unmounted volume often leaves an empty folder behind. Finding no links there
-        // would end the review, and the links would come back unreviewed with the volume.
-        if review && let Some(empty) = empty_folder(dirs).await {
-            return Err(Stop::Reason(format!(
-                "library folder {empty} is empty; dead links wait for review until it has files"
-            )));
-        }
-
-        live.step("Reading library folders", None);
-        let links = self
-            .parts
-            .library
-            // A pointer skipped while dead links wait for review could end the review
-            // and come back unreviewed once it reads again.
-            .pointers(&settings, review)
-            .await
-            .map_err(Stop::Reason)?;
-        report.checked = links.len() as u64;
-        if cancel.is_cancelled() {
-            return Err(Stop::Cancelled);
-        }
-        let items: HashSet<ItemId> = self.parts.db.item_ids().await?.into_iter().collect();
-        let (dead, unseen): (Vec<library::Found>, Vec<library::Found>) = links
-            .into_iter()
-            .filter(|l| !items.contains(&l.item))
-            .partition(|l| {
-                run.only
-                    .as_ref()
-                    .is_none_or(|only| only.contains(&(l.item, l.path.clone())))
-            });
-        // A confirmed run ends the review only when no dead link it did not list is left;
-        // otherwise a later run would remove links no one reviewed.
-        let review_ends = review && unseen.is_empty();
-        report.unlinked = dead.len() as u64;
-        if dead.is_empty() {
-            return if run.dry_run {
-                Ok(())
-            } else {
-                self.end_review(review_ends).await
-            };
-        }
-
-        live.step("Reading the Arr libraries", None);
-        let http = self.parts.discovery.http();
-        let wanted: HashSet<&Path> = dead.iter().map(|l| l.path.as_path()).collect();
-        let mut listed: HashMap<PathBuf, Vec<(Arr, MediaFile)>> = HashMap::new();
-        let arrs = crate::app::arr_instances(&settings.arr_instances);
-        for arr in arrs.into_iter().filter(arr_library::converts) {
-            let files = arr_library::media_files(http, &arr)
-                .await
-                .map_err(|e| Stop::Reason(format!("{} did not answer: {e}", arr.name)))?;
-            for file in files {
-                if let Some(local) = library::local(dirs, &file.path)
-                    && wanted.contains(local.as_path())
-                {
-                    listed.entry(local).or_default().push((arr.clone(), file));
-                }
-            }
-        }
-        report.files = dead
-            .iter()
-            .map(|l| MaintenanceFile {
-                id: l.item.0,
-                path: l.path.display().to_string(),
-                exact: l.path.clone(),
-                size_bytes: 0,
-                created_ms: 0,
-                removed: false,
-                removable_ms: None,
-                arrs: listed
-                    .get(&l.path)
-                    .into_iter()
-                    .flatten()
-                    .map(|(arr, _)| arr.name.clone())
-                    .collect(),
-            })
-            .collect();
-        if run.only.is_none() && review {
-            report.reason = Some(DEAD_LINKS_REVIEW.to_owned());
-            return Err(Stop::Held);
-        }
-        if run.only.is_none() && report.unlinked * 100 > report.checked * DEAD_HOLD_PERCENT {
-            return Err(Stop::Held);
-        }
-        if run.dry_run {
-            return Ok(());
-        }
-
-        self.library_settled().await?;
-        live.step("Removing links", Some(report.unlinked));
-        let mut monitored: HashMap<(Uuid, Media), Vec<(i64, i64)>> = HashMap::new();
-        'links: for (n, (link, file)) in (1..).zip(dead.into_iter().zip(report.files.iter_mut())) {
-            if cancel.is_cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            live.done(n);
-            // Searches are reserved before anything changes; without one the link waits.
-            let mut replace = Vec::new();
-            for (arr, arr_file) in listed.get(&link.path).into_iter().flatten() {
-                let all = match monitored.entry((arr.id, arr_file.media)) {
-                    Entry::Occupied(e) => e.into_mut(),
-                    Entry::Vacant(e) => e.insert(
-                        arr_library::monitored(http, arr, arr_file.media)
-                            .await
-                            .map_err(|e| {
-                                Stop::Reason(format!("{} did not answer: {e}", arr.name))
-                            })?,
-                    ),
-                };
-                let ids: Vec<i64> = all
-                    .iter()
-                    .filter(|(_, f)| *f == arr_file.id)
-                    .map(|(id, _)| *id)
-                    .collect();
-                let kind = match arr_file.media {
-                    Media::Series(_) => "episode",
-                    Media::Movie(_) => "movie",
-                };
-                if !self
-                    .parts
-                    .db
-                    .reserve_searches(arr.id, kind, &ids, now_ms())
-                    .await?
-                {
-                    report.skipped_open += 1;
-                    continue 'links;
-                }
-                replace.push((arr, arr_file, ids));
-            }
-            let removed = tokio::task::spawn_blocking({
-                let (link, folders) = (link.clone(), library::folders(&settings));
-                move || library::unlink(&link, &folders)
-            })
-            .await
-            .map_err(|e| Stop::Reason(format!("removing a library link failed: {e}")))?;
-            match removed {
-                Ok(true) => {}
-                // Replaced or removed since the folders were read.
-                Ok(false) => continue,
-                Err(error) => {
-                    warn!(path = %file.path, reason = %error, "could not remove a dead library link");
-                    continue;
-                }
-            }
-            info!(path = %file.path, "removed a dead library link");
-            file.removed = true;
-            report.removed += 1;
-            for (arr, arr_file, ids) in replace {
-                match arr_library::replace_file(http, arr, arr_file, &ids).await {
-                    Ok(true) => info!(
-                        arr = %arr.name,
-                        path = %arr_file.path,
-                        "removed the Arr's record of a dead library link and searched again"
-                    ),
-                    Ok(false) => {}
-                    Err(error) => warn!(
-                        arr = %arr.name,
-                        path = %arr_file.path,
-                        reason = %error,
-                        "could not remove the Arr's record of a dead library link"
-                    ),
-                }
-            }
-        }
-        self.end_review(review_ends).await
-    }
-
-    /// Lets remove dead links act on its own again after a run the admin reviewed, or
-    /// one that found nothing dead. `review` is whether [`DEAD_LINKS_REVIEW_KEY`] was set
-    /// and no dead link outside the run's list is left.
-    async fn end_review(&self, review: bool) -> Result<(), Stop> {
-        if review {
-            self.parts
-                .db
-                .write_config(&[], &[DEAD_LINKS_REVIEW_KEY])
-                .await?;
-            info!("dead library links no longer wait for review");
-        }
-        Ok(())
-    }
-
-    /// `VACUUM`s the library database (SQLite only) and the metrics store when enough of
-    /// them is unused and the disks have room for the copy.
-    async fn compact_database(
-        &self,
-        run: &Order,
-        cancel: &CancellationToken,
-        report: &mut MaintenanceReport,
-    ) -> Result<(), Stop> {
-        let live = &self.parts.live;
-        let manual = run.trigger != RunTrigger::Window;
-        let mut databases = vec![("library", Database::Library(&self.parts.db))];
-        if let Some(store) = self.parts.metrics.store() {
-            databases.push(("metrics", Database::Metrics(store)));
-        }
-        live.step("Compacting databases", Some(databases.len() as u64));
-        for (n, (name, database)) in (1..).zip(databases) {
-            if cancel.is_cancelled() {
-                return Err(Stop::Cancelled);
-            }
-            if !self.parts.queue.active().is_empty() {
-                return Err(Stop::Reason(IMPORTING.to_owned()));
-            }
-            let Some(before) = database.stats().await? else {
-                info!(
-                    database = name,
-                    reason = "PostgreSQL reclaims space on its own",
-                    "skipped compacting the database"
-                );
-                live.done(n);
-                continue;
-            };
-            let check = should_compact(
-                &before,
-                before.path.parent().and_then(infinidysk_stream::free_space),
-                infinidysk_stream::free_space(&sqlite_temp_dir()),
-                manual,
-            );
-            let mut entry = DatabaseCompaction {
-                name,
-                size_bytes_before: before.size_bytes,
-                free_bytes_before: before.free_bytes,
-                size_bytes_after: None,
-                duration_ms: None,
-                skipped_reason: None,
-            };
-            // The metrics store pauses its own writes.
-            let paused = match (&check, &database) {
-                (Ok(()), Database::Library(db)) => tokio::select! {
-                    () = cancel.cancelled() => return Err(Stop::Cancelled),
-                    paused = tokio::time::timeout(PAUSE_WAIT, db.pause_writes()) => paused
-                        .map(Some)
-                        .map_err(|_| "background work did not pause within 2 minutes".to_owned()),
-                },
-                _ => Ok(None),
-            };
-            match check.and(paused) {
-                Err(reason) => {
-                    info!(database = name, reason, "skipped compacting the database");
-                    entry.skipped_reason = Some(reason);
-                }
-                Ok(paused) => {
-                    let started = Instant::now();
-                    database.compact().await?;
-                    drop(paused);
-                    let took = started.elapsed();
-                    let after = database.stats().await?.map_or(0, |s| s.size_bytes);
-                    let duration_ms = u64::try_from(took.as_millis()).unwrap_or(u64::MAX);
-                    let reclaimed_bytes = before.size_bytes.saturating_sub(after);
-                    if took >= BUSY_TIMEOUT && matches!(database, Database::Library(_)) {
-                        warn!(
-                            database = name,
-                            duration_ms,
-                            size_bytes_before = before.size_bytes,
-                            size_bytes_after = after,
-                            reclaimed_bytes,
-                            reason = "UI and settings writes made while it ran may have failed",
-                            "compacted the database"
-                        );
-                    } else {
-                        info!(
-                            database = name,
-                            duration_ms,
-                            size_bytes_before = before.size_bytes,
-                            size_bytes_after = after,
-                            reclaimed_bytes,
-                            "compacted the database"
-                        );
-                    }
-                    entry.size_bytes_after = Some(after);
-                    entry.duration_ms = Some(duration_ms);
-                }
-            }
-            report.databases.push(entry);
-            live.done(n);
-        }
-        Ok(())
-    }
-
     async fn library_settled(&self) -> Result<(), Stop> {
         match self.parts.library.moving().await? {
             Some(why) => Err(Stop::Reason(format!("{why}; run it again once it ends"))),
             None => Ok(()),
         }
-    }
-
-    async fn read_library(
-        &self,
-        settings: &Settings,
-        cancel: &CancellationToken,
-    ) -> Result<Pointers, Stop> {
-        let roots: Vec<PathBuf> = settings
-            .imports
-            .library_dirs
-            .iter()
-            .map(|d| PathBuf::from(&d.path))
-            .collect();
-        let strm_dir = PathBuf::from(&settings.imports.strm_dir);
-        let mounts = [
-            PathBuf::from(&settings.mount.dir),
-            PathBuf::from(&self.parts.mount_dir),
-        ];
-        let (cancel, live) = (cancel.clone(), Arc::clone(&self.parts.live));
-        tokio::task::spawn_blocking(move || {
-            read_folders(&roots, &strm_dir, &mounts, &cancel, &|n| live.done(n))
-        })
-        .await
-        .map_err(|e| Stop::Reason(format!("reading the library folders failed: {e}")))?
     }
 
     async fn settings(&self) -> Settings {
@@ -1228,21 +609,6 @@ impl Maintenance {
         }
     }
 
-    /// The last finished remove unlinked files run's baseline. A database error stops the
-    /// run; a value that does not parse holds it, since nothing can be compared.
-    async fn unlinked_baseline(&self) -> Result<Last, Stop> {
-        let config = self.parts.db.config().await?;
-        Ok(
-            match config.into_iter().find(|(k, _)| k == UNLINKED_BASELINE_KEY) {
-                None => Last::None,
-                Some((_, value)) => match serde_json::from_str(&value) {
-                    Ok(last) => Last::Seen(last),
-                    Err(error) => Last::Unreadable(error),
-                },
-            },
-        )
-    }
-
     async fn store<T: Serialize>(&self, key: &str, value: &T) {
         let value = serde_json::to_string(value).unwrap_or_default();
         if let Err(error) = self.parts.db.write_config(&[(key, &value)], &[]).await {
@@ -1257,8 +623,7 @@ impl Maintenance {
         let time_zone = zone_label(&tz, now);
         let local = |ms: i64| {
             Timestamp::from_millisecond(ms)
-                .map(|t| t.to_zoned_datetime(tz.clone()).datetime().to_string())
-                .unwrap_or_default()
+                .map_or_default(|t| t.to_zoned_datetime(tz.clone()).datetime().to_string())
         };
         let window = settings
             .maintenance
@@ -1280,6 +645,7 @@ impl Maintenance {
                     MaintenanceJob::BackupDatabase => {
                         self.parts.backups.unavailable().map(str::to_owned)
                     }
+                    MaintenanceJob::RemoveUnreadDownloads => None,
                     MaintenanceJob::RemoveUnlinked | MaintenanceJob::RemoveDeadLinks => settings
                         .imports
                         .library_dirs
@@ -1311,80 +677,6 @@ impl Maintenance {
             runs: state.runs.clone(),
         }
     }
-}
-
-enum Database<'a> {
-    Library(&'a Db),
-    Metrics(&'a Store),
-}
-
-impl Database<'_> {
-    /// `None` on PostgreSQL.
-    async fn stats(&self) -> Result<Option<SqliteStats>, infinidysk_db::Error> {
-        match self {
-            Self::Library(db) => db.sqlite_stats().await,
-            Self::Metrics(store) => store.stats().await.map(Some),
-        }
-    }
-
-    async fn compact(&self) -> Result<(), infinidysk_db::Error> {
-        match self {
-            Self::Library(db) => db.compact().await,
-            Self::Metrics(store) => store.compact().await,
-        }
-    }
-}
-
-/// Why a database is not compacted now. The window waits for enough unused space; a
-/// manual run compacts any. Both need room for `VACUUM`'s copy: twice the file next to
-/// it (the new file goes through the WAL) and once in SQLite's temp folder.
-fn should_compact(
-    stats: &SqliteStats,
-    free_dir: Option<u64>,
-    free_tmp: Option<u64>,
-    manual: bool,
-) -> Result<(), String> {
-    let (size, free) = (stats.size_bytes, stats.free_bytes);
-    if free == 0 {
-        return Err("nothing to reclaim".to_owned());
-    }
-    if !manual && (free * 100 < size * COMPACT_MIN_FREE_PERCENT || free < COMPACT_MIN_FREE_BYTES) {
-        return Err(format!(
-            "{} MB of its {} MB can be reclaimed; the window compacts at \
-             {COMPACT_MIN_FREE_PERCENT}% and {} MB",
-            free / MB,
-            size / MB,
-            COMPACT_MIN_FREE_BYTES / MB
-        ));
-    }
-    for (free_disk, need, place) in [
-        (free_dir, size * 2, "its folder"),
-        (free_tmp, size, "the temp folder"),
-    ] {
-        match free_disk {
-            None => return Err(format!("could not read the free space in {place}")),
-            Some(f) if f < need => {
-                return Err(format!(
-                    "{place} has {} MB free; compacting needs {} MB",
-                    f / MB,
-                    need / MB
-                ));
-            }
-            Some(_) => {}
-        }
-    }
-    Ok(())
-}
-
-/// Where SQLite writes `VACUUM`'s temporary copy on Unix.
-fn sqlite_temp_dir() -> PathBuf {
-    ["SQLITE_TMPDIR", "TMPDIR"]
-        .into_iter()
-        .filter_map(std::env::var_os)
-        .map(PathBuf::from)
-        .chain(["/var/tmp", "/usr/tmp", "/tmp"].map(PathBuf::from))
-        .find(|dir| dir.is_dir())
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
 }
 
 /// The zone's IANA name, else `UTC` or `UTC±HH[:MM]`; says so when `TZ` was not detected.
@@ -1429,212 +721,6 @@ fn window(now: Timestamp, tz: &TimeZone, (start, end): (u16, u16)) -> Option<(i6
         }
     }
     None
-}
-
-/// What the last finished remove unlinked files run saw, as far as it can be read.
-enum Last {
-    None,
-    Seen(UnlinkedBaseline),
-    Unreadable(serde_json::Error),
-}
-
-/// A library folder `last` walked that is no longer set, as a reason to hold.
-fn removed_dir(last: &UnlinkedBaseline, dirs: &[crate::config::LibraryDir]) -> Option<String> {
-    let gone = last
-        .library_dirs
-        .iter()
-        .find(|old| !dirs.iter().any(|d| &d.path == *old))?;
-    Some(format!(
-        "library folder {gone} was removed since the last run"
-    ))
-}
-
-/// Why a remove unlinked files run that found `new` newly unlinked files out of `checked`
-/// waits for review, if it does. `last_kept` is how many files the last finished run found
-/// linked; `changed` says why the last run's sightings no longer count. Files earlier runs
-/// or a review accepted do not count, so a run with nothing new never holds.
-fn hold(new: u64, checked: u64, last_kept: Option<u64>, changed: Option<&str>) -> Option<String> {
-    if new == 0 {
-        return None;
-    }
-    if let Some(why) = changed {
-        return Some(format!("{why}; {new} files are newly unlinked"));
-    }
-    if new * 100 > checked * HOLD_PERCENT {
-        return Some(format!(
-            "{new} of the {checked} files checked are newly unlinked, more than \
-             {HOLD_PERCENT}%"
-        ));
-    }
-    let kept = last_kept?;
-    (new > SHRINK_MIN_FILES && new * 100 > kept * SHRINK_PERCENT).then(|| {
-        format!(
-            "{new} files are newly unlinked, more than {SHRINK_PERCENT}% of the {kept} the \
-             last run found linked; part of a library folder may be out of view"
-        )
-    })
-}
-
-/// What the library's symlinks and STRM files lead to.
-#[derive(Default)]
-pub struct Pointers {
-    ids: HashSet<ItemId>,
-    /// `/content` paths; a file under one is kept.
-    paths: HashSet<String>,
-}
-
-impl Pointers {
-    /// Records what a symlink target or STRM URL names: an id under `/.ids/`, and
-    /// paths under `/content/` or `/completed-symlinks/`.
-    fn add(&mut self, target: &str) {
-        let target = target.split(['?', '#']).next().unwrap_or_default();
-        if let Some((_, rest)) = target.rsplit_once("/.ids/")
-            && let Some(name) = Path::new(rest).file_stem().and_then(|name| name.to_str())
-            && let Ok(id) = name.parse()
-        {
-            self.ids.insert(id);
-        }
-        for root in ["/content/", "/completed-symlinks/"] {
-            for (at, _) in target.match_indices(root) {
-                let rest = target[at + root.len()..].trim_end_matches('/');
-                if !rest.is_empty() {
-                    self.paths.insert(format!("/content/{rest}"));
-                }
-            }
-        }
-    }
-
-    fn len(&self) -> usize {
-        self.ids.len() + self.paths.len()
-    }
-
-    pub fn keep(&self, id: ItemId, path: &str) -> bool {
-        if self.ids.contains(&id) {
-            return true;
-        }
-        let mut path = path;
-        loop {
-            if self.paths.contains(path) {
-                return true;
-            }
-            match path.rfind('/') {
-                Some(at) if at > 0 => path = &path[..at],
-                _ => return false,
-            }
-        }
-    }
-}
-
-/// The first library folder that reads as empty, as configured. One that cannot be read
-/// is left to the walk, which stops on it.
-async fn empty_folder(dirs: &[LibraryDir]) -> Option<String> {
-    let paths: Vec<String> = dirs.iter().map(|d| d.path.clone()).collect();
-    tokio::task::spawn_blocking(move || {
-        paths
-            .into_iter()
-            .find(|p| fs::read_dir(p).is_ok_and(|mut entries| entries.next().is_none()))
-    })
-    .await
-    .ok()
-    .flatten()
-}
-
-/// Walks the library folders and the STRM folder for pointers. Stops on any read
-/// error, an empty or missing library folder, or one inside the mount.
-fn read_folders(
-    roots: &[PathBuf],
-    strm_dir: &Path,
-    mounts: &[PathBuf],
-    cancel: &CancellationToken,
-    tick: &dyn Fn(u64),
-) -> Result<Pointers, Stop> {
-    let mount_paths: Vec<PathBuf> = mounts
-        .iter()
-        .filter(|m| !m.as_os_str().is_empty())
-        .flat_map(|m| [fs::canonicalize(m).ok(), Some(m.clone())])
-        .flatten()
-        .collect();
-    let mut walk = Walk {
-        skip: mount_paths
-            .iter()
-            .filter_map(|m| fs::metadata(m).ok())
-            .map(|m| (m.dev(), m.ino()))
-            .collect(),
-        pointers: Pointers::default(),
-        seen: 0,
-        cancel,
-        tick,
-    };
-    for root in roots {
-        let shown = root.display();
-        let unreadable = |e: io::Error| Stop::Reason(format!("library folder {shown}: {e}"));
-        let resolved = fs::canonicalize(root).map_err(unreadable)?;
-        if mount_paths.iter().any(|m| resolved.starts_with(m)) {
-            return Err(Stop::Reason(format!(
-                "library folder {shown} is inside the mount"
-            )));
-        }
-        if fs::read_dir(&resolved)
-            .map_err(unreadable)?
-            .next()
-            .is_none()
-        {
-            return Err(Stop::Reason(format!("library folder {shown} is empty")));
-        }
-        walk.dir(&resolved)?;
-    }
-    if strm_dir.is_dir() && !roots.iter().any(|r| strm_dir.starts_with(r)) {
-        walk.dir(strm_dir)?;
-    }
-    Ok(walk.pointers)
-}
-
-struct Walk<'a> {
-    /// `(device, inode)` of folders not to enter.
-    skip: Vec<(u64, u64)>,
-    pointers: Pointers,
-    seen: u64,
-    cancel: &'a CancellationToken,
-    tick: &'a dyn Fn(u64),
-}
-
-impl Walk<'_> {
-    fn dir(&mut self, dir: &Path) -> Result<(), Stop> {
-        if self.cancel.is_cancelled() {
-            return Err(Stop::Cancelled);
-        }
-        let failed = |e: io::Error, path: &Path| {
-            Stop::Reason(format!("could not read {}: {e}", path.display()))
-        };
-        for entry in fs::read_dir(dir).map_err(|e| failed(e, dir))? {
-            let path = entry.map_err(|e| failed(e, dir))?.path();
-            let meta = fs::symlink_metadata(&path).map_err(|e| failed(e, &path))?;
-            self.seen += 1;
-            if self.seen.is_multiple_of(1000) {
-                (self.tick)(self.seen);
-            }
-            if meta.is_symlink() {
-                let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
-                self.pointers
-                    .add(&library::normalize(&dir.join(target)).to_string_lossy());
-            } else if meta.is_dir() {
-                if !self.skip.contains(&(meta.dev(), meta.ino())) {
-                    self.dir(&path)?;
-                }
-            } else if meta.is_file()
-                && meta.len() <= MAX_STRM_BYTES
-                && path
-                    .extension()
-                    .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-            {
-                let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
-                let url = String::from_utf8_lossy(&bytes);
-                self.pointers
-                    .add(&percent_decode_str(url.trim()).decode_utf8_lossy());
-            }
-        }
-        Ok(())
-    }
 }
 
 #[derive(Serialize, ToSchema)]
@@ -1860,8 +946,6 @@ mod tests {
         assert_eq!(sample(&mut generation), (true, false));
     }
 
-    use std::os::unix::fs::symlink;
-
     use super::*;
 
     #[tokio::test]
@@ -1918,142 +1002,5 @@ mod tests {
         assert_eq!(zone_label(&TimeZone::UTC, now), "UTC");
         assert_eq!(zone_label(&fixed(0), now), "UTC");
         assert_eq!(zone_label(&fixed(5 * 3600 + 1800), now), "UTC+05:30");
-    }
-
-    #[test]
-    fn compacting_needs_unused_space_and_room_on_disk() {
-        let stats = |size_bytes, free_bytes| SqliteStats {
-            path: PathBuf::from("/data/db.sqlite"),
-            size_bytes,
-            free_bytes,
-        };
-        let gb = 1000 * MB;
-        let room = (Some(10 * gb), Some(10 * gb));
-        let check = |s: &SqliteStats, (dir, tmp): (Option<u64>, Option<u64>), manual| {
-            should_compact(s, dir, tmp, manual)
-        };
-        assert!(check(&stats(gb, 300 * MB), room, false).is_ok());
-        // Under 25% or under 100 MB waits for the window, but not by hand.
-        assert!(check(&stats(gb, 200 * MB), room, false).is_err());
-        assert!(check(&stats(200 * MB, 90 * MB), room, false).is_err());
-        assert!(check(&stats(gb, 200 * MB), room, true).is_ok());
-        assert!(check(&stats(gb, 0), room, true).is_err());
-        // Twice the file next to it, once in the temp folder.
-        assert!(check(&stats(gb, 300 * MB), (Some(2 * gb - 1), Some(gb)), true).is_err());
-        assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb - 1)), true).is_err());
-        assert!(check(&stats(gb, 300 * MB), (Some(2 * gb), Some(gb)), true).is_ok());
-        assert!(check(&stats(gb, 300 * MB), (None, Some(gb)), true).is_err());
-    }
-
-    #[test]
-    fn unlinked_runs_hold_when_the_library_looks_partly_out_of_view() {
-        let held = |new, checked, kept, changed| hold(new, checked, kept, changed).is_some();
-        let gone = Some("library folder /movies was removed since the last run");
-        assert!(!held(0, 10, Some(1000), gone), "nothing new never holds");
-        assert!(
-            held(1, 2000, Some(1000), gone),
-            "a removed folder holds any new file"
-        );
-        assert!(held(91, 100, None, None), "most files checked are new");
-        assert!(!held(90, 100, None, None));
-        assert!(
-            !held(500, 2000, None, None),
-            "no earlier run to compare with"
-        );
-        assert!(
-            held(101, 2000, Some(1000), None),
-            "over 10% of what was linked"
-        );
-        assert!(!held(100, 2000, Some(1000), None));
-        assert!(!held(20, 2000, Some(50), None), "a few files never hold");
-        assert!(held(21, 2000, Some(50), None));
-
-        let dir = |path: &str| crate::config::LibraryDir {
-            path: path.to_owned(),
-            arr_path: String::new(),
-        };
-        let last = UnlinkedBaseline {
-            kept: 1000,
-            library_dirs: vec!["/tv".to_owned(), "/movies".to_owned()],
-        };
-        let why = removed_dir(&last, &[dir("/tv")]).expect("a library folder went");
-        assert!(why.contains("/movies"), "{why}");
-        assert_eq!(
-            removed_dir(&last, &[dir("/movies"), dir("/tv"), dir("/new")]),
-            None
-        );
-    }
-
-    #[test]
-    fn library_pointers_keep_their_files() {
-        let item = ItemId(Uuid::new_v4());
-        for suffix in ["", ".mkv", ".strm?k=1", ".mkv#fragment"] {
-            let mut pointers = Pointers::default();
-            pointers.add(&format!("/mnt/x/.ids/a/b/c/d/e/{}{suffix}", item.0));
-            assert!(pointers.keep(item, "/content/job/file.mkv"), "{suffix}");
-        }
-        let root = std::env::temp_dir().join(format!("infinidysk-maint-{}", Uuid::new_v4()));
-        let (library, mount) = (root.join("library"), root.join("library/mount"));
-        fs::create_dir_all(library.join("show")).unwrap();
-        fs::create_dir_all(&mount).unwrap();
-        let (linked, streamed, inside) = (
-            ItemId(Uuid::new_v4()),
-            ItemId(Uuid::new_v4()),
-            ItemId(Uuid::new_v4()),
-        );
-        symlink(
-            format!("/mnt/x/.ids/a/b/c/d/e/{}.mkv", linked.0),
-            library.join("show/a.mkv"),
-        )
-        .unwrap();
-        symlink(
-            "../../mnt/x/completed-symlinks/tv/job",
-            library.join("show/b"),
-        )
-        .unwrap();
-        fs::write(
-            library.join("show/c.STRM"),
-            format!("https://h/view/.ids/a/b/c/d/e/{}.strm?k=1", streamed.0),
-        )
-        .unwrap();
-        fs::write(
-            library.join("show/d.strm"),
-            "https://h/view/content/movies/My%20Job/f.mkv",
-        )
-        .unwrap();
-        symlink("/mnt/x/content/other", library.join("e")).unwrap();
-        // The mount is skipped even inside a library folder.
-        symlink(format!("/mnt/x/.ids/{}", inside.0), mount.join("f")).unwrap();
-
-        let cancel = CancellationToken::new();
-        let read = |roots: &[PathBuf]| {
-            read_folders(
-                roots,
-                Path::new(""),
-                std::slice::from_ref(&mount),
-                &cancel,
-                &|_| {},
-            )
-        };
-        let Ok(found) = read(std::slice::from_ref(&library)) else {
-            panic!("walk stopped")
-        };
-        assert!(found.keep(linked, "/content/a/x.mkv"));
-        assert!(found.keep(streamed, "/content/b/x.mkv"));
-        assert!(found.keep(ItemId(Uuid::nil()), "/content/tv/job/x.mkv"));
-        assert!(found.keep(ItemId(Uuid::nil()), "/content/movies/My Job/f.mkv"));
-        assert!(!found.keep(inside, "/content/tv/jobs/x.mkv"));
-        assert!(!found.keep(ItemId(Uuid::nil()), "/content/movies/My Job/g.mkv"));
-
-        fs::create_dir(root.join("empty")).unwrap();
-        assert!(matches!(read(&[root.join("empty")]), Err(Stop::Reason(r)) if r.contains("empty")));
-        assert!(matches!(
-            read(&[root.join("missing")]),
-            Err(Stop::Reason(_))
-        ));
-        assert!(
-            matches!(read(std::slice::from_ref(&mount)), Err(Stop::Reason(r)) if r.contains("mount"))
-        );
-        fs::remove_dir_all(root).unwrap();
     }
 }

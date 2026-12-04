@@ -1293,7 +1293,12 @@ async fn sibling_changes_before_or_after_settlement_require_a_new_check() {
 async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_zero() {
     for mut fixture in fixtures().await {
         fixture.db.close().await;
-        let old_schema = "DROP TABLE unlinked_files;
+        let old_schema = "DROP TABLE replacement_reports;
+            DROP TABLE replacement_imports;
+            DROP TABLE replacement_results;
+            DROP TABLE replacement_media;
+            DROP TABLE replacement_attempts;
+            DROP TABLE unlinked_files;
             DROP INDEX items_parent_folded;
             DROP INDEX items_unfolded;
             DROP INDEX history_unfolded;
@@ -1310,6 +1315,8 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE blobs DROP COLUMN generation;
             ALTER TABLE items DROP COLUMN blocklist_arr;
             ALTER TABLE items DROP COLUMN blocklist_since;
+            ALTER TABLE items DROP COLUMN repair_request;
+            ALTER TABLE items DROP COLUMN last_read_at;
             DELETE FROM _sqlx_migrations WHERE version >= 10;";
         fixture.execute(old_schema, old_schema).await;
         fixture.db = Db::connect(&fixture.url).await.unwrap();

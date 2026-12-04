@@ -1174,6 +1174,32 @@ fn validation_rejects_unknown_catalog_entries_and_bad_arr_urls() {
     );
     public.network.public_url = "media.example.com".into();
     assert!(matches!(public.validate(), Err(Error::Invalid { .. })));
+
+    // Remove unread downloads: one literal folder name per entry, blanks named by place.
+    let mut unread = Settings::default();
+    unread.maintenance.unread_categories = vec!["Old".into(), "  ".into()];
+    match unread.validate() {
+        Err(Error::Invalid { path, message }) => {
+            assert_eq!(path, "maintenance.unread_categories");
+            assert_eq!(message, "Category 2 must not be empty");
+        }
+        other => panic!("a blank entry passed: {other:?}"),
+    }
+    unread.maintenance.unread_categories = vec![" a,b ".into(), "OLD".into(), "old".into()];
+    assert!(unread.validate().is_ok());
+    assert_eq!(
+        unread.maintenance.unread_categories,
+        ["a,b", "OLD"],
+        "a comma is one entry; duplicates go by case"
+    );
+    unread.maintenance.unread_days = 6;
+    assert!(matches!(
+        unread.validate(),
+        Err(Error::Invalid {
+            path: "maintenance.unread_days",
+            ..
+        })
+    ));
 }
 
 async fn temp_db() -> (Db, std::path::PathBuf) {

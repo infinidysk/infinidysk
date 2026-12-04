@@ -8,7 +8,7 @@ permissions:
   contents: write
   pull-requests: write
 
-# Serialize runs so an older build never overwrites a newer `edge`.
+# Serialize runs so an older build never overwrites a newer `edge`; the `edge` job also shares a group with the edge workflow.
 concurrency:
   group: release
   cancel-in-progress: false
@@ -23,12 +23,26 @@ jobs:
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
+      # The commit the tag is on. Every job builds and labels this commit, not github.sha:
+      # while a run holds the `release` group, a later push replaces the pending run of the
+      # release PR merge, and this run then creates the tag of that merge.
+      sha: ${{ steps.release.outputs.sha }}
     steps:
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           config-file: .release-please-config.json
           manifest-file: .release-please-manifest.json
+      - name: Check the commit of the release
+        if: steps.release.outputs.release_created == 'true'
+        env:
+          RELEASE_SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          if [[ ! "$RELEASE_SHA" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::release-please named no commit for the release (sha: '$RELEASE_SHA')"
+            exit 1
+          fi
+          echo "the release is on $RELEASE_SHA; this run is for $GITHUB_SHA"
 
   image:
     needs: release-please
@@ -47,12 +61,14 @@ jobs:
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: infinidysk-${{ needs.release-please.outputs.tag_name }}-linux-${{ matrix.arch }}
+      RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
     permissions:
       contents: read
       packages: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
       - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -66,7 +82,7 @@ jobs:
           context: .
           platforms: ${{ matrix.platform }}
           build-args: |
-            COMMIT=${{ github.sha }}
+            COMMIT=${{ needs.release-please.outputs.sha }}
             VERSION=${{ needs.release-please.outputs.tag_name }}
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           cache-from: type=gha,scope=${{ matrix.platform }}
@@ -79,7 +95,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           target: binary
           build-args: |
-            COMMIT=${{ github.sha }}
+            COMMIT=${{ needs.release-please.outputs.sha }}
           outputs: type=local,dest=${{ runner.temp }}/binary
           cache-from: type=gha,scope=${{ matrix.platform }}
       - name: Stage the release archive
@@ -89,7 +105,7 @@ jobs:
           mkdir "$dir"
           install -m 0755 "$RUNNER_TEMP/binary/infinidysk" "$dir/infinidysk"
           install -m 0644 LICENSE version.txt "$dir/"
-          printf '%s\n' "$GITHUB_SHA" > "$dir/commit.txt"
+          printf '%s\n' "$RELEASE_SHA" > "$dir/commit.txt"
       - name: Check the glibc floor
         run: |
           set -euo pipefail
@@ -105,6 +121,16 @@ jobs:
             exit 1
           fi
           echo "linux-$ARCH: the binary needs at most GLIBC_$newest (floor GLIBC_$floor)"
+      - name: Check that the binary holds no test hook
+        run: |
+          set -euo pipefail
+          # The in-app update has test hooks (crates/infinidysk/src/update/hooks.rs). They
+          # exist in debug builds only; a release binary must not hold their names.
+          if grep -a -q 'INFINIDYSK_TEST_' "$RUNNER_TEMP/$ARCHIVE/infinidysk"; then
+            echo "::error::linux-$ARCH: the release binary holds a test hook (INFINIDYSK_TEST_)"
+            exit 1
+          fi
+          echo "linux-$ARCH: no test hook in the binary"
       - name: Smoke run on Debian 13 and Ubuntu 24.04
         run: |
           set -euo pipefail
@@ -124,24 +150,28 @@ jobs:
       - name: Pack the release archive
         run: |
           set -euo pipefail
-          # Root-owned entries, so extracting as root does not hand the files to the runner's uid.
-          tar -czf "$RUNNER_TEMP/$ARCHIVE.tar.gz" -C "$RUNNER_TEMP" --owner=0 --group=0 --numeric-owner "$ARCHIVE"
+          bash .github/scripts/pack-archive.sh "$RUNNER_TEMP/$ARCHIVE"
           tar -tvzf "$RUNNER_TEMP/$ARCHIVE.tar.gz"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: archive-${{ matrix.arch }}
           path: ${{ runner.temp }}/${{ env.ARCHIVE }}.tar.gz
           if-no-files-found: error
-          retention-days: 1
+          # A failed `archives` job can run again for as long as these live.
+          retention-days: 7
       - run: echo "${{ steps.build.outputs.digest }}" > "digest-${{ strategy.job-index }}"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: digest-${{ strategy.job-index }}
           path: digest-${{ strategy.job-index }}
-          retention-days: 1
+          # A failed `image-manifest` job can run again for as long as these live. Its archives
+          # are already out, and their installs see no update until it has run.
+          retention-days: 7
 
+  # After archives, so a version tag reaches the registry only when its signed archives are on
+  # the release. The server's update check reads the registry, so what it offers can be downloaded.
   image-manifest:
-    needs: [release-please, image]
+    needs: [release-please, image, archives]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -159,9 +189,10 @@ jobs:
           password: ${{ secrets.GITHUB_TOKEN }}
       - env:
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
         run: |
           # The server's update check needs every pushed image to carry a new version tag and `sha-<12>`.
-          tags=(-t "$IMAGE:edge" -t "$IMAGE:sha-${GITHUB_SHA::12}" -t "$IMAGE:$RELEASE_TAG")
+          tags=(-t "$IMAGE:sha-${RELEASE_SHA::12}" -t "$IMAGE:$RELEASE_TAG")
           # Stable releases also move latest and the rolling major and minor tags.
           if [[ "$RELEASE_TAG" != *-* ]]; then
             tags+=(-t "$IMAGE:latest" -t "$IMAGE:${RELEASE_TAG%%.*}" -t "$IMAGE:${RELEASE_TAG%.*}")
@@ -172,26 +203,138 @@ jobs:
             --annotation "index:org.opencontainers.image.source=https://github.com/infinidysk/infinidysk"
             --annotation "index:org.opencontainers.image.description=Usenet-backed virtual filesystem with a SABnzbd-compatible API, FUSE and WebDAV"
             --annotation "index:org.opencontainers.image.licenses=MIT"
-            --annotation "index:org.opencontainers.image.revision=$GITHUB_SHA"
+            --annotation "index:org.opencontainers.image.revision=$RELEASE_SHA"
             --annotation "index:org.opencontainers.image.version=$RELEASE_TAG"
           )
           docker buildx imagetools create "${annotations[@]}" "${tags[@]}" "${refs[@]}"
 
-  # After image-manifest, so every attached archive's commit is published as `sha-<12>`.
-  archives:
+  # `edge` is never older than the newest release, but an edge build of a newer commit keeps it.
+  # Check and move in one job under the group the edge workflow's `promote` job shares.
+  edge:
     needs: [release-please, image-manifest]
     runs-on: ubuntu-latest
+    concurrency:
+      group: edge-tag
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          RELEASE_SHA: ${{ needs.release-please.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # Exit 2 (lookup failed) fails this job only; rerun it to move `edge`.
+          # Set here, not in `env:`: a workflow cannot override GITHUB_SHA there.
+          GITHUB_SHA="$RELEASE_SHA" bash .github/scripts/edge-may-move.sh > /dev/null && rc=0 || rc=$?
+          case "$rc" in
+            0) docker buildx imagetools create -t "$IMAGE:edge" "$IMAGE:$RELEASE_TAG" ;;
+            1) echo "::notice::edge already has a newer edge build; it stays" ;;
+            *) exit 1 ;;
+          esac
+
+  # Signs the archives and attaches them to the release. An archive is out a few minutes before
+  # its commit is published as `sha-<12>`; until then its update check offers nothing.
+  archives:
+    needs: [release-please, image]
+    runs-on: ubuntu-latest
+    # Holds the signing key. Only `main` may use this environment.
+    environment: release-signing
     permissions:
       contents: write
+    env:
+      RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
     steps:
+      # The keys of the tagged commit: these are the keys its binary trusts.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.release-please.outputs.sha }}
+          persist-credentials: false
+          sparse-checkout: |
+            .github/scripts
+            release-keys
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           pattern: archive-*
           merge-multiple: true
-      - env:
+          path: ${{ runner.temp }}/archives
+      - name: Install minisign
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - name: Sign the archives
+        if: vars.RELEASE_SIGNING != 'offline'
+        env:
+          MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
+          MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
+        run: bash .github/scripts/sign-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives"
+      # The repository variable RELEASE_SIGNING=offline: the key in this workflow is not used.
+      # The maintainer signs the archives with the offline key and uploads the signatures.
+      - name: Wait for signatures made offline
+        if: vars.RELEASE_SIGNING == 'offline'
+        env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
-        run: gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/archives"
+          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz --clobber --repo "$GITHUB_REPOSITORY"
+          sha256sum infinidysk-*.tar.gz
+          # The signed comment must be exactly "infinidysk <tag> <asset>", or the check below fails.
+          {
+            echo "### Offline signing of $RELEASE_TAG"
+            echo
+            echo '```sh'
+            echo "gh release download $RELEASE_TAG --repo $GITHUB_REPOSITORY --pattern 'infinidysk-*.tar.gz'"
+            for archive in infinidysk-*.tar.gz; do
+              echo "minisign -S -s backup.key -m $archive -t \"infinidysk $RELEASE_TAG $archive\""
+            done
+            echo "gh release upload $RELEASE_TAG --repo $GITHUB_REPOSITORY infinidysk-*.tar.gz.minisig"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice::Offline signing: sign the archives of $RELEASE_TAG with the commands in the job summary."
+          # ponytail: waits one hour, then fails. Running this job again picks the signatures
+          # up, for as long as the build artifacts live (seven days).
+          for _ in $(seq 60); do
+            rm -f infinidysk-*.tar.gz.minisig
+            # No signature yet is the normal case. Any other error (token, network) stops here.
+            if ! out=$(gh release download "$RELEASE_TAG" --pattern 'infinidysk-*.tar.gz.minisig' \
+                --repo "$GITHUB_REPOSITORY" 2>&1); then
+              if [[ "$out" != *"no assets match"* ]]; then
+                echo "::error::cannot read the assets of $RELEASE_TAG: $out"
+                exit 1
+              fi
+            fi
+            missing=0
+            for archive in infinidysk-*.tar.gz; do
+              [[ -f "$archive.minisig" ]] || missing=1
+            done
+            if (( missing == 0 )); then
+              exit 0
+            fi
+            sleep 60
+          done
+          echo "::error::no signature for every archive after one hour. Upload them, then run this job again."
+          exit 1
+      - name: Check the signatures against the committed keys
+        run: bash .github/scripts/verify-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives" release-keys
+      - name: Attach the archives and their signatures to the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/archives"
+          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz infinidysk-*.tar.gz.minisig \
+            --clobber --repo "$GITHUB_REPOSITORY"
 
   # After image-manifest, so the image a chart installs already exists.
   chart:
@@ -204,6 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         with:
@@ -250,7 +394,7 @@ jobs:
         run: |
           set -euo pipefail
           if [[ "$RELEASE_TAG" == *-* ]]; then
-            KIND=dev TAG=edge HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
+            KIND=dev TAG="$RELEASE_TAG" HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
             SECRET=DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL
             export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$DEV_WEBHOOK_URL"
           else

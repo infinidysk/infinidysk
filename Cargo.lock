@@ -807,9 +807,9 @@ checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
 name = "encoding_rs"
-version = "0.8.42"
+version = "0.8.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8e985e0451871ad22fb8d2b6b076e2028a502a0d3950998c2c5c0a4f9b5d9679"
+checksum = "89253175e704ab869b04f9db224d38630e0211a53841a79181deae0889e169f5"
 dependencies = [
  "cfg-if",
  "core_detect",
@@ -870,6 +870,16 @@ name = "fiat-crypto"
 version = "0.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
+
+[[package]]
+name = "filetime"
+version = "0.2.30"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e1255e7a9f1902190d4c10a75f2f7f495d3d3ce13e9ba26e6c48683a0f4dbed7"
+dependencies = [
+ "cfg-if",
+ "libc",
+]
 
 [[package]]
 name = "find-msvc-tools"
@@ -1402,7 +1412,10 @@ dependencies = [
  "argon2",
  "axum",
  "base64 0.23.1",
+ "blake2",
  "bzip2",
+ "ed25519-dalek",
+ "flate2",
  "futures-util",
  "hmac 0.13.0",
  "http-body-util",
@@ -1421,6 +1434,7 @@ dependencies = [
  "infinidysk-vfs",
  "infinidysk-webdav",
  "jiff 1.0.3",
+ "minisign-verify",
  "nix",
  "openidconnect",
  "percent-encoding",
@@ -1433,6 +1447,7 @@ dependencies = [
  "serde_path_to_error",
  "sha2 0.11.3",
  "sqlx",
+ "tar",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
@@ -1523,6 +1538,7 @@ version = "0.0.0"
 dependencies = [
  "futures-util",
  "infinidysk-core",
+ "infinidysk-testkit",
  "percent-encoding",
  "serde_json",
  "sha2 0.11.3",
@@ -1655,6 +1671,7 @@ dependencies = [
 name = "infinidysk-queue"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "bytes",
  "bzip2",
  "encoding_rs",
@@ -1665,7 +1682,9 @@ dependencies = [
  "infinidysk-db",
  "infinidysk-nntp",
  "infinidysk-par2",
+ "infinidysk-stream",
  "infinidysk-testkit",
+ "infinidysk-vfs",
  "infinidysk-yenc",
  "quick-xml",
  "regex",
@@ -2100,6 +2119,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 
 [[package]]
+name = "minisign-verify"
+version = "0.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "871285dc19d8d0ebe0eef3d0e99a205f2a71363b122632cbbfa4a6c370a960ce"
+
+[[package]]
 name = "miniz_oxide"
 version = "0.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2438,9 +2463,9 @@ dependencies = [
 
 [[package]]
 name = "pin-project-lite"
-version = "0.2.17"
+version = "0.2.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a89322df9ebe1c1578d689c92318e070967d1042b512afbe49518723f4e6d5cd"
+checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 
 [[package]]
 name = "pkcs1"
@@ -3582,8 +3607,6 @@ dependencies = [
 [[package]]
 name = "sqlx-sqlite"
 version = "0.9.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b6b78a34ddcb1db4046d462db8f79cee811019d7297b99fca8fac5de26672e"
 dependencies = [
  "atoi",
  "flume",
@@ -3684,6 +3707,16 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.9",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.46"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3f6221d9a6003c78398e3b239969f352578258df48c8eb051caadae0015bc840"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

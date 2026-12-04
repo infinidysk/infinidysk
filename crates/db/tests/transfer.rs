@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::time::Duration;
 
 /// Every table, as the copy lists them.
-const ALL: [&str; 21] = [
+const ALL: [&str; 26] = [
     "blobs",
     "repair_patches",
     "items",
@@ -30,6 +30,11 @@ const ALL: [&str; 21] = [
     "rejected_articles",
     "arr_refresh",
     "search_reservations",
+    "replacement_attempts",
+    "replacement_media",
+    "replacement_results",
+    "replacement_imports",
+    "replacement_reports",
     "arr_owners",
     "arr_events",
     "config",
@@ -261,7 +266,7 @@ async fn seed(s: &Sqlite) -> Seeded {
     .await
     .expect("health");
     db.request_media_probe(file.id, 5).await.expect("probe");
-    db.reject_release("release", &["<a@b>", "<c@d>"], i64::MAX / 2)
+    db.reject_release("release", &["<a@b>", "<c@d>"], 0, i64::MAX / 2)
         .await
         .expect("reject");
     s.exec("INSERT INTO arr_refresh (category, generation) VALUES ('movies', 1)")
@@ -272,6 +277,30 @@ async fn seed(s: &Sqlite) -> Seeded {
             .await
             .expect("reserve")
     );
+    // Another file this one replaced, so its outcome is reported once.
+    db.begin_replacement(
+        ItemId::new(),
+        "/movies/a.mkv",
+        instance,
+        "movie",
+        &[1],
+        false,
+        10,
+    )
+    .await
+    .expect("replacement");
+    db.link_replacement(instance, "movie", &[1], file.id, 11, "job")
+        .await
+        .expect("import");
+    // The first check of a file is kept for a late import.
+    db.report_replacement(
+        file.id,
+        HealthResult::Healthy,
+        |_| "passed".to_owned(),
+        file.created_at,
+    )
+    .await
+    .expect("replacement result");
     db.record_owner(instance, file.id, Some(7), "/tv/b.mkv", None)
         .await
         .expect("owner");

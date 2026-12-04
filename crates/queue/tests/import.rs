@@ -259,6 +259,8 @@ struct Chunk<'a> {
     data: &'a [u8],
     split_before: bool,
     split_after: bool,
+    /// Length of a service block (a recovery record) after the chunk; 0 for none.
+    service: usize,
 }
 
 /// A stored RAR5 volume; `number` is zero-based.
@@ -300,6 +302,20 @@ fn rar5_volume(number: u32, last: bool, chunks: &[Chunk]) -> Vec<u8> {
         f.extend_from_slice(c.name.as_bytes());
         out.extend(block(&f));
         out.extend_from_slice(c.data);
+        if c.service > 0 {
+            let mut s = Vec::new();
+            vint(3, &mut s);
+            vint(0x2, &mut s);
+            vint(c.service as u64, &mut s);
+            // File flags, size, attributes, stored, host OS, name.
+            for _ in 0..5 {
+                vint(0, &mut s);
+            }
+            vint(2, &mut s);
+            s.extend_from_slice(b"RR");
+            out.extend(block(&s));
+            out.resize(out.len() + c.service, 0x5a);
+        }
     }
     let mut end = Vec::new();
     vint(5, &mut end);
@@ -311,6 +327,11 @@ fn rar5_volume(number: u32, last: bool, chunks: &[Chunk]) -> Vec<u8> {
 
 /// `name` split evenly over `vols` RAR5 volumes.
 fn rar5_set(name: &str, data: &[u8], vols: usize) -> Vec<Vec<u8>> {
+    rar5_set_with(name, data, vols, 0)
+}
+
+/// [`rar5_set`] with a `service`-byte service block after each member chunk.
+fn rar5_set_with(name: &str, data: &[u8], vols: usize, service: usize) -> Vec<Vec<u8>> {
     let parts: Vec<&[u8]> = data.chunks(data.len().div_ceil(vols)).collect();
     let n = parts.len();
     (0..n)
@@ -321,6 +342,7 @@ fn rar5_set(name: &str, data: &[u8], vols: usize) -> Vec<Vec<u8>> {
                 data: parts[i],
                 split_before: i > 0,
                 split_after: i + 1 < n,
+                service,
             };
             rar5_volume(u32::try_from(i).unwrap(), i + 1 == n, &[chunk])
         })
@@ -339,19 +361,109 @@ async fn import_rar(vols: &[Vec<u8>]) -> infinidysk_db::HistoryEntry {
 
 /// Imports `files` posted in this order as one release.
 async fn import_files(files: &[(String, Vec<u8>)]) -> infinidysk_db::HistoryEntry {
+    import_posted(files, 16 << 10).await.2
+}
+
+/// [`import_files`] in `article`-byte articles; file `i`'s message-ids start `v{i}-`.
+async fn import_posted(
+    files: &[(String, Vec<u8>)],
+    article: usize,
+) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
     let posted: Vec<_> = files
         .iter()
         .enumerate()
-        .map(|(i, (name, v))| (name, post(&format!("v{i}"), name, v, 16 << 10), v.len()))
+        .map(|(i, (name, v))| (name, post(&format!("v{i}"), name, v, article), v.len()))
         .collect();
     let xml = nzb(&posted
         .iter()
-        .map(|(n, a, len)| (n.as_str(), a.as_slice(), *len, 16 << 10))
+        .map(|(n, a, len)| (n.as_str(), a.as_slice(), *len, article))
         .collect::<Vec<_>>());
     let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
-    let (_server, queue) = setup(articles).await;
+    let (server, queue) = setup(articles).await;
     let db = queue.db().clone();
-    run(&queue, &db, &xml).await
+    let history = run(&queue, &db, &xml).await;
+    (server, db, history)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_volumes_with_service_blocks_import_without_fetching_an_article_twice() {
+    // A recovery record after each member chunk: (its size, articles per volume). 100 KB
+    // ends the last article, starting further from its end than the bytes kept at least;
+    // 300 KB starts in a middle article.
+    const ARTICLE: usize = 250_000;
+    let video = mkv(1_200_000, 5);
+    for (service, articles) in [(100_000, 2), (300_000, 3)] {
+        let files: Vec<_> = rar5_set_with("Clip.mkv", &video, 4, service)
+            .into_iter()
+            .enumerate()
+            .map(|(i, v)| (format!("q{i}x7k2m9p4w"), v))
+            .collect();
+        assert!(
+            files
+                .iter()
+                .all(|(_, v)| v.len().div_ceil(ARTICLE) == articles)
+        );
+        let (server, db, history) = import_posted(&files, ARTICLE).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        assert!(meta(&db, "/content/tv/job/job.mkv").await.is_some());
+        // Each article once: the first and last for the layout, a middle one where a
+        // record header lies in it.
+        assert_eq!(
+            server.body_commands(),
+            4 * articles,
+            "{service}-byte records"
+        );
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archive_volumes_import_from_the_articles_read_for_their_headers() {
+    // Three articles per volume, each longer than the ends an import keeps of it.
+    const ARTICLE: usize = 100_000;
+    let video = mkv(1_200_000, 5);
+    let rar: Vec<_> = rar5_set("Clip.mkv", &video, 4)
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("q{i}x7k2m9p4w"), v))
+        .collect();
+    let archive = sevenzip(&[("Clip.mkv", &video)]);
+    let sevenzip: Vec<_> = archive
+        .chunks(archive.len().div_ceil(4))
+        .enumerate()
+        .map(|(i, v)| (format!("x.7z.{:03}", i + 1), v.to_vec()))
+        .collect();
+    // BODY requests as when whole articles were kept: the first and last article of each
+    // volume, and one more for 7z.
+    for (files, bodies) in [(rar, 8), (sevenzip, 9)] {
+        let (server, db, history) = import_posted(&files, ARTICLE).await;
+        assert_eq!(
+            history.status,
+            JobStatus::Completed,
+            "{:?}",
+            history.fail_message
+        );
+        let Some(FileMeta::Multipart(m)) = meta(&db, "/content/tv/job/job.mkv").await else {
+            panic!("member imported as multipart")
+        };
+        let read: Vec<u8> = m
+            .parts
+            .iter()
+            .flat_map(|p| {
+                let id = &p.segments.items[0].id;
+                let (volume, _) = id[1..].split_once('-').unwrap();
+                let volume = &files[volume.parse::<usize>().unwrap()].1;
+                volume[usize::try_from(p.data.start).unwrap()..usize::try_from(p.data.end).unwrap()]
+                    .to_vec()
+            })
+            .collect();
+        assert!(read == video, "{} volumes map the member", files.len());
+        assert_eq!(server.body_commands(), bodies, "{}", files[0].0);
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -388,6 +500,7 @@ async fn an_incomplete_non_media_rar_member_is_left_out() {
                 data: &other,
                 split_before,
                 split_after,
+                service: 0,
             }],
         ));
         let history = import_rar(&vols).await;
@@ -2045,6 +2158,7 @@ async fn an_nzb_inside_a_rar_or_compressed_is_followed() {
         data: &release,
         split_before: false,
         split_after: false,
+        service: 0,
     };
     let rar = rar5_volume(0, true, &[chunk]);
     let packed = post("r", "pack.rar", &rar, 1000);
@@ -2693,7 +2807,7 @@ async fn an_inspection_of_a_rejected_release_fetches_nothing() {
     let ids: Vec<&str> = c.iter().map(|a| a.message_id.as_str()).collect();
     queue
         .db()
-        .reject_release("other", &ids[..1], i64::MAX)
+        .reject_release("other", &ids[..1], 0, i64::MAX)
         .await
         .unwrap();
     let report = inspect(&queue, &xml, None).await;
@@ -2740,4 +2854,642 @@ async fn an_inspection_follows_an_nzb_file_like_the_import() {
         panic!("the inner NZB's archive only")
     };
     assert_eq!(set.access(), import::Access::PasswordValidated);
+}
+
+/// A 7z archive with each file in its own folder, stored and AES-256 encrypted with
+/// `password` (no salt, 2^4 key rounds), and a different IV per folder.
+fn sevenzip_aes(files: &[(&str, &[u8])], password: &str) -> Vec<u8> {
+    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use infinidysk_archive::crypt::{Kdf, Key};
+    fn num(out: &mut Vec<u8>, v: usize) {
+        let extra = (0..7).find(|&i| v < 1 << (7 * (i + 1))).unwrap();
+        out.push((0xFF00u16 >> extra).to_le_bytes()[0] | v.to_le_bytes()[extra]);
+        out.extend_from_slice(&v.to_le_bytes()[..extra]);
+    }
+    const CYCLES: u8 = 4;
+    let Key::Aes256(key) = Kdf::SevenZip {
+        salt: Vec::new(),
+        cycles: CYCLES,
+    }
+    .derive(password)
+    .unwrap()
+    .key
+    else {
+        panic!("7z keys are AES-256")
+    };
+    let cipher = aes::Aes256::new(&Array(key));
+    let (mut packed, mut folders) = (Vec::new(), Vec::new());
+    for (i, (_, data)) in files.iter().enumerate() {
+        let iv = [0x40 + u8::try_from(i).unwrap(); 16];
+        let mut block = data.to_vec();
+        block.resize(data.len().next_multiple_of(16), 0);
+        let mut prev = iv;
+        for chunk in block.chunks_mut(16) {
+            for (x, p) in chunk.iter_mut().zip(prev) {
+                *x ^= p;
+            }
+            let b: &mut Array<u8, aes::cipher::consts::U16> = chunk.try_into().unwrap();
+            cipher.encrypt_block(b);
+            prev.copy_from_slice(chunk);
+        }
+        folders.push((block.len(), data.len(), iv));
+        packed.extend(block);
+    }
+    // Main streams: one pack stream and one AES folder per file, no substreams.
+    let mut h = vec![0x01, 0x04, 0x06, 0x00];
+    num(&mut h, files.len());
+    h.push(0x09);
+    for (len, _, _) in &folders {
+        num(&mut h, *len);
+    }
+    h.extend([0x00, 0x07, 0x0B]);
+    num(&mut h, files.len());
+    h.push(0x00);
+    for (_, _, iv) in &folders {
+        // One coder: 4-byte id, with properties.
+        h.extend([0x01, 0x24, 0x06, 0xF1, 0x07, 0x01]);
+        num(&mut h, 18);
+        h.extend([0x40 | CYCLES, 0x0F]);
+        h.extend(iv);
+    }
+    h.push(0x0C);
+    for (_, len, _) in &folders {
+        num(&mut h, *len);
+    }
+    h.extend([0x00, 0x00, 0x05]);
+    num(&mut h, files.len());
+    let names: Vec<u8> = files
+        .iter()
+        .flat_map(|(n, _)| n.encode_utf16().chain([0]).flat_map(u16::to_le_bytes))
+        .collect();
+    h.push(0x11);
+    num(&mut h, names.len() + 1);
+    h.push(0x00);
+    h.extend(names);
+    h.extend([0x00, 0x00]);
+
+    let mut start = (packed.len() as u64).to_le_bytes().to_vec();
+    start.extend((h.len() as u64).to_le_bytes());
+    start.extend(crc32(0, &h).to_le_bytes());
+    let mut out = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
+    out.extend(crc32(0, &start).to_le_bytes());
+    out.extend(start);
+    out.extend(packed);
+    out.extend(h);
+    out
+}
+
+/// One RAR4 member chunk.
+struct Rar4Chunk<'a> {
+    name: &'a str,
+    /// The whole member's size.
+    total: usize,
+    data: &'a [u8],
+    split_before: bool,
+    split_after: bool,
+    /// 0x30 is stored.
+    method: u8,
+    encrypted: bool,
+}
+
+/// An old-style RAR4 volume; `number` is zero-based and goes in the end header.
+fn rar4_volume(number: u16, last: bool, chunks: &[Rar4Chunk]) -> Vec<u8> {
+    fn block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
+        let mut header = vec![kind];
+        header.extend(flags.to_le_bytes());
+        header.extend(u16::try_from(7 + fields.len()).unwrap().to_le_bytes());
+        header.extend(fields);
+        let crc = u16::try_from(crc32(0, &header) & 0xffff).unwrap();
+        let mut out = crc.to_le_bytes().to_vec();
+        out.extend(header);
+        out
+    }
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    let first = if number == 0 { 0x0100 } else { 0 };
+    out.extend(block(0x73, 0x0001 | first, &[0; 6]));
+    for chunk in chunks {
+        let mut f = Vec::new();
+        f.extend(u32::try_from(chunk.data.len()).unwrap().to_le_bytes());
+        f.extend(u32::try_from(chunk.total).unwrap().to_le_bytes());
+        f.push(2); // host OS
+        f.extend(0u32.to_le_bytes()); // CRC, unchecked for split members
+        f.extend(0u32.to_le_bytes()); // mtime
+        f.extend([29, chunk.method]);
+        f.extend(u16::try_from(chunk.name.len()).unwrap().to_le_bytes());
+        f.extend(0u32.to_le_bytes()); // attributes
+        f.extend(chunk.name.as_bytes());
+        let flags = 0x8000
+            | u16::from(chunk.split_before)
+            | u16::from(chunk.split_after) << 1
+            | u16::from(chunk.encrypted) << 2;
+        out.extend(block(0x74, flags, &f));
+        out.extend(chunk.data);
+    }
+    out.extend(block(
+        0x7b,
+        0x0008 | u16::from(!last),
+        &number.to_le_bytes(),
+    ));
+    out
+}
+
+/// `data` as `name` in RAR4 volumes `.rar`, `.r00`, … holding `split` bytes each.
+fn rar4_set(name: &str, data: &[u8], split: usize, method: u8, encrypted: bool) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = data.chunks(split).collect();
+    let n = chunks.len();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            rar4_volume(
+                u16::try_from(i).unwrap(),
+                i + 1 == n,
+                &[Rar4Chunk {
+                    name,
+                    total: data.len(),
+                    data: c,
+                    split_before: i > 0,
+                    split_after: i + 1 < n,
+                    method,
+                    encrypted,
+                }],
+            )
+        })
+        .collect()
+}
+
+/// [`rar4_set`], stored, where volume `i` names the member `names(i)` and gives its
+/// whole size as `total(i)`.
+fn rar4_set_named<'a>(
+    data: &[u8],
+    split: usize,
+    names: impl Fn(usize) -> &'a str,
+    total: impl Fn(usize) -> usize,
+) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = data.chunks(split).collect();
+    let n = chunks.len();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            rar4_volume(
+                u16::try_from(i).unwrap(),
+                i + 1 == n,
+                &[Rar4Chunk {
+                    name: names(i),
+                    total: total(i),
+                    data: c,
+                    split_before: i > 0,
+                    split_after: i + 1 < n,
+                    method: 0x30,
+                    encrypted: false,
+                }],
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rar_member_renamed_after_the_first_volume_is_one_file() {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(41, 3 * SPLIT + 12_345);
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i == 0 { "first.mkv" } else { "later.mkv" },
+        |_| video.len(),
+    );
+    assert_eq!(vols.len(), 4);
+    let files: Vec<_> = vols
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("k3j9x0q2.part{:02}.rar", i + 1), v))
+        .collect();
+    let (server, db, history) = import_posted(&files, 16 << 10).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let Some(FileMeta::Multipart(m)) = meta(&db, &paths[0]).await else {
+        panic!("member imported as multipart")
+    };
+    assert_eq!(m.parts.len(), 4);
+
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, &paths[0]).await;
+    assert_eq!(size, video.len() as u64);
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video, "the whole video reads back");
+    // Across the volume where the name changes, and across a later one.
+    for at in [SPLIT - 32, 2 * SPLIT - 32] {
+        reader
+            .seek(std::io::SeekFrom::Start(at as u64))
+            .await
+            .unwrap();
+        let mut buf = vec![0; 64];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert!(buf == video[at..at + 64], "read at {at}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_rar_continuation_of_another_size_is_not_joined() {
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(42, 2 * SPLIT);
+    // The second volume continues a different member: another name and another size.
+    // Its size is the size of the bytes present, so only the size comparison of the
+    // two headers keeps the volumes apart.
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i == 0 { "first.mkv" } else { "later.mkv" },
+        |i| if i == 0 { 3 * SPLIT } else { 2 * SPLIT },
+    );
+    let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_rar_continuation_is_not_joined_after_headers_disagreed_on_size() {
+    const SPLIT: usize = 50_000;
+    // The first header declares more than is present. The second keeps the name and
+    // declares the bytes present, as does the renamed third: its size fits the last
+    // header, but not the first.
+    let video = noisy_mkv(45, 3 * SPLIT);
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i < 2 { "first.mkv" } else { "later.mkv" },
+        |i| if i == 0 { 4 * SPLIT } else { 3 * SPLIT },
+    );
+    assert_eq!(vols.len(), 3);
+    let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_rar_member_fails_when_a_later_header_disagrees_on_size() {
+    const SPLIT: usize = 50_000;
+    // The renamed second chunk joins: its size fits the first header. The third takes
+    // the first name again and declares the bytes present, less than the others.
+    let video = noisy_mkv(46, 3 * SPLIT);
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i == 1 { "later.mkv" } else { "first.mkv" },
+        |i| if i < 2 { 4 * SPLIT } else { 3 * SPLIT },
+    );
+    assert_eq!(vols.len(), 3);
+    let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing or inconsistent")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rar_volumes_known_only_by_signature_join_by_member_name_alone() {
+    const SPLIT: usize = 100_000;
+    // Two archives of the same size and volume count, each with a renamed member. Only
+    // the first volume of one and the second volume of the other are posted, under
+    // names that say nothing about a set.
+    let a = rar4_set_named(
+        &noisy_mkv(43, 2 * SPLIT),
+        SPLIT,
+        |i| if i == 0 { "a-first.mkv" } else { "a-later.mkv" },
+        |_| 2 * SPLIT,
+    );
+    let b = rar4_set_named(
+        &noisy_mkv(44, 2 * SPLIT),
+        SPLIT,
+        |i| if i == 0 { "b-first.mkv" } else { "b-later.mkv" },
+        |_| 2 * SPLIT,
+    );
+    let files = [
+        ("q0x7k2m9p4w".to_owned(), a[0].clone()),
+        ("q1x7k2m9p4w".to_owned(), b[1].clone()),
+    ];
+    let history = import_files(&files).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
+/// Random bytes behind a Matroska signature, so a wrong offset changes what is read.
+fn noisy_mkv(seed: u64, len: usize) -> Vec<u8> {
+    let mut data = infinidysk_testkit::Corpus::generate(seed, len.div_ceil(4096), 4096).data;
+    data.truncate(len);
+    data[..4].copy_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+    data
+}
+
+/// `inner` RAR volumes, and `extra` members, as members of an encrypted 7z posted in two
+/// volumes cut off the block grid inside the first member; imported with password
+/// `secret`.
+async fn import_encrypted_7z(
+    members: &[(&str, &[u8])],
+) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
+    const ARTICLE: usize = 16 << 10;
+    let outer = sevenzip_aes(members, "secret");
+    let cut = 32 + 50_007;
+    let files = [
+        ("pack.7z.001", &outer[..cut]),
+        ("pack.7z.002", &outer[cut..]),
+    ];
+    let posted: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, v))| (*name, post(&format!("v{i}"), name, v, ARTICLE), v.len()))
+        .collect();
+    let xml = nzb(&posted
+        .iter()
+        .map(|(n, a, len)| (*n, a.as_slice(), *len, ARTICLE))
+        .collect::<Vec<_>>());
+    let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    let id = queue
+        .enqueue(
+            &Submission {
+                file_name: "job{{secret}}.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            },
+            &xml,
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let history = db.history_entry(id).await.unwrap().unwrap();
+    (server, db, history)
+}
+
+/// A VFS over `db` that reads from `server`.
+fn vfs_on(server: &LoopbackServer, db: &Db) -> infinidysk_vfs::Vfs {
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(32),
+    )
+    .unwrap();
+    let client = Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]);
+    infinidysk_vfs::Vfs::new(
+        db.clone(),
+        Arc::new(client),
+        infinidysk_stream::Budget::new(4 << 20),
+        1 << 20,
+        "/mnt",
+    )
+}
+
+async fn open(
+    vfs: &infinidysk_vfs::Vfs,
+    path: &str,
+) -> (
+    u64,
+    impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+) {
+    let node = vfs.lookup(path).await.unwrap().unwrap();
+    let reader = vfs
+        .open(
+            &node,
+            infinidysk_vfs::Origin {
+                delivery: infinidysk_vfs::Delivery::WebDav,
+                client: "test".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    (node.size(), reader)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_rar_volumes_inside_an_encrypted_7z_become_one_playable_file() {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(31, 2 * SPLIT + 12_345);
+    let vols = rar4_set("video.mkv", &video, SPLIT, 0x30, false);
+    assert_eq!(vols.len(), 3);
+    // An ordinary encrypted video next to the set stays one encrypted member.
+    let plain = noisy_mkv(32, 40_000);
+    let (server, db, history) = import_encrypted_7z(&[
+        ("inner.rar", &vols[0]),
+        ("inner.r00", &vols[1]),
+        ("inner.r01", &vols[2]),
+        ("plain.mkv", &plain),
+    ])
+    .await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    // Media take the job's name; only the two videos are published.
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let (mut sliced, mut whole) = (None, None);
+    for path in paths {
+        match meta(&db, &path).await.unwrap() {
+            FileMeta::Sliced(f) => sliced = Some((path, f)),
+            FileMeta::Multipart(m) if m.crypt.is_some() => whole = Some(path),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    let ((video_path, sliced), plain_path) = (sliced.unwrap(), whole.unwrap());
+    assert_eq!(sliced.slices.len(), 3);
+    // The RAR4 data starts 61 bytes into each volume, off the block grid.
+    assert!(sliced.slices.iter().all(|s| s.skip == 13));
+
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, &video_path).await;
+    assert_eq!(size, video.len() as u64);
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video, "the whole video reads back");
+    for (at, n) in [
+        (SPLIT - 32, 64),
+        (2 * SPLIT - 1, 2),
+        (17, 100),
+        (video.len() - 5, 5),
+    ] {
+        reader
+            .seek(std::io::SeekFrom::Start(at as u64))
+            .await
+            .unwrap();
+        let mut buf = vec![0; n];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert!(buf == video[at..at + n], "read {n} at {at}");
+    }
+    let (_, mut reader) = open(&vfs, &plain_path).await;
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(
+        all == plain,
+        "the encrypted member next to the set reads back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archives_inside_an_encrypted_7z_that_cannot_stream_say_why() {
+    let video = noisy_mkv(33, 150_000);
+    // Encrypted inner members: a second layer of encryption.
+    let vols = rar4_set("video.mkv", &video, 100_000, 0x30, true);
+    let (_server, _db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let message = history.fail_message.unwrap();
+    assert!(
+        message.contains("only one layer of encryption"),
+        "{message}"
+    );
+
+    // Compressed inner members.
+    let vols = rar4_set("video.mkv", &video, 100_000, 0x33, false);
+    let (_server, _db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let message = history.fail_message.unwrap();
+    assert!(
+        message.contains("compressed RAR archives cannot be streamed"),
+        "{message}"
+    );
+
+    // A 7z inside an encrypted 7z stays a file.
+    let inner = sevenzip(&[("video.mkv", &video)]);
+    let (_server, db, history) = import_encrypted_7z(&[("inner.7z", &inner)]).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(matches!(
+        meta(&db, "/content/tv/job/inner.7z").await,
+        Some(FileMeta::Multipart(m)) if m.crypt.is_some()
+    ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_member_of_an_encrypted_rar_set_is_left_out_before_it_is_mapped() {
+    use tokio::io::AsyncReadExt as _;
+    let video = noisy_mkv(34, 150_000);
+    let sidecar = noisy_mkv(35, 3_000);
+    let chunk = |name, total, data, before, after| Rar4Chunk {
+        name,
+        total,
+        data,
+        split_before: before,
+        split_after: after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let vols = [
+        rar4_volume(
+            0,
+            false,
+            &[
+                chunk("info.nfo", sidecar.len(), &sidecar, false, false),
+                chunk("video.mkv", video.len(), &video[..100_000], false, true),
+            ],
+        ),
+        rar4_volume(
+            1,
+            true,
+            &[chunk(
+                "video.mkv",
+                video.len(),
+                &video[100_000..],
+                true,
+                false,
+            )],
+        ),
+    ];
+    let (server, db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 1, "only the video is published: {paths:?}");
+    let Some(FileMeta::Sliced(sliced)) = meta(&db, &paths[0]).await else {
+        panic!("the video is a sliced file")
+    };
+    assert_eq!(sliced.slices.len(), 2);
+    let vfs = vfs_on(&server, &db);
+    let (_, mut reader) = open(&vfs, &paths[0]).await;
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video);
 }

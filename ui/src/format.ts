@@ -44,3 +44,9 @@ export function duration(seconds: number): string {
   const m = Math.floor(seconds / 60);
   return m < 60 ? `${m} min ${seconds % 60} s` : `${Math.floor(m / 60)} h ${m % 60} min`;
 }
+
+/** The channel of an unreleased build name (`edge-20261203.1530` → `Edge`); the server checks the form. */
+export function buildChannel(build: string): string {
+  const [channel = ""] = build.split("-");
+  return channel.charAt(0).toUpperCase() + channel.slice(1);
+}
