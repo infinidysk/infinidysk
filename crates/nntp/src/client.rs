@@ -109,8 +109,8 @@ impl Entry {
     /// Request order: lower first.
     fn preference(&self) -> (u32, bool, bool, usize) {
         // A due probe goes first on its level, or a peer serving every request
-        // keeps it from ever being sent.
-        let due = self.breaker.probe_due();
+        // keeps it from ever being sent. So does the probe after a refused login.
+        let due = self.breaker.probe_due() || self.provider.pool.probe_due();
         (
             self.provider.priority,
             self.breaker.is_open() && !due,
@@ -467,10 +467,16 @@ impl Client {
 
     /// Tries a login to the provider with settings id `key` now, ending its pause when
     /// it works, and closes its circuit once a connection is open. Shares a login
-    /// already being tried. `None` when no provider in use has that id.
+    /// already being tried. Refused while a [`Lease`] is held, as the login could take
+    /// a connection the diagnostic counts on. `None` when no provider in use has that id.
     pub async fn retry(&self, key: &str) -> Option<Result<(), Arc<str>>> {
         let providers = self.snapshot();
         let entry = providers.iter().find(|e| e.provider.key == key)?;
+        let Ok(_open) = self.gate.try_read() else {
+            return Some(Err(
+                "A speed test or tuning run is using the providers; try again when it ends.".into(),
+            ));
+        };
         let result = entry.provider.pool.retry().await;
         if result.is_ok() {
             entry.breaker.reset();
@@ -1109,6 +1115,57 @@ mod tests {
         let logins = full.logins();
         client.body(id, Workload::Stream, None).await.unwrap();
         assert_eq!(full.logins(), logins);
+    }
+
+    #[tokio::test]
+    async fn a_due_login_probe_goes_before_a_serving_peer() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let refusing = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        refusing.refuse_logins(Some("481 Authentication failed"));
+        let peer = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let client = Client::new([
+            login_provider(&peer, &downloads, 0),
+            login_provider(&refusing, &downloads, 0),
+        ]);
+        client.body(id, Workload::Stream, None).await.unwrap();
+        let key = client.snapshot()[1].provider.key.clone();
+        assert!(client.retry(&key).await.unwrap().is_err());
+        assert!(client.stats()[1].paused.is_some());
+
+        refusing.refuse_logins(None);
+        client.snapshot()[1].provider.pool.lapse_pause();
+        let logins = refusing.logins();
+        for _ in 0..8 {
+            client.body(id, Workload::Stream, None).await.unwrap();
+        }
+        assert!(refusing.logins() > logins, "the probe was sent");
+        assert!(client.stats()[1].paused.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_retry_waits_for_no_diagnostic() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let client = Client::new([login_provider(&server, &Downloads::new(4), 0)]);
+        let key = client.snapshot()[0].provider.key.clone();
+        let lease = client
+            .exclusive(&key, Duration::from_secs(1))
+            .await
+            .unwrap();
+        let reason = client.retry(&key).await.unwrap().expect_err("busy");
+        assert!(reason.contains("speed test"), "{reason}");
+        assert_eq!(server.logins(), 0);
+        drop(lease);
+        assert_eq!(client.retry(&key).await, Some(Ok(())));
+        assert_eq!(server.logins(), 1);
     }
 
     const LIMIT_PAUSE_FOR_TESTS: Duration = Duration::from_secs(5);

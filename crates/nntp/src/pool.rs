@@ -108,6 +108,8 @@ struct State {
     pause: Option<Pause>,
     /// Numbers probes, so only the probe that holds a pause's flag can release it.
     probes: u64,
+    /// [`Pool::retry`] logins in flight; another retry waits for them.
+    retrying: usize,
 }
 
 struct Pause {
@@ -153,9 +155,14 @@ impl State {
     /// Whether a connect may start now: nothing paused, or a pause that ended with its
     /// probe not yet sent.
     fn may_dial(&self, now: Instant) -> bool {
+        self.pause.is_none() || self.probe_due(now)
+    }
+
+    /// A pause ended and its probe is not yet sent.
+    fn probe_due(&self, now: Instant) -> bool {
         self.pause
             .as_ref()
-            .is_none_or(|pause| now >= pause.until && pause.probing.is_none())
+            .is_some_and(|pause| now >= pause.until && pause.probing.is_none())
     }
 
     /// Takes up to `want` connects, and the probe id when the first is the probe: after
@@ -592,6 +599,12 @@ impl Pool {
         })
     }
 
+    /// A pause ended and its probe is not yet sent. The probe goes first on its level,
+    /// or a peer serving every request keeps it from ever being sent.
+    pub(crate) fn probe_due(&self) -> bool {
+        self.lock().probe_due(Instant::now())
+    }
+
     /// Whether requests skip this provider: new connects wait and none is open.
     pub(crate) fn blocked(&self) -> bool {
         let state = self.lock();
@@ -599,8 +612,8 @@ impl Pool {
     }
 
     /// Tries a login now, as the next probe of a paused provider would, and ends the
-    /// pause when it works. Joins a probe already running rather than send another.
-    /// `Ok` once a connection is open; else why none could be.
+    /// pause when it works. Joins a probe or retry already running rather than send
+    /// another. `Ok` once a connection is open; else why none could be.
     pub async fn retry(&self) -> Result<(), Arc<str>> {
         let mut joined = false;
         loop {
@@ -616,7 +629,8 @@ impl Pool {
                     return Ok(());
                 }
                 let probing = state.pause.as_ref().is_some_and(|p| p.probing.is_some());
-                let busy = probing || state.slots >= self.config.max_connections;
+                let busy =
+                    probing || state.retrying > 0 || state.slots >= self.config.max_connections;
                 if joined && !busy {
                     // The probe this joined ended without opening a connection.
                     return Err(state
@@ -634,6 +648,7 @@ impl Pool {
                     }
                     let (reserved, probe) = state.take_dials(1, now);
                     state.reserve(reserved);
+                    state.retrying += 1;
                     drop(state);
                     Some(probe)
                 }
@@ -645,6 +660,7 @@ impl Pool {
                 }
                 continue;
             };
+            let _retrying = Retrying(self);
             return match self.open(self.slot(probe), None).await {
                 Ok(Some(_)) => Ok(()),
                 Ok(None) => Err(self
@@ -1067,14 +1083,21 @@ impl Pool {
                         stats.connect_failed();
                     }
                     // A refused login or a full connection limit with none of ours open
-                    // pauses new connects; so does any failed probe of such a pause.
+                    // pauses new connects.
                     let refusal = match &error {
                         Error::AuthRejected { .. } => Some(PauseKind::Login),
                         Error::ConnectionLimit { .. } => Some(PauseKind::Limit),
-                        _ if slot.probe.is_some() => state.pause.as_ref().map(|pause| pause.kind),
                         _ => None,
                     };
-                    if let Some(kind) = refusal.filter(|_| live == 0 && !route) {
+                    // A probe that failed for another reason, such as an unreachable
+                    // server, ends the pause: that failure is reported and paced as any
+                    // other connect failure, not as another refusal.
+                    if refusal.is_none() && slot.probe.is_some() && !route {
+                        state.pause = None;
+                    }
+                    // Not while another connect is in flight: it may still get in, so
+                    // the last of a burst decides.
+                    if let Some(kind) = refusal.filter(|_| others == 0 && !route) {
                         let (new_run, wait) = state.pause(kind, &reason, started, now);
                         state.connect_error = Some(reason.as_str().into());
                         let retry_in_s = wait.as_secs();
@@ -1360,6 +1383,16 @@ impl Drop for Slot {
         }
         drop(state);
         self.changed.notify_waiters();
+    }
+}
+
+/// Counts a [`Pool::retry`] login while it runs, and wakes retries that joined it.
+struct Retrying<'a>(&'a Pool);
+
+impl Drop for Retrying<'_> {
+    fn drop(&mut self) {
+        self.0.lock().retrying -= 1;
+        self.0.changed.notify_waiters();
     }
 }
 
@@ -1730,6 +1763,32 @@ mod tests {
         assert!(!pool.blocked(), "the next connect may still probe");
         assert_eq!(pool.retry().await, Ok(()));
         assert!(pool.paused().is_none());
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn a_probe_that_cannot_reach_the_server_ends_the_pause() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let pool = login_pool(port, 2);
+        let now = Instant::now();
+        pool.lock().pause(PauseKind::Login, "refused", now, now);
+        let reason = pool.retry().await.expect_err("unreachable");
+        assert!(reason.contains("Could not reach"), "{reason}");
+        assert!(pool.paused().is_none(), "not another refused login");
+        assert_eq!(pool.connect_error().as_deref(), Some(&*reason));
+    }
+
+    #[tokio::test]
+    async fn concurrent_retries_share_one_login() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = login_pool(server.addr().port(), 2);
+        let (first, second) = tokio::join!(pool.retry(), pool.retry());
+        assert_eq!((first, second), (Ok(()), Ok(())));
+        assert_eq!(server.logins(), 1);
         pool.abort();
     }
 
