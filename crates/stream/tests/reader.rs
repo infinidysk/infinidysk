@@ -1006,6 +1006,44 @@ async fn a_prefetched_segment_streams_in_before_it_becomes_the_head() {
     assert!(waited < Duration::from_millis(200), "{waited:?}");
 }
 
+/// A connection that drops mid-body is retried on the same provider, and a read that
+/// already served the first copy's bytes continues with the retry's identical bytes.
+#[tokio::test(start_paused = true)]
+async fn a_read_continues_after_a_connection_drops_mid_body() {
+    const SIZE: usize = 64 * 1024;
+    // The paused clock stays still while this blocking task runs, so the 500 ms hedge
+    // never races the retry. It gives up after 10 s of wall time, so a stuck read
+    // fails on a timeout or the BODY count instead of hanging.
+    let (frozen, until) = std::sync::mpsc::channel::<()>();
+    let clock = tokio::task::spawn_blocking(move || {
+        let _ = until.recv_timeout(Duration::from_secs(10));
+    });
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (arrived, release) = server.drop_midway(&corpus.articles[0].message_id);
+    let (client, layout) = setup(&corpus, &server);
+    let mut reader = SegmentReader::new(client, layout, 1);
+
+    let mut head = vec![0; 1024];
+    let n = reader.read(&mut head).await.unwrap();
+    assert!(n > 0, "streamed bytes are read before the connection drops");
+    assert_eq!(head[..n], corpus.data[..n], "the first copy's bytes");
+    arrived.await.unwrap();
+    release.send(()).unwrap();
+
+    let mut rest = Vec::new();
+    reader.read_to_end(&mut rest).await.unwrap();
+    assert!(
+        [&head[..n], &rest[..]].concat() == corpus.data,
+        "whole file"
+    );
+    assert_eq!(server.body_commands(), 2, "one drop, one retry, no hedge");
+    drop(frozen);
+    clock.await.unwrap();
+}
+
 #[tokio::test]
 async fn a_body_stalled_midway_is_hedged() {
     const STALL: Duration = Duration::from_secs(4);
