@@ -42,7 +42,7 @@ pub mod replacements;
 pub mod transfer;
 
 pub use arr::{ArrOwner, OwnedFile};
-pub use backup::{FileCheck, check_file, latest_sqlite_schema};
+pub use backup::{FileCheck, check_file, latest_postgres_schema, latest_sqlite_schema};
 pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
@@ -58,6 +58,8 @@ pub use queue::QueueEntry;
 
 /// The SQLite migrations; [`check_file`] compares a backup's history with them.
 static SQLITE_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/sqlite");
+
+static POSTGRES_MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations/postgres");
 
 /// Buffered change notices per subscriber before it lags.
 const CHANGES: usize = 256;
@@ -247,7 +249,7 @@ async fn close_sqlite(pool: &SqlitePool, handles: &SqliteOpenHandles) {
 async fn prepared(pool: &Pool) -> Result<bool, Error> {
     migrated(match pool {
         Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
-        Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
+        Pool::Postgres(pool) => POSTGRES_MIGRATOR.run(pool).await,
     })?;
     fold::backfill(pool).await?;
     let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
