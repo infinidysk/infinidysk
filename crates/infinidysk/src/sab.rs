@@ -26,12 +26,28 @@ use crate::arr::{Probe, Probes};
 use crate::config::{ConfigStore, ImportStrategy, Sab as SabSettings, Settings};
 use crate::fetch::Fetcher;
 
-/// The SABnzbd version we answer as.
-const VERSION: &str = "4.5.1";
+/// The SABnzbd version we answer as. `assets/api-docs/sab.json` states it too.
+pub(crate) const VERSION: &str = "4.5.1";
 pub(crate) const MAX_NZB: usize = infinidysk_queue::nzb::MAX_UPLOAD;
 const MAX_NAME: usize = 255;
 const HISTORY_CAP: usize = 10_000;
 const AUTH_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
+/// The modes answered, besides `config`, which is answered only with `name=speedlimit`.
+/// `assets/api-docs/sab.json` documents each one.
+pub(crate) const MODES: [&str; 12] = [
+    "version",
+    "get_config",
+    "get_cats",
+    "status",
+    "fullstatus",
+    "addfile",
+    "addurl",
+    "queue",
+    "history",
+    "retry",
+    "pause",
+    "resume",
+];
 const FOLDER_GONE: &str = "Download folder no longer exists.";
 
 pub struct Sab {
@@ -259,21 +275,7 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
     let ctx = Ctx::new(state.config.read().await.settings());
     let mode = p.get("mode").unwrap_or_default();
     let name = p.get("name").unwrap_or_default();
-    let known = matches!(
-        mode,
-        "version"
-            | "get_config"
-            | "get_cats"
-            | "status"
-            | "fullstatus"
-            | "addfile"
-            | "addurl"
-            | "queue"
-            | "history"
-            | "retry"
-            | "pause"
-            | "resume"
-    ) || (mode, name) == ("config", "speedlimit");
+    let known = MODES.contains(&mode) || (mode, name) == ("config", "speedlimit");
     if !known {
         return Err(bad("Invalid mode"));
     }
@@ -781,7 +783,9 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
     Ok(json!({ "status": true, "error": null }))
 }
 
-/// Queues failed jobs again from their stored NZB, as new jobs. Fails only when none could.
+/// Queues failed jobs again from their stored NZB, as new jobs. A job that cannot be retried
+/// is reported in `failed`; the call fails when none could be queued, or at once on an
+/// internal error, which leaves jobs queued before it in place.
 async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
     let ids = job_ids(p.values());
     if ids.is_empty() {

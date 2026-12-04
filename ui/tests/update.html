@@ -24,8 +24,10 @@
   const idle = { method: "in_app", offered };
   const job = (step, more = {}) => ({ version: "v2.1.0", step, done_bytes: 0, total_bytes: null, ...more });
   // What the server answers; the test changes it between steps.
-  // `reject` maps a POST path to the status and message it fails with; `database` holds back that answer.
-  const server = { update: idle, started: 1, backend: "sqlite", posts: [], reject: {}, database: null };
+  // `reject` maps a POST path to the status and message it fails with; `drop` loses a request before
+  // the server sees it and `lose` the answer after; `database` holds back that answer; `live` false fails it.
+  const server = { update: idle, started: 1, backend: "sqlite", posts: [], reject: {}, drop: false, lose: false, database: null, live: true };
+  const lost = () => new TypeError("Failed to fetch");
   globalThis.fetch = async (request) => {
     const { pathname } = new URL(request.url);
     if (request.method === "POST") {
@@ -33,6 +35,7 @@
       server.posts.push([pathname, sent.version]);
       const reject = server.reject[pathname];
       if (reject) return Response.json({ error: reject[1] }, { status: reject[0] });
+      if (server.drop) throw lost();
       if (pathname === "/api/v1/update") {
         server.update = { ...idle, job: job("downloading", { done_bytes: 9_200_000, total_bytes: 15_900_000 }) };
         return Response.json(server.update, { status: 202 });
@@ -41,12 +44,13 @@
         // The new version answers the next poll.
         server.started = 2;
         server.update = { method: "in_app", last: { from: "2.0.0", to: "2.1.0", outcome: "updated", at_ms: 5 } };
+        if (server.lose) throw lost();
         return new Response(null, { status: 202 });
       }
     }
     if (pathname === "/api/v1/update") return Response.json(server.update);
     if (pathname === "/api/v1/status") return Response.json({ started_ms: server.started, version: "2.0.0" });
-    if (pathname === "/api/v1/live") return Response.json({ reads: [{}], imports: [] });
+    if (pathname === "/api/v1/live") return server.live ? Response.json({ reads: [{}], imports: [] }) : Response.json({ error: "down" }, { status: 500 });
     if (pathname === "/api/v1/database") {
       await server.database;
       return Response.json({ backend: server.backend, env_managed: false });
@@ -126,6 +130,7 @@
     check(!dialog(), "Cancel must close the dialog");
     check(server.posts.length === 1, "Cancel must not install");
     check(button(notice(), "Install"), "The notice must keep the Install action");
+    check(document.activeElement === button(notice(), "Install"), "Closing a dialog that opened by itself must focus Install");
 
     // Another tab installs while the dialog is open: it closes and does not come back for that download.
     await click(button(notice(), "Install"), "The Install button");
@@ -134,17 +139,30 @@
     await show(ready());
     check(!dialog(), "A ready download this tab did not watch must not reopen the dialog");
 
+    // Activity that has not loaded is not reported as none.
+    server.live = false;
+    client.removeQueries({ queryKey: ["live"] });
+    await click(button(notice(), "Install"), "The Install button");
+    check(dialog().textContent.includes("is not known yet"), "Unknown activity must be said");
+    check(!dialog().textContent.includes("Nothing is streaming"), "Unknown activity must not read as idle");
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await settle();
+    check(!dialog(), "Escape must close the dialog");
+    check(document.activeElement === button(notice(), "Install"), "Closing the dialog must focus Install again");
+    server.live = true;
+    client.removeQueries({ queryKey: ["live"] });
+
     // A schema change, with a backup.
     await show({ ...ready({ schema_changed: true }), newest_backup_ms: Date.now() - 3_600_000 });
     await click(button(notice(), "Install"), "The Install button");
     check(dialog().textContent.includes("2.1.0 changes the database"), "A schema change must be named");
     check(dialog().textContent.includes("cannot go back by itself"), "A schema change has no automatic way back");
-    check(dialog().textContent.includes("Your newest backup is from 1 hour ago"), `The backup age is missing: ${dialog().textContent}`);
+    check(dialog().textContent.includes("Your newest scheduled or manual backup is from 1 hour ago"), `The backup age is missing: ${dialog().textContent}`);
     check(dialog().querySelector('a[href="/settings/backups"]'), "The dialog must link to the backups");
     check(!dialog().textContent.includes("goes back to"), "No promise to go back after a schema change");
     // A schema change, with no backup.
     await show(ready({ schema_changed: true }));
-    check(dialog().textContent.includes("You have no backup."), "A missing backup must be said");
+    check(dialog().textContent.includes("No scheduled or manual backup was found."), "A missing backup must be said");
     check(button(dialog(), "Install and restart") && !button(dialog(), "Install and restart").disabled, "The admin may go on without a backup");
     // A schema change, on PostgreSQL: nothing about backups until the backend is known.
     await click(button(dialog(), "Cancel"), "Cancel");
@@ -153,11 +171,11 @@
     let answer;
     server.database = new Promise((resolve) => (answer = resolve));
     await click(button(notice(), "Install"), "The Install button");
-    check(!dialog().textContent.includes("You have no backup."), "PostgreSQL must not be told it has no backup while loading");
+    check(!dialog().textContent.includes("No scheduled or manual backup"), "PostgreSQL must not be told it has no backup while loading");
     answer();
     await settle();
     check(dialog().textContent.includes("Take a database dump first."), "PostgreSQL needs a dump");
-    check(!dialog().textContent.includes("You have no backup."), "PostgreSQL has no built-in backup to name");
+    check(!dialog().textContent.includes("No scheduled or manual backup"), "PostgreSQL has no built-in backup to name");
 
     // A refused install keeps the dialog, says why and can be tried again.
     server.reject["/api/v1/update/install"] = [409, "Another update is running."];
@@ -166,7 +184,15 @@
     check(!button(dialog(), "Install and restart").disabled, "A refused install can be tried again");
     delete server.reject["/api/v1/update/install"];
 
-    // Install: waits for the new process, then the notice is gone.
+    // A request lost before infinidysk saw it changes nothing and can be tried again.
+    server.drop = true;
+    await click(button(dialog(), "Install and restart"), "The confirm button");
+    server.drop = false;
+    check(dialog()?.textContent.includes("did not reach infinidysk"), `A lost request must say so: ${dialog()?.textContent}`);
+    check(!button(dialog(), "Install and restart").disabled, "A lost request can be tried again");
+
+    // Install, with its answer lost: infinidysk took it, so the tab waits for the new process.
+    server.lose = true;
     await click(button(dialog(), "Install and restart"), "The confirm button");
     check(server.posts.at(-1).join(" ") === "/api/v1/update/install v2.1.0", "Install must name the downloaded tag");
     check(dialog().textContent.includes("Restarting"), "The dialog must show the restart");
@@ -174,6 +200,7 @@
     await settle();
     check(!dialog(), "The dialog must close when the new version answers");
     check(!notice(), "After a good update nothing is left to say");
+    server.lose = false;
 
     // A download that failed: the reason, the detail, and a way to retry or dismiss.
     const failure = { version: "v2.1.0", reason: "bad_signature", detail: "the signature does not match the archive", at_ms: 10 };

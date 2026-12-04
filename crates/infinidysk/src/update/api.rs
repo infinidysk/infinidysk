@@ -1,5 +1,7 @@
 //! The admin API of the update, and the state behind it.
 
+use std::fs::{File, TryLockError};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -13,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 
 use super::install::{Install, Method, Reason};
-use super::stage::{self, About, Progress, Schema, Source, Staged};
+use super::stage::{self, About, FILES, Progress, Schema, Source, Staged};
 use super::swap::{self, Marker, Rollback};
 use super::{Failure, Update};
 use crate::admin::{Admin, ApiError, Fail};
@@ -39,6 +41,8 @@ struct Downloads {
     /// Held from the install call until the process ends, so that no restore, undo or
     /// maintenance job starts in between.
     slot: Option<Slot>,
+    /// The lock on the install folder, from the download on; see [`lock_install`].
+    install_lock: Option<File>,
 }
 
 struct Job {
@@ -56,11 +60,15 @@ impl Updater {
     pub async fn new(config: &Path, postgres: bool) -> Self {
         let install = Install::detect().await;
         // A download lives in memory until it is installed, so what an earlier process
-        // left in the staging folder is of no use anymore.
+        // left in the staging folder is of no use anymore. Another infinidysk that runs
+        // from the same folder may hold the lock: the download in it is that one's.
         if install.blocked(None).is_none()
             && let Some(dir) = install.exe.as_deref().and_then(Path::parent)
         {
-            let _ = tokio::fs::remove_dir_all(dir.join(stage::STAGING)).await;
+            let held = lock_install(dir);
+            if !matches!(held, Ok(None)) {
+                let _ = tokio::fs::remove_dir_all(dir.join(stage::STAGING)).await;
+            }
         }
         Self {
             install,
@@ -133,6 +141,7 @@ impl Updater {
                     "could not get the update ready; nothing changed"
                 );
                 state.job = None;
+                state.install_lock = None;
                 state.failure = Some(FailureView {
                     version: tag.to_owned(),
                     reason,
@@ -141,6 +150,24 @@ impl Updater {
                 });
             }
         }
+    }
+}
+
+/// Locks the install folder `dir` for the update of this process, without waiting. Another
+/// infinidysk that runs from the same folder, with another config folder, then neither
+/// updates it at the same time nor removes the release this one staged. `None` when
+/// another process holds the lock; the operating system releases it when this process
+/// ends or starts another binary.
+///
+/// # Errors
+///
+/// The folder cannot be opened, or its filesystem has no file locks.
+fn lock_install(dir: &Path) -> io::Result<Option<File>> {
+    let folder = File::open(dir)?;
+    match folder.try_lock() {
+        Ok(()) => Ok(Some(folder)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
     }
 }
 
@@ -249,7 +276,8 @@ pub struct UpdateView {
     offered: Option<Update>,
     /// The download, while it runs and when it is ready to install.
     job: Option<JobView>,
-    /// When the newest backup was made. Absent on PostgreSQL and when there is none.
+    /// When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+    /// is none; uploaded and added backups do not count.
     newest_backup_ms: Option<i64>,
     /// Why the last download did not end as `ready`.
     failure: Option<FailureView>,
@@ -343,6 +371,21 @@ pub async fn post_update(
                 "The update is already in progress.".to_owned(),
             ));
         }
+        if state.install_lock.is_none() {
+            match lock_install(dir) {
+                Ok(Some(lock)) => state.install_lock = Some(lock),
+                Ok(None) => {
+                    return Err(Fail::Conflict(format!(
+                        "Another infinidysk that runs from {} is updating it.",
+                        dir.display()
+                    )));
+                }
+                // A filesystem without file locks: nothing to agree with, as before locks.
+                Err(error) => {
+                    tracing::debug!(reason = %error, "cannot lock the install folder");
+                }
+            }
+        }
         state.failure = None;
         state.job = Some(Job {
             version: tag.clone(),
@@ -408,6 +451,22 @@ pub async fn post_install(
     } else {
         Rollback::Files
     };
+    // Something else may have removed the files since the download. Serving stops only for
+    // a release that is still there.
+    if let Some(name) = FILES.iter().find(|name| !staged.dir.join(name).is_file()) {
+        tracing::warn!(
+            file = name,
+            dir = %staged.dir.display(),
+            "the downloaded update is gone; it is not installed"
+        );
+        let mut state = updater.lock();
+        state.job = None;
+        state.install_lock = None;
+        drop(state);
+        return Err(Fail::Conflict(
+            "The downloaded files are gone. Download the update again.".to_owned(),
+        ));
+    }
     let from = super::running();
     // Without the lock: the plan is synced to disk, and the download progress and the
     // status page must not wait for that. Nothing awaits between taking the job and
@@ -425,6 +484,12 @@ pub async fn post_install(
         )));
     }
     state.slot = Some(slot);
+    // The swap runs after the updater is gone, so the lock on the install folder must
+    // outlive it. The operating system releases it when this process ends or starts the
+    // new binary (the file closes on exec).
+    if let Some(lock) = state.install_lock.take() {
+        std::mem::forget(lock);
+    }
     drop(state);
     tracing::info!(from, to = %staged.about.version, "installing the update; restarting");
     updater.installing.store(true, Ordering::Relaxed);
@@ -435,6 +500,22 @@ pub async fn post_install(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_process_at_a_time_locks_the_install_folder() {
+        let dir = std::env::temp_dir().join(format!(
+            "infinidysk-install-lock-{}",
+            infinidysk_core::ItemId::new()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        // Two opens hold two locks, as two processes would.
+        let first = lock_install(&dir).unwrap();
+        assert!(first.is_some());
+        assert!(lock_install(&dir).unwrap().is_none());
+        drop(first);
+        assert!(lock_install(&dir).unwrap().is_some());
+        std::fs::remove_dir(&dir).unwrap();
+    }
 
     #[test]
     fn a_schema_change_counts_for_the_database_in_use_and_the_metrics_store() {

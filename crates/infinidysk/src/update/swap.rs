@@ -48,6 +48,15 @@ const MAX_STARTS: u32 = 2;
 const START_LIMIT: Duration = Duration::from_mins(10);
 /// The longest detail kept in the marker.
 const MAX_DETAIL: usize = 500;
+/// How often a new version that is ready tries again to write `updated`.
+#[cfg(not(test))]
+const RETRY_UPDATED: Duration = Duration::from_secs(30);
+#[cfg(test)]
+const RETRY_UPDATED: Duration = Duration::from_millis(10);
+
+/// The marker writes of this process, one at a time. A late retry of `updated` must not
+/// overwrite the plan of a later update.
+static WRITES: Mutex<()> = Mutex::new(());
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -167,6 +176,12 @@ impl Marker {
     }
 
     fn save(&mut self, config: &Path, steps: &mut Steps) -> io::Result<()> {
+        let _one = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        self.write(config, steps)
+    }
+
+    /// [`Self::save`] for a caller that holds [`WRITES`].
+    fn write(&mut self, config: &Path, steps: &mut Steps) -> io::Result<()> {
         self.at_ms = now_ms();
         let bytes = serde_json::to_vec_pretty(self).map_err(io::Error::other)?;
         let (path, tmp) = (config.join(MARKER), config.join(format!("{MARKER}.tmp")));
@@ -694,7 +709,14 @@ impl Candidate {
         marker.state = State::Updated;
         let mut steps = Steps::default();
         if let Err(error) = marker.save(&self.config, &mut steps) {
-            tracing::warn!(reason = %error, "cannot write update.json");
+            // Until it is written, the next start counts this one as a start that failed.
+            tracing::warn!(
+                reason = %error,
+                "cannot write update.json; trying again every {} seconds",
+                RETRY_UPDATED.as_secs()
+            );
+            let (config, marker) = (self.config.clone(), marker.clone());
+            std::thread::spawn(move || save_updated_later(&config, marker));
         }
         let _ = remove_folder(&marker.stage_dir);
         tracing::info!(from = %marker.from, to = %marker.to, "updated");
@@ -749,6 +771,26 @@ impl Candidate {
             marker.by_hand()
         );
         true
+    }
+}
+
+/// Writes `updated`, the marker of a new version that got ready, until it is written. It
+/// stops when the marker in `config` is no longer this update's `pending` one: an admin
+/// removed it, or the next update planned in the meantime.
+fn save_updated_later(config: &Path, mut updated: Marker) {
+    loop {
+        std::thread::sleep(RETRY_UPDATED);
+        let _one = WRITES.lock().unwrap_or_else(PoisonError::into_inner);
+        let still_pending = Marker::peek(config).is_some_and(|marker| {
+            marker.state == State::Pending && marker.from == updated.from && marker.to == updated.to
+        });
+        if !still_pending {
+            return;
+        }
+        if updated.write(config, &mut Steps::default()).is_ok() {
+            tracing::info!(to = %updated.to, "wrote update.json");
+            return;
+        }
     }
 }
 

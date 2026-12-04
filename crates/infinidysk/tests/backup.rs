@@ -125,6 +125,7 @@ async fn launch(root: &Path, mount: Option<&Path>) -> (SocketAddr, Server, Cance
         home: root.to_owned(),
         config_dir: root.to_owned(),
         ffprobe: "ffprobe".to_owned(),
+        api_docs: false,
     };
     let mut vars = vec![(
         "INFINIDYSK__AUTH__API_KEY".to_owned(),
@@ -534,6 +535,7 @@ async fn a_bad_variable_stops_startup_before_a_restore_swaps() {
             home: root.clone(),
             config_dir: root.clone(),
             ffprobe: "ffprobe".to_owned(),
+            api_docs: false,
         };
         let vars = [
             ("INFINIDYSK__AUTH__API_KEY", "adminkey".to_owned()),

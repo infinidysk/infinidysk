@@ -119,6 +119,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** Whether this client must sign in, and which sign-in methods the page offers. */
         get: operations["status"];
         put?: never;
         post?: never;
@@ -137,6 +138,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Signs in with the admin username and password and sets the session cookie. */
         post: operations["login"];
         delete?: never;
         options?: never;
@@ -153,6 +155,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Signs out by clearing the session cookie. */
         post: operations["logout"];
         delete?: never;
         options?: never;
@@ -559,9 +562,12 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** The PAR2 repair and verification jobs of one file. */
         get: operations["get_par2_status"];
         put?: never;
+        /** Queues a PAR2 repair of one file; needs the `par2-repair` experiment. */
         post: operations["post_par2_repair"];
+        /** Cancels the PAR2 repair of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_repair"];
         options?: never;
         head?: never;
@@ -634,6 +640,7 @@ export interface paths {
         put?: never;
         /** Check every article's availability with bounded body spot checks. Never downloads a full file for hashing. */
         post: operations["post_par2_verify"];
+        /** Cancels the PAR2 verification of one file; with none queued or running, nothing changes. */
         delete: operations["delete_par2_verify"];
         options?: never;
         head?: never;
@@ -664,6 +671,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** PAR2 jobs of every file, pending ones first, and the space the repair store uses. */
         get: operations["get_par2_jobs"];
         put?: never;
         post?: never;
@@ -683,6 +691,7 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /** Cancels one PAR2 job. */
         delete: operations["delete_par2_job"];
         options?: never;
         head?: never;
@@ -815,6 +824,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** The library conversion: its state, progress and any pending preview. */
         get: operations["get_library"];
         put?: never;
         post?: never;
@@ -926,6 +936,7 @@ export interface paths {
         put?: never;
         /** Previews converting the library to the saved settings changed by the request. */
         post: operations["post_library_preview"];
+        /** Drops the pending preview; nothing is saved or converted. */
         delete: operations["delete_library_preview"];
         options?: never;
         head?: never;
@@ -1306,7 +1317,11 @@ export interface paths {
         /** Jobs in import order; importing ones first. */
         get: operations["get_queue"];
         put?: never;
-        /** Queues an uploaded NZB, like a download client's `addfile`. */
+        /**
+         * Queues an uploaded NZB, like a download client's `addfile`.
+         * @description The same NZB already queued returns that job. A finished job moves to
+         *     `GET /api/v1/history`.
+         */
         post: operations["post_queue"];
         delete?: never;
         options?: never;
@@ -1342,6 +1357,10 @@ export interface paths {
         get?: never;
         put?: never;
         post?: never;
+        /**
+         * Removes a queued job; one importing is cancelled at once.
+         * @description Files of finished jobs stay; `DELETE /api/v1/files/{id}` removes those.
+         */
         delete: operations["delete_queue_job"];
         options?: never;
         head?: never;
@@ -1443,6 +1462,10 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /**
+         * Every setting with secrets masked, which ones the environment locks, and whether saved
+         *     changes wait for a restart.
+         */
         get: operations["get_settings"];
         /** Replaces every setting; provider, `WebDAV` and Arr changes apply at once. */
         put: operations["put_settings"];
@@ -1683,6 +1706,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** What the import from 1.x carried over and left behind, and whether it was seen. */
         get: operations["get_upgrade_report"];
         put?: never;
         post?: never;
@@ -1701,6 +1725,7 @@ export interface paths {
         };
         get?: never;
         put?: never;
+        /** Marks the report of the import from 1.x as seen. */
         post: operations["post_upgrade_report_seen"];
         delete?: never;
         options?: never;
@@ -4184,7 +4209,10 @@ export interface components {
         /** @enum {string} */
         QueueStatus: "importing" | "queued" | "paused" | "waiting";
         Queued: {
-            /** Format: uuid */
+            /**
+             * Format: uuid
+             * @description The new job, or the queued job with the same NZB.
+             */
             id: string;
         };
         Quota: {
@@ -4824,6 +4852,8 @@ export interface components {
             state: components["schemas"]["ItemHealth"];
         };
         Status: {
+            /** @description The API browser is served at `/api/v1/docs` (`INFINIDYSK_API_DOCS=true`). */
+            api_docs: boolean;
             /** @description Why scheduled backups need a look; absent when they are fine or off. */
             backup_warning?: string | null;
             /**
@@ -5086,7 +5116,8 @@ export interface components {
             method: components["schemas"]["UpdateMethod"];
             /**
              * Format: int64
-             * @description When the newest backup was made. Absent on PostgreSQL and when there is none.
+             * @description When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+             *     is none; uploaded and added backups do not count.
              */
             newest_backup_ms?: number | null;
             offered?: components["schemas"]["Update"] | null;
@@ -5135,7 +5166,11 @@ export interface components {
         Upload: {
             /** @description One of the configured categories; the manual category when absent. */
             category?: string | null;
-            /** Format: binary */
+            /**
+             * Format: binary
+             * @description The NZB file: plain, gzip or bzip2, at most 256 MB. Its file name names the job;
+             *     `name{{password}}.nzb` also gives the archive password.
+             */
             nzb: string;
         };
         UsageStatus: {
@@ -6714,6 +6749,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description One page of finished jobs */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -6729,18 +6765,21 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description `id` from `GET /api/v1/history` */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
+            /** @description Forgotten */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
+            /** @description No finished job has this id */
             404: {
                 headers: {
                     [name: string]: unknown;
@@ -7278,6 +7317,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description What an import would publish */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7286,7 +7326,7 @@ export interface operations {
                     "application/json": components["schemas"]["NzbInspection"];
                 };
             };
-            /** @description No NZB, or one that does not parse */
+            /** @description No NZB, a bad file name, an NZB over 256 MB, or one that does not parse */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7631,6 +7671,7 @@ export interface operations {
         };
         requestBody?: never;
         responses: {
+            /** @description Every queued job */
             200: {
                 headers: {
                     [name: string]: unknown;
@@ -7654,6 +7695,7 @@ export interface operations {
             };
         };
         responses: {
+            /** @description Queued */
             201: {
                 headers: {
                     [name: string]: unknown;
@@ -7662,6 +7704,7 @@ export interface operations {
                     "application/json": components["schemas"]["Queued"];
                 };
             };
+            /** @description No NZB, a bad file name, an NZB over 256 MB, one that does not parse, or an unknown category */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -7719,18 +7762,21 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
+                /** @description The job id that `POST /api/v1/queue` returned, or `id` from `GET /api/v1/queue` */
                 id: string;
             };
             cookie?: never;
         };
         requestBody?: never;
         responses: {
+            /** @description Removed */
             204: {
                 headers: {
                     [name: string]: unknown;
                 };
                 content?: never;
             };
+            /** @description No queued job has this id */
             404: {
                 headers: {
                     [name: string]: unknown;
