@@ -249,7 +249,8 @@ pub struct UpdateView {
     offered: Option<Update>,
     /// The download, while it runs and when it is ready to install.
     job: Option<JobView>,
-    /// When the newest backup was made. Absent on PostgreSQL and when there is none.
+    /// When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+    /// is none; uploaded and added backups do not count.
     newest_backup_ms: Option<i64>,
     /// Why the last download did not end as `ready`.
     failure: Option<FailureView>,

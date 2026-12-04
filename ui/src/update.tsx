@@ -1,9 +1,9 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, CircleArrowUp, Loader2, TriangleAlert } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { type RefObject, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
-import { api, body, type Schemas } from "./api/client";
+import { api, body, HttpError, type Schemas } from "./api/client";
 import { ago, bytes, stamp } from "./format";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -95,6 +95,20 @@ function problemOf(view: View) {
 /** The install was accepted, but the new version has not answered: installing again cannot help. */
 class NotBack extends Error {}
 
+/**
+ * Whether the server took an install whose answer was lost. It marks the job `restarting` before it
+ * answers, so a process that still runs tells; one that does not answer is most likely stopping.
+ */
+async function installTaken(before: number, version: string): Promise<boolean> {
+  try {
+    if ((await body(api.GET("/api/v1/status"))).started_ms !== before) return true;
+    const job = (await body(api.GET("/api/v1/update"))).job;
+    return job?.version === version && job.step === "restarting";
+  } catch {
+    return true;
+  }
+}
+
 /** System page notice: the release on offer, its download and install, and how the last update ended. */
 export function UpdateNotice() {
   const client = useQueryClient();
@@ -103,6 +117,8 @@ export function UpdateNotice() {
   // The download the dialog asks about. Kept after the restart clears `job`, so an error still names it.
   const [target, setTarget] = useState<Job | null>(null);
   const [open, setOpen] = useState(false);
+  // Radix has no trigger to give focus back to, because the dialog may also open by itself.
+  const installButton = useRef<HTMLButtonElement>(null);
   const ask = (ready: Job) => {
     setTarget(ready);
     setOpen(true);
@@ -114,7 +130,15 @@ export function UpdateNotice() {
   const install = useMutation({
     mutationFn: async (version: string) => {
       const before = (await body(api.GET("/api/v1/status"))).started_ms;
-      await body(api.POST("/api/v1/update/install", { body: { version } }));
+      try {
+        await body(api.POST("/api/v1/update/install", { body: { version } }));
+      } catch (error) {
+        // A refusal from infinidysk is final; a lost answer or a proxy error may hide an install that started.
+        if (error instanceof HttpError && error.status < 500) throw error;
+        if (!(await installTaken(before, version))) {
+          throw new Error("The install request did not reach infinidysk, so nothing changed. Check the connection, then try again.");
+        }
+      }
       let outcome;
       try {
         outcome = await waitForRestart(before, { deadlineMs: RESTART_WAIT_MS });
@@ -166,6 +190,7 @@ export function UpdateNotice() {
           if (!next) install.reset();
         }}
         onInstall={() => install.mutate(target.version)}
+        returnFocus={installButton}
       />
     ) : null;
 
@@ -238,7 +263,7 @@ export function UpdateNotice() {
             <>
               <p>{version} is downloaded and checked. Installing it restarts infinidysk.</p>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
-                <Button size="sm" variant="outline" onClick={() => ask(job)}>
+                <Button ref={installButton} size="sm" variant="outline" onClick={() => ask(job)}>
                   Install
                 </Button>
                 {viewRelease}
@@ -313,6 +338,7 @@ function InstallDialog({
   error,
   onOpenChange,
   onInstall,
+  returnFocus,
 }: {
   job: Job;
   open: boolean;
@@ -320,6 +346,7 @@ function InstallDialog({
   error: Error | null;
   onOpenChange: (open: boolean) => void;
   onInstall: () => void;
+  returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
   const version = release(job.version);
   // Kept fresh by the `live` server-sent event.
@@ -338,19 +365,29 @@ function InstallDialog({
   const notBack = error instanceof NotBack;
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-md" showCloseButton={!pending}>
+      <DialogContent
+        className="sm:max-w-md"
+        showCloseButton={!pending}
+        onCloseAutoFocus={(event) => {
+          if (!returnFocus.current) return;
+          event.preventDefault();
+          returnFocus.current.focus();
+        }}
+      >
         <DialogHeader>
           <DialogTitle>Install {version} and restart?</DialogTitle>
           <DialogDescription>
             The restart takes a few seconds, and the mount is unavailable until infinidysk is back.{" "}
-            {reads + imports === 0
-              ? "Nothing is streaming or importing right now."
-              : [
-                  reads > 0 && `${plural(reads, "open stream")} will stop; press play again afterwards.`,
-                  imports > 0 && `${plural(imports, "import")} will continue after the restart.`,
-                ]
-                  .filter(Boolean)
-                  .join(" ")}
+            {!live
+              ? "What is streaming or importing right now is not known yet; open streams will stop."
+              : reads + imports === 0
+                ? "Nothing is streaming or importing right now."
+                : [
+                    reads > 0 && `${plural(reads, "open stream")} will stop; press play again afterwards.`,
+                    imports > 0 && `${plural(imports, "import")} will continue after the restart.`,
+                  ]
+                    .filter(Boolean)
+                    .join(" ")}
           </DialogDescription>
         </DialogHeader>
         {job.schema_changed ? (
@@ -367,10 +404,10 @@ function InstallDialog({
                 <p>
                   {backup ? (
                     <>
-                      Your newest backup is from <span title={stamp(backup)}>{ago(backup)}</span>.
+                      Your newest scheduled or manual backup is from <span title={stamp(backup)}>{ago(backup)}</span>.
                     </>
                   ) : (
-                    "You have no backup."
+                    "No scheduled or manual backup was found."
                   )}
                   {!pending && (
                     <>

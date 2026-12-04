@@ -5116,7 +5116,8 @@ export interface components {
             method: components["schemas"]["UpdateMethod"];
             /**
              * Format: int64
-             * @description When the newest backup was made. Absent on PostgreSQL and when there is none.
+             * @description When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+             *     is none; uploaded and added backups do not count.
              */
             newest_backup_ms?: number | null;
             offered?: components["schemas"]["Update"] | null;
