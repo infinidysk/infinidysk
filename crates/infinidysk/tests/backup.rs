@@ -637,6 +637,142 @@ async fn a_restore_that_does_not_open_rolls_back_in_a_fresh_process() {
     }
 }
 
+/// Grows the live database by `bytes`, so copying a backup of it takes a while.
+async fn pad(root: &Path, bytes: usize) {
+    use sqlx::ConnectOptions as _;
+    let mut conn = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(live(root, ""))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("CREATE TABLE pad (bytes BLOB NOT NULL)")
+        .execute(&mut conn)
+        .await
+        .unwrap();
+    // Random bytes: zeros would let a filesystem that compresses copy them in no time.
+    let chunk = usize::try_from(i32::MAX / 256).unwrap();
+    for _ in 0..bytes.div_ceil(chunk) {
+        sqlx::query("INSERT INTO pad VALUES (randomblob(?))")
+            .bind(i64::try_from(chunk).unwrap())
+            .execute(&mut conn)
+            .await
+            .unwrap();
+    }
+    sqlx::Connection::close(conn).await.unwrap();
+}
+
+/// Characterizes a process that ends while a restore copies its backup. The exit signal
+/// does not reach the restore: it holds the maintenance slot's own cancel token, which
+/// only `POST /maintenance/cancel` fires. So nothing stops the copy.
+///
+/// - SIGTERM: the process ends by itself with status 0. A copy that was still running
+///   leaves no file and no restore request. A staging that finished while the server
+///   stopped leaves a whole request, and the next start applies it.
+/// - SIGKILL: the copy stays as `.restore.part` with no request; the next start deletes it.
+///
+/// Either way the next start has the live database or the whole backup, never a mix.
+#[tokio::test]
+async fn an_exit_during_a_restore_copy_leaves_the_live_database_or_the_whole_backup() {
+    for signal in ["TERM", "KILL"] {
+        let root = root();
+        let (addr, server, cancel) = start(&root).await;
+        download(&root, "a").await;
+        pad(&root, 96 * 1024 * 1024).await;
+        let name = back_up(addr).await;
+        // Only the live database has download B.
+        download(&root, "b").await;
+        stop(server, &cancel).await;
+        let size = fs::metadata(root.join("backups").join(&name))
+            .unwrap()
+            .len();
+
+        let port = TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let mut child = tokio::process::Command::new(env!("CARGO_BIN_EXE_infinidysk"))
+            .env("INFINIDYSK_DATABASE_URL", db_url(&root))
+            .env("INFINIDYSK_LISTEN", addr.to_string())
+            .env("INFINIDYSK_METRICS_PATH", root.join("metrics.sqlite"))
+            .env("INFINIDYSK_LOG_DIR", root.join("logs"))
+            .env("INFINIDYSK__AUTH__API_KEY", "adminkey")
+            .env("INFINIDYSK__MOUNT__DIR", root.join("mnt"))
+            .envs(closed_window())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            // A refused connection panics the request task.
+            let reply = tokio::spawn(admin(addr, "GET", "/api/v1/backups", "")).await;
+            if reply.is_ok_and(|r| r.code == 200) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "the server did not start");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        let reply = admin(addr, "POST", &format!("/api/v1/backups/{name}/restore"), "").await;
+        assert_eq!(reply.code, 202, "{}", reply.json());
+        let part = live(&root, ".restore.part");
+        let copied = loop {
+            let copied = fs::metadata(&part).map_or(0, |m| m.len());
+            if copied > 0 {
+                break copied;
+            }
+            assert!(Instant::now() < deadline, "the copy did not start");
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        };
+        let pid = child.id().unwrap().to_string();
+        let sent = std::process::Command::new("kill")
+            .args([&format!("-{signal}"), &pid])
+            .status()
+            .unwrap();
+        assert!(sent.success(), "{signal}");
+        let status = tokio::time::timeout(Duration::from_secs(60), child.wait())
+            .await
+            .unwrap_or_else(|_| panic!("{signal}: the process did not end"))
+            .unwrap();
+
+        let requested = intent(&root);
+        if signal == "TERM" {
+            assert!(status.success(), "{status}");
+            assert!(fs::metadata(&part).is_err(), "a clean exit leaves no copy");
+            assert_eq!(
+                fs::metadata(live(&root, ".restore")).is_ok(),
+                requested.is_some(),
+                "a staged copy and its request come together"
+            );
+        } else {
+            assert!(copied < size, "the copy ended before the signal");
+            assert!(fs::metadata(&part).is_ok(), "the kill leaves the copy");
+            assert!(requested.is_none());
+        }
+
+        let (addr, server, cancel) = start(&root).await;
+        let view = backups(addr).await;
+        stop(server, &cancel).await;
+        for s in [".restore.part", ".restore", ".restore.json"] {
+            assert!(fs::metadata(live(&root, s)).is_err(), "{signal}: {s}");
+        }
+        assert!(has(&root, "a").await, "{signal}");
+        if requested.is_some() {
+            assert_eq!(view["last_restore"]["backup"], name.as_str(), "{view}");
+            assert!(!has(&root, "b").await, "the backup is live");
+        } else {
+            assert!(view["last_restore"].is_null(), "{signal}: {view}");
+            assert!(view["undo"].is_null(), "{signal}: {view}");
+            assert!(has(&root, "b").await, "{signal}: the live database stays");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
 #[tokio::test]
 async fn a_failed_source_manifest_update_still_restores() {
     let root = root();
