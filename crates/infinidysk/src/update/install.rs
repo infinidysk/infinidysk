@@ -12,7 +12,7 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{BUILD, COMMIT, VERSION};
+use super::{BUILD, COMMIT};
 
 /// How this install gets a newer version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -157,7 +157,7 @@ impl Install {
     pub fn blocked(&self, offered: Option<&str>) -> Option<Reason> {
         self.blocked.or_else(|| {
             let offered = Version::parse(offered?.trim_start_matches('v')).ok()?;
-            let current = Version::parse(VERSION).ok()?;
+            let current = Version::parse(super::running()).ok()?;
             (offered.major != current.major).then_some(Reason::MajorVersion)
         })
     }
@@ -219,10 +219,16 @@ async fn facts() -> Facts {
     };
     // A build that trusts no release key cannot check a release; it is no release itself.
     let release = COMMIT.is_some() && BUILD.is_none() && !super::stage::release_keys().is_empty();
+    #[cfg(debug_assertions)]
+    let release = release || super::hooks::update().is_some();
+    let container = in_container().await;
+    // The tests of the update also run in a container.
+    #[cfg(debug_assertions)]
+    let container = container && super::hooks::update().is_none();
     Facts {
-        build: build_blocked(release, VERSION),
-        version: VERSION.to_owned(),
-        container: in_container().await,
+        build: build_blocked(release, super::running()),
+        version: super::running().to_owned(),
+        container,
         // The effective user decides, as it does for the writes themselves.
         writable: dir.is_some_and(|dir| {
             let needed = AccessFlags::W_OK | AccessFlags::X_OK;
@@ -385,7 +391,7 @@ mod tests {
             container: false,
             blocked: None,
         };
-        let major = Version::parse(VERSION).unwrap().major;
+        let major = Version::parse(crate::update::VERSION).unwrap().major;
         assert_eq!(install.blocked(None), None);
         assert_eq!(install.blocked(Some(&format!("v{major}.999.0"))), None);
         assert_eq!(
