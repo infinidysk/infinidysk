@@ -19,7 +19,7 @@ use utoipa::ToSchema;
 use super::{Admin, Fail, Page, PerformanceQuery};
 use crate::config::{MASK, Settings};
 use crate::logs::{self, Level};
-use crate::update::{COMMIT, VERSION};
+use crate::update::{BUILD, COMMIT, VERSION};
 use crate::{metrics, quota};
 
 /// Bumped when entries change meaning, so tooling can tell packs apart. 2: trace headers
@@ -510,6 +510,7 @@ fn system(admin: &Admin) -> Value {
     json!({
         "version": VERSION,
         "commit": COMMIT,
+        "build": BUILD,
         "os": std::env::consts::OS,
         "arch": std::env::consts::ARCH,
         "cpus": std::thread::available_parallelism().map_or(0, std::num::NonZero::get),
@@ -557,6 +558,7 @@ fn write(
         "generated_unix_ms": stamp.unix_ms,
         "version": VERSION,
         "commit": COMMIT,
+        "build": BUILD,
         "include_traces": include_traces,
         "entries": names,
         "failed": pack.failed,

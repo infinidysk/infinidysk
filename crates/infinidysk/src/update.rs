@@ -16,6 +16,12 @@ pub const COMMIT: Option<&str> = match option_env!("INFINIDYSK_COMMIT") {
     Some(commit) if !commit.is_empty() => Some(commit),
     _ => None,
 };
+/// The name of an unreleased build, `edge-<YYYYMMDD>.<HHMM>` or `nightly-<YYYYMMDD>.<HHMM>`;
+/// `None` for a release. `build.rs` checks the form.
+pub const BUILD: Option<&str> = match option_env!("INFINIDYSK_BUILD") {
+    Some(build) if !build.is_empty() => Some(build),
+    _ => None,
+};
 const CHECK_EVERY: Duration = Duration::from_hours(1);
 const REGISTRY: &str = "https://ghcr.io";
 const IMAGE: &str = "infinidysk/infinidysk-next";
@@ -43,9 +49,10 @@ impl Updates {
             .clone()
     }
 
-    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit.
+    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit
+    /// or for an unreleased build, which may share its commit with a published release.
     pub async fn run(&self, cancel: CancellationToken) {
-        let Some(commit) = COMMIT else {
+        let (Some(commit), None) = (COMMIT, BUILD) else {
             return;
         };
         let current = match Version::parse(VERSION) {
@@ -139,8 +146,9 @@ fn next_page(headers: &HeaderMap) -> Option<String> {
 
 /// The newest release tag past `current`, only for a build the registry published as `sha-<commit>`.
 /// A stable build is not offered prereleases. Comparing versions is enough because the release
-/// workflow only pushes an image together with a new version tag; `edge` never moves on its own.
-/// The nightly workflow pushes no `sha-<commit>` tag, so a nightly build never checks.
+/// workflow only pushes a `sha-<commit>` tag together with a new version tag. Nightly and edge
+/// builds never check: `Updates::run` skips any build with a `BUILD` name, since one built from
+/// a release commit would otherwise find that release's `sha-<commit>` tag.
 fn update(commit: &str, current: &Version, tags: &[String]) -> Option<Update> {
     let own = format!("sha-{}", commit.get(..12)?);
     if !tags.contains(&own) {

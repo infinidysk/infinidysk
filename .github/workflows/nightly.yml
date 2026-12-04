@@ -26,6 +26,7 @@ jobs:
       packages: read
     outputs:
       build: ${{ steps.check.outputs.build }}
+      label: ${{ steps.check.outputs.label }}
     steps:
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
@@ -35,6 +36,7 @@ jobs:
       - id: check
         run: |
           set -euo pipefail
+          echo "label=nightly-$(date -u +%Y%m%d.%H%M)" >> "$GITHUB_OUTPUT"
           if [[ "$GITHUB_EVENT_NAME" != schedule ]]; then
             echo "build=true" >> "$GITHUB_OUTPUT"
             exit 0
@@ -81,6 +83,7 @@ jobs:
           platforms: ${{ matrix.platform }}
           build-args: |
             COMMIT=${{ github.sha }}
+            BUILD=${{ needs.changed.outputs.label }}
             VERSION=nightly
           outputs: type=image,name=${{ env.IMAGE }},push-by-digest=true,name-canonical=true,push=true
           # Same scope as the release build: both build `main`, so they warm each other's cache.
