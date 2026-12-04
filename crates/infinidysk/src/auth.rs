@@ -18,7 +18,7 @@ use argon2::{Argon2, PasswordHasher as _, PasswordVerifier as _};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -329,6 +329,18 @@ pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next
         next.run(request).await
     } else {
         Fail::Unauthorized.into_response()
+    }
+}
+
+/// Like [`require`], for a page a browser opens: without a session it goes to the sign-in
+/// form instead of getting a JSON error.
+pub async fn require_page(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
+    if auth.exempt(request.headers(), request.extensions()).await
+        || auth.allowed(request.headers()).await
+    {
+        next.run(request).await
+    } else {
+        Redirect::to("/").into_response()
     }
 }
 

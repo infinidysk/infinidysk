@@ -869,6 +869,10 @@ Sign-in, first-run setup and the upgrade-failed screen sit outside the app shell
 - Field errors under the field; a failed submission below the action with the input kept, focus returned to the field to fix, and API errors rewritten as "what failed, then the fix"; a blocked state as an `Alert` in the card.
 - Username fields turn off autocapitalize, autocorrect and spellcheck; usernames are case-sensitive.
 
+### API browser
+
+The optional API browser at `/api/v1/docs` is Scalar's own page, not part of this design system. It keeps Scalar's look and the app shell does not wrap it. It follows the light or dark choice stored by the web UI and hides Scalar's own theme switch. The app links to it with an `outline` button and `ExternalLink`, in a new tab: from the System page header and from Settings › Access › Admin API, only while `GET /api/v1/status` reports `api_docs`.
+
 ### PAR2 work
 
 - File details keep **Check availability**, **Repair with PAR2** and **Repair via Arr** as separate actions. Availability explains STAT requests and bounded body spot checks; never imply full byte integrity. Repair explains that full source sets may be read.

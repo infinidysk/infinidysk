@@ -37,6 +37,7 @@ use crate::sab;
 use crate::upgrade;
 
 mod arr;
+mod docs;
 mod events;
 mod health;
 mod history;
@@ -80,6 +81,8 @@ pub struct Admin {
     pub cancel: CancellationToken,
     /// Set before `cancel` when the process should start again.
     pub restart: Arc<AtomicBool>,
+    /// `INFINIDYSK_API_DOCS`: serve the API browser at `/api/v1/docs`.
+    pub api_docs: bool,
 }
 
 #[derive(OpenApi)]
@@ -223,6 +226,7 @@ impl Modify for Security {
 }
 
 pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
+    let docs = docs::router(&auth, admin.api_docs);
     Router::new()
         .route(
             "/api/v1/settings",
@@ -449,6 +453,7 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route("/api/v1/upgrade/status", get(upgrade::get_upgrade_status))
         .route("/api/v1/database/cutover", get(database::get_cutover_none))
         .route("/api/v1/openapi.json", get(openapi))
+        .merge(docs)
         .with_state(admin)
 }
 

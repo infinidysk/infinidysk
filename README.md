@@ -75,6 +75,8 @@ Open `http://<host>:3000`, create the admin account, then add your providers. Do
 
 For [environment-based setup](https://www.infinidysk.com/v2/reference/environment/), `id` is optional in `INFINIDYSK__PROVIDERS` and `INFINIDYSK__ARR_INSTANCES`. Give entries distinct names within each list. An unnamed provider uses its catalog profile ID or, for a custom provider, its hostname. Reordering entries or rotating credentials does not change their IDs. Reusing a name for a replacement account or instance reuses its ID; choose a new name if it should have separate history.
 
+The [admin API](https://www.infinidysk.com/v2/reference/api/) behind the UI is open to scripts with the admin API key; its OpenAPI spec is at `/api/v1/openapi.json`. Set `INFINIDYSK_API_DOCS=true` to add an API browser at `/api/v1/docs`.
+
 To keep quota counters and Arr webhook URLs when moving settings from the UI, upgrading an older ID-less deployment, or renaming an entry, copy its current `id` from authenticated `GET /api/v1/settings` **before** the change. Keep the original credentials, not the masked values from that response.
 
 | | |

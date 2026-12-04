@@ -32,6 +32,8 @@ pub(super) struct Status {
     started_ms: i64,
     /// Why scheduled backups need a look; absent when they are fine or off.
     backup_warning: Option<String>,
+    /// The API browser is served at `/api/v1/docs` (`INFINIDYSK_API_DOCS=true`).
+    api_docs: bool,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -124,6 +126,7 @@ pub(super) async fn get_status(State(admin): State<Arc<Admin>>) -> Json<Status> 
         disk_cache,
         started_ms: logs::started_ms(),
         backup_warning,
+        api_docs: admin.api_docs,
     })
 }
 
