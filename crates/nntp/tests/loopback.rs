@@ -62,28 +62,44 @@ async fn pipelined_fetch(server: &LoopbackServer, tls: TlsMode, corpus: &Corpus)
     assert_eq!(conn.pending(), 0);
 }
 
-#[tokio::test]
-async fn rejected_login_explains_itself() {
+/// Connects to a server that greets with `greeting` and answers `AUTHINFO USER` with
+/// `user` and `AUTHINFO PASS` with `pass`; the error the connect ends with.
+async fn refused(greeting: &'static str, user: &'static str, pass: &'static str) -> Error {
+    refused_with("hunter22", greeting, user, pass).await
+}
+
+/// [`refused`] with `password` as the login's password.
+async fn refused_with(
+    password: &'static str,
+    greeting: &'static str,
+    user: &'static str,
+    pass: &'static str,
+) -> Error {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     tokio::spawn(async move {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
         let (stream, _) = listener.accept().await.unwrap();
         let (read, mut write) = stream.into_split();
-        write.write_all(b"200 ready\r\n").await.unwrap();
+        write
+            .write_all(format!("{greeting}\r\n").as_bytes())
+            .await
+            .unwrap();
         let mut lines = tokio::io::BufReader::new(read).lines();
-        while let Some(line) = lines.next_line().await.unwrap() {
-            let reply: &[u8] = if line.contains("PASS") {
-                b"481 Authentication failed\r\n"
-            } else {
-                b"381 Password required\r\n"
-            };
-            write.write_all(reply).await.unwrap();
+        while let Ok(Some(line)) = lines.next_line().await {
+            let reply = if line.contains("PASS") { pass } else { user };
+            if write
+                .write_all(format!("{reply}\r\n").as_bytes())
+                .await
+                .is_err()
+            {
+                break;
+            }
         }
     });
     let credentials = Credentials {
         username: "user".into(),
-        password: "wrong".into(),
+        password: password.into(),
     };
     let endpoint = Endpoint::new(
         "127.0.0.1",
@@ -94,16 +110,131 @@ async fn rejected_login_explains_itself() {
     )
     .unwrap();
     let Err(error) = Connection::connect(&endpoint).await else {
-        panic!("a rejected login fails the connect")
+        panic!("{greeting} / {user} / {pass} fails the connect")
     };
+    error
+}
+
+#[tokio::test]
+async fn rejected_login_explains_itself() {
+    let error = refused(
+        "200 ready",
+        "381 Password required",
+        "481 Authentication failed",
+    )
+    .await;
     assert!(
         matches!(error, Error::AuthRejected { code: 481, .. }),
         "{error:?}"
     );
     assert_eq!(
         error.connect_problem(),
-        "The server rejected the username or password: 481 Authentication failed"
+        "The server rejected the login: 481 Authentication failed. Check the username, password and account."
     );
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Kind {
+    Login,
+    Limit,
+    Unexplained,
+}
+
+fn kind(error: &Error) -> Kind {
+    match error {
+        Error::AuthRejected { .. } => Kind::Login,
+        Error::ConnectionLimit { .. } => Kind::Limit,
+        Error::Status { .. } => Kind::Unexplained,
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn refused_logins_are_told_apart_at_both_login_steps() {
+    let cases = [
+        ("481 Authentication failed", Kind::Login),
+        ("481 Too many connections for this user", Kind::Limit),
+        (
+            "481 Exceeded maximum number of connections per user",
+            Kind::Limit,
+        ),
+        ("502 Connection limit (8) reached", Kind::Limit),
+        ("400 Too many simultaneous connections", Kind::Limit),
+        ("502 Access denied", Kind::Login),
+        ("502 Account expired", Kind::Login),
+        ("502 Download quota exceeded", Kind::Login),
+        (
+            "482 Authentication commands issued out of sequence",
+            Kind::Login,
+        ),
+        ("452 Authorization rejected", Kind::Login),
+        ("400 Service temporarily unavailable", Kind::Unexplained),
+        ("502 Service unavailable", Kind::Unexplained),
+        ("499 Try again", Kind::Unexplained),
+    ];
+    for (reply, expected) in cases {
+        let at_pass = refused("200 ready", "381 Password required", reply).await;
+        assert_eq!(kind(&at_pass), expected, "PASS answered {reply}");
+        let at_user = refused("200 ready", reply, "281 never sent").await;
+        assert_eq!(kind(&at_user), expected, "USER answered {reply}");
+    }
+}
+
+#[tokio::test]
+async fn a_greeting_counts_only_explicit_connection_limit_text() {
+    let limit = refused("502 Too many connections", "281 ok", "281 ok").await;
+    assert_eq!(kind(&limit), Kind::Limit);
+    for greeting in ["400 Service temporarily unavailable", "502 Access denied"] {
+        let error = refused(greeting, "281 ok", "281 ok").await;
+        assert_eq!(kind(&error), Kind::Unexplained, "{greeting}");
+    }
+}
+
+#[tokio::test]
+async fn a_password_echoed_where_the_reply_is_cut_is_masked() {
+    // 113 bytes before the password: cutting first would keep "hunter2".
+    const PASS: &str = concat!(
+        "481 ",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "hunter22 rejected"
+    );
+    let error = refused("200 ready", "381 Password required", PASS).await;
+    for text in [error.to_string(), error.connect_problem()] {
+        assert!(!text.contains("hunter2"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_password_that_matches_reply_words_never_changes_the_refusal() {
+    let error = refused_with(
+        "connections",
+        "200 ready",
+        "381 Password required",
+        "481 Too many connections",
+    )
+    .await;
+    assert_eq!(kind(&error), Kind::Limit);
+    assert!(!error.to_string().contains("connections"), "{error}");
+}
+
+#[tokio::test]
+async fn a_password_the_server_echoes_is_masked() {
+    let error = refused(
+        "200 ready",
+        "381 Password required",
+        "481 Bad password hunter22 for user",
+    )
+    .await;
+    assert!(matches!(error, Error::AuthRejected { .. }), "{error:?}");
+    for text in [
+        error.to_string(),
+        error.connect_problem(),
+        format!("{error:?}"),
+    ] {
+        assert!(!text.contains("hunter22"), "{text}");
+        assert!(text.contains("***"), "{text}");
+    }
 }
 
 #[tokio::test]

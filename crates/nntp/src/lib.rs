@@ -32,7 +32,9 @@ pub use connection::{
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};
 pub use socks::Proxy;
-pub use stats::{LATENCY_BUCKETS, ProviderStats, Rescue, Workload, WorkloadStats};
+pub use stats::{
+    LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
+};
 pub use usage::Usage;
 
 /// Provider login. `Debug` never prints the password.
@@ -71,8 +73,12 @@ pub enum Error {
     Unavailable,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
+    /// The provider refused the login: the credentials or the account.
     #[error("authentication rejected ({code} {reply})")]
     AuthRejected { code: u16, reply: Box<str> },
+    /// The provider has no free connection for this account.
+    #[error("connection limit reached ({code} {reply})")]
+    ConnectionLimit { code: u16, reply: Box<str> },
     #[error("invalid {0}")]
     InvalidArgument(&'static str),
     #[error("local repair unavailable: {0}")]
@@ -164,15 +170,11 @@ impl Error {
     #[must_use]
     pub fn connect_problem(&self) -> String {
         match self {
-            // RFC 4643 481 and RFC 2980 452 reject the credentials. Other codes at login are
-            // not about them: RFC 4643 482 means commands out of sequence, and `502 Too many
-            // connections` is a limit. The server's own text carries the reason for those.
-            Self::AuthRejected {
-                code: code @ (452 | 481),
-                reply,
-            } => format!("The server rejected the username or password: {code} {reply}"),
-            Self::AuthRejected { code, reply } => {
-                format!("The server refused the login: {code} {reply}")
+            Self::AuthRejected { code, reply } => format!(
+                "The server rejected the login: {code} {reply}. Check the username, password and account."
+            ),
+            Self::ConnectionLimit { code, reply } => {
+                format!("The server has no free connection for this account: {code} {reply}")
             }
             Self::Timeout => "The server did not answer in time.".to_owned(),
             Self::Closed => "The server closed the connection.".to_owned(),
@@ -226,33 +228,5 @@ impl Error {
             self,
             Self::Yenc(_) | Self::CrcMismatch { .. } | Self::TooLarge | Self::Placement(_)
         )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::Error;
-
-    #[test]
-    fn only_login_codes_blame_the_username_or_password() {
-        let rejected = |code: u16, reply: &str| {
-            Error::AuthRejected {
-                code,
-                reply: reply.into(),
-            }
-            .connect_problem()
-        };
-        assert_eq!(
-            rejected(481, "Authentication failed"),
-            "The server rejected the username or password: 481 Authentication failed"
-        );
-        assert_eq!(
-            rejected(482, "Authentication commands issued out of sequence"),
-            "The server refused the login: 482 Authentication commands issued out of sequence"
-        );
-        assert_eq!(
-            rejected(502, "Too many connections."),
-            "The server refused the login: 502 Too many connections."
-        );
     }
 }
