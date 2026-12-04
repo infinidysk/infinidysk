@@ -99,9 +99,12 @@ async fn member_crypt(job: &Job, name: &str, enc: &Encryption, size: u64) -> Res
     })
 }
 
+#[allow(clippy::struct_excessive_bools)] // reason: independent facts gathered from the headers
 struct Member {
     name: String,
     size: Option<u64>,
+    /// No two of its headers gave different sizes.
+    sized: bool,
     stored: bool,
     encrypted: bool,
     /// From the first volume: the whole member is one CBC chain.
@@ -167,6 +170,7 @@ pub(super) async fn rar_set(
                 members.push(Member {
                     name: e.name.clone(),
                     size: e.size,
+                    sized: true,
                     stored: true,
                     encrypted: false,
                     crypt: e.crypt.clone(),
@@ -181,6 +185,7 @@ pub(super) async fn rar_set(
             member.stored &= e.stored;
             member.encrypted |= e.encrypted;
             member.open = e.split_after;
+            member.sized &= sizes_agree(member.size, e.size);
             member.size = e.size.or(member.size);
         }
     }
@@ -289,7 +294,7 @@ pub(super) async fn rar_set(
 /// Member names keep interleaved sets apart. Some posts rename the member after the
 /// first volume, which unpackers ignore: they follow the volume order and keep the
 /// first name. So in a `named` set a continuation that matches no name joins the only
-/// open member, unless the two headers disagree about the member's size. Volumes
+/// open member, unless any two headers disagree about the member's size. Volumes
 /// grouped by signature alone may be unrelated archives, so there only a name joins.
 fn continued(members: &[Member], e: &rar::Entry, named: bool) -> Option<usize> {
     if let Some(i) = members.iter().rposition(|m| m.open && m.name == e.name) {
@@ -300,8 +305,13 @@ fn continued(members: &[Member], e: &rar::Entry, named: bool) -> Option<usize> {
     }
     let mut open = members.iter().enumerate().filter(|(_, m)| m.open);
     let (i, m) = open.next()?;
-    let same_size = m.size.zip(e.size).is_none_or(|(a, b)| a == b);
+    let same_size = m.sized && sizes_agree(m.size, e.size);
     (open.next().is_none() && same_size).then_some(i)
+}
+
+/// Whether two headers can describe one member: a size a header leaves out fits any.
+fn sizes_agree(a: Option<u64>, b: Option<u64>) -> bool {
+    a.zip(b).is_none_or(|(a, b)| a == b)
 }
 
 /// Checks that the member `m`, read from encrypted volumes, can be one slice per chunk.

@@ -3129,6 +3129,30 @@ async fn a_renamed_rar_continuation_of_another_size_is_not_joined() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_rar_continuation_is_not_joined_after_headers_disagreed_on_size() {
+    const SPLIT: usize = 50_000;
+    // The first header declares more than is present. The second keeps the name and
+    // declares the bytes present, as does the renamed third: its size fits the last
+    // header, but not the first.
+    let video = noisy_mkv(45, 3 * SPLIT);
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i < 2 { "first.mkv" } else { "later.mkv" },
+        |i| if i == 0 { 4 * SPLIT } else { 3 * SPLIT },
+    );
+    assert_eq!(vols.len(), 3);
+    let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn rar_volumes_known_only_by_signature_join_by_member_name_alone() {
     const SPLIT: usize = 100_000;
     // Two archives of the same size and volume count, each with a renamed member. Only
