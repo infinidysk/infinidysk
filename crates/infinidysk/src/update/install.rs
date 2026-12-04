@@ -12,7 +12,7 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
-use super::{BUILD, COMMIT, VERSION};
+use super::{BUILD, COMMIT};
 
 /// How this install gets a newer version.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, ToSchema)]
@@ -157,7 +157,7 @@ impl Install {
     pub fn blocked(&self, offered: Option<&str>) -> Option<Reason> {
         self.blocked.or_else(|| {
             let offered = Version::parse(offered?.trim_start_matches('v')).ok()?;
-            let current = Version::parse(VERSION).ok()?;
+            let current = Version::parse(super::running()).ok()?;
             (offered.major != current.major).then_some(Reason::MajorVersion)
         })
     }
@@ -219,15 +219,22 @@ async fn facts() -> Facts {
     };
     // A build that trusts no release key cannot check a release; it is no release itself.
     // After the other build rules, so a pre-release still says it is one.
-    let build = build_blocked(COMMIT.is_some() && BUILD.is_none(), VERSION).or_else(|| {
-        super::stage::release_keys()
-            .is_empty()
-            .then_some(Reason::TestBuild)
-    });
+    let keyless = super::stage::release_keys().is_empty();
+    // The tests of the update bring their own key, and they also run in a container.
+    #[cfg(debug_assertions)]
+    let keyless = keyless && super::hooks::update().is_none();
+    let release = COMMIT.is_some() && BUILD.is_none();
+    #[cfg(debug_assertions)]
+    let release = release || super::hooks::update().is_some();
+    let build =
+        build_blocked(release, super::running()).or_else(|| keyless.then_some(Reason::TestBuild));
+    let container = in_container().await;
+    #[cfg(debug_assertions)]
+    let container = container && super::hooks::update().is_none();
     Facts {
         build,
-        version: VERSION.to_owned(),
-        container: in_container().await,
+        version: super::running().to_owned(),
+        container,
         // The effective user decides, as it does for the writes themselves.
         writable: dir.is_some_and(|dir| {
             let needed = AccessFlags::W_OK | AccessFlags::X_OK;
@@ -390,7 +397,7 @@ mod tests {
             container: false,
             blocked: None,
         };
-        let major = Version::parse(VERSION).unwrap().major;
+        let major = Version::parse(crate::update::VERSION).unwrap().major;
         assert_eq!(install.blocked(None), None);
         assert_eq!(install.blocked(Some(&format!("v{major}.999.0"))), None);
         assert_eq!(

@@ -110,7 +110,7 @@ pub(super) async fn get_status(State(admin): State<Arc<Admin>>) -> Json<Status> 
             .as_ref(),
     );
     Json(Status {
-        version: crate::update::VERSION,
+        version: crate::update::running(),
         commit: crate::update::COMMIT,
         build: crate::update::BUILD,
         ui_entry: crate::ui::entry(),

@@ -1588,10 +1588,37 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** How this install is updated, and the newer release when one is out. */
+        /**
+         * How this install is updated, the newer release when one is out, and the update in
+         *     progress.
+         */
         get: operations["get_update"];
         put?: never;
-        post?: never;
+        /**
+         * Downloads and checks the offered release. Nothing is interrupted; the install call
+         *     restarts into it.
+         */
+        post: operations["post_update"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/update/install": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /**
+         * Restarts into the downloaded release. Open files and running imports are interrupted,
+         *     as for a restart.
+         */
+        post: operations["post_install"];
         delete?: never;
         options?: never;
         head?: never;
@@ -4977,20 +5004,77 @@ export interface components {
             version: string;
         };
         /**
+         * @description Why an update did not happen. The log line and the API carry the same word.
+         * @enum {string}
+         */
+        UpdateFailure: "no_network" | "not_published" | "rate_limited" | "too_large" | "bad_signature" | "unknown_key" | "wrong_release" | "bad_archive" | "does_not_run" | "not_writable" | "no_space" | "no_way_back" | "interrupted" | "swap_failed" | "start_failed" | "start_timeout";
+        UpdateFailureView: {
+            /** Format: int64 */
+            at_ms: number;
+            /** @description One line for the admin. */
+            detail: string;
+            reason: components["schemas"]["UpdateFailure"];
+            /** @description The release tag. */
+            version: string;
+        };
+        UpdateJob: {
+            /** Format: int64 */
+            done_bytes: number;
+            /**
+             * @description Whether the new version changes the database, so that infinidysk cannot go back
+             *     by itself when it does not start. Known from `ready` on.
+             */
+            schema_changed?: boolean | null;
+            step: components["schemas"]["UpdateStep"];
+            /**
+             * Format: int64
+             * @description Absent when the download host does not tell.
+             */
+            total_bytes?: number | null;
+            /** @description The release tag. */
+            version: string;
+        };
+        UpdateLast: {
+            /** Format: int64 */
+            at_ms: number;
+            detail?: string | null;
+            from: string;
+            outcome: components["schemas"]["UpdateOutcome"];
+            /** @description The word for why; absent for `updated`. */
+            reason?: string | null;
+            to: string;
+        };
+        /**
          * @description How this install gets a newer version.
          * @enum {string}
          */
         UpdateMethod: "in_app" | "container" | "package" | "manual";
+        /** @enum {string} */
+        UpdateOutcome: "updated" | "rolled_back" | "failed";
         /**
          * @description Why infinidysk does not update itself.
          * @enum {string}
          */
         UpdateReason: "container" | "package" | "test_build" | "prerelease" | "not_archive" | "not_writable" | "file_capabilities" | "major_version";
+        UpdateRequest: {
+            /** @description The release tag, as `offered.version` gives it. */
+            version: string;
+        };
+        /** @enum {string} */
+        UpdateStep: "downloading" | "verifying" | "checking" | "ready" | "restarting";
         UpdateView: {
             /** @description What to do instead, as one sentence; set with `reason`. */
             advice?: string | null;
+            failure?: components["schemas"]["UpdateFailureView"] | null;
+            job?: components["schemas"]["UpdateJob"] | null;
+            last?: components["schemas"]["UpdateLast"] | null;
             /** @description How this install gets a newer version. */
             method: components["schemas"]["UpdateMethod"];
+            /**
+             * Format: int64
+             * @description When the newest backup was made. Absent on PostgreSQL and when there is none.
+             */
+            newest_backup_ms?: number | null;
             offered?: components["schemas"]["Update"] | null;
             reason?: components["schemas"]["UpdateReason"] | null;
         };
@@ -8076,6 +8160,91 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["UpdateView"];
+                };
+            };
+        };
+    };
+    post_update: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequest"];
+            };
+        };
+        responses: {
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["UpdateView"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    post_install: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["UpdateRequest"];
+            };
+        };
+        responses: {
+            /** @description Restarting into the new version */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            500: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

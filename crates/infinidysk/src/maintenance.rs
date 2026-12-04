@@ -410,8 +410,8 @@ impl Maintenance {
         Ok((Slot(Arc::clone(self)), cancel))
     }
 
-    /// Takes the slot for backup work outside a job run (verify, restore); the live view
-    /// shows it under the backup job with `step`.
+    /// Takes the slot for backup work outside a job run (verify, restore) and for the
+    /// install of an update; the live view shows it under the backup job with `step`.
     pub(crate) fn claim(
         self: &Arc<Self>,
         step: &'static str,

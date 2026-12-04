@@ -80,9 +80,18 @@ struct Limits {
 impl Source {
     /// The project's releases, signed with the keys built into this binary.
     pub fn release() -> Self {
+        let (downloads, keys) = (DOWNLOADS.to_owned(), release_keys());
+        #[cfg(debug_assertions)]
+        let (downloads, keys) = match super::hooks::update() {
+            Some(hook) => (
+                hook.downloads.clone(),
+                PublicKey::from_base64(&hook.key).into_iter().collect(),
+            ),
+            None => (downloads, keys),
+        };
         Self {
-            downloads: DOWNLOADS.to_owned(),
-            keys: release_keys(),
+            downloads,
+            keys,
             limits: Limits {
                 archive: 256_000_000,
                 expanded: 512_000_000,
@@ -163,14 +172,21 @@ pub struct Schema {
 impl About {
     /// This binary.
     pub fn own() -> Self {
+        let schema = Schema {
+            sqlite: infinidysk_db::latest_sqlite_schema(),
+            postgres: infinidysk_db::latest_postgres_schema(),
+            metrics: infinidysk_db::latest_metrics_schema(),
+        };
+        #[cfg(debug_assertions)]
+        let schema = Schema {
+            sqlite: schema.sqlite + super::hooks::schema_change(),
+            postgres: schema.postgres + super::hooks::schema_change(),
+            metrics: schema.metrics + super::hooks::schema_change(),
+        };
         Self {
-            version: VERSION.to_owned(),
+            version: super::running().to_owned(),
             commit: COMMIT.map(str::to_owned),
-            schema: Schema {
-                sqlite: infinidysk_db::latest_sqlite_schema(),
-                postgres: infinidysk_db::latest_postgres_schema(),
-                metrics: infinidysk_db::latest_metrics_schema(),
-            },
+            schema,
         }
     }
 }
