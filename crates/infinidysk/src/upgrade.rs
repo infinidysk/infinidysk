@@ -1204,6 +1204,7 @@ pub(crate) async fn get_upgrade_status(
     }))
 }
 
+/// What the import from 1.x carried over and left behind, and whether it was seen.
 #[utoipa::path(get, path = "/api/v1/upgrade/report", tag = "upgrade",
     responses((status = 200, body = ImportReport)))]
 pub(crate) async fn get_upgrade_report(
@@ -1222,6 +1223,7 @@ pub(crate) async fn get_upgrade_report(
     }))
 }
 
+/// Marks the report of the import from 1.x as seen.
 #[utoipa::path(post, path = "/api/v1/upgrade/report/seen", tag = "upgrade",
     responses((status = 204)))]
 pub(crate) async fn post_upgrade_report_seen(
