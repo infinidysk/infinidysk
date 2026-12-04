@@ -105,6 +105,8 @@ struct Member {
     size: Option<u64>,
     /// No two of its headers gave different sizes.
     sized: bool,
+    /// A continuation with another name joined it.
+    renamed: bool,
     stored: bool,
     encrypted: bool,
     /// From the first volume: the whole member is one CBC chain.
@@ -171,6 +173,7 @@ pub(super) async fn rar_set(
                     name: e.name.clone(),
                     size: e.size,
                     sized: true,
+                    renamed: false,
                     stored: true,
                     encrypted: false,
                     crypt: e.crypt.clone(),
@@ -186,6 +189,7 @@ pub(super) async fn rar_set(
             member.encrypted |= e.encrypted;
             member.open = e.split_after;
             member.sized &= sizes_agree(member.size, e.size);
+            member.renamed |= member.name != e.name;
             member.size = e.size.or(member.size);
         }
     }
@@ -205,6 +209,14 @@ pub(super) async fn rar_set(
             }
             return Err(Error::Missing(format!(
                 "{}: RAR volumes are missing",
+                m.name
+            )));
+        }
+        // A renamed join rests on the headers' sizes, so a header that disagrees before
+        // or after it leaves nothing to check the join against.
+        if m.renamed && !m.sized {
+            return Err(Error::Missing(format!(
+                "{}: RAR volumes are missing or inconsistent",
                 m.name
             )));
         }
