@@ -177,11 +177,7 @@ fn parse(url: &str) -> Result<PgConnectOptions, Error> {
 pub async fn migrate(conn: &mut PgConnection) -> Result<(), Error> {
     // `run_direct` is `run` without the generic `Acquire`, whose future fails rustc's
     // higher-ranked `Send` check inside spawned tasks.
-    migrated(
-        sqlx::migrate!("./migrations/postgres")
-            .run_direct(None, conn, false)
-            .await,
-    )
+    migrated(crate::POSTGRES_MIGRATOR.run_direct(None, conn, false).await)
 }
 
 /// Empties every table we own.
