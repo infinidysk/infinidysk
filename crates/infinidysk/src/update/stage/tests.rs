@@ -505,6 +505,39 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
     assert_eq!(error.failure(), Failure::BadArchive, "{error}");
 }
 
+/// A record that renames or describes the entry after it. The archive library reads such a
+/// record into memory whole, before any size check sees it, so a release holds none.
+#[tokio::test]
+async fn an_archive_with_an_extension_record_stops_the_update() {
+    let top = Release::new(TAG).unwrap().name;
+    let records = [
+        (
+            tar::EntryType::GNULongName,
+            format!("{top}/infinidysk\0").into_bytes(),
+        ),
+        (tar::EntryType::GNULongLink, b"nothing\0".to_vec()),
+        (
+            tar::EntryType::XHeader,
+            b"30 mtime=1700000000.000000000\n".to_vec(),
+        ),
+    ];
+    for (kind, data) in records {
+        let fixture = Fixture::new().await;
+        let mut entries = release_entries(&answers());
+        // Before the binary. A reader that follows such records finds a valid release.
+        let record = Entry {
+            path: "././@LongLink".to_owned(),
+            kind,
+            data,
+        };
+        entries.insert(1, record);
+        fixture.publish(&pack(&entries));
+        let error = fixture.refused().await;
+        assert_eq!(error.failure(), Failure::BadArchive, "{kind:?}: {error}");
+        assert!(error.to_string().contains("@LongLink"), "{kind:?}: {error}");
+    }
+}
+
 #[tokio::test]
 async fn an_archive_without_its_folder_entry_is_a_release() {
     let fixture = Fixture::new().await;
