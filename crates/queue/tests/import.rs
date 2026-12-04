@@ -2855,3 +2855,387 @@ async fn an_inspection_follows_an_nzb_file_like_the_import() {
     };
     assert_eq!(set.access(), import::Access::PasswordValidated);
 }
+
+/// A 7z archive with each file in its own folder, stored and AES-256 encrypted with
+/// `password` (no salt, 2^4 key rounds), and a different IV per folder.
+fn sevenzip_aes(files: &[(&str, &[u8])], password: &str) -> Vec<u8> {
+    use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
+    use infinidysk_archive::crypt::{Kdf, Key};
+    fn num(out: &mut Vec<u8>, v: usize) {
+        let extra = (0..7).find(|&i| v < 1 << (7 * (i + 1))).unwrap();
+        out.push((0xFF00u16 >> extra).to_le_bytes()[0] | v.to_le_bytes()[extra]);
+        out.extend_from_slice(&v.to_le_bytes()[..extra]);
+    }
+    const CYCLES: u8 = 4;
+    let Key::Aes256(key) = Kdf::SevenZip {
+        salt: Vec::new(),
+        cycles: CYCLES,
+    }
+    .derive(password)
+    .unwrap()
+    .key
+    else {
+        panic!("7z keys are AES-256")
+    };
+    let cipher = aes::Aes256::new(&Array(key));
+    let (mut packed, mut folders) = (Vec::new(), Vec::new());
+    for (i, (_, data)) in files.iter().enumerate() {
+        let iv = [0x40 + u8::try_from(i).unwrap(); 16];
+        let mut block = data.to_vec();
+        block.resize(data.len().next_multiple_of(16), 0);
+        let mut prev = iv;
+        for chunk in block.chunks_mut(16) {
+            for (x, p) in chunk.iter_mut().zip(prev) {
+                *x ^= p;
+            }
+            let b: &mut Array<u8, aes::cipher::consts::U16> = chunk.try_into().unwrap();
+            cipher.encrypt_block(b);
+            prev.copy_from_slice(chunk);
+        }
+        folders.push((block.len(), data.len(), iv));
+        packed.extend(block);
+    }
+    // Main streams: one pack stream and one AES folder per file, no substreams.
+    let mut h = vec![0x01, 0x04, 0x06, 0x00];
+    num(&mut h, files.len());
+    h.push(0x09);
+    for (len, _, _) in &folders {
+        num(&mut h, *len);
+    }
+    h.extend([0x00, 0x07, 0x0B]);
+    num(&mut h, files.len());
+    h.push(0x00);
+    for (_, _, iv) in &folders {
+        // One coder: 4-byte id, with properties.
+        h.extend([0x01, 0x24, 0x06, 0xF1, 0x07, 0x01]);
+        num(&mut h, 18);
+        h.extend([0x40 | CYCLES, 0x0F]);
+        h.extend(iv);
+    }
+    h.push(0x0C);
+    for (_, len, _) in &folders {
+        num(&mut h, *len);
+    }
+    h.extend([0x00, 0x00, 0x05]);
+    num(&mut h, files.len());
+    let names: Vec<u8> = files
+        .iter()
+        .flat_map(|(n, _)| n.encode_utf16().chain([0]).flat_map(u16::to_le_bytes))
+        .collect();
+    h.push(0x11);
+    num(&mut h, names.len() + 1);
+    h.push(0x00);
+    h.extend(names);
+    h.extend([0x00, 0x00]);
+
+    let mut start = (packed.len() as u64).to_le_bytes().to_vec();
+    start.extend((h.len() as u64).to_le_bytes());
+    start.extend(crc32(0, &h).to_le_bytes());
+    let mut out = b"7z\xBC\xAF\x27\x1C\x00\x04".to_vec();
+    out.extend(crc32(0, &start).to_le_bytes());
+    out.extend(start);
+    out.extend(packed);
+    out.extend(h);
+    out
+}
+
+/// One RAR4 member chunk.
+struct Rar4Chunk<'a> {
+    name: &'a str,
+    /// The whole member's size.
+    total: usize,
+    data: &'a [u8],
+    split_before: bool,
+    split_after: bool,
+    /// 0x30 is stored.
+    method: u8,
+    encrypted: bool,
+}
+
+/// An old-style RAR4 volume; `number` is zero-based and goes in the end header.
+fn rar4_volume(number: u16, last: bool, chunk: &Rar4Chunk) -> Vec<u8> {
+    fn block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
+        let mut header = vec![kind];
+        header.extend(flags.to_le_bytes());
+        header.extend(u16::try_from(7 + fields.len()).unwrap().to_le_bytes());
+        header.extend(fields);
+        let crc = u16::try_from(crc32(0, &header) & 0xffff).unwrap();
+        let mut out = crc.to_le_bytes().to_vec();
+        out.extend(header);
+        out
+    }
+    let mut out = b"Rar!\x1a\x07\x00".to_vec();
+    let first = if number == 0 { 0x0100 } else { 0 };
+    out.extend(block(0x73, 0x0001 | first, &[0; 6]));
+    let mut f = Vec::new();
+    f.extend(u32::try_from(chunk.data.len()).unwrap().to_le_bytes());
+    f.extend(u32::try_from(chunk.total).unwrap().to_le_bytes());
+    f.push(2); // host OS
+    f.extend(0u32.to_le_bytes()); // CRC, unchecked for split members
+    f.extend(0u32.to_le_bytes()); // mtime
+    f.extend([29, chunk.method]);
+    f.extend(u16::try_from(chunk.name.len()).unwrap().to_le_bytes());
+    f.extend(0u32.to_le_bytes()); // attributes
+    f.extend(chunk.name.as_bytes());
+    let flags = 0x8000
+        | u16::from(chunk.split_before)
+        | u16::from(chunk.split_after) << 1
+        | u16::from(chunk.encrypted) << 2;
+    out.extend(block(0x74, flags, &f));
+    out.extend(chunk.data);
+    out.extend(block(
+        0x7b,
+        0x0008 | u16::from(!last),
+        &number.to_le_bytes(),
+    ));
+    out
+}
+
+/// `data` as `name` in RAR4 volumes `.rar`, `.r00`, … holding `split` bytes each.
+fn rar4_set(name: &str, data: &[u8], split: usize, method: u8, encrypted: bool) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = data.chunks(split).collect();
+    let n = chunks.len();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            rar4_volume(
+                u16::try_from(i).unwrap(),
+                i + 1 == n,
+                &Rar4Chunk {
+                    name,
+                    total: data.len(),
+                    data: c,
+                    split_before: i > 0,
+                    split_after: i + 1 < n,
+                    method,
+                    encrypted,
+                },
+            )
+        })
+        .collect()
+}
+
+/// Random bytes behind a Matroska signature, so a wrong offset changes what is read.
+fn noisy_mkv(seed: u64, len: usize) -> Vec<u8> {
+    let mut data = infinidysk_testkit::Corpus::generate(seed, len.div_ceil(4096), 4096).data;
+    data.truncate(len);
+    data[..4].copy_from_slice(&[0x1A, 0x45, 0xDF, 0xA3]);
+    data
+}
+
+/// `inner` RAR volumes, and `extra` members, as members of an encrypted 7z posted in two
+/// volumes cut off the block grid inside the first member; imported with password
+/// `secret`.
+async fn import_encrypted_7z(
+    members: &[(&str, &[u8])],
+) -> (LoopbackServer, Db, infinidysk_db::HistoryEntry) {
+    const ARTICLE: usize = 16 << 10;
+    let outer = sevenzip_aes(members, "secret");
+    let cut = 32 + 50_007;
+    let files = [
+        ("pack.7z.001", &outer[..cut]),
+        ("pack.7z.002", &outer[cut..]),
+    ];
+    let posted: Vec<_> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (name, v))| (*name, post(&format!("v{i}"), name, v, ARTICLE), v.len()))
+        .collect();
+    let xml = nzb(&posted
+        .iter()
+        .map(|(n, a, len)| (*n, a.as_slice(), *len, ARTICLE))
+        .collect::<Vec<_>>());
+    let articles = posted.into_iter().flat_map(|(_, a, _)| a).collect();
+    let (server, queue) = setup(articles).await;
+    let db = queue.db().clone();
+    let id = queue
+        .enqueue(
+            &Submission {
+                file_name: "job{{secret}}.nzb",
+                category: "tv",
+                priority: 0,
+                post_processing: 0,
+            },
+            &xml,
+        )
+        .await
+        .unwrap();
+    assert!(queue.process_next().await);
+    let history = db.history_entry(id).await.unwrap().unwrap();
+    (server, db, history)
+}
+
+/// A VFS over `db` that reads from `server`.
+fn vfs_on(server: &LoopbackServer, db: &Db) -> infinidysk_vfs::Vfs {
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(32),
+    )
+    .unwrap();
+    let client = Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]);
+    infinidysk_vfs::Vfs::new(
+        db.clone(),
+        Arc::new(client),
+        infinidysk_stream::Budget::new(4 << 20),
+        1 << 20,
+        "/mnt",
+    )
+}
+
+async fn open(
+    vfs: &infinidysk_vfs::Vfs,
+    path: &str,
+) -> (
+    u64,
+    impl tokio::io::AsyncRead + tokio::io::AsyncSeek + Unpin,
+) {
+    let node = vfs.lookup(path).await.unwrap().unwrap();
+    let reader = vfs
+        .open(
+            &node,
+            infinidysk_vfs::Origin {
+                delivery: infinidysk_vfs::Delivery::WebDav,
+                client: "test".into(),
+                player: None,
+            },
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    (node.size(), reader)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stored_rar_volumes_inside_an_encrypted_7z_become_one_playable_file() {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(31, 2 * SPLIT + 12_345);
+    let vols = rar4_set("video.mkv", &video, SPLIT, 0x30, false);
+    assert_eq!(vols.len(), 3);
+    // An ordinary encrypted video next to the set stays one encrypted member.
+    let plain = noisy_mkv(32, 40_000);
+    let (server, db, history) = import_encrypted_7z(&[
+        ("inner.rar", &vols[0]),
+        ("inner.r00", &vols[1]),
+        ("inner.r01", &vols[2]),
+        ("plain.mkv", &plain),
+    ])
+    .await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    // Media take the job's name; only the two videos are published.
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 2, "{paths:?}");
+    let (mut sliced, mut whole) = (None, None);
+    for path in paths {
+        match meta(&db, &path).await.unwrap() {
+            FileMeta::Sliced(f) => sliced = Some((path, f)),
+            FileMeta::Multipart(m) if m.crypt.is_some() => whole = Some(path),
+            other => panic!("{path}: {other:?}"),
+        }
+    }
+    let ((video_path, sliced), plain_path) = (sliced.unwrap(), whole.unwrap());
+    assert_eq!(sliced.slices.len(), 3);
+    // The RAR4 data starts 61 bytes into each volume, off the block grid.
+    assert!(sliced.slices.iter().all(|s| s.skip == 13));
+
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, &video_path).await;
+    assert_eq!(size, video.len() as u64);
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video, "the whole video reads back");
+    for (at, n) in [
+        (SPLIT - 32, 64),
+        (2 * SPLIT - 1, 2),
+        (17, 100),
+        (video.len() - 5, 5),
+    ] {
+        reader
+            .seek(std::io::SeekFrom::Start(at as u64))
+            .await
+            .unwrap();
+        let mut buf = vec![0; n];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert!(buf == video[at..at + n], "read {n} at {at}");
+    }
+    let (_, mut reader) = open(&vfs, &plain_path).await;
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(
+        all == plain,
+        "the encrypted member next to the set reads back"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn archives_inside_an_encrypted_7z_that_cannot_stream_say_why() {
+    let video = noisy_mkv(33, 150_000);
+    // Encrypted inner members: a second layer of encryption.
+    let vols = rar4_set("video.mkv", &video, 100_000, 0x30, true);
+    let (_server, _db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let message = history.fail_message.unwrap();
+    assert!(
+        message.contains("only one layer of encryption"),
+        "{message}"
+    );
+
+    // Compressed inner members.
+    let vols = rar4_set("video.mkv", &video, 100_000, 0x33, false);
+    let (_server, _db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let message = history.fail_message.unwrap();
+    assert!(
+        message.contains("compressed RAR archives cannot be streamed"),
+        "{message}"
+    );
+
+    // A 7z inside an encrypted 7z stays a file.
+    let inner = sevenzip(&[("video.mkv", &video)]);
+    let (_server, db, history) = import_encrypted_7z(&[("inner.7z", &inner)]).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    assert!(matches!(
+        meta(&db, "/content/tv/job/inner.7z").await,
+        Some(FileMeta::Multipart(m)) if m.crypt.is_some()
+    ));
+}

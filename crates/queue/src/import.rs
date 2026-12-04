@@ -18,7 +18,7 @@ use infinidysk_core::crypt::{BLOCK, Cipher, Crypt};
 use infinidysk_core::trace::{self, Causes, Probe, Trace};
 use infinidysk_core::{
     BlobId, ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Par2Proof, Segment, Segments,
-    SlicedFile, media, name::fold, repair::Omitted,
+    Slice, SlicedFile, media, name::fold, repair::Omitted,
 };
 use infinidysk_db::FirstCheck;
 use infinidysk_nntp::{ArticleFuture, Articles, Body, Client, Expect, Workload};
@@ -1858,6 +1858,49 @@ impl Volume {
         Ok(out)
     }
 
+    /// Plaintext `range` of this encrypted volume as a slice: its ciphertext from the
+    /// block holding `range.start`, seeded by the block before it. `None` when empty.
+    async fn slice(&self, job: &Job, range: Range<u64>) -> Result<Option<Slice>, Error> {
+        let Some(crypt) = &self.crypt else {
+            return Err(failed(format!(
+                "{}: the volume is not encrypted",
+                self.name
+            )));
+        };
+        if range.start >= range.end {
+            return Ok(None);
+        }
+        if range.end > crypt.size {
+            return Err(Error::Missing(format!(
+                "{}: archive headers point past the end of the volume",
+                self.name
+            )));
+        }
+        let block = BLOCK as u64;
+        let start = range.start - range.start % block;
+        let iv = if start == 0 {
+            crypt.iv
+        } else {
+            let seed = self.read_raw(job, start - block, block).await?;
+            seed.try_into().map_err(|_| {
+                Error::Missing(format!(
+                    "{}: archive volumes end before the encrypted file",
+                    self.name
+                ))
+            })?
+        };
+        let parts = self.part(start..range.end.next_multiple_of(block), false)?;
+        Ok(Some(Slice {
+            parts,
+            crypt: Crypt {
+                key: crypt.key.clone(),
+                iv,
+                size: range.end - start,
+            },
+            skip: u8::try_from(range.start - start).expect("less than one block"),
+        }))
+    }
+
     /// The parts covering volume bytes `range`, each cut to the segments it needs.
     fn part(&self, range: Range<u64>, split_after: bool) -> Result<Vec<FilePart>, Error> {
         if range.end > self.size() {
@@ -2013,6 +2056,8 @@ struct Member {
     crypt: Option<Encryption>,
     open: bool,
     parts: Vec<FilePart>,
+    /// Chunks read from encrypted volumes, each a plaintext slice of its CBC chain.
+    slices: Vec<Slice>,
 }
 
 async fn rar_set(
@@ -2043,7 +2088,12 @@ async fn rar_set(
     let mut headless = HashSet::new();
     for (vol, _, entries) in &scans {
         for e in entries {
-            let part = vol.part(e.data.clone(), e.split_after)?;
+            // An encrypted volume's offsets are plaintext; its chunk becomes a slice.
+            let (part, slice) = if vol.crypt.is_some() {
+                (Vec::new(), vol.slice(job, e.data.clone()).await?)
+            } else {
+                (vol.part(e.data.clone(), e.split_after)?, None)
+            };
             let opened = members
                 .iter()
                 .rposition(|m| e.split_before && m.open && m.name == e.name);
@@ -2062,10 +2112,12 @@ async fn rar_set(
                     crypt: e.crypt.clone(),
                     open: false,
                     parts: Vec::new(),
+                    slices: Vec::new(),
                 });
                 members.last_mut().expect("pushed above")
             };
             member.parts.extend(part);
+            member.slices.extend(slice);
             member.stored &= e.stored;
             member.encrypted |= e.encrypted;
             member.open = e.split_after;
@@ -2096,6 +2148,28 @@ async fn rar_set(
         }
         if let Err(error) = streamable(&m.name, "RAR", m.stored, m.encrypted && m.crypt.is_none()) {
             job.unreadable(set, error, &m.name, m.size)?;
+            continue;
+        }
+        if !m.slices.is_empty() {
+            match sliced(&m) {
+                Ok(meta) => {
+                    let path = path_of(&m.name);
+                    if !path.is_empty() {
+                        out.push(Output {
+                            path,
+                            meta,
+                            origin: Origin {
+                                source: NameSource::ArchiveHeader,
+                                set,
+                            },
+                        });
+                    }
+                }
+                Err(Error::Unsupported(reason)) => {
+                    job.unreadable(set, Error::Unsupported(reason), &m.name, m.size)?;
+                }
+                Err(error) => return Err(error),
+            }
             continue;
         }
         let len: u64 = m.parts.iter().map(|p| p.data.len()).sum();
@@ -2145,6 +2219,35 @@ async fn rar_set(
     Ok(out)
 }
 
+/// The member `m` read from encrypted volumes: one slice per chunk. Its RAR size is
+/// plaintext, so it is checked against the slices' plaintext, not their ciphertext.
+fn sliced(m: &Member) -> Result<FileMeta, Error> {
+    if m.encrypted {
+        return Err(Error::Unsupported(format!(
+            "{}: an encrypted RAR inside an encrypted archive is not supported; \
+             only one layer of encryption can be streamed.",
+            m.name
+        )));
+    }
+    if !m.parts.is_empty() {
+        return Err(Error::Unsupported(format!(
+            "{}: the RAR volumes mix encrypted and plain archive members, which \
+             cannot be streamed.",
+            m.name
+        )));
+    }
+    let size: u64 = m.slices.iter().map(Slice::size).sum();
+    if m.size.is_some_and(|expected| expected != size) {
+        return Err(Error::Missing(format!(
+            "{}: RAR volumes are missing or inconsistent",
+            m.name
+        )));
+    }
+    Ok(FileMeta::Sliced(SlicedFile {
+        slices: m.slices.clone(),
+    }))
+}
+
 async fn scan_rar(
     job: &Job,
     vol: Volume,
@@ -2160,11 +2263,11 @@ async fn scan_rar(
         {
             rar::Step::Need { offset, len } => {
                 // Volumes may end without an end-of-archive header.
-                if offset >= vol.size() {
+                if offset >= vol.plain_size() {
                     break;
                 }
                 let have = buf.len() as u64;
-                if offset == at && (have >= len || at + have >= vol.size()) {
+                if offset == at && (have >= len || at + have >= vol.plain_size()) {
                     return Err(Error::Missing(format!(
                         "{}: RAR headers run past the end of the volume",
                         vol.name
@@ -2358,20 +2461,26 @@ fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outputs<'_> {
             let Some((leaf, dir)) = o.path.split_last() else {
                 continue;
             };
-            // ponytail: archives inside encrypted members stay files; mapping their
-            // members needs reads of decrypted volumes threaded through `Volume::part`.
-            if matches!(&o.meta, FileMeta::Multipart(m) if m.crypt.is_some())
-                || matches!(&o.meta, FileMeta::Sliced(_))
-            {
-                job.opaque(std::slice::from_ref(&o));
-                out.push(o);
-                continue;
-            }
+            let encrypted = match &o.meta {
+                FileMeta::Multipart(m) => m.crypt.is_some(),
+                FileMeta::Sliced(_) => true,
+                FileMeta::Nzb(_) => false,
+            };
             let key = match names::classify(leaf) {
                 Kind::Rar { set, volume } => Some((0, set, volume)),
                 Kind::SevenZip { set, volume } => Some((1, set, volume)),
                 _ => None,
             };
+            // ponytail: of the archives inside encrypted members, only RAR volumes that
+            // are each one CBC chain open (their members become slices); 7z sets and
+            // archives inside sliced files stay files.
+            if encrypted
+                && (matches!(&o.meta, FileMeta::Sliced(_)) || !matches!(key, Some((0, ..))))
+            {
+                job.opaque(std::slice::from_ref(&o));
+                out.push(o);
+                continue;
+            }
             let volume = Volume::of(o.path.join("/"), &o.meta);
             // A RAR volume must carry the signature; 7z continuation volumes have none.
             let key = match key {
@@ -2385,12 +2494,16 @@ fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outputs<'_> {
                 }
                 key => key,
             };
-            match key {
-                Some((kind, set, n)) => sets
-                    .entry((kind, dir.to_vec(), set))
+            if let Some((kind, set, n)) = key {
+                sets.entry((kind, dir.to_vec(), set))
                     .or_default()
-                    .push((n, volume)),
-                None => out.push(o),
+                    .push((n, volume));
+            } else {
+                // An encrypted RAR name without the signature, e.g. a wrong password.
+                if encrypted {
+                    job.opaque(std::slice::from_ref(&o));
+                }
+                out.push(o);
             }
         }
         for ((kind, dir, _), mut members) in sets {
