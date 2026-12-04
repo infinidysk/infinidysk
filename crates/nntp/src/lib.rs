@@ -164,11 +164,11 @@ impl Error {
     #[must_use]
     pub fn connect_problem(&self) -> String {
         match self {
-            // RFC 4643 481 and 482, and RFC 2980 452, are about the login itself. Other codes
-            // at login, such as `502 Too many connections`, are not, so the server's own text
-            // carries the reason.
+            // RFC 4643 481 and RFC 2980 452 reject the credentials. Other codes at login are
+            // not about them: RFC 4643 482 means commands out of sequence, and `502 Too many
+            // connections` is a limit. The server's own text carries the reason for those.
             Self::AuthRejected {
-                code: code @ (452 | 481 | 482),
+                code: code @ (452 | 481),
                 reply,
             } => format!("The server rejected the username or password: {code} {reply}"),
             Self::AuthRejected { code, reply } => {
@@ -245,6 +245,10 @@ mod tests {
         assert_eq!(
             rejected(481, "Authentication failed"),
             "The server rejected the username or password: 481 Authentication failed"
+        );
+        assert_eq!(
+            rejected(482, "Authentication commands issued out of sequence"),
+            "The server refused the login: 482 Authentication commands issued out of sequence"
         );
         assert_eq!(
             rejected(502, "Too many connections."),
