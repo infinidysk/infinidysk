@@ -1,6 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+# Patched third-party crates; see vendor/README.md.
+exclude = ["vendor/*"]
 
 [workspace.package]
 # ponytail: crate versions stay 0.0.0; release-please owns the product version in version.txt.
@@ -141,3 +143,9 @@ opt-level = 3
 
 [profile.dev.package.crc32fast]
 opt-level = 3
+
+# ponytail: a patched sqlx-sqlite lets Db::close wait for every SQLite handle. Upgrading
+# sqlx means reapplying the patch; drop it when upstream can wait for its handles.
+# See vendor/README.md.
+[patch.crates-io]
+sqlx-sqlite = { path = "vendor/sqlx-sqlite" }

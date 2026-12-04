@@ -71,6 +71,8 @@ pub struct SqliteConnectOptions {
     pub(crate) immutable: bool,
     pub(crate) vfs: Option<Cow<'static, str>>,
     pub(crate) thread_stack_size: Option<usize>,
+    // infinidysk patch: see `vendor/README.md`.
+    pub(crate) open_handles: Option<crate::SqliteOpenHandles>,
 
     pub(crate) pragmas: IndexMap<Cow<'static, str>, Option<Cow<'static, str>>>,
 
@@ -206,6 +208,7 @@ impl SqliteConnectOptions {
             immutable: false,
             vfs: None,
             thread_stack_size: None,
+            open_handles: None,
             pragmas,
             #[cfg(feature = "load-extension")]
             extensions: Default::default(),
@@ -261,6 +264,15 @@ impl SqliteConnectOptions {
     /// ```
     pub fn thread_stack_size(mut self, size: usize) -> Self {
         self.thread_stack_size = Some(size);
+        self
+    }
+
+    /// Counts every connection made with these options in `handles`, from before its
+    /// worker thread starts until its SQLite handle closes.
+    ///
+    /// infinidysk patch: see `vendor/README.md`.
+    pub fn open_handles(mut self, handles: &crate::SqliteOpenHandles) -> Self {
+        self.open_handles = Some(handles.clone());
         self
     }
 

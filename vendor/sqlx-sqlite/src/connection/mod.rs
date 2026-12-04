@@ -17,6 +17,8 @@ use libsqlite3_sys::{
 pub use preupdate_hook::*;
 
 pub(crate) use handle::ConnectionHandle;
+pub(crate) use open_handles::OpenHandle;
+pub use open_handles::SqliteOpenHandles;
 use sqlx_core::common::StatementCache;
 pub(crate) use sqlx_core::connection::*;
 use sqlx_core::error::Error;
@@ -38,6 +40,8 @@ mod executor;
 mod explain;
 mod handle;
 pub(crate) mod intmap;
+// infinidysk patch: see `vendor/README.md`.
+mod open_handles;
 #[cfg(feature = "preupdate-hook")]
 mod preupdate_hook;
 

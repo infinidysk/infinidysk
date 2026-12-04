@@ -17,6 +17,7 @@ use sqlx_core::Either;
 use crate::connection::establish::EstablishParams;
 use crate::connection::execute;
 use crate::connection::ConnectionState;
+use crate::connection::OpenHandle;
 use crate::{SqliteArguments, SqliteQueryResult, SqliteRow, SqliteStatement};
 
 #[cfg(feature = "deserialize")]
@@ -38,6 +39,9 @@ pub(crate) struct WorkerSharedState {
     transaction_depth: AtomicUsize,
     cached_statements_size: AtomicUsize,
     pub(crate) conn: Mutex<ConnectionState>,
+    // infinidysk patch: see `vendor/README.md`. Declared after `conn`, so it drops after
+    // the SQLite handle closes, on whichever thread drops the last reference.
+    _open: Option<OpenHandle>,
 }
 
 impl WorkerSharedState {
@@ -112,6 +116,10 @@ impl ConnectionWorker {
             builder = builder.stack_size(stack_size);
         }
 
+        // infinidysk patch: counted before the thread starts, so a caller that stops
+        // waiting for `establish` still sees this handle until it closes.
+        let open = params.open_handles.as_ref().map(crate::SqliteOpenHandles::open);
+
         builder.spawn(move || {
             let (command_tx, command_rx) = flume::bounded(params.command_channel_size);
 
@@ -130,6 +138,7 @@ impl ConnectionWorker {
                 // and then immediately try to relock it; an unfair mutex would immediately
                 // grant us the lock even if another task is waiting.
                 conn: Mutex::new(conn, true),
+                _open: open,
             });
             let mut conn = shared.conn.try_lock().unwrap();
 

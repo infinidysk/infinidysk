@@ -30,6 +30,8 @@ pub struct EstablishParams {
     statement_cache_capacity: usize,
     log_settings: LogSettings,
     pub(crate) thread_stack_size: Option<usize>,
+    // infinidysk patch: see `vendor/README.md`.
+    pub(crate) open_handles: Option<crate::SqliteOpenHandles>,
     #[cfg(feature = "load-extension")]
     extensions: IndexMap<CString, Option<CString>>,
     pub(crate) thread_name: String,
@@ -149,6 +151,7 @@ impl EstablishParams {
             statement_cache_capacity: options.statement_cache_capacity,
             log_settings: options.log_settings.clone(),
             thread_stack_size: options.thread_stack_size,
+            open_handles: options.open_handles.clone(),
             #[cfg(feature = "load-extension")]
             extensions,
             thread_name: (options.thread_name)(thread_id as u64),
