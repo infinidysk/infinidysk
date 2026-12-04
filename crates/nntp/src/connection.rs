@@ -1155,23 +1155,27 @@ impl Connection {
 }
 
 pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
-    if message_id.is_empty()
-        || message_id.len() > MAX_MESSAGE_ID_LEN
-        || !message_id
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'<' && b != b'>')
-    {
+    if !is_message_id(message_id.as_bytes()) {
         return Err(Error::InvalidArgument("message-id"));
     }
     Ok(())
+}
+
+/// A message-id without its angle brackets that we would send.
+fn is_message_id(id: &[u8]) -> bool {
+    !id.is_empty()
+        && id.len() <= MAX_MESSAGE_ID_LEN
+        && id
+            .iter()
+            .all(|&b| b.is_ascii_graphic() && b != b'<' && b != b'>')
 }
 
 /// Checks the message-id a 222 or 223 status line names against the one requested.
 /// The id is the first word after the code, or the second when the first is the article
 /// number; later words are free text. A reply without one (`222 body follows`, `223 0`)
 /// passes. A named id must match byte for byte: two ids differing only in case are two
-/// articles. A word that starts like an id but is not a complete one (`<`, `<>`, `<a`)
-/// fails as [`Error::Protocol`].
+/// articles. A word that starts like an id but is not one we could have sent (`<`, `<>`,
+/// `<a`, `<a><b>`) fails as [`Error::Protocol`], never as another article.
 fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
     let mut words = line
         .get(3..)
@@ -1186,7 +1190,7 @@ fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
         return Ok(());
     };
     match word.strip_prefix(b"<").and_then(|w| w.strip_suffix(b">")) {
-        Some(id) if !id.is_empty() => {
+        Some(id) if is_message_id(id) => {
             if id == requested.as_bytes() {
                 Ok(())
             } else {
@@ -1349,6 +1353,8 @@ mod tests {
             "222 0 <>\r\n",
             "223 <a@test\r\n",
             "222 0 <a b>\r\n",
+            "222 0 <a@test><b@test>\r\n",
+            "223 0 <<a@test>>\r\n",
         ] {
             assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
         }

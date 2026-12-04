@@ -1464,7 +1464,13 @@ mod tests {
 
         let trace = Arc::new(infinidysk_core::trace::Trace::new(1024));
         let tag = traced(&trace, 0);
-        let result = pool.fetch(Command::Stat, "x@test", &tag).await;
+        // Bounded, so retries that never stop fail the test instead of hanging it.
+        let result = tokio::time::timeout(
+            Duration::from_secs(5),
+            pool.fetch(Command::Stat, "x@test", &tag),
+        )
+        .await
+        .expect("retries stop at the limit");
         assert!(matches!(result, Err(Failure::Request(Error::WrongArticle))));
         released(&pool, &[&tag]).await;
         pool.abort();
