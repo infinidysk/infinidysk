@@ -5,8 +5,10 @@
 //! Bridge), where one multiply takes 18 micro-operations, `crc32fast` was at 93 to 97% of
 //! rapidyenc on 64 KiB and 128 KiB chunks, and that put the article row that decodes and
 //! then computes the CRC below rapidyenc. The loop of this file is at 100% there, and that
-//! row at 102%. On a Skylake Xeon the same loop is at 101% of rapidyenc and `crc32fast`
-//! at 106 to 109%, so only the CPUs of [`slow_multiply`] take it.
+//! row at 102%. On a Celeron J4125 (Goldmont Plus), where the multiply runs from microcode
+//! too, `crc32fast` was at 83% on those chunks and that row at 95%. The loop of this file
+//! is at 102% there, and that row at 103%. On a Skylake Xeon the same loop is at 101% of
+//! rapidyenc and `crc32fast` at 106 to 109%, so only the CPUs of [`slow_multiply`] take it.
 //!
 //! This file folds the aligned middle of the data and leaves the rest to `crc32fast`: the
 //! four accumulators are 64 bytes that have the same CRC as all the data folded so far, so
@@ -40,14 +42,16 @@ pub(crate) fn fold(crc: u32, data: &[u8]) -> Option<u32> {
 }
 
 /// Whether the CPU with this vendor string and this version (leaf 1 of `cpuid`) is one on
-/// which the loop of this file was measured to be faster than `crc32fast`: Ivy Bridge.
+/// which the loop of this file was measured to be faster than `crc32fast`: Ivy Bridge and
+/// Goldmont Plus.
 fn slow_multiply(vendor: [u32; 3], version: u32) -> bool {
     // "GenuineIntel", four characters to a register.
     let intel = vendor == [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
     let family = (version >> 8) & 0xf;
     let model = ((version >> 4) & 0xf) | ((version >> 12) & 0xf0);
-    // 58 is the client core, 62 the same core in the server CPUs.
-    intel && family == 6 && matches!(model, 58 | 62)
+    // 58 is the Ivy Bridge client core, 62 the same core in the server CPUs. 122 is
+    // Goldmont Plus.
+    intel && family == 6 && matches!(model, 58 | 62 | 122)
 }
 
 /// SAFETY: the CPU has `pclmulqdq` and `sse2`, and `data` has at least [`MIN`] bytes.
@@ -140,14 +144,22 @@ mod tests {
     use super::*;
 
     #[test]
-    fn selects_only_ivy_bridge() {
+    fn selects_only_measured_cpus() {
         let intel = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
         let amd = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
         // Leaf 1 of a Xeon E3-1270 v2 and of an Ivy Bridge server CPU.
         assert!(slow_multiply(intel, 0x0003_06a9));
         assert!(slow_multiply(intel, 0x0003_06e4));
-        // Sandy Bridge, Haswell, Skylake server, Goldmont Plus.
-        for version in [0x0002_06a7, 0x0003_06c3, 0x0005_0654, 0x0007_06a8] {
+        // Leaf 1 of a Celeron J4125 (Goldmont Plus).
+        assert!(slow_multiply(intel, 0x0007_06a8));
+        // Sandy Bridge, Haswell, Skylake server, Goldmont, Tremont.
+        for version in [
+            0x0002_06a7,
+            0x0003_06c3,
+            0x0005_0654,
+            0x0005_06c9,
+            0x0009_0661,
+        ] {
             assert!(!slow_multiply(intel, version), "{version:#x}");
         }
         // The same family and model numbers from another vendor are another CPU.
