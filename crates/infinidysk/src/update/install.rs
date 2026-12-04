@@ -217,8 +217,10 @@ async fn facts() -> Facts {
         }
         _ => None,
     };
+    // A build that trusts no release key cannot check a release; it is no release itself.
+    let release = COMMIT.is_some() && BUILD.is_none() && !super::stage::release_keys().is_empty();
     Facts {
-        build: build_blocked(COMMIT.is_some() && BUILD.is_none(), VERSION),
+        build: build_blocked(release, VERSION),
         version: VERSION.to_owned(),
         container: in_container().await,
         // The effective user decides, as it does for the writes themselves.

@@ -533,6 +533,21 @@ fn binary() -> tokio::process::Command {
     command
 }
 
+/// An update asks the new binary what it is before it replaces the old one.
+#[tokio::test]
+async fn the_binary_says_which_version_it_is() {
+    let output = binary().arg("version").output().await.unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let about: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        about["version"],
+        include_str!("../../../version.txt").trim()
+    );
+    assert!(about["schema"]["sqlite"].as_i64().is_some_and(|n| n > 0));
+    assert!(about["schema"]["postgres"].as_i64().is_some_and(|n| n > 0));
+    assert!(output.stderr.is_empty(), "{output:?}");
+}
+
 /// A config folder or saved settings that cannot be used stop startup with one warning,
 /// even with backtraces on.
 #[tokio::test]
