@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use utoipa::ToSchema;
 
-use super::{Admin, Fail, Page, PerformanceQuery};
+use super::settings::PerformanceQuery;
+use super::{Admin, Fail, Page};
 use crate::config::{MASK, Settings};
 use crate::logs::{self, Level};
 use crate::update::{BUILD, COMMIT, VERSION};
@@ -298,15 +299,17 @@ async fn build(
     );
     pack.section("status/performance.json", async {
         let query = Query(PerformanceQuery { dir: None });
-        Ok(super::get_performance(state(), query).await.0)
+        Ok(super::settings::get_performance(state(), query).await.0)
     })
     .await;
     pack.section("status/health.json", async {
-        super::get_health_summary(state()).await.map(|j| j.0)
+        super::health::get_health_summary(state())
+            .await
+            .map(|j| j.0)
     })
     .await;
     pack.section("status/queue.json", async {
-        super::get_queue(state()).await.map(|j| j.0)
+        super::queue::get_queue(state()).await.map(|j| j.0)
     })
     .await;
     let page = Page {
@@ -314,13 +317,17 @@ async fn build(
         offset: None,
     };
     pack.section("status/history.json", async {
-        super::get_history(state(), Query(page), Query(super::HistoryFilter::default()))
-            .await
-            .map(|j| j.0)
+        super::history::get_history(
+            state(),
+            Query(page),
+            Query(super::history::HistoryFilter::default()),
+        )
+        .await
+        .map(|j| j.0)
     })
     .await;
     pack.section("status/arr.json", async {
-        Ok(super::get_arr_status(state()).await.0)
+        Ok(super::arr::get_arr_status(state()).await.0)
     })
     .await;
     pack.section("status/provider-usage.json", async {
@@ -357,14 +364,14 @@ async fn build(
     }
     if include_traces {
         pack.section("traces/index.json", async {
-            Ok(super::get_traces(state()).await.0)
+            Ok(super::traces::get_traces(state()).await.0)
         })
         .await;
         pack.json("traces/fuse-ops.json", Ok(fuse_ops(admin)));
         for session in admin.vfs.sessions().traced() {
             let name = format!("traces/{}.ndjson", session.id);
             match pack
-                .timed(&name, super::trace_body(admin, session.id, false))
+                .timed(&name, super::traces::trace_body(admin, session.id, false))
                 .await
             {
                 Some(Ok(body)) => pack.add(&name, body),
