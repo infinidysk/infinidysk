@@ -83,6 +83,17 @@ impl TryFrom<i16> for HealthState {
     }
 }
 
+/// What a write meant for files in one health state did to one file: the state is checked
+/// in the write's own transaction, so a file that left it is never touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guarded {
+    Applied,
+    /// There is no such item.
+    NotFound,
+    /// The file is in another state now.
+    LeftState,
+}
+
 /// Why an item is due before its schedule. Stored as `SMALLINT`; ordered by urgency.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
 #[repr(i16)]
@@ -587,6 +598,45 @@ impl Db {
             .await?
             .rows_affected());
         Ok(())
+    }
+
+    /// Starts the health work of `id` over, as the user asked for a file that needs action:
+    /// unchecked, its repair budget reset and a check due soon, only while it still needs
+    /// action. The rest of its bookkeeping is kept, as [`Self::set_health`] keeps it.
+    pub async fn restart_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
+        // A `repairing` file is never written here, so the blocklist marker clears.
+        let sql = "UPDATE items SET health_state = $2, repair_attempts = 0, suspect_since = NULL, \
+                   blocklist_arr = NULL, blocklist_since = NULL, \
+                   recheck_requested = CASE WHEN recheck_requested < $3 THEN $3 \
+                   ELSE recheck_requested END WHERE id = $1 AND health_state = $4";
+        let changed = on!(self, pool => sqlx::query(sql)
+            .bind(id.0)
+            .bind(HealthState::Unchecked as i16)
+            .bind(Recheck::User as i16)
+            .bind(HealthState::ActionNeeded as i16)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        if changed == 0 {
+            return self.why_unchanged(id).await;
+        }
+        self.notify(Change::Health);
+        Ok(Guarded::Applied)
+    }
+
+    /// Why a guarded write left `id` alone.
+    pub(crate) async fn why_unchanged(&self, id: ItemId) -> Result<Guarded, Error> {
+        let exists: Option<i32> = on!(self, pool => sqlx::query_scalar(
+            "SELECT 1 FROM items WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_optional(pool)
+        .await?);
+        Ok(if exists.is_some() {
+            Guarded::LeftState
+        } else {
+            Guarded::NotFound
+        })
     }
 
     /// Files per health state.
