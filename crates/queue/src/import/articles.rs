@@ -1,5 +1,6 @@
-//! Article requests of an import: bodies and STATs within the job's request budget, and
-//! the bounded join that runs them.
+//! Article requests of an import: bodies and STATs, each holding one of the job's request
+//! slots (a per-job concurrency limit), and the bounded join that runs them. Only body
+//! fetches count against an inspection's article budget.
 
 use std::future::Future;
 
