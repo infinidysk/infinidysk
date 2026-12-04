@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, CircleArrowUp, Cpu, Database, Download, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Archive, Cpu, Database, Download, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
 import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -14,6 +14,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Toggle } from "../ui";
+import { UpdateMethod, UpdateNotice } from "../update";
 import { count, ImportReportDialog } from "./overview";
 import { Tracing } from "./traces";
 
@@ -54,6 +55,7 @@ export function System() {
       <PageHeader title="System" description="Version, mount and disk cache status, CPU and memory use, read traces and recent logs">
         <SupportPack />
       </PageHeader>
+      <UpdateNotice />
       {/* A lone last card spans the row instead of leaving a hole. */}
       <div className="mb-6 grid gap-4 lg:grid-cols-2 lg:[&>:last-child:nth-child(odd)]:col-span-2">
         {status.isPending ? (
@@ -101,17 +103,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
         {status.commit && <span className="text-muted-foreground font-mono text-xs">{status.commit.slice(0, 7)}</span>}
       </div>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-4">
-        {status.update && (
-          <a
-            href={status.update.url}
-            target="_blank"
-            rel="noreferrer"
-            className="text-warning-text flex items-center gap-1.5 underline-offset-4 hover:underline"
-          >
-            <CircleArrowUp className="size-4" />
-            {status.update.version} available
-          </a>
-        )}
+        <UpdateMethod />
         <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
           View release notes
         </Button>

@@ -413,7 +413,7 @@ Fonts: **Geist Variable** for UI text and **Geist Mono Variable** for technical 
 
 1. **Back link**, detail routes only (`/system/traces/:id`): `← System` above the header (`mb-3 inline-flex items-center gap-1 text-xs text-muted-foreground hover:text-foreground`, `ArrowLeft size-3.5`). Top-level pages need no breadcrumbs; the sidebar shows where you are. Add breadcrumbs only if routes get deeper than two levels.
 2. **`PageHeader`** (`ui/src/ui.tsx`): title, optional one-line description, page actions on the right, wrapping on narrow screens, `mb-6`. Skip the description when the page explains itself (Supabase: header meta is optional).
-3. **Page notices**: `Alert`s right below the header (`mb-6`): restart required, queue paused, import report.
+3. **Page notices**: `Alert`s right below the header (`mb-6`): restart required, queue paused, import report, update available.
 4. **Content** stacked with `space-y-6`. When a page has several sections, each gets a header: `h2` panel title, caption description, actions on the right (Supabase `PageSectionTitle`, `PageSectionDescription`, `PageSectionAside`).
 
 ### Width
@@ -878,6 +878,16 @@ Sign-in, first-run setup and the upgrade-failed screen sit outside the app shell
 - PAR2 status lives in Health, not Overview. Health lists pending jobs and the latest twenty results, with saved repair storage use. Each job identifies its file or source set, phase/reason, attempts, retry time, live provider/saved bytes and elapsed time. Allow cancellation from this list. Poll only while jobs are pending. Hide the list when the experiment is disabled and no jobs exist; otherwise link to Settings → Experiments to enable it.
 - PAR2 limits are policy, not settings, and there is no library-wide scan; scheduled health checks cover the library.
 - Reuse existing outline buttons, confirmation dialogs and settings experiments. Actions and status rows wrap on mobile. Keep unknown per-job progress indeterminate; do not invent a percentage.
+
+### Updates
+
+- System › version card has an "Updates" line: an outline badge for how this install gets a newer version (`In-app`, `Container image`, `Package manager`, `By hand`) and an `InfoTip` with the reason.
+- A release on offer is a page notice on System (`Alert` with `CircleArrowUp`): "infinidysk 2.1.0 is available", the version without its `v`. An install that cannot update itself shows the server's reason and the release link, and no button.
+- `Update` (`outline`, `sm`) starts the download without a dialog, because nothing is interrupted yet. Progress shows inside the notice: the numbers as text above the bar ("Downloading 9.2 MB of 15.9 MB"); the verify and check steps have no total and stay indeterminate.
+- When the download is ready, a `Dialog` (`sm:max-w-md`) asks "Install 2.1.0 and restart?" and names open streams and running imports, as the restart dialog does. Closed, the notice keeps an `Install` action. The confirm button reads "Install and restart", then "Restarting…" until the new process answers.
+- A version that changes the database adds a warning `Alert` to the dialog: infinidysk cannot go back by itself, then the age of the newest backup with a link to Backups, "You have no backup.", or on PostgreSQL "Take a database dump first." The confirm button stays enabled. Without a database change the dialog says the previous version comes back by itself.
+- A download that failed, and an update that was put back, replace the offer with a `destructive` `Alert`: what happened in plain words, the server's detail below in `font-mono text-xs`, then `Try again` (only where the install can update itself) and `Dismiss`. The dismissal is kept in the browser.
+- A finished update is a toast ("Updated to 2.1.0"); the new-build notice reloads the page.
 
 ## Copywriting
 
