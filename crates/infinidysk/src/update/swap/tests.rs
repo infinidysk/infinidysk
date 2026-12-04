@@ -194,6 +194,35 @@ fn a_new_version_that_gets_ready_stays() {
     assert_eq!(fixture.marker().state, State::Updated);
 }
 
+/// A full config disk when the new version gets ready: `updated` is written once it can be,
+/// so the next start does not count this one as failed.
+#[test]
+fn a_new_version_that_cannot_write_updated_tries_again() {
+    let fixture = Fixture::new();
+    fixture.plan(Rollback::Files);
+    fixture.swap();
+    let Start::Candidate(guard) = fixture.start(TO) else {
+        panic!("the new version is no candidate");
+    };
+    // A folder where the marker is written first: every write fails.
+    let blocker = fixture.config.join(format!("{MARKER}.tmp"));
+    fs::create_dir(&blocker).unwrap();
+    guard.candidate().ready();
+    drop(guard);
+    assert_eq!(fixture.marker().state, State::Pending);
+
+    fs::remove_dir(&blocker).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while fixture.marker().state != State::Updated {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "updated was never written"
+        );
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(matches!(fixture.start(TO), Start::Serve(None)));
+}
+
 #[test]
 fn a_new_version_that_fails_to_start_brings_the_old_one_back() {
     let fixture = Fixture::new();
