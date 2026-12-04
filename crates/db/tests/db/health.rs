@@ -249,3 +249,81 @@ async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
     db.close().await;
     remove_set(&path);
 }
+
+/// The Health page's list of files that need action: newest first, paged, with why repair
+/// gave up and the newest check, and counted as the summary counts them.
+pub(super) async fn files_that_need_action(db: &Db) {
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let dir = Item::child(&content, "needs-action", ItemKind::Directory).expect("valid");
+    let mut items = vec![dir.clone()];
+    let mut blobs = Vec::new();
+    for (n, name) in ["old.mkv", "mid.mkv", "new.mkv", "healthy.mkv"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut file = Item::child(&dir, name, ItemKind::NzbFile).expect("valid");
+        file.created_at = 1_000 + i64::try_from(n).expect("small");
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        items.push(file);
+        blobs.push((blob, b"meta".as_slice()));
+    }
+    // Without metadata a file is never checked, so it is not counted either.
+    let bare = Item::child(&dir, "bare.mkv", ItemKind::NzbFile).expect("valid");
+    items.push(bare.clone());
+    db.insert(&items, &blobs).await.expect("insert");
+    let [old, mid, new, healthy] = [&items[1], &items[2], &items[3], &items[4]];
+    let needs_action = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..HealthStatus::default()
+    };
+    for item in [old, mid, new, &bare, &dir] {
+        db.set_health(item.id, &needs_action, Recheck::None)
+            .await
+            .expect("state");
+    }
+    let check = |item: &Item, at, repair, message: &str| HealthCheck {
+        created_at: at,
+        item_id: item.id,
+        path: item.path.clone(),
+        result: HealthResult::Missing,
+        repair,
+        message: Some(message.to_owned()),
+    };
+    for row in [
+        check(old, 10, Repair::ActionNeeded, "first give-up"),
+        check(old, 20, Repair::ActionNeeded, "automatic repair is off"),
+        check(old, 30, Repair::None, "12 of 40 articles are missing"),
+        check(mid, 10, Repair::None, "3 of 40 articles are missing"),
+        check(healthy, 10, Repair::ActionNeeded, "not listed"),
+    ] {
+        db.record_health_check(&row).await.expect("check");
+    }
+
+    let (page, total) = db.action_needed(2, 0).await.expect("list");
+    assert_eq!(total, 3);
+    let ids: Vec<_> = page.iter().map(|f| f.item.id).collect();
+    assert_eq!(ids, [new.id, mid.id], "newest first");
+    assert_eq!((page[0].reason.as_deref(), &page[0].latest), (None, &None));
+    assert_eq!(page[1].reason, None, "a routine check is not a reason");
+    let (page, total) = db.action_needed(2, 2).await.expect("list");
+    assert_eq!(total, 3);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].item.id, old.id);
+    assert_eq!(
+        page[0].reason.as_deref(),
+        Some("automatic repair is off"),
+        "the newest give-up is the reason"
+    );
+    let latest = page[0].latest.as_ref().expect("checked");
+    assert_eq!(
+        (latest.created_at, latest.repair, latest.message.as_deref()),
+        (30, Repair::None, Some("12 of 40 articles are missing"))
+    );
+    let summary = db.health_summary().await.expect("summary");
+    assert!(summary.contains(&(HealthState::ActionNeeded, total)));
+}

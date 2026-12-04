@@ -18,6 +18,7 @@ macro_rules! latest_check {
         )
     };
 }
+pub(crate) use latest_check;
 
 /// `FROM … WHERE …` of [`Db::files`]; `bind_file_filter!` binds `$1`-`$13`.
 // `kind = 1` is `ItemKind::Directory`. The latest check is only looked up when `$11` or

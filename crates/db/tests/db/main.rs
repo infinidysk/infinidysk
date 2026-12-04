@@ -1,5 +1,5 @@
 use fold::{unicode_names, unicode_names_match};
-use health::first_checks;
+use health::{files_that_need_action, first_checks};
 use history::history_ids;
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
@@ -928,6 +928,7 @@ async fn exercise(db: &Db) {
     unlinked(db).await;
     unread_jobs(db).await;
     first_checks(db).await;
+    files_that_need_action(db).await;
     listing_changes_follow_committed_writes(db).await;
 }
 
