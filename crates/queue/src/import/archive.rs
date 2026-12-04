@@ -149,9 +149,7 @@ pub(super) async fn rar_set(
             } else {
                 (vol.part(e.data.clone(), e.split_after)?, None)
             };
-            let opened = members
-                .iter()
-                .rposition(|m| e.split_before && m.open && m.name == e.name);
+            let opened = e.split_before.then(|| continued(&members, e)).flatten();
             let member = if let Some(i) = opened {
                 &mut members[i]
             } else {
@@ -277,6 +275,22 @@ pub(super) async fn rar_set(
     }
     job.note_set(set, ArchiveSet::checked);
     Ok(out)
+}
+
+/// The open member that the continuation `e` belongs to.
+///
+/// Member names keep interleaved sets apart. Some posts rename the member after the
+/// first volume, which unpackers ignore: they follow the volume order and keep the
+/// first name. So a continuation that matches no name joins the only open member,
+/// unless the two headers disagree about the member's size.
+fn continued(members: &[Member], e: &rar::Entry) -> Option<usize> {
+    if let Some(i) = members.iter().rposition(|m| m.open && m.name == e.name) {
+        return Some(i);
+    }
+    let mut open = members.iter().enumerate().filter(|(_, m)| m.open);
+    let (i, m) = open.next()?;
+    let same_size = m.size.zip(e.size).is_none_or(|(a, b)| a == b);
+    (open.next().is_none() && same_size).then_some(i)
 }
 
 /// Checks that the member `m`, read from encrypted volumes, can be one slice per chunk.

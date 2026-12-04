@@ -3018,6 +3018,114 @@ fn rar4_set(name: &str, data: &[u8], split: usize, method: u8, encrypted: bool) 
         .collect()
 }
 
+/// [`rar4_set`], stored, where volume `i` names the member `names(i)` and gives its
+/// whole size as `total(i)`.
+fn rar4_set_named<'a>(
+    data: &[u8],
+    split: usize,
+    names: impl Fn(usize) -> &'a str,
+    total: impl Fn(usize) -> usize,
+) -> Vec<Vec<u8>> {
+    let chunks: Vec<&[u8]> = data.chunks(split).collect();
+    let n = chunks.len();
+    chunks
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            rar4_volume(
+                u16::try_from(i).unwrap(),
+                i + 1 == n,
+                &[Rar4Chunk {
+                    name: names(i),
+                    total: total(i),
+                    data: c,
+                    split_before: i > 0,
+                    split_after: i + 1 < n,
+                    method: 0x30,
+                    encrypted: false,
+                }],
+            )
+        })
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_rar_member_renamed_after_the_first_volume_is_one_file() {
+    use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(41, 3 * SPLIT + 12_345);
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i == 0 { "first.mkv" } else { "later.mkv" },
+        |_| video.len(),
+    );
+    assert_eq!(vols.len(), 4);
+    let files: Vec<_> = vols
+        .into_iter()
+        .enumerate()
+        .map(|(i, v)| (format!("k3j9x0q2.part{:02}.rar", i + 1), v))
+        .collect();
+    let (server, db, history) = import_posted(&files, 16 << 10).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 1, "{paths:?}");
+    let Some(FileMeta::Multipart(m)) = meta(&db, &paths[0]).await else {
+        panic!("member imported as multipart")
+    };
+    assert_eq!(m.parts.len(), 4);
+
+    let vfs = vfs_on(&server, &db);
+    let (size, mut reader) = open(&vfs, &paths[0]).await;
+    assert_eq!(size, video.len() as u64);
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video, "the whole video reads back");
+    // Across the volume where the name changes, and across a later one.
+    for at in [SPLIT - 32, 2 * SPLIT - 32] {
+        reader
+            .seek(std::io::SeekFrom::Start(at as u64))
+            .await
+            .unwrap();
+        let mut buf = vec![0; 64];
+        reader.read_exact(&mut buf).await.unwrap();
+        assert!(buf == video[at..at + 64], "read at {at}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renamed_rar_continuation_of_another_size_is_not_joined() {
+    const SPLIT: usize = 100_000;
+    let video = noisy_mkv(42, 2 * SPLIT);
+    // The second volume continues a different member: another name and another size.
+    let vols = rar4_set_named(
+        &video,
+        SPLIT,
+        |i| if i == 0 { "first.mkv" } else { "later.mkv" },
+        |i| if i == 0 { 2 * SPLIT } else { 3 * SPLIT },
+    );
+    let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
 /// Random bytes behind a Matroska signature, so a wrong offset changes what is read.
 fn noisy_mkv(seed: u64, len: usize) -> Vec<u8> {
     let mut data = infinidysk_testkit::Corpus::generate(seed, len.div_ceil(4096), 4096).data;
