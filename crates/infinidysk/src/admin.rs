@@ -93,6 +93,7 @@ pub struct Admin {
         provider_status::post_provider_check,
         provider_status::post_proxy_check,
         provider_status::get_provider_status,
+        provider_status::post_provider_retry,
         provider_test::post_speed_test,
         provider_test::post_tune_pipeline,
         provider_test::get_provider_tests,
@@ -240,6 +241,10 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/providers/status",
             get(provider_status::get_provider_status),
+        )
+        .route(
+            "/api/v1/providers/{id}/retry",
+            post(provider_status::post_provider_retry),
         )
         .route(
             "/api/v1/providers/{id}/speed-test",

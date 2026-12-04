@@ -1,12 +1,13 @@
 //! Provider connection checks: a one-off login with unsaved settings, a tunnel through an
-//! unsaved SOCKS5 proxy, and whether each configured provider can connect right now.
+//! unsaved SOCKS5 proxy, whether each configured provider can connect right now, and a
+//! retry that ends a provider's pause.
 
 use std::sync::Arc;
 use std::time::Duration;
 
 use axum::Json;
-use axum::extract::State;
-use infinidysk_nntp::Connection;
+use axum::extract::{Path, State};
+use infinidysk_nntp::{Connection, PauseKind, Paused};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -151,6 +152,9 @@ pub enum ConnectionState {
     Paused,
     /// No connection could be opened.
     Failing,
+    /// The provider refused the login: the username, password or account. New
+    /// connections wait, then one tries again.
+    LoginRejected,
 }
 
 #[derive(Serialize, ToSchema)]
@@ -158,10 +162,38 @@ pub struct ProviderStatus {
     /// The provider's settings id.
     id: String,
     state: ConnectionState,
-    /// Why connecting fails, when `failing`.
+    /// Why connecting fails, when `failing` or `login_rejected`.
     error: Option<String>,
     /// Pause left, when `paused`.
     open_for_ms: Option<u64>,
+    /// Time until the next login try, while new connections wait after a refusal.
+    retry_in_ms: Option<u64>,
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// A refused login outranks any other failure, then a failed connect, then the circuit.
+fn connection_state(
+    paused: Option<&Paused>,
+    connect_error: Option<&str>,
+    open: bool,
+    connected: bool,
+) -> (ConnectionState, Option<String>) {
+    match paused {
+        Some(paused) if paused.kind == PauseKind::Login => (
+            ConnectionState::LoginRejected,
+            Some(paused.reason.to_string()),
+        ),
+        Some(paused) => (ConnectionState::Failing, Some(paused.reason.to_string())),
+        None => match connect_error {
+            Some(error) => (ConnectionState::Failing, Some(error.to_owned())),
+            None if open => (ConnectionState::Paused, None),
+            None if connected => (ConnectionState::Connected, None),
+            None => (ConnectionState::Waiting, None),
+        },
+    }
 }
 
 /// Connection state of each enabled provider.
@@ -174,24 +206,94 @@ pub async fn get_provider_status(State(admin): State<Arc<Admin>>) -> Json<Vec<Pr
             .stats()
             .into_iter()
             .map(|p| {
-                let state = if p.connect_error.is_some() {
-                    ConnectionState::Failing
-                } else if p.open_for.is_some() {
-                    ConnectionState::Paused
-                } else if p.connected {
-                    ConnectionState::Connected
-                } else {
-                    ConnectionState::Waiting
-                };
+                let (state, error) = connection_state(
+                    p.paused.as_ref(),
+                    p.connect_error.as_deref(),
+                    p.open_for.is_some(),
+                    p.connected,
+                );
                 ProviderStatus {
                     id: p.key,
                     state,
-                    error: p.connect_error.map(|e| e.to_string()),
+                    error,
                     open_for_ms: p
                         .open_for
-                        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX)),
+                        .filter(|_| state == ConnectionState::Paused)
+                        .map(millis),
+                    retry_in_ms: p.paused.map(|paused| millis(paused.retry_in)),
                 }
             })
             .collect(),
     )
+}
+
+/// Tries a login to a provider in use now, as its next automatic try would, and ends its
+/// pause when that works. Shares a login already being tried. Changes no settings.
+#[utoipa::path(post, path = "/api/v1/providers/{id}/retry", tag = "settings",
+    params(("id" = Uuid, Path)),
+    responses((status = 200, body = ProviderCheck), (status = 404, body = ApiError)))]
+pub async fn post_provider_retry(
+    State(admin): State<Arc<Admin>>,
+    Path(id): Path<Uuid>,
+) -> Result<Json<ProviderCheck>, Fail> {
+    let result = admin
+        .client
+        .retry(&id.to_string())
+        .await
+        .ok_or(Fail::NotFound)?;
+    if result.is_ok() {
+        tracing::info!(provider = %id, "provider connects again after a retry");
+    }
+    Ok(Json(ProviderCheck {
+        error: result.err().map(|reason| reason.to_string()),
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_refused_login_outranks_every_other_state() {
+        let paused = |kind| Paused {
+            kind,
+            retry_in: Duration::from_secs(60),
+            reason: "refused".into(),
+        };
+        let login = paused(PauseKind::Login);
+        let limit = paused(PauseKind::Limit);
+        let cases = [
+            (
+                Some(&login),
+                Some("x"),
+                true,
+                true,
+                ConnectionState::LoginRejected,
+                Some("refused"),
+            ),
+            (
+                Some(&limit),
+                None,
+                true,
+                false,
+                ConnectionState::Failing,
+                Some("refused"),
+            ),
+            (
+                None,
+                Some("x"),
+                true,
+                true,
+                ConnectionState::Failing,
+                Some("x"),
+            ),
+            (None, None, true, true, ConnectionState::Paused, None),
+            (None, None, false, true, ConnectionState::Connected, None),
+            (None, None, false, false, ConnectionState::Waiting, None),
+        ];
+        for (paused, error, open, connected, state, shown) in cases {
+            let (got, text) = connection_state(paused, error, open, connected);
+            assert_eq!((got, text.as_deref()), (state, shown));
+        }
+    }
 }
