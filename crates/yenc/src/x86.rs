@@ -5,8 +5,8 @@
 use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_shuffle_epi8,
-    _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
+    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
     _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
@@ -18,6 +18,36 @@ use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffe
 
 pub(crate) static SSSE3: Kernel = Kernel {
     blocks: blocks_ssse3,
+    tail,
+    table: true,
+};
+
+/// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont and
+/// Goldmont Plus. Tremont takes [`SSSE3_POPCNT_AHEAD`]. It counts the kept bytes of each
+/// 16-byte group with `popcnt` and loads its shuffles before it stores
+/// (`compact_block_loads_first`).
+pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt,
+    tail,
+    table: true,
+};
+
+/// [`SSSE3_POPCNT`] with a dense loop that looks one block ahead, for the CPUs of
+/// [`look_ahead_cpu`].
+///
+/// On a Celeron J6412 (Tremont), `SSSE3_POPCNT` has two speed levels, and a new process
+/// gets one of them: about 2,400 MB/s on article data in 9 of 12 processes and about
+/// 3,030 MB/s in the others, where rapidyenc is at 2,370. This kernel has one level, about
+/// 2,700 MB/s. Against rapidyenc the article rows went from 103 to 127% to 114 to 122%,
+/// and "4 KiB articles, each one different" from 95% to 101%. With the Linux store bypass
+/// mitigation on, the 128 KiB article row went from 103% to 113%.
+///
+/// It is not the kernel of every CPU with `popcnt`. A Celeron J4125 (Goldmont Plus) has
+/// one level with `SSSE3_POPCNT`, and this kernel was about 4% slower there without the
+/// mitigation and about 3% faster with it. The same loop in the AVX encoding was 5 to 7%
+/// slower on a Xeon E3-1270 v2.
+pub(crate) static SSSE3_POPCNT_AHEAD: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_ahead,
     tail,
     table: true,
 };
@@ -51,6 +81,24 @@ pub(crate) static VBMI2: Kernel = Kernel {
 /// and AMD Bobcat. None of them has AVX.
 pub(crate) fn slow_shuffle() -> bool {
     slow_shuffle_model(__cpuid(1).eax)
+}
+
+/// Whether this CPU is one on which [`SSSE3_POPCNT_AHEAD`] was measured to be the better
+/// SSSE3 kernel: Intel Tremont.
+pub(crate) fn look_ahead_cpu() -> bool {
+    let vendor = __cpuid(0);
+    tremont([vendor.ebx, vendor.edx, vendor.ecx], __cpuid(1).eax)
+}
+
+/// [`look_ahead_cpu`] for the vendor string and for `eax` of CPUID leaf 1.
+fn tremont(vendor: [u32; 3], eax: u32) -> bool {
+    // "GenuineIntel", four characters to a register.
+    let intel = vendor == [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
+    let family = (eax >> 8) & 0xf;
+    let model = ((eax >> 4) & 0xf) | ((eax >> 12) & 0xf0);
+    // 150 is Elkhart Lake, which was measured (Celeron J6412). 134 is Snow Ridge and 156
+    // is Jasper Lake: the same core.
+    intel && family == 6 && matches!(model, 134 | 150 | 156)
 }
 
 /// [`slow_shuffle`] for the family and model in `eax` of CPUID leaf 1.
@@ -192,6 +240,70 @@ unsafe fn compact_block(
     dst
 }
 
+/// [`compact_block`] with `popcnt`: one count per group instead of the chain of
+/// [`byte_popcounts`], which is about 27 instructions per block. On a Celeron J6412
+/// (Tremont) the SSSE3 kernel decodes article data at 86 to 92% of rapidyenc with the
+/// chain, and at 100 to 127% with `popcnt`.
+///
+/// The AVX kernel uses it. Every CPU with AVX has `popcnt`. With the chain, the AVX kernel
+/// decoded article data at 97 to 99% of rapidyenc on an Ivy Bridge Xeon (E3-1270 v2), and
+/// the SSSE3 kernel with `popcnt` was 17% faster than it on that CPU. With `popcnt` the AVX
+/// kernel is 12 to 17% faster than with the chain on a Skylake Xeon and on a Zen 4 EPYC.
+///
+/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact_block_popcnt(
+    mut dst: *mut u8,
+    lut: Lut,
+    mask: u64,
+    decoded: [__m128i; 4],
+) -> *mut u8 {
+    for (lane, group) in decoded.into_iter().enumerate() {
+        let bits = (mask >> (16 * lane)) & 0xffff;
+        // SAFETY: as in `compact_block`.
+        unsafe {
+            let shuffle = _mm_loadu_si128(lut.add((bits & 0x7fff) as usize).cast());
+            _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(group, shuffle));
+            dst = dst.add(16 - bits.count_ones() as usize);
+        }
+    }
+    dst
+}
+
+/// [`compact_block_popcnt`] with every table load and every output position of the block
+/// before its first store, so that no load of the block follows a store of the block.
+///
+/// The SSSE3 kernel with `popcnt` uses it. On a Celeron J4125 (Goldmont Plus) that kernel
+/// ran the 128 KiB article row at 99 to 108% of rapidyenc with this order, and at 95 to 98%
+/// with the order of [`compact_block_popcnt`]. On a Celeron J6412 (Tremont), a Skylake
+/// Xeon, an Alder Lake P-core and Zen 3, 4 and 5 the two orders measure the same.
+///
+/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact_block_loads_first(
+    dst: *mut u8,
+    lut: Lut,
+    mask: u64,
+    decoded: [__m128i; 4],
+) -> *mut u8 {
+    let bits = [0, 1, 2, 3].map(|lane| ((mask >> (16 * lane)) & 0xffff) as usize);
+    // SAFETY: as in `compact_block`.
+    unsafe {
+        let shuffles = bits.map(|bits| _mm_loadu_si128(lut.add(bits & 0x7fff).cast()));
+        let packed = [0, 1, 2, 3].map(|lane| _mm_shuffle_epi8(decoded[lane], shuffles[lane]));
+        let second = dst.add(16 - bits[0].count_ones() as usize);
+        let third = second.add(16 - bits[1].count_ones() as usize);
+        let fourth = third.add(16 - bits[2].count_ones() as usize);
+        _mm_storeu_si128(dst.cast(), packed[0]);
+        _mm_storeu_si128(second.cast(), packed[1]);
+        _mm_storeu_si128(third.cast(), packed[2]);
+        _mm_storeu_si128(fourth.cast(), packed[3]);
+        fourth.add(16 - bits[3].count_ones() as usize)
+    }
+}
+
 /// Decodes one block from its bit masks: `remove` marks the bytes to delete, `equals` the
 /// `=` bytes, and `shifted` is `equals` moved up by one bit with the escape carry in bit 0.
 /// Slower than the loops in `blocks_*`, but right for every block, including one where an
@@ -236,7 +348,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident, $ahead:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -338,7 +450,7 @@ macro_rules! ssse3_kernel {
                     let out_d = _mm_sub_epi8(d, _mm_add_epi8(v42, _mm_and_si128(after_d, v64)));
                     carry_eq = eq_d;
                     esc = mask_eq >> 63 != 0;
-                    out = compact_block(out, lut, mask | dots, [out_a, out_b, out_c, out_d]);
+                    out = $compact(out, lut, mask | dots, [out_a, out_b, out_c, out_d]);
                     pos += BLOCK;
                 }
             }
@@ -477,6 +589,76 @@ macro_rules! ssse3_kernel {
                 let remove = u64::from(_mm_movemask_epi8(special).cast_unsigned());
                 (rare, remove, decoded)
             };
+            if $ahead {
+                // One block ahead, as `plain_run_dense`: each turn tests the next block
+                // before it stores the current one, so no load of the next block waits
+                // for a store. Only the bit mask of a block goes to the next turn. The
+                // block is loaded again when it is stored: sixteen registers do not hold
+                // the decoded bytes of two blocks and the six constants.
+                //
+                // Whether the block at `at` is not plain, and its bytes to remove.
+                //
+                // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+                let look = |at: *const u8| unsafe {
+                    let mut any = _mm_setzero_si128();
+                    let mut remove = 0;
+                    for lane in 0..4 {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let breaks = _mm_cmpeq_epi8(x, _mm_shuffle_epi8(breaks_table, x));
+                        let eq = _mm_cmpeq_epi8(x, veq);
+                        let special = _mm_or_si128(breaks, eq);
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        let next = _mm_loadu_si128(at.add(1).cast());
+                        let (dot, y) = (_mm_cmpeq_epi8(next, vdot), _mm_cmpeq_epi8(next, vy));
+                        let rare = _mm_or_si128(
+                            _mm_or_si128(_mm_and_si128(breaks, dot), _mm_and_si128(eq, y)),
+                            _mm_and_si128(special, after),
+                        );
+                        any = _mm_or_si128(any, rare);
+                        remove |=
+                            u64::from(_mm_movemask_epi8(special).cast_unsigned()) << (16 * lane);
+                    }
+                    (_mm_movemask_epi8(any) != 0, opaque(remove))
+                };
+                // The decoded bytes of the block at `at`.
+                //
+                // SAFETY: `at` is readable from one byte before it to 64 bytes after it.
+                let decode = |at: *const u8| unsafe {
+                    [0, 1, 2, 3].map(|lane| {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        _mm_sub_epi8(_mm_sub_epi8(x, v42), _mm_and_si128(after, v64))
+                    })
+                };
+                if pos > stop {
+                    return (pos, out, false);
+                }
+                // SAFETY: the caller guarantees the loads of every block up to the one at
+                // `stop`, and the stores as in the loop below.
+                unsafe {
+                    // The bytes to remove of the block at `pos`, which is plain.
+                    let (rare, mut remove) = look(src.add(pos));
+                    if rare {
+                        return (pos, out, true);
+                    }
+                    loop {
+                        let next = pos + BLOCK;
+                        if next > stop {
+                            let decoded = decode(src.add(pos));
+                            return (next, $compact(out, lut, remove, decoded), false);
+                        }
+                        let (rare, ahead) = look(src.add(next));
+                        out = $compact(out, lut, remove, decode(src.add(pos)));
+                        pos = next;
+                        if rare {
+                            return (pos, out, true);
+                        }
+                        remove = ahead;
+                    }
+                }
+            }
             while pos <= stop {
                 // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64`. The output
                 // is never longer than the input, so every store ends inside the first `pos + 64`
@@ -493,7 +675,7 @@ macro_rules! ssse3_kernel {
                         return (pos, out, true);
                     }
                     let remove = remove_a | remove_b << 16 | remove_c << 32 | remove_d << 48;
-                    out = compact_block(out, lut, remove, [out_a, out_b, out_c, out_d]);
+                    out = $compact(out, lut, remove, [out_a, out_b, out_c, out_d]);
                     pos += BLOCK;
                 }
             }
@@ -502,12 +684,37 @@ macro_rules! ssse3_kernel {
     };
 }
 
-ssse3_kernel!("ssse3", blocks_ssse3, blocks_ssse3_general, dense_ssse3);
+ssse3_kernel!(
+    "ssse3",
+    blocks_ssse3,
+    blocks_ssse3_general,
+    dense_ssse3,
+    compact_block,
+    false
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt,
+    blocks_ssse3_popcnt_general,
+    dense_ssse3_popcnt,
+    compact_block_loads_first,
+    false
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt_ahead,
+    blocks_ssse3_popcnt_ahead_general,
+    dense_ssse3_popcnt_ahead,
+    compact_block_loads_first,
+    true
+);
 ssse3_kernel!(
     "avx,ssse3,popcnt",
     blocks_avx,
     blocks_avx_general,
-    dense_avx
+    dense_avx,
+    compact_block_popcnt,
+    false
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
@@ -563,8 +770,9 @@ unsafe fn blocks_vbmi2(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (u
 /// The block loop of the AVX2 and VBMI2 kernels.
 ///
 /// The common block runs in `run`, a loop without calls, so that its state stays in
-/// registers. A block that needs more (the first bytes of a call, a control line, a `.`
-/// that may start the terminator, an escaped `=`, CR or LF) goes through `general_block`.
+/// registers. `run` is called once for many blocks, so it may be a function of its own. A
+/// block that needs more (the first bytes of a call, a control line, a `.` that may start
+/// the terminator, an escaped `=`, CR or LF) goes through `general_block`.
 /// `run(stop, cursor, sparse)` decodes plain blocks up to the one at `stop` and returns
 /// whether it stopped at one that is not plain; with `sparse` it runs the loop that tests
 /// for blocks without `=`, CR or LF. `run` reads the byte before `cur.pos` to find escaped
@@ -649,7 +857,7 @@ unsafe fn drive(
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and `lut` is the compaction table.
-#[inline]
+#[inline(never)] // A function of its own: see `plain_run_dense`.
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
     let (v42, v64) = (_mm256_set1_epi8(42), _mm256_set1_epi8(64));
@@ -753,6 +961,42 @@ static DENSE_CONSTS: DenseConsts = DenseConsts([
     [64; 32],
 ]);
 
+/// A jump to the next instruction, for the decoders of Intel's small cores.
+///
+/// Tremont and Gracemont decode with two clusters of three instructions each, and the
+/// second cluster starts only at the target of a taken jump. A long loop body without a
+/// jump can decode three instructions per cycle instead of six. Gracemont learns to split
+/// such a body by itself, but not in every process: on an Intel N150 the dense loop
+/// without jumps ran at 5100 MB/s in 13 of 24 processes and at 6200 MB/s in the others,
+/// against 5500 MB/s for rapidyenc. With the two jumps it ran at 6200 MB/s in 24 of 24.
+/// Intel's optimization manual recommends such jumps. They cost nothing that could be
+/// measured on Zen 1, Zen 4, Zen 5 and a Skylake Xeon.
+#[expect(clippy::inline_always, reason = "the jump must be in the loop itself")]
+#[inline(always)]
+fn cluster_switch() {
+    // SAFETY: the jump changes no register, no flag and no memory.
+    unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
+}
+
+/// `value`, with its origin hidden from the compiler.
+///
+/// A bit mask that goes from one turn of a loop to the next must pass through this.
+/// Otherwise the compiler carries the compare result as a vector of single bits and
+/// rebuilds the mask bit by bit: `plain_run_dense` then ran at 1250 MB/s instead of 7000 on
+/// a Skylake Xeon.
+#[expect(
+    clippy::inline_always,
+    reason = "it exists only to shape the caller's code"
+)]
+#[inline(always)]
+fn opaque(mut value: u64) -> u64 {
+    // SAFETY: the template holds no instruction.
+    unsafe {
+        core::arch::asm!("/* {0} */", inout(reg) value, options(pure, nomem, nostack, preserves_flags));
+    }
+    value
+}
+
 /// The dense loop of the AVX2 kernel, for article data, where almost every block has a
 /// `=`, CR or LF. It has no test for blocks without them and keeps no line state between
 /// blocks. It looks at the byte after each CR and LF for a `.`, and after each `=` for a
@@ -761,10 +1005,30 @@ static DENSE_CONSTS: DenseConsts = DenseConsts([
 /// is short of that transfer, and with a mask each for `=`, CR and LF, and `.`, the loop
 /// was 15% slower there. Returns whether it stopped at a block that is not plain.
 ///
+/// The loop runs one block ahead: each turn loads and tests the next block, and only then
+/// stores the current one. The address of a store depends on how many bytes the blocks
+/// before it kept. If the loads of a block followed the stores of the block before, the
+/// CPU would have to guess that they do not read what those stores write. Linux can forbid
+/// that guess (Speculative Store Bypass Disable; kernels before 5.16 do so for every
+/// process with a seccomp filter, which a Docker container has by default): every load
+/// then waits for the address of every earlier store, and the blocks no longer overlap.
+/// On a Skylake Xeon that took the loop without the look-ahead from 6800 to 5200 MB/s,
+/// the speed of rapidyenc there. With the look-ahead it ran at 7900 MB/s without the
+/// mitigation and at 7100 with it. With the mitigation, the look-ahead was 51% faster on
+/// an N100 (Gracemont), about 55% on Golden Cove and Raptor Cove, 74% on Skymont and 82%
+/// on Lion Cove. Without it: 10% faster on the N100, 6 to 7% on Zen 3 and Zen 4, 2 to 5%
+/// on the other Intel cores, level on Emerald Rapids, and 6% slower on a Zen 5, which
+/// runs the VBMI2 kernel unless a virtual machine hides AVX-512.
+///
+/// The loop is a function of its own, and so is `plain_run_sparse`. Inside one function
+/// the compiler shares the registers between the two loops, and a change in one loop
+/// changed the code of the other: the row without escapes ran 3 to 8% faster on the
+/// Skylake Xeon and 7% faster on Zen 3 with the loops apart.
+///
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and `lut` is the compaction table.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2,popcnt,bmi1")]
 unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut Cursor) -> bool {
     // The constants come from memory the compiler cannot see through. Otherwise it
@@ -799,31 +1063,52 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
         let remove = u64::from(_mm256_movemask_epi8(special).cast_unsigned());
         (rare, remove, out)
     };
-    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
-    // The output is never longer than the input, so every store ends inside the first
-    // `pos + 64` bytes of the output.
+    // What marks the block at `at` as not plain, its bytes to remove, and its decoded
+    // halves. One 32-byte half at a time, so that few values are live at once.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, remove_a, out_a) = half(at);
+        cluster_switch();
+        let (rare_b, remove_b, out_b) = half(at.add(32));
+        (
+            _mm256_or_si256(rare_a, rare_b),
+            opaque(remove_a | remove_b << 32),
+            out_a,
+            out_b,
+        )
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
     unsafe {
         let first = src.add(cur.pos);
         if dense_must_wait(cur, first) {
             return true;
         }
         let end = src.add(stop);
+        if first > end {
+            return false;
+        }
         let mut block = first;
         let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut remove, mut out_a, mut out_b) = look(block);
         let rare = loop {
-            if block > end {
-                break false;
-            }
-            // One 32-byte half at a time, so that few values are live at once.
-            let (rare_a, remove_a, out_a) = half(block);
-            let (rare_b, remove_b, out_b) = half(block.add(32));
-            let rare = _mm256_or_si256(rare_a, rare_b);
             if _mm256_testz_si256(rare, rare) == 0 {
                 break true;
             }
-            let remove = remove_a | remove_b << 32;
+            let next = block.add(BLOCK);
+            if next > end {
+                out = compact_avx2(out, lut, remove, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
+            cluster_switch();
             out = compact_avx2(out, lut, remove, out_a, out_b);
-            block = block.add(BLOCK);
+            block = next;
+            (rare, remove, out_a, out_b) = ahead;
         };
         if block != first {
             dense_leave(cur, src, block, out);
@@ -871,10 +1156,21 @@ unsafe fn dense_leave(cur: &mut Cursor, src: *const u8, block: *const u8, out: *
 /// stores the compressed register: the form that compresses into memory is microcoded on
 /// Zen 4. Returns whether it stopped at a block that is not plain.
 ///
+/// The loop runs one block ahead: each turn loads and tests the next block, and only then
+/// stores the current one. The address of a store depends on how many bytes the blocks
+/// before it kept, so the loads of a block no longer follow directly on stores whose
+/// address is still being computed. On article data that was 14% faster on Emerald
+/// Rapids, 8% on Zen 4 and 3% on Zen 5.
+///
+/// The loop is a function of its own, and so is `plain_run_sparse_vbmi2`. Inside one
+/// function the compiler shares the registers between the two loops, and a change in one
+/// loop changed the code of the other: with the loops apart, the row without escapes ran
+/// 3 to 5% faster on those three CPUs.
+///
 /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before `cur.pos`
 /// is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the input still to
 /// come, and the CPU supports the enabled features.
-#[inline]
+#[inline(never)]
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
     // As in `plain_run_dense`.
@@ -904,33 +1200,55 @@ unsafe fn plain_run_dense_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -
         let out = _mm256_mask_sub_epi8(out, after, out, v64);
         (rare, !special, out)
     };
-    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
-    // The output is never longer than the input, so every store ends inside the first
-    // `pos + 64` bytes of the output.
+    // Whether the block at `at` is not plain, the bytes to keep of its halves, and its
+    // decoded halves.
+    //
+    // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+    let look = |at: *const u8| unsafe {
+        let (rare_a, keep_a, out_a) = half(at);
+        let (rare_b, keep_b, out_b) = half(at.add(32));
+        (rare_a | rare_b, keep_a, keep_b, out_a, out_b)
+    };
+    // Stores a block and returns the new end of the output. The second store starts where
+    // the first one's kept bytes end, so it writes over what the first stored past them.
+    //
+    // SAFETY: `out` is writable for 64 bytes.
+    let store = |out: *mut u8, keep_a: u32, keep_b: u32, out_a: __m256i, out_b: __m256i| unsafe {
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
+        let out = out.add(keep_a.count_ones() as usize);
+        _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
+        out.add(keep_b.count_ones() as usize)
+    };
+    // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block up
+    // to the one at `stop`. The output is never longer than the input, so every store ends
+    // inside the first `pos + 64` bytes of the output.
     unsafe {
         let first = src.add(cur.pos);
         if dense_must_wait(cur, first) {
             return true;
         }
         let end = src.add(stop);
+        if first > end {
+            return false;
+        }
         let mut block = first;
         let mut out = cur.out;
+        // The block at `block`: looked at, not stored yet.
+        let (mut rare, mut keep_a, mut keep_b, mut out_a, mut out_b) = look(block);
         let rare = loop {
-            if block > end {
-                break false;
-            }
-            let (rare_a, keep_a, out_a) = half(block);
-            let (rare_b, keep_b, out_b) = half(block.add(32));
-            if rare_a | rare_b != 0 {
+            if rare != 0 {
                 break true;
             }
-            // The second store starts where the first one's kept bytes end, so it writes
-            // over what the first stored past them.
-            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_a, out_a));
-            out = out.add(keep_a.count_ones() as usize);
-            _mm256_storeu_si256(out.cast(), _mm256_maskz_compress_epi8(keep_b, out_b));
-            out = out.add(keep_b.count_ones() as usize);
-            block = block.add(BLOCK);
+            let next = block.add(BLOCK);
+            if next > end {
+                out = store(out, keep_a, keep_b, out_a, out_b);
+                block = next;
+                break false;
+            }
+            let ahead = look(next);
+            out = store(out, keep_a, keep_b, out_a, out_b);
+            block = next;
+            (rare, keep_a, keep_b, out_a, out_b) = ahead;
         };
         if block != first {
             dense_leave(cur, src, block, out);
@@ -981,7 +1299,7 @@ fn stuffed_line_starts_cold(
 ///
 /// SAFETY: `src` is readable from `cur.pos` to `stop + 65`, `cur.out` is writable for the
 /// input still to come, and the CPU supports the enabled features.
-#[inline]
+#[inline(never)] // A function of its own: see `plain_run_dense_vbmi2`.
 #[target_feature(enable = "avx2,popcnt,bmi1,avx512f,avx512bw,avx512vl,avx512vbmi2")]
 unsafe fn plain_run_sparse_vbmi2(src: *const u8, stop: usize, cur: &mut Cursor) -> bool {
     let table = _mm256_broadcastsi128_si256(special_table());
@@ -1225,7 +1543,7 @@ unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::slow_shuffle_model;
+    use super::{slow_shuffle_model, tremont};
 
     /// `eax` of CPUID leaf 1 for a display family and model.
     fn eax(family: u32, model: u32) -> u32 {
@@ -1235,6 +1553,22 @@ mod tests {
             (family, 0)
         };
         extended << 20 | (model >> 4) << 16 | base << 8 | (model & 0xf) << 4
+    }
+
+    #[test]
+    fn look_ahead_kernel_is_for_tremont_only() {
+        let intel = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
+        let amd = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
+        // Snow Ridge, Elkhart Lake (Celeron J6412), Jasper Lake.
+        for model in [134, 150, 156] {
+            assert!(tremont(intel, eax(6, model)), "model {model}");
+        }
+        // Nehalem, Westmere, Goldmont, Goldmont Plus (Celeron J4125), Gracemont (N100).
+        for model in [26, 44, 92, 122, 190] {
+            assert!(!tremont(intel, eax(6, model)), "model {model}");
+        }
+        // The same family and model numbers from another vendor are another CPU.
+        assert!(!tremont(amd, eax(6, 150)));
     }
 
     #[test]

@@ -49,11 +49,27 @@ pub(crate) struct Kernel {
 #[derive(Clone, Copy)]
 pub(crate) struct Supported(&'static Kernel);
 
-/// The kernels this CPU supports with their names, fastest first.
+/// The kernels this CPU supports with their names. The first is the one that the product
+/// uses; the others are in the order of their feature levels.
 pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     #[cfg(target_arch = "x86_64")]
     let found = {
         use std::arch::is_x86_feature_detected as has;
+        // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
+        let popcnt = has!("ssse3") && has!("popcnt") && !crate::x86::slow_shuffle();
+        let plain = ("ssse3-popcnt", popcnt, &crate::x86::SSSE3_POPCNT);
+        let ahead = (
+            "ssse3-popcnt-ahead",
+            popcnt,
+            &crate::x86::SSSE3_POPCNT_AHEAD,
+        );
+        // The look-ahead kernel is the faster one on Tremont only. The other CPUs list it
+        // after the kernel that they select, so that their tests still run it.
+        let [popcnt_first, popcnt_second] = if crate::x86::look_ahead_cpu() {
+            [ahead, plain]
+        } else {
+            [plain, ahead]
+        };
         let kernels = [
             (
                 "vbmi2",
@@ -76,7 +92,8 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
                 has!("avx") && has!("ssse3") && has!("popcnt"),
                 &crate::x86::AVX,
             ),
-            // Like rapidyenc, not on the CPUs whose byte shuffle is slow.
+            popcnt_first,
+            popcnt_second,
             (
                 "ssse3",
                 has!("ssse3") && !crate::x86::slow_shuffle(),

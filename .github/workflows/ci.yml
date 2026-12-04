@@ -31,7 +31,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
@@ -46,14 +45,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       # The test of the release signature in `update/stage` skips where minisign is missing.
       - if: matrix.os == 'ubuntu-latest'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
-      - { if: "matrix.os == 'macos-latest'", shell: bash, run: 'set -eo pipefail; { git rev-parse HEAD; rustc -Vv; sysctl -n machdep.cpu.brand_string; } | tee -a "$GITHUB_STEP_SUMMARY"; cargo run --release --locked -p infinidysk-yenc --example paired | tee -a "$GITHUB_STEP_SUMMARY"' }
 
   test-postgres:
     runs-on: ubuntu-latest
@@ -71,7 +68,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo test -p infinidysk-db -p infinidysk -p infinidysk-import --locked
@@ -104,6 +100,59 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: bash .github/scripts/test-sign-archives.sh
 
+  # The yEnc tests on emulated Intel CPUs (Intel SDE), because the hosted runners have no
+  # old or small cores. Each CPU must select the kernel named after it and pass every
+  # test with it; an instruction the CPU lacks stops the run. This checks correctness and
+  # kernel selection, not speed. SDE has no AMD models.
+  yenc-cpu-models:
+    runs-on: ubuntu-26.04
+    env:
+      SDE_URL: https://downloadmirror.intel.com/859732/sde-external-9.58.0-2025-06-16-lin.tar.xz
+      SDE_SHA256: f849acecad4c9b108259c643b2688fd65c35723cd23368abe5dd64b917cc18c0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: cargo test --release --locked -p infinidysk-yenc --lib --no-run
+      - name: Download Intel SDE
+        run: |
+          curl -fsSL --retry 3 -A 'Mozilla/5.0' -o sde.tar.xz "$SDE_URL"
+          echo "$SDE_SHA256  sde.tar.xz" | sha256sum -c -
+          mkdir sde && tar -xf sde.tar.xz -C sde --strip-components=1
+          # SDE attaches to the test process with ptrace.
+          echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
+      - name: Run the yEnc tests on each CPU model
+        run: |
+          # Cargo reports the test binary: its place under `target` depends on the Cargo version.
+          bin=$(cargo test --release --locked -p infinidysk-yenc --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            | head -1)
+          # The path inside the container, where this directory is `/work`.
+          bin=${bin#"$PWD/"}
+          test -x "$bin"
+          failed=0
+          # The runner's glibc needs x86-64-v3, so it does not start on the older models.
+          # The `ubuntu:26.04` image, the base of the product image, has the baseline glibc.
+          docker pull -q ubuntu:26.04
+          # Pentium 4 Prescott, Merom, Nehalem, Saltwell (Bonnell), Silvermont, Goldmont,
+          # Tremont, Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
+          # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
+          # Merom has SSSE3 without `popcnt`. Tremont takes the look-ahead SSSE3 kernel.
+          for pair in p4p:sse2 mrm:ssse3 nhm:ssse3-popcnt slt:sse2 slm:sse2 \
+            glm:ssse3-popcnt tnt:ssse3-popcnt-ahead \
+            snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
+            cpu=${pair%%:*}
+            echo "::group::$cpu (expects ${pair##*:})"
+            # `--init`: SDE fails to set up its signals when it is process 1.
+            docker run --rm --init --cap-add SYS_PTRACE -v "$PWD:/work" -w /work \
+              -e "YENC_EXPECT_KERNEL=${pair##*:}" ubuntu:26.04 \
+              sde/sde64 "-$cpu" -- "$bin" --nocapture || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
   release-build:
     strategy:
       fail-fast: false
@@ -115,7 +164,6 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          submodules: true
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 26
@@ -126,8 +174,9 @@ jobs:
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked
-      - run: cargo test --locked -p infinidysk-yenc --lib
-      - { shell: bash, run: 'set -eo pipefail; { git rev-parse HEAD; rustc -Vv; LC_ALL=C lscpu; } | tee -a "$GITHUB_STEP_SUMMARY"; cargo run --release --locked -p infinidysk-yenc --example paired | tee -a "$GITHUB_STEP_SUMMARY"' }
+      # The yEnc kernels of this runner's CPU (NEON on arm64, up to AVX-512 VBMI2 on x86_64).
+      # `--nocapture` prints the kernels that were tested.
+      - run: cargo test --locked -p infinidysk-yenc --lib -- --nocapture
       # The chart renders the same on every architecture, so check it once.
       - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
         if: matrix.runner == 'ubuntu-26.04'

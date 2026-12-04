@@ -12,7 +12,7 @@ Dependencies point downward only. Parsers do no I/O. No traits just for mocking.
 | Layer | Crate | Owns |
 |-------|-------|------|
 | L0 pure (no tokio) | `core` | ids, byte ranges, metadata types, versioned zstd blob format |
-| | `yenc` | rapidyenc FFI; the only `unsafe` crate |
+| | `yenc` | yEnc decode with SIMD kernels, yEnc encode, CRC-32; the only `unsafe` crate |
 | | `archive` | stored-member headers for RAR4/RAR5/7z, multipart |
 | | `par2` | PAR2 parse, verify, repair |
 | | `allocator` | glibc `malloc_trim` for the idle memory trim; one `unsafe` FFI call, no dependencies |

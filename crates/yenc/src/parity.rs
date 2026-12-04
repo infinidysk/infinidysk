@@ -1,11 +1,12 @@
-//! Compares the Rust codec with rapidyenc (issue 1966).
+//! Keeps the codec equal to rapidyenc, which it replaced (issue 1966).
 //!
-//! Every decode call of every kernel is checked against rapidyenc and folded into a digest.
-//! The digests in `GOLDEN` were recorded while rapidyenc was linked, so they keep its
-//! results as the reference after it is removed.
+//! Two independent checks. Every decode call of every kernel is compared with the scalar
+//! decoder on the same input. And the calls of the fixed sections are folded into digests:
+//! the constants were recorded while rapidyenc was linked and every call was compared with
+//! it, so they keep its results as the reference.
 
 use crate::block::{self, Supported};
-use crate::{DecodeEnd, DecoderState, rust};
+use crate::{DecodeEnd, DecoderState};
 
 /// `SplitMix64`: deterministic test data without a dependency.
 struct Rng(u64);
@@ -244,30 +245,30 @@ struct Run {
     inputs: usize,
 }
 
-/// The first field in which one call differs from rapidyenc's: consumed bytes, end
+/// The first field in which one call differs from the scalar decoder's: consumed bytes, end
 /// marker, output, carried state.
 fn first_difference(
     (used, end, out, state): (usize, DecodeEnd, &[u8], DecoderState),
     (ref_used, ref_end, ref_out, ref_state): (usize, DecodeEnd, &[u8], DecoderState),
 ) -> Option<String> {
     if used != ref_used {
-        return Some(format!("consumed {used} bytes, rapidyenc {ref_used}"));
+        return Some(format!("consumed {used} bytes, scalar {ref_used}"));
     }
     if end != ref_end {
-        return Some(format!("end {end:?}, rapidyenc {ref_end:?}"));
+        return Some(format!("end {end:?}, scalar {ref_end:?}"));
     }
     if out != ref_out {
         let at = out.iter().zip(ref_out).position(|(a, b)| a != b);
         let at = at.unwrap_or_else(|| out.len().min(ref_out.len()));
         return Some(format!(
-            "output differs at byte {at} ({:?}, rapidyenc {:?}); {} bytes, rapidyenc {}",
+            "output differs at byte {at} ({:?}, scalar {:?}); {} bytes, scalar {}",
             out.get(at),
             ref_out.get(at),
             out.len(),
             ref_out.len(),
         ));
     }
-    (state != ref_state).then(|| format!("state {state:?}, rapidyenc {ref_state:?}"))
+    (state != ref_state).then(|| format!("state {state:?}, scalar {ref_state:?}"))
 }
 
 impl Run {
@@ -281,7 +282,7 @@ impl Run {
     }
 
     /// Decodes `wire` in calls of the (input length, spare capacity) pairs `schedule`
-    /// returns, and compares every call with rapidyenc.
+    /// returns, and compares every call with the scalar decoder.
     fn stream(&mut self, wire: &[u8], schedule: &mut dyn FnMut() -> (usize, usize)) {
         /// Bytes already in the output buffer, which the decoder must not touch.
         const PREFIX: [u8; 3] = [0xa5; 3];
@@ -309,7 +310,9 @@ impl Run {
 
             let (used, end) = block::decode_incremental(self.kernel, input, &mut out, &mut state);
             assert_eq!(out.capacity(), capacity, "{name} grew the output buffer");
-            let expected = crate::decode_incremental(input, &mut reference, &mut reference_state);
+            // `None` is the scalar decoder. The public function would be the kernel itself.
+            let expected =
+                block::decode_incremental(None, input, &mut reference, &mut reference_state);
             let difference = first_difference(
                 (used, end, &out, state),
                 (expected.0, expected.1, &reference, reference_state),
@@ -526,6 +529,20 @@ const CRC_GOLDEN: u32 = 0x9afb_632c;
 
 #[test]
 fn every_kernel_matches_rapidyenc() {
+    let names: Vec<_> = block::available()
+        .into_iter()
+        .map(|kernel| kernel.0)
+        .collect();
+    // Shown with `--nocapture`, so a CI log says which kernels its CPU tested.
+    println!("yEnc kernels on this CPU, best first: {names:?}");
+    // The CPU model job sets this to the kernel that the emulated CPU must select.
+    if let Ok(expected) = std::env::var("YENC_EXPECT_KERNEL") {
+        assert_eq!(
+            names.first().copied(),
+            Some(expected.as_str()),
+            "selected kernel"
+        );
+    }
     let kernels = block::available().into_iter();
     let kernels = kernels.map(|(name, kernel)| (name, Some(kernel)));
     for (name, kernel) in kernels.chain([("scalar", None)]) {
@@ -550,18 +567,14 @@ fn encode_matches_rapidyenc() {
                     }
                 })
                 .collect();
-            let encoded = rust::encode(&data, width);
-            assert!(
-                encoded == crate::encode(&data, width),
-                "{len} bytes at width {width}"
-            );
-            fold(&mut digest, &encoded);
+            fold(&mut digest, &crate::encode(&data, width));
         }
     }
     assert_eq!(digest, ENCODE_GOLDEN);
 }
 
-/// An empty call changes nothing, whatever state it carries in.
+/// An empty call changes nothing, whatever state it carries in: it consumes nothing, finds
+/// no end, and leaves the output and the state as they were.
 #[test]
 fn empty_input_matches_rapidyenc() {
     const STATES: &[&[u8]] = &[
@@ -572,21 +585,16 @@ fn empty_input_matches_rapidyenc() {
     for (name, kernel) in kernels.chain([("scalar", None)]) {
         for prefix in STATES {
             for spare in [0, 1, 64] {
-                let (mut state, mut reference_state) =
-                    (DecoderState::default(), DecoderState::default());
+                let mut state = DecoderState::default();
                 let mut out = Vec::with_capacity(prefix.len() + spare);
-                let mut reference = Vec::with_capacity(prefix.len() + spare);
                 block::decode_incremental(kernel, prefix, &mut out, &mut state);
-                crate::decode_incremental(prefix, &mut reference, &mut reference_state);
+                let (before, before_state) = (out.clone(), state);
                 let got = block::decode_incremental(kernel, &[], &mut out, &mut state);
-                let expected = crate::decode_incremental(&[], &mut reference, &mut reference_state);
-                let difference = first_difference(
-                    (got.0, got.1, &out, state),
-                    (expected.0, expected.1, &reference, reference_state),
-                );
-                assert!(
-                    difference.is_none(),
-                    "{name} after {prefix:?}: {difference:?}"
+                assert_eq!(got, (0, DecodeEnd::None), "{name} after {prefix:?}");
+                assert_eq!(out, before, "{name} after {prefix:?}: output changed");
+                assert_eq!(
+                    state, before_state,
+                    "{name} after {prefix:?}: state changed"
                 );
             }
         }
@@ -610,9 +618,9 @@ fn plain_decode_ignores_chunk_address() {
             backing[base + offset..base + offset + chunk.len()].copy_from_slice(&chunk);
             let src = &backing[base + offset..base + offset + chunk.len()];
             let mut state = DecoderState::default();
-            rust::decode(true, b"x=", &mut [0; 2], &mut state);
+            crate::decode(true, b"x=", &mut [0; 2], &mut state);
             let mut out = vec![0; chunk.len()];
-            let written = rust::decode(true, src, &mut out, &mut state);
+            let written = crate::decode(true, src, &mut out, &mut state);
             assert_eq!(written, decoded, "{} bytes at offset {offset}", chunk.len());
             let result = (out, state);
             assert!(
@@ -637,17 +645,9 @@ fn plain_decode_matches_rapidyenc() {
             };
             let (first, second) = wire.split_at(rng.below(wire.len() + 1));
             let mut state = DecoderState::default();
-            let mut reference_state = DecoderState::default();
             for chunk in [first, second] {
-                let (mut out, mut reference) = (vec![0; chunk.len()], vec![0; chunk.len()]);
-                let written = rust::decode(raw, chunk, &mut out, &mut state);
-                let expected = crate::decode(raw, chunk, &mut reference, &mut reference_state);
-                assert!(
-                    written == expected
-                        && out[..written] == reference[..written]
-                        && state == reference_state,
-                    "raw {raw}: {chunk:?} of {wire:?}"
-                );
+                let mut out = vec![0; chunk.len()];
+                let written = crate::decode(raw, chunk, &mut out, &mut state);
                 fold(&mut digest, &out[..written]);
                 fold(&mut digest, &state.0.to_le_bytes());
             }
@@ -660,12 +660,10 @@ fn plain_decode_matches_rapidyenc() {
 fn crc32_matches_rapidyenc() {
     let mut rng = Rng(0x1966);
     let data = rng.bytes(200_000);
-    let (mut crc, mut reference, mut pos) = (0, 0, 0);
+    let (mut crc, mut pos) = (0, 0);
     while pos < data.len() {
         let chunk = &data[pos..(pos + rng.below(9000)).min(data.len())];
-        crc = rust::crc32(crc, chunk);
-        reference = crate::crc32(reference, chunk);
-        assert_eq!(crc, reference, "after {pos} bytes");
+        crc = crate::crc32(crc, chunk);
         pos += chunk.len();
     }
     assert_eq!(crc, CRC_GOLDEN);

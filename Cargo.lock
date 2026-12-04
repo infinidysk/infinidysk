@@ -1773,7 +1773,6 @@ dependencies = [
 name = "infinidysk-yenc"
 version = "0.0.0"
 dependencies = [
- "cmake",
  "crc32fast",
  "proptest",
 ]
