@@ -21,7 +21,7 @@ fn fixture(name: &str) -> Vec<u8> {
 fn held_bodies_serve_only_the_bytes_they_keep() {
     let data: Bytes = (0..100_000u32).map(|i| (i % 251) as u8).collect();
     let tail = 100_000 - TAIL;
-    let held = Held::cut(Bytes::copy_from_slice(&data), HEAD, tail);
+    let held = Held::cut(0, Bytes::copy_from_slice(&data), HEAD, tail);
     assert_eq!(held.len, 100_000);
     assert_eq!(held.head.len() + held.tail.len(), HEAD + TAIL);
     assert!(held.data().is_none());
@@ -35,11 +35,11 @@ fn held_bodies_serve_only_the_bytes_they_keep() {
     let edge = HEAD as u64;
     assert_eq!(held.get(edge - 1..edge + 1), None);
     assert_eq!(held.get(tail - 1..tail + 1), None);
-    let head_only = Held::cut(Bytes::copy_from_slice(&data), HEAD, 100_000);
+    let head_only = Held::cut(0, Bytes::copy_from_slice(&data), HEAD, 100_000);
     assert_eq!(head_only.get(99_999..100_000), None);
     assert!(head_only.data().is_none());
     // Nothing between the ends: the body stays whole.
-    let short = Held::cut(Bytes::copy_from_slice(&data), HEAD, HEAD);
+    let short = Held::cut(0, Bytes::copy_from_slice(&data), HEAD, HEAD);
     assert_eq!(short.data(), Some(&data));
 }
 
@@ -49,7 +49,7 @@ fn a_body_the_cache_also_holds_is_cut_only_once_the_cache_lets_go() {
     // A whole body as the network decodes it, and the cache's handle to it.
     let body = Bytes::from(data.to_vec());
     let cached = body.clone();
-    let mut held = Held::cut(body, HEAD, 100_000 - TAIL);
+    let mut held = Held::cut(0, body, HEAD, 100_000 - TAIL);
     held.settle();
     assert_eq!(held.data(), Some(&data), "kept whole, no copy of its ends");
     assert_eq!(held.head.as_ptr(), cached.as_ptr());
@@ -412,7 +412,7 @@ async fn articles_the_segment_cache_holds_are_not_copied_until_it_lets_go() {
     assert_eq!(server.body_commands(), 6);
     // A read of one article cuts that one only.
     assert_eq!(
-        job.held(later, 0..8).unwrap().0,
+        job.held(later, 0, 0..8).unwrap().0,
         vols[1].1[..8],
         "served from the kept start"
     );
@@ -435,7 +435,7 @@ async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
         false,
     );
     let body = || Bytes::from(vec![7; 100_000]);
-    let cut = |data: Bytes| Held::cut(data, HEAD, 100_000 - TAIL);
+    let cut = |data: Bytes| Held::cut(0, data, HEAD, 100_000 - TAIL);
     // The cache holds every body while the job takes it.
     let mut cache = Vec::new();
     for i in 1..SWEEP_EVERY {
@@ -445,9 +445,9 @@ async fn bodies_the_cache_lets_go_of_are_cut_as_the_job_grows() {
     }
     cache.clear();
     // Nothing reads them again; one that replaces a body does not count as growth.
-    job.hold("1@loopback".into(), Held::whole(body()));
+    job.hold("1@loopback".into(), Held::whole(0, body()));
     assert_eq!(held_bytes(&job), (SWEEP_EVERY - 1) * 100_000);
-    job.hold("more@loopback".into(), Held::whole(body()));
+    job.hold("more@loopback".into(), Held::whole(0, body()));
     assert_eq!(
         held_bytes(&job),
         2 * 100_000 + (SWEEP_EVERY - 2) * (HEAD + TAIL)
@@ -468,7 +468,7 @@ async fn growth_sweeps_visit_a_linear_number_of_entries() {
     let mut next = SWEEP_EVERY;
     let mut visits = 0;
     for len in 1..=100_000 {
-        job.hold(len.to_string(), Held::whole(Bytes::new()));
+        job.hold(len.to_string(), Held::whole(0, Bytes::new()));
         let scheduled = job.bodies().next_sweep;
         if scheduled != next {
             assert_eq!(len, next);
@@ -585,10 +585,10 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
     });
     job.bodies()
         .entries
-        .insert(String::new(), Held::whole(Bytes::from_static(b"bad")));
+        .insert(String::new(), Held::whole(0, Bytes::from_static(b"bad")));
     job.bodies().entries.insert(
         "named@loopback".into(),
-        Held::whole(Bytes::from_static(b"old")),
+        Held::whole(0, Bytes::from_static(b"old")),
     );
     let output = |file: u8| Output {
         path: vec![format!("source-{file}.bin")],

@@ -64,9 +64,9 @@ pub(super) async fn layout(
     let last_held = |b: Body| match first.resume {
         Some(resume) if archive => {
             let tail = tail_from(resume, b.offset, b.data.len());
-            Held::cut(b.data, HEAD, tail)
+            Held::cut(b.offset, b.data, HEAD, tail)
         }
-        _ => Held::whole(b.data),
+        _ => Held::whole(b.offset, b.data),
     };
     let mut cached = Vec::new();
     let mut trusted = false;

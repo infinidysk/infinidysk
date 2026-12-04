@@ -219,6 +219,9 @@ struct Input {
 /// What a job keeps of an article body: all of it, or its first bytes and its last ones,
 /// where archive headers and the edges of members lie.
 struct Held {
+    /// Where yEnc places the body in its posted file. An id listed twice can name another
+    /// part on another provider, so a body serves only this place.
+    offset: u64,
     /// Decoded length of the whole body.
     len: u64,
     /// The whole body until it is cut, then its first bytes.
@@ -231,14 +234,16 @@ struct Held {
 }
 
 impl Held {
-    fn whole(data: Bytes) -> Self {
-        Self::cut(data, 0, 0)
+    /// `data`, posted at `offset`.
+    fn whole(offset: u64, data: Bytes) -> Self {
+        Self::cut(offset, data, 0, 0)
     }
 
-    /// `data`, of which later steps read only the first `head` bytes and those from
-    /// `tail` on.
-    fn cut(data: Bytes, head: usize, tail: usize) -> Self {
+    /// `data`, posted at `offset`, of which later steps read only the first `head` bytes
+    /// and those from `tail` on.
+    fn cut(offset: u64, data: Bytes, head: usize, tail: usize) -> Self {
         let mut held = Self {
+            offset,
             len: data.len() as u64,
             cut: head..tail.min(data.len()),
             head: data,
@@ -311,9 +316,9 @@ impl First {
         let held = match &scan {
             Some(s) if s.later && segments > 1 => {
                 let head = usize::try_from(s.read).map_or(len, |read| read.max(HEAD));
-                Held::cut(body.data, head, len)
+                Held::cut(body.offset, body.data, head, len)
             }
-            _ => Held::whole(body.data),
+            _ => Held::whole(body.offset, body.data),
         };
         job.hold(id, held);
         Self {
@@ -523,9 +528,9 @@ impl Job {
             })
     }
 
-    /// Bytes `range` of article `id` and its decoded length, when the job keeps them and
-    /// no repair may replace the article.
-    fn held(&self, id: &str, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
+    /// Bytes `range` of article `id` posted at `offset` and its decoded length, when the
+    /// job keeps them and no repair may replace the article.
+    fn held(&self, id: &str, offset: u64, range: Range<u64>) -> Option<(Vec<u8>, u64)> {
         if self
             .client
             .may_repair(infinidysk_nntp::RepairKey::Article(id))
@@ -533,6 +538,9 @@ impl Job {
             return None;
         }
         self.bodies().entries.get_mut(id).and_then(|held| {
+            if held.offset != offset {
+                return None;
+            }
             // Read first: a body still whole serves any range.
             let read = held.get(range).map(<[u8]>::to_vec);
             held.settle();
@@ -584,7 +592,13 @@ impl Articles for Job {
 
     fn body<'a>(&'a self, id: &'a str, expect: Option<Expect>) -> ArticleFuture<'a, Bytes> {
         Box::pin(async move {
-            let cached = self.bodies().entries.get(id).and_then(Held::data).cloned();
+            let cached = self
+                .bodies()
+                .entries
+                .get(id)
+                .filter(|held| expect.is_none_or(|e| e.admits(held.offset, held.len)))
+                .and_then(Held::data)
+                .cloned();
             if let Some(data) = &cached
                 && !self
                     .client

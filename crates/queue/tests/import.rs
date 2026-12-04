@@ -1654,6 +1654,38 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_file_with_an_article_listed_twice_reads_each_part_from_the_provider_holding_it() {
+    let clip = post("c", "Clip.mkv", &mkv(200_000, 1), 1000);
+    let release = nzb(&[("Clip.mkv", &clip, 200_000, 1000)]);
+    let inner = post("n", "release.nzb", &release, 1000);
+    assert!(inner.len() > 5, "{}", inner.len());
+    // The NZB lists the fifth article twice and not the third. The second provider
+    // holds the third part under the fifth article's id. Reading the NZB file must take
+    // each part from the provider that holds it, not one body for both places.
+    let order: Vec<usize> = [0, 1, 4].into_iter().chain(3..inner.len()).collect();
+    let listed = listing(&inner, &order);
+    let outer = nzb(&[("release.nzb", &listed, release.len(), 1000)]);
+    let mut backup = inner.clone();
+    backup[4].wire.clone_from(&inner[2].wire);
+    let first = LoopbackServer::start([clip.clone(), inner].concat())
+        .await
+        .unwrap();
+    let second = LoopbackServer::start([clip, backup].concat())
+        .await
+        .unwrap();
+    let queue = queue_on(&[&first, &second]).await;
+    let db = queue.db().clone();
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_nzb_file_with_a_repost_in_place_of_a_lacking_part_fails_when_read() {
     let clip = post("c", "Clip.mkv", &mkv(200_000, 1), 1000);
     let release = nzb(&[("Clip.mkv", &clip, 200_000, 1000)]);
