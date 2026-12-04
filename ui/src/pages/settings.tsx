@@ -157,7 +157,7 @@ const categories = [
     group: "System",
     slug: "network",
     title: "Network",
-    description: "How Arrs and browsers reach infinidysk, and how it identifies clients behind a reverse proxy",
+    description: "How Arrs and browsers reach infinidysk, how it identifies clients behind a reverse proxy, and whether it looks for new versions",
   },
   {
     group: "System",
@@ -1568,6 +1568,21 @@ export function Settings() {
                       empty="None. Clients are shown by the address that connected."
                     />
                   </Field>
+                </SettingsPanel>
+                <SettingsPanel title="Updates">
+                  <Toggle
+                    id="update-check"
+                    label={label("Check for new versions", "update.check")}
+                    hint={
+                      <>
+                        Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no
+                        request is made and System offers no update.
+                      </>
+                    }
+                    disabled={locked("update.check")}
+                    checked={draft.update.check}
+                    onChange={(check) => patch("update", { check })}
+                  />
                 </SettingsPanel>
               </Section>
             )}

@@ -555,6 +555,32 @@ async fn the_api_refuses_an_update_it_cannot_do() {
 }
 
 #[tokio::test]
+async fn with_the_check_off_nothing_is_offered() {
+    let mut site = Site::new(true).await;
+    site.start(&[]).await;
+    assert_eq!(
+        site.get("/api/v1/update").await["offered"]["version"],
+        tag()
+    );
+    let revision = site.get("/api/v1/settings").await["revision"].clone();
+    let change = json!({ "revision": revision, "changes": { "update": { "check": false } } });
+    let (code, body) = site
+        .request("PATCH", "/api/v1/settings", &change)
+        .await
+        .unwrap();
+    assert_eq!(code, 200, "{body}");
+    // The save applies at once: the offer is gone, and with it the update.
+    let view = site.get("/api/v1/update").await;
+    assert_eq!(view["offered"], Value::Null, "{view}");
+    assert_eq!(view["method"], "in_app");
+    assert_eq!(site.get("/api/v1/status").await["update"], Value::Null);
+    let (code, body) = site
+        .post("/api/v1/update", json!({ "version": tag() }))
+        .await;
+    assert_eq!(code, 409, "{body}");
+}
+
+#[tokio::test]
 async fn a_release_that_cannot_be_downloaded_is_reported_and_changes_nothing() {
     let mut site = Site::new(false).await;
     site.start(&[]).await;

@@ -4754,6 +4754,12 @@ export interface components {
             sab: components["schemas"]["Sab"];
             /**
              * @default {
+             *       "check": true
+             *     }
+             */
+            update: components["schemas"]["UpdateSettings"];
+            /**
+             * @default {
              *       "download_key": "",
              *       "password": "",
              *       "user": "admin"
@@ -5059,6 +5065,14 @@ export interface components {
         UpdateRequest: {
             /** @description The release tag, as `offered.version` gives it. */
             version: string;
+        };
+        UpdateSettings: {
+            /**
+             * @description Look for a newer release every hour. Off: no request is made and no update is
+             *     offered.
+             * @default true
+             */
+            check: boolean;
         };
         /** @enum {string} */
         UpdateStep: "downloading" | "verifying" | "checking" | "ready" | "restarting";
