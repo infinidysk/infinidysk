@@ -3110,13 +3110,47 @@ async fn a_renamed_rar_continuation_of_another_size_is_not_joined() {
     const SPLIT: usize = 100_000;
     let video = noisy_mkv(42, 2 * SPLIT);
     // The second volume continues a different member: another name and another size.
+    // Its size is the size of the bytes present, so only the size comparison of the
+    // two headers keeps the volumes apart.
     let vols = rar4_set_named(
         &video,
         SPLIT,
         |i| if i == 0 { "first.mkv" } else { "later.mkv" },
-        |i| if i == 0 { 2 * SPLIT } else { 3 * SPLIT },
+        |i| if i == 0 { 3 * SPLIT } else { 2 * SPLIT },
     );
     let history = import_rar(&vols).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    assert!(
+        history
+            .fail_message
+            .unwrap()
+            .contains("RAR volumes are missing")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn rar_volumes_known_only_by_signature_join_by_member_name_alone() {
+    const SPLIT: usize = 100_000;
+    // Two archives of the same size and volume count, each with a renamed member. Only
+    // the first volume of one and the second volume of the other are posted, under
+    // names that say nothing about a set.
+    let a = rar4_set_named(
+        &noisy_mkv(43, 2 * SPLIT),
+        SPLIT,
+        |i| if i == 0 { "a-first.mkv" } else { "a-later.mkv" },
+        |_| 2 * SPLIT,
+    );
+    let b = rar4_set_named(
+        &noisy_mkv(44, 2 * SPLIT),
+        SPLIT,
+        |i| if i == 0 { "b-first.mkv" } else { "b-later.mkv" },
+        |_| 2 * SPLIT,
+    );
+    let files = [
+        ("q0x7k2m9p4w".to_owned(), a[0].clone()),
+        ("q1x7k2m9p4w".to_owned(), b[1].clone()),
+    ];
+    let history = import_files(&files).await;
     assert_eq!(history.status, JobStatus::Failed);
     assert!(
         history

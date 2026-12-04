@@ -114,10 +114,14 @@ struct Member {
     chunks: Vec<(usize, Range<u64>)>,
 }
 
+/// Reads `vols` as one group of RAR volumes. `named` says their file names put them in
+/// one set; without it the group is every volume known only by its signature, which
+/// may hold unrelated archives.
 pub(super) async fn rar_set(
     job: &Arc<Job>,
     vols: Vec<Volume>,
     set: Option<usize>,
+    named: bool,
 ) -> Result<Vec<Output>, Error> {
     let scans = join_all(vols.into_iter().map(|vol| {
         let job = Arc::clone(job);
@@ -149,7 +153,10 @@ pub(super) async fn rar_set(
             } else {
                 (vol.part(e.data.clone(), e.split_after)?, None)
             };
-            let opened = e.split_before.then(|| continued(&members, e)).flatten();
+            let opened = e
+                .split_before
+                .then(|| continued(&members, e, named))
+                .flatten();
             let member = if let Some(i) = opened {
                 &mut members[i]
             } else {
@@ -281,11 +288,15 @@ pub(super) async fn rar_set(
 ///
 /// Member names keep interleaved sets apart. Some posts rename the member after the
 /// first volume, which unpackers ignore: they follow the volume order and keep the
-/// first name. So a continuation that matches no name joins the only open member,
-/// unless the two headers disagree about the member's size.
-fn continued(members: &[Member], e: &rar::Entry) -> Option<usize> {
+/// first name. So in a `named` set a continuation that matches no name joins the only
+/// open member, unless the two headers disagree about the member's size. Volumes
+/// grouped by signature alone may be unrelated archives, so there only a name joins.
+fn continued(members: &[Member], e: &rar::Entry, named: bool) -> Option<usize> {
     if let Some(i) = members.iter().rposition(|m| m.open && m.name == e.name) {
         return Some(i);
+    }
+    if !named {
+        return None;
     }
     let mut open = members.iter().enumerate().filter(|(_, m)| m.open);
     let (i, m) = open.next()?;
@@ -562,7 +573,7 @@ pub(super) fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outp
                 out.push(o);
             }
         }
-        for ((kind, dir, _), mut members) in sets {
+        for ((kind, dir, name), mut members) in sets {
             members.sort_unstable_by_key(|(n, _)| *n);
             let numbers: Vec<u32> = members.iter().map(|(n, _)| *n).collect();
             let vols = members.into_iter().map(|(_, v)| v).collect();
@@ -573,7 +584,7 @@ pub(super) fn expand(job: &Arc<Job>, outputs: Vec<Output>, level: usize) -> Outp
             };
             let set = job.open_set(archive, level, &dir)?;
             let mut found = match kind {
-                0 => rar_set(job, vols, set).await?,
+                0 => rar_set(job, vols, set, !name.is_empty()).await?,
                 _ => sevenzip_set(job, vols, &numbers, set).await?,
             };
             for o in &mut found {
