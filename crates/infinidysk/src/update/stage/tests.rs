@@ -634,6 +634,49 @@ async fn the_archive_the_release_workflow_packs_is_a_release() {
     fixture.stage().await.unwrap();
 }
 
+/// The release workflow signs with this script, so this is the signature users get.
+#[tokio::test]
+async fn the_signature_the_release_workflow_makes_is_accepted() {
+    let mut fixture = Fixture::new().await;
+    let work = fixture.install.join("signing");
+    fs::create_dir(&work).unwrap();
+    let (public, secret) = (work.join("test.pub"), work.join("test.key"));
+    // `-W` makes a key with no password. minisign has it from 0.11 on.
+    let made = std::process::Command::new("minisign")
+        .args(["-G", "-W", "-p"])
+        .arg(&public)
+        .arg("-s")
+        .arg(&secret)
+        .output();
+    if !made.is_ok_and(|out| out.status.success()) {
+        eprintln!("skipped: the signing script needs minisign 0.11 or later");
+        return;
+    }
+    let archive = release_archive();
+    fs::write(work.join(asset()), &archive).unwrap();
+    let script = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../.github/scripts/sign-archives.sh"
+    );
+    let signed = std::process::Command::new("bash")
+        .arg(script)
+        .arg(TAG)
+        .arg(&work)
+        .env("MINISIGN_SECRET_KEY", fs::read_to_string(&secret).unwrap())
+        .env_remove("MINISIGN_PASSWORD")
+        .status()
+        .unwrap();
+    assert!(signed.success());
+    let signature = fs::read_to_string(work.join(format!("{}.minisig", asset()))).unwrap();
+    let key = PublicKey::decode(&fs::read_to_string(&public).unwrap()).unwrap();
+    fs::remove_dir_all(&work).unwrap();
+
+    fixture.source.keys = vec![key];
+    fixture.put(&asset(), Answer::Body(archive));
+    fixture.sign_with(signature);
+    fixture.stage().await.unwrap();
+}
+
 #[tokio::test]
 async fn sizes_past_the_limits_stop_the_update() {
     let archive = release_archive();

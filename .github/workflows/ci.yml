@@ -49,6 +49,9 @@ jobs:
           submodules: true
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # The test of the release signature in `update/stage` skips where minisign is missing.
+      - if: matrix.os == 'ubuntu-latest'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
       - { if: "matrix.os == 'macos-latest'", shell: bash, run: 'set -eo pipefail; { git rev-parse HEAD; rustc -Vv; sysctl -n machdep.cpu.brand_string; } | tee -a "$GITHUB_STEP_SUMMARY"; cargo run --release --locked -p infinidysk-yenc --example paired | tee -a "$GITHUB_STEP_SUMMARY"' }
 
@@ -91,6 +94,15 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/test-post-discord-messages.sh
+
+  release-signing:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - run: bash .github/scripts/test-sign-archives.sh
 
   release-build:
     strategy:
