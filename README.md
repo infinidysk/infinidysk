@@ -110,6 +110,7 @@ Next steps in the docs:
 - Accounts, single sign-on (OIDC) and optional sign-in bypass for local networks
 - Backup and restore for SQLite, scheduled maintenance jobs and Prometheus metrics
 - Read traces and support packs for playback problems
+- Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
 - A one-time import of your 1.x config, library and history
 
 **Not in 2.x yet**

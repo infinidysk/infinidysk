@@ -310,9 +310,12 @@ async fn a_test_build_says_how_it_is_updated() {
     let (code, body) = send(addr, &admin_request("GET", "/api/v1/update", "")).await;
     assert_eq!(code, "HTTP/1.1 200 OK");
     let view: Value = serde_json::from_str(&body).unwrap();
-    // A test run inside a container reports the container first.
+    // A test run inside a container reports the container first. A build that names its
+    // commit and holds a release key counts as a release, which this binary in `target/`
+    // is not installed as.
     let reason = view["reason"].as_str().unwrap();
-    assert!(matches!(reason, "test_build" | "container"), "{reason}");
+    let expected = matches!(reason, "test_build" | "container" | "not_archive");
+    assert!(expected, "{reason}");
     assert_ne!(view["method"], "in_app");
     assert!(
         view["advice"]

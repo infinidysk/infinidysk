@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Update notice regression</title>
+<div id="root"></div>
+<pre id="result">Running</pre>
+<script type="module">
+  import { act, createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+  import { MemoryRouter } from "react-router";
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const SEEN = "infinidysk.update-seen";
+  const savedSeen = localStorage.getItem(SEEN);
+  const originalFetch = globalThis.fetch;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRoot(document.getElementById("root"));
+  const check = (condition, message) => {
+    if (!condition) throw new Error(message);
+  };
+
+  const offered = { version: "v2.1.0", url: "https://example.test/releases/v2.1.0" };
+  const idle = { method: "in_app", offered };
+  const job = (step, more = {}) => ({ version: "v2.1.0", step, done_bytes: 0, total_bytes: null, ...more });
+  // What the server answers; the test changes it between steps.
+  // `reject` maps a POST path to the status and message it fails with; `drop` loses a request before
+  // the server sees it and `lose` the answer after; `database` holds back that answer; `live` false fails it.
+  const server = { update: idle, started: 1, backend: "sqlite", posts: [], reject: {}, drop: false, lose: false, database: null, live: true };
+  const lost = () => new TypeError("Failed to fetch");
+  globalThis.fetch = async (request) => {
+    const { pathname } = new URL(request.url);
+    if (request.method === "POST") {
+      const sent = await request.json();
+      server.posts.push([pathname, sent.version]);
+      const reject = server.reject[pathname];
+      if (reject) return Response.json({ error: reject[1] }, { status: reject[0] });
+      if (server.drop) throw lost();
+      if (pathname === "/api/v1/update") {
+        server.update = { ...idle, job: job("downloading", { done_bytes: 9_200_000, total_bytes: 15_900_000 }) };
+        return Response.json(server.update, { status: 202 });
+      }
+      if (pathname === "/api/v1/update/install") {
+        // The new version answers the next poll.
+        server.started = 2;
+        server.update = { method: "in_app", last: { from: "2.0.0", to: "2.1.0", outcome: "updated", at_ms: 5 } };
+        if (server.lose) throw lost();
+        return new Response(null, { status: 202 });
+      }
+    }
+    if (pathname === "/api/v1/update") return Response.json(server.update);
+    if (pathname === "/api/v1/status") return Response.json({ started_ms: server.started, version: "2.0.0" });
+    if (pathname === "/api/v1/live") return server.live ? Response.json({ reads: [{}], imports: [] }) : Response.json({ error: "down" }, { status: 500 });
+    if (pathname === "/api/v1/database") {
+      await server.database;
+      return Response.json({ backend: server.backend, env_managed: false });
+    }
+    if (pathname === "/api/v1/maintenance") return Response.json({ running: null, jobs: [], runs: [] });
+    throw new Error(`Unexpected request: ${request.method} ${pathname}`);
+  };
+
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+  // Shows `view` as the next answer of the server.
+  const show = async (view) => {
+    server.update = view;
+    await act(async () => client.setQueryData(["update"], view));
+    await settle();
+  };
+  const notice = () => document.querySelector('#root [data-slot="alert"]');
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const button = (scope, label) => [...(scope?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === label);
+  const click = async (node, what) => {
+    check(node, `${what} is missing`);
+    await act(async () => node.click());
+    await settle();
+  };
+
+  try {
+    localStorage.removeItem(SEEN);
+    const { UpdateMethod, UpdateNotice } = await import("/src/update.tsx");
+    const { TooltipProvider } = await import("/src/components/ui/tooltip.tsx");
+    await act(async () => root.render(
+      createElement(QueryClientProvider, { client },
+        createElement(MemoryRouter, null,
+          createElement(TooltipProvider, null,
+            createElement(UpdateNotice), createElement("div", { id: "method" }, createElement(UpdateMethod))))),
+    ));
+    await settle();
+
+    // A container: the reason and the release, no button.
+    await show({
+      method: "container",
+      reason: "container",
+      advice: "This install runs in a container. Pull the new image and recreate the container.",
+      offered,
+    });
+    check(notice().textContent.includes("infinidysk 2.1.0 is available"), "The offer must name the version without its v");
+    check(notice().textContent.includes("Pull the new image"), "A container must say how it is updated");
+    check(!button(notice(), "Update"), "A container must not offer the Update button");
+    check(notice().querySelector("a")?.href === offered.url, "The release link is missing");
+    check(notice().getAttribute("role") !== "alert", "An offer must not interrupt a screen reader");
+    check(document.getElementById("method").textContent.includes("Container image"), "The version card must name the method");
+
+    // An archive install: Update starts the download and shows its progress in place.
+    await show(idle);
+    check(document.getElementById("method").textContent.includes("In-app"), "An archive install updates in-app");
+    await click(button(notice(), "Update"), "The Update button");
+    check(server.posts.at(-1).join(" ") === "/api/v1/update v2.1.0", "Update must ask for the offered tag");
+    check(!dialog(), "Starting the download must not ask anything");
+    check(notice().textContent.includes("Downloading 9.2 MB of 15.9 MB"), `Progress as text is missing: ${notice().textContent}`);
+    let bar = notice().querySelector('[role="progressbar"]');
+    check(Math.round(Number(bar.getAttribute("aria-valuenow"))) === 58, "The progress bar must carry the percentage");
+    await show({ ...idle, job: job("verifying", { done_bytes: 15_900_000, total_bytes: 15_900_000 }) });
+    bar = notice().querySelector('[role="progressbar"]');
+    check(notice().textContent.includes("Verifying the signature"), "The verify step is missing");
+    check(!bar.hasAttribute("aria-valuenow"), "A step without a total must not claim a percentage");
+    await show({ ...idle, job: job("checking") });
+    check(notice().textContent.includes("runs on this system"), "The check step is missing");
+
+    // Ready: the dialog opens by itself and says what goes back.
+    const ready = (more = {}) => ({ ...idle, job: job("ready", { schema_changed: false, ...more }) });
+    await show(ready());
+    check(dialog()?.textContent.includes("Install 2.1.0 and restart?"), "A finished download must ask to install");
+    check(dialog().textContent.includes("1 open stream will stop"), "The dialog must name the open streams");
+    check(dialog().textContent.includes("goes back to 2.0.0 by itself"), "Without a schema change the old version comes back");
+    check(!dialog().textContent.includes("changes the database"), "No database warning without a schema change");
+
+    // Closed, the notice keeps the Install action.
+    await click(button(dialog(), "Cancel"), "Cancel");
+    check(!dialog(), "Cancel must close the dialog");
+    check(server.posts.length === 1, "Cancel must not install");
+    check(button(notice(), "Install"), "The notice must keep the Install action");
+    check(document.activeElement === button(notice(), "Install"), "Closing a dialog that opened by itself must focus Install");
+
+    // Another tab installs while the dialog is open: it closes and does not come back for that download.
+    await click(button(notice(), "Install"), "The Install button");
+    await show(idle);
+    check(!dialog(), "A download installed elsewhere must close the dialog");
+    await show(ready());
+    check(!dialog(), "A ready download this tab did not watch must not reopen the dialog");
+
+    // Activity that has not loaded is not reported as none.
+    server.live = false;
+    client.removeQueries({ queryKey: ["live"] });
+    await click(button(notice(), "Install"), "The Install button");
+    check(dialog().textContent.includes("is not known yet"), "Unknown activity must be said");
+    check(!dialog().textContent.includes("Nothing is streaming"), "Unknown activity must not read as idle");
+    await act(async () => document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true })));
+    await settle();
+    check(!dialog(), "Escape must close the dialog");
+    check(document.activeElement === button(notice(), "Install"), "Closing the dialog must focus Install again");
+    server.live = true;
+    client.removeQueries({ queryKey: ["live"] });
+
+    // A schema change, with a backup.
+    await show({ ...ready({ schema_changed: true }), newest_backup_ms: Date.now() - 3_600_000 });
+    await click(button(notice(), "Install"), "The Install button");
+    check(dialog().textContent.includes("2.1.0 changes the database"), "A schema change must be named");
+    check(dialog().textContent.includes("cannot go back by itself"), "A schema change has no automatic way back");
+    check(dialog().textContent.includes("Your newest scheduled or manual backup is from 1 hour ago"), `The backup age is missing: ${dialog().textContent}`);
+    check(dialog().querySelector('a[href="/settings/backups"]'), "The dialog must link to the backups");
+    check(!dialog().textContent.includes("goes back to"), "No promise to go back after a schema change");
+    // A schema change, with no backup.
+    await show(ready({ schema_changed: true }));
+    check(dialog().textContent.includes("No scheduled or manual backup was found."), "A missing backup must be said");
+    check(button(dialog(), "Install and restart") && !button(dialog(), "Install and restart").disabled, "The admin may go on without a backup");
+    // A schema change, on PostgreSQL: nothing about backups until the backend is known.
+    await click(button(dialog(), "Cancel"), "Cancel");
+    client.removeQueries({ queryKey: ["database"] });
+    server.backend = "postgres";
+    let answer;
+    server.database = new Promise((resolve) => (answer = resolve));
+    await click(button(notice(), "Install"), "The Install button");
+    check(!dialog().textContent.includes("No scheduled or manual backup"), "PostgreSQL must not be told it has no backup while loading");
+    answer();
+    await settle();
+    check(dialog().textContent.includes("Take a database dump first."), "PostgreSQL needs a dump");
+    check(!dialog().textContent.includes("No scheduled or manual backup"), "PostgreSQL has no built-in backup to name");
+
+    // A refused install keeps the dialog, says why and can be tried again.
+    server.reject["/api/v1/update/install"] = [409, "Another update is running."];
+    await click(button(dialog(), "Install and restart"), "The confirm button");
+    check(dialog()?.textContent.includes("Another update is running."), "A refused install must say why in the dialog");
+    check(!button(dialog(), "Install and restart").disabled, "A refused install can be tried again");
+    delete server.reject["/api/v1/update/install"];
+
+    // A request lost before infinidysk saw it changes nothing and can be tried again.
+    server.drop = true;
+    await click(button(dialog(), "Install and restart"), "The confirm button");
+    server.drop = false;
+    check(dialog()?.textContent.includes("did not reach infinidysk"), `A lost request must say so: ${dialog()?.textContent}`);
+    check(!button(dialog(), "Install and restart").disabled, "A lost request can be tried again");
+
+    // Install, with its answer lost: infinidysk took it, so the tab waits for the new process.
+    server.lose = true;
+    await click(button(dialog(), "Install and restart"), "The confirm button");
+    check(server.posts.at(-1).join(" ") === "/api/v1/update/install v2.1.0", "Install must name the downloaded tag");
+    check(dialog().textContent.includes("Restarting"), "The dialog must show the restart");
+    await act(async () => new Promise((resolve) => setTimeout(resolve, 1500)));
+    await settle();
+    check(!dialog(), "The dialog must close when the new version answers");
+    check(!notice(), "After a good update nothing is left to say");
+    server.lose = false;
+
+    // A download that failed: the reason, the detail, and a way to retry or dismiss.
+    const failure = { version: "v2.1.0", reason: "bad_signature", detail: "the signature does not match the archive", at_ms: 10 };
+    await show({ ...idle, failure });
+    check(notice().getAttribute("role") === "alert", "A failure must be announced");
+    check(notice().textContent.includes("2.1.0 could not be downloaded"), "The failed download must be named");
+    check(notice().textContent.includes("does not match its signature"), "The reason must be in plain words");
+    check(notice().textContent.includes(failure.detail), "The detail must be shown");
+    check(button(notice(), "Try again"), "A failed download can be retried");
+    server.reject["/api/v1/update"] = [409, "A download is already running."];
+    await click(button(notice(), "Try again"), "Try again");
+    check(notice().textContent.includes("A download is already running."), "A refused retry must say why");
+    delete server.reject["/api/v1/update"];
+    await click(button(notice(), "Dismiss"), "Dismiss");
+    check(notice().textContent.includes("is available") && button(notice(), "Update"), "Dismissed, the offer is back");
+    check(!notice().textContent.includes("A download is already running."), "Dismiss must clear the refused retry");
+    check(localStorage.getItem(SEEN) === "10", "The dismissal must be kept");
+
+    // The new version did not start and the old one came back.
+    const last = { from: "2.0.0", to: "2.1.0", outcome: "rolled_back", reason: "start_failed", detail: "listening on 0.0.0.0:3000", at_ms: 20 };
+    await show({ ...idle, last });
+    check(notice().getAttribute("role") === "alert", "A rollback must be announced");
+    check(notice().textContent.includes("2.1.0 was not installed"), "The rollback must name the version");
+    check(notice().textContent.includes("went back to the previous version"), "The rollback must say what runs now");
+    // A reason a later version writes still gets a sentence.
+    await show({ ...idle, last: { ...last, reason: "a_later_word", at_ms: 30 } });
+    check(notice().textContent.includes("The update did not finish."), "An unknown reason needs a fallback");
+    // A container that cannot retry still reads the outcome.
+    await show({ method: "container", reason: "container", advice: "x", offered, last: { ...last, at_ms: 40 } });
+    check(!button(notice(), "Try again") && button(notice(), "Dismiss"), "No retry where the install cannot update itself");
+
+    document.getElementById("result").textContent = "PASS";
+  } catch (error) {
+    document.getElementById("result").textContent = `FAIL: ${error.message}`;
+  } finally {
+    await act(async () => root.unmount());
+    client.clear();
+    globalThis.fetch = originalFetch;
+    if (savedSeen === null) localStorage.removeItem(SEEN);
+    else localStorage.setItem(SEEN, savedSeen);
+    delete globalThis.IS_REACT_ACT_ENVIRONMENT;
+  }
+</script>

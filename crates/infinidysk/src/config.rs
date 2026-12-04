@@ -27,6 +27,7 @@ mod providers;
 mod queue;
 mod rclone_rc;
 mod sab;
+mod update;
 mod webdav;
 
 pub use self::arr::{ArrInstance, ArrOptions, ArrProfile};
@@ -49,6 +50,7 @@ pub use self::providers::{Provider, Quota, QuotaPeriod};
 pub use self::queue::Queue;
 pub use self::rclone_rc::RcloneRc;
 pub use self::sab::Sab;
+pub use self::update::UpdateSettings;
 pub use self::webdav::WebDav;
 
 /// What every non-empty secret looks like outside the process. Saving it back keeps the
@@ -213,6 +215,7 @@ pub struct Settings {
     pub metrics: Metrics,
     pub network: Network,
     pub maintenance: Maintenance,
+    pub update: UpdateSettings,
     /// Experiments switched on, by name; they apply after a restart.
     #[serde(deserialize_with = "known_experiments")]
     pub experiments: Vec<String>,

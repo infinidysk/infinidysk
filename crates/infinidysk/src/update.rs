@@ -8,12 +8,13 @@ pub mod install;
 pub mod stage;
 pub mod swap;
 
-use std::sync::{Mutex, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, LINK};
 use semver::Version;
 use serde::{Deserialize, Serialize};
+use tokio::sync::Notify;
 use tokio::time::MissedTickBehavior;
 use tokio_util::sync::CancellationToken;
 use utoipa::ToSchema;
@@ -114,26 +115,70 @@ pub fn running() -> &'static str {
     VERSION
 }
 
-#[derive(Default)]
-pub struct Updates(Mutex<Option<Update>>);
+/// The newer release on offer, kept current by [`Updates::run`].
+pub struct Updates {
+    offer: Mutex<Offer>,
+    /// Wakes the check when the setting changes.
+    changed: Notify,
+}
+
+struct Offer {
+    /// The `update.check` setting.
+    check: bool,
+    update: Option<Update>,
+}
 
 impl Updates {
-    pub fn get(&self) -> Option<Update> {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+    pub fn new(check: bool) -> Self {
+        Self {
+            offer: Mutex::new(Offer {
+                check,
+                update: None,
+            }),
+            changed: Notify::new(),
+        }
     }
 
-    /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit
-    /// or for an unreleased build, which may share its commit with a published release.
+    fn offer(&self) -> MutexGuard<'_, Offer> {
+        self.offer.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub fn get(&self) -> Option<Update> {
+        self.offer().update.clone()
+    }
+
+    /// Applies the `update.check` setting. Off drops what is on offer; on checks at once.
+    pub fn set_check(&self, check: bool) {
+        let mut offer = self.offer();
+        if offer.check == check {
+            return;
+        }
+        offer.check = check;
+        if !check {
+            offer.update = None;
+        }
+        drop(offer);
+        self.changed.notify_one();
+    }
+
+    /// Keeps `update` when the check is still on.
+    fn set(&self, update: Option<Update>) {
+        let mut offer = self.offer();
+        if offer.check {
+            offer.update = update;
+        }
+    }
+
+    /// Checks at once and then hourly until `cancel`, while the `update.check` setting is
+    /// on; does nothing for a build without a commit or for an unreleased build, which may
+    /// share its commit with a published release.
     pub async fn run(&self, cancel: CancellationToken) {
         #[cfg(debug_assertions)]
         if let Some(hook) = hooks::update() {
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Update {
+            self.set(Some(Update {
                 version: hook.offered.clone(),
                 url: format!("{RELEASE_URL}{}", hook.offered),
-            });
+            }));
             return;
         }
         let (Some(commit), None) = (COMMIT, BUILD) else {
@@ -163,9 +208,13 @@ impl Updates {
             tokio::select! {
                 () = cancel.cancelled() => return,
                 _ = tick.tick() => {}
+                () = self.changed.notified() => {}
+            }
+            if !self.offer().check {
+                continue;
             }
             match check(&http, commit, &current).await {
-                Ok(update) => *self.0.lock().unwrap_or_else(PoisonError::into_inner) = update,
+                Ok(update) => self.set(update),
                 Err(error) => tracing::warn!(reason = %error, "could not check for a newer build"),
             }
         }
@@ -260,6 +309,30 @@ mod tests {
     fn newest(current: &str, tags: &[&str]) -> Option<String> {
         let tags: Vec<String> = tags.iter().map(|&tag| tag.to_owned()).collect();
         update(COMMIT, &Version::parse(current).unwrap(), &tags).map(|u| u.version)
+    }
+
+    #[test]
+    fn turning_the_check_off_drops_the_offer_and_keeps_a_late_answer_out() {
+        let found = || {
+            Some(Update {
+                version: "v2.1.0".to_owned(),
+                url: String::new(),
+            })
+        };
+        let offered = |updates: &Updates| updates.get().map(|update| update.version);
+        let updates = Updates::new(true);
+        updates.set(found());
+        assert_eq!(offered(&updates).as_deref(), Some("v2.1.0"));
+
+        updates.set_check(false);
+        assert_eq!(offered(&updates), None);
+        // A check that was on its way when the setting changed.
+        updates.set(found());
+        assert_eq!(offered(&updates), None);
+
+        updates.set_check(true);
+        updates.set(found());
+        assert_eq!(offered(&updates).as_deref(), Some("v2.1.0"));
     }
 
     #[test]

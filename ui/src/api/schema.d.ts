@@ -4782,6 +4782,12 @@ export interface components {
             sab: components["schemas"]["Sab"];
             /**
              * @default {
+             *       "check": true
+             *     }
+             */
+            update: components["schemas"]["UpdateSettings"];
+            /**
+             * @default {
              *       "download_key": "",
              *       "password": "",
              *       "user": "admin"
@@ -5090,6 +5096,14 @@ export interface components {
             /** @description The release tag, as `offered.version` gives it. */
             version: string;
         };
+        UpdateSettings: {
+            /**
+             * @description Look for a newer release every hour. Off: no request is made and no update is
+             *     offered.
+             * @default true
+             */
+            check: boolean;
+        };
         /** @enum {string} */
         UpdateStep: "downloading" | "verifying" | "checking" | "ready" | "restarting";
         UpdateView: {
@@ -5102,7 +5116,8 @@ export interface components {
             method: components["schemas"]["UpdateMethod"];
             /**
              * Format: int64
-             * @description When the newest backup was made. Absent on PostgreSQL and when there is none.
+             * @description When the newest scheduled or manual backup was made. Absent on PostgreSQL and when there
+             *     is none; uploaded and added backups do not count.
              */
             newest_backup_ms?: number | null;
             offered?: components["schemas"]["Update"] | null;

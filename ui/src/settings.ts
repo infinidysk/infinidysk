@@ -36,9 +36,14 @@ export function usePatchSettings() {
         throw new HttpError(409, "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again.");
       }
     },
-    onSuccess: (view) => {
+    onSuccess: (view, { changes }) => {
       client.setQueryData(["settings"], view);
       void client.invalidateQueries({ queryKey: ["auth"] });
+      // Turning the version check off or on changes the offer the sidebar and System show.
+      if (changes.update) {
+        void client.invalidateQueries({ queryKey: ["status"] });
+        void client.invalidateQueries({ queryKey: ["update"] });
+      }
     },
   });
 }

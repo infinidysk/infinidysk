@@ -579,7 +579,9 @@ pub async fn serve_with(
             ..access(&settings)
         }),
     });
+    let updates = Arc::new(crate::update::Updates::new(settings.update.check));
     let live = Live {
+        updates: Arc::clone(&updates),
         client: Arc::clone(&client),
         dav: Arc::clone(&dav),
         cache: Arc::clone(&cache),
@@ -692,7 +694,6 @@ pub async fn serve_with(
         arr_tx.subscribe(),
         remote,
     ));
-    let updates = Arc::new(crate::update::Updates::default());
     let update_task = {
         let updates = Arc::clone(&updates);
         let cancel = cancel.clone();
@@ -1359,6 +1360,8 @@ impl Verifier for FirstCheck {
 
 /// Settings a save applies without a restart.
 pub struct Live {
+    /// The check for a newer release follows `update.check`.
+    updates: Arc<crate::update::Updates>,
     client: Arc<Client>,
     dav: Arc<WebDav>,
     cache: Arc<Cache>,
@@ -1399,6 +1402,7 @@ struct Applied {
 
 impl Live {
     pub async fn apply(&self, settings: &Settings) -> anyhow::Result<()> {
+        self.updates.set_check(settings.update.check);
         self.quotas.configure(&settings.providers);
         self.bandwidth.set_limit(download_limit(settings));
         {
