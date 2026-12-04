@@ -346,6 +346,29 @@ fn nothing_goes_back_after_a_schema_change() {
 }
 
 #[test]
+fn old_files_put_back_by_hand_end_the_update_as_a_failed_start() {
+    for rollback in [Rollback::Files, Rollback::None] {
+        let fixture = Fixture::new();
+        fixture.plan(rollback);
+        fixture.swap();
+        // The new version started and ended before it was ready, and nothing brought the
+        // old one back: no supervisor, or a schema change. The admin moved the kept files
+        // back, as the warning and the docs say.
+        fixture.set_marker(|marker| marker.starts = 1);
+        for name in FILES {
+            fs::rename(fixture.kept().join(name), fixture.install.join(name)).unwrap();
+        }
+        fixture.start_until_it_serves();
+        let marker = fixture.marker();
+        assert_eq!(marker.state, State::RolledBack);
+        // Not `interrupted`: that says the new version never ran and nothing changed.
+        assert_eq!(marker.reason.as_deref(), Some("start_failed"));
+        assert!(marker.detail.unwrap_or_default().contains("by hand"));
+        assert_eq!(fixture.installed(), FROM);
+    }
+}
+
+#[test]
 fn a_stop_signal_before_the_files_change_ends_the_update() {
     let fixture = Fixture::new();
     fixture.plan(Rollback::Files);

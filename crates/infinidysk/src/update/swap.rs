@@ -558,9 +558,15 @@ fn on_start_with(config: &Path, exe: &Path, me: &str, steps: &mut Steps) -> Star
         }
         // The swap ended before the new binary was in place, or the process ended
         // before it started the new binary.
-        State::Pending if old => {
+        State::Pending if old && marker.starts == 0 => {
             let detail = "the new version was never started";
             put_back(&mut marker, config, Failure::Interrupted, detail, steps)
+        }
+        // The new version did start, so the old binary is at the install path because
+        // someone put it there: the way back by hand, after a start that nothing undid.
+        State::Pending if old => {
+            let detail = "it did not get ready, and the previous version was put back by hand";
+            put_back(&mut marker, config, Failure::StartFailed, detail, steps)
         }
         State::Pending if new => {
             marker.starts += 1;
