@@ -40,6 +40,8 @@ fn view(admin: &Admin, store: &ConfigStore) -> SettingsView {
     }
 }
 
+/// Every setting with secrets masked, which ones the environment locks, and whether saved
+/// changes wait for a restart.
 #[utoipa::path(get, path = "/api/v1/settings", tag = "settings",
     responses((status = 200, body = SettingsView)))]
 pub(super) async fn get_settings(State(admin): State<Arc<Admin>>) -> Json<SettingsView> {

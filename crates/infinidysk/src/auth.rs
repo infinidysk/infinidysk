@@ -18,7 +18,7 @@ use argon2::{Argon2, PasswordHasher as _, PasswordVerifier as _};
 use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{Extensions, HeaderMap, StatusCode, header};
 use axum::middleware::Next;
-use axum::response::{IntoResponse, Response};
+use axum::response::{IntoResponse, Redirect, Response};
 use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use base64::Engine as _;
@@ -332,6 +332,18 @@ pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next
     }
 }
 
+/// Like [`require`], for a page a browser opens: without a session it goes to the sign-in
+/// form instead of getting a JSON error.
+pub async fn require_page(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
+    if auth.exempt(request.headers(), request.extensions()).await
+        || auth.allowed(request.headers()).await
+    {
+        next.run(request).await
+    } else {
+        Redirect::to("/").into_response()
+    }
+}
+
 pub fn router(auth: Arc<Auth>) -> Router {
     Router::new()
         .route("/api/v1/auth/password", put(change_password))
@@ -521,6 +533,7 @@ fn input(name: &str, reason: &'static str) -> config::Error {
     }
 }
 
+/// Whether this client must sign in, and which sign-in methods the page offers.
 #[utoipa::path(get, path = "/api/v1/auth", tag = "auth", security(()),
     responses((status = 200, body = AuthStatus)))]
 pub(crate) async fn status(
@@ -593,6 +606,7 @@ pub(crate) async fn setup(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs in with the admin username and password and sets the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/login", tag = "auth", security(()), request_body = Login,
     responses(
         (status = 204, description = "Signed in; sets the session cookie"),
@@ -670,6 +684,7 @@ pub(crate) async fn login(
     Ok((StatusCode::NO_CONTENT, auth.issue(&headers, &admin).await).into_response())
 }
 
+/// Signs out by clearing the session cookie.
 #[utoipa::path(post, path = "/api/v1/auth/logout", tag = "auth", security(()),
     responses((status = 204, description = "Clears the session cookie")))]
 pub(crate) async fn logout(headers: HeaderMap) -> impl IntoResponse {
