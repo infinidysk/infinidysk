@@ -280,7 +280,7 @@ async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
             (HeaderName::from_static("ms-author-via"), "DAV"),
         ],)
             .into_response()),
-        "PROPFIND" => propfind(&dav.vfs, &path, request.headers()).await,
+        "PROPFIND" => propfind(&dav, &path, request.headers()).await,
         "GET" | "HEAD" => {
             let head = method == Method::HEAD;
             let headers = request.headers();
@@ -464,27 +464,35 @@ fn display_name(node: &Node) -> String {
 }
 
 async fn propfind(
-    vfs: &Vfs,
+    dav: &WebDav,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Response, infinidysk_vfs::Error> {
     let depth = headers.get("depth").map(HeaderValue::as_bytes);
-    let children = match depth {
-        Some(b"0") => false,
-        // Missing means infinity (RFC 4918), but clients that omit it expect a listing.
-        Some(b"1") | None => true,
-        Some(_) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-                 <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
-            )
-                .into_response());
+    let vfs = &dav.vfs;
+    let recursive = depth == Some(b"infinity");
+    let children = depth != Some(b"0");
+    let node = match depth {
+        None | Some(b"0" | b"1") => {
+            let Some(node) = resolve(vfs, path).await? else {
+                return Ok(StatusCode::NOT_FOUND.into_response());
+            };
+            node
         }
-    };
-    let Some(node) = resolve(vfs, path).await? else {
-        return Ok(StatusCode::NOT_FOUND.into_response());
+        Some(b"infinity") if path.starts_with("/content/") && path.split('/').count() == 4 => {
+            let Some(node) = resolve(vfs, path).await? else {
+                return Ok(finite_depth_required());
+            };
+            if let Node::Item(item) = &node
+                && node.kind() == Kind::Dir
+                && dav.queue.db().is_completed_dir(item.id).await?
+            {
+                node
+            } else {
+                return Ok(finite_depth_required());
+            }
+        }
+        _ => return Ok(finite_depth_required()),
     };
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">",
@@ -492,11 +500,17 @@ async fn propfind(
     let href = encode(path);
     response(&mut xml, &href, &node);
     if children {
-        let base = if href == "/" { "" } else { href.as_str() };
-        for child in vfs.list(&node).await? {
-            let name = display_name(&child);
-            let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
-            response(&mut xml, &href, &child);
+        let mut pending = vec![(href, node)];
+        while let Some((base, parent)) = pending.pop() {
+            let base = base.trim_end_matches('/');
+            for child in vfs.list(&parent).await? {
+                let name = display_name(&child);
+                let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
+                response(&mut xml, &href, &child);
+                if recursive && child.kind() == Kind::Dir {
+                    pending.push((href, child));
+                }
+            }
         }
     }
     xml.push_str("</D:multistatus>");
@@ -506,6 +520,16 @@ async fn propfind(
         xml,
     )
         .into_response())
+}
+
+fn finite_depth_required() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
+    )
+        .into_response()
 }
 
 fn encode(path: &str) -> String {
