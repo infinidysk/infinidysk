@@ -614,6 +614,9 @@ export function SelectionBar({
   children: ReactNode;
 }) {
   const link = "h-auto p-0";
+  // Selected ids can outlive their rows (a file recovers meanwhile), so a count alone does not prove that every
+  // row is selected.
+  const all = pageSelected && selected === total;
   return (
     <div className="mb-3 flex flex-wrap items-center gap-2">
       <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">
@@ -621,8 +624,8 @@ export function SelectionBar({
           idle
         ) : (
           <>
-            <span>{selected >= total ? `All ${total.toLocaleString()} selected` : `${selected.toLocaleString()} selected`}</span>
-            {pageSelected && selected < total && (
+            <span>{all ? `All ${total.toLocaleString()} selected` : `${selected.toLocaleString()} selected`}</span>
+            {pageSelected && !all && (
               <Button variant="link" size="sm" className={link} disabled={selectingAll} onClick={onSelectAll}>
                 {selectingAll && <Loader2 className="animate-spin" />}
                 Select all {total.toLocaleString()}
@@ -644,16 +647,18 @@ export function PageCheckbox({
   ids,
   selected,
   onChange,
+  label = "Select every row on this page",
 }: {
   ids: string[];
   selected: ReadonlySet<string>;
   onChange: (next: Set<string>) => void;
+  label?: string;
 }) {
   const on = ids.filter((id) => selected.has(id)).length;
   const all = ids.length > 0 && on === ids.length;
   return (
     <Checkbox
-      aria-label="Select every file on this page"
+      aria-label={label}
       checked={all ? true : on > 0 ? "indeterminate" : false}
       onCheckedChange={() => {
         const next = new Set(selected);

@@ -1,7 +1,7 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useState } from "react";
 import { Link } from "react-router";
-import { Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
+import { CircleAlert, Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, stamp } from "../format";
@@ -202,11 +202,11 @@ const verb: Record<Action, string> = {
   remove: "Removed",
 };
 
-/** What did not happen to the files a failed request left. */
-const notDone: Record<Action, string> = {
-  check: "were not re-checked",
-  repair: "got no replacement request",
-  remove: "were not removed",
+/** What did not happen to the files a failed request left, for one file and for several. */
+const notDone: Record<Action, [string, string]> = {
+  check: ["was not re-checked", "were not re-checked"],
+  repair: ["got no replacement request", "got no replacement request"],
+  remove: ["was not removed", "were not removed"],
 };
 
 const skipReason = (reason: Schemas["SkipReason"], n: number) =>
@@ -252,7 +252,13 @@ async function allIds() {
 }
 
 /** The confirmation for `action` on `n` files. */
-function confirmation(action: Action, n: number, deletesUnowned: boolean, removesDeadLinks: boolean) {
+function confirmation(
+  action: Action,
+  n: number,
+  autoRepair: boolean,
+  deletesUnowned: boolean,
+  removesDeadLinks: boolean,
+) {
   const one = n === 1;
   const unowned = deletesUnowned
     ? one
@@ -263,7 +269,9 @@ function confirmation(action: Action, n: number, deletesUnowned: boolean, remove
     case "check":
       return {
         title: one ? "Re-check this file?" : `Re-check ${files(n)}?`,
-        message: `A file that is still broken goes through automatic repair again.${unowned}`,
+        message: autoRepair
+          ? `A file that is still broken goes through automatic repair again.${unowned}`
+          : "Automatic repair is off, so a file that is still broken comes back here.",
         confirm: one ? "Re-check file" : "Re-check files",
       };
     case "repair":
@@ -293,12 +301,14 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
     .filter((skip) => skip.files > 0)
     .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
   if (result.error) {
+    const one = result.unfinished.length === 1;
     return (
       <Alert variant="destructive" className="mb-3">
-        <TriangleAlert />
+        <CircleAlert />
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}. {result.unfinished.length.toLocaleString()}{" "}
-          {notDone[action]}: {result.error}. They are still selected. {skipped.join(" ")}
+          {notDone[action][one ? 0 : 1]}: {result.error}. {one ? "It is" : "They are"} still selected.{" "}
+          {skipped.join(" ")}
         </AlertDescription>
       </Alert>
     );
@@ -345,7 +355,8 @@ function Attention() {
         for (const id of left) next.add(id);
         return next;
       });
-      if (result.applied > 0) toast.success(`${verb[action]} ${files(result.applied)}`);
+      // A failure is reported by the alert, which also counts what was applied.
+      if (!result.error && result.applied > 0) toast.success(`${verb[action]} ${files(result.applied)}`);
     },
     onSettled: () => {
       void client.invalidateQueries({ queryKey: ["health"] });
@@ -371,7 +382,7 @@ function Attention() {
   const chosen = [...selected];
   const busy = act.isPending;
   const pending = (action: Action) => busy && act.variables.action === action;
-  const dialog = asking && confirmation(asking.action, asking.ids.length, deletesUnowned, removesDeadLinks);
+  const dialog = asking && confirmation(asking.action, asking.ids.length, autoRepair, deletesUnowned, removesDeadLinks);
   const closeDialog = (open: boolean) => !open && setAsking(undefined);
   const confirmAsked = () => asking && act.mutate(asking);
   return (
@@ -441,7 +452,12 @@ function Attention() {
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-8">
-                    <PageCheckbox ids={ids} selected={selected} onChange={setSelected} />
+                    <PageCheckbox
+                      ids={ids}
+                      selected={selected}
+                      onChange={setSelected}
+                      label="Select every file on this page"
+                    />
                   </TableHead>
                   <TableHead>Item</TableHead>
                   <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
