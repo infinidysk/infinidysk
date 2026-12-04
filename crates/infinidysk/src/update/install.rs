@@ -12,6 +12,7 @@ use semver::Version;
 use serde::Serialize;
 use utoipa::ToSchema;
 
+use super::stage::BINARY;
 use super::{BUILD, COMMIT};
 
 /// How this install gets a newer version.
@@ -90,7 +91,14 @@ pub fn blocked(facts: &Facts) -> Option<Reason> {
     if facts.build.is_some() {
         return facts.build;
     }
-    if facts.exe.is_none() || facts.archive_version.as_deref() != Some(&facts.version) {
+    // The swap replaces `<folder>/infinidysk` and starts the binary that runs now, so a
+    // renamed binary would start itself again instead of the new version.
+    let named = facts
+        .exe
+        .as_deref()
+        .and_then(Path::file_name)
+        .is_some_and(|name| name == BINARY);
+    if !named || facts.archive_version.as_deref() != Some(&facts.version) {
         return Some(Reason::NotArchive);
     }
     if !facts.writable {
@@ -175,8 +183,8 @@ impl Install {
             Reason::Prerelease => {
                 "This is a pre-release build. It does not update itself; update by hand.".to_owned()
             }
-            Reason::NotArchive => "infinidysk does not run from the folder of the release \
-                                   archive. Update by hand."
+            Reason::NotArchive => "infinidysk does not run as the file infinidysk in the folder \
+                                   of the release archive. Update by hand."
                 .to_owned(),
             Reason::NotWritable => format!(
                 "infinidysk cannot write to {}. Give the folder to the user that runs \
@@ -286,7 +294,7 @@ mod tests {
     #[test]
     fn each_rule_stops_the_update_with_its_own_reason() {
         type Change = fn(&mut Facts);
-        let cases: [(Change, Reason); 8] = [
+        let cases: [(Change, Reason); 9] = [
             (|f| f.container = true, Reason::Container),
             (
                 |f| f.exe = Some(PathBuf::from("/usr/bin/infinidysk")),
@@ -299,6 +307,15 @@ mod tests {
             // Another version's files beside it.
             (
                 |f| f.archive_version = Some("2.0.0".to_owned()),
+                Reason::NotArchive,
+            ),
+            // A renamed binary: the swap replaces `infinidysk`, not this file.
+            (
+                |f| {
+                    f.exe = Some(PathBuf::from(
+                        "/opt/infinidysk-v2.1.0-linux-x64/infinidysk-2",
+                    ));
+                },
                 Reason::NotArchive,
             ),
             (|f| f.writable = false, Reason::NotWritable),
