@@ -2953,7 +2953,7 @@ struct Rar4Chunk<'a> {
 }
 
 /// An old-style RAR4 volume; `number` is zero-based and goes in the end header.
-fn rar4_volume(number: u16, last: bool, chunk: &Rar4Chunk) -> Vec<u8> {
+fn rar4_volume(number: u16, last: bool, chunks: &[Rar4Chunk]) -> Vec<u8> {
     fn block(kind: u8, flags: u16, fields: &[u8]) -> Vec<u8> {
         let mut header = vec![kind];
         header.extend(flags.to_le_bytes());
@@ -2967,22 +2967,24 @@ fn rar4_volume(number: u16, last: bool, chunk: &Rar4Chunk) -> Vec<u8> {
     let mut out = b"Rar!\x1a\x07\x00".to_vec();
     let first = if number == 0 { 0x0100 } else { 0 };
     out.extend(block(0x73, 0x0001 | first, &[0; 6]));
-    let mut f = Vec::new();
-    f.extend(u32::try_from(chunk.data.len()).unwrap().to_le_bytes());
-    f.extend(u32::try_from(chunk.total).unwrap().to_le_bytes());
-    f.push(2); // host OS
-    f.extend(0u32.to_le_bytes()); // CRC, unchecked for split members
-    f.extend(0u32.to_le_bytes()); // mtime
-    f.extend([29, chunk.method]);
-    f.extend(u16::try_from(chunk.name.len()).unwrap().to_le_bytes());
-    f.extend(0u32.to_le_bytes()); // attributes
-    f.extend(chunk.name.as_bytes());
-    let flags = 0x8000
-        | u16::from(chunk.split_before)
-        | u16::from(chunk.split_after) << 1
-        | u16::from(chunk.encrypted) << 2;
-    out.extend(block(0x74, flags, &f));
-    out.extend(chunk.data);
+    for chunk in chunks {
+        let mut f = Vec::new();
+        f.extend(u32::try_from(chunk.data.len()).unwrap().to_le_bytes());
+        f.extend(u32::try_from(chunk.total).unwrap().to_le_bytes());
+        f.push(2); // host OS
+        f.extend(0u32.to_le_bytes()); // CRC, unchecked for split members
+        f.extend(0u32.to_le_bytes()); // mtime
+        f.extend([29, chunk.method]);
+        f.extend(u16::try_from(chunk.name.len()).unwrap().to_le_bytes());
+        f.extend(0u32.to_le_bytes()); // attributes
+        f.extend(chunk.name.as_bytes());
+        let flags = 0x8000
+            | u16::from(chunk.split_before)
+            | u16::from(chunk.split_after) << 1
+            | u16::from(chunk.encrypted) << 2;
+        out.extend(block(0x74, flags, &f));
+        out.extend(chunk.data);
+    }
     out.extend(block(
         0x7b,
         0x0008 | u16::from(!last),
@@ -3002,7 +3004,7 @@ fn rar4_set(name: &str, data: &[u8], split: usize, method: u8, encrypted: bool) 
             rar4_volume(
                 u16::try_from(i).unwrap(),
                 i + 1 == n,
-                &Rar4Chunk {
+                &[Rar4Chunk {
                     name,
                     total: data.len(),
                     data: c,
@@ -3010,7 +3012,7 @@ fn rar4_set(name: &str, data: &[u8], split: usize, method: u8, encrypted: bool) 
                     split_after: i + 1 < n,
                     method,
                     encrypted,
-                },
+                }],
             )
         })
         .collect()
@@ -3238,4 +3240,67 @@ async fn archives_inside_an_encrypted_7z_that_cannot_stream_say_why() {
         meta(&db, "/content/tv/job/inner.7z").await,
         Some(FileMeta::Multipart(m)) if m.crypt.is_some()
     ));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_blocked_member_of_an_encrypted_rar_set_is_left_out_before_it_is_mapped() {
+    use tokio::io::AsyncReadExt as _;
+    let video = noisy_mkv(34, 150_000);
+    let sidecar = noisy_mkv(35, 3_000);
+    let chunk = |name, total, data, before, after| Rar4Chunk {
+        name,
+        total,
+        data,
+        split_before: before,
+        split_after: after,
+        method: 0x30,
+        encrypted: false,
+    };
+    let vols = [
+        rar4_volume(
+            0,
+            false,
+            &[
+                chunk("info.nfo", sidecar.len(), &sidecar, false, false),
+                chunk("video.mkv", video.len(), &video[..100_000], false, true),
+            ],
+        ),
+        rar4_volume(
+            1,
+            true,
+            &[chunk(
+                "video.mkv",
+                video.len(),
+                &video[100_000..],
+                true,
+                false,
+            )],
+        ),
+    ];
+    let (server, db, history) =
+        import_encrypted_7z(&[("inner.rar", &vols[0]), ("inner.r00", &vols[1])]).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let job = db.item_by_path("/content/tv/job").await.unwrap().unwrap();
+    let paths: Vec<String> = db
+        .children(job.id)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|i| i.path)
+        .collect();
+    assert_eq!(paths.len(), 1, "only the video is published: {paths:?}");
+    let Some(FileMeta::Sliced(sliced)) = meta(&db, &paths[0]).await else {
+        panic!("the video is a sliced file")
+    };
+    assert_eq!(sliced.slices.len(), 2);
+    let vfs = vfs_on(&server, &db);
+    let (_, mut reader) = open(&vfs, &paths[0]).await;
+    let mut all = Vec::new();
+    reader.read_to_end(&mut all).await.unwrap();
+    assert!(all == video);
 }

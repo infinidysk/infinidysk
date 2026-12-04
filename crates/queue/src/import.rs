@@ -2056,8 +2056,10 @@ struct Member {
     crypt: Option<Encryption>,
     open: bool,
     parts: Vec<FilePart>,
-    /// Chunks read from encrypted volumes, each a plaintext slice of its CBC chain.
-    slices: Vec<Slice>,
+    /// Non-empty chunks read from encrypted volumes: the scan they come from and their
+    /// plaintext range there. They become slices only once the member is imported, so
+    /// a member left out never reads the ciphertext that seeds a slice.
+    chunks: Vec<(usize, Range<u64>)>,
 }
 
 async fn rar_set(
@@ -2086,11 +2088,12 @@ async fn rar_set(
 
     let mut members: Vec<Member> = Vec::new();
     let mut headless = HashSet::new();
-    for (vol, _, entries) in &scans {
+    for (index, (vol, _, entries)) in scans.iter().enumerate() {
         for e in entries {
             // An encrypted volume's offsets are plaintext; its chunk becomes a slice.
-            let (part, slice) = if vol.crypt.is_some() {
-                (Vec::new(), vol.slice(job, e.data.clone()).await?)
+            let (part, chunk) = if vol.crypt.is_some() {
+                let chunk = (e.data.start < e.data.end).then(|| (index, e.data.clone()));
+                (Vec::new(), chunk)
             } else {
                 (vol.part(e.data.clone(), e.split_after)?, None)
             };
@@ -2112,12 +2115,12 @@ async fn rar_set(
                     crypt: e.crypt.clone(),
                     open: false,
                     parts: Vec::new(),
-                    slices: Vec::new(),
+                    chunks: Vec::new(),
                 });
                 members.last_mut().expect("pushed above")
             };
             member.parts.extend(part);
-            member.slices.extend(slice);
+            member.chunks.extend(chunk);
             member.stored &= e.stored;
             member.encrypted |= e.encrypted;
             member.open = e.split_after;
@@ -2150,9 +2153,14 @@ async fn rar_set(
             job.unreadable(set, error, &m.name, m.size)?;
             continue;
         }
-        if !m.slices.is_empty() {
+        if !m.chunks.is_empty() {
             match sliced(&m) {
-                Ok(meta) => {
+                Ok(()) => {
+                    let mut slices = Vec::with_capacity(m.chunks.len());
+                    for (index, range) in m.chunks {
+                        slices.extend(scans[index].0.slice(job, range).await?);
+                    }
+                    let meta = FileMeta::Sliced(SlicedFile { slices });
                     let path = path_of(&m.name);
                     if !path.is_empty() {
                         out.push(Output {
@@ -2219,9 +2227,10 @@ async fn rar_set(
     Ok(out)
 }
 
-/// The member `m` read from encrypted volumes: one slice per chunk. Its RAR size is
-/// plaintext, so it is checked against the slices' plaintext, not their ciphertext.
-fn sliced(m: &Member) -> Result<FileMeta, Error> {
+/// Checks that the member `m`, read from encrypted volumes, can be one slice per chunk.
+/// Its RAR size is plaintext, so it is checked against the chunks' plaintext, not the
+/// ciphertext that will back them.
+fn sliced(m: &Member) -> Result<(), Error> {
     if m.encrypted {
         return Err(Error::Unsupported(format!(
             "{}: an encrypted RAR inside an encrypted archive is not supported; \
@@ -2236,16 +2245,14 @@ fn sliced(m: &Member) -> Result<FileMeta, Error> {
             m.name
         )));
     }
-    let size: u64 = m.slices.iter().map(Slice::size).sum();
+    let size: u64 = m.chunks.iter().map(|(_, r)| r.end - r.start).sum();
     if m.size.is_some_and(|expected| expected != size) {
         return Err(Error::Missing(format!(
             "{}: RAR volumes are missing or inconsistent",
             m.name
         )));
     }
-    Ok(FileMeta::Sliced(SlicedFile {
-        slices: m.slices.clone(),
-    }))
+    Ok(())
 }
 
 async fn scan_rar(
