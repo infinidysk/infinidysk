@@ -44,7 +44,7 @@ product=d9b035e6
 case "${1:-}" in
   perf) echo 'This mode counts CPU events for 5 to 20 minutes. Please keep the machine quiet.' >&2 ;;
   full) echo 'This mode times every kernel variant and takes 6 to 60 minutes. Please keep the machine quiet.' >&2 ;;
-  crc) echo 'This mode times the CRC-32 only and takes about a minute. Please keep the machine quiet.' >&2 ;;
+  crc) echo 'This mode times the CRC-32 only and takes one to two minutes. Please keep the machine quiet.' >&2 ;;
   *) echo 'The benchmark runs up to four times, then a short probe, and takes 3 to 10 minutes. Please keep the machine quiet.' >&2 ;;
 esac
 echo 'When it ends, copy everything between the two ``` lines and paste it back.' >&2

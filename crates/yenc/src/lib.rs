@@ -5,6 +5,8 @@ use std::ffi::{c_int, c_void};
 use std::sync::Once;
 
 mod block;
+#[cfg(target_arch = "x86_64")]
+mod crc_fold;
 #[cfg(target_arch = "aarch64")]
 mod neon;
 #[cfg(test)]
@@ -225,6 +227,19 @@ pub mod rust {
         #[cfg(target_arch = "aarch64")]
         if std::arch::is_aarch64_feature_detected!("crc") {
             return vec![("candidate: one crc32x chain", crc32_chain)];
+        }
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("pclmulqdq") {
+            return vec![
+                (
+                    "candidate: fold with aligned loads",
+                    crate::crc_fold::aligned,
+                ),
+                (
+                    "candidate: fold, loop in assembly",
+                    crate::crc_fold::assembly,
+                ),
+            ];
         }
         Vec::new()
     }
