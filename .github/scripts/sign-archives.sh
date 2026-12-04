@@ -28,8 +28,7 @@ if (( ${#archives[@]} == 0 )); then
   exit 1
 fi
 
-# Only this user reads the key file, and it is gone when the script ends.
-umask 077
+# mktemp makes the key file readable by this user only. It is gone when the script ends.
 key=$(mktemp)
 trap 'rm -f "$key"' EXIT
 printf '%s\n' "$MINISIGN_SECRET_KEY" > "$key"
@@ -38,8 +37,10 @@ for archive in "${archives[@]}"; do
   asset=$(basename "$archive")
   rm -f "$archive.minisig"
   # minisign reads the password from standard input. Its prompt goes to standard output.
-  if ! printf '%s\n' "${MINISIGN_PASSWORD:-}" \
-      | minisign -S -s "$key" -m "$archive" -x "$archive.minisig" -t "infinidysk $tag $asset" > /dev/null; then
+  # Not a pipe: minisign never reads a key with no password, and with pipefail the writer's
+  # SIGPIPE would then fail a good signing.
+  if ! minisign -S -s "$key" -m "$archive" -x "$archive.minisig" -t "infinidysk $tag $asset" \
+      < <(printf '%s\n' "${MINISIGN_PASSWORD:-}") > /dev/null; then
     rm -f "$archive.minisig"
     echo "::error::minisign could not sign $asset. Check the key and its password." >&2
     exit 1

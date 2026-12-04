@@ -56,14 +56,15 @@ sign_with() {
 
 # The key with a password signs both archives, and only that key is named.
 release
-sign_with ci "$PASSWORD" "$TAG" "$TMP/release" > "$TMP/output" 2>&1 || failed "signing with a password"
+sign_with ci "$PASSWORD" "$TAG" "$TMP/release" > "$TMP/signing" 2>&1 \
+  || { cp "$TMP/signing" "$TMP/output"; failed "signing with a password"; }
 bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/keys" > "$TMP/output" 2>&1 || failed "a good release did not pass"
 grep -qx "$X64: signed by ci.pub" "$TMP/output" || failed "the x64 archive does not name its key"
 grep -qx "$ARM64: signed by ci.pub" "$TMP/output" || failed "the arm64 archive does not name its key"
 grep -qx "trusted comment: infinidysk $TAG $X64" "$TMP/release/$X64.minisig" \
   || failed "the signed comment is not the text the in-app update needs"
 [[ -z "$(ls -A "$TMP/tmp")" ]] || failed "the secret key file was left behind"
-if grep -rqF -- "$PASSWORD" "$TMP/output" "$TMP/release"; then
+if grep -rqF -- "$PASSWORD" "$TMP/signing" "$TMP/output" "$TMP/release"; then
   failed "the password was written"
 fi
 
@@ -94,6 +95,24 @@ refuses "$ARM64 has no signature" bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/key
 release
 sign_with other "" "$TAG" "$TMP/release" > /dev/null 2>&1
 refuses "no key in $TMP/keys accepts the signature of" bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/keys"
+
+# A legacy signature (not prehashed) does not pass: the in-app update refuses it.
+release
+for archive in "$TMP/release"/*.tar.gz; do
+  minisign -S -l -s "$TMP/secret/backup.key" -m "$archive" \
+    -t "infinidysk $TAG $(basename "$archive")" > /dev/null
+done
+refuses "no key in $TMP/keys accepts the signature of" bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/keys"
+
+# A file minisign cannot read stops the check with its own message, not as a wrong key.
+release
+sign_with backup "" "$TAG" "$TMP/release" > /dev/null 2>&1
+mkdir "$TMP/damaged"
+cp "$TMP/keys/backup.pub" "$TMP/damaged/backup.pub"
+printf 'not a key\n' > "$TMP/damaged/bad.pub"
+refuses "minisign cannot check" bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/damaged"
+printf 'not a signature\n' > "$TMP/release/$X64.minisig"
+refuses "minisign cannot check $X64" bash "$VERIFY" "$TAG" "$TMP/release" "$TMP/keys"
 
 # The key folder must hold each key once, and at least one.
 release
