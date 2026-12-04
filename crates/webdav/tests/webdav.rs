@@ -329,6 +329,25 @@ async fn serves_the_tree_over_webdav() {
             StatusCode::FORBIDDEN
         );
     }
+    let r = send(
+        &app,
+        "PROPFIND",
+        job,
+        &[auth[0], ("depth", "Infinity")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::MULTI_STATUS,
+        "depth tokens ignore case"
+    );
+    let r = send(&app, "PROPFIND", "/content/tv/gone", &deep, Vec::new()).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::NOT_FOUND,
+        "a missing download folder"
+    );
 
     let r = send(
         &app,
@@ -641,5 +660,27 @@ async fn a_read_failure_mid_body_logs_one_warning() {
         warnings.0.lock().unwrap().len(),
         1,
         "one warning with a reason"
+    );
+}
+
+#[tokio::test]
+async fn deep_propfind_outlives_the_history_row() {
+    let data = vec![7u8; 100];
+    let (_server, app, _, _, vfs) = setup(&data).await;
+    let ids = vfs.db().history_ids(false).await.unwrap();
+    assert_eq!(vfs.db().delete_history(&ids).await.unwrap(), 1);
+    let r = send(
+        &app,
+        "PROPFIND",
+        "/content/tv/my%20job",
+        &[("authorization", BASIC), ("depth", "infinity")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let xml = String::from_utf8(body(r).await).unwrap();
+    assert!(
+        xml.contains("<D:href>/content/tv/my%20job/nested/a%20%26%20b</D:href>"),
+        "{xml}"
     );
 }

@@ -468,32 +468,37 @@ async fn propfind(
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Response, infinidysk_vfs::Error> {
-    let depth = headers.get("depth").map(HeaderValue::as_bytes);
     let vfs = &dav.vfs;
-    let recursive = depth == Some(b"infinity");
-    let children = depth != Some(b"0");
-    let node = match depth {
-        None | Some(b"0" | b"1") => {
-            let Some(node) = resolve(vfs, path).await? else {
-                return Ok(StatusCode::NOT_FOUND.into_response());
-            };
-            node
-        }
-        Some(b"infinity") if path.starts_with("/content/") && path.split('/').count() == 4 => {
-            let Some(node) = resolve(vfs, path).await? else {
-                return Ok(finite_depth_required());
-            };
-            if let Node::Item(item) = &node
-                && node.kind() == Kind::Dir
-                && dav.queue.db().is_completed_dir(item.id).await?
-            {
-                node
-            } else {
-                return Ok(finite_depth_required());
-            }
-        }
-        _ => return Ok(finite_depth_required()),
+    // RFC 4918 depth tokens match without regard to case.
+    let depth = match headers.get("depth").map(HeaderValue::as_bytes) {
+        Some(b"0") => Depth::Zero,
+        // Missing means infinity (RFC 4918), but clients that omit it expect a listing.
+        Some(b"1") | None => Depth::One,
+        Some(v) if v.eq_ignore_ascii_case(b"infinity") => Depth::Infinity,
+        Some(_) => return Ok(finite_depth_required()),
     };
+    // Infinity lists one download folder, `/content/<category>/<job>`, and nothing wider.
+    if depth == Depth::Infinity && !(path.starts_with("/content/") && path.split('/').count() == 4)
+    {
+        return Ok(finite_depth_required());
+    }
+    let Some(node) = resolve(vfs, path).await? else {
+        return Ok(StatusCode::NOT_FOUND.into_response());
+    };
+    if depth == Depth::Infinity {
+        // A download folder keeps its job after the history row is pruned or cleared.
+        let download = match &node {
+            Node::Item(item) if node.kind() == Kind::Dir => {
+                dav.queue.db().job_at(&item.path).await?.is_some()
+            }
+            _ => false,
+        };
+        if !download {
+            return Ok(finite_depth_required());
+        }
+    }
+    let recursive = depth == Depth::Infinity;
+    let children = depth != Depth::Zero;
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">",
     );
@@ -520,6 +525,13 @@ async fn propfind(
         xml,
     )
         .into_response())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    Zero,
+    One,
+    Infinity,
 }
 
 fn finite_depth_required() -> Response {
