@@ -60,6 +60,12 @@ impl Breaker {
         })
     }
 
+    /// Closes the circuit and restarts the cooldown ladder: a connection to the
+    /// provider was just opened on request.
+    pub(crate) fn reset(&self) {
+        *self.lock() = State::closed(INITIAL_COOLDOWN);
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

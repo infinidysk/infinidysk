@@ -129,6 +129,24 @@ pub struct WorkloadStats {
     pub latency: [u64; LATENCY_BUCKETS],
 }
 
+/// Why a provider's new connects wait.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PauseKind {
+    /// The provider refused the login: the credentials or the account.
+    Login,
+    /// The provider had no free connection while none of ours was open.
+    Limit,
+}
+
+/// A provider whose new connects wait. One connect tries again when `retry_in` ends.
+#[derive(Clone, Debug)]
+pub struct Paused {
+    pub kind: PauseKind,
+    pub retry_in: Duration,
+    /// The refusal, worded for the person who set the provider up.
+    pub reason: Arc<str>,
+}
+
 #[derive(Clone, Debug)]
 pub struct ProviderStats {
     /// Stable for the process lifetime; matches trace `provider` fields.
@@ -159,6 +177,9 @@ pub struct ProviderStats {
     pub connected: bool,
     /// Why the last connect failed with no connection open; cleared when one opens.
     pub connect_error: Option<Arc<str>>,
+    /// Set while new connects wait after the provider refused the login or had no free
+    /// connection.
+    pub paused: Option<Paused>,
     /// Indexed like [`Workload::ALL`].
     pub workloads: [WorkloadStats; WORKLOADS],
 }
@@ -180,9 +201,13 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
         Error::NotFound => return Outcome::NotFound,
         Error::Timeout => Reason::Timeout,
         Error::AuthRejected { .. } => Reason::Auth,
-        Error::Io(_) | Error::Closed | Error::Tls(_) | Error::Proxy(_) | Error::Tunnel(_) => {
-            Reason::Network
-        }
+        // A refused connection, like the provider hanging up.
+        Error::Io(_)
+        | Error::Closed
+        | Error::Tls(_)
+        | Error::Proxy(_)
+        | Error::Tunnel(_)
+        | Error::ConnectionLimit { .. } => Reason::Network,
         Error::Protocol | Error::WrongArticle | Error::Status { .. } => Reason::Protocol,
         // ponytail: a misplaced copy counts as corrupt; give it its own reason if the
         // provider page needs to tell them apart.

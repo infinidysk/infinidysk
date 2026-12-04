@@ -651,7 +651,13 @@ impl Connection {
         *stage = Stage::Greeting;
         match conn.read_status().await? {
             200 | 201 => {}
-            code => return Err(conn.unexpected(code)),
+            code => {
+                let reply = conn.reply();
+                return Err(match greeting_reply(code, &reply) {
+                    Refusal::Limit => Error::ConnectionLimit { code, reply },
+                    _ => Error::Status { code, reply },
+                });
+            }
         }
         let greeted = Instant::now();
         *stage = Stage::Auth;
@@ -1038,7 +1044,7 @@ impl Connection {
         match self.read_status().await? {
             281 => return Ok(()),
             381 => {}
-            code => return Err(self.rejected(code)),
+            code => return Err(self.login_failed(code, password)),
         }
         self.write_buf.extend_from_slice(b"AUTHINFO PASS ");
         self.write_buf.extend_from_slice(password.as_bytes());
@@ -1046,7 +1052,7 @@ impl Connection {
         self.flush().await?;
         match self.read_status().await? {
             281 => Ok(()),
-            code => Err(self.rejected(code)),
+            code => Err(self.login_failed(code, password)),
         }
     }
 
@@ -1119,23 +1125,29 @@ impl Connection {
         }
     }
 
-    fn rejected(&self, code: u16) -> Error {
-        Error::AuthRejected {
-            code,
-            reply: self.reply(),
+    /// A failed AUTHINFO reply as a rejected login, a connection limit, or an
+    /// unexplained status. Classified on the server's own words; the password is masked
+    /// in the whole reply before it is cut to length, in case the server echoes it.
+    fn login_failed(&self, code: u16, password: &str) -> Error {
+        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
+        let refusal = login_reply(code, &text);
+        let reply = if password.is_empty() {
+            clean_reply(&text)
+        } else {
+            clean_reply(&text.replace(password, "***"))
+        };
+        match refusal {
+            Refusal::Limit => Error::ConnectionLimit { code, reply },
+            Refusal::Login => Error::AuthRejected { code, reply },
+            Refusal::Unexplained => Error::Status { code, reply },
         }
     }
 
     /// Text of the status line just read, cleaned for logs.
     fn reply(&self) -> Box<str> {
-        let text = String::from_utf8_lossy(self.line.get(3..).unwrap_or_default());
-        let reply: String = text.chars().filter(|c| !c.is_control()).collect();
-        let reply = reply.trim();
-        let mut end = reply.len().min(MAX_REPLY_LEN);
-        while !reply.is_char_boundary(end) {
-            end -= 1;
-        }
-        reply[..end].into()
+        clean_reply(&String::from_utf8_lossy(
+            self.line.get(3..).unwrap_or_default(),
+        ))
     }
 
     /// Skips lines through the article terminator.
@@ -1152,6 +1164,98 @@ impl Connection {
         self.drain().await?;
         Err(error)
     }
+}
+
+/// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
+fn clean_reply(text: &str) -> Box<str> {
+    let reply: String = text.chars().filter(|c| !c.is_control()).collect();
+    let reply = reply.trim();
+    let mut end = reply.len().min(MAX_REPLY_LEN);
+    while !reply.is_char_boundary(end) {
+        end -= 1;
+    }
+    reply[..end].into()
+}
+
+/// What a refused greeting or login says about the provider.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// No free connection for this account; the login itself may be fine.
+    Limit,
+    /// The credentials or the account were refused.
+    Login,
+    /// Nothing definite: treated like any other failed connect.
+    Unexplained,
+}
+
+/// A greeting other than 200 or 201: only explicit connection-limit text is definite.
+fn greeting_reply(code: u16, reply: &str) -> Refusal {
+    if matches!(code, 400 | 481 | 482 | 502) && names_connection_limit(reply) {
+        Refusal::Limit
+    } else {
+        Refusal::Unexplained
+    }
+}
+
+/// A refused `AUTHINFO USER` or `AUTHINFO PASS`. Connection-limit text comes first:
+/// providers send it with 481 too (as SABnzbd and the C# client also treat it).
+fn login_reply(code: u16, reply: &str) -> Refusal {
+    match code {
+        400 | 481 | 482 | 502 if names_connection_limit(reply) => Refusal::Limit,
+        // RFC 4643 §2.3.2: 481 rejected, 482 out of sequence; RFC 2980: 452 rejected.
+        452 | 481 | 482 => Refusal::Login,
+        500 | 502 if names_login_problem(reply) => Refusal::Login,
+        _ => Refusal::Unexplained,
+    }
+}
+
+/// "Too many connections", "connection limit (8) reached", "maximum 20 connections".
+/// Byte and download quotas are account problems, not connection limits.
+fn names_connection_limit(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    if ["quota", "byte", "download"]
+        .iter()
+        .any(|w| lower.contains(w))
+    {
+        return false;
+    }
+    let words: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect();
+    let connections = |w: &&str| matches!(*w, "connection" | "connections" | "sessions" | "logins");
+    words.iter().enumerate().any(|(i, word)| {
+        let ahead = |skip: usize, within: usize| words.iter().skip(i + skip).take(within);
+        match *word {
+            "connection" | "connections" => words.get(i + 1) == Some(&"limit"),
+            "too" if words.get(i + 1) == Some(&"many") => {
+                ahead(2, 3).any(|w| connections(w) || *w == "users")
+            }
+            "max" | "maximum" => ahead(1, 3).any(connections),
+            _ => false,
+        }
+    })
+}
+
+/// Words a 500 or 502 to AUTHINFO uses for refused credentials or a closed account.
+fn names_login_problem(reply: &str) -> bool {
+    let lower = reply.to_ascii_lowercase();
+    [
+        "username",
+        "password",
+        "authen",
+        "invalid",
+        "access denied",
+        "account",
+        "expired",
+        "suspended",
+        "disabled",
+        "credits",
+        "paym",
+        "quota",
+    ]
+    .iter()
+    .any(|w| lower.contains(w))
 }
 
 pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
