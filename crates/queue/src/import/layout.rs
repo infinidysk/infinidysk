@@ -37,7 +37,8 @@ pub(super) async fn layout(
     let mut short = gap || first.total.is_some_and(|t| u64::from(t) > n);
     let tail = usize::try_from(n - 1).expect("segment count came from a Vec");
     // The listing is then not the posted order, and only decoded offsets can place it.
-    // The last article is still read: it can show the posted size and part count wrong.
+    // For a RAR volume or a file PAR2 sizes, the last article is still read first: it can
+    // show the posted size and part count wrong.
     let repeated = {
         let mut seen = HashSet::with_capacity(ids.len());
         !ids.iter().all(|id| seen.insert(id.as_str()))
@@ -48,7 +49,7 @@ pub(super) async fn layout(
             file = name,
             segments = n,
             reason = "the NZB lists the same article more than once",
-            "placing segments by their decoded offsets"
+            "not trusting the listed order"
         );
     }
     let uniform = |ids: Vec<String>, last: u64| -> Vec<(String, u64)> {
@@ -75,7 +76,10 @@ pub(super) async fn layout(
             ids.into_iter().map(|id| (id, last)).collect()
         }
         // No expected offset: a wrong part must reach `measure`, not look missing.
-        _ if n > 1 && first.offset == 0 && (last.is_some() || archive || proven.is_some()) => {
+        _ if n > 1
+            && first.offset == 0
+            && (archive || proven.is_some() || (last.is_some() && !repeated)) =>
+        {
             match (last, fetch(job, &ids[tail], None).await?) {
                 (Some(last), Some(b))
                     if !repeated && b.offset == part * (n - 1) && b.data.len() as u64 == last =>
@@ -85,7 +89,7 @@ pub(super) async fn layout(
                     uniform(ids, last)
                 }
                 // The STAT check confirms the miss and drops the file.
-                (Some(last), None) => uniform(ids, last),
+                (Some(last), None) if !repeated => uniform(ids, last),
                 (_, Some(b))
                     if !repeated
                         && b.offset == part * (n - 1)
@@ -206,8 +210,13 @@ async fn measure(
         // end nothing is asked unless an unused entry reaches past it.
         if found.is_none() && (!complete(end) || beyond(&unused, end)) {
             let mut spare = true;
+            // An id listed twice names one article: asked once here.
+            let mut asked = HashSet::new();
             for (i, offset, _) in listed() {
                 if alone(offset) && !std::mem::take(&mut spare) {
+                    continue;
+                }
+                if !asked.insert(ids[i].as_str()) {
                     continue;
                 }
                 if let Some(len) = copy_at(job, &ids[i], end).await? {

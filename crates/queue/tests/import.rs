@@ -1646,12 +1646,36 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
     let got: Vec<_> = f.segments.items.iter().map(|s| s.size).collect();
     assert_eq!(got, [1000; 5]);
     // Each offset from the provider that holds it.
-    let vfs = vfs_on(&first, &db);
+    let vfs = vfs_over(&[&first, &second], &db);
     let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await.unwrap();
-    assert_eq!(bytes[..2000], data[..2000]);
-    assert_eq!(bytes[3000..], data[3000..]);
+    assert!(bytes == data, "the clip reads back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_nzb_file_with_a_repost_in_place_of_a_lacking_part_fails_when_read() {
+    let clip = post("c", "Clip.mkv", &mkv(200_000, 1), 1000);
+    let release = nzb(&[("Clip.mkv", &clip, 200_000, 1000)]);
+    let inner = post("n", "release.nzb", &release, 1000);
+    let last = inner.len() - 1;
+    assert!(last > 4, "{last}");
+    // The third part left out, a repost of the last listed after the first: the count
+    // and both ends fit, so the layout is trusted. Reading the NZB file finds the shift.
+    let mut repost = inner[last].clone();
+    repost.message_id = "repost@test".to_owned();
+    let listed = [&inner[..1], &[repost.clone()], &inner[1..2], &inner[3..]].concat();
+    let outer = nzb(&[("release.nzb", &listed, release.len(), 1000)]);
+    let (_server, queue) = setup([clip, inner, vec![repost]].concat()).await;
+    let db = queue.db().clone();
+
+    let history = run(&queue, &db, &outer).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let reason = history.fail_message.unwrap();
+    assert!(
+        reason.contains("no provider has a segment posted where the layout puts it"),
+        "{reason}"
+    );
 }
 
 /// Imports a post of `parts` parts whose NZB leaves out the parts in `lacking` and lists
@@ -3501,32 +3525,39 @@ async fn import_encrypted_7z(
 
 /// A VFS over `db` that reads from `server`.
 fn vfs_on(server: &LoopbackServer, db: &Db) -> infinidysk_vfs::Vfs {
-    let endpoint = Endpoint::new(
-        "127.0.0.1",
-        server.addr().port(),
-        TlsMode::Plain,
-        None,
-        Duration::from_secs(5),
-    )
-    .unwrap();
-    let pool = Pool::new(
-        endpoint,
-        PoolConfig {
-            max_connections: 4,
-            pipeline_depth: 4,
-            idle_timeout: Duration::from_secs(5),
-            min_connections: 0,
-        },
-        Downloads::new(32),
-    )
-    .unwrap();
-    let client = Client::new([Provider {
-        pool,
-        key: String::new(),
-        name: String::new(),
-        priority: 0,
-        backbone: None,
-    }]);
+    vfs_over(&[server], db)
+}
+
+/// A vfs whose providers are `servers`, tried in order.
+fn vfs_over(servers: &[&LoopbackServer], db: &Db) -> infinidysk_vfs::Vfs {
+    let client = Client::new(servers.iter().zip(0..).map(|(server, priority)| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pool = Pool::new(
+            endpoint,
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .unwrap();
+        Provider {
+            pool,
+            key: format!("p{priority}"),
+            name: String::new(),
+            priority,
+            backbone: None,
+        }
+    }));
     infinidysk_vfs::Vfs::new(
         db.clone(),
         Arc::new(client),
