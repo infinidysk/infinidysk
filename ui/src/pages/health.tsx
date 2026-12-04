@@ -1,5 +1,5 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { type ReactNode, useState } from "react";
+import { type ReactNode, useEffect, useState } from "react";
 import { Link } from "react-router";
 import { Search, Stethoscope, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
@@ -24,6 +24,7 @@ import {
   PAGE,
   PageHeader,
   Pager,
+  pageWithin,
   Panel,
   ReleaseName,
   Status,
@@ -78,7 +79,7 @@ const stateHints: Record<Schemas["ItemHealth"], string> = {
   suspect: "A check found missing articles. A second check 15 minutes later confirms them before any repair starts.",
   repairing: "Missing articles are confirmed, and a replacement is being requested from the Arr that imported the file.",
   hidden: "An Arr is fetching a replacement. The file is hidden from the library until it arrives.",
-  action_needed: "Automatic repair could not fix these files. They are listed under Needs attention.",
+  action_needed: "Automatic repair could not fix these files. They are listed under Needs action.",
   ignored: "Not a media file, so it is not checked.",
 };
 
@@ -183,11 +184,18 @@ function Reconcile() {
 
 function Attention() {
   const client = useQueryClient();
-  const query = { state: "action_needed" as const, sort: "added" as const, order: "desc" as const, limit: PAGE };
+  const [offset, setOffset] = useState(0);
+  const query = { limit: PAGE, offset };
   const list = useQuery({
-    queryKey: ["files", query],
-    queryFn: () => body(api.GET("/api/v1/files", { params: { query } })),
+    queryKey: ["health", "action-needed", query],
+    queryFn: () => body(api.GET("/api/v1/health/action-needed", { params: { query } })),
+    placeholderData: keepPreviousData,
   });
+  const total = list.data?.total ?? 0;
+  // Handled files leave the list; once a page empties, show the one before it.
+  useEffect(() => {
+    if (list.data) setOffset((current) => pageWithin(current, list.data.total));
+  }, [list.data]);
   const act = useMutation({
     mutationFn: ({ id, action }: { id: string; action: "check" | "repair" }) =>
       action === "check"
@@ -195,51 +203,74 @@ function Attention() {
         : body(api.POST("/api/v1/files/{id}/repair", { params: { path: { id } } })),
     onSuccess: (_, { action }) => {
       toast.success(action === "check" ? "Health check started" : "Repair started");
+      void client.invalidateQueries({ queryKey: ["health"] });
       void client.invalidateQueries({ queryKey: ["files"] });
-      void client.invalidateQueries({ queryKey: ["health", "summary"] });
     },
   });
-  if (!list.data?.entries.length) return null;
+  if (!list.data || total === 0) return null;
+  const files = list.data.files;
   return (
     <section className="mb-6">
-      <h2 className="mb-1 font-medium">Needs attention</h2>
+      <h2 className="mb-1 font-medium">
+        Needs action <span className="text-muted-foreground tabular-nums">{total.toLocaleString()}</span>
+      </h2>
       <p className="text-muted-foreground mb-3">
-        Automatic repair gave up on these files. They stay in the library until you re-check, replace or remove them.
+        Automatic repair gave up on these files. Re-check starts the check and repair again. Try another replacement asks
+        the Arr for a different release now.
       </p>
       {act.isError && <Failure error={act.error} className="mb-3" />}
-      <Panel>
+      {files.length > 0 && (
+        <p className="text-muted-foreground mb-2 tabular-nums">
+          {total.toLocaleString()} {total === 1 ? "file" : "files"} · showing {offset + 1}–{offset + files.length}
+        </p>
+      )}
+      <Panel className={cn(list.isFetching && "opacity-80")}>
         <Table>
+          <TableHeader>
+            <TableRow>
+              <TableHead>Item</TableHead>
+              <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
+              <TableHead className="w-20">
+                <span className="sr-only">Actions</span>
+              </TableHead>
+            </TableRow>
+          </TableHeader>
           <TableBody>
-            {list.data.entries.map((entry) => (
-              <TableRow key={entry.path}>
-                <Item name={entry.name} category={entry.category} id={entry.item_id ?? undefined}>
-                  {entry.health?.message && <div className="text-muted-foreground truncate text-xs">{entry.health.message}</div>}
-                </Item>
-                <TableCell className="w-20">
-                  {entry.item_id && (
+            {files.map((file) => {
+              const why = file.reason ?? file.latest?.message;
+              return (
+                <TableRow key={file.item_id}>
+                  <Item name={file.name} category={file.category} id={file.item_id}>
+                    {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
+                  </Item>
+                  <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
+                    {ago(file.added)}
+                  </TableCell>
+                  <TableCell>
                     <div className="flex justify-end gap-2">
                       <IconButton
                         label="Re-check health"
                         disabled={act.isPending}
-                        onClick={() => act.mutate({ id: entry.item_id!, action: "check" })}
+                        onClick={() => act.mutate({ id: file.item_id, action: "check" })}
                       >
                         <Stethoscope />
                       </IconButton>
                       <IconButton
                         label="Try another replacement"
                         disabled={act.isPending}
-                        onClick={() => act.mutate({ id: entry.item_id!, action: "repair" })}
+                        onClick={() => act.mutate({ id: file.item_id, action: "repair" })}
                       >
                         <Wrench />
                       </IconButton>
                     </div>
-                  )}
-                </TableCell>
-              </TableRow>
-            ))}
+                  </TableCell>
+                </TableRow>
+              );
+            })}
           </TableBody>
         </Table>
       </Panel>
+      <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
     </section>
   );
 }

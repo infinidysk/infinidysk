@@ -566,6 +566,11 @@ export function CheckStatus({ check }: { check: { result: Schemas["CheckResult"]
   );
 }
 
+/** `offset` while it is inside a list of `total` rows; otherwise the list's last page, so a list that shrank stays in view. */
+export function pageWithin(offset: number, total: number) {
+  return offset < total ? offset : Math.max(0, Math.ceil(total / PAGE) - 1) * PAGE;
+}
+
 export function Pager({ offset, more, onChange }: { offset: number; more: boolean; onChange: (offset: number) => void }) {
   if (offset === 0 && !more) return null;
   return (
