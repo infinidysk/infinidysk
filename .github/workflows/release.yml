@@ -106,6 +106,16 @@ jobs:
             exit 1
           fi
           echo "linux-$ARCH: the binary needs at most GLIBC_$newest (floor GLIBC_$floor)"
+      - name: Check that the binary holds no test hook
+        run: |
+          set -euo pipefail
+          # The in-app update has test hooks (crates/infinidysk/src/update/hooks.rs). They
+          # exist in debug builds only; a release binary must not hold their names.
+          if grep -a -q 'INFINIDYSK_TEST_' "$RUNNER_TEMP/$ARCHIVE/infinidysk"; then
+            echo "::error::linux-$ARCH: the release binary holds a test hook (INFINIDYSK_TEST_)"
+            exit 1
+          fi
+          echo "linux-$ARCH: no test hook in the binary"
       - name: Smoke run on Debian 13 and Ubuntu 24.04
         run: |
           set -euo pipefail

@@ -2,8 +2,11 @@
 //! this install gets it.
 
 pub mod api;
+#[cfg(debug_assertions)]
+pub mod hooks;
 pub mod install;
 pub mod stage;
+pub mod swap;
 
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
@@ -65,6 +68,50 @@ pub enum Failure {
     DoesNotRun,
     NotWritable,
     NoSpace,
+    /// The new version did not start after it changed the database; nothing goes back by
+    /// itself.
+    NoWayBack,
+    /// A stop signal or a power loss ended the update before the files changed.
+    Interrupted,
+    /// A file could not be kept, put in place or put back.
+    SwapFailed,
+    /// The new version did not start; the old one is back.
+    StartFailed,
+    /// The new version was not ready in time; the old one is back.
+    StartTimeout,
+}
+
+impl Failure {
+    /// The word as the API writes it, for the `reason` field of a log line.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::NoNetwork => "no_network",
+            Self::NotPublished => "not_published",
+            Self::RateLimited => "rate_limited",
+            Self::TooLarge => "too_large",
+            Self::BadSignature => "bad_signature",
+            Self::UnknownKey => "unknown_key",
+            Self::WrongRelease => "wrong_release",
+            Self::BadArchive => "bad_archive",
+            Self::DoesNotRun => "does_not_run",
+            Self::NotWritable => "not_writable",
+            Self::NoSpace => "no_space",
+            Self::NoWayBack => "no_way_back",
+            Self::Interrupted => "interrupted",
+            Self::SwapFailed => "swap_failed",
+            Self::StartFailed => "start_failed",
+            Self::StartTimeout => "start_timeout",
+        }
+    }
+}
+
+/// The version this process runs as: [`VERSION`], always, in a release build.
+pub fn running() -> &'static str {
+    #[cfg(debug_assertions)]
+    if let Some(version) = hooks::version() {
+        return version;
+    }
+    VERSION
 }
 
 #[derive(Default)]
@@ -81,6 +128,14 @@ impl Updates {
     /// Checks at once and then hourly until `cancel`; does nothing for a build without a commit
     /// or for an unreleased build, which may share its commit with a published release.
     pub async fn run(&self, cancel: CancellationToken) {
+        #[cfg(debug_assertions)]
+        if let Some(hook) = hooks::update() {
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(Update {
+                version: hook.offered.clone(),
+                url: format!("{RELEASE_URL}{}", hook.offered),
+            });
+            return;
+        }
         let (Some(commit), None) = (COMMIT, BUILD) else {
             return;
         };

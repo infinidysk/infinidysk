@@ -350,7 +350,17 @@ pub enum Exit {
     /// The admin API asked for a restart, to apply settings read only at startup or a
     /// restore, or a restored database did not open and boot rolls it back.
     Restart,
+    /// The admin API asked to install a downloaded release. The plan is in the update
+    /// marker; see [`crate::update::swap`].
+    Update,
 }
+
+/// The PostgreSQL server could not be reached at startup, or would not take a connection
+/// yet. Nothing about this binary caused that, so a new version that meets it is not put
+/// back.
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct DatabaseUnreachable(String);
 
 /// Serves until `cancel` fires, then unmounts and closes the database.
 ///
@@ -408,6 +418,22 @@ pub async fn serve(
     vars: impl IntoIterator<Item = (String, String)>,
     cancel: CancellationToken,
 ) -> anyhow::Result<Exit> {
+    serve_with(listener, boot, vars, cancel, || {}).await
+}
+
+/// [`serve`], and calls `ready` once when startup is done: the database is open and
+/// migrated, the settings are loaded, the providers, the queue and sign-in have started,
+/// and the HTTP server is about to accept. A new version is then past the point where the
+/// old one comes back. The mount may still fail after it; that is no startup error.
+pub async fn serve_with(
+    listener: TcpListener,
+    boot: &Boot,
+    vars: impl IntoIterator<Item = (String, String)>,
+    cancel: CancellationToken,
+    ready: impl FnOnce() + Send,
+) -> anyhow::Result<Exit> {
+    #[cfg(debug_assertions)]
+    crate::update::hooks::start().await?;
     let vars: Vec<(String, String)> = vars.into_iter().collect();
     let Opened {
         overrides,
@@ -672,6 +698,7 @@ pub async fn serve(
         let cancel = cancel.clone();
         tokio::spawn(async move { updates.run(cancel).await })
     };
+    let updater = Arc::new(crate::update::api::Updater::new(&boot.home, db.is_postgres()).await);
     let database = crate::database::Migrator::new(
         db.clone(),
         boot,
@@ -699,7 +726,7 @@ pub async fn serve(
         maintenance,
         backups,
         updates,
-        install: crate::update::install::Install::detect().await,
+        updater: Arc::clone(&updater),
         database: Arc::clone(&database),
         leftovers: Arc::new(crate::upgrade::leftovers::Leftovers::new(
             boot.config_dir.clone(),
@@ -723,6 +750,7 @@ pub async fn serve(
     }
     drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
+    ready();
     let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT);
     let server = axum::serve(listener, crate::listener::WithPeer(app))
         .with_graceful_shutdown(cancel.clone().cancelled_owned());
@@ -777,9 +805,12 @@ pub async fn serve(
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
+    // A restart asked for at the same time wins; the next start drops the planned update.
     served.map(|()| {
         if restart.load(Ordering::Relaxed) {
             Exit::Restart
+        } else if updater.installing() {
+            Exit::Update
         } else {
             Exit::Stopped
         }
@@ -823,6 +854,12 @@ async fn open(
     let db = match Db::connect(&boot.database_url).await {
         Ok(db) => db,
         Err(error) => {
+            // Only a server that is down or busy excuses a new version. A URL, TLS or login
+            // failure can be its fault, so that still puts the old version back.
+            let unreachable = matches!(
+                &error,
+                infinidysk_db::Error::PostgresConnect(failure) if failure.is_unreachable()
+            );
             // Only text leaves here: the URL can hold a password.
             let reason = crate::database::reason(&error.into(), &boot.database_url);
             if pending.swapped() {
@@ -830,7 +867,12 @@ async fn open(
                 crate::backup::boot::begin_roll_back(boot, pending, &reason)?;
                 return Ok(ControlFlow::Break(Exit::Restart));
             }
-            return Err(anyhow::anyhow!(reason).context("opening the database"));
+            let error = if unreachable {
+                anyhow::Error::new(DatabaseUnreachable(reason))
+            } else {
+                anyhow::anyhow!(reason)
+            };
+            return Err(error.context("opening the database"));
         }
     };
     // Past `finish` a restore no longer rolls back, so its settings must load first.

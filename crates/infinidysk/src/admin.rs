@@ -74,7 +74,7 @@ pub struct Admin {
     pub maintenance: Arc<crate::maintenance::Maintenance>,
     pub backups: Arc<crate::backup::Backups>,
     pub updates: Arc<crate::update::Updates>,
-    pub install: crate::update::install::Install,
+    pub updater: Arc<crate::update::api::Updater>,
     pub database: Arc<crate::database::Migrator>,
     pub leftovers: Arc<upgrade::leftovers::Leftovers>,
     /// Ends event streams at shutdown.
@@ -163,6 +163,8 @@ pub struct Admin {
         status::get_status,
         release_notes::get_release_notes,
         crate::update::api::get_update,
+        crate::update::api::post_update,
+        crate::update::api::post_install,
         status::post_restart,
         arr::get_arr_status,
         arr::post_arr_discover,
@@ -369,7 +371,14 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
             "/api/v1/release-notes",
             get(release_notes::get_release_notes),
         )
-        .route("/api/v1/update", get(crate::update::api::get_update))
+        .route(
+            "/api/v1/update",
+            get(crate::update::api::get_update).post(crate::update::api::post_update),
+        )
+        .route(
+            "/api/v1/update/install",
+            post(crate::update::api::post_install),
+        )
         .route("/api/v1/restart", post(status::post_restart))
         .route("/api/v1/arr/status", get(arr::get_arr_status))
         .route("/api/v1/arr/discover", post(arr::post_arr_discover))
