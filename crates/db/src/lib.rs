@@ -14,7 +14,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use infinidysk_core::{BlobId, ItemId, ItemKind, name::fold};
 use sqlx::postgres::{PgConnectOptions, PgPool, PgPoolOptions};
 use sqlx::sqlite::{
-    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+    SqliteConnectOptions, SqliteJournalMode, SqliteOpenHandles, SqlitePool, SqlitePoolOptions,
+    SqliteSynchronous,
 };
 use tokio::sync::{Mutex, OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, broadcast};
 use uuid::Uuid;
@@ -216,6 +217,46 @@ impl Error {
     }
 }
 
+/// Opens a SQLite pool whose connections count their handles in the returned counter.
+async fn sqlite_pool(
+    pool: SqlitePoolOptions,
+    options: SqliteConnectOptions,
+) -> Result<(SqlitePool, SqliteOpenHandles), sqlx::Error> {
+    let handles = SqliteOpenHandles::new();
+    let pool = pool.connect_lazy_with(options.open_handles(&handles));
+    // As `connect_with` does: one connection proves the database opens.
+    if let Err(error) = pool.acquire().await {
+        close_sqlite(&pool, &handles).await;
+        return Err(error);
+    }
+    Ok((pool, handles))
+}
+
+/// Closes a SQLite pool and waits until no connection holds the database files open.
+///
+/// `close` alone can return while a connection still closes its handle on its own
+/// thread: one whose connect was abandoned (its query's task stopped, or the acquire
+/// timed out), or one dropped without `close`. Whoever moves the files next would take
+/// the WAL file along.
+async fn close_sqlite(pool: &SqlitePool, handles: &SqliteOpenHandles) {
+    pool.close().await;
+    handles.closed().await;
+}
+
+/// Applies migrations and backfills; returns whether a repair patch exists.
+async fn prepared(pool: &Pool) -> Result<bool, Error> {
+    migrated(match pool {
+        Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
+        Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
+    })?;
+    fold::backfill(pool).await?;
+    let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
+    Ok(match pool {
+        Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+        Pool::Postgres(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+    })
+}
+
 /// A migration history this build does not know is another build's schema.
 fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error> {
     match result {
@@ -230,6 +271,9 @@ fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error
 #[derive(Clone, Debug)]
 pub struct Db {
     pool: Pool,
+    /// The SQLite pool's open handles; [`Db::close`] waits for them. Stays empty on
+    /// PostgreSQL.
+    sqlite_handles: SqliteOpenHandles,
     changes: broadcast::Sender<Change>,
     listings: broadcast::Sender<ListingChange>,
     // ponytail: serializes reservations within this process; one process owns the
@@ -662,6 +706,7 @@ impl Db {
     /// Opens `sqlite:<path>` (created if missing) or `postgres://…` and applies migrations.
     pub async fn connect(url: &str) -> Result<Self, Error> {
         check_postgres_url(url)?;
+        let mut sqlite_handles = SqliteOpenHandles::new();
         let pool = if url.starts_with("sqlite:") {
             // A SQLite URL holds no password, so its driver text stays.
             let options = SqliteConnectOptions::from_str(url)
@@ -673,12 +718,10 @@ impl Db {
                 .foreign_keys(true);
             // No server can drop an idle in-process connection, so skip the checkout
             // ping: it nearly doubled single-lookup latency in measurements.
-            Pool::Sqlite(
-                SqlitePoolOptions::new()
-                    .test_before_acquire(false)
-                    .connect_with(options)
-                    .await?,
-            )
+            let (pool, handles) =
+                sqlite_pool(SqlitePoolOptions::new().test_before_acquire(false), options).await?;
+            sqlite_handles = handles;
+            Pool::Sqlite(pool)
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             let options = PgConnectOptions::from_str(url)
                 .map_err(|_| Error::PostgresConnect(ConnectFailure::InvalidUrl))?;
@@ -694,18 +737,21 @@ impl Db {
         } else {
             return Err(Error::UnsupportedUrl);
         };
-        migrated(match &pool {
-            Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
-            Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
-        })?;
-        fold::backfill(&pool).await?;
-        let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
-        let repair_present: bool = match &pool {
-            Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
-            Pool::Postgres(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+        let repair_present = match prepared(&pool).await {
+            Ok(present) => present,
+            Err(error) => {
+                // Closed before the caller moves the files: a dropped pool closes its
+                // connections later, on their own threads.
+                match &pool {
+                    Pool::Sqlite(pool) => close_sqlite(pool, &sqlite_handles).await,
+                    Pool::Postgres(pool) => pool.close().await,
+                }
+                return Err(error);
+            }
         };
         Ok(Self {
             pool,
+            sqlite_handles,
             changes: broadcast::channel(CHANGES).0,
             listings: broadcast::channel(LISTING_EVENTS).0,
             searches: Arc::default(),
@@ -847,8 +893,12 @@ impl Db {
         }
     }
 
+    /// Closes the pool. On SQLite, returns once no connection holds the files open.
     pub async fn close(&self) {
-        on!(self, pool => pool.close().await);
+        match &self.pool {
+            Pool::Sqlite(pool) => close_sqlite(pool, &self.sqlite_handles).await,
+            Pool::Postgres(pool) => pool.close().await,
+        }
     }
 
     /// Starts a transaction that reads, then writes. A deferred SQLite one fails with
