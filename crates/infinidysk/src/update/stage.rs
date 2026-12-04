@@ -445,7 +445,9 @@ fn extract(archive: &Path, into: &Path, top: &str, version: &str, max: u64) -> R
     let mut top_seen = false;
     let mut written = [false; FILES.len()];
     let mut left = max;
-    for entry in tar.entries().map_err(unreadable)? {
+    // Raw: a long name or PAX record comes as an entry of its own kind, and is refused below
+    // like any other. Not raw, the reader loads such a record into memory whole, however large.
+    for entry in tar.entries().map_err(unreadable)?.raw(true) {
         let mut entry = entry.map_err(unreadable)?;
         let path = entry.path().map_err(unreadable)?.into_owned();
         let kind = entry.header().entry_type();
