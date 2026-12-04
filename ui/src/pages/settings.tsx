@@ -76,6 +76,8 @@ function randomKey(): string {
 
 const isObject = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
 const same = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b);
+/** The value at a dotted settings path, like `sab.api_key`. */
+const at = (doc: unknown, path: string): unknown => path.split(".").reduce((v, k) => (isObject(v) ? v[k] : undefined), doc);
 
 /** Moves `draft` onto `next`: takes the server's value wherever the user left `base` untouched. */
 function rebase(draft: unknown, base: unknown, next: unknown): unknown {
@@ -625,6 +627,8 @@ export function Settings() {
   const [refused, setRefused] = useState<PreviewRequest | null>(null);
   // The server document the draft started from, so updates from elsewhere keep the user's edits.
   const base = useRef<Doc | null>(null);
+  // The draft the last save sent, so a field error goes once the user edits that field.
+  const submitted = useRef<Doc | null>(null);
   useEffect(() => {
     if (!settings.data) return;
     const next = settings.data.settings;
@@ -688,6 +692,7 @@ export function Settings() {
     }
     // Only what this page changed, on the revision it was read at: a stale page must not
     // revert the provider proxy or any other setting saved elsewhere.
+    submitted.current = draft;
     save.mutate({ revision: view.revision, changes: changed(draft, view.settings) }, {
       onSuccess: (view) => {
         reset(view.settings);
@@ -702,9 +707,11 @@ export function Settings() {
       <Locked locked={locked(path)} />
     </>
   );
-  /** The save error, on the field it is about. */
+  /** The save error, on the field it is about, until that field changes. */
   const invalid = (path: string) =>
-    save.error instanceof HttpError && save.error.path === path ? save.error.message : undefined;
+    save.error instanceof HttpError && save.error.path === path && same(at(draft, path), at(submitted.current, path))
+      ? save.error.message
+      : undefined;
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
   const addressHint = saved.network.public_url ? "From the Public URL." : "As this browser reaches infinidysk.";
   /** Changes that convert library files go through a preview of the saved settings. */

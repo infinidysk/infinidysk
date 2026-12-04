@@ -349,7 +349,7 @@ function UnreadScope({
             <Locked locked={locked("maintenance.unread_categories")} />
           </>
         }
-        hint="Folder names under /content, as they appear there, one per entry; case does not matter. A folder an enabled Arr downloads into is never included, even when listed."
+        hint="Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed."
         error={invalid("maintenance.unread_categories")}
       >
         <TextList
