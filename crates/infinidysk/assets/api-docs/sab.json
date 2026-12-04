@@ -1,0 +1,1582 @@
+{
+  "openapi": "3.1.0",
+  "info": {
+    "title": "SABnzbd API",
+    "version": "4.5.1",
+    "description": "The SABnzbd-compatible API at `/api` that Sonarr, Radarr and the other Arrs call. infinidysk answers the modes listed here; any other `mode` gets `400 Invalid mode`.\n\n- Every mode needs the SABnzbd API key from Settings › Download client, as `apikey` or in an `X-Api-Key` header, except `version`.\n- Parameters come from the query string, then a form body; every mode also accepts `POST`. Names match without regard to case, and empty values count as absent.\n- Every answer is JSON, whatever `output` asks for.\n- Fields keep the meaning and units SABnzbd gives them, so `mb` is in MiB.\n\nFor scripts, the admin API's queue and history calls are easier to use than this one."
+  },
+  "tags": [
+    {
+      "name": "Information",
+      "description": "Version, configuration and status"
+    },
+    {
+      "name": "Adding NZBs",
+      "description": "Queue an NZB from a file or a URL"
+    },
+    {
+      "name": "Queue",
+      "description": "Jobs waiting or importing"
+    },
+    {
+      "name": "History",
+      "description": "Finished jobs"
+    }
+  ],
+  "security": [
+    {
+      "apikey": []
+    }
+  ],
+  "paths": {
+    "/api?mode=version": {
+      "get": {
+        "operationId": "version",
+        "tags": [
+          "Information"
+        ],
+        "summary": "The SABnzbd version infinidysk answers as",
+        "description": "Not infinidysk's own version. Needs no API key; download clients call it to check the connection.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "version"
+              ],
+              "default": "version"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The version",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "required": [
+                    "status",
+                    "version"
+                  ],
+                  "properties": {
+                    "status": {
+                      "const": true
+                    },
+                    "error": {
+                      "type": "null"
+                    },
+                    "version": {
+                      "type": "string",
+                      "example": "4.5.1"
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          }
+        },
+        "security": []
+      }
+    },
+    "/api?mode=get_config": {
+      "get": {
+        "operationId": "get_config",
+        "tags": [
+          "Information"
+        ],
+        "summary": "Categories and the completed folder",
+        "description": "The parts of SABnzbd's configuration that download clients read. `misc.complete_dir` is where the current import strategy hands jobs off: `completed-symlinks` in the mount, or the STRM folder.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "get_config"
+              ],
+              "default": "get_config"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The configuration",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Config"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=get_cats": {
+      "get": {
+        "operationId": "get_cats",
+        "tags": [
+          "Information"
+        ],
+        "summary": "Category names",
+        "description": "`*` first, then the configured categories.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "get_cats"
+              ],
+              "default": "get_cats"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The categories",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "categories": {
+                      "type": "array",
+                      "items": {
+                        "type": "string"
+                      },
+                      "example": [
+                        "*",
+                        "tv",
+                        "movies"
+                      ]
+                    }
+                  }
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=status": {
+      "get": {
+        "operationId": "status",
+        "tags": [
+          "Information"
+        ],
+        "summary": "Whether the queue is paused, and the completed folder",
+        "description": "A short form of SABnzbd's status. Speed fields are always `0`: streaming has no download to throttle.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "status"
+              ],
+              "default": "status"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=fullstatus": {
+      "get": {
+        "operationId": "fullstatus",
+        "tags": [
+          "Information"
+        ],
+        "summary": "The same answer as `status`",
+        "description": "SABnzbd adds server details here; infinidysk answers like `status`.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "fullstatus"
+              ],
+              "default": "fullstatus"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The status",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Status"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=addfile": {
+      "post": {
+        "operationId": "addfile",
+        "tags": [
+          "Adding NZBs"
+        ],
+        "summary": "Queue an uploaded NZB",
+        "description": "Send the NZB as a multipart file field `nzbFile` (a file field `name` also works). Plain, gzip or bzip2, at most 256 MB. The same NZB already queued returns that job.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "addfile"
+              ],
+              "default": "addfile"
+            }
+          },
+          {
+            "name": "nzbname",
+            "in": "query",
+            "description": "The job name. Without it the name comes from the file (`addfile`) or the server's answer (`addurl`). `name{{password}}` also gives the archive password.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cat",
+            "in": "query",
+            "description": "A configured category. `*` means the manual category. `category` is accepted too.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "description": "SABnzbd's priority: `-100` default, `-3` duplicate, `-2` paused, `-1` low, `0` normal, `1` high, `2` force. Higher numbers import first; `-2` also adds the job paused.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "-100",
+                "-3",
+                "-2",
+                "-1",
+                "0",
+                "1",
+                "2"
+              ]
+            }
+          },
+          {
+            "name": "pp",
+            "in": "query",
+            "description": "SABnzbd's post-processing level, `-1` to `3`. Stored and shown; infinidysk always verifies and publishes the same way.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "-1",
+                "0",
+                "1",
+                "2",
+                "3"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queued",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Added"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "multipart/form-data": {
+              "schema": {
+                "type": "object",
+                "required": [
+                  "nzbFile"
+                ],
+                "properties": {
+                  "nzbFile": {
+                    "type": "string",
+                    "format": "binary",
+                    "description": "The NZB file. Its file name names the job when `nzbname` is absent."
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api?mode=addurl": {
+      "get": {
+        "operationId": "addurl",
+        "tags": [
+          "Adding NZBs"
+        ],
+        "summary": "Fetch an NZB from a URL and queue it",
+        "description": "Like SABnzbd, it answers with a job id even when the fetch or the NZB fails. That job is then in the history as failed, with the reason in `fail_message`.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "addurl"
+              ],
+              "default": "addurl"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "description": "The URL of the NZB.",
+            "schema": {
+              "type": "string",
+              "format": "uri"
+            },
+            "required": true
+          },
+          {
+            "name": "nzbname",
+            "in": "query",
+            "description": "The job name. Without it the name comes from the file (`addfile`) or the server's answer (`addurl`). `name{{password}}` also gives the archive password.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "cat",
+            "in": "query",
+            "description": "A configured category. `*` means the manual category. `category` is accepted too.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "priority",
+            "in": "query",
+            "description": "SABnzbd's priority: `-100` default, `-3` duplicate, `-2` paused, `-1` low, `0` normal, `1` high, `2` force. Higher numbers import first; `-2` also adds the job paused.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "-100",
+                "-3",
+                "-2",
+                "-1",
+                "0",
+                "1",
+                "2"
+              ]
+            }
+          },
+          {
+            "name": "pp",
+            "in": "query",
+            "description": "SABnzbd's post-processing level, `-1` to `3`. Stored and shown; infinidysk always verifies and publishes the same way.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "-1",
+                "0",
+                "1",
+                "2",
+                "3"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queued, or recorded as failed",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Added"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=queue": {
+      "get": {
+        "operationId": "queue",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Jobs waiting or importing",
+        "description": "Importing jobs first, in start order, then the rest by priority and arrival. `sort` and `dir` are ignored.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queue"
+              ],
+              "default": "queue"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "description": "Skip this many jobs.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "At most this many jobs; `0` or absent for all.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "cat",
+            "in": "query",
+            "description": "A configured category. `*` means the manual category. `category` is accepted too.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Only jobs whose name or NZB file name contains this text, ignoring case.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only jobs in this state, ignoring case.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Downloading",
+                "Paused",
+                "Queued"
+              ]
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The queue",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/QueueAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=queue&name=delete": {
+      "get": {
+        "operationId": "queue_delete",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Remove jobs from the queue",
+        "description": "A job that is importing is cancelled at once. Files of finished jobs stay. A JSON body `{\"nzo_ids\": [...]}` also names jobs.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queue"
+              ],
+              "default": "queue"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete"
+              ],
+              "default": "delete"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Job ids separated by commas, or `all`.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          },
+          {
+            "name": "cat",
+            "in": "query",
+            "description": "With `value=all`: only jobs in this category.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Removed; unknown ids are skipped",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=queue&name=pause": {
+      "get": {
+        "operationId": "queue_pause",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Hold queued jobs",
+        "description": "A job already importing finishes.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queue"
+              ],
+              "default": "queue"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pause"
+              ],
+              "default": "pause"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Job ids (`nzo_id`), separated by commas.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Held",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=queue&name=resume": {
+      "get": {
+        "operationId": "queue_resume",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Release held jobs",
+        "description": "",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "queue"
+              ],
+              "default": "queue"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "resume"
+              ],
+              "default": "resume"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Job ids (`nzo_id`), separated by commas.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Released",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Changed"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=pause": {
+      "get": {
+        "operationId": "pause",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Hold the whole queue",
+        "description": "Imports already running finish.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "pause"
+              ],
+              "default": "pause"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Held",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=resume": {
+      "get": {
+        "operationId": "resume",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Release the whole queue",
+        "description": "",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "resume"
+              ],
+              "default": "resume"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Released",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=config&name=speedlimit": {
+      "get": {
+        "operationId": "config_speedlimit",
+        "tags": [
+          "Queue"
+        ],
+        "summary": "Set a speed limit (accepted, no effect)",
+        "description": "Streaming has no download to throttle. Accepted for download clients that set it.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "config"
+              ],
+              "default": "config"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "speedlimit"
+              ],
+              "default": "speedlimit"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "The limit SABnzbd would apply.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Accepted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=history": {
+      "get": {
+        "operationId": "history",
+        "tags": [
+          "History"
+        ],
+        "summary": "Finished jobs, newest first",
+        "description": "Only `pageSize` limits the page, at most 10,000 jobs: download clients ask for a short `limit` and would then miss older jobs they still track. A completed job whose folder is gone shows as failed.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "history"
+              ],
+              "default": "history"
+            }
+          },
+          {
+            "name": "start",
+            "in": "query",
+            "description": "Skip this many jobs.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            },
+            "example": 0
+          },
+          {
+            "name": "pageSize",
+            "in": "query",
+            "description": "At most this many jobs; at most 10,000.",
+            "schema": {
+              "type": "integer",
+              "minimum": 0
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "description": "Ignored; use `pageSize`.",
+            "schema": {
+              "type": "integer"
+            }
+          },
+          {
+            "name": "nzo_ids",
+            "in": "query",
+            "description": "Only these job ids, separated by commas.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "description": "Only jobs in this state, ignoring case.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "Completed",
+                "Failed"
+              ]
+            }
+          },
+          {
+            "name": "failed_only",
+            "in": "query",
+            "description": "`1` or `true`: only failed jobs.",
+            "schema": {
+              "type": "string",
+              "enum": [
+                "0",
+                "1",
+                "true",
+                "false"
+              ]
+            }
+          },
+          {
+            "name": "cat",
+            "in": "query",
+            "description": "A configured category. `*` means the manual category. `category` is accepted too.",
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "search",
+            "in": "query",
+            "description": "Only jobs whose name or NZB file name contains this text, ignoring case.",
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "One page of the history",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HistoryAnswer"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=history&name=delete": {
+      "get": {
+        "operationId": "history_delete",
+        "tags": [
+          "History"
+        ],
+        "summary": "Forget finished jobs",
+        "description": "Their files stay. A JSON body `{\"nzo_ids\": [...]}` also names jobs.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "history"
+              ],
+              "default": "history"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "delete"
+              ],
+              "default": "delete"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Job ids separated by commas, `all`, or `failed`.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Forgotten",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Done"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=retry": {
+      "get": {
+        "operationId": "retry",
+        "tags": [
+          "History"
+        ],
+        "summary": "Queue failed jobs again",
+        "description": "Each job is queued again from its stored NZB, as a new job. The request fails only when no job could be queued.",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "retry"
+              ],
+              "default": "retry"
+            }
+          },
+          {
+            "name": "value",
+            "in": "query",
+            "description": "Job ids (`nzo_id`), separated by commas.",
+            "schema": {
+              "type": "string"
+            },
+            "required": true,
+            "example": "a3f1c2d4-5b6e-4f70-8a91-b2c3d4e5f607"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Queued again",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Retried"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "apikey": {
+        "type": "apiKey",
+        "in": "query",
+        "name": "apikey",
+        "description": "The SABnzbd API key from Settings › Download client."
+      }
+    },
+    "responses": {
+      "Bad": {
+        "description": "A parameter is missing or invalid, or the mode is unknown",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      },
+      "Unauthorized": {
+        "description": "`API Key Required` or `API Key Incorrect`",
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/Error"
+            }
+          }
+        }
+      }
+    },
+    "schemas": {
+      "Error": {
+        "type": "object",
+        "required": [
+          "status",
+          "error"
+        ],
+        "properties": {
+          "status": {
+            "const": false
+          },
+          "error": {
+            "type": "string",
+            "example": "API Key Incorrect"
+          }
+        }
+      },
+      "Done": {
+        "type": "object",
+        "required": [
+          "status"
+        ],
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          }
+        }
+      },
+      "Added": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          },
+          "nzo_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The one new or matching job."
+          }
+        }
+      },
+      "Changed": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          },
+          "nzo_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "The ids that were asked for."
+          }
+        }
+      },
+      "Retried": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          },
+          "nzo_id": {
+            "type": [
+              "string",
+              "null"
+            ],
+            "description": "The new job, when one job was queued."
+          },
+          "nzo_ids": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "format": "uuid"
+            },
+            "description": "Every new job."
+          },
+          "failed": {
+            "type": [
+              "array",
+              "null"
+            ],
+            "description": "Jobs that could not be queued, and why.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "nzo_id": {
+                  "type": "string"
+                },
+                "error": {
+                  "type": "string"
+                }
+              }
+            }
+          }
+        }
+      },
+      "Status": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "type": "object",
+            "properties": {
+              "completedir": {
+                "type": "string"
+              },
+              "paused": {
+                "type": "boolean"
+              },
+              "speedlimit": {
+                "const": "0"
+              },
+              "speedlimit_abs": {
+                "const": "0"
+              }
+            }
+          }
+        }
+      },
+      "Config": {
+        "type": "object",
+        "properties": {
+          "config": {
+            "type": "object",
+            "properties": {
+              "misc": {
+                "type": "object",
+                "properties": {
+                  "complete_dir": {
+                    "type": "string"
+                  },
+                  "pre_check": {
+                    "const": 0
+                  },
+                  "history_retention": {
+                    "type": "string"
+                  },
+                  "history_retention_option": {
+                    "const": "all"
+                  },
+                  "history_retention_number": {
+                    "type": "integer"
+                  }
+                }
+              },
+              "categories": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "name": {
+                      "type": "string"
+                    },
+                    "order": {
+                      "type": "integer"
+                    },
+                    "pp": {
+                      "type": "string"
+                    },
+                    "script": {
+                      "type": "string"
+                    },
+                    "dir": {
+                      "type": "string"
+                    },
+                    "newzbin": {
+                      "type": "string"
+                    },
+                    "priority": {
+                      "type": "integer"
+                    }
+                  }
+                }
+              },
+              "servers": {
+                "type": "array",
+                "maxItems": 0,
+                "items": {},
+                "description": "Always empty."
+              }
+            }
+          }
+        }
+      },
+      "QueueAnswer": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          },
+          "queue": {
+            "type": "object",
+            "properties": {
+              "paused": {
+                "type": "boolean",
+                "description": "The whole queue is held."
+              },
+              "slots": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "index": {
+                      "type": "integer"
+                    },
+                    "nzo_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "priority": {
+                      "type": "string",
+                      "enum": [
+                        "Duplicate",
+                        "Paused",
+                        "Low",
+                        "Normal",
+                        "High",
+                        "Force"
+                      ]
+                    },
+                    "filename": {
+                      "type": "string",
+                      "description": "The job name.",
+                      "example": "<release-name>"
+                    },
+                    "cat": {
+                      "type": "string"
+                    },
+                    "percentage": {
+                      "type": "string",
+                      "description": "Import progress, 0 to 100."
+                    },
+                    "true_percentage": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "Downloading",
+                        "Paused",
+                        "Queued"
+                      ],
+                      "description": "`Downloading` while it imports."
+                    },
+                    "timeleft": {
+                      "type": "string",
+                      "description": "`H:MM:SS`, or `D:HH:MM:SS` from a day on."
+                    },
+                    "mb": {
+                      "type": "string",
+                      "description": "Size in MiB, two decimals: SABnzbd's unit."
+                    },
+                    "mbleft": {
+                      "type": "string",
+                      "description": "MiB left, two decimals."
+                    },
+                    "indexer": {
+                      "type": "null"
+                    },
+                    "providers": {
+                      "type": "null"
+                    }
+                  }
+                }
+              },
+              "noofslots": {
+                "type": "integer",
+                "description": "Jobs that match, before `start` and `limit`."
+              },
+              "timeleft": {
+                "type": "string",
+                "description": "The longest time left of an importing job."
+              },
+              "speedlimit": {
+                "const": "0"
+              },
+              "speedlimit_abs": {
+                "const": "0"
+              },
+              "pause_int": {
+                "const": "0"
+              },
+              "speed": {
+                "const": "0 "
+              },
+              "kbpersec": {
+                "const": "0.00"
+              }
+            }
+          }
+        }
+      },
+      "HistoryAnswer": {
+        "type": "object",
+        "properties": {
+          "status": {
+            "const": true
+          },
+          "error": {
+            "type": "null"
+          },
+          "history": {
+            "type": "object",
+            "properties": {
+              "slots": {
+                "type": "array",
+                "items": {
+                  "type": "object",
+                  "properties": {
+                    "nzo_id": {
+                      "type": "string",
+                      "format": "uuid"
+                    },
+                    "nzb_name": {
+                      "type": "string",
+                      "description": "The NZB file name.",
+                      "example": "<release-name>.nzb"
+                    },
+                    "name": {
+                      "type": "string",
+                      "description": "The job name.",
+                      "example": "<release-name>"
+                    },
+                    "category": {
+                      "type": "string"
+                    },
+                    "status": {
+                      "type": "string",
+                      "enum": [
+                        "Completed",
+                        "Failed"
+                      ]
+                    },
+                    "bytes": {
+                      "type": "integer",
+                      "description": "Total size in bytes."
+                    },
+                    "storage": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "Where the job was handed off, while it is completed."
+                    },
+                    "download_time": {
+                      "type": "integer",
+                      "description": "Seconds the import took."
+                    },
+                    "completed": {
+                      "type": "integer",
+                      "description": "Unix seconds."
+                    },
+                    "fail_message": {
+                      "type": "string",
+                      "description": "Why it failed; empty when completed."
+                    },
+                    "nzb_blob_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "indexer": {
+                      "type": "null"
+                    },
+                    "providers": {
+                      "type": "null"
+                    }
+                  }
+                }
+              },
+              "noofslots": {
+                "type": "integer",
+                "description": "Jobs that match, before `start` and `pageSize`."
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

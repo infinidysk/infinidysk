@@ -16,6 +16,9 @@ const PAGE: &str = include_str!("../../assets/api-docs/index.html");
 const BOOT: &str = include_str!("../../assets/api-docs/boot.js");
 /// Scalar's standalone bundle, gzipped.
 const SCALAR: &[u8] = include_bytes!("../../assets/api-docs/scalar.js.gz");
+/// The SABnzbd API at `/api`, written by hand: its handlers build JSON without types and
+/// every mode shares one path.
+const SAB: &str = include_str!("../../assets/api-docs/sab.json");
 const JAVASCRIPT: &str = "text/javascript; charset=utf-8";
 
 /// The page and its scripts, all behind the admin sign-in. A browser without a session is
@@ -30,6 +33,7 @@ pub(super) fn router<S: Clone + Send + Sync + 'static>(auth: &Arc<Auth>, on: boo
     let scripts = Router::new()
         .route("/api/v1/docs/scalar.js", get(scalar))
         .route("/api/v1/docs/boot.js", get(boot))
+        .route("/api/v1/docs/sab.json", get(sab))
         .route_layer(from_fn_with_state(Arc::clone(auth), auth::require));
     Router::new()
         .route("/api/v1/docs", get(page))
@@ -58,6 +62,16 @@ async fn page() -> impl IntoResponse {
     )
 }
 
+async fn sab() -> impl IntoResponse {
+    (
+        [
+            (header::CONTENT_TYPE, "application/json"),
+            (header::CACHE_CONTROL, "no-cache"),
+        ],
+        SAB,
+    )
+}
+
 async fn boot() -> impl IntoResponse {
     (
         [
@@ -82,4 +96,29 @@ async fn scalar() -> impl IntoResponse {
         ],
         SCALAR,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn the_sab_document_covers_every_mode() {
+        let spec: serde_json::Value = serde_json::from_str(super::SAB).unwrap();
+        let documented: BTreeSet<&str> = spec["paths"]
+            .as_object()
+            .unwrap()
+            .values()
+            .flat_map(|item| item.as_object().unwrap().values())
+            .filter_map(|operation| {
+                let mut params = operation["parameters"].as_array()?.iter();
+                params.find(|p| p["name"] == "mode")?["schema"]["enum"][0].as_str()
+            })
+            .collect();
+        let answered: BTreeSet<&str> = crate::sab::MODES
+            .into_iter()
+            .chain(std::iter::once("config"))
+            .collect();
+        assert_eq!(documented, answered);
+    }
 }

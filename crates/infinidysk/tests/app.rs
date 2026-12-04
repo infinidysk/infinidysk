@@ -157,11 +157,15 @@ async fn serves_the_api_browser_only_when_switched_on() {
             assert_eq!(script[..2], [0x1f, 0x8b]);
             let (head, _) = exchange(addr, &get("/api/v1/docs/boot.js", admin)).await;
             assert!(head.starts_with("http/1.1 200 ok"), "{head}");
+            let (_, sab) = send(addr, &get("/api/v1/docs/sab.json", admin)).await;
+            let sab: Value = serde_json::from_str(&sab).unwrap();
+            assert_eq!(sab["info"]["title"], "SABnzbd API");
         } else {
             for path in [
                 "/api/v1/docs",
                 "/api/v1/docs/scalar.js",
                 "/api/v1/docs/boot.js",
+                "/api/v1/docs/sab.json",
             ] {
                 assert_eq!(
                     status(addr, &get(path, admin)).await,

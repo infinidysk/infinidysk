@@ -32,6 +32,22 @@ pub(crate) const MAX_NZB: usize = infinidysk_queue::nzb::MAX_UPLOAD;
 const MAX_NAME: usize = 255;
 const HISTORY_CAP: usize = 10_000;
 const AUTH_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
+/// The modes answered, besides `config`, which is answered only with `name=speedlimit`.
+/// `assets/api-docs/sab.json` documents each one.
+pub(crate) const MODES: [&str; 12] = [
+    "version",
+    "get_config",
+    "get_cats",
+    "status",
+    "fullstatus",
+    "addfile",
+    "addurl",
+    "queue",
+    "history",
+    "retry",
+    "pause",
+    "resume",
+];
 const FOLDER_GONE: &str = "Download folder no longer exists.";
 
 pub struct Sab {
@@ -259,21 +275,7 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
     let ctx = Ctx::new(state.config.read().await.settings());
     let mode = p.get("mode").unwrap_or_default();
     let name = p.get("name").unwrap_or_default();
-    let known = matches!(
-        mode,
-        "version"
-            | "get_config"
-            | "get_cats"
-            | "status"
-            | "fullstatus"
-            | "addfile"
-            | "addurl"
-            | "queue"
-            | "history"
-            | "retry"
-            | "pause"
-            | "resume"
-    ) || (mode, name) == ("config", "speedlimit");
+    let known = MODES.contains(&mode) || (mode, name) == ("config", "speedlimit");
     if !known {
         return Err(bad("Invalid mode"));
     }
