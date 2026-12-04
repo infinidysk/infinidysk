@@ -368,6 +368,7 @@ function Attention() {
     placeholderData: keepPreviousData,
   });
   const total = list.data?.total ?? 0;
+  const inProgress = list.data?.in_progress ?? 0;
   // Handled files leave the list; once a page empties, show the one before it.
   useEffect(() => {
     if (list.data) setOffset((current) => pageWithin(current, list.data.total));
@@ -412,7 +413,7 @@ function Attention() {
       setSelectingAll(false);
     }
   };
-  if (!list.data || (total === 0 && !outcome)) return null;
+  if (!list.data || (total === 0 && inProgress === 0 && !outcome)) return null;
   const page = list.data.files;
   const ids = page.map((file) => file.item_id);
   const chosen = [...selected];
@@ -440,6 +441,12 @@ function Attention() {
         )}{" "}
         Remove deletes the file.{deletesUnowned && " A file that no Arr imported is deleted when it is still broken."}
       </p>
+      {inProgress > 0 && (
+        <p className="text-muted-foreground mb-3 tabular-nums">
+          {inProgress === 1 ? "1 file is" : `${inProgress.toLocaleString()} files are`} waiting for a re-check or a
+          replacement.
+        </p>
+      )}
       {outcome && <Outcome {...outcome} />}
       {page.length > 0 && (
         <>
@@ -523,6 +530,12 @@ function Attention() {
                         />
                       </TableCell>
                       <Item name={file.name} category={file.category} id={id}>
+                        {file.requested && (
+                          <div className="text-muted-foreground text-xs" title={stamp(file.requested.at)}>
+                            {file.requested.action === "check" ? "Re-check requested" : "Replacement requested"}{" "}
+                            {ago(file.requested.at)}
+                          </div>
+                        )}
                         {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
                       </Item>
                       <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
