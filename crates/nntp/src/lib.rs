@@ -32,7 +32,9 @@ pub use connection::{
 pub use downloads::Downloads;
 pub use pool::{Pool, PoolConfig};
 pub use socks::Proxy;
-pub use stats::{LATENCY_BUCKETS, ProviderStats, Rescue, Workload, WorkloadStats};
+pub use stats::{
+    LATENCY_BUCKETS, PauseKind, Paused, ProviderStats, Rescue, Workload, WorkloadStats,
+};
 pub use usage::Usage;
 
 /// Provider login. `Debug` never prints the password.
@@ -67,8 +69,12 @@ pub enum Error {
     Unavailable,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
+    /// The provider refused the login: the credentials or the account.
     #[error("authentication rejected ({code} {reply})")]
     AuthRejected { code: u16, reply: Box<str> },
+    /// The provider has no free connection for this account.
+    #[error("connection limit reached ({code} {reply})")]
+    ConnectionLimit { code: u16, reply: Box<str> },
     #[error("invalid {0}")]
     InvalidArgument(&'static str),
     #[error("local repair unavailable: {0}")]
@@ -160,8 +166,11 @@ impl Error {
     #[must_use]
     pub fn connect_problem(&self) -> String {
         match self {
-            Self::AuthRejected { code, reply } => {
-                format!("The server rejected the username or password: {code} {reply}")
+            Self::AuthRejected { code, reply } => format!(
+                "The server rejected the login: {code} {reply}. Check the username, password and account."
+            ),
+            Self::ConnectionLimit { code, reply } => {
+                format!("The server has no free connection for this account: {code} {reply}")
             }
             Self::Timeout => "The server did not answer in time.".to_owned(),
             Self::Closed => "The server closed the connection.".to_owned(),

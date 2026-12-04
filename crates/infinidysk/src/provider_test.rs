@@ -743,7 +743,10 @@ async fn sample(
                     Err(error @ (NntpError::Proxy(_) | NntpError::Tunnel(_))) => {
                         return Err(error.connect_problem());
                     }
-                    Err(error @ NntpError::AuthRejected { .. }) => return Err(error.to_string()),
+                    Err(
+                        error @ (NntpError::AuthRejected { .. }
+                        | NntpError::ConnectionLimit { .. }),
+                    ) => return Err(error.connect_problem()),
                     Err(error) => {
                         sample.failed += 1;
                         last_error = Some(error);

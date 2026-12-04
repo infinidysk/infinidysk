@@ -14,7 +14,7 @@ use crate::article::{Body, Expect};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{Downloads, Permit};
-use crate::stats::{Stats, Workload, outcome};
+use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, Usage};
 
 /// Retries after this request's own read failed at the connection level (stale idle
@@ -32,6 +32,13 @@ const MAX_CONNECT_BACKOFF: Duration = Duration::from_secs(30);
 /// A refused connect shrinks the limit to the connections we have; it then regrows by
 /// one per step.
 const THROTTLE_STEP: Duration = Duration::from_secs(5);
+/// First pause after the provider refuses a login; it doubles up to
+/// [`MAX_LOGIN_PAUSE`] while logins keep failing.
+const LOGIN_PAUSE: Duration = Duration::from_secs(60);
+const MAX_LOGIN_PAUSE: Duration = Duration::from_secs(600);
+/// First pause after the provider has no free connection while none of ours is open.
+const LIMIT_PAUSE: Duration = Duration::from_secs(5);
+const MAX_LIMIT_PAUSE: Duration = Duration::from_secs(60);
 /// Playback gives up waiting for a download slot and connection after this long.
 const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
@@ -96,6 +103,28 @@ struct State {
     /// That connect failed at the SOCKS5 proxy, not at the provider.
     route_failed: bool,
     connected: bool,
+    /// New connects wait: the provider refused the login, or had no free connection,
+    /// while none of ours was open. Cleared when a connect succeeds.
+    pause: Option<Pause>,
+}
+
+struct Pause {
+    kind: PauseKind,
+    set_at: Instant,
+    until: Instant,
+    delay: Duration,
+    reason: Arc<str>,
+    /// The one connect allowed after the pause ended is still running.
+    probing: bool,
+}
+
+impl PauseKind {
+    const fn ladder(self) -> (Duration, Duration) {
+        match self {
+            Self::Login => (LOGIN_PAUSE, MAX_LOGIN_PAUSE),
+            Self::Limit => (LIMIT_PAUSE, MAX_LIMIT_PAUSE),
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -117,6 +146,68 @@ impl State {
         self.backoff
             .map(|backoff| backoff.until)
             .filter(|&until| open > 0 && Instant::now() < until)
+    }
+
+    /// Whether a connect may start now: nothing paused, or a pause that ended with its
+    /// probe not yet sent.
+    fn may_dial(&self, now: Instant) -> bool {
+        self.pause
+            .as_ref()
+            .is_none_or(|pause| now >= pause.until && !pause.probing)
+    }
+
+    /// Takes up to `want` connects, and whether the first is the probe: after a pause
+    /// ends, one connect goes alone and decides.
+    fn take_dials(&mut self, want: usize, now: Instant) -> (usize, bool) {
+        match &mut self.pause {
+            _ if want == 0 => (0, false),
+            None => (want, false),
+            Some(pause) if now >= pause.until && !pause.probing => {
+                pause.probing = true;
+                (1, true)
+            }
+            Some(_) => (0, false),
+        }
+    }
+
+    /// Pauses new connects after a refusal by a connect that `started`. Returns whether
+    /// this starts a run of refusals, and the pause left.
+    fn pause(
+        &mut self,
+        kind: PauseKind,
+        reason: &str,
+        started: Instant,
+        now: Instant,
+    ) -> (bool, Duration) {
+        let (first, max) = kind.ladder();
+        let (new_run, delay) = match &self.pause {
+            // Started before the pause, so refused in the same burst: no extra step.
+            Some(pause) if pause.kind == kind && started < pause.set_at => {
+                return (false, pause.until.saturating_duration_since(now));
+            }
+            Some(pause) if pause.kind == kind => (false, (pause.delay * 2).min(max)),
+            _ => (true, first),
+        };
+        self.pause = Some(Pause {
+            kind,
+            set_at: now,
+            until: now + delay,
+            delay,
+            reason: reason.into(),
+            probing: false,
+        });
+        (new_run, delay)
+    }
+
+    /// The probe of a pause ended; if it failed, the pause was already set again.
+    const fn end_probe(&mut self) {
+        if let Some(pause) = &mut self.pause {
+            pause.probing = false;
+        }
+    }
+
+    fn live(&self) -> usize {
+        self.workers.iter().filter(|w| !w.tx.is_closed()).count()
     }
 
     /// Effective connection limit, regrowing one per [`THROTTLE_STEP`] after a throttle.
@@ -162,6 +253,9 @@ pub(crate) enum Failure {
     /// No connection could be opened and none was live because the SOCKS5 proxy failed.
     /// Says nothing about the provider.
     Route(Error),
+    /// New connects wait after a refused login or a full connection limit, and none is
+    /// open. Requests move on to the next provider; the circuit breaker is not told.
+    Paused(Error),
     Request(Error),
 }
 
@@ -387,9 +481,12 @@ impl Pool {
         validate_message_id(message_id)?;
         match self.fetch(Command::Body, message_id, &Tag::UNTRACKED).await {
             Ok(body) => body.ok_or(Error::Protocol),
-            Err(Failure::Connect(error) | Failure::Route(error) | Failure::Request(error)) => {
-                Err(error)
-            }
+            Err(
+                Failure::Connect(error)
+                | Failure::Route(error)
+                | Failure::Paused(error)
+                | Failure::Request(error),
+            ) => Err(error),
         }
     }
 
@@ -398,9 +495,12 @@ impl Pool {
         validate_message_id(message_id)?;
         match self.fetch(Command::Stat, message_id, &Tag::UNTRACKED).await {
             Ok(_) => Ok(()),
-            Err(Failure::Connect(error) | Failure::Route(error) | Failure::Request(error)) => {
-                Err(error)
-            }
+            Err(
+                Failure::Connect(error)
+                | Failure::Route(error)
+                | Failure::Paused(error)
+                | Failure::Request(error),
+            ) => Err(error),
         }
     }
 
@@ -418,16 +518,19 @@ impl Pool {
                 && state
                     .failed_at
                     .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
-            let reserved = if backoff || state.held(open).is_some() {
-                0
+            let (reserved, probe) = if backoff || state.held(open).is_some() {
+                (0, false)
             } else {
-                connections.min(self.limit(&state)).saturating_sub(open)
+                let want = connections.min(self.limit(&state)).saturating_sub(open);
+                state.take_dials(want, Instant::now())
             };
             state.reserve(reserved);
-            reserved
+            drop(state);
+            (reserved, probe)
         };
+        let (reserved, probe) = reserved;
         // Dropping a new connection's load leaves it idle in the pool.
-        join_all((0..reserved).map(|_| self.open(self.slot(), None))).await;
+        join_all((0..reserved).map(|i| self.open(self.slot(probe && i == 0), None))).await;
     }
 
     /// Ends every connection now, abandoning the requests on them.
@@ -471,6 +574,92 @@ impl Pool {
     #[must_use]
     pub fn connect_error(&self) -> Option<Arc<str>> {
         self.lock().connect_error.clone()
+    }
+
+    /// Why new connects wait, while they do.
+    #[must_use]
+    pub fn paused(&self) -> Option<Paused> {
+        self.lock().pause.as_ref().map(|pause| Paused {
+            kind: pause.kind,
+            retry_in: pause.until.saturating_duration_since(Instant::now()),
+            reason: Arc::clone(&pause.reason),
+        })
+    }
+
+    /// Whether requests skip this provider: new connects wait and none is open.
+    pub(crate) fn blocked(&self) -> bool {
+        let state = self.lock();
+        !state.may_dial(Instant::now()) && state.live() == 0
+    }
+
+    /// Tries a login now, as the next probe of a paused provider would, and ends the
+    /// pause when it works. Joins a probe already running rather than send another.
+    /// `Ok` once a connection is open; else why none could be.
+    pub async fn retry(&self) -> Result<(), Arc<str>> {
+        let mut joined = false;
+        loop {
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let probe = {
+                let mut state = self.lock();
+                if state.closing || self.retired.is_cancelled() {
+                    return Err("The provider settings changed; try again.".into());
+                }
+                state.workers.retain(|w| !w.tx.is_closed());
+                if !state.workers.is_empty() {
+                    return Ok(());
+                }
+                let probing = state.pause.as_ref().is_some_and(|p| p.probing);
+                let busy = probing || state.slots >= self.config.max_connections;
+                if joined && !busy {
+                    // The probe this joined ended without opening a connection.
+                    return Err(state
+                        .connect_error
+                        .clone()
+                        .unwrap_or_else(|| "The provider could not be reached.".into()));
+                }
+                if busy {
+                    joined = true;
+                    None
+                } else {
+                    let now = Instant::now();
+                    if let Some(pause) = &mut state.pause {
+                        pause.until = pause.until.min(now);
+                    }
+                    let (reserved, probe) = state.take_dials(1, now);
+                    state.reserve(reserved);
+                    drop(state);
+                    Some(probe)
+                }
+            };
+            let Some(probe) = probe else {
+                tokio::select! {
+                    () = changed => {},
+                    () = self.retired.cancelled() => {},
+                }
+                continue;
+            };
+            return match self.open(self.slot(probe), None).await {
+                Ok(Some(_)) => Ok(()),
+                Ok(None) => Err(self
+                    .connect_error()
+                    .unwrap_or_else(|| "The provider refused the connection.".into())),
+                Err(
+                    Failure::Connect(error)
+                    | Failure::Route(error)
+                    | Failure::Paused(error)
+                    | Failure::Request(error),
+                ) => Err(error.connect_problem().into()),
+            };
+        }
+    }
+
+    /// Ends a pause now, so the next connect is its probe.
+    #[cfg(test)]
+    pub(crate) fn lapse_pause(&self) {
+        if let Some(pause) = &mut self.lock().pause {
+            pause.until = Instant::now();
+        }
     }
 
     pub(crate) fn occupied(&self) -> usize {
@@ -527,7 +716,10 @@ impl Pool {
             && state
                 .failed_at
                 .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
-        let spare = open < self.limit(&state) && !backed_off && state.held(open).is_none();
+        let spare = open < self.limit(&state)
+            && !backed_off
+            && state.held(open).is_none()
+            && state.may_dial(Instant::now());
         drop(state);
         idle || spare
     }
@@ -706,6 +898,7 @@ impl Pool {
                 let open = state.slots;
                 let limit = self.limit(&state);
                 let held = state.held(open);
+                let dial = state.may_dial(Instant::now());
                 let hold_headroom = !stream && limit >= STREAM_HEADROOM_MIN_CONNECTIONS && {
                     let idle = state
                         .workers
@@ -714,7 +907,7 @@ impl Pool {
                         .count();
                     idle + limit.saturating_sub(open) <= 1
                 };
-                let spare = open < limit && !hold_headroom && held.is_none();
+                let spare = open < limit && !hold_headroom && held.is_none() && dial;
                 let live = !state.workers.is_empty();
                 let best = state
                     .workers
@@ -741,6 +934,8 @@ impl Pool {
                     {
                         return Err(Failure::Request(Error::Unavailable));
                     }
+                    // Paused with nothing open: the next provider, not a wait.
+                    _ if !dial && !live => return Err(Failure::Paused(Error::Unavailable)),
                     _ if open == 0
                         && state
                             .failed_at
@@ -753,22 +948,23 @@ impl Pool {
                         });
                     }
                     _ if spare => {
-                        state.reserve(1);
-                        true
+                        let (reserved, probe) = state.take_dials(1, Instant::now());
+                        state.reserve(reserved);
+                        Some(probe)
                     }
                     // Every slot is still connecting.
-                    _ => false,
+                    _ => None,
                 };
                 drop(state);
                 (reserved, live, held)
             };
-            if reserved {
+            if let Some(probe) = reserved {
                 let now = tokio::time::Instant::now();
                 // A detached connect keeps only the endpoint's own deadline.
                 let until = deadline
                     .filter(|_| !(stream && live))
                     .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
-                let mut open = Box::pin(self.open(self.slot(), until));
+                let mut open = Box::pin(self.open(self.slot(probe), until));
                 let opened = if stream && live {
                     let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                     if let Some(deadline) = deadline {
@@ -859,6 +1055,47 @@ impl Pool {
                     if !route {
                         stats.connect_failed();
                     }
+                    // A refused login or a full connection limit with none of ours open
+                    // pauses new connects; so does any failed probe of such a pause.
+                    let refusal = match &error {
+                        Error::AuthRejected { .. } => Some(PauseKind::Login),
+                        Error::ConnectionLimit { .. } => Some(PauseKind::Limit),
+                        _ if slot.probe => state.pause.as_ref().map(|pause| pause.kind),
+                        _ => None,
+                    };
+                    if let Some(kind) = refusal.filter(|_| live == 0 && !route) {
+                        let (new_run, wait) = state.pause(kind, &reason, started, now);
+                        state.connect_error = Some(reason.as_str().into());
+                        let retry_in_s = wait.as_secs();
+                        match kind {
+                            PauseKind::Login if new_run => tracing::warn!(
+                                host,
+                                port,
+                                stage = stage_label,
+                                reason,
+                                retry_in_s,
+                                "provider refused the login; new connections wait"
+                            ),
+                            PauseKind::Limit if new_run => tracing::warn!(
+                                host,
+                                port,
+                                stage = stage_label,
+                                reason,
+                                retry_in_s,
+                                "provider has no free connection; new connections wait"
+                            ),
+                            _ => tracing::debug!(
+                                host,
+                                port,
+                                stage = stage_label,
+                                reason,
+                                retry_in_s,
+                                "provider still refuses new connections"
+                            ),
+                        }
+                        drop(state);
+                        return Err(Failure::Paused(error));
+                    }
                     let result = if others == 0 {
                         // The first provider failure after a proxy outage starts its own.
                         let first = state.failed_at.replace(now).is_none() || state.route_failed;
@@ -898,7 +1135,13 @@ impl Pool {
                     } else {
                         if stage.reached() {
                             // Turned away after accepting: likely the provider's connection
-                            // limit, which the connections we hold do not exceed.
+                            // limit, which the connections we hold do not exceed. A refused
+                            // login counts too: the open ones logged in with these
+                            // credentials. Its retries are paced, as they never succeed if
+                            // the credentials changed.
+                            if matches!(error, Error::AuthRejected { .. }) {
+                                state.back_off(started, now);
+                            }
                             let limit = live.max(1);
                             if state
                                 .throttle
@@ -967,6 +1210,13 @@ impl Pool {
                             "provider connects work again"
                         );
                     }
+                    if state.pause.take().is_some() {
+                        tracing::info!(
+                            host = endpoint.host(),
+                            port = endpoint.port(),
+                            "provider accepts new connections again"
+                        );
+                    }
                     let worker =
                         slot.start(&mut state, conn, config, usage, endpoint.host().to_owned());
                     drop(state);
@@ -981,11 +1231,13 @@ impl Pool {
     }
 
     /// Reserves nothing itself: the caller already counted the slot in `connecting`.
-    fn slot(&self) -> Slot {
+    /// A `probe` slot was taken by [`State::take_dials`] after a pause.
+    fn slot(&self, probe: bool) -> Slot {
         Slot {
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
             connecting: true,
+            probe,
         }
     }
 
@@ -1028,6 +1280,8 @@ struct Slot {
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     connecting: bool,
+    /// The one connect after a pause; ending it in any way lets the next one go.
+    probe: bool,
 }
 
 impl Slot {
@@ -1045,6 +1299,9 @@ impl Slot {
     ) -> (mpsc::Sender<Request>, Load, u32) {
         state.connecting -= 1;
         self.connecting = false;
+        if std::mem::take(&mut self.probe) {
+            state.end_probe();
+        }
         let (tx, rx) = mpsc::channel(config.pipeline_depth);
         let load = Arc::new(AtomicUsize::new(0));
         let acquired = Load::watched(&load, &self.changed);
@@ -1086,6 +1343,9 @@ impl Drop for Slot {
         state.slots -= 1;
         if self.connecting {
             state.connecting -= 1;
+        }
+        if self.probe {
+            state.end_probe();
         }
         drop(state);
         self.changed.notify_waiters();
@@ -1283,6 +1543,157 @@ mod tests {
         assert_eq!(reused, connection);
         assert_eq!(server.peak_connections(), 1);
         drop(load);
+        pool.abort();
+    }
+
+    fn login_pool(port: u16, max_connections: usize) -> Pool {
+        let credentials = crate::Credentials {
+            username: "user".into(),
+            password: "secret".into(),
+        };
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            Some(credentials),
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        Pool::new(endpoint, config, Downloads::new(max_connections)).unwrap()
+    }
+
+    #[test]
+    fn a_refused_burst_counts_once_and_each_failed_probe_doubles_the_pause() {
+        let start = Instant::now();
+        let mut state = State::default();
+        let at = |secs| start + Duration::from_secs(secs);
+        assert_eq!(
+            state.pause(PauseKind::Login, "no", start, at(1)),
+            (true, LOGIN_PAUSE)
+        );
+        // Connects started with the first are refused in the same burst.
+        let (new_run, _) = state.pause(PauseKind::Login, "no", start, at(2));
+        assert!(!new_run);
+        assert_eq!(state.pause.as_ref().map(|p| p.delay), Some(LOGIN_PAUSE));
+        assert!(!state.may_dial(at(30)));
+        assert_eq!(state.take_dials(4, at(30)), (0, false));
+
+        // One probe once the pause ends; the rest wait for it.
+        assert_eq!(state.take_dials(4, at(61)), (1, true));
+        assert_eq!(state.take_dials(4, at(61)), (0, false));
+        let mut probe = at(61);
+        for expected in [120, 240, 480, 600, 600] {
+            state.end_probe();
+            let (new_run, wait) = state.pause(PauseKind::Login, "no", probe, probe);
+            assert!(!new_run);
+            assert_eq!(wait, Duration::from_secs(expected));
+            probe += wait;
+        }
+        // A different refusal starts its own ladder and warning.
+        assert_eq!(
+            state.pause(PauseKind::Limit, "full", probe, probe),
+            (true, LIMIT_PAUSE)
+        );
+    }
+
+    /// Accepts two connects: the first logs in after `slow`, the second is refused at once.
+    async fn one_slow_login_one_refused(slow: Duration) -> u16 {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            for accepted in 0..2 {
+                let (stream, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    write.write_all(b"200 ready\r\n").await.unwrap();
+                    let mut lines = tokio::io::BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        let reply: &[u8] = if !line.contains("PASS") {
+                            b"381 more\r\n"
+                        } else if accepted == 0 {
+                            tokio::time::sleep(slow).await;
+                            b"281 ok\r\n"
+                        } else {
+                            b"481 Authentication failed\r\n"
+                        };
+                        if write.write_all(reply).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_login_finishing_after_a_refusal_ends_the_pause() {
+        let port = one_slow_login_one_refused(Duration::from_millis(300)).await;
+        let pool = login_pool(port, 2);
+        pool.prewarm(2).await;
+        let state = pool.lock();
+        assert!(state.pause.is_none(), "a working login outranks a refusal");
+        assert_eq!(state.live(), 1);
+        drop(state);
+        assert!(!pool.blocked());
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_login_with_a_live_connection_throttles_and_paces() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let pool = login_pool(server.addr().port(), 4);
+        pool.prewarm(1).await;
+        assert_eq!(server.logins(), 1);
+        server.refuse_logins(Some("481 Authentication failed"));
+        pool.prewarm(2).await;
+        assert_eq!(server.logins(), 2);
+        {
+            let state = pool.lock();
+            assert!(
+                state.pause.is_none(),
+                "the live connection proves the login"
+            );
+            assert!(state.throttle.is_some() && state.backoff.is_some());
+            assert_eq!(state.live(), 1);
+        }
+        // Held by the backoff: no login until it ends.
+        pool.prewarm(4).await;
+        assert_eq!(server.logins(), 2);
+        assert!(!pool.blocked());
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_probe_lets_the_next_one_go() {
+        let server = infinidysk_testkit::LoopbackServer::start_impaired(
+            Vec::new(),
+            infinidysk_testkit::Impairment {
+                handshake_delay: Duration::from_millis(500),
+                ..infinidysk_testkit::Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let pool = login_pool(server.addr().port(), 2);
+        let now = Instant::now();
+        pool.lock().pause(PauseKind::Login, "refused", now, now);
+        pool.lapse_pause();
+        let cancelled = tokio::time::timeout(Duration::from_millis(50), pool.retry()).await;
+        assert!(cancelled.is_err());
+        assert!(pool.lock().pause.as_ref().is_some_and(|p| !p.probing));
+        assert!(!pool.blocked(), "the next connect may still probe");
+        assert_eq!(pool.retry().await, Ok(()));
+        assert!(pool.paused().is_none());
         pool.abort();
     }
 
