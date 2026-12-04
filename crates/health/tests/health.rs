@@ -2393,11 +2393,11 @@ fn broken_mp4(name: &str) -> (Vec<Article>, usize) {
     )
 }
 
-/// A file that needs attention keeps its state and cadence when its broken container is
+/// A file that needs action keeps its state and cadence when its broken container is
 /// confirmed, and the confirmed damage is kept as its first conclusive result, so a file
 /// it replaced hears of the damage and not of a later passing check.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_container_defect_confirmed_on_a_file_that_needs_attention_is_kept() {
+async fn a_container_defect_confirmed_on_a_file_that_needs_action_is_kept() {
     let (articles, len) = broken_mp4("e");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, _) = import_at(&server, &articles, len, "e.mp4", 100).await;
