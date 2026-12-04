@@ -7,7 +7,9 @@
 use std::path::{Path, PathBuf};
 
 use infinidysk_core::ItemId;
-use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqliteSynchronous};
+use sqlx::sqlite::{
+    SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions, SqliteSynchronous,
+};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -486,7 +488,7 @@ async fn connect(path: &Path) -> Result<SqlitePool, Error> {
         .journal_mode(SqliteJournalMode::Wal)
         .synchronous(SqliteSynchronous::Normal)
         .busy_timeout(BUSY_TIMEOUT);
-    let pool = SqlitePool::connect_with(options).await?;
+    let pool = crate::sqlite_pool(SqlitePoolOptions::new(), options).await?;
     let ready = async {
         let check: (String,) = sqlx::query_as("PRAGMA quick_check")
             .fetch_one(&pool)

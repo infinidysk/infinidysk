@@ -216,6 +216,56 @@ impl Error {
     }
 }
 
+/// Connections one SQLite pool holds.
+const SQLITE_CONNECTIONS: u32 = 10;
+
+/// Opens a SQLite pool with all its connections, and keeps them until the pool closes.
+///
+/// sqlx opens a pool connection inside the query that needs it. When that query's task
+/// stops first, the connection's thread still opens the file and closes it later, after
+/// `close` returned: the WAL file is back for a moment and whoever moves the files next
+/// takes it along. A pool that never opens a connection after this has no such thread.
+// ponytail: a connection whose thread died is replaced inside a query again. Counting
+// open handles needs a hook in sqlx's connection thread.
+async fn sqlite_pool(
+    pool: SqlitePoolOptions,
+    options: SqliteConnectOptions,
+) -> Result<SqlitePool, sqlx::Error> {
+    let pool = pool
+        .max_connections(SQLITE_CONNECTIONS)
+        .idle_timeout(None)
+        .max_lifetime(None)
+        .connect_lazy_with(options);
+    let mut open = Vec::new();
+    for _ in 0..SQLITE_CONNECTIONS {
+        match pool.acquire().await {
+            Ok(connection) => open.push(connection),
+            Err(error) => {
+                for connection in open {
+                    let _ = connection.close().await;
+                }
+                pool.close().await;
+                return Err(error);
+            }
+        }
+    }
+    Ok(pool)
+}
+
+/// Applies migrations and backfills; returns whether a repair patch exists.
+async fn prepared(pool: &Pool) -> Result<bool, Error> {
+    migrated(match pool {
+        Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
+        Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
+    })?;
+    fold::backfill(pool).await?;
+    let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
+    Ok(match pool {
+        Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+        Pool::Postgres(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+    })
+}
+
 /// A migration history this build does not know is another build's schema.
 fn migrated(result: Result<(), sqlx::migrate::MigrateError>) -> Result<(), Error> {
     match result {
@@ -674,10 +724,7 @@ impl Db {
             // No server can drop an idle in-process connection, so skip the checkout
             // ping: it nearly doubled single-lookup latency in measurements.
             Pool::Sqlite(
-                SqlitePoolOptions::new()
-                    .test_before_acquire(false)
-                    .connect_with(options)
-                    .await?,
+                sqlite_pool(SqlitePoolOptions::new().test_before_acquire(false), options).await?,
             )
         } else if url.starts_with("postgres:") || url.starts_with("postgresql:") {
             let options = PgConnectOptions::from_str(url)
@@ -694,15 +741,17 @@ impl Db {
         } else {
             return Err(Error::UnsupportedUrl);
         };
-        migrated(match &pool {
-            Pool::Sqlite(pool) => SQLITE_MIGRATOR.run(pool).await,
-            Pool::Postgres(pool) => sqlx::migrate!("./migrations/postgres").run(pool).await,
-        })?;
-        fold::backfill(&pool).await?;
-        let repair_query = "SELECT EXISTS (SELECT 1 FROM repair_patches)";
-        let repair_present: bool = match &pool {
-            Pool::Sqlite(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
-            Pool::Postgres(pool) => sqlx::query_scalar(repair_query).fetch_one(pool).await?,
+        let repair_present = match prepared(&pool).await {
+            Ok(present) => present,
+            Err(error) => {
+                // Closed before the caller moves the files: a dropped pool closes its
+                // connections later, on their own threads.
+                match &pool {
+                    Pool::Sqlite(pool) => pool.close().await,
+                    Pool::Postgres(pool) => pool.close().await,
+                }
+                return Err(error);
+            }
         };
         Ok(Self {
             pool,
