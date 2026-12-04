@@ -215,13 +215,19 @@ fi
 # loop in a function of its own (`-split`). When the store bypass mitigation is off and the
 # kernel lets this container turn it on, every kernel runs again with it on.
 #
-# The other tiers have no candidate. The look-ahead loop was slower in the AVX, SSSE3 and
-# NEON kernels on the hosts that we measured, so those kernels run as the product has them.
+# The SSSE3 kernel with `popcnt` has its look-ahead variant as a candidate too. On the
+# Skymont cores of our own host that kernel has two speed levels, one per process, as on a
+# Celeron J6412, and the variant has only the fast one. A Celeron J4125 gained nothing
+# from it.
+#
+# The other tiers have no candidate. The look-ahead loop was slower in the AVX and NEON
+# kernels on the hosts that we measured, so those kernels run as the product has them.
 chosen=${kernels%% *}
 case "$chosen" in
   avx2) names='avx2-ahead-split' ;;
   vbmi2) names='vbmi2-ahead-split' ;;
-  avx | ssse3-popcnt | ssse3 | sse2 | neon | '') names= ;;
+  ssse3-popcnt) names='ssse3-popcnt-ahead' ;;
+  avx | ssse3 | sse2 | neon | '') names= ;;
   *)
     # The first kernel in the list must be one that the product has. A benchmark variant
     # in that place would be timed under the label "product kernel".
