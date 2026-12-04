@@ -113,7 +113,13 @@ jobs:
           echo 0 | sudo tee /proc/sys/kernel/yama/ptrace_scope
       - name: Run the yEnc tests on each CPU model
         run: |
-          bin=$(find target/release/deps -maxdepth 1 -name 'infinidysk_yenc-*' -executable -type f | head -1)
+          # Cargo reports the test binary: its place under `target` depends on the Cargo version.
+          bin=$(cargo test --release --locked -p infinidysk-yenc --lib --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .profile.test and .executable != null) | .executable' \
+            | head -1)
+          # The path inside the container, where this directory is `/work`.
+          bin=${bin#"$PWD/"}
+          test -x "$bin"
           failed=0
           # The runner's glibc needs x86-64-v3, so it does not start on the older models.
           # The `ubuntu:26.04` image, the base of the product image, has the baseline glibc.
