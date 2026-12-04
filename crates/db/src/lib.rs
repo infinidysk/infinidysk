@@ -54,6 +54,7 @@ pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::Conversion;
 pub use maintenance::{UnlinkedRecord, UnreadMember, UnreadRoot};
 pub use media_probe::{Defect, MediaProbe, ProbeAttempt, ProbeOutcome};
+pub use metrics::latest_metrics_schema;
 pub use queue::QueueEntry;
 
 /// The SQLite migrations; [`check_file`] compares a backup's history with them.

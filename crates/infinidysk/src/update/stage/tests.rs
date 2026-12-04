@@ -23,7 +23,7 @@ use super::*;
 
 const TAG: &str = "v2.1.0";
 const ABOUT: &str =
-    r#"{"version":"2.1.0","commit":null,"schema":{"sqlite":7,"postgres":5},"later":1}"#;
+    r#"{"version":"2.1.0","commit":null,"schema":{"sqlite":7,"postgres":5,"metrics":4},"later":1}"#;
 
 /// A minisign key pair from fixed bytes, so every run signs the same.
 struct Signer {
@@ -276,7 +276,8 @@ async fn a_signed_release_is_made_ready_beside_the_binary() {
         staged.about.schema,
         Schema {
             sqlite: 7,
-            postgres: 5
+            postgres: 5,
+            metrics: 4
         }
     );
     let mut names: Vec<String> = fs::read_dir(&staged.dir)
@@ -427,12 +428,9 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
     };
     let mut other_version = without("version.txt");
     other_version.push(file(&format!("{top}/version.txt"), b"2.0.9\n"));
+    let mut not_text = without("version.txt");
+    not_text.push(file(&format!("{top}/version.txt"), b"2.1.0\xff\n"));
     let cases: Vec<(&str, Vec<Entry>, &str)> = vec![
-        (
-            "a file no release has",
-            with(file(&format!("{top}/install.sh"), b"#!/bin/sh\n")),
-            "install.sh, which no release has",
-        ),
         (
             "a file outside the top folder",
             with(file("infinidysk", b"")),
@@ -490,6 +488,11 @@ async fn an_archive_that_is_not_a_release_stops_the_update() {
             other_version,
             "holds version 2.0.9, not 2.1.0",
         ),
+        (
+            "a version file that is not text",
+            not_text,
+            "version.txt of the archive is not text",
+        ),
     ];
     for (what, entries, says) in cases {
         let fixture = Fixture::new().await;
@@ -536,6 +539,23 @@ async fn an_archive_with_an_extension_record_stops_the_update() {
         assert_eq!(error.failure(), Failure::BadArchive, "{kind:?}: {error}");
         assert!(error.to_string().contains("@LongLink"), "{kind:?}: {error}");
     }
+}
+
+/// A later release may ship one more file; older installs must still take it.
+#[tokio::test]
+async fn a_file_no_release_has_yet_is_skipped() {
+    let top = Release::new(TAG).unwrap().name;
+    let mut entries = release_entries(&answers());
+    entries.insert(2, file(&format!("{top}/README.md"), b"later\n"));
+    let mut fixture = Fixture::new().await;
+    fixture.publish(&pack(&entries));
+    let staged = fixture.stage().await.unwrap();
+    assert!(!staged.dir.join("README.md").exists());
+
+    // It still counts toward the size of the content: the release files alone fit.
+    fixture.source.limits.expanded = answers().len() as u64 + 30;
+    let error = fixture.refused().await;
+    assert_eq!(error.failure(), Failure::TooLarge, "{error}");
 }
 
 #[tokio::test]
@@ -658,7 +678,9 @@ async fn a_download_host_that_does_not_deliver_stops_the_update() {
     for (what, answer, failure) in cases {
         let mut fixture = Fixture::new().await;
         fixture.publish(&archive);
-        fixture.source.limits.download = Duration::from_millis(500);
+        if what == "a download that stalls" {
+            fixture.source.limits.download = Duration::from_millis(500);
+        }
         match answer {
             Some(answer) => fixture.put(&asset(), answer),
             None => drop(
@@ -690,6 +712,28 @@ async fn a_download_host_that_does_not_deliver_stops_the_update() {
 }
 
 #[tokio::test]
+async fn a_dropped_update_leaves_nothing_behind() {
+    let archive = release_archive();
+    let fixture = Fixture::new().await;
+    fixture.publish(&archive);
+    fixture.put(&asset(), Answer::Stall(archive));
+    let staging = fixture.install.join(STAGING);
+    // Boxed, so `drop` ends the future itself.
+    let mut update = Box::pin(fixture.stage());
+    // Until half the archive is on disk; the host then waits.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while !staging.join(asset()).exists() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the download did not start"
+        );
+        let _ = tokio::time::timeout(Duration::from_millis(20), &mut update).await;
+    }
+    drop(update);
+    assert!(!staging.exists(), "a dropped update left files behind");
+}
+
+#[tokio::test]
 async fn a_new_binary_that_does_not_answer_stops_the_update() {
     let cases = [
         (
@@ -714,7 +758,9 @@ async fn a_new_binary_that_does_not_answer_stops_the_update() {
     for (what, binary, says) in cases {
         let mut fixture = Fixture::new().await;
         fixture.publish(&pack(&release_entries(&binary)));
-        fixture.source.limits.first_run = Duration::from_millis(500);
+        if what == "it hangs" {
+            fixture.source.limits.first_run = Duration::from_millis(500);
+        }
         let error = fixture.refused().await;
         assert_eq!(error.failure(), Failure::DoesNotRun, "{what}: {error}");
         assert!(error.to_string().contains(says), "{what}: {error}");
@@ -766,6 +812,7 @@ fn this_binary_says_what_it_is() {
     assert_eq!(about.version, VERSION);
     assert!(about.schema.sqlite > 0);
     assert!(about.schema.postgres > 0);
+    assert!(about.schema.metrics > 0);
     let text = serde_json::to_string(&about).unwrap();
     assert_eq!(serde_json::from_str::<About>(&text).unwrap(), about);
 }
