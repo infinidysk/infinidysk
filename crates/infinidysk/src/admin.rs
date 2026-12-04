@@ -600,7 +600,7 @@ mod tests {
         assert!(
             spec["info"]["description"]
                 .as_str()
-                .is_some_and(|d| !d.is_empty())
+                .is_some_and(|d| !d.trim().is_empty())
         );
 
         let mut used = BTreeSet::new();
@@ -608,7 +608,12 @@ mod tests {
             for (method, operation) in operations.as_object().unwrap() {
                 let summary = operation["summary"].as_str().unwrap_or_default();
                 assert!(!summary.trim().is_empty(), "{method} {path} has no summary");
-                for tag in operation["tags"].as_array().into_iter().flatten() {
+                let tags = operation["tags"]
+                    .as_array()
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                assert!(!tags.is_empty(), "{method} {path} has no tag");
+                for tag in tags {
                     used.insert(tag.as_str().unwrap().to_owned());
                 }
             }
@@ -621,7 +626,10 @@ mod tests {
                 !description.trim().is_empty(),
                 "tag {name} has no description"
             );
-            described.insert(name.to_owned());
+            assert!(
+                described.insert(name.to_owned()),
+                "tag {name} is listed twice"
+            );
         }
         assert_eq!(used, described, "operation tags and described tags differ");
     }
