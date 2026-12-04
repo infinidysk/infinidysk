@@ -226,8 +226,8 @@ async fn facts() -> Facts {
     let release = COMMIT.is_some() && BUILD.is_none();
     #[cfg(debug_assertions)]
     let release = release || super::hooks::update().is_some();
-    let build = build_blocked(release, super::running())
-        .or_else(|| keyless.then_some(Reason::TestBuild));
+    let build =
+        build_blocked(release, super::running()).or_else(|| keyless.then_some(Reason::TestBuild));
     let container = in_container().await;
     #[cfg(debug_assertions)]
     let container = container && super::hooks::update().is_none();

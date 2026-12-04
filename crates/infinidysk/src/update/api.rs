@@ -79,15 +79,17 @@ impl Updater {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Whether a binary that says `about` changes the database in use. The old version
-    /// cannot open the database after that, so nothing goes back by itself.
+    /// Whether a binary that says `about` changes the database in use or the metrics
+    /// store, which is a SQLite file with either database. The old version cannot open
+    /// them after that, so nothing goes back by itself.
     fn schema_changed(&self, about: &About) -> bool {
         let own = About::own().schema;
-        if self.postgres {
+        let database = if self.postgres {
             about.schema.postgres != own.postgres
         } else {
             about.schema.sqlite != own.sqlite
-        }
+        };
+        database || about.schema.metrics != own.metrics
     }
 
     fn job(&self) -> Option<JobView> {
@@ -257,7 +259,8 @@ async fn view(admin: &Admin) -> UpdateView {
         .install
         .blocked(offered.as_ref().map(|update| update.version.as_str()));
     let config = updater.config.clone();
-    let last = tokio::task::spawn_blocking(move || Marker::load(&config))
+    // Quiet: the page asks often, and the next start warns about a file it ignores.
+    let last = tokio::task::spawn_blocking(move || Marker::peek(&config))
         .await
         .ok()
         .flatten()
@@ -354,12 +357,19 @@ pub async fn post_update(
 #[utoipa::path(post, path = "/api/v1/update/install", tag = "status",
     request_body = UpdateRequest,
     responses((status = 202, description = "Restarting into the new version"),
-        (status = 409, body = ApiError), (status = 500, body = ApiError)))]
+        (status = 400, body = ApiError), (status = 409, body = ApiError),
+        (status = 500, body = ApiError)))]
 pub async fn post_install(
     State(admin): State<Arc<Admin>>,
     Json(request): Json<UpdateRequest>,
 ) -> Result<StatusCode, Fail> {
     let updater = &admin.updater;
+    let Some(exe) = updater.install.exe.as_deref() else {
+        return Err(Fail::Bad(updater.install.advice(Reason::NotArchive)));
+    };
+    // Taken first: a restore or an undo holds it while it writes the plan for the next
+    // start, so the checks below see that plan.
+    let (slot, _) = admin.maintenance.claim("Installing the update")?;
     // A restore, an undo and a move to PostgreSQL also decide what the next start does.
     if admin.backups.restore_waiting() {
         return Err(Fail::Conflict(
@@ -371,19 +381,18 @@ pub async fn post_install(
             "The move to PostgreSQL is not finished. Finish or cancel it first.".to_owned(),
         ));
     }
-    let Some(exe) = updater.install.exe.as_deref() else {
-        return Err(Fail::Bad(updater.install.advice(Reason::NotArchive)));
-    };
-    let (slot, _) = admin.maintenance.claim("Installing the update")?;
-    let mut state = updater.lock();
-    let job = state
+    // The job leaves `ready` while the plan is written, so no other call takes it.
+    let staged = updater
+        .lock()
         .job
         .as_mut()
-        .filter(|job| job.version == request.version && job.step == Step::Ready);
-    let Some((job, staged)) = job.and_then(|job| {
-        let staged = job.staged.take()?;
-        Some((job, staged))
-    }) else {
+        .filter(|job| job.version == request.version && job.step == Step::Ready)
+        .and_then(|job| {
+            let staged = job.staged.take()?;
+            job.step = Step::Restarting;
+            Some(staged)
+        });
+    let Some(staged) = staged else {
         return Err(Fail::Conflict(
             "This version is not downloaded yet.".to_owned(),
         ));
@@ -394,14 +403,21 @@ pub async fn post_install(
         Rollback::Files
     };
     let from = super::running();
-    if let Err(error) = swap::plan(&updater.config, exe, from, &staged, rollback) {
-        job.staged = Some(staged);
+    // Without the lock: the plan is synced to disk, and the download progress and the
+    // status page must not wait for that. Nothing awaits between taking the job and
+    // putting it back, so a dropped request cannot leave it half done.
+    let planned = swap::plan(&updater.config, exe, from, &staged, rollback);
+    let mut state = updater.lock();
+    if let Err(error) = planned {
+        if let Some(job) = &mut state.job {
+            job.step = Step::Ready;
+            job.staged = Some(staged);
+        }
         tracing::warn!(reason = %error, "cannot write update.json; the update is not installed");
         return Err(Fail::Failed(format!(
             "Cannot write update.json in the config folder: {error}"
         )));
     }
-    job.step = Step::Restarting;
     state.slot = Some(slot);
     drop(state);
     tracing::info!(from, to = %staged.about.version, "installing the update; restarting");
