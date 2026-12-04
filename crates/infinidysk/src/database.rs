@@ -741,6 +741,11 @@ impl Migrator {
         Ok(())
     }
 
+    /// Whether a move to PostgreSQL is started and not finished or cancelled.
+    pub(crate) fn migrating(&self) -> bool {
+        self.status.borrow().migration.is_some()
+    }
+
     pub fn view(&self) -> DatabaseView {
         let status = self.status.borrow();
         let migration = status.migration.as_ref().map(|(state, _)| MigrationView {
