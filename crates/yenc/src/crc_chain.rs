@@ -4,7 +4,10 @@
 //! folds with `PMULL` when the CPU has it. rapidyenc ran one chain. A Cortex-A53 cannot run
 //! the three chains at once: on a Raspberry Pi 3 B+, which has no `PMULL`, `crc32fast` was at
 //! 57 to 70% of rapidyenc on 64 KiB and 128 KiB chunks, and one chain was at 96 to 97%. On
-//! every other CPU that was measured, `crc32fast` is as fast as one chain or faster.
+//! a Raspberry Pi 4 (Cortex-A72, no `PMULL`), `crc32fast` was at 70 and 71% on 64 KiB chunks
+//! in two runs and at 77% on 32-byte chunks; one chain was at 99% and 115%, and not slower
+//! on any row. On every other CPU that was measured, `crc32fast` is as fast as one chain or
+//! faster.
 
 use core::arch::aarch64::{__crc32b, __crc32d};
 use std::arch::is_aarch64_feature_detected as has;
@@ -14,19 +17,19 @@ use std::sync::LazyLock;
 #[inline]
 pub(crate) fn one_chain(crc: u32, data: &[u8]) -> Option<u32> {
     static USE: LazyLock<bool> = LazyLock::new(|| {
-        // Only what was measured: a Cortex-A53 with `PMULL` takes the folding path of
-        // `crc32fast`, and that path is not measured on this core.
+        // Only what was measured: a Cortex-A53 or Cortex-A72 with `PMULL` takes the folding
+        // path of `crc32fast`, and that path is not measured on these cores.
         cfg!(target_os = "linux")
             && has!("crc")
             && !has!("aes")
-            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|text| only_cortex_a53(&text))
+            && std::fs::read_to_string("/proc/cpuinfo").is_ok_and(|text| only_measured_cores(&text))
     });
     // SAFETY: `USE` is true only when the CPU has the `crc` feature.
     USE.then(|| unsafe { chain(crc, data) })
 }
 
-/// Whether every CPU that Linux lists in `/proc/cpuinfo` is an Arm Cortex-A53.
-fn only_cortex_a53(cpuinfo: &str) -> bool {
+/// Whether every CPU that Linux lists in `/proc/cpuinfo` is an Arm Cortex-A53 or Cortex-A72.
+fn only_measured_cores(cpuinfo: &str) -> bool {
     let field = |name: &'static str| {
         cpuinfo.lines().filter_map(move |line| {
             let (key, value) = line.split_once(':')?;
@@ -34,7 +37,7 @@ fn only_cortex_a53(cpuinfo: &str) -> bool {
         })
     };
     field("CPU part").next().is_some()
-        && field("CPU part").all(|part| part == "0xd03")
+        && field("CPU part").all(|part| matches!(part, "0xd03" | "0xd08"))
         && field("CPU implementer").all(|implementer| implementer == "0x41")
 }
 
@@ -77,16 +80,23 @@ mod tests {
     }
 
     #[test]
-    fn selects_only_a_machine_of_cortex_a53() {
+    fn selects_only_machines_of_measured_cores() {
         let a53 = cpu("0x41", "0xd03");
         let a72 = cpu("0x41", "0xd08");
-        assert!(only_cortex_a53(&a53.repeat(4)));
-        assert!(!only_cortex_a53(&[a53.repeat(4), a72.repeat(2)].concat()));
-        assert!(!only_cortex_a53(&a72.repeat(4)));
+        let a76 = cpu("0x41", "0xd0b");
+        assert!(only_measured_cores(&a53.repeat(4)));
+        assert!(only_measured_cores(&a72.repeat(4)));
+        assert!(only_measured_cores(
+            &[a53.repeat(4), a72.repeat(2)].concat()
+        ));
+        assert!(!only_measured_cores(&a76.repeat(4)));
+        assert!(!only_measured_cores(
+            &[a53.repeat(4), a76.repeat(2)].concat()
+        ));
         // The same part number from another implementer is another core.
-        assert!(!only_cortex_a53(&cpu("0x51", "0xd03")));
-        assert!(!only_cortex_a53(""));
-        assert!(!only_cortex_a53("model name\t: another architecture\n"));
+        assert!(!only_measured_cores(&cpu("0x51", "0xd03")));
+        assert!(!only_measured_cores(""));
+        assert!(!only_measured_cores("model name\t: another architecture\n"));
     }
 
     #[test]
