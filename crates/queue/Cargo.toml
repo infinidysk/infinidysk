@@ -28,7 +28,10 @@ tokio-util = { workspace = true, features = ["rt"] }
 tracing.workspace = true
 
 [dev-dependencies]
+aes.workspace = true
+infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
+infinidysk-vfs.workspace = true
 infinidysk-yenc.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
