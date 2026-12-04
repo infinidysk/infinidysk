@@ -8,8 +8,8 @@ use std::time::Duration;
 use futures_util::FutureExt as _;
 use infinidysk_core::{ItemId, media};
 use infinidysk_db::{
-    HealthState, HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck, now_ms,
-    replacements::REPLACEMENT_WINDOW_MS,
+    Guarded, HealthState, HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck,
+    now_ms, replacements::REPLACEMENT_WINDOW_MS,
 };
 
 use crate::{Analysis, Analyzer, DAY_MS, Error, HOUR_MS, Health, TARGET, Writing, check};
@@ -197,6 +197,28 @@ impl Health {
             self.wake.notify_one();
         }
         Ok(found)
+    }
+
+    /// Starts `id` over as unchecked, its repair budget reset and a check due soon, as
+    /// [`Self::request_check`] does for a file that needs action, only while it still does.
+    pub async fn recheck_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
+        let done = self.db.restart_action_needed(id).await?;
+        if done == Guarded::Applied {
+            self.wake.notify_one();
+        }
+        Ok(done)
+    }
+
+    /// [`Self::request_repair`] only while `id` still needs action.
+    pub async fn repair_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
+        let done = self
+            .db
+            .request_repair_in_state(id, now_ms(), HealthState::ActionNeeded)
+            .await?;
+        if done == Guarded::Applied {
+            self.wake.notify_one();
+        }
+        Ok(done)
     }
 
     /// Asks for a media analysis of `id` soon. `false` if there is no such file.
