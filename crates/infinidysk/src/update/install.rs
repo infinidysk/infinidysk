@@ -180,7 +180,7 @@ impl Install {
                 .to_owned(),
             Reason::NotWritable => format!(
                 "infinidysk cannot write to {}. Give the folder to the user that runs \
-                 infinidysk, or update by hand.",
+                 infinidysk and restart infinidysk, or update by hand.",
                 self.folder()
             ),
             Reason::FileCapabilities => "The binary has file capabilities (setcap), which a \
