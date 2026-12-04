@@ -36,7 +36,7 @@ pub enum Method {
 pub enum Reason {
     Container,
     Package,
-    /// An edge, nightly or local build.
+    /// An edge, nightly or local build, or a build that trusts no release key.
     TestBuild,
     Prerelease,
     /// The binary is not in the folder of an extracted release archive.
@@ -218,9 +218,14 @@ async fn facts() -> Facts {
         _ => None,
     };
     // A build that trusts no release key cannot check a release; it is no release itself.
-    let release = COMMIT.is_some() && BUILD.is_none() && !super::stage::release_keys().is_empty();
+    // After the other build rules, so a pre-release still says it is one.
+    let build = build_blocked(COMMIT.is_some() && BUILD.is_none(), VERSION).or_else(|| {
+        super::stage::release_keys()
+            .is_empty()
+            .then_some(Reason::TestBuild)
+    });
     Facts {
-        build: build_blocked(release, VERSION),
+        build,
         version: VERSION.to_owned(),
         container: in_container().await,
         // The effective user decides, as it does for the writes themselves.
