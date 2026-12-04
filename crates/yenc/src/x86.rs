@@ -5,8 +5,8 @@
 use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_shuffle_epi8,
-    _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
+    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
     _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
@@ -22,11 +22,31 @@ pub(crate) static SSSE3: Kernel = Kernel {
     table: true,
 };
 
-/// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont,
-/// Goldmont Plus and Tremont. It counts the kept bytes of each 16-byte group with `popcnt`
+/// The SSSE3 kernel for CPUs that also have `popcnt`: Nehalem, Westmere, Goldmont and
+/// Goldmont Plus. Tremont takes [`SSSE3_POPCNT_AHEAD`]. It counts the kept bytes of each 16-byte group with `popcnt`
 /// and loads its shuffles before it stores (`compact_block_loads_first`).
 pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt,
+    tail,
+    table: true,
+};
+
+/// [`SSSE3_POPCNT`] with a dense loop that looks one block ahead, for the CPUs of
+/// [`look_ahead_cpu`].
+///
+/// On a Celeron J6412 (Tremont), `SSSE3_POPCNT` has two speed levels, and a new process
+/// gets one of them: about 2,400 MB/s on article data in 9 of 12 processes and about
+/// 3,030 MB/s in the others, where rapidyenc is at 2,370. This kernel has one level, about
+/// 2,700 MB/s. Against rapidyenc the article rows went from 103 to 127% to 114 to 122%,
+/// and "4 KiB articles, each one different" from 95% to 101%. With the Linux store bypass
+/// mitigation on, the 128 KiB article row went from 103% to 113%.
+///
+/// It is not the kernel of every CPU with `popcnt`. A Celeron J4125 (Goldmont Plus) has
+/// one level with `SSSE3_POPCNT`, and this kernel was about 4% slower there without the
+/// mitigation and about 3% faster with it. The same loop in the AVX encoding was 5 to 7%
+/// slower on a Xeon E3-1270 v2.
+pub(crate) static SSSE3_POPCNT_AHEAD: Kernel = Kernel {
+    blocks: blocks_ssse3_popcnt_ahead,
     tail,
     table: true,
 };
@@ -60,6 +80,24 @@ pub(crate) static VBMI2: Kernel = Kernel {
 /// and AMD Bobcat. None of them has AVX.
 pub(crate) fn slow_shuffle() -> bool {
     slow_shuffle_model(__cpuid(1).eax)
+}
+
+/// Whether this CPU is one on which [`SSSE3_POPCNT_AHEAD`] was measured to be the better
+/// SSSE3 kernel: Intel Tremont.
+pub(crate) fn look_ahead_cpu() -> bool {
+    let vendor = __cpuid(0);
+    tremont([vendor.ebx, vendor.edx, vendor.ecx], __cpuid(1).eax)
+}
+
+/// [`look_ahead_cpu`] for the vendor string and for `eax` of CPUID leaf 1.
+fn tremont(vendor: [u32; 3], eax: u32) -> bool {
+    // "GenuineIntel", four characters to a register.
+    let intel = vendor == [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
+    let family = (eax >> 8) & 0xf;
+    let model = ((eax >> 4) & 0xf) | ((eax >> 12) & 0xf0);
+    // 150 is Elkhart Lake, which was measured (Celeron J6412). 134 is Snow Ridge and 156
+    // is Jasper Lake: the same core.
+    intel && family == 6 && matches!(model, 134 | 150 | 156)
 }
 
 /// [`slow_shuffle`] for the family and model in `eax` of CPUID leaf 1.
@@ -309,7 +347,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident, $ahead:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -550,6 +588,76 @@ macro_rules! ssse3_kernel {
                 let remove = u64::from(_mm_movemask_epi8(special).cast_unsigned());
                 (rare, remove, decoded)
             };
+            if $ahead {
+                // One block ahead, as `plain_run_dense`: each turn tests the next block
+                // before it stores the current one, so no load of the next block waits
+                // for a store. Only the bit mask of a block goes to the next turn. The
+                // block is loaded again when it is stored: sixteen registers do not hold
+                // the decoded bytes of two blocks and the six constants.
+                //
+                // Whether the block at `at` is not plain, and its bytes to remove.
+                //
+                // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
+                let look = |at: *const u8| unsafe {
+                    let mut any = _mm_setzero_si128();
+                    let mut remove = 0;
+                    for lane in 0..4 {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let breaks = _mm_cmpeq_epi8(x, _mm_shuffle_epi8(breaks_table, x));
+                        let eq = _mm_cmpeq_epi8(x, veq);
+                        let special = _mm_or_si128(breaks, eq);
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        let next = _mm_loadu_si128(at.add(1).cast());
+                        let (dot, y) = (_mm_cmpeq_epi8(next, vdot), _mm_cmpeq_epi8(next, vy));
+                        let rare = _mm_or_si128(
+                            _mm_or_si128(_mm_and_si128(breaks, dot), _mm_and_si128(eq, y)),
+                            _mm_and_si128(special, after),
+                        );
+                        any = _mm_or_si128(any, rare);
+                        remove |=
+                            u64::from(_mm_movemask_epi8(special).cast_unsigned()) << (16 * lane);
+                    }
+                    (_mm_movemask_epi8(any) != 0, opaque(remove))
+                };
+                // The decoded bytes of the block at `at`.
+                //
+                // SAFETY: `at` is readable from one byte before it to 64 bytes after it.
+                let decode = |at: *const u8| unsafe {
+                    [0, 1, 2, 3].map(|lane| {
+                        let at = at.add(16 * lane);
+                        let x = _mm_loadu_si128(at.cast());
+                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
+                        _mm_sub_epi8(_mm_sub_epi8(x, v42), _mm_and_si128(after, v64))
+                    })
+                };
+                if pos > stop {
+                    return (pos, out, false);
+                }
+                // SAFETY: the caller guarantees the loads of every block up to the one at
+                // `stop`, and the stores as in the loop below.
+                unsafe {
+                    // The bytes to remove of the block at `pos`, which is plain.
+                    let (rare, mut remove) = look(src.add(pos));
+                    if rare {
+                        return (pos, out, true);
+                    }
+                    loop {
+                        let next = pos + BLOCK;
+                        if next > stop {
+                            let decoded = decode(src.add(pos));
+                            return (next, $compact(out, lut, remove, decoded), false);
+                        }
+                        let (rare, ahead) = look(src.add(next));
+                        out = $compact(out, lut, remove, decode(src.add(pos)));
+                        pos = next;
+                        if rare {
+                            return (pos, out, true);
+                        }
+                        remove = ahead;
+                    }
+                }
+            }
             while pos <= stop {
                 // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64`. The output
                 // is never longer than the input, so every store ends inside the first `pos + 64`
@@ -580,21 +688,32 @@ ssse3_kernel!(
     blocks_ssse3,
     blocks_ssse3_general,
     dense_ssse3,
-    compact_block
+    compact_block,
+    false
 );
 ssse3_kernel!(
     "ssse3,popcnt",
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
-    compact_block_loads_first
+    compact_block_loads_first,
+    false
+);
+ssse3_kernel!(
+    "ssse3,popcnt",
+    blocks_ssse3_popcnt_ahead,
+    blocks_ssse3_popcnt_ahead_general,
+    dense_ssse3_popcnt_ahead,
+    compact_block_loads_first,
+    true
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",
     blocks_avx,
     blocks_avx_general,
     dense_avx,
-    compact_block_popcnt
+    compact_block_popcnt,
+    false
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
@@ -1423,7 +1542,7 @@ unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option
 
 #[cfg(test)]
 mod tests {
-    use super::slow_shuffle_model;
+    use super::{slow_shuffle_model, tremont};
 
     /// `eax` of CPUID leaf 1 for a display family and model.
     fn eax(family: u32, model: u32) -> u32 {
@@ -1433,6 +1552,22 @@ mod tests {
             (family, 0)
         };
         extended << 20 | (model >> 4) << 16 | base << 8 | (model & 0xf) << 4
+    }
+
+    #[test]
+    fn look_ahead_kernel_is_for_tremont_only() {
+        let intel = [0x756e_6547, 0x4965_6e69, 0x6c65_746e];
+        let amd = [0x6874_7541, 0x6974_6e65, 0x444d_4163];
+        // Snow Ridge, Elkhart Lake (Celeron J6412), Jasper Lake.
+        for model in [134, 150, 156] {
+            assert!(tremont(intel, eax(6, model)), "model {model}");
+        }
+        // Nehalem, Westmere, Goldmont, Goldmont Plus (Celeron J4125), Gracemont (N100).
+        for model in [26, 44, 92, 122, 190] {
+            assert!(!tremont(intel, eax(6, model)), "model {model}");
+        }
+        // The same family and model numbers from another vendor are another CPU.
+        assert!(!tremont(amd, eax(6, 150)));
     }
 
     #[test]

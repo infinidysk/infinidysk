@@ -139,9 +139,9 @@ jobs:
           # Pentium 4 Prescott, Merom, Nehalem, Saltwell (Bonnell), Silvermont, Goldmont,
           # Tremont, Sandy Bridge, Ivy Bridge, Haswell, Alder Lake, Skylake server, Ice Lake,
           # Sapphire Rapids. Saltwell and Silvermont have SSSE3 but a slow byte shuffle.
-          # Merom has SSSE3 without `popcnt`.
+          # Merom has SSSE3 without `popcnt`. Tremont takes the look-ahead SSSE3 kernel.
           for pair in p4p:sse2 mrm:ssse3 nhm:ssse3-popcnt slt:sse2 slm:sse2 \
-            glm:ssse3-popcnt tnt:ssse3-popcnt \
+            glm:ssse3-popcnt tnt:ssse3-popcnt-ahead \
             snb:avx ivb:avx hsw:avx2 adl:avx2 skx:avx2 icl:vbmi2 spr:vbmi2; do
             cpu=${pair%%:*}
             echo "::group::$cpu (expects ${pair##*:})"
