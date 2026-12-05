@@ -1,9 +1,11 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { bytes, duration, num, stamp } from "./format";
+import { bytes, duration, stamp } from "./format";
+import type { MessageKey } from "./i18n";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton, Failure, Loading } from "./ui";
 
@@ -21,26 +23,151 @@ export const Par2State = {
   Cancelled: "cancelled",
 } as const;
 
+type Par2StateName = (typeof Par2State)[keyof typeof Par2State];
+
+/**
+ * One complete message for each kind of job and known state, so a translator can choose the
+ * state's form for each sentence. A state the UI does not know yet shows as the server sends it.
+ */
+/** "Availability: running". */
+const verifyStatus: Record<Par2StateName, MessageKey> = {
+  queued: "par2.status.verify.queued",
+  running: "par2.status.verify.running",
+  available: "par2.status.verify.available",
+  verified: "par2.status.verify.verified",
+  repaired: "par2.status.verify.repaired",
+  deferred: "par2.status.verify.deferred",
+  damaged: "par2.status.verify.damaged",
+  unavailable: "par2.status.verify.unavailable",
+  failed: "par2.status.verify.failed",
+  cancelled: "par2.status.verify.cancelled",
+};
+
+/** "PAR2 repair: running". */
+const repairStatus: Record<Par2StateName, MessageKey> = {
+  queued: "par2.status.repair.queued",
+  running: "par2.status.repair.running",
+  available: "par2.status.repair.available",
+  verified: "par2.status.repair.verified",
+  repaired: "par2.status.repair.repaired",
+  deferred: "par2.status.repair.deferred",
+  damaged: "par2.status.repair.damaged",
+  unavailable: "par2.status.repair.unavailable",
+  failed: "par2.status.repair.failed",
+  cancelled: "par2.status.repair.cancelled",
+};
+
+/** "Availability for <file>: running". */
+const verifyAnnouncement: Record<Par2StateName, MessageKey> = {
+  queued: "par2.announce.verify.queued",
+  running: "par2.announce.verify.running",
+  available: "par2.announce.verify.available",
+  verified: "par2.announce.verify.verified",
+  repaired: "par2.announce.verify.repaired",
+  deferred: "par2.announce.verify.deferred",
+  damaged: "par2.announce.verify.damaged",
+  unavailable: "par2.announce.verify.unavailable",
+  failed: "par2.announce.verify.failed",
+  cancelled: "par2.announce.verify.cancelled",
+};
+
+/** "PAR2 repair for <file>: running". */
+const repairAnnouncement: Record<Par2StateName, MessageKey> = {
+  queued: "par2.announce.repair.queued",
+  running: "par2.announce.repair.running",
+  available: "par2.announce.repair.available",
+  verified: "par2.announce.repair.verified",
+  repaired: "par2.announce.repair.repaired",
+  deferred: "par2.announce.repair.deferred",
+  damaged: "par2.announce.repair.damaged",
+  unavailable: "par2.announce.repair.unavailable",
+  failed: "par2.announce.repair.failed",
+  cancelled: "par2.announce.repair.cancelled",
+};
+
+const known = (state: string): state is Par2StateName => Object.hasOwn(verifyStatus, state);
+
+const english = { state: <span lang="en" /> };
+
+/** "Availability: running", without the reason. */
+function JobState({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const { state } = job;
+  if (job.verify_only) {
+    return known(state) ? (
+      t(verifyStatus[state])
+    ) : (
+      <Trans i18nKey="par2.status.verify_unknown" values={{ state }} components={english} />
+    );
+  }
+  return known(state) ? (
+    t(repairStatus[state])
+  ) : (
+    <Trans i18nKey="par2.status.repair_unknown" values={{ state }} components={english} />
+  );
+}
+
+/** The job's state, then the server's reason marked as English. */
+function JobStatusText({ job }: { job: Schemas["Par2Job"] }) {
+  return (
+    <>
+      <span>
+        <JobState job={job} />
+      </span>
+      {job.reason && (
+        <span lang="en" className="break-words">
+          {job.reason}
+        </span>
+      )}
+    </>
+  );
+}
+
 const PENDING: readonly string[] = [Par2State.Queued, Par2State.Running, Par2State.Deferred];
 
 const pending = (job?: Schemas["Par2Job"] | null) => !!job && PENDING.includes(job.state);
 
 function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const transferred = bytes(job.transferred_bytes);
   return (
     <>
-      {job.transferred_bytes > 0 && <span>{bytes(job.transferred_bytes)} {job.verify_only ? "read for checks" : "from providers"}</span>}
-      {job.verify_only && job.total_articles > 0 && <span>{num(job.checked_articles)} of {num(job.total_articles)} articles checked</span>}
-      {!job.verify_only && job.completed_requests > 0 && <span>{num(job.completed_requests)} provider reads finished · {num(job.missing_requests)} missing</span>}
-      {job.stored_bytes > 0 && <span>{bytes(job.stored_bytes)} saved</span>}
-      {job.verified_bytes > 0 && <span>{bytes(job.verified_bytes)} verified</span>}
+      {job.transferred_bytes > 0 && (
+        <span>
+          {job.verify_only
+            ? t("par2.progress.read_for_checks", { size: transferred })
+            : t("par2.progress.from_providers", { size: transferred })}
+        </span>
+      )}
+      {job.verify_only && job.total_articles > 0 && (
+        <span>{t("par2.progress.articles_checked", { count: job.total_articles, checked: job.checked_articles })}</span>
+      )}
+      {!job.verify_only && job.completed_requests > 0 && (
+        <span>
+          {t("par2.progress.provider_reads", { count: job.completed_requests })} ·{" "}
+          {t("par2.progress.missing", { count: job.missing_requests })}
+        </span>
+      )}
+      {job.stored_bytes > 0 && <span>{t("par2.progress.saved", { size: bytes(job.stored_bytes) })}</span>}
+      {job.verified_bytes > 0 && <span>{t("par2.progress.verified", { size: bytes(job.verified_bytes) })}</span>}
       {job.duration_ms > 0 && <span>{duration(Math.ceil(job.duration_ms / 1000))}</span>}
-      <span>Attempts used: {num(job.attempts)}</span>
-      {job.state === Par2State.Deferred && <span>Retry after {stamp(job.next_at)}</span>}
+      <span>{t("par2.progress.attempts", { attempts: job.attempts })}</span>
+      {job.state === Par2State.Deferred && <span>{t("par2.progress.retry_after", { time: stamp(job.next_at) })}</span>}
     </>
   );
 }
 
+/** "Enable PAR2 repair in Settings → Experiments and restart first." */
+function EnableHint({ className }: { className: string }) {
+  return (
+    <p className={className}>
+      <Trans i18nKey="par2.enable_hint" components={{ link: <Link className="underline" to="/settings/experiments" /> }} />
+    </p>
+  );
+}
+
 export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const status = useQuery({
     queryKey: ["par2", id],
@@ -55,7 +182,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
         : body(api.POST(path, { params: { path: { id } } }));
     },
     onSuccess: (_, { cancel, verify }) => {
-      toast.success(cancel ? "Cancellation requested" : verify ? "Availability check queued" : "PAR2 repair queued");
+      toast.success(cancel ? t("par2.toast.cancel_requested") : verify ? t("par2.toast.check_queued") : t("par2.toast.repair_queued"));
       void client.invalidateQueries({ queryKey: ["par2", id] });
       void client.invalidateQueries({ queryKey: ["file", id] });
       void client.invalidateQueries({ queryKey: ["par2-jobs"] });
@@ -65,52 +192,37 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   if (status.isError) return <Failure error={status.error} />;
   const enabled = status.data?.enabled ?? false;
   return (
-    <section className="space-y-2" aria-label="Article availability and PAR2 repair">
+    <section className="space-y-2" aria-label={t("par2.actions.label")}>
       <div className="flex flex-wrap gap-2">
         <ConfirmButton
           variant="outline"
-          label="Check availability"
-          title="Check article availability?"
-          message="Checks every article with small availability requests and a few body spot checks. It does not download the whole file or verify every byte."
-          confirm="Check availability"
+          label={t("par2.actions.check")}
+          title={t("par2.actions.check_title")}
+          message={t("par2.actions.check_message")}
+          confirm={t("par2.actions.check")}
           disabled={!enabled || act.isPending || pending(status.data?.verification)}
           onConfirm={() => act.mutate({ verify: true })}
         />
         <ConfirmButton
           variant="outline"
-          label="Repair with PAR2"
-          title="Repair original articles?"
-          message="This can read a complete recovery set and saves verified replacement articles in your config folder. Existing library paths stay in place."
-          confirm="Repair with PAR2"
+          label={t("par2.actions.repair")}
+          title={t("par2.actions.repair_title")}
+          message={t("par2.actions.repair_message")}
+          confirm={t("par2.actions.repair")}
           disabled={!enabled || !hasNzb || act.isPending || pending(status.data?.repair)}
           onConfirm={() => act.mutate({ verify: false })}
         />
       </div>
       {act.isError && <Failure error={act.error} />}
-      {!enabled && (
-        <p className="text-muted-foreground text-xs">
-          Enable PAR2 repair in{" "}
-          <Link className="underline" to="/settings/experiments">
-            Settings → Experiments
-          </Link>{" "}
-          and restart first.
-        </p>
-      )}
-      {!hasNzb && (
-        <p className="text-muted-foreground text-xs">
-          Reconstruction needs the original NZB. Availability checks need no PAR2 proof.
-        </p>
-      )}
+      {!enabled && <EnableHint className="text-muted-foreground text-xs" />}
+      {!hasNzb && <p className="text-muted-foreground text-xs">{t("par2.actions.needs_nzb")}</p>}
       <div role="status" className="text-muted-foreground space-y-1 text-xs">
         {([false, true] as const).map((verify) => {
           const job = verify ? status.data?.verification : status.data?.repair;
           return (
             job && (
               <div key={String(verify)} className="flex flex-wrap items-center gap-2">
-                <span>
-                  {verify ? "Availability" : "PAR2 repair"}: {job.state}
-                  {job.reason && ` — ${job.reason}`}
-                </span>
+                <JobStatusText job={job} />
                 <JobProgress job={job} />
                 {pending(job) && (
                   <Button
@@ -120,7 +232,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
                     disabled={act.isPending}
                     onClick={() => act.mutate({ verify, cancel: true })}
                   >
-                    Cancel
+                    {t("common.cancel")}
                   </Button>
                 )}
               </div>
@@ -132,24 +244,55 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   );
 }
 
-const describe = (job: Schemas["Par2Job"]) =>
-  `${job.verify_only ? "Availability" : "PAR2 repair"} for ${job.file_path ?? job.id}: ${job.state}` +
-  (job.reason ? ` — ${job.reason}` : "");
+/** "Availability for <file>: running", then the server's reason marked as English. */
+function JobAnnouncement({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const file = job.file_path ?? job.id;
+  const { state } = job;
+  let text;
+  if (job.verify_only) {
+    text = known(state) ? (
+      t(verifyAnnouncement[state], { file })
+    ) : (
+      <Trans i18nKey="par2.announce.verify_unknown" values={{ file, state }} components={english} />
+    );
+  } else {
+    text = known(state) ? (
+      t(repairAnnouncement[state], { file })
+    ) : (
+      <Trans i18nKey="par2.announce.repair_unknown" values={{ file, state }} components={english} />
+    );
+  }
+  return (
+    <>
+      <span className="block">{text}</span>
+      {job.reason && (
+        <span lang="en" className="block">
+          {job.reason}
+        </span>
+      )}
+    </>
+  );
+}
 
-/** The latest change of a listed job's state or reason, for a polite live region. */
+/** What an announcement compares: a job is announced when its state or reason changes. */
+const announced = (job: Schemas["Par2Job"]) => JSON.stringify([job.verify_only, job.state, job.reason ?? null]);
+
+/** The latest listed job whose state or reason changed, for a polite live region. */
 function useJobAnnouncement(jobs?: Schemas["Par2Job"][]) {
   const [seen, setSeen] = useState(jobs);
-  const [announcement, setAnnouncement] = useState("");
+  const [changed, setChanged] = useState<Schemas["Par2Job"]>();
   if (jobs !== seen) {
     setSeen(jobs);
-    const before = new Map(seen?.map((job) => [job.id, describe(job)]));
-    const changed = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== describe(job));
-    if (changed) setAnnouncement(describe(changed));
+    const before = new Map(seen?.map((job) => [job.id, announced(job)]));
+    const next = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== announced(job));
+    if (next) setChanged(next);
   }
-  return announcement;
+  return changed;
 }
 
 export function Par2Jobs() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const query = useQuery({
     queryKey: ["par2-jobs"],
@@ -169,7 +312,7 @@ export function Par2Jobs() {
         }),
       ),
     onSuccess: () => {
-      toast.success("Cancellation requested");
+      toast.success(t("par2.toast.cancel_requested"));
       void client.invalidateQueries({ queryKey: ["par2-jobs"] });
       void client.invalidateQueries({ queryKey: ["par2"] });
     },
@@ -180,33 +323,23 @@ export function Par2Jobs() {
   const { enabled, jobs, pending_jobs, storage_used_bytes } = query.data;
   if (!enabled && jobs.length === 0) return null;
   return (
-    <section className="mb-6 space-y-3" aria-label="Article checks and PAR2 repairs">
-      <h2 className="font-medium">Article checks and repairs</h2>
-      <p className="text-muted-foreground text-sm">
-        Arr replacement comes first. PAR2 repair is the fallback, and degraded files are checked before they fail.
-        Start a check or repair for one file in the Explorer.
-      </p>
-      {!enabled && (
-        <p className="text-muted-foreground text-sm">
-          Enable PAR2 repair in{" "}
-          <Link className="underline" to="/settings/experiments">
-            Settings → Experiments
-          </Link>{" "}
-          and restart first.
-        </p>
-      )}
+    <section className="mb-6 space-y-3" aria-label={t("par2.jobs.label")}>
+      <h2 className="font-medium">{t("par2.jobs.title")}</h2>
+      <p className="text-muted-foreground text-sm">{t("par2.jobs.description")}</p>
+      {!enabled && <EnableHint className="text-muted-foreground text-sm" />}
       <p role="status" className="text-muted-foreground text-sm">
-        {num(pending_jobs)} pending jobs ·{" "}
-        {storage_used_bytes == null ? "saved repair size unavailable" : `${bytes(storage_used_bytes)} of saved repairs`}
+        {storage_used_bytes == null
+          ? t("par2.jobs.pending_no_storage", { count: pending_jobs })
+          : t("par2.jobs.pending_storage", { count: pending_jobs, size: bytes(storage_used_bytes) })}
       </p>
       <p role="status" className="sr-only">
-        {announcement}
+        {announcement && <JobAnnouncement job={announcement} />}
       </p>
       {cancelJob.isError && <Failure error={cancelJob.error} />}
 
       {jobs.length > 0 && (
-        <div className="divide-y rounded-lg border" aria-label="Pending work and recent results">
-          <p className="px-3 py-2 text-sm font-medium">Pending work and latest 20 results</p>
+        <div className="divide-y rounded-lg border" aria-label={t("par2.jobs.list_label")}>
+          <p className="px-3 py-2 text-sm font-medium">{t("par2.jobs.list_title")}</p>
           {jobs.map((job) => (
             <div key={job.id} className="space-y-1 px-3 py-2 text-xs">
               <div className="flex flex-wrap items-center gap-2">
@@ -215,10 +348,10 @@ export function Par2Jobs() {
                     {job.file_path ?? job.item_id}
                   </Link>
                 ) : (
-                  <span className="min-w-0 break-all">{job.file_path ?? `Source set / import ${job.id}`}</span>
+                  <span className="min-w-0 break-all">{job.file_path ?? t("par2.jobs.source_set", { id: job.id })}</span>
                 )}
                 <span>
-                  {job.verify_only ? "Availability" : "PAR2 repair"}: {job.state}
+                  <JobState job={job} />
                 </span>
                 {pending(job) && (
                   <Button
@@ -228,19 +361,23 @@ export function Par2Jobs() {
                     disabled={cancelJob.isPending}
                     onClick={() => cancelJob.mutate(job.id)}
                   >
-                    Cancel job
+                    {t("par2.jobs.cancel")}
                   </Button>
                 )}
               </div>
               {job.state === Par2State.Running && (
                 <progress
                   className="h-1 w-full accent-primary"
-                  aria-label="Current job"
+                  aria-label={t("par2.jobs.current")}
                   max={job.verify_only && job.total_articles > 0 ? job.total_articles : undefined}
                   value={job.verify_only && job.total_articles > 0 ? job.checked_articles : undefined}
                 />
               )}
-              {job.reason && <p className="break-words text-muted-foreground">{job.reason}</p>}
+              {job.reason && (
+                <p lang="en" className="break-words text-muted-foreground">
+                  {job.reason}
+                </p>
+              )}
               <div className="text-muted-foreground flex flex-wrap gap-x-3 gap-y-1">
                 <JobProgress job={job} />
               </div>
