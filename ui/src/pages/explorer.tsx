@@ -607,7 +607,11 @@ function RemoveDialog({
                         ? t("explorer.remove.no_files")
                         : [
                             p!.directories > 1
-                              ? t("explorer.remove.summary_folders", { count: p!.files, folders: p!.directories, size: bytes(p!.bytes) })
+                              ? t("explorer.remove.summary_files_in_folders", {
+                                  count: p!.files,
+                                  in_folders: t("explorer.remove.summary_in_folders", { count: p!.directories }),
+                                  size: bytes(p!.bytes),
+                                })
                               : t("explorer.remove.summary", { count: p!.files, size: bytes(p!.bytes) }),
                             p!.links.length > 0 && t("explorer.remove.links_break"),
                           ]
@@ -822,9 +826,9 @@ function Details({
                       )}
                       {contents && (
                         <Fact label={t("explorer.details.contents")}>
-                          {t("explorer.details.contents_value", {
+                          {t("explorer.details.contents_files_in_folders", {
                             count: contents.files,
-                            folders: contents.directories,
+                            in_folders: t("explorer.details.contents_in_folders", { count: contents.directories }),
                             size: bytes(contents.bytes),
                           })}
                         </Fact>
