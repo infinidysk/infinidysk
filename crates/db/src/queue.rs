@@ -109,6 +109,16 @@ impl Db {
     /// Queues the job with its NZB blob. A stored blob with the job's `nzb_blob` id is
     /// reused (and kept from expiring), so pass an existing id only for identical content.
     pub async fn enqueue(&self, job: &QueueEntry, nzb: &[u8]) -> Result<(), Error> {
+        self.enqueue_with_unread_consent(job, nzb, false).await
+    }
+
+    /// Stores the submitter's cleanup consent in the queue transaction.
+    pub async fn enqueue_with_unread_consent(
+        &self,
+        job: &QueueEntry,
+        nzb: &[u8],
+        consent: bool,
+    ) -> Result<(), Error> {
         on!(self, pool => {
             let mut tx = pool.begin().await?;
             let reused = sqlx::query("UPDATE blobs SET unreferenced_at = NULL WHERE id = $1")
@@ -127,8 +137,8 @@ impl Db {
             sqlx::query(
                 "INSERT INTO queue (id, created_at, sort_order, file_name, job_name, category, \
                  priority, post_processing, nzb_blob, nzb_size, total_bytes, paused, retry_at, \
-                 attempts, stuck_count, last_error, content_hash) \
-                 VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16)",
+                 attempts, stuck_count, last_error, content_hash, unread_consent) \
+                 VALUES ($1, $2, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
             )
             .bind(job.id.0)
             .bind(job.created_at)
@@ -146,6 +156,7 @@ impl Db {
             .bind(i32::try_from(job.stuck_count).unwrap_or(i32::MAX))
             .bind(&job.last_error)
             .bind(&job.content_hash)
+            .bind(consent)
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -153,6 +164,21 @@ impl Db {
         self.listing_changed(|| ListingChange::Nzbs);
         self.notify(Change::Queue);
         Ok(())
+    }
+
+    /// Reuses a queued job only with the consent common to both submitters.
+    pub async fn duplicate_submission(
+        &self,
+        hash: &str,
+        consent: bool,
+    ) -> Result<Option<JobId>, Error> {
+        if consent {
+            return self.job_with_content(hash).await;
+        }
+        let id: Option<Uuid> = on!(self, pool => sqlx::query_scalar(
+            "UPDATE queue SET unread_consent = FALSE WHERE id = (SELECT id FROM queue WHERE content_hash = $1 ORDER BY sort_order, id LIMIT 1) RETURNING id",
+        ).bind(hash).fetch_optional(pool).await?);
+        Ok(id.map(JobId))
     }
 
     /// The oldest queued job with this content hash.
@@ -304,12 +330,15 @@ impl Db {
         let _announcing = self.announcing.read().await;
         let finished = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            let queued: Option<Uuid> = sqlx::query_scalar("DELETE FROM queue WHERE id = $1 RETURNING nzb_blob")
+            let queued: Option<(Uuid, bool)> = sqlx::query_as("DELETE FROM queue WHERE id = $1 RETURNING nzb_blob, unread_consent")
                 .bind(history.id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if let Some(blob) = queued {
+            if let Some((blob, consent)) = queued {
                 insert_history!(tx, history, items, blobs);
+                if consent && let Some(dir) = history.download_dir && items.iter().any(|item| item.id == dir) {
+                    sqlx::query("UPDATE items SET unread_consent = TRUE WHERE id = $1").bind(dir.0).execute(&mut *tx).await?;
+                }
                 for (id, check) in checks {
                     let at = check.status.last_check.unwrap_or(history.created_at);
                     sqlx::query(

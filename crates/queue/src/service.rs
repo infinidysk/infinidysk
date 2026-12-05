@@ -480,6 +480,17 @@ impl Queue {
     /// queued returns that job instead. An invalid NZB is recorded as failed and returns its
     /// error; a release health rejected is recorded as failed and returns that job.
     pub async fn enqueue_owned(&self, job: &Submission<'_>, raw: Vec<u8>) -> Result<JobId, Error> {
+        self.enqueue_with_unread_consent(job, raw, false).await
+    }
+
+    /// Records explicit consent for unread cleanup in shared categories. A duplicate
+    /// can withdraw consent, but cannot grant it to an existing job.
+    pub async fn enqueue_with_unread_consent(
+        &self,
+        job: &Submission<'_>,
+        raw: Vec<u8>,
+        consent: bool,
+    ) -> Result<JobId, Error> {
         let checked = blocking(move || -> Result<_, nzb::Error> {
             let decompressed = match nzb::decompress(&raw)? {
                 Cow::Owned(xml) => Some(xml),
@@ -501,7 +512,7 @@ impl Queue {
         let total_bytes = parsed.files.iter().map(nzb::File::bytes).sum();
         let job_name = names::job_name(job.file_name);
         let _submit = self.submit.lock().await;
-        if let Some(id) = self.db.job_with_content(&content_hash).await? {
+        if let Some(id) = self.db.duplicate_submission(&content_hash, consent).await? {
             tracing::info!(job = %id, "same NZB already queued; returning that job");
             return Ok(id);
         }
@@ -543,7 +554,9 @@ impl Queue {
             move || blob::encode_nzb(&xml)
         })
         .await?;
-        self.db.enqueue(&entry, &encoded).await?;
+        self.db
+            .enqueue_with_unread_consent(&entry, &encoded, consent)
+            .await?;
         self.wake.notify_one();
         Ok(entry.id)
     }

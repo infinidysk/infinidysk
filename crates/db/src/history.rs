@@ -165,12 +165,14 @@ macro_rules! insert_history_row {
         .execute(&mut *$tx)
         .await?;
         if let Some(dir) = $h.download_dir {
-            sqlx::query("UPDATE items SET job_id = $2, job_name = $3 WHERE id = $1")
-                .bind(dir.0)
-                .bind($h.id.0)
-                .bind(&$h.job_name)
-                .execute(&mut *$tx)
-                .await?;
+            sqlx::query(
+                "UPDATE items SET job_id = $2, job_name = $3, unread_consent = FALSE WHERE id = $1",
+            )
+            .bind(dir.0)
+            .bind($h.id.0)
+            .bind(&$h.job_name)
+            .execute(&mut *$tx)
+            .await?;
         }
     };
 }

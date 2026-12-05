@@ -280,7 +280,7 @@ async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
             (HeaderName::from_static("ms-author-via"), "DAV"),
         ],)
             .into_response()),
-        "PROPFIND" => propfind(&dav.vfs, &path, request.headers()).await,
+        "PROPFIND" => propfind(&dav, &path, request.headers()).await,
         "GET" | "HEAD" => {
             let head = method == Method::HEAD;
             let headers = request.headers();
@@ -464,39 +464,58 @@ fn display_name(node: &Node) -> String {
 }
 
 async fn propfind(
-    vfs: &Vfs,
+    dav: &WebDav,
     path: &str,
     headers: &HeaderMap,
 ) -> Result<Response, infinidysk_vfs::Error> {
-    let depth = headers.get("depth").map(HeaderValue::as_bytes);
-    let children = match depth {
-        Some(b"0") => false,
+    let vfs = &dav.vfs;
+    // RFC 4918 depth tokens match without regard to case.
+    let depth = match headers.get("depth").map(HeaderValue::as_bytes) {
+        Some(b"0") => Depth::Zero,
         // Missing means infinity (RFC 4918), but clients that omit it expect a listing.
-        Some(b"1") | None => true,
-        Some(_) => {
-            return Ok((
-                StatusCode::FORBIDDEN,
-                [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
-                 <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
-            )
-                .into_response());
-        }
+        Some(b"1") | None => Depth::One,
+        Some(v) if v.eq_ignore_ascii_case(b"infinity") => Depth::Infinity,
+        Some(_) => return Ok(finite_depth_required()),
     };
+    // Infinity lists one download folder, `/content/<category>/<job>`, and nothing wider.
+    if depth == Depth::Infinity && !(path.starts_with("/content/") && path.split('/').count() == 4)
+    {
+        return Ok(finite_depth_required());
+    }
     let Some(node) = resolve(vfs, path).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    if depth == Depth::Infinity {
+        // A download folder keeps its job after the history row is pruned or cleared.
+        let download = match &node {
+            Node::Item(item) if node.kind() == Kind::Dir => {
+                dav.queue.db().job_at(&item.path).await?.is_some()
+            }
+            _ => false,
+        };
+        if !download {
+            return Ok(finite_depth_required());
+        }
+    }
+    let recursive = depth == Depth::Infinity;
+    let children = depth != Depth::Zero;
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<D:multistatus xmlns:D=\"DAV:\">",
     );
     let href = encode(path);
     response(&mut xml, &href, &node);
     if children {
-        let base = if href == "/" { "" } else { href.as_str() };
-        for child in vfs.list(&node).await? {
-            let name = display_name(&child);
-            let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
-            response(&mut xml, &href, &child);
+        let mut pending = vec![(href, node)];
+        while let Some((base, parent)) = pending.pop() {
+            let base = base.trim_end_matches('/');
+            for child in vfs.list(&parent).await? {
+                let name = display_name(&child);
+                let href = format!("{base}/{}", utf8_percent_encode(&name, PATH));
+                response(&mut xml, &href, &child);
+                if recursive && child.kind() == Kind::Dir {
+                    pending.push((href, child));
+                }
+            }
         }
     }
     xml.push_str("</D:multistatus>");
@@ -506,6 +525,23 @@ async fn propfind(
         xml,
     )
         .into_response())
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Depth {
+    Zero,
+    One,
+    Infinity,
+}
+
+fn finite_depth_required() -> Response {
+    (
+        StatusCode::FORBIDDEN,
+        [(header::CONTENT_TYPE, "application/xml; charset=utf-8")],
+        "<?xml version=\"1.0\" encoding=\"utf-8\"?>\
+         <D:error xmlns:D=\"DAV:\"><D:propfind-finite-depth/></D:error>",
+    )
+        .into_response()
 }
 
 fn encode(path: &str) -> String {

@@ -83,7 +83,7 @@ app.kubernetes.io/instance: {{ .Release.Name | quote }}
 {{- end -}}
 {{- $seen = append $seen $path -}}
 {{- end -}}
-{{- $secrets := list "providers" "arr_instances" "auth.api_key" "auth.session_key" "auth.oidc.client_secret" "sab.api_key" "webdav.password" "webdav.download_key" "imports.strm_key" "rclone_rc.password" -}}
+{{- $secrets := list "providers" "arr_instances" "auth.api_key" "auth.session_key" "auth.oidc.client_secret" "sab.api_key" "sab.unread_api_key" "webdav.password" "webdav.download_key" "imports.strm_key" "rclone_rc.password" -}}
 {{- range $path, $value := $values.settings -}}
 {{- range $secret := $secrets -}}
 {{- if or (eq $path $secret) (hasPrefix (printf "%s." $path) $secret) (hasPrefix (printf "%s." $secret) $path) -}}
