@@ -188,7 +188,7 @@ impl From<HealthCheck> for HealthCheckView {
 
 /// Rows per page of files that need action, unless asked otherwise.
 const ACTION_NEEDED_PAGE: u32 = 50;
-/// Enough to read every id of a large list in a few requests.
+/// The most rows one page lists, and the most ids one request acts on.
 const ACTION_NEEDED_MAX: u32 = 1000;
 
 #[derive(Deserialize, IntoParams)]
@@ -254,6 +254,27 @@ pub(super) async fn get_action_needed(
             })
             .collect(),
         total,
+    }))
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ActionNeededIds {
+    /// Every file that needs action, newest first, in the order of the list.
+    ids: Vec<Uuid>,
+}
+
+/// The ids of every file that needs action, read at once for "Select all".
+///
+/// One query reads them all. Paging through the list would miss a file when another one
+/// leaves the state between two pages.
+#[utoipa::path(get, path = "/api/v1/health/action-needed/ids", tag = "health",
+    responses((status = 200, body = ActionNeededIds)))]
+pub(super) async fn get_action_needed_ids(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<ActionNeededIds>, Fail> {
+    let ids = admin.queue.db().action_needed_ids().await?;
+    Ok(Json(ActionNeededIds {
+        ids: ids.into_iter().map(|id| id.0).collect(),
     }))
 }
 

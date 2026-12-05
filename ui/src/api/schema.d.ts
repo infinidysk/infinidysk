@@ -687,6 +687,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/action-needed/ids": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The ids of every file that needs action, read at once for "Select all".
+         * @description One query reads them all. Paging through the list would miss a file when another one
+         *     leaves the state between two pages.
+         */
+        get: operations["get_action_needed_ids"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2": {
         parameters: {
             query?: never;
@@ -1842,6 +1863,10 @@ export interface components {
             reason?: string | null;
             /** Format: int64 */
             size_bytes: number;
+        };
+        ActionNeededIds: {
+            /** @description Every file that needs action, newest first, in the order of the list. */
+            ids: string[];
         };
         ActionNeededPage: {
             /** @description Newest first. */
@@ -4027,7 +4052,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a242bc-30f2-773f-b259-5b9db53c4b2f
+             * @default 01a243bf-c591-7237-83e0-d084d7bc1b4f
              */
             id: string;
             /**
@@ -6764,6 +6789,25 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    get_action_needed_ids: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionNeededIds"];
                 };
             };
         };
