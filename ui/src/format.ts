@@ -42,9 +42,10 @@ export function typedNumber(text: string): number {
   return Number.parseFloat(text.replace(decimal, "."));
 }
 
-/** Whether `typed` is the count `n`, with or without the digit grouping `num()` shows. */
+/** Whether `typed` is the count `n`: the plain digits of the prompt, or the count as `num()` shows it. */
 export function typedCount(typed: string, n: number): boolean {
-  return typed.replace(/[\s.,'’]/g, "") === String(n);
+  const text = typed.trim();
+  return text === String(n) || text === num(n);
 }
 
 /** "45%" for a value in percent. */

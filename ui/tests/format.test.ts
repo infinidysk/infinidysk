@@ -126,10 +126,18 @@ test("typed numbers accept what the page shows", () => {
   assert.ok(f.typedCount(" 1,234 ", 1234));
   assert.ok(!f.typedCount("1235", 1234));
   assert.ok(!f.typedCount("", 0));
+  // A separator in the wrong place is a different number, not the count with grouping.
+  assert.ok(!f.typedCount("1.2", 12));
+  assert.ok(!f.typedCount("12,34", 1234));
   f.setLocale("de-DE", "de-DE");
   assert.equal(f.typedNumber("1,5"), 1.5);
   assert.equal(f.typedNumber("1.5"), 1.5);
   assert.ok(f.typedCount(f.num(1234), 1234));
+  assert.ok(!f.typedCount("1,234", 1234));
+  // Locales with their own digits: the count as the dialog shows it is accepted.
+  f.setLocale("ar-EG", "en");
+  assert.ok(f.typedCount(f.num(1234), 1234));
+  assert.ok(f.typedCount("1234", 1234));
 });
 
 test("the locale is one decision", () => {
