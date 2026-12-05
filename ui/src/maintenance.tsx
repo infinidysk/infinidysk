@@ -1,4 +1,4 @@
-import { type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
 import type { TFunction } from "i18next";
@@ -123,31 +123,40 @@ export function progress(job: Job, live: Schemas["LiveMaintenance"]): string {
   return live.total ? `${n(live.done)} / ${n(live.total)}` : live.done ? n(live.done) : "";
 }
 
+/** Marks a server reason inside a translated sentence as English. */
+const reasonTag = { reason: <span lang="en" /> };
+
 /** One database of a compact run. A name the UI does not know is shown as the server sends it. */
-function compacted(t: TFunction, d: Schemas["DatabaseCompaction"]): string {
+function compacted(t: TFunction, d: Schemas["DatabaseCompaction"]): ReactNode {
   const reason = d.skipped_reason;
   const size = bytes(d.size_bytes_before - (d.size_bytes_after ?? d.size_bytes_before));
   const time = seconds(d.duration_ms ?? 0);
   if (d.name === "library") {
-    return reason
-      ? t("maintenance.summary.compact.library_skipped", { reason })
-      : t("maintenance.summary.compact.library_reclaimed", { size, time });
+    return reason ? (
+      <Trans i18nKey="maintenance.summary.compact.library_skipped" values={{ reason }} components={reasonTag} />
+    ) : (
+      t("maintenance.summary.compact.library_reclaimed", { size, time })
+    );
   }
   if (d.name === "metrics") {
-    return reason
-      ? t("maintenance.summary.compact.metrics_skipped", { reason })
-      : t("maintenance.summary.compact.metrics_reclaimed", { size, time });
+    return reason ? (
+      <Trans i18nKey="maintenance.summary.compact.metrics_skipped" values={{ reason }} components={reasonTag} />
+    ) : (
+      t("maintenance.summary.compact.metrics_reclaimed", { size, time })
+    );
   }
-  return reason
-    ? t("maintenance.summary.compact.other_skipped", { name: d.name, reason })
-    : t("maintenance.summary.compact.other_reclaimed", { name: d.name, size, time });
+  return reason ? (
+    <Trans i18nKey="maintenance.summary.compact.other_skipped" values={{ name: d.name, reason }} components={reasonTag} />
+  ) : (
+    t("maintenance.summary.compact.other_reclaimed", { name: d.name, size, time })
+  );
 }
 
 /**
  * The result of a run in whole sentences. Each count has its own sentence where a run reports several; where one
  * sentence holds two numbers, `count` picks the plural form and the other number is a plain placeholder.
  */
-function summary(t: TFunction, r: Report): string {
+function summary(t: TFunction, r: Report): ReactNode {
   if (r.outcome === "stopped") return r.reason ? t("maintenance.summary.stopped_early") : t("maintenance.summary.safety_check_failed");
   if (r.job === "backup-database") {
     const b = r.backup;
@@ -158,7 +167,13 @@ function summary(t: TFunction, r: Report): string {
       : t("maintenance.summary.backup.wrote", wrote);
   }
   if (r.job === "compact-database") {
-    return r.databases.map((d) => compacted(t, d)).join(" ") || t("maintenance.summary.compact.nothing");
+    if (!r.databases.length) return t("maintenance.summary.compact.nothing");
+    return r.databases.map((d, i) => (
+      <Fragment key={d.name}>
+        {i > 0 && " "}
+        {compacted(t, d)}
+      </Fragment>
+    ));
   }
   const sentences: string[] = [];
   if (r.job === "remove-unread-downloads") {
@@ -181,7 +196,11 @@ function summary(t: TFunction, r: Report): string {
   if (r.job === "remove-dead-links") {
     if (r.outcome === "held") {
       const found = t("maintenance.summary.links.held", { count: r.unlinked, checked: r.checked });
-      return `${found} ${r.reason ?? t("maintenance.summary.links.held_reason")}`;
+      return (
+        <>
+          {found} {r.reason ? <span lang="en">{r.reason}</span> : t("maintenance.summary.links.held_reason")}
+        </>
+      );
     }
     if (r.dry_run) return r.unlinked ? t("maintenance.summary.links.would_remove", { count: r.unlinked }) : t("maintenance.summary.links.none");
     sentences.push(r.removed ? t("maintenance.summary.links.removed", { count: r.removed }) : t("maintenance.summary.removed_nothing"));
@@ -189,9 +208,16 @@ function summary(t: TFunction, r: Report): string {
     return sentences.join(" ");
   }
   if (r.outcome === "held") {
-    return r.reason
-      ? t("maintenance.summary.unlinked.held", { count: r.unlinked, checked: r.checked, newly: r.newly_unlinked, reason: r.reason })
-      : t("maintenance.summary.unlinked.held_mostly_new", { count: r.unlinked, checked: r.checked, newly: r.newly_unlinked });
+    return r.reason ? (
+      <Trans
+        i18nKey="maintenance.summary.unlinked.held"
+        count={r.unlinked}
+        values={{ checked: r.checked, newly: r.newly_unlinked, reason: r.reason }}
+        components={reasonTag}
+      />
+    ) : (
+      t("maintenance.summary.unlinked.held_mostly_new", { count: r.unlinked, checked: r.checked, newly: r.newly_unlinked })
+    );
   }
   if (r.dry_run) {
     if (!r.unlinked) return t("maintenance.summary.nothing_to_remove");

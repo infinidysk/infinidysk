@@ -412,12 +412,12 @@
       },
       "compact": {
         "library_reclaimed": "Library database: reclaimed {{size}} in {{time}}.",
-        "library_skipped": "Library database: skipped, {{reason}}.",
+        "library_skipped": "Library database: skipped, <reason>{{reason}}</reason>.",
         "metrics_reclaimed": "Metrics store: reclaimed {{size}} in {{time}}.",
-        "metrics_skipped": "Metrics store: skipped, {{reason}}.",
+        "metrics_skipped": "Metrics store: skipped, <reason>{{reason}}</reason>.",
         "nothing": "Nothing to compact.",
         "other_reclaimed": "{{name}}: reclaimed {{size}} in {{time}}.",
-        "other_skipped": "{{name}}: skipped, {{reason}}."
+        "other_skipped": "{{name}}: skipped, <reason>{{reason}}</reason>."
       },
       "links": {
         "held_one": "Found {{count, number}} dead link out of {{checked, number}} links.",
@@ -438,8 +438,8 @@
       "unlinked": {
         "folders_one": "{{count, number}} empty folder removed.",
         "folders_other": "{{count, number}} empty folders removed.",
-        "held_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: {{reason}}.",
-        "held_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: {{reason}}.",
+        "held_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
+        "held_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
         "held_mostly_new_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
         "held_mostly_new_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
         "open_one": "{{count, number}} open file left for next time.",
