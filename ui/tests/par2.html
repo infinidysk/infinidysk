@@ -5,11 +5,12 @@
   <div id="root"></div>
   <pre id="result">Running</pre>
   <script type="module">
+    // First: the checks read English text (see english.ts).
+    import "/tests/english.ts";
     import { act, createElement } from "react";
     import { createRoot } from "react-dom/client";
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
     import { MemoryRouter } from "react-router";
-    import "/src/i18n.ts";
     // The API client captures fetch when it loads, so stub it before importing any app module.
     // Every request must match an expected route; nothing reaches a real server.
     const originalFetch = globalThis.fetch;
