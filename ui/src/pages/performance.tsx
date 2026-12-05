@@ -244,7 +244,8 @@ export function PerformanceSettings({
               max={8760}
               disabled={off("disk_cache_max_age_hours")}
               hint={t("performance.disk_cache.age_hint", {
-                count: get("disk_cache_max_age_hours") / 24,
+                // The rounded value `days` shows, so 23 hours reads "1 day", not "1 days".
+                count: Number((get("disk_cache_max_age_hours") / 24).toFixed(1)),
                 days: fixed(get("disk_cache_max_age_hours") / 24, 1, true),
               })}
               error={invalid("performance.disk_cache_max_age_hours")}
