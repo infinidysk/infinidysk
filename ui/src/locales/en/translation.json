@@ -3,6 +3,7 @@
     "advanced_settings": "Advanced settings",
     "cancel": "Cancel",
     "close": "Close",
+    "copied": "Copied",
     "discard": {
       "confirm": "Discard changes",
       "description": "Your unsaved changes will be lost.",
@@ -109,6 +110,513 @@
       "link_channel": "infinidysk {{channel}} build {{version}}. System",
       "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
       "link_update": "infinidysk {{version}}. System. Update available"
+    }
+  },
+  "library": {
+    "banner": {
+      "converting": {
+        "strm": "Converting the library to STRM files",
+        "symlinks": "Converting the library to symlinks"
+      },
+      "not_current": "Library not in the current form",
+      "open_settings": "Open library settings",
+      "progress": "<step></step>. Both forms keep playing meanwhile.",
+      "stopped": "Library conversion stopped",
+      "stopped_mixed": "The library holds both symlinks and STRM files, which both play. Resume it from the import settings.",
+      "stopped_rescans_one": "Every file is converted, but {{count, number}} Arr rescan still has to run. Resume it from the import settings.",
+      "stopped_rescans_other": "Every file is converted, but {{count, number}} Arr rescans still have to run. Resume it from the import settings."
+    },
+    "details": {
+      "converted": "Converted",
+      "copied": "Subtitles copied",
+      "dangling": "Pointing at deleted downloads",
+      "last_run": "Last run",
+      "now_in": "Now in {{folder}}",
+      "rescans": "Arr rescans",
+      "rescans_value": "{{done, number}} of {{total, number}}",
+      "rewritten": "Rewritten in place",
+      "title": "Library conversion",
+      "waiting": "Waiting for a rescan"
+    },
+    "key": {
+      "revoke_confirm": "Revoke",
+      "revoke_label": "Revoke now",
+      "revoke_message": "STRM files still using it stop playing right away.",
+      "revoke_title": "Revoke the previous STRM key?",
+      "unused": "The previous STRM key still plays: not used since; retires 7 days after the rewrite.",
+      "unused_retires": "The previous STRM key still plays: not used since; retires {{retires}} if unused.",
+      "used": "The previous STRM key still plays: last used {{used}}; retires 7 days after the rewrite.",
+      "used_retires": "The previous STRM key still plays: last used {{used}}; retires {{retires}} if unused."
+    },
+    "legacy": {
+      "plain_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "plain_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "stop_confirm": "Stop accepting",
+      "stop_label": "Stop accepting now",
+      "stop_message": "STRM files made by infinidysk 1.x that were not rewritten stop playing right away.",
+      "stop_title": "Stop accepting old STRM links?",
+      "stops_on_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "stops_on_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_stops_on_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_stops_on_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+    },
+    "not_converted_one": "{{count, number}} file not converted",
+    "not_converted_other": "{{count, number}} files not converted",
+    "not_current": "Import settings changed since the library was last converted. Nothing has been converted yet.",
+    "panel": {
+      "check": "Check library",
+      "check_hint": "Converts anything not in the current form and retries rescans.",
+      "converting": {
+        "strm": "Converting to STRM files",
+        "symlinks": "Converting to symlinks"
+      },
+      "details": "Details",
+      "preview": "Preview the conversion",
+      "resume": "Resume",
+      "stopped": {
+        "strm": "Stopped converting to STRM files",
+        "symlinks": "Stopped converting to symlinks"
+      },
+      "waiting_rescan_one": "{{count, number}} waiting for an Arr rescan",
+      "waiting_rescan_other": "{{count, number}} waiting for an Arr rescan"
+    },
+    "preview": {
+      "accept_left_out_one": "Convert without the folder left out",
+      "accept_left_out_other": "Convert without the folders left out",
+      "action": {
+        "mount_dir": "Move mount",
+        "new_key": "Generate new key",
+        "public_url": "Change address",
+        "saved": "Convert library",
+        "strm": "Switch to STRM files",
+        "symlinks": "Switch to symlinks"
+      },
+      "arr_rescans_one": "{{arr}} rescans {{count, number}} file, keeping their quality, release details and monitoring",
+      "arr_rescans_other": "{{arr}} rescans {{count, number}} files, keeping their quality, release details and monitoring",
+      "arr_roots": "Arr roots: {{roots}}",
+      "convert_one": "{{count, number}} file change form",
+      "convert_other": "{{count, number}} files change form",
+      "copy_one": "{{count, number}} subtitle copied as real files",
+      "copy_other": "{{count, number}} subtitles copied as real files",
+      "dangling_one": "{{count, number}} file point at downloads that no longer exist; they are left alone",
+      "dangling_other": "{{count, number}} files point at downloads that no longer exist; they are left alone",
+      "description": "Nothing changes until you confirm.",
+      "description_conversion": "Nothing changes until you confirm. Both forms keep playing during the conversion.",
+      "folder_changes_one": "{{count, number}} to change",
+      "folder_changes_other": "{{count, number}} to change",
+      "left_out": "Left out",
+      "no_arr_root": "No Arr root folder is inside it.",
+      "nothing": "Nothing in the library folders changes.",
+      "reading": "Reading the library folders…",
+      "rewrite_one": "{{count, number}} file rewritten in place",
+      "rewrite_other": "{{count, number}} files rewritten in place",
+      "skipped_one": "{{count, number}} file skipped",
+      "skipped_other": "{{count, number}} files skipped",
+      "strm_dir_rewrite_one": "{{count, number}} STRM file waiting for import rewritten",
+      "strm_dir_rewrite_other": "{{count, number}} STRM files waiting for import rewritten",
+      "title": {
+        "mount_dir": "Move the mount",
+        "new_key": "Generate a new STRM key",
+        "public_url": "Change the playback address",
+        "saved": "Convert the library to the saved settings",
+        "strm": "Convert the library to STRM files",
+        "symlinks": "Convert the library to symlinks"
+      }
+    },
+    "progress": {
+      "files_one": "{{done, number}} of {{count, number}} files",
+      "files_other": "{{done, number}} of {{count, number}} files",
+      "reading": "Reading {{folder}}",
+      "reading_folders": "Reading library folders",
+      "rescans": "Arr rescans: {{done, number}} of {{total, number}}",
+      "waiting": "Waiting: <server>{{reason}}</server>",
+      "waiting_retry": "Waiting: retrying soon"
+    },
+    "toast": {
+      "checking": "Checking the library",
+      "legacy_stopped": "Earlier links no longer play",
+      "revoked": "Previous keys revoked",
+      "started": "Conversion started",
+      "stopping": "Stopping after the current file"
+    }
+  },
+  "settings": {
+    "access": {
+      "api": {
+        "browser": "Open the API browser",
+        "docs": "Read the API docs",
+        "hint": "Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in.",
+        "hint_no_browser": "Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in. Start infinidysk with <code>INFINIDYSK_API_DOCS=true</code> to try calls in the API browser.",
+        "key": "API key",
+        "key_copy": "Copy API key",
+        "key_hint": "For scripts and scrapers calling the admin API.",
+        "key_reveal": "Reveal API key",
+        "label": "API reference",
+        "panel": "Admin API",
+        "spec": "Open the OpenAPI spec"
+      },
+      "local_login": {
+        "label": "Password sign-in",
+        "off": "Off: only SSO signs in. If your identity provider is down, set INFINIDYSK__AUTH__LOCAL_LOGIN=true and restart.",
+        "refused_edited": "Save the SSO changes and sign in with SSO again before turning password sign-in off.",
+        "refused_unproven": "Sign in with SSO using the saved settings before turning password sign-in off.",
+        "sso_off": "Always on while SSO is off.",
+        "unproven": "To turn this off, first sign in with SSO using the saved settings."
+      },
+      "mode": {
+        "disabled": "Never",
+        "disabled_description": "Anyone who can reach infinidysk can change settings and reveal keys.",
+        "disabled_warning": "Only use this behind your own authentication.",
+        "label": "Require sign-in",
+        "local": "Except on the local network",
+        "local_description": "Anyone on your local network can change settings and reveal keys. A reverse proxy must set X-Forwarded-For, or every visitor counts as local.",
+        "required": "Always",
+        "required_description": "Everyone signs in, wherever they connect from."
+      },
+      "password": {
+        "change": "Change password",
+        "changed": "Password changed",
+        "current": "Current password",
+        "dialog_description": "Every other session is signed out.",
+        "hint": "Changing it signs out every other password session.",
+        "label": "Password",
+        "new": "New password",
+        "new_hint": "At least 8 characters.",
+        "no_account": "No admin account exists yet. When sign-in is required, the next visit asks you to create one.",
+        "no_account_sso": "No admin account; sign-in uses SSO. If your identity provider is down, set INFINIDYSK__AUTH__MODE=local and restart, then open infinidysk from your local network."
+      },
+      "prometheus": "Prometheus metrics",
+      "prometheus_hint": "Serves <code>/metrics</code>. Scrapers send <code>Authorization: Bearer</code> with the admin API key; scripts can also use an <code>X-Api-Key</code> header.",
+      "sign_in": "Sign-in",
+      "sso": {
+        "client_id": "Client ID",
+        "client_secret": "Client secret",
+        "client_secret_copy": "Copy client secret",
+        "display_name": "Display name",
+        "display_name_hint": "Shown on the sign-in page as Sign in with this name.",
+        "issuer": "Issuer URL",
+        "issuer_about": "About issuer URL",
+        "issuer_hint": "Such as https://auth.example.com/application/o/infinidysk/ or https://keycloak.example.com/realms/media.",
+        "issuer_tip": "Your identity provider’s issuer, exactly as it publishes it. Leave empty to turn SSO off.",
+        "panel": "Single sign-on",
+        "redirect_uri": "Redirect URI",
+        "redirect_uri_hint": "Register exactly this address at your identity provider. Empty uses <code>{{callback}}</code> when the server sees the same address; behind a TLS proxy, set the public URL or list the proxy under trusted proxies.",
+        "scopes": "Scopes",
+        "username_claim": "Username claim",
+        "username_claim_hint": "Falls back to preferred_username, email, then sub."
+      }
+    },
+    "address": {
+      "browser": "As this browser reaches infinidysk.",
+      "public_url": "From the Public URL."
+    },
+    "category": {
+      "access": {
+        "description": "Who must sign in to this web UI and the admin API, and the key scripts use. WebDAV and the download client keep their own credentials",
+        "discard": "Your unsaved changes to Access will be lost.",
+        "title": "Access"
+      },
+      "arr": {
+        "description": "Used to repair: when a file loses articles, the Arr that imported it is asked for a replacement",
+        "discard": "Your unsaved changes to Arr instances will be lost.",
+        "title": "Arr instances"
+      },
+      "backups": {
+        "description": "Copies of the library database you can download, upload and restore",
+        "discard": "Your unsaved changes to Backups will be lost.",
+        "title": "Backups"
+      },
+      "database": {
+        "description": "Where infinidysk keeps its library, queue and history, and moving it to PostgreSQL",
+        "discard": "Your unsaved changes to Database will be lost.",
+        "title": "Database"
+      },
+      "download_client": {
+        "description": "Add infinidysk to Sonarr, Radarr and the other Arrs as a SABnzbd client with these details",
+        "discard": "Your unsaved changes to Download client will be lost.",
+        "title": "Download client"
+      },
+      "experiments": {
+        "description": "Unfinished streaming changes you can switch on while they are measured",
+        "discard": "Your unsaved changes to Experiments will be lost.",
+        "title": "Experiments"
+      },
+      "health": {
+        "description": "Checks that imported files are still complete at your providers, and what happens when they are not",
+        "discard": "Your unsaved changes to Health monitoring will be lost.",
+        "title": "Health monitoring"
+      },
+      "imports": {
+        "description": "How queued NZBs are checked and handed to your Arrs",
+        "discard": "Your unsaved changes to Imports will be lost.",
+        "title": "Imports"
+      },
+      "library": {
+        "description": "How imported files reach your media server, and the library folders they land in",
+        "discard": "Your unsaved changes to Library will be lost.",
+        "title": "Library"
+      },
+      "maintenance": {
+        "description": "Housekeeping jobs you can run now, try as a dry run, or schedule for a daily window",
+        "discard": "Your unsaved changes to Maintenance will be lost.",
+        "title": "Maintenance"
+      },
+      "mount": {
+        "description": "Where the library appears on this machine, as the Arrs see it",
+        "discard": "Your unsaved changes to Mount will be lost.",
+        "title": "Mount"
+      },
+      "network": {
+        "description": "How Arrs and browsers reach infinidysk, how it identifies clients behind a reverse proxy, and whether it looks for new versions",
+        "discard": "Your unsaved changes to Network will be lost.",
+        "title": "Network"
+      },
+      "performance": {
+        "description": "Read-ahead, caching and download speed",
+        "discard": "Your unsaved changes to Performance will be lost.",
+        "title": "Performance"
+      },
+      "providers": {
+        "description": "Usenet servers used for imports, health checks and playback",
+        "discard": "Your unsaved changes to Providers will be lost.",
+        "title": "Providers"
+      },
+      "webdav": {
+        "description": "Credentials for media servers and other WebDAV clients",
+        "discard": "Your unsaved changes to WebDAV will be lost.",
+        "title": "WebDAV"
+      }
+    },
+    "conflict": {
+      "reload_failed": "Settings changed elsewhere since this page loaded, and reloading them failed. Reload the page, then make the change again.",
+      "reloaded": "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again."
+    },
+    "copy": {
+      "blocked": "Automatic copying was blocked by the browser",
+      "prompt": "Copy text"
+    },
+    "description": "Saved changes apply right away unless noted",
+    "every_segment": "Every segment",
+    "experiments": {
+      "warning": "An experiment can make playback slower as well as faster. Each applies after a restart; turn it off again if anything gets worse."
+    },
+    "group": {
+      "automation": "Automation",
+      "platform": "Platform",
+      "system": "System"
+    },
+    "health": {
+      "auto_repair": "Replace broken files automatically",
+      "auto_repair_hint": "Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs action.",
+      "checks": "Checks",
+      "media": "Analyze media automatically",
+      "media_about": "About analyze media automatically",
+      "media_hint": "Lists codecs, resolution and audio tracks once a file passes its first check.",
+      "media_tip": "ffprobe reads each container once, only while nothing is streaming or importing. The Docker image includes ffprobe.",
+      "repair": "Repair",
+      "routine": "Routine checks",
+      "routine_hint": "Checks every file on a schedule that slows as it ages. Re-checks you start and problems found during playback are handled either way.",
+      "sample": "Health sample size",
+      "sample_hint": "Used for scheduled checks, re-checks and playback reports. At 100%, every article is checked for availability; the whole file is not downloaded.",
+      "tolerance": "Keep files with small gaps",
+      "tolerance_hint": "A video missing a few small pieces keeps playing, with a brief glitch, instead of being replaced.",
+      "unowned": "Broken files not imported by an Arr",
+      "unowned_delete": "Delete them",
+      "unowned_hint": "Files added by hand or by an Arr that is no longer configured cannot be replaced.",
+      "unowned_keep": "Keep them in Needs action"
+    },
+    "imports": {
+      "arr_queue": "Arr queue",
+      "blocklist": "Blocked files",
+      "blocklist_add": "Add pattern",
+      "blocklist_empty": "None. Only the built-in list applies.",
+      "blocklist_hint": "Filename patterns left out of every import, on top of the built-in list of executables and junk. <code>*</code> matches any run of characters and <code>?</code> one; case is ignored.",
+      "blocklist_item": "Blocked pattern {{index, number}}",
+      "blocklist_remove": "Remove blocked pattern {{index, number}}",
+      "clear_stuck": "Clear stuck imports",
+      "clear_stuck_about": "About clear stuck imports",
+      "clear_stuck_hint": "Removes finished downloads the Arr will not import for a known reason.",
+      "clear_stuck_tip": "Such as samples or files the Arr already has. Bad releases are blocklisted so the Arr searches again; anything else stays for you to settle.",
+      "concurrency": "Imports at once",
+      "concurrency_about": "About imports at once",
+      "concurrency_hint": "More clear a long queue sooner but share your provider connections.",
+      "concurrency_tip": "Playback always goes first. Lowering it lets running imports finish.",
+      "panel": "Imports",
+      "retention": "Keep unused NZBs (days)",
+      "retention_about": "About keep unused NZBs (days)",
+      "retention_hint": "How long an NZB stays stored after its job and files are gone. 0 deletes it at once.",
+      "retention_tip": "So the same NZB sent again reuses it. History itself is forgotten after 30 days; downloads stay.",
+      "sample": "Import sample size",
+      "sample_hint": "Checked before an import completes. At 100%, a passed import counts as its first health check; the whole file is not downloaded."
+    },
+    "library": {
+      "dirs": {
+        "about": "About library folders",
+        "add": "Add folder",
+        "arr": "As the Arrs see it",
+        "arr_label": "Folder as the Arrs see it",
+        "empty": "None. Switching changes only new downloads.",
+        "here": "Folder here",
+        "hint": "Your Arrs' library folders. Leave “As the Arrs see it” empty when the path is the same.",
+        "label": "Library folders",
+        "panel": "Folders",
+        "remove": "Remove folder {{index, number}}",
+        "tip": "Switching converts the symlinks and STRM files in them; nothing outside these folders is touched."
+      },
+      "no_strm_arrs": "Lidarr and Chaptarr cannot import STRM files, so their downloads still arrive as symlinks, which need the mount.",
+      "strategy": {
+        "current": "Current",
+        "label": "Import strategy",
+        "note_strm": "Each video becomes a small file holding a playback link to infinidysk, so media servers need no mount. Release subtitles are copied beside it. Switching shows a preview, then converts the files in your library folders.",
+        "note_symlinks": "Symlinks point into the mount, so it must be up here and on the media server’s host (<settings_link>Settings → Mount</settings_link>). Switching shows a preview, then converts the files in your library folders.",
+        "strm": {
+          "blurb": "Emby, Jellyfin or Kodi without the mount",
+          "switch": "Switch to STRM files",
+          "title": "STRM files"
+        },
+        "symlinks": {
+          "blurb": "Plex, or any media server that sees the mount",
+          "switch": "Switch to Symlinks",
+          "title": "Symlinks"
+        }
+      },
+      "strm": {
+        "address": "Playback address",
+        "address_hint": "The Public URL from <settings_link>Settings → Network</settings_link>. Media servers, and players that open the link directly, must reach it.",
+        "dir": "Completed STRM directory",
+        "dir_hint": "An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing.",
+        "key": "STRM key",
+        "key_about": "About STRM key",
+        "key_copy": "Copy STRM key",
+        "key_hint": "Signs the playback link in each STRM file.",
+        "key_reveal": "Reveal STRM key",
+        "key_tip": "A new key rewrites every STRM file; the previous key keeps playing until nothing used it for 7 days.",
+        "new_key": "New key",
+        "no_address": "Set a Public URL first; STRM files cannot be written without it.",
+        "panel": "STRM"
+      }
+    },
+    "mount": {
+      "dir": "Directory",
+      "dir_hint": "An absolute path. Takes effect after a restart; symlinks in your library folders are rewritten then.",
+      "epoch": "Disable file timestamps",
+      "epoch_hint": "Every file shows a 1970 date. Turn on if your old rclone mount used <code>--no-modtime</code>, before your media server scans, so it does not re-read every file. Takes effect after a restart.",
+      "fuse": "Built-in FUSE mount",
+      "fuse_hint": "Turn off if you do not use the built-in FUSE mount. Takes effect after a restart.",
+      "status_mounted": "Mounted",
+      "status_off": "Built-in FUSE mount off",
+      "status_unmounted": "Not mounted"
+    },
+    "nav": {
+      "category": "Settings category"
+    },
+    "network": {
+      "proxies": "Trusted proxies",
+      "proxies_about": "About trusted proxies",
+      "proxies_add": "Add proxy",
+      "proxies_empty": "None. Clients are shown by the address that connected.",
+      "proxies_hint": "Proxies whose <code>X-Forwarded-For</code> header is believed. Addresses or CIDR ranges, such as <code>172.18.0.0/16</code>.",
+      "proxies_item": "Trusted proxy {{index, number}}",
+      "proxies_remove": "Remove trusted proxy {{index, number}}",
+      "proxies_tip": "The client it names is used for read history and local-network sign-in. Every local range is trusted by default; make sure your reverse proxy sets X-Forwarded-For.",
+      "public_url": "Public URL",
+      "public_url_about": "About public URL",
+      "public_url_hint": "The address Arrs and browsers use to reach infinidysk, such as your HTTPS reverse-proxy address. STRM files need it set.",
+      "public_url_tip": "Used for Arr webhooks and in STRM playback links. When empty, webhooks use the address each Arr already uses for its SABnzbd client.",
+      "update_check": "Check for new versions",
+      "update_check_hint": "Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no request is made and System offers no update.",
+      "updates": "Updates"
+    },
+    "preview_change": "Preview change",
+    "restart": {
+      "banner": "Some changes take effect after a restart.",
+      "confirm": "Restart now",
+      "description": "The mount directory, mount file dates, read-ahead memory, FUSE tuning and experiments apply after a restart, which takes a few seconds.",
+      "done": "Restarted",
+      "idle": "Nothing is streaming or importing right now.",
+      "imports_one": "{{count, number}} import will continue after the restart.",
+      "imports_other": "{{count, number}} imports will continue after the restart.",
+      "open": "Restart",
+      "restarting": "Restarting…",
+      "streams_one": "{{count, number}} open stream will stop; press play again afterwards.",
+      "streams_other": "{{count, number}} open streams will stop; press play again afterwards.",
+      "timeout": "infinidysk has not come back after 5 minutes; check its logs",
+      "title": "Restart infinidysk now?"
+    },
+    "restore_failed": "The restore failed.",
+    "sab": {
+      "api_key": "API key",
+      "api_key_copy": "Copy API key",
+      "api_key_reveal": "Reveal API key",
+      "categories": "Categories",
+      "categories_hint": "Categories available to SAB clients for organizing imported NZBs. Only letters, numbers, and dashes are allowed.",
+      "clear_key": "Clear saved key",
+      "connection": "Connection",
+      "copy_host": "Copy host",
+      "copy_port": "Copy port",
+      "copy_url_base": "Copy URL base",
+      "default_category": "Default category",
+      "default_category_hint": "For NZBs sent without a category.",
+      "host": "Host",
+      "port": "Port",
+      "ssl": "Use SSL",
+      "ssl_no": "No",
+      "ssl_yes": "Yes",
+      "unread_key": "Unread cleanup key",
+      "unread_key_about": "About unread cleanup key",
+      "unread_key_copy": "Copy unread cleanup key",
+      "unread_key_hint": "Optional. Use it in streaming clients only; Arrs keep the API key.",
+      "unread_key_reveal": "Reveal unread cleanup key",
+      "unread_key_tip": "URLs a client adds with this key may be removed by Remove unread downloads, even in category folders an Arr uses. The key can add URLs and read the queue and history, nothing else.",
+      "url_base": "URL base",
+      "url_base_empty": "None. Leave URL base empty in the Arr."
+    },
+    "save": {
+      "discard": "Discard",
+      "done": "Settings saved",
+      "refused": {
+        "mount_dir": "Save or discard your changes first, then move the mount.",
+        "new_key": "Save or discard your changes first, then generate a new STRM key.",
+        "public_url": "Save or discard your changes first, then change the playback address.",
+        "saved": "Save or discard your changes first, then convert the library to the saved settings.",
+        "strm": "Save or discard your changes first, then convert the library to STRM files.",
+        "symlinks": "Save or discard your changes first, then convert the library to symlinks."
+      },
+      "save": "Save changes",
+      "saving": "Saving changes…",
+      "unsaved": "You have unsaved changes."
+    },
+    "secret": {
+      "cannot_reveal": "This key cannot be revealed",
+      "copy_now": "Copy it now; it is hidden once saved.",
+      "generate": "Generate",
+      "not_set": "Not set",
+      "reveal_failed": "Could not reveal the key"
+    },
+    "title": "Settings",
+    "webdav": {
+      "address": "Address",
+      "address_copy": "Copy address",
+      "clear_password": "Clear saved password",
+      "connection": "Connection",
+      "download_key": "Download key",
+      "download_key_copy": "Copy download key",
+      "download_key_hint": "Lets /view links play without a login.",
+      "download_key_reveal": "Reveal download key",
+      "links": "Download links",
+      "password": "Password",
+      "password_copy": "Copy password",
+      "rc_fs": "VFS name (optional)",
+      "rc_password": "RC password",
+      "rc_password_copy": "Copy RC password",
+      "rc_url": "RC URL",
+      "rc_user": "RC username",
+      "rclone": "Remote rclone mount",
+      "rclone_notify": "Notify rclone of directory changes",
+      "rclone_notify_hint": "For an external WebDAV mount when the built-in FUSE mount is not available. Takes effect after a restart.",
+      "user": "Username"
     }
   }
 }
