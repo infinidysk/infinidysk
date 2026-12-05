@@ -1,9 +1,12 @@
 import { useQuery } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
 import { ArrowDown, ArrowUp, Settings } from "lucide-react";
 import { memo, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, share, stamp } from "../format";
+import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,17 +21,70 @@ import {
   type Window,
   WindowPicker,
   WriterError,
-  count,
+  bucketStart,
   displayName,
   name,
   series,
-  spans,
   useHistory,
 } from "./overview";
 
 type Score = Schemas["ProviderScore"];
 
+// The window ends each description ("…, last 24 h"), so each description is one message per window.
+const pageDescription: Record<Window, MessageKey> = {
+  "1h": "stats.description.hour",
+  "24h": "stats.description.day",
+  "7d": "stats.description.week",
+  "30d": "stats.description.month",
+  all: "stats.description.all",
+};
+const quietText: Record<Window, MessageKey> = {
+  "1h": "stats.quiet.hour",
+  "24h": "stats.quiet.day",
+  "7d": "stats.quiet.week",
+  "30d": "stats.quiet.month",
+  all: "stats.quiet.all",
+};
+const providersDescription: Record<Window, MessageKey> = {
+  "1h": "stats.providers.description.hour",
+  "24h": "stats.providers.description.day",
+  "7d": "stats.providers.description.week",
+  "30d": "stats.providers.description.month",
+  all: "stats.providers.description.all",
+};
+const workloadsDescription: Record<Window, MessageKey> = {
+  "1h": "stats.workloads.description.hour",
+  "24h": "stats.workloads.description.day",
+  "7d": "stats.workloads.description.week",
+  "30d": "stats.workloads.description.month",
+  all: "stats.workloads.description.all",
+};
+/** `all` keeps the last 90 days of reads. */
+const topReadsDescription: Record<Window, MessageKey> = {
+  "1h": "stats.top_reads.description.hour",
+  "24h": "stats.top_reads.description.day",
+  "7d": "stats.top_reads.description.week",
+  "30d": "stats.top_reads.description.month",
+  all: "stats.top_reads.description.all",
+};
+/** `all` keeps the last 90 days of reads. */
+const appsDescription: Record<Window, MessageKey> = {
+  "1h": "stats.apps.description.hour",
+  "24h": "stats.apps.description.day",
+  "7d": "stats.apps.description.week",
+  "30d": "stats.apps.description.month",
+  all: "stats.apps.description.all",
+};
+const rescuesDescription: Record<Window, MessageKey> = {
+  "1h": "stats.rescues.description.hour",
+  "24h": "stats.rescues.description.day",
+  "7d": "stats.rescues.description.week",
+  "30d": "stats.rescues.description.month",
+  all: "stats.rescues.description.all",
+};
+
 export function Stats() {
+  const { t } = useTranslation();
   const [span, setSpan] = useState<Window>("24h");
   // Kept fresh by the `live` server-sent event; only the provider table reads it.
   const live = useQuery({
@@ -43,7 +99,7 @@ export function Stats() {
 
   return (
     <>
-      <PageHeader title="Stats" description={`Providers, workloads, rescues and reads, ${spans[span]}`}>
+      <PageHeader title={t("stats.title")} description={t(pageDescription[span])}>
         <WindowPicker value={span} onChange={setSpan} />
       </PageHeader>
       <WriterError error={error} />
@@ -55,7 +111,7 @@ export function Stats() {
         <div className="space-y-6">
           {quiet ? (
             <p className="text-muted-foreground rounded-lg border border-dashed px-6 py-8 text-center">
-              No reads or provider requests {span === "all" ? "yet" : `in the ${spans[span]}`}.
+              {t(quietText[span])}
             </p>
           ) : (
             <>
@@ -96,10 +152,8 @@ function outages(key: string, name: string, score: Score | undefined, h: History
   });
 }
 
-const MISSING_TIP =
-  "Articles the provider did not have. A backup is asked only for what the providers before it missed, so a high share there is expected.";
-
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
+  const { t } = useTranslation();
   const now = new Map(live?.providers.map((p) => [p.key, p]));
   const scores = new Map(h.providers.map((p) => [p.key, p]));
   const keys = [...new Set([...(live?.providers.map((p) => p.key) ?? []), ...h.providers.map((p) => p.key)])].sort(
@@ -113,13 +167,15 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
   const secs = h.bucket_ms / 1000;
   return (
     <Card
-      title="Providers"
-      description={`Requests to each provider, ${spans[span]}${h.totals.trips > 0 ? ` · ${count(h.totals.trips, "circuit trip")}` : ""}`}
+      title={t("stats.providers.title")}
+      description={[t(providersDescription[span]), h.totals.trips > 0 && t("stats.providers.circuit_trips", { count: h.totals.trips })]
+        .filter(Boolean)
+        .join(" · ")}
       action={
         <Button variant="ghost" size="sm" asChild>
           <Link to="/settings/providers">
             <Settings />
-            Settings
+            {t("stats.providers.settings")}
           </Link>
         </Button>
       }
@@ -127,21 +183,21 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Provider</TableHead>
-            <TableHead className="hidden 2xl:table-cell">Outages</TableHead>
-            <TableHead className="text-right">Requests</TableHead>
-            <TableHead className="hidden xl:table-cell">Rate</TableHead>
-            <TableHead className="hidden md:table-cell">Errors</TableHead>
+            <TableHead>{t("stats.providers.provider")}</TableHead>
+            <TableHead className="hidden 2xl:table-cell">{t("stats.providers.outages")}</TableHead>
+            <TableHead className="text-right">{t("stats.requests")}</TableHead>
+            <TableHead className="hidden xl:table-cell">{t("stats.providers.rate")}</TableHead>
+            <TableHead className="hidden md:table-cell">{t("stats.errors")}</TableHead>
             <TableHead className="hidden md:table-cell">
               <span className="inline-flex items-center gap-1">
-                Missing
-                <InfoTip label="About missing">{MISSING_TIP}</InfoTip>
+                {t("stats.missing")}
+                <InfoTip label={t("stats.providers.missing_about")}>{t("stats.providers.missing_tip")}</InfoTip>
               </span>
             </TableHead>
             <TableHead className="text-right">
               <span className="inline-flex items-center gap-1">
-                Latency
-                <InfoTip label="About latency">Playback request time: median, then the 95th and 99th percentile.</InfoTip>
+                {t("stats.latency.label")}
+                <InfoTip label={t("stats.latency.about")}>{t("stats.providers.latency_tip")}</InfoTip>
               </span>
             </TableHead>
           </TableRow>
@@ -152,8 +208,8 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
             const s: Score | undefined = scores.get(key);
             const name = n?.name ?? s?.name ?? key;
             const points = s?.points ?? [];
-            const failures = s ? (s.failures > 0 ? `${count(s.failures)} · ${share(s.failures, s.attempts)}` : "0") : "–";
-            const missing = s ? (s.missing > 0 ? `${count(s.missing)} · ${share(s.missing, s.attempts)}` : "0") : "–";
+            const failures = s ? (s.failures > 0 ? `${num(s.failures)} · ${share(s.failures, s.attempts)}` : "0") : "–";
+            const missing = s ? (s.missing > 0 ? `${num(s.missing)} · ${share(s.missing, s.attempts)}` : "0") : "–";
             return (
               <TableRow key={key}>
                 <TableCell className="w-full max-w-0">
@@ -166,18 +222,20 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                         {name}
                       </span>
                     </Status>
-                    {n && n.priority > first && <Badge variant="secondary">Backup</Badge>}
-                    {!n && <Badge variant="outline">Removed</Badge>}
-                    {n?.open_for_ms != null && <span className="text-destructive text-xs">paused {fixed(Math.ceil(n.open_for_ms / 1000))} s</span>}
+                    {n && n.priority > first && <Badge variant="secondary">{t("stats.providers.backup")}</Badge>}
+                    {!n && <Badge variant="outline">{t("stats.providers.removed")}</Badge>}
+                    {n?.open_for_ms != null && (
+                      <span className="text-destructive text-xs">{t("stats.providers.paused", { seconds: fixed(Math.ceil(n.open_for_ms / 1000)) })}</span>
+                    )}
                   </div>
                   {s && (s.failures > 0 || s.missing > 0 || s.trips > 0) && (
                     <div className="text-muted-foreground mt-0.5 text-xs whitespace-normal tabular-nums md:hidden">
-                      <span className={cn(s.failures > 0 && "text-destructive")}>{count(s.failures, "error")}</span> ·{" "}
+                      <span className={cn(s.failures > 0 && "text-destructive")}>{t("stats.providers.error_count", { count: s.failures })}</span> ·{" "}
                       <span className="whitespace-nowrap">
-                        <span className={cn(s.missing > 0 && "text-warning-text")}>{count(s.missing)} missing</span>{" "}
-                        <InfoTip label="About missing">{MISSING_TIP}</InfoTip>
+                        <span className={cn(s.missing > 0 && "text-warning-text")}>{t("stats.providers.missing_count", { count: s.missing })}</span>{" "}
+                        <InfoTip label={t("stats.providers.missing_about")}>{t("stats.providers.missing_tip")}</InfoTip>
                       </span>
-                      {s.trips > 0 && ` · ${count(s.trips, "trip")}`}
+                      {s.trips > 0 && <> · {t("stats.providers.trip_count", { count: s.trips })}</>}
                     </div>
                   )}
                 </TableCell>
@@ -185,7 +243,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   <Spark values={outages(key, name, s, h)} max={1} color="var(--color-destructive)" bars />
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
-                  {s ? count(s.attempts) : "–"}
+                  {s ? num(s.attempts) : "–"}
                   {s && (
                     <div className="text-muted-foreground text-xs">
                       {bytes(s.bytes)}
@@ -196,11 +254,11 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                 <TableCell className="hidden xl:table-cell">
                   <Spark values={points.map((p) => p.bytes / secs)} color="var(--color-chart-imports)" />
                   <div className="text-muted-foreground mt-1 grid grid-cols-[auto_auto] justify-between gap-x-3 text-xs tabular-nums">
-                    <span>Peak</span>
+                    <span>{t("stats.providers.peak")}</span>
                     <span>{s ? rate(s.peak_bps) : "–"}</span>
                     <span className="inline-flex items-center gap-1">
-                      Busy avg
-                      <InfoTip label="About busy average">Average rate while receiving.</InfoTip>
+                      {t("stats.providers.busy_avg")}
+                      <InfoTip label={t("stats.providers.busy_avg_about")}>{t("stats.providers.busy_avg_tip")}</InfoTip>
                     </span>
                     <span>{s && s.active_ms > 0 ? rate(s.bytes / (s.active_ms / 1000)) : "–"}</span>
                   </div>
@@ -210,14 +268,14 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   <div className={cn("text-xs tabular-nums", s && s.failures > 0 ? "text-destructive" : "text-muted-foreground")}>{failures}</div>
                   {s && s.retried > 0 && (
                     <div className="text-muted-foreground flex items-center gap-1 text-xs tabular-nums">
-                      {count(s.retried)} recovered
-                      <InfoTip label="About recovered">Failed attempts that a retry or another provider recovered.</InfoTip>
+                      {t("stats.providers.recovered", { count: s.retried })}
+                      <InfoTip label={t("stats.providers.recovered_about")}>{t("stats.providers.recovered_tip")}</InfoTip>
                     </div>
                   )}
                   {s && (s.trips > 0 || s.connect_failures > 0) && (
                     <div className="text-muted-foreground flex items-center gap-1 text-xs tabular-nums">
-                      {count(s.trips, "trip")} · {count(s.connect_failures)} connect
-                      <InfoTip label="About trips">Circuit breaker openings, and connections that could not be opened.</InfoTip>
+                      {t("stats.providers.trip_count", { count: s.trips })} · {t("stats.providers.connect_failures", { count: s.connect_failures })}
+                      <InfoTip label={t("stats.providers.trips_about")}>{t("stats.providers.trips_tip")}</InfoTip>
                     </div>
                   )}
                 </TableCell>
@@ -229,9 +287,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   {latency(s?.p50_us)}
                   {s?.p95_us != null && (
                     <div className="text-muted-foreground text-xs">
-                      p95 {latency(s.p95_us)}
+                      {t("stats.latency.p95", { time: latency(s.p95_us) })}
                       <br />
-                      p99 {latency(s.p99_us)}
+                      {t("stats.latency.p99", { time: latency(s.p99_us) })}
                     </div>
                   )}
                 </TableCell>
@@ -249,23 +307,24 @@ const latency = (us?: number | null) => (us == null ? "–" : millis(Math.round(
 const workloadSeries = Object.fromEntries(series.map((s) => [s.key, s]));
 
 const Workloads = memo(function Workloads({ history: h, span }: { history: History; span: Window }) {
+  const { t } = useTranslation();
   const rows = h.workloads;
   const total = rows.reduce((n, w) => n + w.bytes, 0);
   if (rows.every((w) => w.requests === 0 && w.bytes === 0)) return null;
   return (
-    <Card title="By workload" description={`What playback, imports and health checks took from providers, ${spans[span]}`}>
+    <Card title={t("stats.workloads.title")} description={t(workloadsDescription[span])}>
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>Workload</TableHead>
-            <TableHead className="text-right">Downloaded</TableHead>
-            <TableHead className="hidden text-right sm:table-cell">Requests</TableHead>
-            <TableHead className="hidden text-right md:table-cell">Errors</TableHead>
-            <TableHead className="hidden text-right md:table-cell">Missing</TableHead>
+            <TableHead>{t("stats.workloads.workload")}</TableHead>
+            <TableHead className="text-right">{t("stats.workloads.downloaded")}</TableHead>
+            <TableHead className="hidden text-right sm:table-cell">{t("stats.requests")}</TableHead>
+            <TableHead className="hidden text-right md:table-cell">{t("stats.errors")}</TableHead>
+            <TableHead className="hidden text-right md:table-cell">{t("stats.missing")}</TableHead>
             <TableHead className="text-right">
               <span className="inline-flex items-center gap-1">
-                Latency
-                <InfoTip label="About latency">Request time: median, then the 95th percentile.</InfoTip>
+                {t("stats.latency.label")}
+                <InfoTip label={t("stats.latency.about")}>{t("stats.workloads.latency_tip")}</InfoTip>
               </span>
             </TableHead>
           </TableRow>
@@ -278,24 +337,24 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
                 <TableCell className="whitespace-normal">
                   <span className="flex items-center gap-2 font-medium">
                     <span className="size-2 rounded-full" style={{ background: s?.color }} aria-hidden />
-                    {s?.label ?? w.workload}
+                    {s ? t(s.label) : w.workload}
                   </span>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {bytes(w.bytes)}
                   <div className="text-muted-foreground text-xs">{share(w.bytes, total)}</div>
                 </TableCell>
-                <TableCell className="hidden text-right tabular-nums sm:table-cell">{count(w.requests)}</TableCell>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">{num(w.requests)}</TableCell>
                 <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.failures > 0 && "text-destructive")}>
-                  {w.failures > 0 ? `${count(w.failures)} · ${share(w.failures, w.requests)}` : "0"}
+                  {w.failures > 0 ? `${num(w.failures)} · ${share(w.failures, w.requests)}` : "0"}
                 </TableCell>
                 {/* Health checks miss by design: they look for articles a provider lost, so their misses stay neutral. */}
                 <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.missing > 0 && w.workload !== "health" && "text-warning-text")}>
-                  {w.missing > 0 ? `${count(w.missing)} · ${share(w.missing, w.requests)}` : "0"}
+                  {w.missing > 0 ? `${num(w.missing)} · ${share(w.missing, w.requests)}` : "0"}
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {latency(w.p50_us)}
-                  {w.p95_us != null && <div className="text-muted-foreground text-xs">p95 {latency(w.p95_us)}</div>}
+                  {w.p95_us != null && <div className="text-muted-foreground text-xs">{t("stats.latency.p95", { time: latency(w.p95_us) })}</div>}
                 </TableCell>
               </TableRow>
             );
@@ -307,21 +366,22 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
 });
 
 const TopReads = memo(function TopReads({ history: h, span }: { history: History; span: Window }) {
+  const { t } = useTranslation();
   const top = h.top_reads;
   if (top.length === 0) return null;
   const most = top[0]!.served;
   return (
-    <Card title="Most read files" description={`By bytes read, ${span === "all" ? "last 90 days" : spans[span]}`}>
+    <Card title={t("stats.top_reads.title")} description={t(topReadsDescription[span])}>
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>File</TableHead>
+            <TableHead>{t("stats.top_reads.file")}</TableHead>
             <TableHead className="hidden w-40 md:table-cell">
-              <span className="sr-only">Share</span>
+              <span className="sr-only">{t("stats.share")}</span>
             </TableHead>
-            <TableHead className="text-right">Read</TableHead>
-            <TableHead className="text-right">Opens</TableHead>
-            <TableHead className="hidden text-right sm:table-cell">Last read</TableHead>
+            <TableHead className="text-right">{t("stats.read")}</TableHead>
+            <TableHead className="text-right">{t("stats.opens")}</TableHead>
+            <TableHead className="hidden text-right sm:table-cell">{t("stats.top_reads.last_read")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -342,7 +402,7 @@ const TopReads = memo(function TopReads({ history: h, span }: { history: History
                 </div>
               </TableCell>
               <TableCell className="text-right tabular-nums">{bytes(r.served)}</TableCell>
-              <TableCell className="text-right tabular-nums">{count(r.reads)}</TableCell>
+              <TableCell className="text-right tabular-nums">{num(r.reads)}</TableCell>
               <TableCell className="text-muted-foreground hidden text-right sm:table-cell" title={stamp(r.last_read_at)}>
                 {ago(r.last_read_at)}
               </TableCell>
@@ -355,21 +415,22 @@ const TopReads = memo(function TopReads({ history: h, span }: { history: History
 });
 
 const Apps = memo(function Apps({ history: h, span }: { history: History; span: Window }) {
+  const { t } = useTranslation();
   const apps = h.apps;
   if (apps.length === 0) return null;
   const most = apps[0]!.served;
   return (
-    <Card title="By app" description={`Who read files, by bytes read, ${span === "all" ? "last 90 days" : spans[span]}`}>
+    <Card title={t("stats.apps.title")} description={t(appsDescription[span])}>
       <Table>
         <TableHeader>
           <TableRow>
-            <TableHead>App</TableHead>
+            <TableHead>{t("stats.apps.app")}</TableHead>
             <TableHead className="hidden w-40 md:table-cell">
-              <span className="sr-only">Share</span>
+              <span className="sr-only">{t("stats.share")}</span>
             </TableHead>
-            <TableHead className="text-right">Read</TableHead>
-            <TableHead className="text-right">Opens</TableHead>
-            <TableHead className="hidden text-right sm:table-cell">Time open</TableHead>
+            <TableHead className="text-right">{t("stats.read")}</TableHead>
+            <TableHead className="text-right">{t("stats.opens")}</TableHead>
+            <TableHead className="hidden text-right sm:table-cell">{t("stats.apps.time_open")}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
@@ -378,7 +439,7 @@ const Apps = memo(function Apps({ history: h, span }: { history: History; span: 
               <TableCell className="w-full max-w-0">
                 <div className="flex min-w-0 items-center gap-2">
                   <span className="truncate font-medium" title={a.app}>
-                    {a.app || "Unknown"}
+                    {a.app || t("stats.apps.unknown")}
                   </span>
                   <Badge variant="outline" className="shrink-0">
                     {a.delivery === "fuse" ? "FUSE" : "WebDAV"}
@@ -391,7 +452,7 @@ const Apps = memo(function Apps({ history: h, span }: { history: History; span: 
                 </div>
               </TableCell>
               <TableCell className="text-right tabular-nums">{bytes(a.served)}</TableCell>
-              <TableCell className="text-right tabular-nums">{count(a.reads)}</TableCell>
+              <TableCell className="text-right tabular-nums">{num(a.reads)}</TableCell>
               <TableCell className="text-muted-foreground hidden text-right sm:table-cell">{longDuration(a.open_ms)}</TableCell>
             </TableRow>
           ))}
@@ -408,97 +469,108 @@ function tally(items: { key: string; count: number }[]) {
 }
 
 /** How the first provider's attempt ended, as the server labels it. */
-const reasonLabels: Record<string, string> = {
-  not_found: "Not found",
-  cancelled: "Cancelled",
-  timeout: "Timed out",
-  auth: "Sign-in failed",
-  network: "Network error",
-  protocol: "Protocol error",
-  corrupt: "Corrupt",
-  other: "Other",
+const reasonLabels: Partial<Record<string, MessageKey>> = {
+  not_found: "stats.rescues.reason.not_found",
+  cancelled: "stats.rescues.reason.cancelled",
+  timeout: "stats.rescues.reason.timeout",
+  auth: "stats.rescues.reason.auth",
+  network: "stats.rescues.reason.network",
+  protocol: "stats.rescues.reason.protocol",
+  corrupt: "stats.rescues.reason.corrupt",
+  other: "stats.rescues.reason.other",
 };
-const reasonLabel = (r: string) => reasonLabels[r] ?? r.charAt(0).toUpperCase() + r.slice(1).replaceAll("_", " ");
 
 const Rescues = memo(function Rescues({ history: h, span }: { history: History; span: Window }) {
-  const t = h.totals;
-  if (h.providers.length < 2 && t.rescues === 0) return null;
+  const { t } = useTranslation();
+  const totals = h.totals;
+  if (h.providers.length < 2 && totals.rescues === 0) return null;
   const saves = tally(h.rescues.map((r) => ({ key: r.to, count: r.count })));
   const misses = tally(h.rescues.map((r) => ({ key: r.from, count: r.count })));
-  const reasons = tally(h.rescues.map((r) => ({ key: reasonLabel(r.reason), count: r.count })));
+  const reasons = tally(h.rescues.map((r) => ({ key: r.reason, count: r.count })));
+  // A reason this UI does not know yet shows as the server names it ("disk_full" → "Disk full").
+  const reasonLabel = (r: string) => {
+    const key = reasonLabels[r];
+    return key ? t(key) : r.charAt(0).toUpperCase() + r.slice(1).replaceAll("_", " ");
+  };
   const busiest = h.points.reduce<History["points"][number] | undefined>((best, p) => (p.rescues > (best?.rescues ?? 0) ? p : best), undefined);
   const prev = h.previous_rescues;
-  const change = prev == null || prev === 0 ? null : Math.round(((t.rescues - prev) / prev) * 100);
+  const change = prev == null || prev === 0 ? null : Math.round(((totals.rescues - prev) / prev) * 100);
   const reasonColors = ["var(--color-warning)", "var(--color-destructive)", "var(--color-chart-imports)", "var(--color-primary)", "var(--color-muted-foreground)"];
 
   return (
     <Card
-      title="Backup rescues"
-      description={`Segments one provider could not deliver and another did, before playback noticed (${spans[span]})`}
+      title={t("stats.rescues.title")}
+      description={t(rescuesDescription[span])}
       action={
         change != null && (
           <div className="text-right">
             <div className="inline-flex items-center gap-1 font-mono text-sm tabular-nums">
-              {change > 0 ? <ArrowUp className="size-3.5" aria-label="Up" /> : <ArrowDown className="size-3.5" aria-label="Down" />}
+              {change > 0 ? (
+                <ArrowUp className="size-3.5" aria-label={t("stats.rescues.up")} />
+              ) : (
+                <ArrowDown className="size-3.5" aria-label={t("stats.rescues.down")} />
+              )}
               {pct(Math.abs(change))}
             </div>
-            <div className="text-muted-foreground text-xs">vs previous</div>
+            <div className="text-muted-foreground text-xs">{t("stats.rescues.vs_previous")}</div>
           </div>
         )
       }
     >
       <div className="flex items-baseline gap-4">
-        <span className="font-mono text-lg font-medium tabular-nums">{count(t.rescues)}</span>
+        <span className="font-mono text-lg font-medium tabular-nums">{num(totals.rescues)}</span>
         <div>
-          <div>segments rescued by another provider</div>
-          <div className="text-muted-foreground text-xs">
-            {share(t.rescues, t.requests)} of all requests needed a second provider
-          </div>
+          <div>{t("stats.rescues.rescued")}</div>
+          <div className="text-muted-foreground text-xs">{t("stats.rescues.share", { share: share(totals.rescues, totals.requests) })}</div>
         </div>
       </div>
-      {t.rescues > 0 && (
+      {totals.rescues > 0 && (
         <>
           <div className="mt-5 grid gap-3 sm:grid-cols-2">
             {(
               [
-                ["Most saves", saves[0], "save", "saves", ""],
-                ["Most misses", misses[0], "miss", "misses", "text-warning-text"],
+                { id: "saves", label: "stats.rescues.most_saves", unit: "stats.rescues.saves", top: saves[0], tone: "" },
+                { id: "misses", label: "stats.rescues.most_misses", unit: "stats.rescues.misses", top: misses[0], tone: "text-warning-text" },
               ] as const
-            ).map(([label, top, one, many, tone]) => {
+            ).map(({ id, label, unit, top, tone }) => {
               const [who, n] = top ?? ["–", 0];
               return (
-                <div key={label} className="bg-muted/50 min-w-0 rounded-md p-3">
-                  <div className="text-muted-foreground text-xs">{label}</div>
+                <div key={id} className="bg-muted/50 min-w-0 rounded-md p-3">
+                  <div className="text-muted-foreground text-xs">{t(label)}</div>
                   <div className="mt-0.5 truncate font-medium" title={who}>
                     {who}
                   </div>
                   <div className="mt-2 font-mono text-sm">
-                    <span className={tone}>{count(n)}</span> <span className="text-muted-foreground">{n === 1 ? one : many}</span>
+                    <Trans i18nKey={unit} count={n} components={{ n: <span className={tone} />, unit: <span className="text-muted-foreground" /> }} />
                   </div>
                 </div>
               );
             })}
           </div>
           <div className="mt-5">
-            <div className="text-muted-foreground mb-2 text-xs">Why they missed</div>
+            <div className="text-muted-foreground mb-2 text-xs">{t("stats.rescues.why")}</div>
             <div className="bg-muted flex h-2 overflow-hidden rounded-full">
               {reasons.map(([reason, n], i) => (
-                <div key={reason} style={{ width: `${(n / t.rescues) * 100}%`, background: reasonColors[i % reasonColors.length] }} title={`${reason}: ${count(n)}`} />
+                <div
+                  key={reason}
+                  style={{ width: `${(n / totals.rescues) * 100}%`, background: reasonColors[i % reasonColors.length] }}
+                  title={t("stats.rescues.reason_count", { reason: reasonLabel(reason), rescues: n })}
+                />
               ))}
             </div>
             <div className="mt-2 flex flex-wrap gap-x-4 gap-y-1 text-xs">
               {reasons.map(([reason, n], i) => (
                 <span key={reason} className="inline-flex items-center gap-1.5">
                   <span className="size-2 rounded-full" style={{ background: reasonColors[i % reasonColors.length] }} aria-hidden />
-                  {reason} <span className="text-muted-foreground tabular-nums">{count(n)}</span>
+                  {reasonLabel(reason)} <span className="text-muted-foreground tabular-nums">{num(n)}</span>
                 </span>
               ))}
             </div>
           </div>
           <div className="mt-5">
             <div className="text-muted-foreground mb-1 flex justify-between border-b pb-2 text-xs">
-              <span>Needed rescuing</span>
-              <span>Misses</span>
+              <span>{t("stats.rescues.needed_rescuing")}</span>
+              <span>{t("stats.rescues.misses_column")}</span>
             </div>
             {misses.map(([who, n]) => (
               <div key={who} className="flex items-center gap-4 border-b py-2 last:border-0">
@@ -508,14 +580,14 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
                 <div className="bg-muted h-1.5 flex-1 overflow-hidden rounded-full">
                   <div className="bg-warning/80 h-full rounded-full" style={{ width: `${(n / misses[0]![1]) * 100}%` }} />
                 </div>
-                <span className="w-16 text-right tabular-nums">{count(n)}</span>
-                <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{share(n, t.rescues)}</span>
+                <span className="w-16 text-right tabular-nums">{num(n)}</span>
+                <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{share(n, totals.rescues)}</span>
               </div>
             ))}
           </div>
           {busiest && (
             <p className="text-muted-foreground mt-4 text-xs">
-              Busiest {bucketTime(busiest.ts, h.bucket_ms)} ({count(busiest.rescues)})
+              {t("stats.rescues.busiest", { time: bucketStart(t, busiest.ts, h.bucket_ms), rescues: busiest.rescues })}
             </p>
           )}
         </>
@@ -525,49 +597,51 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
 });
 
 const Catalogue = memo(function Catalogue({ history: h }: { history: History }) {
+  const { t } = useTranslation();
   const c = h.catalogue;
   return (
-    <Card title="Library" description="Every file you can play, right now">
+    <Card title={t("stats.library.title")} description={t("stats.library.description")}>
       <Tiles
         flush
         tiles={[
-          ["Files", count(c.files)],
-          ["Total size", bytes(c.bytes)],
-          ["Largest file", bytes(c.largest)],
-          ["Added last 7 days", count(c.added_7d)],
+          [t("stats.library.files"), num(c.files)],
+          [t("stats.library.total_size"), bytes(c.bytes)],
+          [t("stats.library.largest_file"), bytes(c.largest)],
+          [t("stats.library.added_7d"), num(c.added_7d)],
         ]}
       />
     </Card>
   );
 });
 
-function since(ms: number) {
+function since(t: TFunction, ms: number) {
   const days = Math.floor((Date.now() - ms) / 86_400_000);
-  if (days < 1) return `Since ${date(ms)}`;
-  if (days < 60) return `Last ${num(days)} ${days === 1 ? "day" : "days"} of activity`;
+  if (days < 1) return t("stats.lifetime.since", { date: date(ms) });
+  if (days < 60) return t("stats.lifetime.last_days", { count: days });
   const months = Math.floor(days / 30);
-  return `Last ${months < 24 ? `${num(months)} months` : `${num(Math.floor(months / 12))} years`} of activity`;
+  return months < 24 ? t("stats.lifetime.last_months", { count: months }) : t("stats.lifetime.last_years", { count: Math.floor(months / 12) });
 }
 
 const Lifetime = memo(function Lifetime({ history: h }: { history: History }) {
+  const { t } = useTranslation();
   const l = h.lifetime;
   const { busiest_day: day, busiest_hour: hour } = h.records;
   return (
-    <Card title="All time" description={h.records.since == null ? "No history yet" : since(h.records.since)}>
+    <Card title={t("stats.lifetime.title")} description={h.records.since == null ? t("stats.lifetime.empty") : since(t, h.records.since)}>
       <Tiles
         flush
         tiles={[
-        ["Read", bytes(l.served), `${bytes(l.fetched)} from providers`],
-        ["Articles", count(l.requests), `${count(l.rescues)} rescued`],
-        ["Read sessions", count(l.reads)],
-        ["Time reading", longDuration(l.read_ms)],
-        ["Busiest day", day ? bytes(day.bytes) : "–", day && `downloaded ${date(day.at, true)}`],
-        [
-          "Busiest hour",
-          hour ? bytes(hour.bytes) : "–",
-          hour && `downloaded ${bucketTime(hour.at, 3_600_000)}`,
-        ],
-      ]}
+          [t("stats.read"), bytes(l.served), t("stats.lifetime.from_providers", { size: bytes(l.fetched) })],
+          [t("stats.lifetime.articles"), num(l.requests), t("stats.lifetime.rescued", { count: l.rescues })],
+          [t("stats.lifetime.sessions"), num(l.reads)],
+          [t("stats.lifetime.time_reading"), longDuration(l.read_ms)],
+          [t("stats.lifetime.busiest_day"), day ? bytes(day.bytes) : "–", day && t("stats.lifetime.downloaded", { date: date(day.at, true) })],
+          [
+            t("stats.lifetime.busiest_hour"),
+            hour ? bytes(hour.bytes) : "–",
+            hour && t("stats.lifetime.downloaded", { date: bucketTime(hour.at, 3_600_000) }),
+          ],
+        ]}
       />
     </Card>
   );

@@ -201,10 +201,12 @@ export function wallClock(local: string, weekday = false): string {
   return when(Date.parse(`${local}Z`), { weekday: weekday ? "short" : undefined, hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
 }
 
-/** The start of a chart bucket of `bucketMs`: "Oct 23, 03:00 PM", the date for a day, "Week of …" for longer. */
+/**
+ * The start of a chart bucket of `bucketMs`: "Oct 23, 03:00 PM", or the date for a day or longer. A bucket longer than a
+ * day is a week, and the caller words it ("Week of Oct 23, 2026"), because this file holds no text.
+ */
 export function bucketTime(ts: number, bucketMs: number): string {
-  const start = bucketMs >= 86_400_000 ? date(ts) : when(ts, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  return bucketMs > 86_400_000 ? `Week of ${start}` : start;
+  return bucketMs >= 86_400_000 ? date(ts) : when(ts, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
 }
 
 /** The channel of an unreleased build name (`edge-20261203.1530` → `Edge`); the server checks the form. */

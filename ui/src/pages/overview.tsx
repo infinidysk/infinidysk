@@ -1,10 +1,13 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, CircleAlert, Copy, Info, Star, X } from "lucide-react";
+import type { TFunction } from "i18next";
 import { type PointerEvent, type ReactNode, memo, useLayoutEffect, useRef, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { ago, bucketTime, bytes, clock, duration, fixed, millis, num, pct, rate, seconds, share, stamp } from "../format";
+import type { MessageKey } from "../i18n";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,15 +23,74 @@ export type Live = Schemas["LiveView"];
 export type History = Schemas["Overview"];
 
 const windows: Window[] = ["1h", "24h", "7d", "30d", "all"];
-export const spans: Record<Window, string> = { "1h": "last hour", "24h": "last 24 h", "7d": "last 7 days", "30d": "last 30 days", all: "all time" };
 
+// The window ends each description ("…, last 24 h"), so each description is one message per window.
+// `as const`: `<Trans>` needs the narrow key type, a union of every key is too complex for `tsc`.
+const historyIntro = {
+  "1h": "overview.history.description.hour",
+  "24h": "overview.history.description.day",
+  "7d": "overview.history.description.week",
+  "30d": "overview.history.description.month",
+  all: "overview.history.description.all",
+} as const satisfies Record<Window, MessageKey>;
+/** Speed per bucket of a measured length ("15 min", "2 h"). */
+const perUnit: Record<Window, MessageKey> = {
+  "1h": "overview.activity.per_unit.hour",
+  "24h": "overview.activity.per_unit.day",
+  "7d": "overview.activity.per_unit.week",
+  "30d": "overview.activity.per_unit.month",
+  all: "overview.activity.per_unit.all",
+};
+const perDay: Record<Window, MessageKey> = {
+  "1h": "overview.activity.per_day.hour",
+  "24h": "overview.activity.per_day.day",
+  "7d": "overview.activity.per_day.week",
+  "30d": "overview.activity.per_day.month",
+  all: "overview.activity.per_day.all",
+};
+const perWeek: Record<Window, MessageKey> = {
+  "1h": "overview.activity.per_week.hour",
+  "24h": "overview.activity.per_week.day",
+  "7d": "overview.activity.per_week.week",
+  "30d": "overview.activity.per_week.month",
+  all: "overview.activity.per_week.all",
+};
+
+/** `label` names the workload, `aloud` reads "Playback 1.2 MB/s" and `tip` shows "1.2 MB/s playback". */
+// The chart reads `aloud` and `tip` from the series it shows, which the key check cannot follow:
+// t("overview.series.stream_aloud") t("overview.series.stream_tip") t("overview.series.queue_aloud")
+// t("overview.series.queue_tip") t("overview.series.health_aloud") t("overview.series.health_tip")
 export const series = [
-  { key: "stream", bytes: "stream_bytes", label: "Playback", color: "var(--color-chart-playback)" },
-  { key: "queue", bytes: "queue_bytes", label: "Imports", color: "var(--color-chart-imports)" },
-  { key: "health", bytes: "health_bytes", label: "Health checks", color: "var(--color-primary)" },
+  {
+    key: "stream",
+    bytes: "stream_bytes",
+    label: "overview.series.stream",
+    aloud: "overview.series.stream_aloud",
+    tip: "overview.series.stream_tip",
+    color: "var(--color-chart-playback)",
+  },
+  {
+    key: "queue",
+    bytes: "queue_bytes",
+    label: "overview.series.queue",
+    aloud: "overview.series.queue_aloud",
+    tip: "overview.series.queue_tip",
+    color: "var(--color-chart-imports)",
+  },
+  {
+    key: "health",
+    bytes: "health_bytes",
+    label: "overview.series.health",
+    aloud: "overview.series.health_aloud",
+    tip: "overview.series.health_tip",
+    color: "var(--color-primary)",
+  },
 ] as const;
 
-/** With a noun, "1 trip" or "3 trips". */
+/**
+ * With a noun, "1 trip" or "3 trips". ponytail: only `system.tsx` still calls this; its conversion replaces the calls
+ * with plural messages and deletes it.
+ */
 export const count = (n: number, one?: string, many = `${one}s`) => (one ? `${num(n)} ${n === 1 ? one : many}` : num(n));
 export const name = (path: string) => path.split("/").pop() || path;
 /** The file name, or its folder's when the file name does not contain the folder's start (obfuscated). */
@@ -39,8 +101,15 @@ export const displayName = (path: string) => {
   const folder = parts.length >= 4 ? (parts.at(-2) ?? "") : "";
   return folder && !file.toLowerCase().includes(folder.slice(0, 10).toLowerCase()) ? folder : file;
 };
-const bucketLabel = (ms: number) =>
-  ms > 86_400_000 ? "week" : ms === 86_400_000 ? "day" : ms >= 3_600_000 ? `${fixed(ms / 3_600_000, 2, true)} h` : ms === 60_000 ? "min" : `${fixed(ms / 60_000, 2, true)} min`;
+/** The bucket length as a measured value ("2 h", "15 min", "min" for one minute). */
+const bucketUnit = (ms: number) =>
+  ms >= 3_600_000 ? `${fixed(ms / 3_600_000, 2, true)} h` : ms === 60_000 ? "min" : `${fixed(ms / 60_000, 2, true)} min`;
+
+/** The start of a chart bucket; a bucket longer than a day is a week ("Week of Oct 23, 2026"). */
+export function bucketStart(t: TFunction, ts: number, bucketMs: number): string {
+  const start = bucketTime(ts, bucketMs);
+  return bucketMs > 86_400_000 ? t("overview.bucket.week_of", { date: start }) : start;
+}
 
 /** Metrics for one window; Overview and Stats share the cache. */
 export function useHistory(span: Window) {
@@ -53,11 +122,13 @@ export function useHistory(span: Window) {
 }
 
 export function WindowPicker({ value, onChange }: { value: Window; onChange: (span: Window) => void }) {
+  const { t } = useTranslation();
   return (
-    <ToggleGroup type="single" variant="outline" aria-label="Window" value={value} onValueChange={(v) => v && onChange(v as Window)}>
+    <ToggleGroup type="single" variant="outline" aria-label={t("overview.window.label")} value={value} onValueChange={(v) => v && onChange(v as Window)}>
       {windows.map((w) => (
         <ToggleGroupItem key={w} value={w} className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-          {w === "all" ? "All" : w.replace(/(\d+)/, "$1 ")}
+          {/* The other windows are a number and a unit symbol ("24 h", "7 d"). */}
+          {w === "all" ? t("overview.window.all") : w.replace(/(\d+)/, "$1 ")}
         </ToggleGroupItem>
       ))}
     </ToggleGroup>
@@ -69,12 +140,16 @@ export function WriterError({ error }: { error?: string | null }) {
   return (
     <Alert variant="destructive" className="mb-6">
       <CircleAlert />
-      <AlertDescription>{error} Live numbers still work; history resumes once it can be saved.</AlertDescription>
+      <AlertDescription>
+        {/* The server writes the error. */}
+        <Trans i18nKey="overview.writer_error" values={{ error }} components={{ error: <span lang="en" /> }} />
+      </AlertDescription>
     </Alert>
   );
 }
 
 export function Overview() {
+  const { t } = useTranslation();
   const [span, setSpan] = useState<Window>("24h");
   const [starNoticeDismissed, setStarNoticeDismissed] = useState(
     () => localStorage.getItem("infinidysk.dismissed-github-star-notice") === "true",
@@ -89,16 +164,16 @@ export function Overview() {
 
   return (
     <>
-      <PageHeader title="Overview" />
+      <PageHeader title={t("overview.title")} />
       {!starNoticeDismissed && (
         <Alert className="mb-6">
           <Star className="text-primary" />
-          <AlertTitle>Enjoying infinidysk?</AlertTitle>
+          <AlertTitle>{t("overview.star.title")}</AlertTitle>
           <AlertAction>
             <Button
               variant="ghost"
               size="icon-sm"
-              aria-label="Dismiss GitHub star notice"
+              aria-label={t("overview.star.dismiss")}
               onClick={() => {
                 localStorage.setItem("infinidysk.dismissed-github-star-notice", "true");
                 setStarNoticeDismissed(true);
@@ -108,10 +183,10 @@ export function Overview() {
             </Button>
           </AlertAction>
           <AlertDescription className="flex flex-wrap items-center gap-x-3 gap-y-2">
-            <span>GitHub stars help increase our CodeRabbit review rate limits and make the project easier to discover.</span>
+            <span>{t("overview.star.description")}</span>
             <Button asChild size="sm" variant="outline">
               <a href="https://github.com/infinidysk/infinidysk" target="_blank" rel="noreferrer">
-                <Star /> Star on GitHub
+                <Star /> {t("overview.star.action")}
               </a>
             </Button>
           </AlertDescription>
@@ -123,7 +198,7 @@ export function Overview() {
       <Attention live={live.data} />
       <div className="space-y-6">
         {live.isPending ? (
-          <Card title="Right now">
+          <Card title={t("overview.now.title")}>
             <TilesSkeleton n={5} flush />
           </Card>
         ) : live.isError ? (
@@ -134,20 +209,23 @@ export function Overview() {
         <section className="space-y-6">
           <div className="flex flex-wrap items-end justify-between gap-3">
             <div>
-              <h2 className="font-medium">History</h2>
+              <h2 className="font-medium">{t("overview.history.title")}</h2>
               <p className="text-muted-foreground text-xs">
-                Activity, {spans[span]}. Providers, workloads and rescues are in{" "}
-                <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0">
-                  Stats
-                </Link>
-                .
+                <Trans
+                  i18nKey={historyIntro[span]}
+                  components={{
+                    stats: (
+                      <Link to="/stats" className="text-foreground relative underline underline-offset-2 after:absolute after:-inset-y-1 after:inset-x-0" />
+                    ),
+                  }}
+                />
               </p>
             </div>
             <WindowPicker value={span} onChange={setSpan} />
           </div>
           {history.isPending ? (
             <>
-              <Card sub title="Activity">
+              <Card sub title={t("overview.activity.title")}>
                 <Skeleton style={{ height: HEIGHT }} />
               </Card>
               <TilesSkeleton n={6} tall />
@@ -165,15 +243,13 @@ export function Overview() {
 }
 
 function FirstByteTip() {
-  return (
-    <InfoTip label="About stream first byte">
-      The stream’s wait for the first bytes it returned. Not click-to-play time.
-    </InfoTip>
-  );
+  const { t } = useTranslation();
+  return <InfoTip label={t("overview.first_byte.about")}>{t("overview.first_byte.tip")}</InfoTip>;
 }
 
 /** What needs a decision now; each row links to where it is fixed. Renders nothing when all is well. */
 function Attention({ live }: { live?: Live }) {
+  const { t } = useTranslation();
   const summary = useQuery({ queryKey: ["health", "summary"], queryFn: () => body(api.GET("/api/v1/health/summary")) }).data;
   const paused = useQuery({ queryKey: ["queue", "paused"], queryFn: () => body(api.GET("/api/v1/queue/paused")) }).data?.paused;
   const status = useQuery({ queryKey: ["status"], queryFn: () => body(api.GET("/api/v1/status")) }).data;
@@ -183,31 +259,52 @@ function Attention({ live }: { live?: Live }) {
   const partialQueues =
     arr?.instances.flatMap((i) => i.queue_issues.flatMap((issue) => (issue.kind === "partial_queue" ? [{ name: i.name, total: issue.total }] : []))) ?? [];
   const down = live?.providers.filter((p) => p.open_for_ms != null) ?? [];
-  const items: { to: string; tone: Tone; text: string }[] = [];
-  if (actionNeeded > 0) items.push({ to: "/health", tone: "warning", text: `${count(actionNeeded, "file")} ${actionNeeded === 1 ? "needs" : "need"} action` });
-  if (arrIssues > 0) {
-    items.push({ to: "/queue", tone: "warning", text: `${count(arrIssues, "download")} ${arrIssues === 1 ? "needs you in the Arr before it can import" : "need you in the Arr before they can import"}` });
-  }
+  const items: { id: string; to: string; tone: Tone; text: ReactNode }[] = [];
+  if (actionNeeded > 0) items.push({ id: "action-needed", to: "/health", tone: "warning", text: t("overview.attention.action_needed", { count: actionNeeded }) });
+  if (arrIssues > 0) items.push({ id: "arr-issues", to: "/queue", tone: "warning", text: t("overview.attention.arr_issues", { count: arrIssues }) });
   for (const q of partialQueues) {
-    items.push({ to: "/queue", tone: "warning", text: `The ${q.name} queue ${q.total != null ? "is" : "may be"} too long to read in full` });
+    items.push({
+      id: `partial-${q.name}`,
+      to: "/queue",
+      tone: "warning",
+      text: q.total != null ? t("overview.attention.queue_too_long", { name: q.name }) : t("overview.attention.queue_maybe_too_long", { name: q.name }),
+    });
   }
   for (const p of down) {
-    items.push({ to: "/settings/providers", tone: "destructive", text: `${p.name} is paused for ${fixed(Math.ceil((p.open_for_ms ?? 0) / 1000))} s after errors` });
+    items.push({
+      id: `paused-${p.key}`,
+      to: "/settings/providers",
+      tone: "destructive",
+      text: t("overview.attention.provider_paused", { name: p.name, seconds: fixed(Math.ceil((p.open_for_ms ?? 0) / 1000)) }),
+    });
   }
-  if (paused) items.push({ to: "/queue", tone: "warning", text: "The queue is paused" });
+  if (paused) items.push({ id: "queue-paused", to: "/queue", tone: "warning", text: t("overview.attention.queue_paused") });
   if (status?.mount.enabled && !status.mount.mounted) {
-    items.push({ to: "/system", tone: "warning", text: `Not mounted${status.mount.reason ? `: ${status.mount.reason}` : ""}` });
+    const reason = status.mount.reason;
+    items.push({
+      id: "not-mounted",
+      to: "/system",
+      tone: "warning",
+      // The server writes the reason.
+      text: reason ? (
+        <Trans i18nKey="overview.attention.not_mounted_reason" values={{ reason }} components={{ reason: <span lang="en" /> }} />
+      ) : (
+        t("overview.attention.not_mounted")
+      ),
+    });
   }
-  if (status?.backup_warning) items.push({ to: "/settings/backups", tone: "warning", text: status.backup_warning });
+  if (status?.backup_warning) {
+    items.push({ id: "backup", to: "/settings/backups", tone: "warning", text: <span lang="en">{status.backup_warning}</span> });
+  }
   if (items.length === 0) return null;
   return (
     <section aria-labelledby="attention" className="mb-6">
       <h2 id="attention" className="sr-only">
-        Needs attention
+        {t("overview.attention.title")}
       </h2>
       <ul className="bg-card divide-y rounded-lg border">
         {items.map((item) => (
-          <li key={item.text}>
+          <li key={item.id}>
             <Link to={item.to} className="hover:bg-muted/50 flex items-center gap-3 px-4 py-2.5">
               <Status tone={item.tone} className="min-w-0 flex-1 whitespace-normal">
                 <span>{item.text}</span>
@@ -223,6 +320,7 @@ function Attention({ live }: { live?: Live }) {
 
 /** Once, after the upgrade from C#: what was carried over and what was left behind. */
 function Imported() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const report = useQuery({ queryKey: ["upgrade", "report"], queryFn: () => body(api.GET("/api/v1/upgrade/report")) });
   const [open, setOpen] = useState(false);
@@ -235,22 +333,21 @@ function Imported() {
   return (
     <Alert className="mb-6">
       <Info />
-      <AlertTitle>Imported from your C# install</AlertTitle>
+      <AlertTitle>{t("overview.upgrade.imported_title")}</AlertTitle>
       <AlertDescription>
-        Your files, history, queue and settings were carried over. The report lists what was left behind and where empty
-        values came from.
+        {t("overview.upgrade.imported_description")}
         <div className="mt-2 flex gap-2">
           <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-            View report
+            {t("overview.upgrade.view_report")}
           </Button>
           <Button size="sm" variant="ghost" disabled={seen.isPending} onClick={() => seen.mutate()}>
-            Dismiss
+            {t("overview.upgrade.dismiss")}
           </Button>
         </div>
       </AlertDescription>
       <ImportReportDialog text={text} open={open} onOpenChange={setOpen}>
         <Button onClick={() => seen.mutate(undefined, { onSuccess: () => setOpen(false) })} disabled={seen.isPending}>
-          Done
+          {t("overview.upgrade.done")}
         </Button>
       </ImportReportDialog>
     </Alert>
@@ -259,6 +356,7 @@ function Imported() {
 
 /** After the upgrade: the 1.x data still on disk. Measuring it is left to System. */
 function Leftovers() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const view = useQuery({
     queryKey: ["upgrade", "leftovers"],
@@ -276,21 +374,20 @@ function Leftovers() {
   return (
     <Alert className="mb-6">
       <Info />
-      <AlertTitle>Some 1.x data is still in your config folder</AlertTitle>
+      <AlertTitle>{t("overview.upgrade.leftovers_title")}</AlertTitle>
       <AlertDescription>
-        Once you have checked that 2.x plays your library, review it on System. System shows which paths you can delete
-        and estimates their size.
+        {t("overview.upgrade.leftovers_description")}
         <div className="mt-2 flex flex-wrap gap-2">
           <Button asChild size="sm" variant="outline">
-            <Link to="/system">View on System</Link>
+            <Link to="/system">{t("overview.upgrade.view_on_system")}</Link>
           </Button>
           {report && (
             <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-              View import report
+              {t("overview.upgrade.view_import_report")}
             </Button>
           )}
           <Button size="sm" variant="ghost" disabled={dismiss.isPending} onClick={() => dismiss.mutate()}>
-            Dismiss
+            {t("overview.upgrade.dismiss")}
           </Button>
         </div>
       </AlertDescription>
@@ -310,14 +407,16 @@ export function ImportReportDialog({
   onOpenChange: (open: boolean) => void;
   children?: ReactNode;
 }) {
+  const { t } = useTranslation();
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>Import report</DialogTitle>
-          <DialogDescription>What the upgrade from C# carried over and what it left behind.</DialogDescription>
+          <DialogTitle>{t("overview.import_report.title")}</DialogTitle>
+          <DialogDescription>{t("overview.import_report.description")}</DialogDescription>
         </DialogHeader>
-        <pre className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">
+        {/* The server writes the report, and users paste it into support issues. */}
+        <pre lang="en" className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">
           {text}
         </pre>
         {/* DESIGN.md › Code, logs and long text: users paste this report into support issues, so it offers Copy. */}
@@ -326,12 +425,12 @@ export function ImportReportDialog({
             variant="outline"
             onClick={() =>
               void copyText(text)
-                .then(() => toast.success("Copied"))
+                .then(() => toast.success(t("overview.import_report.copied")))
                 .catch((e: Error) => toast.error(e.message))
             }
           >
             <Copy />
-            Copy
+            {t("overview.import_report.copy")}
           </Button>
           {children}
         </DialogFooter>
@@ -394,6 +493,7 @@ export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNod
 }
 
 function Now({ live }: { live: Live }) {
+  const { t } = useTranslation();
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
   const open = live.providers.reduce((n, p) => n + p.live, 0);
   // `live` and `active` are sampled separately and can briefly disagree.
@@ -402,7 +502,7 @@ function Now({ live }: { live: Live }) {
     <Card
       title={
         <Status tone={live.reads.length > 0 ? "success" : "muted"}>
-          <span>Right now</span>
+          <span>{t("overview.now.title")}</span>
         </Status>
       }
     >
@@ -410,48 +510,46 @@ function Now({ live }: { live: Live }) {
         flush
         tiles={[
           [
-            "Active reads",
+            t("overview.now.active_reads"),
             num(live.reads.length),
             <>
-              {count(open, "connection")}
+              {t("overview.now.connections", { count: open })}
               {warm > 0 && (
                 <span className="block whitespace-nowrap sm:inline">
                   <span className="hidden sm:inline"> · </span>
-                  {`${num(warm)} warm `}
-                  <InfoTip label="About warm connections">
-                    Open connections waiting for work; a play reuses them without a new handshake.
-                  </InfoTip>
+                  {t("overview.now.warm", { count: warm })} <InfoTip label={t("overview.now.warm_about")}>{t("overview.now.warm_tip")}</InfoTip>
                 </span>
               )}
             </>,
           ],
-          ["Requests / s", fixed(live.requests_minute / 60, 1), `${count(live.requests_minute)} / min`],
-          ["Read throughput", rate(live.read_bps), `${bytes(live.read_minute)} / min`],
+          // A count or a size per minute: "/ min" is a unit symbol.
+          [t("overview.now.requests"), fixed(live.requests_minute / 60, 1), `${num(live.requests_minute)} / min`],
+          [t("overview.now.throughput"), rate(live.read_bps), `${bytes(live.read_minute)} / min`],
           [
-            "Article memory",
+            t("overview.now.article_memory"),
             <span className={cn(nearCap && "text-warning-text")}>{bytes(live.article_bytes)}</span>,
-            live.article_cap > 0 ? `of ${bytes(live.article_cap)} cap` : undefined,
+            live.article_cap > 0 ? t("overview.now.article_cap", { size: bytes(live.article_cap) }) : undefined,
           ],
           [
-            "Fetch errors",
-            <span className={cn(live.failures_minute > 0 && "text-destructive")}>{count(live.failures_minute)}</span>,
-            "failed requests / min",
+            t("overview.now.fetch_errors"),
+            <span className={cn(live.failures_minute > 0 && "text-destructive")}>{num(live.failures_minute)}</span>,
+            t("overview.now.fetch_errors_hint"),
           ],
         ]}
       />
       {live.reads.length === 0 ? (
-        <p className="text-muted-foreground mt-4 border-t pt-4">Nothing is being read. Files opened through the mount or WebDAV show up here.</p>
+        <p className="text-muted-foreground mt-4 border-t pt-4">{t("overview.now.empty")}</p>
       ) : (
         <Table className="mt-4">
           <TableHeader>
             <TableRow>
-              <TableHead>File</TableHead>
-              <TableHead className="hidden w-40 md:table-cell">Position</TableHead>
-              <TableHead className="text-right">Rate</TableHead>
+              <TableHead>{t("overview.reads.file")}</TableHead>
+              <TableHead className="hidden w-40 md:table-cell">{t("overview.now.position")}</TableHead>
+              <TableHead className="text-right">{t("overview.now.rate")}</TableHead>
               <TableHead className="hidden text-right sm:table-cell">
-                Stream first byte <FirstByteTip />
+                {t("overview.first_byte.label")} <FirstByteTip />
               </TableHead>
-              <TableHead className="hidden text-right sm:table-cell">Stalls</TableHead>
+              <TableHead className="hidden text-right sm:table-cell">{t("overview.reads.stalls")}</TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
@@ -462,7 +560,7 @@ function Now({ live }: { live: Live }) {
                     <ReleaseName name={displayName(r.path)} />
                   </div>
                   <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
-                    {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · opened {ago(r.opened_at)}
+                    {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} /> · {t("overview.now.opened", { ago: ago(r.opened_at) })}
                   </div>
                   <Sources sources={r.sources} />
                 </TableCell>
@@ -492,13 +590,14 @@ function Now({ live }: { live: Live }) {
 
 /** Which providers fetched a read's articles: share of articles and their current rate. */
 function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
+  const { t } = useTranslation();
   const total = sources.reduce((n, s) => n + s.articles, 0);
   if (total === 0) return null;
   return (
     <div className="mt-0.5 flex flex-wrap gap-x-3 text-xs">
       {sources.map((s, i) => (
-        <span key={i} className="whitespace-nowrap" title={`${count(s.articles, "article")}, ${bytes(s.bytes)}`}>
-          {s.name || "Unknown provider"}{" "}
+        <span key={i} className="whitespace-nowrap" title={t("overview.now.source_articles", { count: s.articles, size: bytes(s.bytes) })}>
+          {s.name || t("overview.now.unknown_provider")}{" "}
           <span className="text-muted-foreground tabular-nums">
             {s.articles < total && s.articles / total > 0.99 ? `>${pct(99)}` : share(s.articles, total)}
             {s.bps > 0 && ` · ${rate(s.bps)}`}
@@ -511,10 +610,11 @@ function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
 
 // Memoised so the `live` tick every 2 s does not redraw the history.
 const Windowed = memo(function Windowed({ history: h, span }: { history: History; span: Window }) {
-  const t = h.totals;
+  const { t } = useTranslation();
+  const totals = h.totals;
   const p = h.points;
-  const checks = t.healthy + t.unhealthy + t.inconclusive;
-  const imports = t.imports + t.import_failures;
+  const checks = totals.healthy + totals.unhealthy + totals.inconclusive;
+  const imports = totals.imports + totals.import_failures;
   // Health checks and backup providers miss by design; playback misses are the ones a viewer feels.
   const play = h.workloads.find((w) => w.workload === "stream");
   const trend = (values: number[], color: string, opts: { max?: number; bars?: boolean } = {}) => (
@@ -527,55 +627,60 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
       <Tiles
         tiles={[
           [
-            "Reads",
-            count(t.reads),
-            t.first_byte_ms_avg == null ? "none finished" : `stream first byte ${millis(t.first_byte_ms_avg)} avg`,
+            t("overview.totals.reads"),
+            num(totals.reads),
+            totals.first_byte_ms_avg == null
+              ? t("overview.totals.none_finished")
+              : t("overview.totals.first_byte_avg", { time: millis(totals.first_byte_ms_avg) }),
             trend(p.map((x) => x.reads), "var(--color-primary)", { bars: true }),
           ],
           [
-            "Stalls",
-            <span className={cn(t.stalls > 0 && "text-warning-text")}>{count(t.stalls)}</span>,
-            t.read_ms > 0 ? `${seconds(t.stall_ms)} · ${share(t.stall_ms, t.read_ms)} of read time` : count(t.seeks, "seek"),
+            t("overview.reads.stalls"),
+            <span className={cn(totals.stalls > 0 && "text-warning-text")}>{num(totals.stalls)}</span>,
+            totals.read_ms > 0
+              ? t("overview.totals.stall_time", { time: seconds(totals.stall_ms), share: share(totals.stall_ms, totals.read_ms) })
+              : t("overview.totals.seeks", { count: totals.seeks }),
             trend(p.map((x) => x.stalls), "var(--color-warning)", { bars: true }),
           ],
           [
             <span className="inline-flex items-center gap-1">
-              Provider misses
-              <InfoTip label="About provider misses">
-                Playback requests a provider answered without the article. Another provider may still fetch it, so the viewer may
-                not notice a miss.
-              </InfoTip>
+              {t("overview.totals.misses")}
+              <InfoTip label={t("overview.totals.misses_about")}>{t("overview.totals.misses_tip")}</InfoTip>
             </span>,
             share(play?.missing ?? 0, play?.requests ?? 0),
-            `${count(play?.missing ?? 0)} of ${count(play?.requests ?? 0)} playback requests`,
+            t("overview.totals.misses_hint", { missing: play?.missing ?? 0, count: play?.requests ?? 0 }),
           ],
           [
-            "Imports",
-            count(t.imports),
+            t("overview.totals.imports"),
+            num(totals.imports),
             [
-              imports > 0 && `${duration(Math.round(t.import_ms / imports / 1000))} avg`,
-              t.import_failures > 0 && `${count(t.import_failures)} failed`,
-              t.import_retries > 0 && `${count(t.import_retries)} retried`,
-              t.import_failures === 0 && t.import_retries === 0 && `${bytes(t.import_bytes)} imported`,
+              imports > 0 && t("overview.totals.import_avg", { time: duration(Math.round(totals.import_ms / imports / 1000)) }),
+              totals.import_failures > 0 && t("overview.totals.import_failed", { count: totals.import_failures }),
+              totals.import_retries > 0 && t("overview.totals.import_retried", { count: totals.import_retries }),
+              totals.import_failures === 0 && totals.import_retries === 0 && t("overview.totals.imported", { size: bytes(totals.import_bytes) }),
             ]
               .filter(Boolean)
               .join(" · "),
             trend(p.map((x) => x.imports + x.import_failures), "var(--color-chart-imports)", { bars: true }),
           ],
           [
-            "Health checks",
-            count(checks),
+            t("overview.totals.checks"),
+            num(checks),
             checks > 0
-              ? [`${count(t.unhealthy)} unhealthy`, t.inconclusive > 0 && `${count(t.inconclusive)} inconclusive`, `${count(t.repaired)} repaired`]
+              ? [
+                  t("overview.totals.unhealthy", { count: totals.unhealthy }),
+                  totals.inconclusive > 0 && t("overview.totals.inconclusive", { count: totals.inconclusive }),
+                  t("overview.totals.repaired", { count: totals.repaired }),
+                ]
                   .filter(Boolean)
                   .join(" · ")
-              : "none run",
+              : t("overview.totals.none_run"),
             trend(p.map((x) => x.checks), "var(--color-primary)", { bars: true }),
           ],
           [
-            "Cache",
-            share(t.cache_hits, t.cache_hits + t.cache_misses),
-            "segments served from cache",
+            t("overview.totals.cache"),
+            share(totals.cache_hits, totals.cache_hits + totals.cache_misses),
+            t("overview.totals.cache_hint"),
             trend(p.map((x) => ratio(x.cache_hits, x.cache_hits + x.cache_misses)), "var(--color-primary)", { max: 1 }),
           ],
         ]}
@@ -600,11 +705,18 @@ const nice = (v: number) => {
 type Point = History["points"][number];
 
 const Activity = memo(function Activity({ history: h, span }: { history: History; span: Window }) {
+  const { t } = useTranslation();
   const [hover, setHover] = useState<number | null>(null);
   const [hidden, setHidden] = useState<ReadonlySet<string>>(new Set());
   const points = h.points;
-  const t = h.totals;
-  const unit = bucketLabel(h.bucket_ms);
+  const totals = h.totals;
+  const description =
+    h.bucket_ms > 86_400_000
+      ? t(perWeek[span])
+      : h.bucket_ms === 86_400_000
+        ? t(perDay[span])
+        : t(perUnit[span], { unit: bucketUnit(h.bucket_ms) });
+  const start = (ts: number) => bucketStart(t, ts, h.bucket_ms);
   const n = Math.max(points.length, 1);
   const last = points.length - 1;
   // The last bucket is still filling, so its rates cover only the time it has run.
@@ -615,7 +727,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
   const worst = Math.max(0, ...points.map((p) => p.errors));
   const sum = (key: "errors" | (typeof series)[number]["bytes"]) => points.reduce((s, p) => s + p[key], 0);
   const errors = sum("errors");
-  const peakFetch = Math.max(t.peak_fetch_bps, ...points.map((p) => p.peak_fetch_bps));
+  const peakFetch = Math.max(totals.peak_fetch_bps, ...points.map((p) => p.peak_fetch_bps));
   const peakRead = Math.max(0, ...points.map((p) => p.peak_bps));
   const empty = points.every((p) => p.fetched === 0 && p.errors === 0);
   const at = hover == null ? undefined : points[hover];
@@ -657,20 +769,20 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
   return (
     <Card
       sub
-      title="Activity"
-      description={`Average download speed per ${unit}, ${spans[span]}`}
+      title={t("overview.activity.title")}
+      description={description}
       action={
         <dl className="grid w-full grid-cols-2 gap-x-6 gap-y-2 sm:flex sm:w-auto sm:gap-x-8 sm:text-right">
           {(
             [
-              ["Downloaded", t.fetched, peakFetch],
-              ["Served", t.served, peakRead],
+              ["fetched", t("overview.activity.downloaded"), totals.fetched, peakFetch],
+              ["served", t("overview.activity.served"), totals.served, peakRead],
             ] as const
-          ).map(([label, total, fastest]) => (
-            <div key={label}>
+          ).map(([id, label, total, fastest]) => (
+            <div key={id}>
               <dt className="text-muted-foreground text-xs">{label}</dt>
               <dd className="font-mono text-lg font-medium tabular-nums">{bytes(total, true)}</dd>
-              {fastest > 0 && <dd className="text-muted-foreground text-xs tabular-nums">peak {rate(fastest, true)}</dd>}
+              {fastest > 0 && <dd className="text-muted-foreground text-xs tabular-nums">{t("overview.activity.peak", { rate: rate(fastest, true) })}</dd>}
             </div>
           ))}
         </dl>
@@ -688,13 +800,13 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
               className={cn("hover:bg-muted inline-flex items-center gap-1.5 rounded-md px-2 py-1.5", off && "text-muted-foreground line-through")}
             >
               <span className={cn("size-2 rounded-full", off && "opacity-40")} style={{ background: s.color }} aria-hidden />
-              {s.label} · <span className="tabular-nums">{bytes(sum(s.bytes), true)}</span>
+              {t(s.label)} · <span className="tabular-nums">{bytes(sum(s.bytes), true)}</span>
             </button>
           );
         })}
         <span className="inline-flex items-center gap-1.5 px-2 py-1.5">
           <span className="bg-destructive size-2 rounded-full" aria-hidden />
-          Errors · <span className={cn("tabular-nums", errors > 0 && "text-destructive")}>{count(errors)}</span>
+          {t("overview.activity.errors")} · <span className={cn("tabular-nums", errors > 0 && "text-destructive")}>{num(errors)}</span>
         </span>
       </div>
       <div
@@ -702,7 +814,7 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         className="focus-visible:ring-ring/50 relative min-w-0 touch-pan-y rounded-sm outline-none focus-visible:ring-[3px]"
         tabIndex={0}
         role="group"
-        aria-label="Download speed over time. Arrow keys step through the buckets."
+        aria-label={t("overview.activity.chart_label")}
         onPointerDown={pick}
         onPointerMove={pick}
         onPointerLeave={(e) => e.pointerType === "mouse" && setHover(null)}
@@ -731,13 +843,17 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
         {top > 0 && <span className="text-muted-foreground pointer-events-none absolute top-0 left-0 text-xs leading-4 tabular-nums">{rate(top, true)}</span>}
         {empty && (
           <p className="pointer-events-none absolute inset-x-0 flex items-center justify-center" style={{ top: LABEL, height: BARS }}>
-            <span className="bg-card text-muted-foreground px-2">No data for this window</span>
+            <span className="bg-card text-muted-foreground px-2">{t("overview.activity.empty")}</span>
           </p>
         )}
         <span className="sr-only" aria-live="polite">
           {at &&
             hover != null &&
-            `${bucketTime(at.ts, h.bucket_ms)}${hover === last ? " so far" : ""}: ${shown.map((s) => `${s.label} ${rate(at[s.bytes] / secs(hover))}`).join(", ")}, ${count(at.errors, "error")}`}
+            t(hover === last ? "overview.activity.aloud_so_far" : "overview.activity.aloud", {
+              time: start(at.ts),
+              rates: shown.map((s) => t(s.aloud, { rate: rate(at[s.bytes] / secs(hover)) })).join(", "),
+              count: at.errors,
+            })}
         </span>
         {at && hover != null && (
           <div
@@ -745,29 +861,33 @@ const Activity = memo(function Activity({ history: h, span }: { history: History
             className="bg-popover text-popover-foreground pointer-events-none absolute top-2 z-10 w-max max-w-full rounded-md border px-3 py-2 font-mono text-xs shadow-md"
           >
             <div className="mb-1 font-medium">
-              {bucketTime(at.ts, h.bucket_ms)}
-              {hover === last && " · so far"}
+              {start(at.ts)}
+              {hover === last && <> · {t("overview.activity.so_far")}</>}
             </div>
             {shown.map((s) => (
               <div key={s.key} className="flex items-center gap-2">
                 <span className="size-2 rounded-full" style={{ background: s.color }} aria-hidden />
-                {rate(at[s.bytes] / secs(hover))} {s.label.toLowerCase()}
+                {t(s.tip, { rate: rate(at[s.bytes] / secs(hover)) })}
               </div>
             ))}
-            {at.errors > 0 && <div className="text-destructive">{count(at.errors, "error")}</div>}
+            {at.errors > 0 && <div className="text-destructive">{t("overview.activity.tip_errors", { count: at.errors })}</div>}
             <div className="text-muted-foreground mt-1">
-              {bytes(at.fetched)} downloaded{at.peak_fetch_bps > 0 && `, peak ${rate(at.peak_fetch_bps)}`}
+              {at.peak_fetch_bps > 0
+                ? t("overview.activity.tip_downloaded_peak", { size: bytes(at.fetched), rate: rate(at.peak_fetch_bps) })
+                : t("overview.activity.tip_downloaded", { size: bytes(at.fetched) })}
             </div>
             <div className="text-muted-foreground">
-              {bytes(at.served)} served{at.peak_bps > 0 && `, peak ${rate(at.peak_bps)}`}
+              {at.peak_bps > 0
+                ? t("overview.activity.tip_served_peak", { size: bytes(at.served), rate: rate(at.peak_bps) })
+                : t("overview.activity.tip_served", { size: bytes(at.served) })}
             </div>
           </div>
         )}
         {points.length > 0 && (
           <div className="text-muted-foreground mt-2 flex justify-between text-xs tabular-nums">
-            <span>{bucketTime(points[0]!.ts, h.bucket_ms)}</span>
-            <span className="hidden sm:inline">{bucketTime(points[Math.floor(points.length / 2)]!.ts, h.bucket_ms)}</span>
-            <span>now</span>
+            <span>{start(points[0]!.ts)}</span>
+            <span className="hidden sm:inline">{start(points[Math.floor(points.length / 2)]!.ts)}</span>
+            <span>{t("overview.activity.now")}</span>
           </div>
         )}
       </div>
@@ -801,20 +921,21 @@ type Read = Schemas["RecentRead"];
 
 /** Players reopen the file on every seek; reopens by one program within this gap are one playback. */
 const SAME_PLAYBACK_MS = 120_000;
-const program = (r: Read) => `${r.delivery === "fuse" ? "FUSE" : "WebDAV"} · ${r.client.replace(/ \(pid [^)]*\)/, "") || "unknown client"}`;
+const program = (r: Read) => `${r.delivery} ${r.client.replace(/ \(pid [^)]*\)/, "")}`;
 
 /** A FUSE caller's process name and, apart, the ids behind it; only the name when the process is hidden. */
 const caller = (client: string) => {
   const m = /^(.+?) \((pid [^)]*)\) · (uid .*)$/.exec(client);
-  return m ? { name: m[1]!, ids: `${m[2]} · ${m[3]}` } : { name: client || "unknown client" };
+  return m ? { name: m[1]!, ids: `${m[2]} · ${m[3]}` } : { name: client };
 };
 
 function Client({ client }: { client: string }) {
+  const { t } = useTranslation();
   const { name, ids } = caller(client);
-  if (!ids) return name;
+  if (!ids) return name || t("overview.reads.unknown_client");
   return (
     <>
-      {name} <InfoTip label="Process details">{ids}</InfoTip>
+      {name} <InfoTip label={t("overview.reads.process_details")}>{ids}</InfoTip>
     </>
   );
 }
@@ -838,6 +959,7 @@ const stallText = (stalls: number, ms: number) => (stalls > 0 ? `${num(stalls)} 
 const READ_ROWS = 10;
 
 const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [limit, setLimit] = useState(READ_ROWS);
   const all = playbacks(reads);
@@ -849,32 +971,27 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
     });
   return (
     <section>
-      <h2 className="mb-3 font-medium">Recent reads</h2>
+      <h2 className="mb-3 font-medium">{t("overview.reads.title")}</h2>
       {reads.length === 0 ? (
-        <Empty title="No finished reads yet" />
+        <Empty title={t("overview.reads.empty")} />
       ) : (
         <Panel>
           <Table>
             <TableHeader>
               <TableRow>
-                <TableHead>File</TableHead>
-                <TableHead className="hidden sm:table-cell">Closed</TableHead>
-                <TableHead className="text-right">Read</TableHead>
+                <TableHead>{t("overview.reads.file")}</TableHead>
+                <TableHead className="hidden sm:table-cell">{t("overview.reads.closed")}</TableHead>
+                <TableHead className="text-right">{t("overview.reads.read")}</TableHead>
                 <TableHead className="hidden text-right sm:table-cell">
-                  Stream first byte <FirstByteTip />
+                  {t("overview.first_byte.label")} <FirstByteTip />
                 </TableHead>
                 <TableHead className="hidden text-right sm:table-cell">
                   <span className="inline-flex items-center gap-1">
-                    Stalls
-                    <InfoTip label="About stalls">
-                      A stall is a read that waited 1 s or more for data after the first byte arrived. The wait for the first byte
-                      after a seek is not a stall. Shown as the number of stalls and their total wait. 0 is ideal. Several stalls
-                      likely means the player paused to buffer. Reads from older versions may also count shorter waits
-                      and waits after a seek.
-                    </InfoTip>
+                    {t("overview.reads.stalls")}
+                    <InfoTip label={t("overview.reads.stalls_about")}>{t("overview.reads.stalls_tip")}</InfoTip>
                   </span>
                 </TableHead>
-                <TableHead className="hidden text-right md:table-cell">Seeks</TableHead>
+                <TableHead className="hidden text-right md:table-cell">{t("overview.reads.seeks")}</TableHead>
               </TableRow>
             </TableHeader>
             <TableBody>
@@ -900,9 +1017,10 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
                             <ReleaseName name={displayName(latest.path)} />
                           </span>
                           <span className="text-muted-foreground block text-xs whitespace-normal wrap-anywhere">
-                            {latest.delivery === "fuse" ? "FUSE" : "WebDAV"} · {caller(latest.client).name} · {num(g.length)} opens
+                            {latest.delivery === "fuse" ? "FUSE" : "WebDAV"} · {caller(latest.client).name || t("overview.reads.unknown_client")} ·{" "}
+                            {t("overview.reads.opens", { count: g.length })}
                             <span className="sm:hidden"> · {ago(latest.closed_at)}</span>
-                            {stalls > 0 && <span className="text-warning-text sm:hidden"> · {count(stalls, "stall")}</span>}
+                            {stalls > 0 && <span className="text-warning-text sm:hidden"> · {t("overview.reads.stall_count", { count: stalls })}</span>}
                           </span>
                         </span>
                       </button>
@@ -913,7 +1031,11 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
                     <TableCell className="text-right tabular-nums">{bytes(sum(g, "served"))}</TableCell>
                     <TableCell
                       className="hidden text-right tabular-nums sm:table-cell"
-                      title={waits.length > 1 ? `Median of ${num(waits.length)} opens; ${fixed(waits[0]!)}–${fixed(waits[waits.length - 1]!)} ms` : undefined}
+                      title={
+                        waits.length > 1
+                          ? t("overview.reads.median", { count: waits.length, min: fixed(waits[0]!), max: fixed(waits[waits.length - 1]!) })
+                          : undefined
+                      }
                     >
                       {waits.length === 0 ? "–" : millis(waits[Math.floor(waits.length / 2)]!)}
                     </TableCell>
@@ -930,16 +1052,16 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
       {all.length > READ_ROWS && (
         <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
           <span className="tabular-nums">
-            {num(Math.min(limit, all.length))} of {num(all.length)}
+            {t("overview.reads.shown", { shown: Math.min(limit, all.length), total: all.length })}
           </span>
           {limit > READ_ROWS && (
             <Button variant="ghost" size="sm" onClick={() => setLimit(READ_ROWS)}>
-              Show fewer
+              {t("overview.reads.show_fewer")}
             </Button>
           )}
           {limit < all.length && (
             <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + READ_ROWS)}>
-              Show more
+              {t("overview.reads.show_more")}
             </Button>
           )}
         </div>
@@ -949,16 +1071,18 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
 });
 
 function ReadRow({ read: r, nested }: { read: Read; nested?: boolean }) {
+  const { t } = useTranslation();
   const pid = /\(pid (\d+)/.exec(r.client)?.[1];
   return (
     <TableRow className={cn(nested && "bg-muted/30")}>
       <TableCell className={cn("w-full max-w-0", nested && "pl-9")}>
         {nested ? (
           <div className="text-muted-foreground text-xs">
-            Opened {clock(r.opened_at)}
-            <span className="sm:hidden"> · closed {clock(r.closed_at)}</span>
+            {t("overview.reads.opened_at", { time: clock(r.opened_at) })}
+            <span className="sm:hidden"> · {t("overview.reads.closed_at", { time: clock(r.closed_at) })}</span>
+            {/* `pid` is the technical name of a process ID. */}
             {pid && ` · pid ${pid}`}
-            {r.end_reason === "eof" && " · read to the end"}
+            {r.end_reason === "eof" && <> · {t("overview.reads.to_the_end")}</>}
           </div>
         ) : (
           <div className="flex min-w-0 items-start gap-1.5">
@@ -970,9 +1094,9 @@ function ReadRow({ read: r, nested }: { read: Read; nested?: boolean }) {
               </div>
               <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
                 {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · <Client client={r.client} />
-                {r.end_reason === "eof" && " · read to the end"}
+                {r.end_reason === "eof" && <> · {t("overview.reads.to_the_end")}</>}
                 <span className="sm:hidden"> · {ago(r.closed_at)}</span>
-                {r.stalls > 0 && <span className="text-warning-text sm:hidden"> · {count(r.stalls, "stall")}</span>}
+                {r.stalls > 0 && <span className="text-warning-text sm:hidden"> · {t("overview.reads.stall_count", { count: r.stalls })}</span>}
               </div>
             </div>
           </div>
