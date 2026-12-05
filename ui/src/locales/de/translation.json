@@ -390,8 +390,10 @@
       "analyze": "Analysieren",
       "category": "Kategorie",
       "contents": "Inhalt",
-      "contents_value_one": "{{count, number}} Datei in {{folders, number}} Ordnern, {{size}}",
-      "contents_value_other": "{{count, number}} Dateien in {{folders, number}} Ordnern, {{size}}",
+      "contents_files_in_folders_one": "{{count, number}} Datei{{in_folders}}, {{size}}",
+      "contents_files_in_folders_other": "{{count, number}} Dateien{{in_folders}}, {{size}}",
+      "contents_in_folders_one": ", {{count, number}} Ordner",
+      "contents_in_folders_other": ", {{count, number}} Ordner",
       "copy_link": "Stream-Link kopieren",
       "corrupt_one": "{{count, number}} beschädigt",
       "corrupt_other": "{{count, number}} beschädigt",
@@ -528,8 +530,10 @@
       "scope": "Was entfernt werden soll",
       "summary_one": "{{count, number}} Datei, {{size}}.",
       "summary_other": "{{count, number}} Dateien, {{size}}.",
-      "summary_folders_one": "{{count, number}} Datei in {{folders, number}} Ordnern, {{size}}.",
-      "summary_folders_other": "{{count, number}} Dateien in {{folders, number}} Ordnern, {{size}}.",
+      "summary_files_in_folders_one": "{{count, number}} Datei{{in_folders}}, {{size}}.",
+      "summary_files_in_folders_other": "{{count, number}} Dateien{{in_folders}}, {{size}}.",
+      "summary_in_folders_one": ", {{count, number}} Ordner",
+      "summary_in_folders_other": ", {{count, number}} Ordner",
       "title": "Aus der Bibliothek entfernen?",
       "whole_folder": "Ganzer Ordner"
     },
@@ -794,7 +798,8 @@
     },
     "language": {
       "browser": "Wie im Browser",
-      "label": "Sprache"
+      "label": "Sprache",
+      "not_saved": "Dieser Browser hat die Sprache nicht gespeichert. Erlaube dieser Seite, Daten zu speichern, oder gib Browserspeicher frei, und versuche es dann erneut."
     },
     "main_nav": "Hauptnavigation",
     "menu": {
