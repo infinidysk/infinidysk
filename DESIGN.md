@@ -941,7 +941,7 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 
 **Messages**
 
-- In a component: `const { t } = useTranslation()`, then `t("area.name")`. The call holds no English text. Outside a component (a toast, `format.ts`): `i18n.t()` from `ui/src/i18n.ts`.
+- In a component: `const { t } = useTranslation()`, then `t("area.name")`. The call holds no English text. Outside a component (a toast in a module-level function): `i18n.t()` from `ui/src/i18n.ts`. `format.ts` holds no text and never calls it: a helper returns the parts, and the caller builds the message (`bucketTime()` returns the date, the caller writes "Week of {{date}}").
 - One message is one whole sentence or label, with a placeholder for each part that varies: `"More actions for {{name}}"`. Never join fragments with `+`, `{" "}` or a template literal; other languages order the words differently.
 - Never insert a translated noun or label into another sentence. Write one message per case, the way `TextList` takes "Trusted proxy 2", "Remove trusted proxy 2" and "Add proxy" as three messages.
 - Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine.
