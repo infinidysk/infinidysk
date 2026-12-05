@@ -203,11 +203,16 @@ const verb: Record<Action, string> = {
   remove: "Removed",
 };
 
-/** What may have happened to the files a request without an answer left: "may have been removed". */
+/**
+ * What may have happened to the files a request without an answer left, and what trying again does with them. A
+ * removed file is gone, so a retry skips it. A re-checked or replaced file may already be back in this list, and a
+ * retry acts on it again.
+ */
 const mayBeDone: Record<Action, string> = {
-  check: "re-checked",
-  repair: "sent for a replacement",
-  remove: "removed",
+  check: "re-checked. Trying again skips the ones that no longer need action, and re-checks again any that came back here",
+  repair:
+    "sent for a replacement. Trying again skips the ones that no longer need action, and asks again for any that came back here",
+  remove: "removed. Trying again skips those",
 };
 
 /** What did not happen to the files a failed request left, for one file and for several. */
@@ -252,37 +257,45 @@ async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
   return all;
 }
 
-/** Every id in the list, read a batch at a time, for "Select all". */
-async function allIds() {
-  const ids: string[] = [];
-  for (let offset = 0; ; offset += BATCH) {
-    const page = await body(api.GET("/api/v1/health/action-needed", { params: { query: { limit: BATCH, offset } } }));
-    ids.push(...page.files.map((file) => file.item_id));
-    if (page.files.length < BATCH || ids.length >= page.total) return ids;
-  }
-}
+/** Every id in the list, for "Select all". One answer: reading pages would miss a file when another leaves between them. */
+const allIds = async () => (await body(api.GET("/api/v1/health/action-needed/ids"))).ids;
 
-/** The confirmation for `action` on `n` files. */
+/**
+ * The confirmation for `action` on `n` files. A setting is `undefined` while the settings are loading or failed to
+ * load; the text then says what happens either way.
+ */
 function confirmation(
   action: Action,
   n: number,
-  autoRepair: boolean,
-  deletesUnowned: boolean,
-  removesDeadLinks: boolean,
+  autoRepair: boolean | undefined,
+  deletesUnowned: boolean | undefined,
+  removesDeadLinks: boolean | undefined,
 ) {
   const one = n === 1;
-  const unowned = deletesUnowned
-    ? one
-      ? " If no Arr imported this file, it is deleted, as set in Health settings."
-      : " Files that no Arr imported are deleted, as set in Health settings."
-    : "";
+  const unowned =
+    deletesUnowned === undefined
+      ? one
+        ? " If no Arr imported this file and Health settings delete such files, it is deleted."
+        : " Files that no Arr imported are deleted if Health settings say so."
+      : deletesUnowned
+        ? one
+          ? " If no Arr imported this file, it is deleted, as set in Health settings."
+          : " Files that no Arr imported are deleted, as set in Health settings."
+        : "";
+  const links =
+    removesDeadLinks === undefined
+      ? ""
+      : removesDeadLinks
+        ? " The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media."
+        : " Remove dead links is not scheduled, so the links stay until you run it.";
   switch (action) {
     case "check":
       return {
         title: one ? "Re-check this file?" : `Re-check ${files(n)}?`,
-        message: autoRepair
-          ? `A file that is still broken goes through automatic repair again.${unowned}`
-          : "Automatic repair is off, so a file that is still broken comes back here.",
+        message:
+          autoRepair === false
+            ? "Automatic repair is off, so a file that is still broken comes back here."
+            : `A file that is still broken goes through automatic repair again${autoRepair ? "" : ", if it is on"}.${unowned}`,
         confirm: one ? "Re-check file" : "Re-check files",
       };
     case "repair":
@@ -296,11 +309,7 @@ function confirmation(
     case "remove":
       return {
         title: one ? "Remove this file?" : `Remove ${files(n)}?`,
-        message: `Library links that point to ${one ? "this file" : "these files"} stop working. ${
-          removesDeadLinks
-            ? "The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media."
-            : "Remove dead links is not scheduled, so the links stay until you run it."
-        } This cannot be undone.`,
+        message: `Library links that point to ${one ? "this file" : "these files"} stop working.${links} This cannot be undone.`,
         confirm: one ? "Remove file" : "Remove files",
       };
   }
@@ -312,14 +321,13 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
     .filter((skip) => skip.files > 0)
     .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
   if (result.error && result.unknown) {
-    // Trying again is safe: a file the lost request handled has left the state, and the server skips it.
     return (
       <Alert variant="destructive" className="mb-3">
         <CircleAlert />
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}, then a request failed: {result.error}.
-          Some of the {files(result.unfinished.length)} that are still selected may have been {mayBeDone[action]};
-          trying again skips those. {skipped.join(" ")}
+          Some of the {files(result.unfinished.length)} that are still selected may have been {mayBeDone[action]}.{" "}
+          {skipped.join(" ")}
         </AlertDescription>
       </Alert>
     );
@@ -346,10 +354,11 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
 
 function Attention() {
   const client = useQueryClient();
+  // Each is `undefined` until the settings load, and stays so if they fail: no action guesses the policy.
   const settings = useSettings().data?.settings;
-  const autoRepair = settings?.health.auto_repair ?? true;
-  const deletesUnowned = autoRepair && settings?.health.unowned_action === "delete";
-  const removesDeadLinks = settings?.maintenance.scheduled.includes("remove-dead-links") ?? true;
+  const autoRepair = settings?.health.auto_repair;
+  const deletesUnowned = settings && settings.health.auto_repair && settings.health.unowned_action === "delete";
+  const removesDeadLinks = settings?.maintenance.scheduled.includes("remove-dead-links");
   const [offset, setOffset] = useState(0);
   const [selected, setSelectedState] = useState<Set<string>>(() => new Set());
   const [selectingAll, setSelectingAll] = useState(false);
@@ -400,9 +409,14 @@ function Attention() {
       void client.invalidateQueries({ queryKey: ["files"] });
     },
   });
-  /** A single re-check runs at once; every other action asks first and acts on the ids it asked about. */
+  /**
+   * A single re-check runs at once, once the settings say what it can lead to; every other action asks first and acts on
+   * the ids it asked about.
+   */
   const start = (action: Action, ids: string[]) =>
-    action === "check" && ids.length === 1 ? act.mutate({ action, ids }) : setAsking({ action, ids });
+    action === "check" && ids.length === 1 && settings
+      ? act.mutate({ action, ids })
+      : setAsking({ action, ids });
   const selectAll = async () => {
     setSelectingAll(true);
     const started = selection.current;
@@ -439,7 +453,7 @@ function Attention() {
       </h2>
       <p className="text-muted-foreground mb-3">
         Automatic repair gave up on these files.{" "}
-        {autoRepair ? (
+        {autoRepair !== false ? (
           "Re-check starts the check and repair again. Try another replacement asks the Arr for a different release now."
         ) : (
           <>
@@ -472,7 +486,7 @@ function Attention() {
               {pending("check") ? <Loader2 className="animate-spin" /> : <Stethoscope />}
               Re-check
             </Button>
-            {autoRepair ? (
+            {autoRepair !== false ? (
               <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("repair", chosen)}>
                 {pending("repair") ? <Loader2 className="animate-spin" /> : <Wrench />}
                 Try another replacement
@@ -546,7 +560,7 @@ function Attention() {
                           name={file.name}
                           actions={[
                             { label: "Re-check health", icon: <Stethoscope />, disabled: busy, onSelect: () => start("check", [id]) },
-                            autoRepair && {
+                            autoRepair !== false && {
                               label: "Try another replacement",
                               icon: <Wrench />,
                               disabled: busy,
