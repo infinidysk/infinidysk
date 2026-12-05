@@ -1,9 +1,12 @@
-import { type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useState } from "react";
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
+import type { TFunction } from "i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "./api/client";
 import { ago, bytes, duration, num, pct, seconds, stamp, wallClock } from "./format";
+import type { MessageKey } from "./i18n";
 import type { Settings as Doc } from "./settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -31,57 +34,77 @@ type View = Schemas["MaintenanceView"];
 type Report = Schemas["MaintenanceReport"];
 type Outcome = Schemas["RunOutcome"];
 
-export const jobCopy: Record<Job, { title: string; blurb: string; tip: string; confirm: string; noun: string }> = {
-  "backup-database": {
-    title: "Back up database",
-    blurb: "Writes a copy of the library database to the backup folder and keeps the newest copies.",
-    tip: "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
-    confirm: "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
-    noun: "backup",
-  },
-  "remove-unlinked": {
-    title: "Remove unlinked files",
-    blurb: "Deletes files that no symlink or STRM file in your library points to.",
-    tip: "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file’s wait starts over.",
-    confirm: "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
-    noun: "file",
-  },
-  "remove-unread-downloads": {
-    title: "Remove unread downloads",
-    blurb: "Deletes eligible downloads once nobody played them for a while.",
-    tip: "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
-    confirm: "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
-    noun: "download",
-  },
-  "remove-dead-links": {
-    title: "Remove dead links",
-    blurb: "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
-    tip: "A link is dead when the file it points to was deleted from infinidysk, for example by a health check. The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie. Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run. It stops without changing anything if a library folder is unreadable or an Arr does not answer. If more than 5% of links are dead, it waits for you to review the list.",
-    confirm: "Dead links it finds are removed and the Arrs search for their media again. Run a dry run first to see the list.",
-    noun: "link",
-  },
-  "compact-database": {
-    title: "Compact database",
-    blurb: "Gives space the database no longer uses back to the disk.",
-    tip: "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
-    confirm: "Imports and other writes wait until it finishes, which can take a minute on a large database.",
-    noun: "database",
-  },
+// The tables below hold message IDs. The component that shows one calls `t()` on it.
+
+export const jobTitles: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.title",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.title",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.title",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.title",
+  "compact-database": "maintenance.jobs.compact_database.title",
 };
 
-const databaseNames: Record<string, string> = { library: "Library database", metrics: "Metrics store" };
-
-const outcomes: Record<Outcome, [string, Tone]> = {
-  finished: ["Finished", "success"],
-  held: ["Waiting for review", "warning"],
-  stopped: ["Stopped", "destructive"],
-  cancelled: ["Cancelled", "muted"],
-  interrupted: ["Window ended", "muted"],
+export const jobTips: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.tip",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.tip",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.tip",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.tip",
+  "compact-database": "maintenance.jobs.compact_database.tip",
 };
 
-const triggers: Record<Schemas["RunTrigger"], string> = { manual: "Manual", window: "Scheduled", review: "Review" };
+const jobBlurbs: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.blurb",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.blurb",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.blurb",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.blurb",
+  "compact-database": "maintenance.jobs.compact_database.blurb",
+};
 
-const plural = (n: number, word: string) => `${num(n)} ${word}${n === 1 ? "" : "s"}`;
+const jobConfirms: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.confirm",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.confirm",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.confirm",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.confirm",
+  "compact-database": "maintenance.jobs.compact_database.confirm",
+};
+
+const jobAbout: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.about",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.about",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.about",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.about",
+  "compact-database": "maintenance.jobs.compact_database.about",
+};
+
+/** The title of the dialog that asks before Run now; remove unlinked files asks with a typed word instead. */
+const jobRunNow: Record<Exclude<Job, "remove-unlinked">, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.run_now",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.run_now",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.run_now",
+  "compact-database": "maintenance.jobs.compact_database.run_now",
+};
+
+const outcomeLabels: Record<Outcome, MessageKey> = {
+  finished: "maintenance.outcome.finished",
+  held: "maintenance.outcome.held",
+  stopped: "maintenance.outcome.stopped",
+  cancelled: "maintenance.outcome.cancelled",
+  interrupted: "maintenance.outcome.interrupted",
+};
+
+const outcomeTones: Record<Outcome, Tone> = {
+  finished: "success",
+  held: "warning",
+  stopped: "destructive",
+  cancelled: "muted",
+  interrupted: "muted",
+};
+
+const triggers: Record<Schemas["RunTrigger"], MessageKey> = {
+  manual: "maintenance.trigger.manual",
+  window: "maintenance.trigger.window",
+  review: "maintenance.trigger.review",
+};
 
 export function useMaintenance() {
   return useQuery({
@@ -100,60 +123,117 @@ export function progress(job: Job, live: Schemas["LiveMaintenance"]): string {
   return live.total ? `${n(live.done)} / ${n(live.total)}` : live.done ? n(live.done) : "";
 }
 
-function summary(r: Report): string {
-  if (r.outcome === "stopped") return r.reason ? "The run stopped early:" : "A safety check failed.";
+/** Marks a server reason inside a translated sentence as English. */
+const reasonTag = { reason: <span lang="en" /> };
+
+/** One database of a compact run. A name the UI does not know is shown as the server sends it. */
+function compacted(t: TFunction, d: Schemas["DatabaseCompaction"]): ReactNode {
+  const reason = d.skipped_reason;
+  const size = bytes(d.size_bytes_before - (d.size_bytes_after ?? d.size_bytes_before));
+  const time = seconds(d.duration_ms ?? 0);
+  if (d.name === "library") {
+    return reason ? (
+      <Trans i18nKey="maintenance.summary.compact.library_skipped" values={{ reason }} components={reasonTag} />
+    ) : (
+      t("maintenance.summary.compact.library_reclaimed", { size, time })
+    );
+  }
+  if (d.name === "metrics") {
+    return reason ? (
+      <Trans i18nKey="maintenance.summary.compact.metrics_skipped" values={{ reason }} components={reasonTag} />
+    ) : (
+      t("maintenance.summary.compact.metrics_reclaimed", { size, time })
+    );
+  }
+  return reason ? (
+    <Trans i18nKey="maintenance.summary.compact.other_skipped" values={{ name: d.name, reason }} components={reasonTag} />
+  ) : (
+    t("maintenance.summary.compact.other_reclaimed", { name: d.name, size, time })
+  );
+}
+
+/**
+ * The result of a run in whole sentences. Each count has its own sentence where a run reports several; where one
+ * sentence holds two numbers, `count` picks the plural form and the other number is a plain placeholder.
+ */
+function summary(t: TFunction, r: Report): ReactNode {
+  if (r.outcome === "stopped") return r.reason ? t("maintenance.summary.stopped_early") : t("maintenance.summary.safety_check_failed");
   if (r.job === "backup-database") {
     const b = r.backup;
-    if (!b) return "No backup was written.";
-    const wrote = `Wrote ${b.name} (${bytes(b.size_bytes)}) in ${duration(Math.max(1, Math.round(b.duration_ms / 1000)))}.`;
-    return b.pruned > 0 ? `${wrote} Removed ${plural(b.pruned, "old backup")} (${bytes(b.pruned_bytes)}).` : wrote;
+    if (!b) return t("maintenance.summary.backup.none");
+    const wrote = { name: b.name, size: bytes(b.size_bytes), time: duration(Math.max(1, Math.round(b.duration_ms / 1000))) };
+    return b.pruned > 0
+      ? t("maintenance.summary.backup.wrote_pruned", { ...wrote, count: b.pruned, pruned_size: bytes(b.pruned_bytes) })
+      : t("maintenance.summary.backup.wrote", wrote);
   }
   if (r.job === "compact-database") {
-    const lines = r.databases.map((d) => {
-      const name = databaseNames[d.name] ?? d.name;
-      if (d.skipped_reason) return `${name}: skipped, ${d.skipped_reason}.`;
-      const reclaimed = d.size_bytes_before - (d.size_bytes_after ?? d.size_bytes_before);
-      return `${name}: reclaimed ${bytes(reclaimed)} in ${seconds(d.duration_ms ?? 0)}.`;
-    });
-    return lines.join(" ") || "Nothing to compact.";
+    if (!r.databases.length) return t("maintenance.summary.compact.nothing");
+    return r.databases.map((d, i) => (
+      <Fragment key={d.name}>
+        {i > 0 && " "}
+        {compacted(t, d)}
+      </Fragment>
+    ));
   }
+  const sentences: string[] = [];
   if (r.job === "remove-unread-downloads") {
-    const later = r.skipped_open ? `${plural(r.skipped_open, "download")} left for a later run` : "";
     if (r.dry_run) {
-      const found = r.unlinked ? `Would remove ${plural(r.unlinked, "download")} (${bytes(r.unlinked_bytes)})` : "Nothing to remove";
-      return later ? `${found}; ${later}.` : `${found}.`;
+      sentences.push(
+        r.unlinked
+          ? t("maintenance.summary.unread.would_remove", { count: r.unlinked, size: bytes(r.unlinked_bytes) })
+          : t("maintenance.summary.nothing_to_remove"),
+      );
+    } else {
+      sentences.push(
+        r.removed
+          ? t("maintenance.summary.unread.removed", { count: r.removed, size: bytes(r.removed_bytes) })
+          : t("maintenance.summary.removed_nothing"),
+      );
     }
-    const parts = [r.removed ? `Removed ${plural(r.removed, "download")} (${bytes(r.removed_bytes)})` : "Removed nothing"];
-    if (later) parts.push(later);
-    return `${parts.join(", ")}.`;
+    if (r.skipped_open) sentences.push(t("maintenance.summary.unread.later", { count: r.skipped_open }));
+    return sentences.join(" ");
   }
   if (r.job === "remove-dead-links") {
     if (r.outcome === "held") {
-      const why = r.reason ?? "That is more than 5%, so nothing was removed.";
-      return `Found ${plural(r.unlinked, "dead link")} out of ${plural(r.checked, "link")}. ${why}`;
+      const found = t("maintenance.summary.links.held", { count: r.unlinked, checked: r.checked });
+      return (
+        <>
+          {found} {r.reason ? <span lang="en">{r.reason}</span> : t("maintenance.summary.links.held_reason")}
+        </>
+      );
     }
-    if (r.dry_run) return r.unlinked ? `Would remove ${plural(r.unlinked, "dead link")}.` : "No dead links.";
-    const parts = [r.removed ? `Removed ${plural(r.removed, "dead link")}` : "Removed nothing"];
-    if (r.skipped_open) parts.push(`${plural(r.skipped_open, "link")} left for a later run: searched too often lately`);
-    return `${parts.join(", ")}.`;
+    if (r.dry_run) return r.unlinked ? t("maintenance.summary.links.would_remove", { count: r.unlinked }) : t("maintenance.summary.links.none");
+    sentences.push(r.removed ? t("maintenance.summary.links.removed", { count: r.removed }) : t("maintenance.summary.removed_nothing"));
+    if (r.skipped_open) sentences.push(t("maintenance.summary.links.later", { count: r.skipped_open }));
+    return sentences.join(" ");
   }
-  if (r.outcome === "held")
-    return `Found ${plural(r.unlinked, "unlinked file")} out of ${num(r.checked)} checked, ${num(r.newly_unlinked)} of them newly unlinked. Nothing was removed or recorded: ${r.reason ?? "more than 90% are newly unlinked"}.`;
-  const waiting = r.deferred ? `${plural(r.deferred, "file")} waiting 20 hours after a run first found ${r.deferred === 1 ? "it" : "them"}` : "";
+  if (r.outcome === "held") {
+    return r.reason ? (
+      <Trans
+        i18nKey="maintenance.summary.unlinked.held"
+        count={r.unlinked}
+        values={{ checked: r.checked, newly: r.newly_unlinked, reason: r.reason }}
+        components={reasonTag}
+      />
+    ) : (
+      t("maintenance.summary.unlinked.held_mostly_new", { count: r.unlinked, checked: r.checked, newly: r.newly_unlinked })
+    );
+  }
   if (r.dry_run) {
-    if (!r.unlinked) return "Nothing to remove.";
-    const now = `Would remove ${plural(r.unlinked - r.deferred, "file")} of ${plural(r.unlinked, "unlinked file")} (${bytes(r.unlinked_bytes)})`;
-    return waiting ? `${now}; ${waiting}.` : `${now}.`;
+    if (!r.unlinked) return t("maintenance.summary.nothing_to_remove");
+    sentences.push(t("maintenance.summary.unlinked.would_remove", { count: r.unlinked - r.deferred, total: r.unlinked, size: bytes(r.unlinked_bytes) }));
+  } else {
+    sentences.push(
+      r.removed
+        ? t("maintenance.summary.unlinked.removed", { count: r.removed, size: bytes(r.removed_bytes) })
+        : t("maintenance.summary.removed_nothing"),
+    );
   }
-  const parts = [r.removed ? `Removed ${plural(r.removed, "file")} (${bytes(r.removed_bytes)})` : "Removed nothing"];
-  if (waiting) parts.push(waiting);
-  if (r.skipped_open) parts.push(`${plural(r.skipped_open, "open file")} left for next time`);
-  if (r.folders_removed) parts.push(`${plural(r.folders_removed, "empty folder")} removed`);
-  return `${parts.join(", ")}.`;
+  if (r.deferred) sentences.push(t("maintenance.summary.unlinked.waiting", { count: r.deferred }));
+  if (!r.dry_run && r.skipped_open) sentences.push(t("maintenance.summary.unlinked.open", { count: r.skipped_open }));
+  if (!r.dry_run && r.folders_removed) sentences.push(t("maintenance.summary.unlinked.folders", { count: r.folders_removed }));
+  return sentences.join(" ");
 }
-
-/** Why a job's commands wait: they run with the saved settings. */
-const SAVE_FIRST = "Save these settings first";
 
 /** The maintenance settings page: the window, each job, and recent runs. */
 export function MaintenancePanel({
@@ -171,38 +251,39 @@ export function MaintenancePanel({
   unreadScopeDirty: boolean;
   onChange: (value: Doc["maintenance"]) => void;
 }) {
+  const { t } = useTranslation();
   const view = useMaintenance();
   const w = view.data?.window;
   const sameDay = w && w.start_local.slice(0, 10) === w.end_local.slice(0, 10);
   return (
     <div className="space-y-8">
       <Field
-        label="Daily window"
+        label={t("maintenance.window.label")}
         hint={
           <>
-            Times are in {view.data ? `${view.data.time_zone}, ` : ""}the server’s time zone. Scheduled jobs run one at a time, in the order
-            below. An end before the start runs past midnight.
+            {view.data ? t("maintenance.window.hint_zone", { zone: view.data.time_zone }) : t("maintenance.window.hint")}
+            {w && " "}
             {w &&
               (w.active
-                ? ` Open now until ${wallClock(w.end_local, !sameDay)}.`
-                : ` Next: ${wallClock(w.start_local, true)} to ${wallClock(w.end_local, !sameDay)}.`)}
+                ? t("maintenance.window.open_until", { end: wallClock(w.end_local, !sameDay) })
+                : t("maintenance.window.next", { start: wallClock(w.start_local, true), end: wallClock(w.end_local, !sameDay) }))}
           </>
         }
       >
         <div className="flex items-center gap-2">
           <Input
             type="time"
-            aria-label="Window start"
+            aria-label={t("maintenance.window.start")}
             className="w-40"
             required
             disabled={locked("maintenance.window")}
             value={value.window.start}
             onChange={(e) => onChange({ ...value, window: { ...value.window, start: e.target.value } })}
           />
-          <span className="text-muted-foreground">to</span>
+          <span className="text-muted-foreground">{t("maintenance.window.to")}</span>
           <Input
             type="time"
-            aria-label="Window end"
+            aria-label={t("maintenance.window.end")}
             className="w-40"
             required
             disabled={locked("maintenance.window")}
@@ -213,7 +294,7 @@ export function MaintenancePanel({
       </Field>
 
       <div className="space-y-3">
-        <h3 className="font-medium">Jobs</h3>
+        <h3 className="font-medium">{t("maintenance.jobs_heading")}</h3>
         {(view.data?.jobs ?? []).map((j, i) =>
           j.job === "backup-database" ? (
             <BackupStep
@@ -231,7 +312,7 @@ export function MaintenancePanel({
               running={view.data?.running ?? null}
               scheduled={j.always_scheduled || value.scheduled.includes(j.job)}
               locked={locked("maintenance.scheduled")}
-              blocked={j.job === "remove-unread-downloads" && unreadScopeDirty ? SAVE_FIRST : undefined}
+              unsaved={j.job === "remove-unread-downloads" && unreadScopeDirty}
               onScheduled={(on) =>
                 onChange({ ...value, scheduled: on ? [...value.scheduled, j.job] : value.scheduled.filter((s) => s !== j.job) })
               }
@@ -240,12 +321,21 @@ export function MaintenancePanel({
             </JobCard>
           ),
         )}
-        {view.isError && <p className="text-destructive">{view.error.message}</p>}
+        {view.isError && (
+          <p lang="en" className="text-destructive">
+            {view.error.message}
+          </p>
+        )}
       </div>
 
       <Runs runs={view.data?.runs ?? []} />
     </div>
   );
+}
+
+/** A step the server reports while a job runs. It is server text, so it stays English. */
+function Step({ live }: { live: Schemas["LiveMaintenance"] }) {
+  return <span lang="en">{live.step}</span>;
 }
 
 /** The backup job's place in the window order; its controls live on Settings → Backups. */
@@ -260,6 +350,7 @@ function BackupStep({
   running: Schemas["LiveMaintenance"] | null;
   scheduled: boolean;
 }) {
+  const { t } = useTranslation();
   const mine = running?.job === job.job ? running : null;
   const r = job.report;
   return (
@@ -267,25 +358,35 @@ function BackupStep({
       <div className="min-w-0">
         <div className="flex items-center gap-1.5 font-medium">
           <StepNumber step={step} />
-          {jobCopy[job.job].title}
+          {t(jobTitles[job.job])}
         </div>
         <p className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
           {mine ? (
             <span className="flex items-center gap-1.5">
               <Loader2 className="text-primary size-3.5 animate-spin" />
-              {mine.step} {progress(job.job, mine)}
+              <span>
+                <Step live={mine} /> {progress(job.job, mine)}
+              </span>
             </span>
           ) : (
             <>
               {job.unavailable_reason ? (
-                <span className="text-warning-text">{job.unavailable_reason}</span>
+                <span lang="en" className="text-warning-text">
+                  {job.unavailable_reason}
+                </span>
               ) : (
-                <span>{job.always_scheduled ? "Always runs daily" : scheduled ? "Runs daily" : "Not scheduled"}</span>
+                <span>
+                  {job.always_scheduled
+                    ? t("maintenance.schedule.always")
+                    : scheduled
+                      ? t("maintenance.schedule.daily")
+                      : t("maintenance.schedule.off")}
+                </span>
               )}
               {r && (
                 <>
                   <span aria-hidden>·</span>
-                  <Status tone={outcomes[r.outcome][1]}>{outcomes[r.outcome][0]}</Status>
+                  <Status tone={outcomeTones[r.outcome]}>{t(outcomeLabels[r.outcome])}</Status>
                   <span title={stamp(r.finished_ms)}>{ago(r.finished_ms)}</span>
                 </>
               )}
@@ -295,7 +396,7 @@ function BackupStep({
       </div>
       <Button type="button" variant="outline" size="sm" asChild>
         <Link to="/settings/backups">
-          Backups <ArrowRight />
+          {t("maintenance.backups_link")} <ArrowRight />
         </Link>
       </Button>
     </div>
@@ -314,6 +415,7 @@ function UnreadScope({
   invalid: (path: string) => string | undefined;
   onChange: (value: Doc["maintenance"]) => void;
 }) {
+  const { t } = useTranslation();
   return (
     <div className="space-y-4 border-t px-4 py-3">
       <Field
@@ -321,11 +423,11 @@ function UnreadScope({
         layout="row"
         label={
           <>
-            Unread for (days)
+            {t("maintenance.unread.days")}
             <Locked locked={locked("maintenance.unread_days")} />
           </>
         }
-        hint="A download goes once none of its files was played for this long. At least 7."
+        hint={t("maintenance.unread.days_hint")}
         error={invalid("maintenance.unread_days")}
       >
         <Input
@@ -342,22 +444,23 @@ function UnreadScope({
       <Field
         label={
           <>
-            Target category folders
+            {t("maintenance.unread.categories")}
             <Locked locked={locked("maintenance.unread_categories")} />
           </>
         }
-        hint="Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed."
+        hint={t("maintenance.unread.categories_hint")}
         error={invalid("maintenance.unread_categories")}
       >
         <TextList
           value={value.unread_categories}
           locked={locked("maintenance.unread_categories")}
           onChange={(unread_categories) => onChange({ ...value, unread_categories })}
-          item={(n) => `Category folder ${num(n)}`}
-          remove={(n) => `Remove category folder ${num(n)}`}
-          add="Add folder"
+          item={(n) => t("maintenance.unread.category", { n })}
+          remove={(n) => t("maintenance.unread.remove_category", { n })}
+          add={t("maintenance.unread.add_category")}
+          // A folder name as it appears under /content, the same in every language. i18next-instrument-ignore-next-line
           placeholder="manual"
-          empty="All eligible category folders"
+          empty={t("maintenance.unread.all_categories")}
         />
       </Field>
     </div>
@@ -378,7 +481,7 @@ export function JobCard({
   running,
   scheduled,
   locked,
-  blocked,
+  unsaved,
   onScheduled,
   children,
 }: {
@@ -388,16 +491,16 @@ export function JobCard({
   running: Schemas["LiveMaintenance"] | null;
   scheduled: boolean;
   locked: boolean;
-  /** Why its commands wait though it could run, such as unsaved settings they depend on. */
-  blocked?: string;
+  /** Its commands wait though it could run: they run with saved settings, and the draft changes them. */
+  unsaved?: boolean;
   onScheduled: (on: boolean) => void;
   /** The job's own settings. */
   children?: ReactNode;
 }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const [reviewing, setReviewing] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const copy = jobCopy[job.job];
   const mine = running?.job === job.job ? running : null;
   const start = useMutation({
     mutationFn: (dry_run: boolean) =>
@@ -411,7 +514,7 @@ export function JobCard({
   const r = job.report;
   const busy = !!running || start.isPending;
   const id = `job-${job.job}`;
-  const waits = job.unavailable_reason ?? blocked;
+  const waits = job.unavailable_reason ?? (unsaved ? t("maintenance.job.save_first") : undefined);
 
   return (
     <div className="bg-card rounded-lg border">
@@ -419,16 +522,16 @@ export function JobCard({
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-medium">
             {step != null && <StepNumber step={step} />}
-            {copy.title}
-            <InfoTip label={`About ${copy.title}`}>{copy.tip}</InfoTip>
+            {t(jobTitles[job.job])}
+            <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
-          <p className="text-muted-foreground mt-0.5 text-xs">{copy.blurb}</p>
+          <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
         </div>
         {job.always_scheduled ? (
-          <span className="text-muted-foreground shrink-0 text-xs">Always runs daily</span>
+          <span className="text-muted-foreground shrink-0 text-xs">{t("maintenance.schedule.always")}</span>
         ) : (
           <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
-            Run daily
+            {t("maintenance.schedule.toggle")}
             <Switch id={id} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
           </label>
         )}
@@ -441,8 +544,14 @@ export function JobCard({
             <div className="flex items-center justify-between gap-2 text-xs">
               <span className="flex items-center gap-2">
                 <Loader2 className="text-primary size-3.5 animate-spin" />
-                {mine.dry_run ? "Dry run: " : ""}
-                {mine.step}
+                {/* One flex item, like the text it replaces. */}
+                <span>
+                  {mine.dry_run ? (
+                    <Trans i18nKey="maintenance.job.dry_run_step" values={{ step: mine.step }} components={{ step: <span lang="en" /> }} />
+                  ) : (
+                    <Step live={mine} />
+                  )}
+                </span>
               </span>
               <span className="text-muted-foreground tabular-nums">
                 {progress(job.job, mine)}
@@ -458,58 +567,66 @@ export function JobCard({
         ) : r ? (
           <div className="space-y-1 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
-              <Status tone={outcomes[r.outcome][1]}>{outcomes[r.outcome][0]}</Status>
-              {r.dry_run && <Badge variant="outline">Dry run</Badge>}
+              <Status tone={outcomeTones[r.outcome]}>{t(outcomeLabels[r.outcome])}</Status>
+              {r.dry_run && <Badge variant="outline">{t("maintenance.job.dry_run_badge")}</Badge>}
               <span className="text-muted-foreground" title={stamp(r.finished_ms)}>
                 {ago(r.finished_ms)}
               </span>
             </div>
-            <p className={r.outcome === "stopped" ? "text-destructive" : "text-muted-foreground"}>{summary(r)}</p>
-            {r.outcome === "stopped" && r.reason && <p className="text-muted-foreground font-mono break-words">{r.reason}</p>}
+            <p className={r.outcome === "stopped" ? "text-destructive" : "text-muted-foreground"}>{summary(t, r)}</p>
+            {r.outcome === "stopped" && r.reason && (
+              <p lang="en" className="text-muted-foreground font-mono break-words">
+                {r.reason}
+              </p>
+            )}
             {r.warnings.map((w) => (
               <p key={w} className="text-warning-text flex items-start gap-1.5">
                 <TriangleAlert className="mt-px size-3.5 shrink-0" />
-                {w}
+                <span lang="en">{w}</span>
               </p>
             ))}
           </div>
+        ) : job.unavailable_reason ? (
+          <p lang="en" className="text-muted-foreground text-xs">
+            {job.unavailable_reason}
+          </p>
         ) : (
-          <p className="text-muted-foreground text-xs">{job.unavailable_reason ?? "Not run since the last restart."}</p>
+          <p className="text-muted-foreground text-xs">{t("maintenance.job.not_run")}</p>
         )}
         {start.isError && <Failure error={start.error} />}
 
         <div className="flex flex-wrap items-center gap-2">
           {mine ? (
             <Button type="button" variant="outline" size="sm" disabled={cancel.isPending} onClick={() => cancel.mutate()}>
-              Cancel
+              {t("common.cancel")}
             </Button>
           ) : (
             <>
               {job.has_dry_run && (
                 <span title={busy ? undefined : waits}>
                   <Button type="button" variant="outline" size="sm" disabled={busy || !!waits} onClick={() => start.mutate(true)}>
-                    Dry run
+                    {t("maintenance.job.dry_run")}
                   </Button>
                 </span>
               )}
               {busy || waits ? (
                 // A disabled button gets no hover, so the reason sits on its wrapper.
-                <span title={waits ?? "Another job is running"}>
+                <span title={waits ?? t("maintenance.job.another_running")}>
                   <Button type="button" variant="outline" size="sm" disabled>
-                    Run now
+                    {t("maintenance.job.run_now")}
                   </Button>
                 </span>
               ) : job.job === "remove-unlinked" ? (
                 <Button type="button" variant="outline" size="sm" onClick={() => setDeleting(true)}>
-                  Run now
+                  {t("maintenance.job.run_now")}
                 </Button>
               ) : (
                 <ConfirmButton
                   variant="outline"
-                  label="Run now"
-                  title={`${copy.title} now?`}
-                  message={copy.confirm}
-                  confirm="Run now"
+                  label={t("maintenance.job.run_now")}
+                  title={t(jobRunNow[job.job])}
+                  message={t(jobConfirms[job.job])}
+                  confirm={t("maintenance.job.run_now")}
                   onConfirm={() => start.mutate(false)}
                 />
               )}
@@ -517,25 +634,31 @@ export function JobCard({
           )}
           {r && r.unlinked > 0 && !mine && (
             <Button type="button" variant={reviewable(r) ? "default" : "ghost"} size="sm" onClick={() => setReviewing(true)}>
-              {reviewable(r) ? "Review" : job.job === "remove-unread-downloads" ? "Downloads" : "Files"}
+              {reviewable(r)
+                ? t("maintenance.job.review")
+                : job.job === "remove-unread-downloads"
+                  ? t("maintenance.job.downloads")
+                  : t("maintenance.job.files")}
             </Button>
           )}
           <Button type="button" variant="ghost" size="sm" className="ml-auto" asChild>
             <Link to={`/system?task=${job.job}`}>
-              <ScrollText /> Logs
+              <ScrollText /> {t("maintenance.job.logs")}
             </Link>
           </Button>
         </div>
       </div>
-      {blocked && !mine && !job.unavailable_reason && <p className="text-muted-foreground -mt-1 px-4 pb-3 text-xs">{blocked} to run it.</p>}
-      {reviewing && <ReportDialog job={job.job} busy={busy} blocked={blocked} onClose={() => setReviewing(false)} />}
+      {unsaved && !mine && !job.unavailable_reason && (
+        <p className="text-muted-foreground -mt-1 px-4 pb-3 text-xs">{t("maintenance.job.save_first_to_run")}</p>
+      )}
+      {reviewing && <ReportDialog job={job.job} busy={busy} unsaved={!!unsaved} onClose={() => setReviewing(false)} />}
       <TextConfirmDialog
         open={deleting}
         onOpenChange={setDeleting}
-        title="Delete unlinked files now?"
-        message={copy.confirm}
-        expected="delete"
-        confirm="Delete unlinked files"
+        title={t("maintenance.delete_unlinked.title")}
+        message={t(jobConfirms[job.job])}
+        expected={t("maintenance.delete_unlinked.word")}
+        confirm={t("maintenance.delete_unlinked.confirm")}
         onConfirm={() => start.mutate(false)}
       />
     </div>
@@ -546,24 +669,31 @@ export function JobCard({
 const dueNow = (r: Report) => r.unlinked - r.deferred;
 
 /** The review button: which files go on the click, which are scheduled. */
-function reviewAction(r: Report): string {
+function reviewAction(t: TFunction, r: Report): string {
   const now = dueNow(r);
-  if (!now) return `Schedule removal of ${plural(r.deferred, "file")}`;
-  if (!r.deferred) return `Remove ${plural(now, "file")} now`;
-  return `Remove ${plural(now, "file")} now, schedule ${num(r.deferred)}`;
+  if (!now) return t("maintenance.review.schedule", { count: r.deferred });
+  if (!r.deferred) return t("maintenance.review.remove_now", { count: now });
+  return t("maintenance.review.remove_now_schedule", { count: now, later: r.deferred });
 }
 
 /** What confirming a review does to each group of files. */
-function reviewNote(r: Report): string {
+function reviewNote(t: TFunction, r: Report): string {
   const now = dueNow(r);
-  const parts = [];
-  if (now) parts.push(`${plural(now, "file")} a run found unlinked at least 20 hours ago ${now === 1 ? "is" : "are"} deleted when you confirm, if still unlinked.`);
-  if (r.deferred)
-    parts.push(`${plural(r.deferred, "file")} ${r.deferred === 1 ? "goes" : "go"} once 20 hours have passed since a run first found ${r.deferred === 1 ? "it" : "them"} unlinked.`);
-  return parts.join(" ");
+  const sentences = [];
+  if (now) sentences.push(t("maintenance.review.note_now", { count: now }));
+  if (r.deferred) sentences.push(t("maintenance.review.note_later", { count: r.deferred }));
+  return sentences.join(" ");
 }
 
-function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean; blocked?: string; onClose: () => void }) {
+/** How many items a report lists. Only jobs that find files, downloads or links have a report to review. */
+function reportTotal(t: TFunction, job: Job, count: number): string {
+  if (job === "remove-dead-links") return t("maintenance.report.total_links", { count });
+  if (job === "remove-unread-downloads") return t("maintenance.report.total_downloads", { count });
+  return t("maintenance.report.total_files", { count });
+}
+
+function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean; unsaved: boolean; onClose: () => void }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const [offset, setOffset] = useState(0);
   const page = useQuery({
@@ -589,19 +719,18 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
   const r = p?.report;
   const links = job === "remove-dead-links";
   const unlinked = job === "remove-unlinked";
-  const noun = jobCopy[job].noun;
 
   return (
     <Dialog open onOpenChange={(open) => !open && onClose()}>
       <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
-          <DialogTitle>{jobCopy[job].title}</DialogTitle>
-          <DialogDescription>{r ? summary(r) : "Loading the report…"}</DialogDescription>
+          <DialogTitle>{t(jobTitles[job])}</DialogTitle>
+          <DialogDescription>{r ? summary(t, r) : t("maintenance.report.loading")}</DialogDescription>
         </DialogHeader>
         {page.isError ? (
           <Alert variant="destructive">
             <CircleAlert />
-            <AlertDescription>{page.error.message}</AlertDescription>
+            <AlertDescription lang="en">{page.error.message}</AlertDescription>
           </Alert>
         ) : p && r ? (
           <div className="min-w-0 space-y-3">
@@ -612,25 +741,28 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
                     <span className="min-w-0 flex-1 truncate font-mono" title={f.path}>
                       {f.path}
                     </span>
-                    {f.removed && <Badge variant="outline">Removed</Badge>}
+                    {f.removed && <Badge variant="outline">{t("maintenance.report.removed")}</Badge>}
                     {unlinked && !f.removed && (
                       <span
                         className="text-muted-foreground shrink-0"
                         title={f.removable_ms && f.removable_ms > Date.now() ? stamp(f.removable_ms) : undefined}
                       >
                         {!f.removable_ms
-                          ? "Not seen by a run yet"
+                          ? t("maintenance.report.not_seen")
                           : f.removable_ms > Date.now()
-                            ? `Removable ${ago(f.removable_ms)}`
-                            : "Removable"}
+                            ? t("maintenance.report.removable_in", { time: ago(f.removable_ms) })
+                            : t("maintenance.report.removable")}
                       </span>
                     )}
                     {links ? (
-                      <span className="text-muted-foreground max-w-40 shrink-0 truncate" title="Arrs that list it">
-                        {f.arrs.join(", ") || "No Arr"}
+                      <span className="text-muted-foreground max-w-40 shrink-0 truncate" title={t("maintenance.report.arrs")}>
+                        {f.arrs.join(", ") || t("maintenance.report.no_arr")}
                       </span>
                     ) : (
-                      <span className="text-muted-foreground shrink-0 tabular-nums" title={`Added ${stamp(f.created_ms)}`}>
+                      <span
+                        className="text-muted-foreground shrink-0 tabular-nums"
+                        title={t("maintenance.report.added", { time: stamp(f.created_ms) })}
+                      >
                         {bytes(f.size_bytes)}
                       </span>
                     )}
@@ -640,38 +772,44 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
             </Panel>
             <div className="flex items-center justify-between gap-2">
               <span className="text-muted-foreground text-xs tabular-nums">
-                {plural(p.total, noun)}
+                {reportTotal(t, job, p.total)}
                 {!links && ` · ${bytes(r.unlinked_bytes)}`}
               </span>
               <Pager offset={offset} more={offset + PAGE < p.total} onChange={setOffset} />
             </div>
             {unlinked && reviewable(r) && (
-              <p className="text-muted-foreground text-xs">{reviewNote(r)}</p>
+              <p className="text-muted-foreground text-xs">{reviewNote(t, r)}</p>
             )}
             {job === "remove-unread-downloads" && reviewable(r) && (
-              <p className="text-muted-foreground text-xs">
-                Only listed downloads that are still unread and outside Arr folders when you confirm are deleted, with their history.
+              <p className="text-muted-foreground text-xs">{t("maintenance.report.unread_note")}</p>
+            )}
+            {unsaved && reviewable(r) && <p className="text-muted-foreground text-xs">{t("maintenance.report.save_first")}</p>}
+            {confirm.isError && (
+              <p lang="en" className="text-destructive text-xs">
+                {confirm.error.message}
               </p>
             )}
-            {blocked && r && reviewable(r) && <p className="text-muted-foreground text-xs">{blocked}.</p>}
-            {confirm.isError && <p className="text-destructive text-xs">{confirm.error.message}</p>}
           </div>
         ) : (
           <p className="text-muted-foreground flex items-center gap-2">
-            <Loader2 className="size-4 animate-spin" /> Loading…
+            <Loader2 className="size-4 animate-spin" /> {t("common.loading")}
           </p>
         )}
         <DialogFooter>
           <Button variant="ghost" className="sm:mr-auto" disabled={dismiss.isPending} onClick={() => dismiss.mutate()}>
-            Dismiss report
+            {t("maintenance.report.dismiss")}
           </Button>
           <Button variant="outline" onClick={onClose}>
-            Close
+            {t("common.close")}
           </Button>
           {r && reviewable(r) && (
-            <Button variant="destructive" disabled={busy || !!blocked || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
+            <Button variant="destructive" disabled={busy || unsaved || confirm.isPending} onClick={() => confirm.mutate(r.at_ms)}>
               {confirm.isPending && <Loader2 className="animate-spin" />}
-              {unlinked ? reviewAction(r) : `Remove ${plural(r.unlinked, noun)}`}
+              {unlinked
+                ? reviewAction(t, r)
+                : links
+                  ? t("maintenance.report.remove_links", { count: r.unlinked })
+                  : t("maintenance.report.remove_downloads", { count: r.unlinked })}
             </Button>
           )}
         </DialogFooter>
@@ -680,24 +818,29 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
   );
 }
 
-/** What a finished run removed, found or wrote, for the run history. */
-function amount(run: Schemas["MaintenanceRun"]): string {
-  const waiting = run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred ? `${num(run.deferred)} waiting` : "";
+/** What a finished run removed, found or wrote, for the run history. Details join with " · ". */
+function amount(t: TFunction, run: Schemas["MaintenanceRun"]): string {
+  const waiting =
+    run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred
+      ? t("maintenance.runs.waiting", { count: run.deferred })
+      : "";
   if (!run.files) return waiting;
-  if (run.job === "backup-database") return `Wrote ${bytes(run.bytes)}`;
-  if (run.job === "compact-database") return `${plural(run.files, "database")} · ${bytes(run.bytes)} reclaimed`;
-  if (run.job === "remove-dead-links") return plural(run.files, "link");
-  if (run.job === "remove-unread-downloads") return `${plural(run.files, "download")} · ${bytes(run.bytes)}`;
-  const files = `${plural(run.files, "file")} · ${bytes(run.bytes)}`;
+  const size = bytes(run.bytes);
+  if (run.job === "backup-database") return t("maintenance.runs.wrote", { size });
+  if (run.job === "compact-database") return t("maintenance.runs.databases", { count: run.files, size });
+  if (run.job === "remove-dead-links") return t("maintenance.runs.links", { count: run.files });
+  if (run.job === "remove-unread-downloads") return t("maintenance.runs.downloads", { count: run.files, size });
+  const files = t("maintenance.runs.files", { count: run.files, size });
   return waiting ? `${files} · ${waiting}` : files;
 }
 
 function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
+  const { t } = useTranslation();
   return (
     <div className="space-y-3">
-      <h3 className="font-medium">Recent runs</h3>
+      <h3 className="font-medium">{t("maintenance.runs.title")}</h3>
       {runs.length === 0 ? (
-        <p className="text-muted-foreground text-xs">No runs yet.</p>
+        <p className="text-muted-foreground text-xs">{t("maintenance.runs.empty")}</p>
       ) : (
         <Panel>
           <ul className="divide-y text-xs">
@@ -707,20 +850,24 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
                   {ago(run.started_ms)}
                 </span>
                 <span className="order-first col-span-2 min-w-0 truncate sm:order-none sm:col-span-1">
-                  {jobCopy[run.job].title}
+                  {t(jobTitles[run.job])}
                   <span className="text-muted-foreground">
                     {" "}
-                    · {triggers[run.trigger]}
-                    {run.dry_run && " · dry run"}
+                    · {t(triggers[run.trigger])}
+                    {run.dry_run && <> · {t("maintenance.runs.dry_run")}</>}
                   </span>
                 </span>
                 <span className="text-muted-foreground tabular-nums">
-                  {amount(run)}
+                  {amount(t, run)}
                 </span>
                 <span>
-                  <Status tone={outcomes[run.outcome][1]}>{outcomes[run.outcome][0]}</Status>
+                  <Status tone={outcomeTones[run.outcome]}>{t(outcomeLabels[run.outcome])}</Status>
                 </span>
-                {run.reason && <p className="text-muted-foreground col-span-full font-mono break-words">{run.reason}</p>}
+                {run.reason && (
+                  <p lang="en" className="text-muted-foreground col-span-full font-mono break-words">
+                    {run.reason}
+                  </p>
+                )}
               </li>
             ))}
           </ul>
@@ -732,16 +879,20 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
 
 /** The running maintenance job in the sidebar, from the live view. */
 export function MaintenanceNow({ live }: { live: Schemas["LiveMaintenance"] }) {
+  const { t } = useTranslation();
   const amount = live.total ? pct(Math.round((live.done / live.total) * 100)) : progress(live.job, live);
+  const title = t(jobTitles[live.job]);
   return (
     <Link
       to={live.job === "backup-database" ? "/settings/backups" : "/settings/maintenance"}
       className="hover:bg-sidebar-accent/60 flex items-center gap-2 rounded-md px-2 py-1.5 text-xs"
     >
       <Loader2 className="text-primary size-3.5 shrink-0 animate-spin" />
-      <span className="min-w-0 flex-1" title={`${jobCopy[live.job].title} · ${live.step}`}>
-        {jobCopy[live.job].title}
-        <span className="text-muted-foreground block">{live.step}</span>
+      <span className="min-w-0 flex-1" title={`${title} · ${live.step}`}>
+        {title}
+        <span lang="en" className="text-muted-foreground block">
+          {live.step}
+        </span>
       </span>
       {amount && <span className="text-muted-foreground shrink-0 tabular-nums">{amount}</span>}
     </Link>
