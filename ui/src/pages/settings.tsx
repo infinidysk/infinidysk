@@ -299,14 +299,14 @@ function SecretField({
   hint?: string;
   /** `about` labels the tip button: "About STRM key". */
   tip?: { about: string; text: string };
-  error?: string;
+  error?: ReactNode;
   action?: ReactNode;
   onChange: (value: string) => void;
 }) {
   const { t } = useTranslation();
   const [shown, setShown] = useState(false);
   const [revealed, setRevealed] = useState<string>();
-  const [failed, setFailed] = useState<string>();
+  const [failed, setFailed] = useState<ReactNode>();
   const stored = value === MASK;
   const plain = stored ? revealed : value;
   // A plain password is a short control; keys with buttons need the full width.
@@ -315,7 +315,15 @@ function SecretField({
     if (!reveal) throw new Error(t("settings.secret.cannot_reveal"));
     return (await body(api.GET("/api/v1/settings/keys/{name}", { params: { path: { name: reveal.path } } }))).value;
   };
-  const reason = (e: unknown) => (e instanceof Error ? e.message : t("settings.secret.reveal_failed"));
+  // The server's reason, or the browser's when the request failed, is English; this page's own messages are not.
+  const reason = (e: unknown): ReactNode =>
+    e instanceof HttpError || e instanceof TypeError ? (
+      <span lang="en">{e.message}</span>
+    ) : e instanceof Error ? (
+      e.message
+    ) : (
+      t("settings.secret.reveal_failed")
+    );
   const show = () => {
     setFailed(undefined);
     void loadKey().then(setRevealed, (e: unknown) => setFailed(reason(e)));
@@ -765,6 +773,11 @@ export function Settings() {
     [path, ...also].every((p) => same(at(draft, p), at(submitted.current, p)))
       ? save.error.message
       : undefined;
+  /** `invalid()` for a field on this page: the server writes the message, so it is marked as English. */
+  const fieldError = (path: string, ...also: string[]) => {
+    const message = invalid(path, ...also);
+    return message && <span lang="en">{message}</span>;
+  };
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
   const addressHint = saved.network.public_url ? t("settings.address.public_url") : t("settings.address.browser");
   /** Changes that convert library files go through a preview of the saved settings. */
@@ -832,7 +845,7 @@ export function Settings() {
                     reveal={{ path: "sab.unread_api_key", label: t("settings.sab.unread_key_reveal") }}
                     hint={t("settings.sab.unread_key_hint")}
                     tip={{ about: t("settings.sab.unread_key_about"), text: t("settings.sab.unread_key_tip") }}
-                    error={invalid("sab.unread_api_key", "sab.api_key")}
+                    error={fieldError("sab.unread_api_key", "sab.api_key")}
                     action={
                       draft.sab.unread_api_key === MASK && (
                         <Button type="button" variant="outline" onClick={() => patch("sab", { unread_api_key: "" })}>
@@ -861,7 +874,7 @@ export function Settings() {
                     layout="row"
                     label={label(t("settings.sab.default_category"), "sab.manual_category")}
                     hint={t("settings.sab.default_category_hint")}
-                    error={invalid("sab.manual_category")}
+                    error={fieldError("sab.manual_category")}
                   >
                     <Select
                       disabled={locked("sab.manual_category")}
@@ -942,7 +955,7 @@ export function Settings() {
                       text: t("settings.library.dirs.tip"),
                     })}
                     hint={t("settings.library.dirs.hint")}
-                    error={invalid("imports.library_dirs")}
+                    error={fieldError("imports.library_dirs")}
                   >
                     <LibraryDirs
                       value={draft.imports.library_dirs}
@@ -957,7 +970,7 @@ export function Settings() {
                       id="strm-dir"
                       label={label(t("settings.library.strm.dir"), "imports.strm_dir")}
                       hint={t("settings.library.strm.dir_hint")}
-                      error={invalid("imports.strm_dir")}
+                      error={fieldError("imports.strm_dir")}
                     >
                       <Input
                         id="strm-dir"
@@ -1028,7 +1041,7 @@ export function Settings() {
                       </span>
                     }
                     hint={t("settings.imports.concurrency_hint")}
-                    error={invalid("queue.concurrency")}
+                    error={fieldError("queue.concurrency")}
                   >
                     <Slider
                       id="queue-concurrency"
@@ -1053,7 +1066,7 @@ export function Settings() {
                       </span>
                     }
                     hint={t("settings.imports.sample_hint")}
-                    error={invalid("health.import_check_percent")}
+                    error={fieldError("health.import_check_percent")}
                   >
                     <Slider
                       id="health-import-percent"
@@ -1090,7 +1103,7 @@ export function Settings() {
                       text: t("settings.imports.retention_tip"),
                     })}
                     hint={t("settings.imports.retention_hint")}
-                    error={invalid("queue.nzb_retention_days")}
+                    error={fieldError("queue.nzb_retention_days")}
                   >
                     <Input
                       id="queue-retention"
@@ -1144,7 +1157,7 @@ export function Settings() {
                       </span>
                     }
                     hint={t("settings.health.sample_hint")}
-                    error={invalid("health.check_percent")}
+                    error={fieldError("health.check_percent")}
                   >
                     <Slider
                       id="health-percent"
@@ -1290,7 +1303,7 @@ export function Settings() {
                     value={address.href}
                     hint={addressHint}
                   />
-                  <Field id="dav-user" layout="row" label={label(t("settings.webdav.user"), "webdav.user")} error={invalid("webdav.user")}>
+                  <Field id="dav-user" layout="row" label={label(t("settings.webdav.user"), "webdav.user")} error={fieldError("webdav.user")}>
                     <Input
                       id="dav-user"
                       required
@@ -1333,7 +1346,7 @@ export function Settings() {
                   />
                   {/* Saving checks the URL even when off, so a rejected one stays editable. */}
                   {(draft.rclone_rc.enabled || rejected("rclone_rc.url")) && (
-                    <Field id="rclone-rc-url" label={label(t("settings.webdav.rc_url"), "rclone_rc.url")} error={invalid("rclone_rc.url")}>
+                    <Field id="rclone-rc-url" label={label(t("settings.webdav.rc_url"), "rclone_rc.url")} error={fieldError("rclone_rc.url")}>
                       <Input
                         id="rclone-rc-url"
                         type="url"
@@ -1349,7 +1362,7 @@ export function Settings() {
                   )}
                   {draft.rclone_rc.enabled && (
                     <>
-                      <Field id="rclone-rc-fs" layout="row" label={label(t("settings.webdav.rc_fs"), "rclone_rc.fs")} error={invalid("rclone_rc.fs")}>
+                      <Field id="rclone-rc-fs" layout="row" label={label(t("settings.webdav.rc_fs"), "rclone_rc.fs")} error={fieldError("rclone_rc.fs")}>
                         <Input
                           id="rclone-rc-fs"
                           autoComplete="off"
@@ -1360,7 +1373,7 @@ export function Settings() {
                           onChange={(e) => patch("rclone_rc", { fs: e.target.value })}
                         />
                       </Field>
-                      <Field id="rclone-rc-user" layout="row" label={label(t("settings.webdav.rc_user"), "rclone_rc.user")} error={invalid("rclone_rc.user")}>
+                      <Field id="rclone-rc-user" layout="row" label={label(t("settings.webdav.rc_user"), "rclone_rc.user")} error={fieldError("rclone_rc.user")}>
                         <Input
                           id="rclone-rc-user"
                           autoComplete="off"
@@ -1376,7 +1389,7 @@ export function Settings() {
                         value={draft.rclone_rc.password}
                         locked={locked("rclone_rc.password")}
                         noAutofill
-                        error={invalid("rclone_rc.password")}
+                        error={fieldError("rclone_rc.password")}
                         action={
                           draft.rclone_rc.password === MASK && (
                             <Button type="button" variant="outline" onClick={() => patch("rclone_rc", { password: "" })}>
@@ -1425,7 +1438,7 @@ export function Settings() {
                     id="mount-dir"
                     label={label(t("settings.mount.dir"), "mount.dir")}
                     hint={t("settings.mount.dir_hint")}
-                    error={invalid("mount.dir")}
+                    error={fieldError("mount.dir")}
                   >
                     <PreviewedInput
                       id="mount-dir"
@@ -1501,7 +1514,7 @@ export function Settings() {
                     id="oidc-display-name"
                     label={label(t("settings.access.sso.display_name"), "auth.oidc.display_name")}
                     hint={t("settings.access.sso.display_name_hint")}
-                    error={invalid("auth.oidc.display_name")}
+                    error={fieldError("auth.oidc.display_name")}
                   >
                     <Input
                       id="oidc-display-name"
@@ -1520,7 +1533,7 @@ export function Settings() {
                       text: t("settings.access.sso.issuer_tip"),
                     })}
                     hint={t("settings.access.sso.issuer_hint")}
-                    error={invalid("auth.oidc.issuer")}
+                    error={fieldError("auth.oidc.issuer")}
                   >
                     <Input
                       id="oidc-issuer"
@@ -1531,7 +1544,7 @@ export function Settings() {
                       onChange={(e) => oidc({ issuer: e.target.value })}
                     />
                   </Field>
-                  <Field id="oidc-client-id" label={label(t("settings.access.sso.client_id"), "auth.oidc.client_id")} error={invalid("auth.oidc.client_id")}>
+                  <Field id="oidc-client-id" label={label(t("settings.access.sso.client_id"), "auth.oidc.client_id")} error={fieldError("auth.oidc.client_id")}>
                     <Input
                       id="oidc-client-id"
                       autoComplete="off"
@@ -1547,7 +1560,7 @@ export function Settings() {
                     value={draft.auth.oidc.client_secret}
                     locked={locked("auth.oidc.client_secret")}
                     noAutofill
-                    error={invalid("auth.oidc.client_secret")}
+                    error={fieldError("auth.oidc.client_secret")}
                     onChange={(client_secret) => oidc({ client_secret })}
                   />
                   <Field
@@ -1556,7 +1569,7 @@ export function Settings() {
                     hint={
                       <Trans i18nKey="settings.access.sso.redirect_uri_hint" values={{ callback }} components={{ code: <code /> }} />
                     }
-                    error={invalid("auth.oidc.redirect_uri")}
+                    error={fieldError("auth.oidc.redirect_uri")}
                   >
                     <Input
                       id="oidc-redirect-uri"
@@ -1568,7 +1581,7 @@ export function Settings() {
                       onChange={(e) => oidc({ redirect_uri: e.target.value })}
                     />
                   </Field>
-                  <Field id="oidc-scopes" label={label(t("settings.access.sso.scopes"), "auth.oidc.scopes")} error={invalid("auth.oidc.scopes")}>
+                  <Field id="oidc-scopes" label={label(t("settings.access.sso.scopes"), "auth.oidc.scopes")} error={fieldError("auth.oidc.scopes")}>
                     <Input
                       id="oidc-scopes"
                       className="font-mono"
@@ -1583,7 +1596,7 @@ export function Settings() {
                     id="oidc-username-claim"
                     label={label(t("settings.access.sso.username_claim"), "auth.oidc.username_claim")}
                     hint={t("settings.access.sso.username_claim_hint")}
-                    error={invalid("auth.oidc.username_claim")}
+                    error={fieldError("auth.oidc.username_claim")}
                   >
                     <Input
                       id="oidc-username-claim"
@@ -1650,7 +1663,7 @@ export function Settings() {
                       text: t("settings.network.public_url_tip"),
                     })}
                     hint={t("settings.network.public_url_hint")}
-                    error={invalid("network.public_url")}
+                    error={fieldError("network.public_url")}
                   >
                     {saved.imports.strategy === "strm" ? (
                       <PreviewedInput
@@ -1681,7 +1694,7 @@ export function Settings() {
                       text: t("settings.network.proxies_tip"),
                     })}
                     hint={<Trans i18nKey="settings.network.proxies_hint" components={{ code: <code /> }} />}
-                    error={invalid("network.trusted_proxies")}
+                    error={fieldError("network.trusted_proxies")}
                   >
                     <TextList
                       value={draft.network.trusted_proxies}
