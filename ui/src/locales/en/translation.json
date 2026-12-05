@@ -792,6 +792,11 @@
       "in_queue_one": "{{count, number}} in queue",
       "in_queue_other": "{{count, number}} in queue"
     },
+    "language": {
+      "browser": "Same as the browser",
+      "label": "Language",
+      "not_saved": "This browser did not save the language. Allow this site to store data, or free up browser storage, and try again."
+    },
     "main_nav": "Main",
     "menu": {
       "close": "Close menu",

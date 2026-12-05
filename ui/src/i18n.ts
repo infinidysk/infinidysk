@@ -1,10 +1,18 @@
 import i18next, { type BackendModule, type ParseKeys, type ResourceKey } from "i18next";
 import { initReactI18next } from "react-i18next";
-import { num } from "./format";
+import { num, setLocale } from "./format";
 import en from "./locales/en/translation.json";
 
-/** The languages the UI ships. English is in the bundle; every other tag needs `locales/<tag>/translation.json`. */
-export const languages = ["en"];
+/**
+ * The languages the UI ships, each with its name in its own language (the picker shows it as is, not as a message).
+ * English is in the bundle; every other tag needs `locales/<tag>/translation.json`.
+ */
+export const languages = [
+  { tag: "en", name: "English" },
+  { tag: "de", name: "Deutsch" },
+] as const;
+
+const tags: string[] = languages.map((l) => l.tag);
 
 /** The ID of a message in the English catalog. Lookup tables hold IDs, and the component calls `t()` when it renders. */
 export type MessageKey = ParseKeys;
@@ -22,19 +30,64 @@ const catalogs = import.meta.glob<ResourceKey>(["./locales/*/translation.json", 
 
 const base = (tag: string) => tag.split("-")[0];
 
+/** The browser languages, as tags `Intl` reads. Some browsers report `de_DE`. */
+const browserTags = () => navigator.languages.map((tag) => tag.replaceAll("_", "-"));
+
+/** The language stored in this browser, or `undefined` when the UI follows the browser. */
+export function storedLanguage(): string | undefined {
+  const stored = localStorage.getItem(KEY);
+  // `cimode` is i18next's own language that shows the message IDs; it is set in the console only.
+  return stored != null && (tags.includes(stored) || stored === "cimode") ? stored : undefined;
+}
+
+/**
+ * Stores the choice (`undefined` follows the browser again) and reloads, so the whole page uses the new language.
+ * False when the browser refuses to store it (storage full or blocked); the page then stays as it is.
+ */
+export function setLanguage(tag: string | undefined): boolean {
+  try {
+    if (tag === undefined) localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, tag);
+  } catch {
+    return false;
+  }
+  window.location.reload();
+  return true;
+}
+
 /** The stored choice, else the first browser language the UI ships, else English. */
 function language(): string {
-  const stored = localStorage.getItem(KEY);
-  // `cimode` is i18next's own language that shows the message IDs.
-  if (stored != null && (languages.includes(stored) || stored === "cimode")) return stored;
-  for (const tag of navigator.languages) {
-    // Some browsers report `de_DE`.
-    const wanted = tag.replaceAll("_", "-").toLowerCase();
+  const stored = storedLanguage();
+  if (stored) return stored;
+  for (const tag of browserTags()) {
+    const wanted = tag.toLowerCase();
     const match =
-      languages.find((known) => known.toLowerCase() === wanted) ?? languages.find((known) => base(known.toLowerCase()) === base(wanted));
+      tags.find((known) => known.toLowerCase() === wanted) ?? tags.find((known) => base(known.toLowerCase()) === base(wanted));
     if (match) return match;
   }
   return "en";
+}
+
+/**
+ * Numbers follow the language shown. English keeps counts in the browser's locale and sizes with a decimal point.
+ * Another language uses the browser language of the same tag, else the first of the same base language (`de-CH` for a
+ * Swiss browser), else its own tag, for both; so an English browser that picks Deutsch still gets German numbers.
+ */
+function numbersFor(lng: string) {
+  if (lng === "en" || lng === "cimode") {
+    setLocale(undefined, "en");
+    return;
+  }
+  const wanted = lng.toLowerCase();
+  const browser = browserTags();
+  const tag =
+    browser.find((t) => t.toLowerCase() === wanted) ?? browser.find((t) => base(t.toLowerCase()) === base(wanted)) ?? lng;
+  try {
+    setLocale(tag, tag);
+  } catch {
+    // A browser tag `Intl` rejects: the language tag itself always works.
+    setLocale(lng, lng);
+  }
 }
 
 /** Loads the catalog of a language that is not in the bundle, when that language is in use. */
@@ -45,9 +98,12 @@ const backend: BackendModule = {
   read: (tag: string) => catalogs[`./locales/${tag}/translation.json`]?.(),
 };
 
-// A catalog that fails to load leaves the page in English, so `lang` follows what is shown.
+// A catalog that fails to load leaves the page in English, so `lang` and numbers follow what is shown. This runs
+// before `ready` settles, so before the app renders.
 i18next.on("languageChanged", () => {
-  document.documentElement.lang = i18next.resolvedLanguage ?? "en";
+  const shown = i18next.resolvedLanguage ?? "en";
+  document.documentElement.lang = shown;
+  numbersFor(shown);
 });
 
 /**
@@ -60,7 +116,7 @@ export const ready = i18next
   .init({
     lng: language(),
     fallbackLng: "en",
-    supportedLngs: languages,
+    supportedLngs: tags,
     resources: { en: { translation: en } },
     partialBundledLanguages: true,
     // English needs no loading, so its text is ready as soon as this module is (the test pages rely on this).

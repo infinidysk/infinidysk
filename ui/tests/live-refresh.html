@@ -4,6 +4,8 @@
 <title>Live refresh regression</title>
 <pre id="result">Running</pre>
 <script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
   import { QueryClient, QueryObserver } from "@tanstack/react-query";
   import { liveRefresh } from "/src/live.ts";
 

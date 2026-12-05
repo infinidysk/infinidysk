@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
+import { toast } from "sonner";
 import {
   Activity,
   ChartColumn,
@@ -10,6 +11,7 @@ import {
   FolderTree,
   Gauge,
   HardDrive,
+  Languages,
   ListOrdered,
   type LucideIcon,
   LogOut,
@@ -41,7 +43,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
 import { buildChannel, num, rate } from "./format";
-import type { MessageKey } from "./i18n";
+import { languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
@@ -281,6 +283,23 @@ function Account() {
           <DropdownMenuRadioItem value="dark">
             <Moon /> {t("layout.theme.dark")}
           </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>{t("layout.language.label")}</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={storedLanguage() ?? "browser"}
+          onValueChange={(value) => {
+            if (!setLanguage(value === "browser" ? undefined : value)) toast.error(t("layout.language.not_saved"));
+          }}
+        >
+          <DropdownMenuRadioItem value="browser">
+            <Languages /> {t("layout.language.browser")}
+          </DropdownMenuRadioItem>
+          {languages.map(({ tag, name }) => (
+            <DropdownMenuRadioItem key={tag} value={tag} lang={tag} inset>
+              {name}
+            </DropdownMenuRadioItem>
+          ))}
         </DropdownMenuRadioGroup>
         {user && (
           <>
