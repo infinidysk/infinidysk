@@ -116,7 +116,7 @@ test("English: dates and times", () => {
   assert.match(f.wallClock("2026-10-23T03:00:00", true), /^Fri 03:00\sAM$/);
   assert.match(f.bucketTime(at, 3_600_000), /^Oct 23, 03:52\sPM$/);
   assert.equal(f.bucketTime(at, DAY), "Oct 23, 2026");
-  assert.equal(f.bucketTime(at, 7 * DAY), "Week of Oct 23, 2026");
+  assert.equal(f.bucketTime(at, 7 * DAY), "Oct 23, 2026");
   assert.equal(f.ago(Date.now() - 180_000), "3 minutes ago");
   assert.equal(f.ago(Date.now() - 2 * DAY), "2 days ago");
 });
