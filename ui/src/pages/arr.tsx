@@ -2,7 +2,7 @@ import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Info, Loader2, Pencil, PlugZap, Plus, RefreshCw, Trash2, TriangleAlert } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
-import { ago } from "../format";
+import { ago, num } from "../format";
 import { MASK, notAPassword, usePatchSettings, useSettings, uuid } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -164,7 +164,7 @@ function Summary({ status }: { status?: ArrStatus }) {
     <div className="flex min-w-0 items-start gap-2 text-xs">
       <Status tone={issue || here === 0 ? "warning" : "success"}>Connected</Status>
       <span className="text-muted-foreground min-w-0 text-pretty">
-        {here === 0 ? "add infinidysk as a SABnzbd download client in this Arr" : `sends to infinidysk through ${here} download client${here === 1 ? "" : "s"}`}
+        {here === 0 ? "add infinidysk as a SABnzbd download client in this Arr" : `sends to infinidysk through ${num(here)} download client${here === 1 ? "" : "s"}`}
         {issue && ` · ${issue}`}
       </span>
     </div>

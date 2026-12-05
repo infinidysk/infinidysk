@@ -4,7 +4,7 @@ import { type PointerEvent, type ReactNode, memo, useLayoutEffect, useRef, useSt
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, duration, stamp } from "../format";
+import { ago, bucketTime, bytes, clock, duration, fixed, millis, num, pct, rate, seconds, share, stamp } from "../format";
 import { copyText } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertAction, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -28,17 +28,8 @@ export const series = [
   { key: "health", bytes: "health_bytes", label: "Health checks", color: "var(--color-primary)" },
 ] as const;
 
-export const rate = (bps: number, compact = false) => `${bytes(bps, compact)}/s`;
 /** With a noun, "1 trip" or "3 trips". */
-export const count = (n: number, one?: string, many = `${one}s`) =>
-  one ? `${n.toLocaleString()} ${n === 1 ? one : many}` : n.toLocaleString();
-// Cached and local reads round down to 0 ms.
-export const ms = (v: number) => (v < 1 ? "<1 ms" : `${v} ms`);
-export const pct = (part: number, whole: number) => {
-  if (whole <= 0) return "–";
-  const p = (part / whole) * 100;
-  return p > 0 && p < 0.01 ? "<0.01%" : `${p.toFixed(p >= 10 || p === 0 ? 0 : 2)}%`;
-};
+export const count = (n: number, one?: string, many = `${one}s`) => (one ? `${num(n)} ${n === 1 ? one : many}` : num(n));
 export const name = (path: string) => path.split("/").pop() || path;
 /** The file name, or its folder's when the file name does not contain the folder's start (obfuscated). */
 export const displayName = (path: string) => {
@@ -49,11 +40,7 @@ export const displayName = (path: string) => {
   return folder && !file.toLowerCase().includes(folder.slice(0, 10).toLowerCase()) ? folder : file;
 };
 const bucketLabel = (ms: number) =>
-  ms > 86_400_000 ? "week" : ms === 86_400_000 ? "day" : ms >= 3_600_000 ? `${ms / 3_600_000} h` : ms === 60_000 ? "min" : `${ms / 60_000} min`;
-export const bucketTime = (ts: number, ms: number) => {
-  const time = new Date(ts).toLocaleString([], ms >= 86_400_000 ? { dateStyle: "medium" } : { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
-  return ms > 86_400_000 ? `Week of ${time}` : time;
-};
+  ms > 86_400_000 ? "week" : ms === 86_400_000 ? "day" : ms >= 3_600_000 ? `${fixed(ms / 3_600_000, 2, true)} h` : ms === 60_000 ? "min" : `${fixed(ms / 60_000, 2, true)} min`;
 
 /** Metrics for one window; Overview and Stats share the cache. */
 export function useHistory(span: Window) {
@@ -205,7 +192,7 @@ function Attention({ live }: { live?: Live }) {
     items.push({ to: "/queue", tone: "warning", text: `The ${q.name} queue ${q.total != null ? "is" : "may be"} too long to read in full` });
   }
   for (const p of down) {
-    items.push({ to: "/settings/providers", tone: "destructive", text: `${p.name} is paused for ${Math.ceil((p.open_for_ms ?? 0) / 1000)} s after errors` });
+    items.push({ to: "/settings/providers", tone: "destructive", text: `${p.name} is paused for ${fixed(Math.ceil((p.open_for_ms ?? 0) / 1000))} s after errors` });
   }
   if (paused) items.push({ to: "/queue", tone: "warning", text: "The queue is paused" });
   if (status?.mount.enabled && !status.mount.mounted) {
@@ -424,13 +411,13 @@ function Now({ live }: { live: Live }) {
         tiles={[
           [
             "Active reads",
-            live.reads.length,
+            num(live.reads.length),
             <>
               {count(open, "connection")}
               {warm > 0 && (
                 <span className="block whitespace-nowrap sm:inline">
                   <span className="hidden sm:inline"> · </span>
-                  {`${warm.toLocaleString()} warm `}
+                  {`${num(warm)} warm `}
                   <InfoTip label="About warm connections">
                     Open connections waiting for work; a play reuses them without a new handshake.
                   </InfoTip>
@@ -438,7 +425,7 @@ function Now({ live }: { live: Live }) {
               )}
             </>,
           ],
-          ["Requests / s", (live.requests_minute / 60).toFixed(1), `${count(live.requests_minute)} / min`],
+          ["Requests / s", fixed(live.requests_minute / 60, 1), `${count(live.requests_minute)} / min`],
           ["Read throughput", rate(live.read_bps), `${bytes(live.read_minute)} / min`],
           [
             "Article memory",
@@ -485,14 +472,14 @@ function Now({ live }: { live: Live }) {
                       <div className="bg-primary h-full" style={{ width: `${r.size > 0 ? (r.position / r.size) * 100 : 0}%` }} />
                     </div>
                     <span className="text-muted-foreground w-9 text-right text-xs tabular-nums">
-                      {r.size > 0 ? Math.floor((r.position / r.size) * 100) : 0}%
+                      {pct(r.size > 0 ? Math.floor((r.position / r.size) * 100) : 0)}
                     </span>
                   </div>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">{rate(r.bps)}</TableCell>
-                <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : ms(r.first_byte_ms)}</TableCell>
+                <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : millis(r.first_byte_ms)}</TableCell>
                 <TableCell className={cn("hidden text-right tabular-nums sm:table-cell", r.stalls > 0 && "text-warning-text")}>
-                  {r.stalls > 0 ? `${r.stalls} · ${(r.stall_ms / 1000).toFixed(1)} s` : "0"}
+                  {stallText(r.stalls, r.stall_ms)}
                 </TableCell>
               </TableRow>
             ))}
@@ -513,7 +500,7 @@ function Sources({ sources }: { sources: Schemas["LiveSource"][] }) {
         <span key={i} className="whitespace-nowrap" title={`${count(s.articles, "article")}, ${bytes(s.bytes)}`}>
           {s.name || "Unknown provider"}{" "}
           <span className="text-muted-foreground tabular-nums">
-            {s.articles < total && s.articles / total > 0.99 ? ">99%" : pct(s.articles, total)}
+            {s.articles < total && s.articles / total > 0.99 ? `>${pct(99)}` : share(s.articles, total)}
             {s.bps > 0 && ` · ${rate(s.bps)}`}
           </span>
         </span>
@@ -542,13 +529,13 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
           [
             "Reads",
             count(t.reads),
-            t.first_byte_ms_avg == null ? "none finished" : `stream first byte ${ms(t.first_byte_ms_avg)} avg`,
+            t.first_byte_ms_avg == null ? "none finished" : `stream first byte ${millis(t.first_byte_ms_avg)} avg`,
             trend(p.map((x) => x.reads), "var(--color-primary)", { bars: true }),
           ],
           [
             "Stalls",
             <span className={cn(t.stalls > 0 && "text-warning-text")}>{count(t.stalls)}</span>,
-            t.read_ms > 0 ? `${(t.stall_ms / 1000).toFixed(1)} s · ${pct(t.stall_ms, t.read_ms)} of read time` : count(t.seeks, "seek"),
+            t.read_ms > 0 ? `${seconds(t.stall_ms)} · ${share(t.stall_ms, t.read_ms)} of read time` : count(t.seeks, "seek"),
             trend(p.map((x) => x.stalls), "var(--color-warning)", { bars: true }),
           ],
           [
@@ -559,7 +546,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
                 not notice a miss.
               </InfoTip>
             </span>,
-            pct(play?.missing ?? 0, play?.requests ?? 0),
+            share(play?.missing ?? 0, play?.requests ?? 0),
             `${count(play?.missing ?? 0)} of ${count(play?.requests ?? 0)} playback requests`,
           ],
           [
@@ -587,7 +574,7 @@ const Windowed = memo(function Windowed({ history: h, span }: { history: History
           ],
           [
             "Cache",
-            pct(t.cache_hits, t.cache_hits + t.cache_misses),
+            share(t.cache_hits, t.cache_hits + t.cache_misses),
             "segments served from cache",
             trend(p.map((x) => ratio(x.cache_hits, x.cache_hits + x.cache_misses)), "var(--color-primary)", { max: 1 }),
           ],
@@ -846,8 +833,7 @@ function playbacks(reads: Read[]) {
 }
 
 const sum = (reads: Read[], key: "served" | "stalls" | "stall_ms" | "seeks") => reads.reduce((n, r) => n + r[key], 0);
-const stallText = (stalls: number, ms: number) => (stalls > 0 ? `${stalls} · ${(ms / 1000).toFixed(1)} s` : "0");
-const clock = (ms: number) => new Date(ms).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+const stallText = (stalls: number, ms: number) => (stalls > 0 ? `${num(stalls)} · ${seconds(ms)}` : "0");
 
 const READ_ROWS = 10;
 
@@ -914,7 +900,7 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
                             <ReleaseName name={displayName(latest.path)} />
                           </span>
                           <span className="text-muted-foreground block text-xs whitespace-normal wrap-anywhere">
-                            {latest.delivery === "fuse" ? "FUSE" : "WebDAV"} · {caller(latest.client).name} · {g.length} opens
+                            {latest.delivery === "fuse" ? "FUSE" : "WebDAV"} · {caller(latest.client).name} · {num(g.length)} opens
                             <span className="sm:hidden"> · {ago(latest.closed_at)}</span>
                             {stalls > 0 && <span className="text-warning-text sm:hidden"> · {count(stalls, "stall")}</span>}
                           </span>
@@ -927,12 +913,12 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
                     <TableCell className="text-right tabular-nums">{bytes(sum(g, "served"))}</TableCell>
                     <TableCell
                       className="hidden text-right tabular-nums sm:table-cell"
-                      title={waits.length > 1 ? `Median of ${waits.length} opens; ${waits[0]}–${waits[waits.length - 1]} ms` : undefined}
+                      title={waits.length > 1 ? `Median of ${num(waits.length)} opens; ${fixed(waits[0]!)}–${fixed(waits[waits.length - 1]!)} ms` : undefined}
                     >
-                      {waits.length === 0 ? "–" : ms(waits[Math.floor(waits.length / 2)]!)}
+                      {waits.length === 0 ? "–" : millis(waits[Math.floor(waits.length / 2)]!)}
                     </TableCell>
                     <TableCell className={cn("hidden text-right tabular-nums sm:table-cell", stalls > 0 && "text-warning-text")}>{stallText(stalls, sum(g, "stall_ms"))}</TableCell>
-                    <TableCell className="hidden text-right tabular-nums md:table-cell">{sum(g, "seeks")}</TableCell>
+                    <TableCell className="hidden text-right tabular-nums md:table-cell">{num(sum(g, "seeks"))}</TableCell>
                   </TableRow>,
                   ...(expanded ? g.map((r) => <ReadRow key={`${key}-${r.opened_at}-${r.closed_at}`} read={r} nested />) : []),
                 ];
@@ -944,7 +930,7 @@ const Reads = memo(function Reads({ reads }: { reads: Read[] }) {
       {all.length > READ_ROWS && (
         <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
           <span className="tabular-nums">
-            {Math.min(limit, all.length)} of {all.length}
+            {num(Math.min(limit, all.length))} of {num(all.length)}
           </span>
           {limit > READ_ROWS && (
             <Button variant="ghost" size="sm" onClick={() => setLimit(READ_ROWS)}>
@@ -996,9 +982,9 @@ function ReadRow({ read: r, nested }: { read: Read; nested?: boolean }) {
         {nested ? clock(r.closed_at) : ago(r.closed_at)}
       </TableCell>
       <TableCell className="text-right tabular-nums">{bytes(r.served)}</TableCell>
-      <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : ms(r.first_byte_ms)}</TableCell>
+      <TableCell className="hidden text-right tabular-nums sm:table-cell">{r.first_byte_ms == null ? "–" : millis(r.first_byte_ms)}</TableCell>
       <TableCell className={cn("hidden text-right tabular-nums sm:table-cell", r.stalls > 0 && "text-warning-text")}>{stallText(r.stalls, r.stall_ms)}</TableCell>
-      <TableCell className="hidden text-right tabular-nums md:table-cell">{r.seeks}</TableCell>
+      <TableCell className="hidden text-right tabular-nums md:table-cell">{num(r.seeks)}</TableCell>
     </TableRow>
   );
 }

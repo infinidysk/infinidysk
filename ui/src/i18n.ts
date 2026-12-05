@@ -1,5 +1,6 @@
 import i18next, { type BackendModule, type ParseKeys, type ResourceKey } from "i18next";
 import { initReactI18next } from "react-i18next";
+import { num } from "./format";
 import en from "./locales/en/translation.json";
 
 /** The languages the UI ships. English is in the bundle; every other tag needs `locales/<tag>/translation.json`. */
@@ -71,5 +72,9 @@ export const ready = i18next
     // In `<Trans>`, only the tags the component names become elements; a catalog cannot add its own.
     react: { transSupportBasicHtmlNodes: false },
   });
+
+// `{{count, number}}` in a message shows the number as `num()` does everywhere else, so `format.ts` stays the one
+// place that decides the locale. The built-in format would use the language of the page instead.
+i18next.services.formatter?.add("number", (value: number) => num(value));
 
 export default i18next;

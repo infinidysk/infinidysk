@@ -12,16 +12,16 @@
     "more_actions": "More actions for {{name}}",
     "pager": {
       "next": "Next",
-      "page": "Page {{page}}",
+      "page": "Page {{page, number}}",
       "previous": "Previous"
     },
     "selection": {
       "clear": "Clear selection",
-      "select_all_one": "Select all {{count}}",
-      "select_all_other": "Select all {{count}}",
+      "select_all_one": "Select all {{count, number}}",
+      "select_all_other": "Select all {{count, number}}",
       "select_page": "Select every row on this page",
-      "selected_one": "{{count}} selected",
-      "selected_other": "{{count}} selected"
+      "selected_one": "{{count, number}} selected",
+      "selected_other": "{{count, number}} selected"
     },
     "set_by_environment": "Set by environment",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
@@ -57,12 +57,12 @@
       "sign_out": "Sign out"
     },
     "count": {
-      "action_needed_one": "{{count}} need action",
-      "action_needed_other": "{{count}} need action",
-      "arr_issues_one": "{{count}} download needs you in the Arr",
-      "arr_issues_other": "{{count}} downloads need you in the Arr",
-      "in_queue_one": "{{count}} in queue",
-      "in_queue_other": "{{count}} in queue"
+      "action_needed_one": "{{count, number}} need action",
+      "action_needed_other": "{{count, number}} need action",
+      "arr_issues_one": "{{count, number}} download needs you in the Arr",
+      "arr_issues_other": "{{count, number}} downloads need you in the Arr",
+      "in_queue_one": "{{count, number}} in queue",
+      "in_queue_other": "{{count, number}} in queue"
     },
     "main_nav": "Main",
     "menu": {
@@ -86,10 +86,10 @@
     },
     "now": {
       "connections": "Connections",
-      "files_open_one": "{{count}} file open",
-      "files_open_other": "{{count}} files open",
-      "warm_one": "{{count}} warm",
-      "warm_other": "{{count}} warm"
+      "files_open_one": "{{count, number}} file open",
+      "files_open_other": "{{count, number}} files open",
+      "warm_one": "{{count, number}} warm",
+      "warm_other": "{{count, number}} warm"
     },
     "page_error": {
       "reload": "Reload page",

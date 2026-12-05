@@ -40,7 +40,7 @@ import {
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
-import { buildChannel, bytes } from "./format";
+import { buildChannel, num, rate } from "./format";
 import type { MessageKey } from "./i18n";
 import { LibraryBanner } from "./library";
 import { liveRefresh } from "./live";
@@ -229,10 +229,10 @@ function Now() {
           <span className={cn("size-2 rounded-full", reads > 0 ? "bg-success" : "bg-muted-foreground/50")} />
           {t("layout.now.files_open", { count: reads })}
         </span>
-        <span className="text-right tabular-nums">{bytes(live.read_bps)}/s</span>
+        <span className="text-right tabular-nums">{rate(live.read_bps)}</span>
         <span className="text-muted-foreground pl-3">{t("layout.now.connections")}</span>
         <span className="text-right tabular-nums">
-          {busy} / {max}
+          {num(busy)} / {num(max)}
           {warm > 0 && <span className="text-muted-foreground"> · {t("layout.now.warm", { count: warm })}</span>}
         </span>
       </Link>
@@ -312,20 +312,10 @@ function useNavCounts(): Record<string, NavCount[]> {
   const actionNeeded = summary?.find((s) => s.state === "action_needed")?.files ?? 0;
   const arrIssues = arr?.instances.reduce((n, i) => n + i.queue_issues.filter((issue) => issue.kind === "download").length, 0) ?? 0;
   const queueCounts: NavCount[] = [];
-  // `count` picks the plural form; `replace` is the number as the page shows it.
-  if (queue?.length) {
-    const label = t("layout.count.in_queue", { count: queue.length, replace: { count: queue.length.toLocaleString() } });
-    queueCounts.push({ count: queue.length, label });
-  }
-  if (arrIssues) {
-    const label = t("layout.count.arr_issues", { count: arrIssues, replace: { count: arrIssues.toLocaleString() } });
-    queueCounts.push({ count: arrIssues, label, warning: true });
-  }
+  if (queue?.length) queueCounts.push({ count: queue.length, label: t("layout.count.in_queue", { count: queue.length }) });
+  if (arrIssues) queueCounts.push({ count: arrIssues, label: t("layout.count.arr_issues", { count: arrIssues }), warning: true });
   const healthCounts: NavCount[] = [];
-  if (actionNeeded) {
-    const label = t("layout.count.action_needed", { count: actionNeeded, replace: { count: actionNeeded.toLocaleString() } });
-    healthCounts.push({ count: actionNeeded, label, warning: true });
-  }
+  if (actionNeeded) healthCounts.push({ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true });
   return { "/queue": queueCounts, "/health": healthCounts };
 }
 
@@ -360,7 +350,7 @@ export function Nav() {
                       c.warning ? "bg-warning/10 text-warning-text" : "bg-foreground/10 text-muted-foreground",
                     )}
                   >
-                    {c.count.toLocaleString()}
+                    {num(c.count)}
                   </span>
                   <span className="sr-only">, {c.label}</span>
                 </span>

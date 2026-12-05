@@ -121,7 +121,7 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - run: npm ci && npm run build
+      - run: npm ci && npm run build && npm test
         working-directory: ui
       # The English catalog matches the keys the UI uses, and converted files hold no text outside it.
       # The answer is the same on every architecture, so check it once.

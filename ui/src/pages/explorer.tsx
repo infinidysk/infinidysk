@@ -28,7 +28,7 @@ import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
-import { ago, bytes, duration, stamp } from "../format";
+import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -256,8 +256,8 @@ function TreeRows({
         <TableRow>
           <TableCell colSpan={6} style={depthVar} className={inset}>
             <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
-              Load {Math.min(LIMIT, page.data.total - page.data.entries.length)} more of{" "}
-              {page.data.total - page.data.entries.length}
+              Load {num(Math.min(LIMIT, page.data.total - page.data.entries.length))} more of{" "}
+              {num(page.data.total - page.data.entries.length)}
             </Button>
           </TableCell>
         </TableRow>
@@ -295,11 +295,11 @@ function streamLine(s: Schemas["MediaStream"]): string {
     s.kind.charAt(0).toUpperCase() + s.kind.slice(1),
     [s.codec, s.profile].filter(Boolean).join(" "),
     s.width && s.height ? `${s.width}×${s.height}` : null,
-    s.frame_rate ? `${Number(s.frame_rate.toFixed(3))} fps` : null,
+    s.frame_rate ? `${fixed(s.frame_rate, 3, true)} fps` : null,
     s.hdr ? `HDR (${s.hdr.toUpperCase()})` : null,
-    s.channel_layout ?? (s.channels ? `${s.channels} ch` : null),
-    s.sample_rate ? `${s.sample_rate / 1000} kHz` : null,
-    s.bps ? `${bytes(s.bps)}/s` : null,
+    s.channel_layout ?? (s.channels ? `${num(s.channels)} ch` : null),
+    s.sample_rate ? `${fixed(s.sample_rate / 1000, 3, true)} kHz` : null,
+    s.bps ? rate(s.bps) : null,
     s.language,
     s.title,
     s.default ? "default" : null,
@@ -314,7 +314,7 @@ function subtitleLine(subs: Schemas["MediaStream"][]): string {
   const tracks = subs.map((s) =>
     [s.language ?? "und", s.title && `(${s.title})`, s.forced && "forced"].filter(Boolean).join(" "),
   );
-  return [`${subs.length} subtitle${subs.length === 1 ? "" : "s"}`, codecs, tracks.join(", ")].join(" · ");
+  return [`${num(subs.length)} subtitle${subs.length === 1 ? "" : "s"}`, codecs, tracks.join(", ")].join(" · ");
 }
 
 function Media({ media }: { media: Schemas["MediaView"] }) {
@@ -328,7 +328,7 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
       </h3>
       {defect && (
         <p className="text-destructive mb-1.5">
-          Broken container: the box at byte {defect.offset_bytes.toLocaleString()} claims {bytes(defect.claimed_bytes)}.
+          Broken container: the box at byte {num(defect.offset_bytes)} claims {bytes(defect.claimed_bytes)}.
         </p>
       )}
       {info ? (
@@ -336,7 +336,7 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
           <p>
             {info.container}
             {info.duration_ms != null && ` · ${duration(Math.round(info.duration_ms / 1000))}`}
-            {info.bps != null && ` · ${bytes(info.bps)}/s`}
+            {info.bps != null && ` · ${rate(info.bps)}`}
           </p>
           <ul className="mt-1 space-y-0.5">
             {info.streams
@@ -373,9 +373,7 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
   );
 }
 
-// Cached and local reads round down to 0 ms.
-const firstByte = (ms: number) => (ms < 1 ? "<1 ms" : `${ms} ms`);
-const stallCount = (n: number) => `${n} ${n === 1 ? "stall" : "stalls"}`;
+const stallCount = (n: number) => `${num(n)} ${n === 1 ? "stall" : "stalls"}`;
 
 function ReadHistory({ id }: { id: string }) {
   const reads = useQuery({
@@ -398,8 +396,8 @@ function ReadHistory({ id }: { id: string }) {
       ) : (
         <>
           <p>
-            {list.length} {list.length === 1 ? "open" : "opens"} · {bytes(served)} read
-            {waits.length > 0 && ` · stream first byte ${firstByte(waits[Math.floor(waits.length / 2)]!)} median`}
+            {num(list.length)} {list.length === 1 ? "open" : "opens"} · {bytes(served)} read
+            {waits.length > 0 && ` · stream first byte ${millis(waits[Math.floor(waits.length / 2)]!)} median`}
             {stalls > 0 && <span className="text-warning-text"> · {stallCount(stalls)}</span>}
           </p>
           <ul className="mt-1 space-y-0.5">
@@ -410,7 +408,7 @@ function ReadHistory({ id }: { id: string }) {
                 </span>
                 <span className="min-w-0 truncate" title={r.client}>
                   {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · {bytes(r.served)}
-                  {r.first_byte_ms != null && ` · ${firstByte(r.first_byte_ms)}`}
+                  {r.first_byte_ms != null && ` · ${millis(r.first_byte_ms)}`}
                   {r.stalls > 0 && ` · ${stallCount(r.stalls)}`}
                   {r.end_reason === "eof" && " · to the end"}
                 </span>
@@ -514,7 +512,7 @@ function RemoveDialog({
   // Removing several files at once is a bulk delete, so it asks for the file count to be typed first. This covers a
   // folder opened directly as well as the whole-folder choice for a file.
   const bulk = !!p && p.files > 1;
-  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typed.trim() === String(p.files));
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typedCount(typed, p.files));
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
       <DialogContent>
@@ -562,7 +560,7 @@ function RemoveDialog({
                       ? "This folder is part of the library layout and stays."
                       : p!.files === 0
                         ? "There are no files in this folder."
-                        : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
+                        : `${num(p!.files)} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${num(p!.directories)} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
           </DialogDescription>
         </DialogHeader>
         {preview.isError && <Failure error={preview.error} />}
@@ -578,6 +576,7 @@ function RemoveDialog({
             {bulk && (
               <div className="space-y-1.5">
                 <Label htmlFor="remove-count">
+                  {/* Plain digits, as the text to type. The count with digit grouping is accepted too. */}
                   Type <span className="font-mono">{p.files}</span> to confirm
                 </Label>
                 <Input id="remove-count" value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
@@ -750,7 +749,7 @@ function Details({
                       )}
                       {contents && (
                         <Fact label="Contents">
-                          {contents.files} files in {contents.directories} folders, {bytes(contents.bytes)}
+                          {num(contents.files)} files in {num(contents.directories)} folders, {bytes(contents.bytes)}
                         </Fact>
                       )}
                       {entry.added && <Fact label="Added">{stamp(entry.added)}</Fact>}
@@ -761,10 +760,10 @@ function Details({
                       {entry.next_check && <Fact label="Next check">{stamp(entry.next_check)}</Fact>}
                       {segments && (
                         <Fact label="Segments">
-                          {segments.segments.toLocaleString()}
-                          {segments.parts > 1 && ` in ${segments.parts} parts`}
-                          {segments.missing > 0 && <span className="text-destructive"> · {segments.missing} missing</span>}
-                          {segments.corrupt > 0 && <span className="text-destructive"> · {segments.corrupt} corrupt</span>}
+                          {num(segments.segments)}
+                          {segments.parts > 1 && ` in ${num(segments.parts)} parts`}
+                          {segments.missing > 0 && <span className="text-destructive"> · {num(segments.missing)} missing</span>}
+                          {segments.corrupt > 0 && <span className="text-destructive"> · {num(segments.corrupt)} corrupt</span>}
                         </Fact>
                       )}
                       {job && (
@@ -872,7 +871,7 @@ export function Explorer() {
   const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
-  const minBytes = Number.parseFloat(minSize) * 1e9;
+  const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
     search: search.trim() || undefined,
     state: health === ANY ? undefined : (health as Filters["state"]),
@@ -1149,7 +1148,7 @@ export function Explorer() {
           <>
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
-                {list.data.total.toLocaleString()} matching · showing {offset + 1}–{offset + list.data.entries.length}
+                {num(list.data.total)} matching · showing {num(offset + 1)}–{num(offset + list.data.entries.length)}
               </p>
             )}
             <Panel className={cn(list.isFetching && "opacity-80")}>

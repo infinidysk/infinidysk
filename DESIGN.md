@@ -930,7 +930,7 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
   - **Sign in**, **Sign out** in the UI; "login" only in code and routes.
 - Numbers and units:
   - Decimal units: KB, MB, GB and TB are 10³ to 10¹² bytes; rates in MB/s; never MiB, GiB or Mbit (`AGENTS.md`). A space before the unit ("1.4 TB", "63 MB/s"), none before % ("80%").
-  - Format with `ui/src/format.ts`: `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Counts with `toLocaleString()`. A text with a count is a plural message, never an appended "s" ("1 file open", "3 files open"; see Translations).
+  - Format with `ui/src/format.ts`, the one place that decides the locale: `num()` counts, with digit grouping ("1,234 files"); `fixed()` a measured value before a unit, without grouping ("1234.5 s"); `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Never call `toFixed`, `toLocaleString` or `Intl` in a page. A text with a count is a plural message, never an appended "s" ("1 file open", "3 files open"; see Translations).
   - Missing value "–" (en dash); truncation and pending labels "…" (one character); join details with " · "; curly quotes (“ ” ’).
 - Never write media titles in examples, placeholders, fixtures or docs (use `<release-name>`), and never name competing projects (`AGENTS.md`).
 - UI text is a message in the English catalog, not a string in the component (Translations).
@@ -945,7 +945,8 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - One message is one whole sentence or label, with a placeholder for each part that varies: `"More actions for {{name}}"`. Never join fragments with `+`, `{" "}` or a template literal; other languages order the words differently.
 - Never insert a translated noun or label into another sentence. Write one message per case, the way `TextList` takes "Trusted proxy 2", "Remove trusted proxy 2" and "Add proxy" as three messages.
 - Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine.
-- A text with a count is a plural message: the forms `_one` and `_other` in English, called with `count` (`t("layout.now.files_open", { count })`). Write both forms even when they read the same, because other languages differ. Never append an "s" and never branch on `=== 1`. A count the page shows with digit grouping also goes into `replace`: `t(key, { count, replace: { count: count.toLocaleString() } })`.
+- A text with a count is a plural message: the forms `_one` and `_other` in English, called with `count` (`t("layout.now.files_open", { count })`). Write both forms even when they read the same, because other languages differ. Never append an "s" and never branch on `=== 1`. The message formats the count: `"files_open_other": "{{count, number}} files open"`, and the call passes the plain number.
+- A number in a message takes the `number` format: `{{count, number}}`, `"Page {{page, number}}"`. `ui/src/i18n.ts` binds that format to `num()`, so the message groups digits like the rest of the page. A number outside a message calls `num()` directly (`{num(busy)} / {num(max)}`). A measured value (size, rate, duration, percent) is formatted by its `format.ts` helper first and enters the message as text: `t(key, { size: bytes(n) })`. `format.ts` never imports `i18n.ts`.
 - A text with an element inside is one message with named tags, shown by `<Trans>`: `"Type <code>{{expected}}</code> to confirm"` with `components={{ code: <span className="font-mono" /> }}`. A tag the component does not name shows as text, so a catalog cannot add markup or links.
 - A lookup table at module level holds message IDs, typed `MessageKey`, and the component calls `t()` when it renders. Never call `t()` at module level.
 - Unit symbols (KB, MB, GB, TB, MB/s) are the same in every language and are not messages.
@@ -958,7 +959,7 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - A name ends in `_zero`, `_one`, `_two`, `_few`, `_many` or `_other` only when it is a plural form.
 - A `common` key is reused only where the meaning is the same ("Cancel" in every dialog). The same English text with another meaning gets its own key: `health.state.healthy` and `health.check.healthy` both read "Healthy".
 - Never build a key at runtime. Every key is a string literal: in a `t()` call, in `<Trans i18nKey>` or in a table. A table is a flat `Record<…, MessageKey>` read as `t(table[id])`, or an array of rows read in a `.map()`; the check can follow these two. It reports a key it cannot follow as unused. Then name the key in a comment, which the check reads: `// t("area.name")`.
-- Placeholders are `{{snake_case}}`. `{{count}}` is the number that picks the plural form.
+- Placeholders are `{{snake_case}}`, and a number takes the `number` format (`{{page, number}}`). `{{count, number}}` is the number that picks the plural form.
 
 **Changing English text**
 

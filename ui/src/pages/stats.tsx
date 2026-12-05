@@ -3,7 +3,7 @@ import { ArrowDown, ArrowUp, Settings } from "lucide-react";
 import { memo, useState } from "react";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, stamp } from "../format";
+import { ago, bucketTime, bytes, date, fixed, longDuration, millis, num, pct, rate, share, stamp } from "../format";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -18,13 +18,9 @@ import {
   type Window,
   WindowPicker,
   WriterError,
-  bucketTime,
   count,
   displayName,
-  ms,
   name,
-  pct,
-  rate,
   series,
   spans,
   useHistory,
@@ -156,8 +152,8 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
             const s: Score | undefined = scores.get(key);
             const name = n?.name ?? s?.name ?? key;
             const points = s?.points ?? [];
-            const failures = s ? (s.failures > 0 ? `${count(s.failures)} · ${pct(s.failures, s.attempts)}` : "0") : "–";
-            const missing = s ? (s.missing > 0 ? `${count(s.missing)} · ${pct(s.missing, s.attempts)}` : "0") : "–";
+            const failures = s ? (s.failures > 0 ? `${count(s.failures)} · ${share(s.failures, s.attempts)}` : "0") : "–";
+            const missing = s ? (s.missing > 0 ? `${count(s.missing)} · ${share(s.missing, s.attempts)}` : "0") : "–";
             return (
               <TableRow key={key}>
                 <TableCell className="w-full max-w-0">
@@ -172,7 +168,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                     </Status>
                     {n && n.priority > first && <Badge variant="secondary">Backup</Badge>}
                     {!n && <Badge variant="outline">Removed</Badge>}
-                    {n?.open_for_ms != null && <span className="text-destructive text-xs">paused {Math.ceil(n.open_for_ms / 1000)} s</span>}
+                    {n?.open_for_ms != null && <span className="text-destructive text-xs">paused {fixed(Math.ceil(n.open_for_ms / 1000))} s</span>}
                   </div>
                   {s && (s.failures > 0 || s.missing > 0 || s.trips > 0) && (
                     <div className="text-muted-foreground mt-0.5 text-xs whitespace-normal tabular-nums md:hidden">
@@ -193,7 +189,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   {s && (
                     <div className="text-muted-foreground text-xs">
                       {bytes(s.bytes)}
-                      {several && <span className="hidden sm:inline"> · {pct(s.attempts, total)}</span>}
+                      {several && <span className="hidden sm:inline"> · {share(s.attempts, total)}</span>}
                     </div>
                   )}
                 </TableCell>
@@ -248,7 +244,7 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
   );
 }
 
-const latency = (us?: number | null) => (us == null ? "–" : ms(Math.round(us / 1000)));
+const latency = (us?: number | null) => (us == null ? "–" : millis(Math.round(us / 1000)));
 
 const workloadSeries = Object.fromEntries(series.map((s) => [s.key, s]));
 
@@ -287,15 +283,15 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {bytes(w.bytes)}
-                  <div className="text-muted-foreground text-xs">{pct(w.bytes, total)}</div>
+                  <div className="text-muted-foreground text-xs">{share(w.bytes, total)}</div>
                 </TableCell>
                 <TableCell className="hidden text-right tabular-nums sm:table-cell">{count(w.requests)}</TableCell>
                 <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.failures > 0 && "text-destructive")}>
-                  {w.failures > 0 ? `${count(w.failures)} · ${pct(w.failures, w.requests)}` : "0"}
+                  {w.failures > 0 ? `${count(w.failures)} · ${share(w.failures, w.requests)}` : "0"}
                 </TableCell>
                 {/* Health checks miss by design: they look for articles a provider lost, so their misses stay neutral. */}
                 <TableCell className={cn("hidden text-right tabular-nums md:table-cell", w.missing > 0 && w.workload !== "health" && "text-warning-text")}>
-                  {w.missing > 0 ? `${count(w.missing)} · ${pct(w.missing, w.requests)}` : "0"}
+                  {w.missing > 0 ? `${count(w.missing)} · ${share(w.missing, w.requests)}` : "0"}
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
                   {latency(w.p50_us)}
@@ -396,7 +392,7 @@ const Apps = memo(function Apps({ history: h, span }: { history: History; span: 
               </TableCell>
               <TableCell className="text-right tabular-nums">{bytes(a.served)}</TableCell>
               <TableCell className="text-right tabular-nums">{count(a.reads)}</TableCell>
-              <TableCell className="text-muted-foreground hidden text-right sm:table-cell">{readTime(a.open_ms)}</TableCell>
+              <TableCell className="text-muted-foreground hidden text-right sm:table-cell">{longDuration(a.open_ms)}</TableCell>
             </TableRow>
           ))}
         </TableBody>
@@ -444,7 +440,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
           <div className="text-right">
             <div className="inline-flex items-center gap-1 font-mono text-sm tabular-nums">
               {change > 0 ? <ArrowUp className="size-3.5" aria-label="Up" /> : <ArrowDown className="size-3.5" aria-label="Down" />}
-              {Math.abs(change)}%
+              {pct(Math.abs(change))}
             </div>
             <div className="text-muted-foreground text-xs">vs previous</div>
           </div>
@@ -456,7 +452,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
         <div>
           <div>segments rescued by another provider</div>
           <div className="text-muted-foreground text-xs">
-            {pct(t.rescues, t.requests)} of all requests needed a second provider
+            {share(t.rescues, t.requests)} of all requests needed a second provider
           </div>
         </div>
       </div>
@@ -513,7 +509,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
                   <div className="bg-warning/80 h-full rounded-full" style={{ width: `${(n / misses[0]![1]) * 100}%` }} />
                 </div>
                 <span className="w-16 text-right tabular-nums">{count(n)}</span>
-                <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{pct(n, t.rescues)}</span>
+                <span className="text-muted-foreground w-12 text-right text-xs tabular-nums">{share(n, t.rescues)}</span>
               </div>
             ))}
           </div>
@@ -547,16 +543,10 @@ const Catalogue = memo(function Catalogue({ history: h }: { history: History }) 
 
 function since(ms: number) {
   const days = Math.floor((Date.now() - ms) / 86_400_000);
-  const date = new Date(ms).toLocaleDateString([], { dateStyle: "medium" });
-  if (days < 1) return `Since ${date}`;
-  if (days < 60) return `Last ${days} ${days === 1 ? "day" : "days"} of activity`;
+  if (days < 1) return `Since ${date(ms)}`;
+  if (days < 60) return `Last ${num(days)} ${days === 1 ? "day" : "days"} of activity`;
   const months = Math.floor(days / 30);
-  return `Last ${months < 24 ? `${months} months` : `${Math.floor(months / 12)} years`} of activity`;
-}
-
-function readTime(ms: number) {
-  const h = ms / 3_600_000;
-  return h >= 48 ? `${(h / 24).toFixed(1)} d` : h >= 1 ? `${h.toFixed(1)} h` : ms >= 60_000 ? `${Math.round(ms / 60_000)} min` : `${Math.round(ms / 1000)} s`;
+  return `Last ${months < 24 ? `${num(months)} months` : `${num(Math.floor(months / 12))} years`} of activity`;
 }
 
 const Lifetime = memo(function Lifetime({ history: h }: { history: History }) {
@@ -570,12 +560,12 @@ const Lifetime = memo(function Lifetime({ history: h }: { history: History }) {
         ["Read", bytes(l.served), `${bytes(l.fetched)} from providers`],
         ["Articles", count(l.requests), `${count(l.rescues)} rescued`],
         ["Read sessions", count(l.reads)],
-        ["Time reading", readTime(l.read_ms)],
-        ["Busiest day", day ? bytes(day.bytes) : "–", day && `downloaded ${new Date(day.at).toLocaleDateString([], { dateStyle: "medium", timeZone: "UTC" })}`],
+        ["Time reading", longDuration(l.read_ms)],
+        ["Busiest day", day ? bytes(day.bytes) : "–", day && `downloaded ${date(day.at, true)}`],
         [
           "Busiest hour",
           hour ? bytes(hour.bytes) : "–",
-          hour && `downloaded ${new Date(hour.at).toLocaleString([], { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}`,
+          hour && `downloaded ${bucketTime(hour.at, 3_600_000)}`,
         ],
       ]}
       />
