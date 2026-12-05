@@ -17,19 +17,14 @@ export default defineConfig({
     // Files whose text is not converted to message IDs yet. A conversion deletes its files from this list.
     ignore: [
       "src/auth.tsx",
-      "src/backups.tsx",
       "src/components/ui/dialog.tsx",
       "src/components/ui/sheet.tsx",
-      "src/database.tsx",
-      "src/maintenance.tsx",
       "src/pages/arr.tsx",
       "src/pages/performance.tsx",
       "src/pages/provider-proxy.tsx",
       "src/pages/provider-sheet.tsx",
       "src/pages/provider-test-dialog.tsx",
       "src/pages/providers.tsx",
-      "src/pages/system.tsx",
-      "src/update.tsx",
     ],
   },
 });

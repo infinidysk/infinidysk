@@ -1,4 +1,122 @@
 {
+  "backups": {
+    "action": {
+      "delete": "Delete",
+      "download": "Download",
+      "note": "Edit note",
+      "pin": "Pin",
+      "restore": "Restore…",
+      "unpin": "Unpin",
+      "verify": "Verify"
+    },
+    "check": {
+      "checked": "Checked {{time}}",
+      "failed": "Check failed",
+      "incomplete": "Incomplete",
+      "incomplete_tip": "The file is shorter than its header says.",
+      "newer": "Newer version",
+      "newer_tip": "A newer infinidysk wrote it; this version cannot restore it.",
+      "unchecked": "Not checked"
+    },
+    "delete": {
+      "confirm": "Delete backup",
+      "message": "Deletes {{name}}. This cannot be undone.",
+      "message_pinned": "{{name}} is pinned. Deleting it cannot be undone.",
+      "title": "Delete this backup?"
+    },
+    "dismiss": "Dismiss",
+    "kind": {
+      "added": "Added",
+      "manual": "Manual",
+      "scheduled": "Scheduled",
+      "uploaded": "Uploaded"
+    },
+    "last": {
+      "failed": "The restore of {{backup}} did not open, so infinidysk kept the database you had.",
+      "restored": "Restored {{backup}}, {{time}}.",
+      "restored_from": "Restored {{backup}} from {{date}}, {{time}}.",
+      "undo_failed": "Undo did not open the earlier database, so infinidysk kept the restored one. The undo copy is still there."
+    },
+    "legacy": {
+      "button": "Delete 1.x backups",
+      "confirm": "Delete 1.x backups",
+      "found_one": "{{count, number}} backups from infinidysk 1.x use {{size}}. 2.x cannot restore them.",
+      "found_other": "{{count, number}} backups from infinidysk 1.x use {{size}}. 2.x cannot restore them.",
+      "message_one": "Deletes {{count, number}} backup folders from infinidysk 1.x ({{size}}). They cannot be brought back.",
+      "message_other": "Deletes {{count, number}} backup folders from infinidysk 1.x ({{size}}). They cannot be brought back.",
+      "title": "Delete 1.x backups?",
+      "word": "delete"
+    },
+    "list": {
+      "actions": "Actions",
+      "check": "Check",
+      "created": "Created",
+      "empty": "Run the backup now, turn on Run daily, or upload a backup you downloaded.",
+      "empty_title": "No backups yet",
+      "items": "Items",
+      "kind": "Kind",
+      "pinned": "Pinned",
+      "size": "Size",
+      "title": "Saved backups"
+    },
+    "not_applied": "infinidysk restarted, but the restore was not applied. Check the logs.",
+    "note": {
+      "label": "Note",
+      "save": "Save note",
+      "title": "Edit note"
+    },
+    "restore": {
+      "confirm": "Restore",
+      "message": "Restore {{name}} from {{date}}? infinidysk restarts into this backup. Settings, logins, downloads and history go back to how they were then; anything added since is gone, and imports queued then start again. You sign in with the password you had then. The current database is kept as an undo copy and replaces any earlier undo copy. Afterwards, run Remove dead links to clean up library links to downloads added since the backup.",
+      "title": "Restore this backup?",
+      "word": "restore"
+    },
+    "storage": {
+      "dir": "Backup folder",
+      "dir_hint": "Changing the folder does not move existing backups. Files you copy in must end in .sqlite and use letters, digits, spaces, dots, dashes or underscores; they then show up in the list.",
+      "keep": "Copies to keep",
+      "keep_hint": "Scheduled and manual backups. Pinned, uploaded and added backups do not count.",
+      "need": "About {{each}} each, {{total}} in all.",
+      "need_free": "About {{each}} each, {{total}} in all; {{free}} free.",
+      "title": "Storage"
+    },
+    "task": {
+      "restore_stopped": "Restore stopped",
+      "undo_stopped": "Undo stopped",
+      "verify_failed": "Verify failed",
+      "when": "{{name}}, {{time}}"
+    },
+    "unavailable": "No backups for this database",
+    "undo": {
+      "button": "Undo restore",
+      "confirm": "Undo restore",
+      "message": "Put back the database you had before the restore? infinidysk restarts. Changes made since the restore are lost. The restored copy is deleted; the backup itself stays.",
+      "title": "Undo the restore?"
+    },
+    "undo_copy": {
+      "button": "Delete undo copy ({{size}})",
+      "confirm": "Delete undo copy",
+      "message": "Deletes the database you had before the restore. You can no longer undo it.",
+      "title": "Delete the undo copy?"
+    },
+    "upload": {
+      "button": "Upload backup",
+      "failed": "Uploading {{name}} failed: <error>{{error}}</error>",
+      "failed_unreachable": "Uploading {{name}} failed: The upload did not reach infinidysk.",
+      "file": "Backup file",
+      "hint": "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.",
+      "progress": "Uploading {{name}}",
+      "tip": "A .sqlite file from a backup download. It shows up in the list; restore checks it first."
+    },
+    "wait": {
+      "reload": "infinidysk restarts when it is ready; this page reloads its data then.",
+      "restart": "Waiting for infinidysk to restart.",
+      "restoring": "Restoring",
+      "step": "<step>{{step}}</step>.",
+      "step_progress": "<step>{{step}}</step>: {{done}} / {{total}}.",
+      "undoing": "Undoing the restore"
+    }
+  },
   "common": {
     "actions": "Actions",
     "advanced_settings": "Advanced settings",
@@ -12,6 +130,7 @@
       "keep": "Keep editing",
       "title": "Discard changes?"
     },
+    "loading": "Loading…",
     "more_actions": "More actions for {{name}}",
     "no_results": "No results found",
     "pager": {
@@ -31,6 +150,53 @@
     "show_fewer": "Show fewer",
     "show_more": "Show more",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
+  },
+  "database": {
+    "cancel": {
+      "confirm": "Cancel the move",
+      "message": "infinidysk stops copying and empties the PostgreSQL database again. It keeps running on SQLite.",
+      "pending": "Cancelling…",
+      "title": "Cancel the move?"
+    },
+    "copy": {
+      "button": "Copy to PostgreSQL",
+      "confirm": "Start copying",
+      "message": "infinidysk copies the library, queue, history and settings to PostgreSQL, then keeps the copy in sync while you keep using it. Nothing switches until you choose Switch to PostgreSQL. Back up <code>{{folder}}</code> before switching.",
+      "title": "Copy to PostgreSQL?"
+    },
+    "env_managed": "Set by <code>{{variable}}</code>. Remove it from the container’s environment to manage the database here.",
+    "move": {
+      "checking": "Checking…",
+      "copy": "Copy",
+      "in_sync": "In sync",
+      "not_yet": "Not yet",
+      "pending": "Changes not yet copied",
+      "problem": "Problem",
+      "switching": "Switching to PostgreSQL…",
+      "synced": "Last synced",
+      "target": "To <target>{{target}}</target>"
+    },
+    "not_now": "Not now",
+    "sqlite": "Kept in <code>{{path}}</code>. Copy it to PostgreSQL to run on a database server instead.",
+    "stage": {
+      "copying": "Copying",
+      "preparing": "Preparing",
+      "switching": "Switching",
+      "syncing": "Applying changes",
+      "verifying": "Checking"
+    },
+    "switch": {
+      "button": "Switch to PostgreSQL",
+      "confirm": "Switch",
+      "message": "infinidysk restarts. Playback, WebDAV and imports pause until the switch finishes. Your SQLite file is kept as <code>{{file}}</code>.",
+      "title": "Switch to PostgreSQL?"
+    },
+    "url": {
+      "hint": "postgres://user:password@host:5432/database. Use a new, empty database. Add ?sslmode=require for a server on another machine. Percent-encode special characters in the password.",
+      "label": "PostgreSQL URL",
+      "ready": "Ready",
+      "test": "Test connection"
+    }
   },
   "explorer": {
     "action": {
@@ -631,6 +797,216 @@
       "revoked": "Previous keys revoked",
       "started": "Conversion started",
       "stopping": "Stopping after the current file"
+    }
+  },
+  "maintenance": {
+    "backups_link": "Backups",
+    "delete_unlinked": {
+      "confirm": "Delete unlinked files",
+      "title": "Delete unlinked files now?",
+      "word": "delete"
+    },
+    "job": {
+      "another_running": "Another job is running",
+      "downloads": "Downloads",
+      "dry_run": "Dry run",
+      "dry_run_badge": "Dry run",
+      "dry_run_step": "Dry run: <step>{{step}}</step>",
+      "files": "Files",
+      "logs": "Logs",
+      "not_run": "Not run since the last restart.",
+      "review": "Review",
+      "run_now": "Run now",
+      "save_first": "Save these settings first",
+      "save_first_to_run": "Save these settings first to run it."
+    },
+    "jobs": {
+      "backup_database": {
+        "about": "About Back up database",
+        "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
+        "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
+        "run_now": "Back up database now?",
+        "tip": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
+        "title": "Back up database"
+      },
+      "compact_database": {
+        "about": "About Compact database",
+        "blurb": "Gives space the database no longer uses back to the disk.",
+        "confirm": "Imports and other writes wait until it finishes, which can take a minute on a large database.",
+        "run_now": "Compact database now?",
+        "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
+        "title": "Compact database"
+      },
+      "remove_dead_links": {
+        "about": "About Remove dead links",
+        "blurb": "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
+        "confirm": "Dead links it finds are removed and the Arrs search for their media again. Run a dry run first to see the list.",
+        "run_now": "Remove dead links now?",
+        "tip": "A link is dead when the file it points to was deleted from infinidysk, for example by a health check. The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie. Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run. It stops without changing anything if a library folder is unreadable or an Arr does not answer. If more than 5% of links are dead, it waits for you to review the list.",
+        "title": "Remove dead links"
+      },
+      "remove_unlinked": {
+        "about": "About Remove unlinked files",
+        "blurb": "Deletes files that no symlink or STRM file in your library points to.",
+        "confirm": "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
+        "tip": "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file’s wait starts over.",
+        "title": "Remove unlinked files"
+      },
+      "remove_unread_downloads": {
+        "about": "About Remove unread downloads",
+        "blurb": "Deletes eligible downloads once nobody played them for a while.",
+        "confirm": "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
+        "run_now": "Remove unread downloads now?",
+        "tip": "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
+        "title": "Remove unread downloads"
+      }
+    },
+    "jobs_heading": "Jobs",
+    "outcome": {
+      "cancelled": "Cancelled",
+      "finished": "Finished",
+      "held": "Waiting for review",
+      "interrupted": "Window ended",
+      "stopped": "Stopped"
+    },
+    "report": {
+      "added": "Added {{time}}",
+      "arrs": "Arrs that list it",
+      "dismiss": "Dismiss report",
+      "loading": "Loading the report…",
+      "no_arr": "No Arr",
+      "not_seen": "Not seen by a run yet",
+      "removable": "Removable",
+      "removable_in": "Removable {{time}}",
+      "remove_downloads_one": "Remove {{count, number}} download",
+      "remove_downloads_other": "Remove {{count, number}} downloads",
+      "remove_links_one": "Remove {{count, number}} link",
+      "remove_links_other": "Remove {{count, number}} links",
+      "removed": "Removed",
+      "save_first": "Save these settings first.",
+      "total_downloads_one": "{{count, number}} download",
+      "total_downloads_other": "{{count, number}} downloads",
+      "total_files_one": "{{count, number}} file",
+      "total_files_other": "{{count, number}} files",
+      "total_links_one": "{{count, number}} link",
+      "total_links_other": "{{count, number}} links",
+      "unread_note": "Only listed downloads that are still unread and outside Arr folders when you confirm are deleted, with their history."
+    },
+    "review": {
+      "note_later_one": "{{count, number}} file goes once 20 hours have passed since a run first found it unlinked.",
+      "note_later_other": "{{count, number}} files go once 20 hours have passed since a run first found them unlinked.",
+      "note_now_one": "{{count, number}} file a run found unlinked at least 20 hours ago is deleted when you confirm, if still unlinked.",
+      "note_now_other": "{{count, number}} files a run found unlinked at least 20 hours ago are deleted when you confirm, if still unlinked.",
+      "remove_now_one": "Remove {{count, number}} file now",
+      "remove_now_other": "Remove {{count, number}} files now",
+      "remove_now_schedule_one": "Remove {{count, number}} file now, schedule {{later, number}}",
+      "remove_now_schedule_other": "Remove {{count, number}} files now, schedule {{later, number}}",
+      "schedule_one": "Schedule removal of {{count, number}} file",
+      "schedule_other": "Schedule removal of {{count, number}} files"
+    },
+    "runs": {
+      "databases_one": "{{count, number}} database · {{size}} reclaimed",
+      "databases_other": "{{count, number}} databases · {{size}} reclaimed",
+      "downloads_one": "{{count, number}} download · {{size}}",
+      "downloads_other": "{{count, number}} downloads · {{size}}",
+      "dry_run": "dry run",
+      "empty": "No runs yet.",
+      "files_one": "{{count, number}} file · {{size}}",
+      "files_other": "{{count, number}} files · {{size}}",
+      "links_one": "{{count, number}} link",
+      "links_other": "{{count, number}} links",
+      "title": "Recent runs",
+      "waiting_one": "{{count, number}} waiting",
+      "waiting_other": "{{count, number}} waiting",
+      "wrote": "Wrote {{size}}"
+    },
+    "schedule": {
+      "always": "Always runs daily",
+      "daily": "Runs daily",
+      "off": "Not scheduled",
+      "toggle": "Run daily"
+    },
+    "summary": {
+      "backup": {
+        "none": "No backup was written.",
+        "wrote": "Wrote {{name}} ({{size}}) in {{time}}.",
+        "wrote_pruned_one": "Wrote {{name}} ({{size}}) in {{time}}. Removed {{count, number}} old backup ({{pruned_size}}).",
+        "wrote_pruned_other": "Wrote {{name}} ({{size}}) in {{time}}. Removed {{count, number}} old backups ({{pruned_size}})."
+      },
+      "compact": {
+        "library_reclaimed": "Library database: reclaimed {{size}} in {{time}}.",
+        "library_skipped": "Library database: skipped, <reason>{{reason}}</reason>.",
+        "metrics_reclaimed": "Metrics store: reclaimed {{size}} in {{time}}.",
+        "metrics_skipped": "Metrics store: skipped, <reason>{{reason}}</reason>.",
+        "nothing": "Nothing to compact.",
+        "other_reclaimed": "{{name}}: reclaimed {{size}} in {{time}}.",
+        "other_skipped": "{{name}}: skipped, <reason>{{reason}}</reason>."
+      },
+      "links": {
+        "held_one": "Found {{count, number}} dead link out of {{checked, number}} links.",
+        "held_other": "Found {{count, number}} dead links out of {{checked, number}} links.",
+        "held_reason": "That is more than 5%, so nothing was removed.",
+        "later_one": "{{count, number}} link left for a later run: searched too often lately.",
+        "later_other": "{{count, number}} links left for a later run: searched too often lately.",
+        "none": "No dead links.",
+        "removed_one": "Removed {{count, number}} dead link.",
+        "removed_other": "Removed {{count, number}} dead links.",
+        "would_remove_one": "Would remove {{count, number}} dead link.",
+        "would_remove_other": "Would remove {{count, number}} dead links."
+      },
+      "nothing_to_remove": "Nothing to remove.",
+      "removed_nothing": "Removed nothing.",
+      "safety_check_failed": "A safety check failed.",
+      "stopped_early": "The run stopped early:",
+      "unlinked": {
+        "folders_one": "{{count, number}} empty folder removed.",
+        "folders_other": "{{count, number}} empty folders removed.",
+        "held_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
+        "held_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
+        "held_mostly_new_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
+        "held_mostly_new_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
+        "open_one": "{{count, number}} open file left for next time.",
+        "open_other": "{{count, number}} open files left for next time.",
+        "removed_one": "Removed {{count, number}} file ({{size}}).",
+        "removed_other": "Removed {{count, number}} files ({{size}}).",
+        "waiting_one": "{{count, number}} file waiting 20 hours after a run first found it.",
+        "waiting_other": "{{count, number}} files waiting 20 hours after a run first found them.",
+        "would_remove_one": "Would remove {{count, number}} file of {{total, number}} unlinked files ({{size}}).",
+        "would_remove_other": "Would remove {{count, number}} files of {{total, number}} unlinked files ({{size}})."
+      },
+      "unread": {
+        "later_one": "{{count, number}} download left for a later run.",
+        "later_other": "{{count, number}} downloads left for a later run.",
+        "removed_one": "Removed {{count, number}} download ({{size}}).",
+        "removed_other": "Removed {{count, number}} downloads ({{size}}).",
+        "would_remove_one": "Would remove {{count, number}} download ({{size}}).",
+        "would_remove_other": "Would remove {{count, number}} downloads ({{size}})."
+      }
+    },
+    "trigger": {
+      "manual": "Manual",
+      "review": "Review",
+      "window": "Scheduled"
+    },
+    "unread": {
+      "add_category": "Add folder",
+      "all_categories": "All eligible category folders",
+      "categories": "Target category folders",
+      "categories_hint": "Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed.",
+      "category": "Category folder {{n, number}}",
+      "days": "Unread for (days)",
+      "days_hint": "A download goes once none of its files was played for this long. At least 7.",
+      "remove_category": "Remove category folder {{n, number}}"
+    },
+    "window": {
+      "end": "Window end",
+      "hint": "Times are in the server’s time zone. Scheduled jobs run one at a time, in the order below. An end before the start runs past midnight.",
+      "hint_zone": "Times are in {{zone}}, the server’s time zone. Scheduled jobs run one at a time, in the order below. An end before the start runs past midnight.",
+      "label": "Daily window",
+      "next": "Next: {{start}} to {{end}}.",
+      "open_until": "Open now until {{end}}.",
+      "start": "Window start",
+      "to": "to"
     }
   },
   "overview": {
@@ -1665,6 +2041,128 @@
       "workload": "Workload"
     }
   },
+  "system": {
+    "api_docs": "Open the API browser",
+    "description": "Version, mount and disk cache status, CPU and memory use, read traces and recent logs",
+    "disk": {
+      "evictions_about": "About evictions",
+      "evictions_hint_days_one": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} day are deleted.",
+      "evictions_hint_days_other": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} days are deleted.",
+      "evictions_hint_hours_one": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} hour are deleted.",
+      "evictions_hint_hours_other": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} hours are deleted.",
+      "failed_one": "{{count, number}} write failed. Check the directory’s free space and permissions.",
+      "failed_other": "{{count, number}} writes failed. Check the directory’s free space and permissions.",
+      "indexing": "Indexing segments from the last run…",
+      "lowered": "Lowered from {{size}} to keep 1 GB free on the volume.",
+      "not_running": "Disk cache not running",
+      "not_writable": "The directory is not writable: <reason>{{reason}}</reason>. Fix its permissions or pick another in <settings>Performance settings</settings>.",
+      "segments_one": "{{count, number}} segment",
+      "segments_other": "{{count, number}} segments",
+      "segments_free_one": "{{count, number}} segment · {{free}} free on the volume",
+      "segments_free_other": "{{count, number}} segments · {{free}} free on the volume",
+      "since_start_one": "Since start: {{count, number}} hit · {{written}} written · {{evicted}} evicted",
+      "since_start_other": "Since start: {{count, number}} hits · {{written}} written · {{evicted}} evicted",
+      "skipped_one": "{{count, number}} segment not cached while the disk was busy",
+      "skipped_other": "{{count, number}} segments not cached while the disk was busy",
+      "skipped_about": "About skipped segments",
+      "skipped_hint": "The disk wrote slower than segments arrived, so these were served without being kept; a faster disk keeps more.",
+      "title": "Disk cache",
+      "use": "Disk cache use",
+      "used": "{{used}} of {{capacity}}"
+    },
+    "leftovers": {
+      "estimate": "{{size}} estimated disk usage",
+      "failed": "Measuring failed: <error>{{error}}</error>",
+      "failed_at": "Measuring failed {{time}}: <error>{{error}}</error>",
+      "in_use": "Still in use. <reason>{{reason}}</reason> Keep it until then.",
+      "measure": "Measure again",
+      "measured": "Measured {{time}}",
+      "measuring": "Measuring…",
+      "not_counted": {
+        "changed": "appeared since the last measurement; measure again",
+        "live_data": "2.x uses this path; keep it",
+        "symlink": "a symlink; not followed or counted",
+        "unreadable": "could not be read; not counted"
+      },
+      "or_more": "{{size}} or more",
+      "partial": "Some of it could not be read, so the estimate is low.",
+      "paths": "Paths inside this installation; in Docker, inside the container.",
+      "postgres": "1.x kept its database in PostgreSQL, which is not counted here. Drop it on your PostgreSQL server once you no longer need 1.x.",
+      "skipped": "Not measured, and not part of the estimate:",
+      "title": "infinidysk 1.x data",
+      "unused": "2.x no longer reads these. Once your library plays as expected, you can delete them to free disk space."
+    },
+    "logs": {
+      "all": "All events",
+      "empty": "Entries at this level show up here as they happen.",
+      "empty_title": "Nothing logged",
+      "fewer": "Show fewer",
+      "filter": "Filter",
+      "filter_label": "Filter logs",
+      "level": {
+        "debug": "Debug",
+        "error": "Errors",
+        "info": "Info",
+        "warn": "Warnings"
+      },
+      "level_label": "Level",
+      "more": "Show more",
+      "no_match": "No entries match the filter.",
+      "restarted": "Restarted",
+      "shown": "{{shown, number}} of {{total, number}}",
+      "task": "Task",
+      "title": "Logs"
+    },
+    "mount": {
+      "mounted": "Mounted",
+      "not_mounted": "Not mounted",
+      "off": "Built-in FUSE mount off"
+    },
+    "release_notes": {
+      "description": "What changed in each release, newest first.",
+      "installed": "Installed",
+      "title": "Release notes"
+    },
+    "resources": {
+      "app": "App {{size}}",
+      "app_about": "About app",
+      "app_hint": "Connections, read buffers and everything else infinidysk holds.",
+      "cores": "{{used}} of {{limit}} cores",
+      "cpu": "CPU",
+      "cpu_use": "CPU use",
+      "kernel": "Kernel cache {{size}}",
+      "kernel_about": "About kernel cache",
+      "kernel_hint": "File contents and file metadata the kernel keeps cached. It may free this under memory pressure, but it still counts toward a container memory limit.",
+      "memory": "Memory",
+      "memory_of_host": "{{used}} of {{limit}} host",
+      "memory_of_limit": "{{used}} of {{limit}} limit",
+      "memory_use": "Memory use",
+      "segments_about": "About segment cache",
+      "segments_hint": "Decoded segments kept in memory so repeat reads skip the provider. The tick marks where it ends when full.",
+      "segments_of": "Segment cache {{size}} of {{limit}}",
+      "segments_off": "Segment cache {{size}} (off)",
+      "unavailable": "Unavailable",
+      "unavailable_reason": "Unavailable: <reason>{{reason}}</reason>"
+    },
+    "support": {
+      "description": "A ZIP of recent logs, settings, provider and queue status to attach to a bug report. It is built when you download it and not kept on the server.",
+      "download": "Download support pack",
+      "no_traces": "No read traces are kept. Start one under Read traces on this page, reproduce the problem, then come back.",
+      "note": "Note",
+      "note_hint": "Optional. What went wrong and roughly when; saved as NOTE.txt in the pack.",
+      "privacy": "Passwords, API keys, provider usernames and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
+      "traces": "Include read traces",
+      "traces_kept_one": "{{count, number}} trace is kept. They show how playback read a file, segment by segment.",
+      "traces_kept_other": "{{count, number}} traces are kept. They show how playback read a file, segment by segment."
+    },
+    "title": "System",
+    "version": {
+      "built_after": "built after {{version}}",
+      "import_report": "View import report",
+      "name": "infinidysk {{version}}",
+      "release_notes": "View release notes"
+    }
+  },
   "traces": {
     "attribution": {
       "bar": "{{cause}}: {{time}}",
@@ -1816,6 +2314,90 @@
       "segment": "Segment",
       "served": "Served at {{time}}",
       "stalled": "Reader stalled {{time}}"
+    }
+  },
+  "update": {
+    "dialog": {
+      "activity_unknown": "What is streaming or importing right now is not known yet; open streams will stop.",
+      "backup": "Your newest scheduled or manual backup is from <time>{{time}}</time>.",
+      "dump": "Take a database dump first.",
+      "idle": "Nothing is streaming or importing right now.",
+      "imports_one": "{{count, number}} import will continue after the restart.",
+      "imports_other": "{{count, number}} imports will continue after the restart.",
+      "install": "Install and restart",
+      "no_backup": "No scheduled or manual backup was found.",
+      "open_backups": "Open backups",
+      "reload": "Reload page",
+      "restart": "The restart takes a few seconds, and the mount is unavailable until infinidysk is back.",
+      "restarting": "Restarting…",
+      "rollback": "If {{version}} does not start, infinidysk goes back to {{current}} by itself.",
+      "rollback_previous": "If {{version}} does not start, infinidysk goes back to the previous version by itself.",
+      "schema": "If it does not start, infinidysk cannot go back by itself. To go back you need a backup made before this update.",
+      "schema_title": "{{version}} changes the database",
+      "streams_one": "{{count, number}} open stream will stop; press play again afterwards.",
+      "streams_other": "{{count, number}} open streams will stop; press play again afterwards.",
+      "title": "Install {{version}} and restart?"
+    },
+    "install": {
+      "done": "Updated to {{version}}",
+      "not_back": "infinidysk has not come back after 15 minutes; check its logs",
+      "unreachable": "The install request did not reach infinidysk, so nothing changed. Check the connection, then try again."
+    },
+    "method": {
+      "about": "About updates",
+      "advice": "When a new release is out, this page offers to download and install it.",
+      "container": "Container image",
+      "in_app": "In-app",
+      "label": "Updates",
+      "manual": "By hand",
+      "package": "Package manager"
+    },
+    "offer": {
+      "idle": "The download interrupts nothing. infinidysk asks before it restarts.",
+      "install": "Install",
+      "ready": "{{version}} is downloaded and checked. Installing it restarts infinidysk.",
+      "restarting": "Waiting for infinidysk to restart.",
+      "title": "infinidysk {{version}} is available",
+      "update": "Update",
+      "view_release": "View release"
+    },
+    "problem": {
+      "dismiss": "Dismiss",
+      "download": "{{version}} could not be downloaded",
+      "install": "{{version}} was not installed",
+      "retry": "Try again",
+      "unknown": "The update did not finish."
+    },
+    "progress": {
+      "checking": "Checking that the new version runs on this system…",
+      "downloading": "Downloading {{done}}",
+      "downloading_of": "Downloading {{done}} of {{total}}",
+      "verifying": "Verifying the signature…"
+    },
+    "reason": {
+      "bad_archive": "The download is not a release infinidysk can install, so it was removed. Update by hand.",
+      "bad_signature": "The download does not match its signature, so it was removed. Try again; if this repeats, update by hand.",
+      "does_not_run": "The new version does not run on this system. Nothing changed.",
+      "interrupted": "infinidysk stopped before the new version was installed. Nothing changed.",
+      "no_network": "The download server could not be reached. Check the internet connection, then try again.",
+      "no_space": "There is not enough free disk space for the download. Free some space, then try again.",
+      "no_way_back": "The new version did not start after it changed the database. The logs give the steps to go back.",
+      "not_published": "This release has no download for this system yet. Try again later, or update by hand.",
+      "not_writable": "infinidysk cannot write to its install folder. Give the folder to the user that runs infinidysk, or update by hand.",
+      "rate_limited": "The download server asked to slow down. Try again later.",
+      "start_failed": "The new version did not start. The previous version is running again.",
+      "start_timeout": "The new version was not ready in time, so infinidysk went back to the previous version.",
+      "swap_failed": "The files could not be replaced. The previous version is still installed.",
+      "too_large": "The download is larger than a release can be, so it was stopped. Update by hand.",
+      "unknown_key": "This release is signed with a key this version does not know. Update by hand once.",
+      "wrong_release": "The signature belongs to another release, so the download was removed. Try again later."
+    },
+    "step": {
+      "checking": "Checking {{version}}",
+      "downloading": "Downloading {{version}}",
+      "ready": "Downloaded {{version}}",
+      "restarting": "Installing {{version}}",
+      "verifying": "Verifying {{version}}"
     }
   }
 }
