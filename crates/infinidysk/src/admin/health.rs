@@ -268,14 +268,14 @@ pub(super) async fn get_action_needed(
 ) -> Result<Json<ActionNeededPage>, Fail> {
     let limit = q.limit.unwrap_or(ACTION_NEEDED_PAGE).min(ACTION_NEEDED_MAX);
     let offset = q.offset.unwrap_or(0);
-    let (files, total) = admin
+    let list = admin
         .queue
         .db()
         .action_needed(i64::from(limit), i64::from(offset))
         .await?;
-    let in_progress = admin.queue.db().awaiting_user_action().await?;
     Ok(Json(ActionNeededPage {
-        files: files
+        files: list
+            .files
             .into_iter()
             .map(|f| ActionNeededFile {
                 item_id: f.item.id.0,
@@ -289,8 +289,8 @@ pub(super) async fn get_action_needed(
                 path: f.item.path,
             })
             .collect(),
-        total,
-        in_progress,
+        total: list.total,
+        in_progress: list.in_progress,
     }))
 }
 

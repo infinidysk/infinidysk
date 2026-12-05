@@ -47,9 +47,9 @@ pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
 pub use handoffs::Handoff;
 pub use health::{
-    ActionNeeded, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded, HealthCheck,
-    HealthFilter, HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease, Repair,
-    Structural, UserAction, UserRequest,
+    ActionNeeded, ActionNeededList, Blocklisted, CheckVerdict, Finish, FirstCheck, Guarded,
+    HealthCheck, HealthFilter, HealthResult, HealthState, HealthStatus, Recheck, RejectedRelease,
+    Repair, Structural, UserAction, UserRequest,
 };
 pub use history::{HistoryEntry, HistoryQuery, JobStatus};
 pub use library::Conversion;
@@ -902,6 +902,15 @@ impl Db {
         match &self.pool {
             Pool::Sqlite(pool) => close_sqlite(pool, &self.sqlite_handles).await,
             Pool::Postgres(pool) => pool.close().await,
+        }
+    }
+
+    /// Starts a transaction whose reads all see one snapshot. A deferred SQLite one takes
+    /// it at the first read; Postgres needs repeatable read for it.
+    const fn begin_read(&self) -> &'static str {
+        match self.pool {
+            Pool::Sqlite(_) => "BEGIN",
+            Pool::Postgres(_) => "BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY",
         }
     }
 

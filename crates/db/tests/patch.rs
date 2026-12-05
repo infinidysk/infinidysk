@@ -1595,7 +1595,7 @@ async fn a_patch_reset_forgets_the_request_for_a_file_that_needed_action() {
             );
             needs_action().await;
             assert_eq!(
-                db.action_needed(10, 0).await.unwrap().0[0]
+                db.action_needed(10, 0).await.unwrap().files[0]
                     .requested
                     .map(|r| r.action),
                 Some(UserAction::Recheck)

@@ -304,13 +304,15 @@ pub(super) async fn files_that_need_action(db: &Db) {
         db.record_health_check(&row).await.expect("check");
     }
 
-    let (page, total) = db.action_needed(2, 0).await.expect("list");
+    let list = db.action_needed(2, 0).await.expect("list");
+    let (page, total) = (list.files, list.total);
     assert_eq!(total, 3);
     let ids: Vec<_> = page.iter().map(|f| f.item.id).collect();
     assert_eq!(ids, [new.id, mid.id], "newest first");
     assert_eq!((page[0].reason.as_deref(), &page[0].latest), (None, &None));
     assert_eq!(page[1].reason, None, "a routine check is not a reason");
-    let (page, total) = db.action_needed(2, 2).await.expect("list");
+    let list = db.action_needed(2, 2).await.expect("list");
+    let (page, total) = (list.files, list.total);
     assert_eq!(total, 3);
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].item.id, old.id);
@@ -525,8 +527,10 @@ pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
         );
     };
     let requested = |id: ItemId| async move {
-        let (files, _) = db.action_needed(1_000, 0).await.expect("list");
-        files
+        db.action_needed(1_000, 0)
+            .await
+            .expect("list")
+            .files
             .into_iter()
             .find(|file| file.item.id == id)
             .expect("listed")

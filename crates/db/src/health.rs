@@ -45,6 +45,21 @@ const AWAITING_USER_ACTION: &str = "SELECT CAST(COUNT(*) AS BIGINT) FROM items \
                                     WHERE user_action IS NOT NULL \
                                     AND health_state IN ($1, $2, $3, $4)";
 
+/// [`AWAITING_USER_ACTION`] with its states bound.
+fn bind_awaiting<'q, DB, O>(
+    query: sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>,
+) -> sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>
+where
+    DB: sqlx::Database,
+    i16: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    query
+        .bind(HealthState::Unchecked as i16)
+        .bind(HealthState::Suspect as i16)
+        .bind(HealthState::Repairing as i16)
+        .bind(HealthState::Hidden as i16)
+}
+
 /// Where an item is in the health state machine. Stored as `SMALLINT`; values must never
 /// change.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -708,44 +723,47 @@ impl Db {
     }
 
     /// One page of the files that need action (`limit` rows from `offset`), newest first,
-    /// and how many there are. The count is the one [`Self::health_summary`] gives.
-    pub async fn action_needed(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<ActionNeeded>, u64), Error> {
+    /// with how many there are and how many wait for what the user requested, all read
+    /// from one snapshot: a file is never both listed and waiting. The total is the one
+    /// [`Self::health_summary`] gives; the waiting count is [`Self::awaiting_user_action`].
+    pub async fn action_needed(&self, limit: i64, offset: i64) -> Result<ActionNeededList, Error> {
         let state = HealthState::ActionNeeded as i16;
         let directory = ItemKind::Directory as i16;
-        let (rows, total): (Vec<ActionNeededRow>, i64) = on!(self, pool => {
+        let (rows, total, in_progress): (Vec<ActionNeededRow>, i64, i64) = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_read()).await?;
             let rows = sqlx::query_as(STATE_PAGE)
                 .bind(state)
                 .bind(directory)
                 .bind(limit)
                 .bind(offset)
                 .bind(Repair::ActionNeeded as i16)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
             let total = sqlx::query_scalar(STATE_COUNT)
                 .bind(state)
                 .bind(directory)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await?;
-            (rows, total)
+            let in_progress = bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (rows, total, in_progress)
         });
         let files = rows
             .into_iter()
             .map(ActionNeeded::try_from)
             .collect::<Result<_, _>>()?;
-        Ok((files, total.cast_unsigned()))
+        Ok(ActionNeededList {
+            files,
+            total: total.cast_unsigned(),
+            in_progress: in_progress.cast_unsigned(),
+        })
     }
 
     /// How many files still wait for a re-check or a replacement the user requested.
     pub async fn awaiting_user_action(&self) -> Result<u64, Error> {
-        let count: i64 = on!(self, pool => sqlx::query_scalar(AWAITING_USER_ACTION)
-            .bind(HealthState::Unchecked as i16)
-            .bind(HealthState::Suspect as i16)
-            .bind(HealthState::Repairing as i16)
-            .bind(HealthState::Hidden as i16)
+        let count: i64 = on!(self, pool => bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
             .fetch_one(pool)
             .await?);
         Ok(count.cast_unsigned())
@@ -1032,6 +1050,17 @@ pub struct FirstCheck {
     pub defect: Option<Defect>,
     /// Asks for a media analysis.
     pub analyze: bool,
+}
+
+/// One page of [`Db::action_needed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionNeededList {
+    /// Newest first.
+    pub files: Vec<ActionNeeded>,
+    /// Files that need action, across all pages.
+    pub total: u64,
+    /// Files that wait for a re-check or a replacement the user requested.
+    pub in_progress: u64,
 }
 
 /// A file that needs action, as [`Db::action_needed`] lists it.
