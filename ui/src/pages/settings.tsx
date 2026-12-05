@@ -1033,7 +1033,9 @@ export function Settings() {
                       value={draft.queue.extra_blocklist}
                       locked={locked("queue.extra_blocklist")}
                       onChange={(extra_blocklist) => patch("queue", { extra_blocklist })}
-                      item="Blocked pattern"
+                      item={(n) => `Blocked pattern ${num(n)}`}
+                      remove={(n) => `Remove blocked pattern ${num(n)}`}
+                      add="Add pattern"
                       placeholder="*.txt"
                       empty="None. Only the built-in list applies."
                     />
@@ -1640,7 +1642,9 @@ export function Settings() {
                       value={draft.network.trusted_proxies}
                       locked={locked("network.trusted_proxies")}
                       onChange={(trusted_proxies) => patch("network", { trusted_proxies })}
-                      item="Trusted proxy"
+                      item={(n) => `Trusted proxy ${num(n)}`}
+                      remove={(n) => `Remove trusted proxy ${num(n)}`}
+                      add="Add proxy"
                       placeholder="172.18.0.0/16"
                       empty="None. Clients are shown by the address that connected."
                     />
