@@ -949,7 +949,7 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - A text with an element inside is one message with named tags, shown by `<Trans>`: `"Type <code>{{expected}}</code> to confirm"` with `components={{ code: <span className="font-mono" /> }}`. A tag the component does not name shows as text, so a catalog cannot add markup or links.
 - A lookup table at module level holds message IDs, typed `MessageKey`, and the component calls `t()` when it renders. Never call `t()` at module level.
 - Unit symbols (KB, MB, GB, TB, MB/s) are the same in every language and are not messages.
-- Not translated: the product name; technical values (paths, hosts, keys, IDs, versions); text the server writes (error messages, reasons, steps, log lines), which shows as it arrives; and text that leaves the page for a maintainer to read (exported diagnostics, a support pack), which stays English.
+- Not translated: the product name; technical values (paths, hosts, keys, IDs, versions); text the server writes (error messages, reasons, steps, log lines), which shows as it arrives inside an element with `lang="en"`, so a screen reader reads it as English on a translated page; and text that leaves the page for a maintainer to read (exported diagnostics, a support pack), which stays English.
 
 **Keys**
 
