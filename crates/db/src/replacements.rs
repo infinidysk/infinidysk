@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 
-use crate::{Change, DAY_MS, Db, Error, HealthResult, HealthState, Pool, Repair, on};
+use crate::{Change, DAY_MS, Db, Error, Guarded, HealthResult, HealthState, Pool, Repair, on};
 
 /// Automatic replacements one piece of media may have per [`REPLACEMENT_WINDOW_MS`].
 pub const REPLACEMENT_LIMIT: usize = 3;
@@ -774,6 +774,27 @@ impl Db {
     /// result ([`Self::finish_health`]). A `hidden` file already waits for its replacement
     /// and is left alone. `false` if there is no such file.
     pub async fn request_repair(&self, item: ItemId, now: i64) -> Result<bool, Error> {
+        let done = self.request_repair_from(item, now, None).await?;
+        Ok(done != Guarded::NotFound)
+    }
+
+    /// [`Self::request_repair`] only while `item` is in state `expected`, checked in the
+    /// same transaction, so a file that left it is not repaired.
+    pub async fn request_repair_in_state(
+        &self,
+        item: ItemId,
+        now: i64,
+        expected: HealthState,
+    ) -> Result<Guarded, Error> {
+        self.request_repair_from(item, now, Some(expected)).await
+    }
+
+    async fn request_repair_from(
+        &self,
+        item: ItemId,
+        now: i64,
+        expected: Option<HealthState>,
+    ) -> Result<Guarded, Error> {
         let since = now.saturating_sub(REPLACEMENT_WINDOW_MS);
         let state = "SELECT path, health_state FROM items WHERE id = $1";
         let locked = "SELECT path, health_state FROM items WHERE id = $1 FOR UPDATE";
@@ -796,8 +817,11 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some((path, state)) = row else {
-                return Ok(false);
+                return Ok(Guarded::NotFound);
             };
+            if expected.is_some_and(|expected| state != expected as i16) {
+                return Ok(Guarded::LeftState);
+            }
             if state != HealthState::Hidden as i16 {
                 let open: Option<Uuid> = sqlx::query_scalar(GRANT)
                     .bind(item.0)
@@ -829,7 +853,7 @@ impl Db {
         if found {
             self.notify(Change::Health);
         }
-        Ok(true)
+        Ok(Guarded::Applied)
     }
 
     /// Lets the next repair of `item` (at `path`) ask for a replacement past the limit,

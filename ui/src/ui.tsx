@@ -16,6 +16,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -588,6 +589,88 @@ export function Pager({ offset, more, onChange }: { offset: number; more: boolea
   );
 }
 
+/**
+ * The toolbar of a table whose rows can be selected: on the left how many are selected, with links to select every
+ * match once a whole page is selected and to clear the selection (`idle` when nothing is); on the right the bulk
+ * actions in `children`.
+ */
+export function SelectionBar({
+  selected,
+  total,
+  pageSelected,
+  onSelectAll,
+  onClear,
+  selectingAll,
+  idle,
+  children,
+}: {
+  selected: number;
+  total: number;
+  pageSelected: boolean;
+  onSelectAll: () => void;
+  onClear: () => void;
+  selectingAll?: boolean;
+  idle: ReactNode;
+  children: ReactNode;
+}) {
+  const link = "h-auto p-0";
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2">
+      <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">
+        {selected === 0 ? (
+          idle
+        ) : (
+          <>
+            {/* Rows come and go while ids stay selected, so equal counts do not prove that every row is selected:
+                the bar never says "all", and Select all stays offered to take the current list again. */}
+            <span>{selected.toLocaleString()} selected</span>
+            {pageSelected && (
+              <Button variant="link" size="sm" className={link} disabled={selectingAll} onClick={onSelectAll}>
+                {selectingAll && <Loader2 className="animate-spin" />}
+                Select all {total.toLocaleString()}
+              </Button>
+            )}
+            <Button variant="link" size="sm" className={link} onClick={onClear}>
+              Clear selection
+            </Button>
+          </>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">{children}</div>
+    </div>
+  );
+}
+
+/** The header checkbox of a selectable table: selects the rows `ids` on this page, or clears them when all are. */
+export function PageCheckbox({
+  ids,
+  selected,
+  onChange,
+  label = "Select every row on this page",
+}: {
+  ids: string[];
+  selected: ReadonlySet<string>;
+  onChange: (next: Set<string>) => void;
+  label?: string;
+}) {
+  const on = ids.filter((id) => selected.has(id)).length;
+  const all = ids.length > 0 && on === ids.length;
+  return (
+    <Checkbox
+      aria-label={label}
+      checked={all ? true : on > 0 ? "indeterminate" : false}
+      onCheckedChange={() => {
+        const next = new Set(selected);
+        for (const id of ids) {
+          if (all) next.delete(id);
+          else next.add(id);
+        }
+        onChange(next);
+      }}
+    />
+  );
+}
+
 /** An icon-only button whose `label` is both its accessible name and its tooltip. */
 export function IconButton({
   label,
@@ -650,6 +733,7 @@ export function ConfirmDialog({
   message,
   confirm,
   onConfirm,
+  variant = "destructive",
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -657,6 +741,8 @@ export function ConfirmDialog({
   message: ReactNode;
   confirm: string;
   onConfirm: () => void;
+  /** `default` for a confirmation that deletes nothing. */
+  variant?: "default" | "destructive";
 }) {
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -667,7 +753,7 @@ export function ConfirmDialog({
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+          <AlertDialogAction variant={variant} onClick={onConfirm}>
             {confirm}
           </AlertDialogAction>
         </AlertDialogFooter>

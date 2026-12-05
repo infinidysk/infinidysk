@@ -1,15 +1,19 @@
 //! Health states, files that need action, check history, schedule and rejected releases.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Query, State};
-use infinidysk_db::{HealthCheck, HealthFilter, HealthResult, HealthState, Recheck, Repair};
+use infinidysk_core::ItemId;
+use infinidysk_db::{
+    Guarded, HealthCheck, HealthFilter, HealthResult, HealthState, Recheck, Repair,
+};
 use serde::{Deserialize, Serialize};
 use utoipa::{IntoParams, ToSchema};
 use uuid::Uuid;
 
-use super::{Admin, DEFAULT_PAGE, Fail, MAX_PAGE, Page};
+use super::{Admin, ApiError, DEFAULT_PAGE, Fail, MAX_PAGE, Page};
 use crate::files;
 
 #[derive(Serialize, Deserialize, ToSchema, Clone, Copy)]
@@ -251,6 +255,127 @@ pub(super) async fn get_action_needed(
             .collect(),
         total,
     }))
+}
+
+/// What to do with files that need action.
+#[derive(Deserialize, ToSchema, Clone, Copy, Debug)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionNeededAction {
+    /// Start over: unchecked, with the repair budget reset and a check due soon.
+    Check,
+    /// Ask the Arr that imported the file for a different release now.
+    Repair,
+    /// Delete the file from the library.
+    Remove,
+}
+
+#[derive(Deserialize, ToSchema)]
+pub struct ActionNeededRequest {
+    action: ActionNeededAction,
+    /// The files the user confirmed, 1 to 1000. Each one is acted on only while it still
+    /// needs action; the others are skipped and counted.
+    ids: Vec<Uuid>,
+}
+
+/// Why a file was left alone.
+#[derive(Serialize, ToSchema, Clone, Copy, Debug, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum SkipReason {
+    /// It is no longer in the library.
+    NotFound,
+    /// It no longer needs action.
+    LeftState,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Skipped {
+    reason: SkipReason,
+    files: u64,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct ActionNeededResult {
+    /// Files the action was applied to; each one's write committed.
+    applied: u64,
+    /// Files left alone, per reason; reasons without files are left out.
+    skipped: Vec<Skipped>,
+    /// Files not attempted because a write failed; send them again to retry.
+    unfinished: Vec<Uuid>,
+    /// Why the request stopped before the end; `null` when every file was attempted.
+    error: Option<String>,
+}
+
+/// Re-checks, replaces or removes files that need action.
+///
+/// Files are handled in order, one write each. A file that no longer needs action is not
+/// touched. A failed write stops the request: the files done so far stay done, and the
+/// rest come back in `unfinished`.
+#[utoipa::path(post, path = "/api/v1/health/action-needed", tag = "health",
+    request_body = ActionNeededRequest,
+    responses((status = 200, body = ActionNeededResult), (status = 400, body = ApiError)))]
+pub(super) async fn post_action_needed(
+    State(admin): State<Arc<Admin>>,
+    Json(req): Json<ActionNeededRequest>,
+) -> Result<Json<ActionNeededResult>, Fail> {
+    if req.ids.is_empty() || req.ids.len() > ACTION_NEEDED_MAX as usize {
+        return Err(Fail::Bad(format!("send 1 to {ACTION_NEEDED_MAX} file ids")));
+    }
+    let mut seen = HashSet::new();
+    let ids: Vec<Uuid> = req.ids.into_iter().filter(|id| seen.insert(*id)).collect();
+    let db = admin.queue.db();
+    let (mut applied, mut gone, mut moved) = (0, 0, 0);
+    let mut stopped = None;
+    for (n, &id) in ids.iter().enumerate() {
+        let item = ItemId(id);
+        let done = match req.action {
+            ActionNeededAction::Check => admin.health.recheck_action_needed(item).await,
+            ActionNeededAction::Repair => admin.health.repair_action_needed(item).await,
+            ActionNeededAction::Remove => db
+                .delete_item_in_state(item, HealthState::ActionNeeded)
+                .await
+                .map_err(Into::into),
+        };
+        match done {
+            Ok(Guarded::Applied) => applied += 1,
+            Ok(Guarded::NotFound) => gone += 1,
+            Ok(Guarded::LeftState) => moved += 1,
+            Err(error) => {
+                let reason = chain(&error);
+                tracing::warn!(action = ?req.action, done = applied, reason = %reason, "stopped acting on files that need action");
+                stopped = Some((n, reason));
+                break;
+            }
+        }
+    }
+    if matches!(req.action, ActionNeededAction::Remove) && applied > 0 {
+        tracing::info!(files = applied, "removed files that needed action");
+    }
+    let skipped = [(SkipReason::LeftState, moved), (SkipReason::NotFound, gone)]
+        .into_iter()
+        .filter(|&(_, files)| files > 0)
+        .map(|(reason, files)| Skipped { reason, files })
+        .collect();
+    let (unfinished, error) = match stopped {
+        Some((n, reason)) => (
+            ids[n..].to_vec(),
+            Some(format!("a database write failed: {reason}")),
+        ),
+        None => (Vec::new(), None),
+    };
+    Ok(Json(ActionNeededResult {
+        applied,
+        skipped,
+        unfinished,
+        error,
+    }))
+}
+
+/// `error` and its causes, outermost first.
+fn chain(error: &infinidysk_health::Error) -> String {
+    std::iter::successors(Some(error as &dyn std::error::Error), |e| e.source())
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(": ")
 }
 
 /// A health check result in the history.
