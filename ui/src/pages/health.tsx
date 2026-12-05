@@ -303,9 +303,12 @@ function confirmation(
     case "repair":
       return {
         title: one ? "Try another replacement for this file?" : `Try another replacement for ${files(n)}?`,
-        message: one
-          ? `The file's Arr is asked for a different release. The file is hidden until its replacement arrives.${unowned}`
-          : `Each file's Arr is asked for a different release. A file is hidden until its replacement arrives.${unowned}`,
+        // Confirming only queues the attempt: automatic repair decides, and may give up before it asks an Arr.
+        message: `${
+          one
+            ? "This queues a replacement attempt. If the file's Arr starts a replacement, the file is hidden while it waits. If automatic repair cannot replace it, for example after repeated replacements brought no working copy, it comes back here."
+            : "This queues a replacement attempt for each file. A file whose Arr starts a replacement is hidden while it waits. A file automatic repair cannot replace, for example after repeated replacements brought no working copy, comes back here."
+        }${autoRepair ? "" : ` This needs automatic repair to be on; with it off, ${one ? "the file comes" : "the files come"} back here.`}${unowned}`,
         confirm: "Try another replacement",
       };
     case "remove":
@@ -456,7 +459,7 @@ function Attention() {
       <p className="text-muted-foreground mb-3">
         Automatic repair gave up on these files.{" "}
         {autoRepair !== false ? (
-          "Re-check starts the check and repair again. Try another replacement asks the Arr for a different release now."
+          "Re-check starts the check and repair again. Try another replacement queues a request to the Arr for a different release."
         ) : (
           <>
             <Link to="/settings/health" className="text-foreground underline underline-offset-4">

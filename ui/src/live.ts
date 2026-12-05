@@ -15,7 +15,7 @@ const browserTimer: Timer = {
   clearTimeout: (id) => window.clearTimeout(id),
 };
 
-type Target = "queue" | "history" | "health" | "summary" | "par2" | "file" | "other";
+type Target = "queue" | "history" | "health" | "summary" | "needs" | "par2" | "file" | "other";
 
 const lists = new Set(["queue", "history", "health", "par2", "par2-jobs", "file"]);
 
@@ -23,8 +23,11 @@ const targets: Record<Target, InvalidateQueryFilters> = {
   queue: { queryKey: ["queue"] },
   history: { queryKey: ["history"] },
   // The summary is its own target: it is the slow query, and both history and health changes move it.
-  health: { queryKey: ["health"], predicate: (query) => query.queryKey[1] !== "summary" },
+  health: { queryKey: ["health"], predicate: (query) => !["summary", "action-needed"].includes(String(query.queryKey[1])) },
   summary: { queryKey: ["health", "summary"], exact: true },
+  // The Needs action list is its own target for the same reason: a deleted file leaves it, and a delete reports a
+  // history change only.
+  needs: { queryKey: ["health", "action-needed"] },
   // PAR2 checks and repairs change file health, so they follow health events.
   par2: { predicate: (query) => ["par2", "par2-jobs"].includes(String(query.queryKey[0])) },
   // A published repair changes one file's segments and health. File lists can be large,
@@ -37,11 +40,11 @@ const targets: Record<Target, InvalidateQueryFilters> = {
 const marks: Record<string, Target[]> = {
   queue: ["queue"],
   // Deleting a file reports a history change only.
-  history: ["history", "summary"],
-  health: ["health", "summary", "par2", "file"],
-  resync: ["queue", "history", "health", "summary", "par2", "file", "other"],
+  history: ["history", "summary", "needs"],
+  health: ["health", "summary", "needs", "par2", "file"],
+  resync: ["queue", "history", "health", "summary", "needs", "par2", "file", "other"],
   // Only list changes are sent as events, so only lists can have been missed.
-  reconnect: ["queue", "history", "health", "summary", "par2", "file"],
+  reconnect: ["queue", "history", "health", "summary", "needs", "par2", "file"],
 };
 
 /** Refreshes one target at most once per gap, and once more for changes that arrive while it runs. */
