@@ -367,12 +367,15 @@ function Attention() {
     queryFn: () => body(api.GET("/api/v1/health/action-needed", { params: { query } })),
     placeholderData: keepPreviousData,
   });
-  const total = list.data?.total ?? 0;
-  const inProgress = list.data?.in_progress ?? 0;
-  // Handled files leave the list; once a page empties, show the one before it.
+  const data = list.data;
+  const total = data?.total ?? 0;
+  const inProgress = data?.in_progress ?? 0;
+  // Handled files leave the list; once a page empties, show the one before it. Only a settled response
+  // clamps: a cached or placeholder page can carry an older total than the list has now.
+  const settled = !list.isFetching;
   useEffect(() => {
-    if (list.data) setOffset((current) => pageWithin(current, list.data.total));
-  }, [list.data]);
+    if (data && settled) setOffset((current) => pageWithin(current, data.total));
+  }, [data, settled]);
   const act = useMutation({
     mutationFn: ({ action, ids }: { action: Action; ids: string[] }) => actOn(action, ids),
     onMutate: () => {
@@ -413,8 +416,16 @@ function Attention() {
       setSelectingAll(false);
     }
   };
-  if (!list.data || (total === 0 && inProgress === 0 && !outcome)) return null;
-  const page = list.data.files;
+  // The list has nothing to say until it has files, so it shows no loading state; a failure it does show.
+  if (!data || (total === 0 && inProgress === 0 && !outcome)) {
+    return list.isError ? (
+      <section className="mb-6">
+        <h2 className="mb-3 font-medium">Needs action</h2>
+        <Failure error={list.error} />
+      </section>
+    ) : null;
+  }
+  const page = data.files;
   const ids = page.map((file) => file.item_id);
   const chosen = [...selected];
   const busy = act.isPending;
@@ -441,6 +452,7 @@ function Attention() {
         )}{" "}
         Remove deletes the file.{deletesUnowned && " A file that no Arr imported is deleted when it is still broken."}
       </p>
+      {list.isError && <Failure error={list.error} className="mb-3" />}
       {inProgress > 0 && (
         <p className="text-muted-foreground mb-3 tabular-nums">
           {inProgress === 1 ? "1 file is" : `${inProgress.toLocaleString()} files are`} waiting for a re-check or a
@@ -512,7 +524,8 @@ function Attention() {
               <TableBody>
                 {page.map((file) => {
                   const id = file.item_id;
-                  const why = file.reason ?? file.latest?.message;
+                  // Once the check that gave up is pruned, the newest check says something else: label it.
+                  const why = file.reason ?? (file.latest?.message && `Last check: ${file.latest.message}`);
                   return (
                     <TableRow key={id} data-state={selected.has(id) ? "selected" : undefined}>
                       <TableCell className="w-8">
