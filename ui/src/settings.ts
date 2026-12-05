@@ -1,5 +1,6 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, body, HttpError, type Schemas } from "./api/client";
+import i18n from "./i18n";
 
 export type Settings = Schemas["Settings"];
 
@@ -31,9 +32,9 @@ export function usePatchSettings() {
         try {
           client.setQueryData(["settings"], await body(api.GET("/api/v1/settings")));
         } catch {
-          throw new HttpError(409, "Settings changed elsewhere since this page loaded, and reloading them failed. Reload the page, then make the change again.");
+          throw new HttpError(409, i18n.t("settings.conflict.reload_failed"));
         }
-        throw new HttpError(409, "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again.");
+        throw new HttpError(409, i18n.t("settings.conflict.reloaded"));
       }
     },
     onSuccess: (view, { changes }) => {
@@ -96,7 +97,7 @@ export async function waitForRestart(
     }
   };
   for (;;) {
-    if (deadline != null && Date.now() >= deadline) throw new Error("infinidysk has not come back after 5 minutes; check its logs");
+    if (deadline != null && Date.now() >= deadline) throw new Error(i18n.t("settings.restart.timeout"));
     await new Promise((resolve) => setTimeout(resolve, pollMs));
     const status = await get(api.GET("/api/v1/status", { signal: AbortSignal.timeout(POLL_REQUEST_MS) }));
     if (status?.status === 401) return "signed-out";
@@ -113,7 +114,7 @@ export async function waitForRestart(
       const backups = await get(api.GET("/api/v1/backups", { signal: AbortSignal.timeout(POLL_REQUEST_MS) }));
       if (backups?.status === 401) return "signed-out";
       const mine = backups?.data?.attempt?.id === attempt ? backups.data.attempt : null;
-      if (mine?.state === "failed") throw new Error(mine.reason ?? "The restore failed.");
+      if (mine?.state === "failed") throw new Error(mine.reason ?? i18n.t("settings.restore_failed"));
       staging = mine?.state === "staging";
     }
     if (staging) deadline = null;
@@ -178,6 +179,6 @@ export async function copyText(text: string): Promise<void> {
     if (active instanceof HTMLElement) active.focus({ preventScroll: true });
   }
   if (copied) return;
-  window.prompt("Copy text", text);
-  throw new Error("Automatic copying was blocked by the browser");
+  window.prompt(i18n.t("settings.copy.prompt"), text);
+  throw new Error(i18n.t("settings.copy.blocked"));
 }
