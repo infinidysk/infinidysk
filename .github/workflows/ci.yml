@@ -123,6 +123,11 @@ jobs:
           cache-dependency-path: ui/package-lock.json
       - run: npm ci && npm run build
         working-directory: ui
+      # The English catalog matches the keys the UI uses, and converted files hold no text outside it.
+      # The answer is the same on every architecture, so check it once.
+      - run: npm run i18n
+        if: matrix.runner == 'ubuntu-26.04'
+        working-directory: ui
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - run: cargo build --release --locked

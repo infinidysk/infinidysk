@@ -6,6 +6,7 @@ import { HttpError } from "./api/client";
 import { authKey, Gate, Spinner } from "./auth";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import "./i18n";
 import "./theme";
 import "./index.css";
 

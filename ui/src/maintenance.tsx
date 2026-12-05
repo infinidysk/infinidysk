@@ -356,7 +356,9 @@ function UnreadScope({
           value={value.unread_categories}
           locked={locked("maintenance.unread_categories")}
           onChange={(unread_categories) => onChange({ ...value, unread_categories })}
-          item="Category folder"
+          item={(n) => `Category folder ${n}`}
+          remove={(n) => `Remove category folder ${n}`}
+          add="Add folder"
           placeholder="manual"
           empty="All eligible category folders"
         />

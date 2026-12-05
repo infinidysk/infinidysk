@@ -1,0 +1,114 @@
+{
+  "common": {
+    "advanced_settings": "Advanced settings",
+    "cancel": "Cancel",
+    "close": "Close",
+    "discard": {
+      "confirm": "Discard changes",
+      "description": "Your unsaved changes will be lost.",
+      "keep": "Keep editing",
+      "title": "Discard changes?"
+    },
+    "more_actions": "More actions for {{name}}",
+    "pager": {
+      "next": "Next",
+      "page": "Page {{page}}",
+      "previous": "Previous"
+    },
+    "selection": {
+      "clear": "Clear selection",
+      "select_all_one": "Select all {{count}}",
+      "select_all_other": "Select all {{count}}",
+      "select_page": "Select every row on this page",
+      "selected_one": "{{count}} selected",
+      "selected_other": "{{count}} selected"
+    },
+    "set_by_environment": "Set by environment",
+    "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
+  },
+  "health": {
+    "check": {
+      "damaged": "Broken container",
+      "degraded": "Degraded",
+      "healthy": "Healthy",
+      "inconclusive": "Inconclusive",
+      "missing": "Missing articles"
+    },
+    "repair": {
+      "action_needed": "Needs action",
+      "deleted": "Deleted",
+      "replaced": "Replaced",
+      "replacement_requested": "Replacement requested"
+    },
+    "state": {
+      "action_needed": "Needs action",
+      "degraded": "Degraded",
+      "healthy": "Healthy",
+      "hidden": "Hidden",
+      "ignored": "Ignored",
+      "repairing": "Repairing",
+      "suspect": "Suspect",
+      "unchecked": "Unchecked"
+    }
+  },
+  "layout": {
+    "account": {
+      "auth_off": "Authentication off",
+      "sign_out": "Sign out"
+    },
+    "count": {
+      "action_needed_one": "{{count}} need action",
+      "action_needed_other": "{{count}} need action",
+      "arr_issues_one": "{{count}} download needs you in the Arr",
+      "arr_issues_other": "{{count}} downloads need you in the Arr",
+      "in_queue_one": "{{count}} in queue",
+      "in_queue_other": "{{count}} in queue"
+    },
+    "main_nav": "Main",
+    "menu": {
+      "close": "Close menu",
+      "open": "Open menu"
+    },
+    "nav": {
+      "explorer": "Explorer",
+      "health": "Health",
+      "overview": "Overview",
+      "queue": "Queue",
+      "settings": "Settings",
+      "stats": "Stats",
+      "system": "System"
+    },
+    "new_build": {
+      "pending": "This tab still runs the previous version. It reloads when you change pages.",
+      "reload": "Reload now",
+      "stuck": "Reloading still loads the previous version, so a cache between this browser and infinidysk serves an old copy of the page. Clear this site’s data in the browser, or the cache of your reverse proxy.",
+      "title": "infinidysk was updated"
+    },
+    "now": {
+      "connections": "Connections",
+      "files_open_one": "{{count}} file open",
+      "files_open_other": "{{count}} files open",
+      "warm_one": "{{count}} warm",
+      "warm_other": "{{count}} warm"
+    },
+    "page_error": {
+      "reload": "Reload page",
+      "title": "This page failed to load"
+    },
+    "skip_to_content": "Skip to content",
+    "theme": {
+      "dark": "Dark",
+      "label": "Theme",
+      "light": "Light",
+      "system": "System"
+    },
+    "version": {
+      "built_after": "{{build}}, built after {{version}}",
+      "built_after_commit": "{{build}}, built after {{version}} from {{commit}}",
+      "link": "infinidysk {{version}}. System",
+      "link_channel": "infinidysk {{channel}} build {{version}}. System",
+      "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
+      "link_update": "infinidysk {{version}}. System. Update available"
+    }
+  }
+}

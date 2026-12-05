@@ -23,6 +23,7 @@ import {
   X,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
@@ -45,6 +46,7 @@ import {
   Empty,
   Failure,
   healthStates,
+  healthTones,
   IconButton,
   InfoTip,
   Loading,
@@ -74,11 +76,11 @@ async function files(query: Filters) {
 }
 
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
+  const { t } = useTranslation();
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
-  const [label, tone] = healthStates[entry.state];
   return (
-    <Status tone={tone} compact={compact}>
-      {label}
+    <Status tone={healthTones[entry.state]} compact={compact}>
+      {t(healthStates[entry.state])}
     </Status>
   );
 }
@@ -827,6 +829,7 @@ function Details({
 }
 
 export function Explorer() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   // Links from other pages open one file (`?item=<id>&search=<name>`), or search and open a lone hit.
   const [params] = useSearchParams();
@@ -994,9 +997,9 @@ export function Explorer() {
             </SelectTrigger>
             <SelectContent>
               <SelectItem value={ANY}>Any health</SelectItem>
-              {Object.entries(healthStates).map(([value, [label]]) => (
+              {Object.entries(healthStates).map(([value, label]) => (
                 <SelectItem key={value} value={value}>
-                  {label}
+                  {t(label)}
                 </SelectItem>
               ))}
             </SelectContent>
@@ -1080,7 +1083,7 @@ export function Explorer() {
                 <SelectItem value={ANY}>Any repair</SelectItem>
                 {Object.entries(checkRepairs).map(([value, label]) => (
                   <SelectItem key={value} value={value}>
-                    {label ?? "None"}
+                    {label ? t(label) : "None"}
                   </SelectItem>
                 ))}
               </SelectContent>

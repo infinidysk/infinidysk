@@ -7,6 +7,7 @@
 <script type="module">
   import { act, createElement } from "react";
   import { createRoot } from "react-dom/client";
+  import "/src/i18n.ts";
   const originalFetch = globalThis.fetch;
   const originalNow = Date.now;
   const check = (condition, message) => {
