@@ -504,7 +504,7 @@ function Attention() {
       const ids = await allIds();
       if (selection.current === started) setSelected(new Set(ids));
     } catch (error) {
-      toast.error(t("health.attention.select_all_failed", { error: errorText(error) }));
+      toast.error(<Trans i18nKey="health.attention.select_all_failed" values={{ error: errorText(error) }} components={errorTag} />);
     } finally {
       setSelectingAll(false);
     }

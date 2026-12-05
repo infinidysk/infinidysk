@@ -525,7 +525,9 @@ function RemoveDialog({
     onError: (error, { path, session: started }) => {
       // The dialog that would show this failure is gone, so report it here.
       if (started !== session.current) {
-        toast.error(t("explorer.remove.failed", { path, error: error.message }));
+        toast.error(
+          <Trans i18nKey="explorer.remove.failed" values={{ path, error: error.message }} components={{ error: <span lang="en" /> }} />,
+        );
         return;
       }
       // What the item holds changed since the preview: count again and ask for the new count.
