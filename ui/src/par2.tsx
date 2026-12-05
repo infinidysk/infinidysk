@@ -1,5 +1,4 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import type { TFunction } from "i18next";
 import { useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
@@ -26,40 +25,101 @@ export const Par2State = {
 
 type Par2StateName = (typeof Par2State)[keyof typeof Par2State];
 
-/** What each state is called in a status line. */
-const stateNames: Record<Par2StateName, MessageKey> = {
-  queued: "par2.state.queued",
-  running: "par2.state.running",
-  available: "par2.state.available",
-  verified: "par2.state.verified",
-  repaired: "par2.state.repaired",
-  deferred: "par2.state.deferred",
-  damaged: "par2.state.damaged",
-  unavailable: "par2.state.unavailable",
-  failed: "par2.state.failed",
-  cancelled: "par2.state.cancelled",
+/**
+ * One complete message for each kind of job and known state, so a translator can choose the
+ * state's form for each sentence. A state the UI does not know yet shows as the server sends it.
+ */
+/** "Availability: running". */
+const verifyStatus: Record<Par2StateName, MessageKey> = {
+  queued: "par2.status.verify.queued",
+  running: "par2.status.verify.running",
+  available: "par2.status.verify.available",
+  verified: "par2.status.verify.verified",
+  repaired: "par2.status.verify.repaired",
+  deferred: "par2.status.verify.deferred",
+  damaged: "par2.status.verify.damaged",
+  unavailable: "par2.status.verify.unavailable",
+  failed: "par2.status.verify.failed",
+  cancelled: "par2.status.verify.cancelled",
 };
 
-/** The name of a state; one the UI does not know yet shows as the server sends it. */
-const stateName = (t: TFunction, state: string) =>
-  Object.hasOwn(stateNames, state) ? t(stateNames[state as Par2StateName]) : state;
+/** "PAR2 repair: running". */
+const repairStatus: Record<Par2StateName, MessageKey> = {
+  queued: "par2.status.repair.queued",
+  running: "par2.status.repair.running",
+  available: "par2.status.repair.available",
+  verified: "par2.status.repair.verified",
+  repaired: "par2.status.repair.repaired",
+  deferred: "par2.status.repair.deferred",
+  damaged: "par2.status.repair.damaged",
+  unavailable: "par2.status.repair.unavailable",
+  failed: "par2.status.repair.failed",
+  cancelled: "par2.status.repair.cancelled",
+};
 
-/** "Availability: running — reason", with the server's reason marked as English. */
-function JobStatusText({ job }: { job: Schemas["Par2Job"] }) {
+/** "Availability for <file>: running". */
+const verifyAnnouncement: Record<Par2StateName, MessageKey> = {
+  queued: "par2.announce.verify.queued",
+  running: "par2.announce.verify.running",
+  available: "par2.announce.verify.available",
+  verified: "par2.announce.verify.verified",
+  repaired: "par2.announce.verify.repaired",
+  deferred: "par2.announce.verify.deferred",
+  damaged: "par2.announce.verify.damaged",
+  unavailable: "par2.announce.verify.unavailable",
+  failed: "par2.announce.verify.failed",
+  cancelled: "par2.announce.verify.cancelled",
+};
+
+/** "PAR2 repair for <file>: running". */
+const repairAnnouncement: Record<Par2StateName, MessageKey> = {
+  queued: "par2.announce.repair.queued",
+  running: "par2.announce.repair.running",
+  available: "par2.announce.repair.available",
+  verified: "par2.announce.repair.verified",
+  repaired: "par2.announce.repair.repaired",
+  deferred: "par2.announce.repair.deferred",
+  damaged: "par2.announce.repair.damaged",
+  unavailable: "par2.announce.repair.unavailable",
+  failed: "par2.announce.repair.failed",
+  cancelled: "par2.announce.repair.cancelled",
+};
+
+const known = (state: string): state is Par2StateName => Object.hasOwn(verifyStatus, state);
+
+const english = { state: <span lang="en" /> };
+
+/** "Availability: running", without the reason. */
+function JobState({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
-  const state = stateName(t, job.state);
-  const reason = { reason: <span lang="en" /> };
+  const { state } = job;
   if (job.verify_only) {
-    return job.reason ? (
-      <Trans i18nKey="par2.status.verify_reason" values={{ state, reason: job.reason }} components={reason} />
+    return known(state) ? (
+      t(verifyStatus[state])
     ) : (
-      t("par2.status.verify", { state })
+      <Trans i18nKey="par2.status.verify_unknown" values={{ state }} components={english} />
     );
   }
-  return job.reason ? (
-    <Trans i18nKey="par2.status.repair_reason" values={{ state, reason: job.reason }} components={reason} />
+  return known(state) ? (
+    t(repairStatus[state])
   ) : (
-    t("par2.status.repair", { state })
+    <Trans i18nKey="par2.status.repair_unknown" values={{ state }} components={english} />
+  );
+}
+
+/** The job's state, then the server's reason marked as English. */
+function JobStatusText({ job }: { job: Schemas["Par2Job"] }) {
+  return (
+    <>
+      <span>
+        <JobState job={job} />
+      </span>
+      {job.reason && (
+        <span lang="en" className="break-words">
+          {job.reason}
+        </span>
+      )}
+    </>
   );
 }
 
@@ -162,9 +222,7 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
           return (
             job && (
               <div key={String(verify)} className="flex flex-wrap items-center gap-2">
-                <span>
-                  <JobStatusText job={job} />
-                </span>
+                <JobStatusText job={job} />
                 <JobProgress job={job} />
                 {pending(job) && (
                   <Button
@@ -186,27 +244,51 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   );
 }
 
-function describe(t: TFunction, job: Schemas["Par2Job"]) {
-  const values = { file: job.file_path ?? job.id, state: stateName(t, job.state) };
-  const reason = job.reason;
+/** "Availability for <file>: running", then the server's reason marked as English. */
+function JobAnnouncement({ job }: { job: Schemas["Par2Job"] }) {
+  const { t } = useTranslation();
+  const file = job.file_path ?? job.id;
+  const { state } = job;
+  let text;
   if (job.verify_only) {
-    return reason ? t("par2.announce.verify_reason", { ...values, reason }) : t("par2.announce.verify", values);
+    text = known(state) ? (
+      t(verifyAnnouncement[state], { file })
+    ) : (
+      <Trans i18nKey="par2.announce.verify_unknown" values={{ file, state }} components={english} />
+    );
+  } else {
+    text = known(state) ? (
+      t(repairAnnouncement[state], { file })
+    ) : (
+      <Trans i18nKey="par2.announce.repair_unknown" values={{ file, state }} components={english} />
+    );
   }
-  return reason ? t("par2.announce.repair_reason", { ...values, reason }) : t("par2.announce.repair", values);
+  return (
+    <>
+      <span className="block">{text}</span>
+      {job.reason && (
+        <span lang="en" className="block">
+          {job.reason}
+        </span>
+      )}
+    </>
+  );
 }
 
-/** The latest change of a listed job's state or reason, for a polite live region. */
+/** What an announcement compares: a job is announced when its state or reason changes. */
+const announced = (job: Schemas["Par2Job"]) => JSON.stringify([job.verify_only, job.state, job.reason ?? null]);
+
+/** The latest listed job whose state or reason changed, for a polite live region. */
 function useJobAnnouncement(jobs?: Schemas["Par2Job"][]) {
-  const { t } = useTranslation();
   const [seen, setSeen] = useState(jobs);
-  const [announcement, setAnnouncement] = useState("");
+  const [changed, setChanged] = useState<Schemas["Par2Job"]>();
   if (jobs !== seen) {
     setSeen(jobs);
-    const before = new Map(seen?.map((job) => [job.id, describe(t, job)]));
-    const changed = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== describe(t, job));
-    if (changed) setAnnouncement(describe(t, changed));
+    const before = new Map(seen?.map((job) => [job.id, announced(job)]));
+    const next = jobs?.find((job) => before.has(job.id) && before.get(job.id) !== announced(job));
+    if (next) setChanged(next);
   }
-  return announcement;
+  return changed;
 }
 
 export function Par2Jobs() {
@@ -251,7 +333,7 @@ export function Par2Jobs() {
           : t("par2.jobs.pending_storage", { count: pending_jobs, size: bytes(storage_used_bytes) })}
       </p>
       <p role="status" className="sr-only">
-        {announcement}
+        {announcement && <JobAnnouncement job={announcement} />}
       </p>
       {cancelJob.isError && <Failure error={cancelJob.error} />}
 
@@ -269,9 +351,7 @@ export function Par2Jobs() {
                   <span className="min-w-0 break-all">{job.file_path ?? t("par2.jobs.source_set", { id: job.id })}</span>
                 )}
                 <span>
-                  {job.verify_only
-                    ? t("par2.status.verify", { state: stateName(t, job.state) })
-                    : t("par2.status.repair", { state: stateName(t, job.state) })}
+                  <JobState job={job} />
                 </span>
                 {pending(job) && (
                   <Button

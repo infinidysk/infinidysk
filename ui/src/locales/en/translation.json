@@ -514,10 +514,32 @@
       "repair_title": "Repair original articles?"
     },
     "announce": {
-      "repair": "PAR2 repair for {{file}}: {{state}}",
-      "repair_reason": "PAR2 repair for {{file}}: {{state}} — {{reason}}",
-      "verify": "Availability for {{file}}: {{state}}",
-      "verify_reason": "Availability for {{file}}: {{state}} — {{reason}}"
+      "repair": {
+        "available": "PAR2 repair for {{file}}: available",
+        "cancelled": "PAR2 repair for {{file}}: cancelled",
+        "damaged": "PAR2 repair for {{file}}: damaged",
+        "deferred": "PAR2 repair for {{file}}: deferred",
+        "failed": "PAR2 repair for {{file}}: failed",
+        "queued": "PAR2 repair for {{file}}: queued",
+        "repaired": "PAR2 repair for {{file}}: repaired",
+        "running": "PAR2 repair for {{file}}: running",
+        "unavailable": "PAR2 repair for {{file}}: unavailable",
+        "verified": "PAR2 repair for {{file}}: verified"
+      },
+      "repair_unknown": "PAR2 repair for {{file}}: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability for {{file}}: available",
+        "cancelled": "Availability for {{file}}: cancelled",
+        "damaged": "Availability for {{file}}: damaged",
+        "deferred": "Availability for {{file}}: deferred",
+        "failed": "Availability for {{file}}: failed",
+        "queued": "Availability for {{file}}: queued",
+        "repaired": "Availability for {{file}}: repaired",
+        "running": "Availability for {{file}}: running",
+        "unavailable": "Availability for {{file}}: unavailable",
+        "verified": "Availability for {{file}}: verified"
+      },
+      "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
     },
     "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
     "jobs": {
@@ -548,23 +570,33 @@
       "saved": "{{size}} saved",
       "verified": "{{size}} verified"
     },
-    "state": {
-      "available": "available",
-      "cancelled": "cancelled",
-      "damaged": "damaged",
-      "deferred": "deferred",
-      "failed": "failed",
-      "queued": "queued",
-      "repaired": "repaired",
-      "running": "running",
-      "unavailable": "unavailable",
-      "verified": "verified"
-    },
     "status": {
-      "repair": "PAR2 repair: {{state}}",
-      "repair_reason": "PAR2 repair: {{state}} — <reason>{{reason}}</reason>",
-      "verify": "Availability: {{state}}",
-      "verify_reason": "Availability: {{state}} — <reason>{{reason}}</reason>"
+      "repair": {
+        "available": "PAR2 repair: available",
+        "cancelled": "PAR2 repair: cancelled",
+        "damaged": "PAR2 repair: damaged",
+        "deferred": "PAR2 repair: deferred",
+        "failed": "PAR2 repair: failed",
+        "queued": "PAR2 repair: queued",
+        "repaired": "PAR2 repair: repaired",
+        "running": "PAR2 repair: running",
+        "unavailable": "PAR2 repair: unavailable",
+        "verified": "PAR2 repair: verified"
+      },
+      "repair_unknown": "PAR2 repair: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability: available",
+        "cancelled": "Availability: cancelled",
+        "damaged": "Availability: damaged",
+        "deferred": "Availability: deferred",
+        "failed": "Availability: failed",
+        "queued": "Availability: queued",
+        "repaired": "Availability: repaired",
+        "running": "Availability: running",
+        "unavailable": "Availability: unavailable",
+        "verified": "Availability: verified"
+      },
+      "verify_unknown": "Availability: <state>{{state}}</state>"
     },
     "toast": {
       "cancel_requested": "Cancellation requested",
