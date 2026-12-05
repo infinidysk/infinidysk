@@ -10,11 +10,11 @@ import {
   FolderTree,
   Gauge,
   HardDrive,
+  Languages,
   ListOrdered,
   type LucideIcon,
   LogOut,
   Menu,
-  Languages,
   Monitor,
   Moon,
   RefreshCw,
@@ -293,7 +293,7 @@ function Account() {
             <Languages /> {t("layout.language.browser")}
           </DropdownMenuRadioItem>
           {languages.map(({ tag, name }) => (
-            <DropdownMenuRadioItem key={tag} value={tag} lang={tag}>
+            <DropdownMenuRadioItem key={tag} value={tag} lang={tag} inset>
               {name}
             </DropdownMenuRadioItem>
           ))}

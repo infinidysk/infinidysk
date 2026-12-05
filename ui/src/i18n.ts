@@ -61,13 +61,19 @@ function language(): string {
 }
 
 /**
- * Numbers follow the language. English keeps counts in the browser's locale and sizes with a decimal point. Another
- * language uses the first browser language of the same base language for both (`de-CH` for a Swiss browser), else
- * its own tag, so an English browser that picks Deutsch still gets German numbers.
+ * Numbers follow the language shown. English keeps counts in the browser's locale and sizes with a decimal point.
+ * Another language uses the browser language of the same tag, else the first of the same base language (`de-CH` for a
+ * Swiss browser), else its own tag, for both; so an English browser that picks Deutsch still gets German numbers.
  */
 function numbersFor(lng: string) {
-  if (lng === "en" || lng === "cimode") return;
-  const tag = browserTags().find((t) => base(t.toLowerCase()) === base(lng.toLowerCase())) ?? lng;
+  if (lng === "en" || lng === "cimode") {
+    setLocale(undefined, "en");
+    return;
+  }
+  const wanted = lng.toLowerCase();
+  const browser = browserTags();
+  const tag =
+    browser.find((t) => t.toLowerCase() === wanted) ?? browser.find((t) => base(t.toLowerCase()) === base(wanted)) ?? lng;
   try {
     setLocale(tag, tag);
   } catch {
@@ -75,9 +81,6 @@ function numbersFor(lng: string) {
     setLocale(lng, lng);
   }
 }
-
-const lng = language();
-numbersFor(lng);
 
 /** Loads the catalog of a language that is not in the bundle, when that language is in use. */
 const backend: BackendModule = {
@@ -87,9 +90,12 @@ const backend: BackendModule = {
   read: (tag: string) => catalogs[`./locales/${tag}/translation.json`]?.(),
 };
 
-// A catalog that fails to load leaves the page in English, so `lang` follows what is shown.
+// A catalog that fails to load leaves the page in English, so `lang` and numbers follow what is shown. This runs
+// before `ready` settles, so before the app renders.
 i18next.on("languageChanged", () => {
-  document.documentElement.lang = i18next.resolvedLanguage ?? "en";
+  const shown = i18next.resolvedLanguage ?? "en";
+  document.documentElement.lang = shown;
+  numbersFor(shown);
 });
 
 /**
@@ -100,7 +106,7 @@ export const ready = i18next
   .use(backend)
   .use(initReactI18next)
   .init({
-    lng,
+    lng: language(),
     fallbackLng: "en",
     supportedLngs: tags,
     resources: { en: { translation: en } },
