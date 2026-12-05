@@ -4,7 +4,7 @@ import { num } from "./format";
 import en from "./locales/en/translation.json";
 
 /** The languages the UI ships. English is in the bundle; every other tag needs `locales/<tag>/translation.json`. */
-export const languages = ["en"];
+export const languages = ["en", "de"];
 
 /** The ID of a message in the English catalog. Lookup tables hold IDs, and the component calls `t()` when it renders. */
 export type MessageKey = ParseKeys;
