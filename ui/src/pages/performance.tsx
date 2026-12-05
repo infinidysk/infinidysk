@@ -1,8 +1,9 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
 import { RotateCcw } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
-import { bytes, fixed, mbps, pct, setting } from "../format";
+import { bytes, fixed, mbps, pct, setting, typedNumber } from "../format";
 import type { MessageKey } from "../i18n";
 import { AdvancedSettings, Failure, Field, InfoTip, Loading, Locked, OptionCards, SettingsPanel, Toggle } from "../ui";
 import { Badge } from "@/components/ui/badge";
@@ -87,6 +88,12 @@ export function PerformanceSettings({
   const free = view.data.free_bytes;
   const cache = view.data.cache;
   const memoryTime = seconds(get("memory_cache_mb"));
+  const days = fixed(get("disk_cache_max_age_hours") / 24, 1, true);
+  // The server's message about a setting, in English.
+  const serverError = (path: string) => {
+    const message = invalid(path);
+    return message ? <span lang="en">{message}</span> : undefined;
+  };
 
   return (
     <>
@@ -204,7 +211,7 @@ export function PerformanceSettings({
                 </>
               }
               hint={free != null ? t("performance.disk_cache.dir_free", { size: bytes(free) }) : t("performance.disk_cache.dir_hint")}
-              error={invalid("performance.disk_cache_dir")}
+              error={serverError("performance.disk_cache_dir")}
             >
               <Input
                 id="disk-cache-dir"
@@ -232,7 +239,7 @@ export function PerformanceSettings({
                     })
                   : t("performance.disk_cache.size_hint")
               }
-              error={invalid("performance.disk_cache_gb")}
+              error={serverError("performance.disk_cache_gb")}
               onChange={(v) => set("disk_cache_gb", v)}
             />
             <NumberField
@@ -245,10 +252,10 @@ export function PerformanceSettings({
               disabled={off("disk_cache_max_age_hours")}
               hint={t("performance.disk_cache.age_hint", {
                 // The rounded value `days` shows, so 23 hours reads "1 day", not "1 days".
-                count: Number((get("disk_cache_max_age_hours") / 24).toFixed(1)),
-                days: fixed(get("disk_cache_max_age_hours") / 24, 1, true),
+                count: typedNumber(days),
+                days,
               })}
-              error={invalid("performance.disk_cache_max_age_hours")}
+              error={serverError("performance.disk_cache_max_age_hours")}
               onChange={(v) => set("disk_cache_max_age_hours", v)}
             />
           </>
@@ -436,7 +443,7 @@ function NumberField({
   min: number;
   max: number;
   hint: string;
-  error?: string;
+  error?: ReactNode;
   disabled: boolean;
   onChange: (value: number) => void;
 }) {

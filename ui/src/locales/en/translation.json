@@ -465,7 +465,7 @@
       },
       "hostname": "Hostname",
       "logged_in": "Logged in",
-      "login_failed": "Could not log in with these settings.",
+      "login_failed": "Could not log in with these settings. <server>{{error}}</server>",
       "name": "Display name",
       "password": "Password",
       "period_block": "Never (block)",

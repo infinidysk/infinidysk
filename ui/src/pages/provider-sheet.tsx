@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
-import { useTranslation } from "react-i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { MASK, useSettings, uuid } from "../settings";
@@ -133,7 +133,11 @@ export function ProviderSheet({
               <CircleAlert />
               <AlertDescription>
                 <p>
-                  {t("providers.sheet.login_failed")} <span lang="en">{failed}</span>
+                  <Trans
+                    i18nKey="providers.sheet.login_failed"
+                    values={{ error: failed }}
+                    components={{ server: <span lang="en" /> }}
+                  />
                 </p>
                 <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
                   {isNew ? t("providers.sheet.add_anyway") : t("providers.sheet.save_anyway")}
