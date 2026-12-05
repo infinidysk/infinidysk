@@ -709,9 +709,14 @@ export function Settings() {
   );
   /** Whether the last save failed on this field, edited since or not. */
   const rejected = (path: string) => save.error instanceof HttpError && save.error.path === path;
-  /** The save error, on the field it is about, until that field changes. */
-  const invalid = (path: string) =>
-    save.error instanceof HttpError && save.error.path === path && same(at(draft, path), at(submitted.current, path))
+  /**
+   * The save error, on the field it is about, until that field or a field in `also`
+   * changes. `also` lists the other fields the server check reads.
+   */
+  const invalid = (path: string, ...also: string[]) =>
+    save.error instanceof HttpError &&
+    save.error.path === path &&
+    [path, ...also].every((p) => same(at(draft, p), at(submitted.current, p)))
       ? save.error.message
       : undefined;
   const address = new URL(URL.canParse(saved.network.public_url) ? saved.network.public_url : location.origin);
@@ -770,7 +775,7 @@ export function Settings() {
                     reveal="sab.unread_api_key"
                     hint="Optional. Use it in streaming clients only; Arrs keep the API key."
                     tip="URLs a client adds with this key may be removed by Remove unread downloads, even in category folders an Arr uses. The key can add URLs and read the queue and history, nothing else."
-                    error={invalid("sab.unread_api_key")}
+                    error={invalid("sab.unread_api_key", "sab.api_key")}
                     action={
                       draft.sab.unread_api_key === MASK && (
                         <Button type="button" variant="outline" onClick={() => patch("sab", { unread_api_key: "" })}>
