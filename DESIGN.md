@@ -979,6 +979,15 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - To add a language: write `ui/src/locales/<tag>/translation.json` on the current English keys, add `{ tag, name }` to `languages` in `ui/src/i18n.ts` (the name in the language itself), and find a person fluent in the language to review it and later translation PRs. That reviewer is listed in `.github/CODEOWNERS` for the language's folder. `locales` in `ui/i18next.config.ts` stays `["en"]`: CI checks the English catalog only, because a feature never waits for a translation.
 - Left-to-right languages only: the layout uses physical sides.
 
+**The joke language**
+
+"English (Straya)" (`en-AU-x-straya`) is plain English with some everyday Australian slang, for fun. Its tag is private-use, so it never matches a real `en-AU` browser, and its counts and dates always use `en-AU`.
+
+- Opt-in only. Its entry in `languages` has `optIn: true`: the picker lists it after the real languages, and the browser language never chooses it.
+- Partial on purpose. Its catalog holds only the messages it restyles; every other message shows plain English through the fallback.
+- Never restyled: confirmations of destructive actions, errors, warnings, settings labels and hints, anything that says what will be removed or lost, and the page names in the sidebar.
+- The project rules still apply: `infinidysk` lowercase, *unowned* and *unlinked*, decimal units, no media titles, no names of competing projects. The voice rules in Copywriting do not apply to it.
+
 **Checks**
 
 - `tsc` (part of `npm run build`) fails on a key that is not in the English catalog.

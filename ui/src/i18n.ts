@@ -3,16 +3,31 @@ import { initReactI18next } from "react-i18next";
 import { num, setLocale } from "./format";
 import en from "./locales/en/translation.json";
 
+/** A language the UI ships. */
+interface Language {
+  tag: string;
+  /** Its name in its own language; the picker shows it as is, not as a message. */
+  name: string;
+  /** Offered in the picker, but never chosen from the browser language. */
+  optIn?: boolean;
+  /** The locale for counts, dates and measures, whatever the browser language is. */
+  numbers?: string;
+}
+
 /**
- * The languages the UI ships, each with its name in its own language (the picker shows it as is, not as a message).
- * English is in the bundle; every other tag needs `locales/<tag>/translation.json`.
+ * The languages the UI ships. English is in the bundle; every other tag needs `locales/<tag>/translation.json`.
+ * English (Straya) is a joke language: a partial catalog over English, with a private-use tag so a real `en-AU`
+ * browser never matches it (DESIGN.md › Translations).
  */
-export const languages = [
+export const languages: readonly Language[] = [
   { tag: "en", name: "English" },
   { tag: "de", name: "Deutsch" },
-] as const;
+  { tag: "en-AU-x-straya", name: "English (Straya)", optIn: true, numbers: "en-AU" },
+];
 
 const tags: string[] = languages.map((l) => l.tag);
+/** The tags the browser language may choose. */
+const browserChoices: string[] = languages.filter((l) => !l.optIn).map((l) => l.tag);
 
 /** The ID of a message in the English catalog. Lookup tables hold IDs, and the component calls `t()` when it renders. */
 export type MessageKey = ParseKeys;
@@ -55,14 +70,15 @@ export function setLanguage(tag: string | undefined): boolean {
   return true;
 }
 
-/** The stored choice, else the first browser language the UI ships, else English. */
+/** The stored choice, else the first browser language the UI ships (opt-in languages aside), else English. */
 function language(): string {
   const stored = storedLanguage();
   if (stored) return stored;
   for (const tag of browserTags()) {
     const wanted = tag.toLowerCase();
     const match =
-      tags.find((known) => known.toLowerCase() === wanted) ?? tags.find((known) => base(known.toLowerCase()) === base(wanted));
+      browserChoices.find((known) => known.toLowerCase() === wanted) ??
+      browserChoices.find((known) => base(known.toLowerCase()) === base(wanted));
     if (match) return match;
   }
   return "en";
@@ -72,10 +88,16 @@ function language(): string {
  * Numbers follow the language shown. English keeps counts in the browser's locale and sizes with a decimal point.
  * Another language uses the browser language of the same tag, else the first of the same base language (`de-CH` for a
  * Swiss browser), else its own tag, for both; so an English browser that picks Deutsch still gets German numbers.
+ * A language with its own `numbers` locale uses it whatever the browser language is.
  */
 function numbersFor(lng: string) {
   if (lng === "en" || lng === "cimode") {
     setLocale(undefined, "en");
+    return;
+  }
+  const fixedLocale = languages.find((l) => l.tag === lng)?.numbers;
+  if (fixedLocale) {
+    setLocale(fixedLocale, fixedLocale);
     return;
   }
   const wanted = lng.toLowerCase();

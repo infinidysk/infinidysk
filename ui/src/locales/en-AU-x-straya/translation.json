@@ -1,0 +1,166 @@
+{
+  "arr": {
+    "checking": "Having a squiz…"
+  },
+  "auth": {
+    "submit": {
+      "sign_in": "Sign in, mate"
+    },
+    "title": {
+      "setup": "G'day, welcome to <wordmark />",
+      "sign_in": "G'day. Sign in to <wordmark />"
+    }
+  },
+  "backups": {
+    "list": {
+      "empty_title": "No backups yet, mate"
+    }
+  },
+  "common": {
+    "copied": "Copied, mate",
+    "loading": "Hang on a tick…",
+    "no_results": "Yeah, nah. Nothing found.",
+    "show_more": "Show heaps more",
+    "test_connection": "Give it a crack"
+  },
+  "database": {
+    "move": {
+      "checking": "Having a squiz…"
+    },
+    "url": {
+      "test": "Give it a crack"
+    }
+  },
+  "explorer": {
+    "empty": {
+      "title": "Nothing in the library yet, mate"
+    },
+    "loading": "Hang on a tick…",
+    "toast": {
+      "check_started": "Righto. Health check started"
+    }
+  },
+  "health": {
+    "check": {
+      "damaged": "Cactus",
+      "healthy": "Good as gold"
+    },
+    "outcome": {
+      "check": {
+        "toast_one": "Righto. Re-check requested for {{count, number}} file",
+        "toast_other": "Righto. Re-check requested for {{count, number}} files"
+      }
+    },
+    "schedule": {
+      "empty_title": "Nothing doing"
+    },
+    "state": {
+      "healthy": "Good as gold",
+      "repairing": "On the mend",
+      "suspect": "Dodgy"
+    }
+  },
+  "layout": {
+    "account": {
+      "sign_out": "See ya, mate"
+    }
+  },
+  "library": {
+    "preview": {
+      "reading": "Having a squiz at the library folders…"
+    },
+    "toast": {
+      "checking": "Having a squiz at the library"
+    }
+  },
+  "maintenance": {
+    "outcome": {
+      "finished": "Done and dusted"
+    },
+    "report": {
+      "loading": "Hang on a tick, loading the report…"
+    },
+    "runs": {
+      "empty": "No runs on the board yet."
+    },
+    "summary": {
+      "compact": {
+        "nothing": "Nothing to compact. Too easy."
+      }
+    }
+  },
+  "overview": {
+    "attention": {
+      "queue_paused": "The queue's on smoko"
+    },
+    "now": {
+      "empty": "Nothing doing right now. Files opened through the mount or WebDAV show up here."
+    },
+    "reads": {
+      "show_more": "Show heaps more"
+    },
+    "upgrade": {
+      "done": "Done and dusted"
+    }
+  },
+  "providers": {
+    "retry_login": {
+      "pending": "Having another crack…"
+    },
+    "test": {
+      "state": {
+        "done": "Sorted",
+        "running": "Flat out"
+      }
+    }
+  },
+  "queue": {
+    "empty": {
+      "title": "Nothing doing yet"
+    },
+    "pause_queue": "Take smoko",
+    "paused": {
+      "title": "The queue's on smoko"
+    },
+    "quiet": {
+      "title": "Bit quiet. Nothing in the last day"
+    },
+    "resume_queue": "Back on the tools",
+    "status": {
+      "completed": "Sorted",
+      "paused": "On smoko"
+    },
+    "toast": {
+      "queued_again": "Queued again. Too easy."
+    }
+  },
+  "settings": {
+    "restart": {
+      "done": "Restarted. Too easy."
+    },
+    "save": {
+      "done": "Saved. No dramas."
+    }
+  },
+  "stats": {
+    "lifetime": {
+      "empty": "Nothing doing yet"
+    },
+    "quiet": {
+      "all": "Nothing doing yet. No reads or provider requests."
+    }
+  },
+  "system": {
+    "disk": {
+      "indexing": "Doing the hard yakka. Indexing segments from the last run…"
+    },
+    "logs": {
+      "more": "Show heaps more"
+    }
+  },
+  "update": {
+    "install": {
+      "done": "You beauty. Updated to {{version}}"
+    }
+  }
+}
