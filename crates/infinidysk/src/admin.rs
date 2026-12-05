@@ -144,6 +144,7 @@ pub struct Admin {
         health::get_health_schedule,
         health::get_rejected_releases,
         health::get_action_needed,
+        health::post_action_needed,
         files::get_files,
         files::get_file,
         files::post_check,
@@ -352,7 +353,7 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         )
         .route(
             "/api/v1/health/action-needed",
-            get(health::get_action_needed),
+            get(health::get_action_needed).post(health::post_action_needed),
         )
         .route("/api/v1/files", get(files::get_files))
         .route(

@@ -674,7 +674,13 @@ export interface paths {
         /** Files that need action, newest first. */
         get: operations["get_action_needed"];
         put?: never;
-        post?: never;
+        /**
+         * Re-checks, replaces or removes files that need action.
+         * @description Files are handled in order, one write each. A file that no longer needs action is not
+         *     touched. A failed write stops the request: the files done so far stay done, and the
+         *     rest come back in `unfinished`.
+         */
+        post: operations["post_action_needed"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1811,6 +1817,11 @@ export interface paths {
 export type webhooks = Record<string, never>;
 export interface components {
     schemas: {
+        /**
+         * @description What to do with files that need action.
+         * @enum {string}
+         */
+        ActionNeededAction: "check" | "repair" | "remove";
         /** @description A file that automatic repair gave up on. */
         ActionNeededFile: {
             /**
@@ -1840,6 +1851,27 @@ export interface components {
              * @description Files that need action, across all pages.
              */
             total: number;
+        };
+        ActionNeededRequest: {
+            action: components["schemas"]["ActionNeededAction"];
+            /**
+             * @description The files the user confirmed, 1 to 1000. Each one is acted on only while it still
+             *     needs action; the others are skipped and counted.
+             */
+            ids: string[];
+        };
+        ActionNeededResult: {
+            /**
+             * Format: int64
+             * @description Files the action was applied to; each one's write committed.
+             */
+            applied: number;
+            /** @description Why the request stopped before the end; `null` when every file was attempted. */
+            error?: string | null;
+            /** @description Files left alone, per reason; reasons without files are left out. */
+            skipped: components["schemas"]["Skipped"][];
+            /** @description Files not attempted because a write failed; send them again to retry. */
+            unfinished: string[];
         };
         /** @enum {string} */
         AnalysisOutcome: "discovered" | "no_streams" | "unsupported" | "inconclusive";
@@ -3996,7 +4028,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a242b1-3f63-762b-96e6-11f8bd52f945
+             * @default 01a242bc-30f2-773f-b259-5b9db53c4b2f
              */
             id: string;
             /**
@@ -4875,6 +4907,16 @@ export interface components {
             revision: string;
             /** @description Secrets are masked; send the mask back to keep them. */
             settings: components["schemas"]["Settings"];
+        };
+        /**
+         * @description Why a file was left alone.
+         * @enum {string}
+         */
+        SkipReason: "not_found" | "left_state";
+        Skipped: {
+            /** Format: int64 */
+            files: number;
+            reason: components["schemas"]["SkipReason"];
         };
         Speed: {
             /**
@@ -6686,6 +6728,37 @@ export interface operations {
                 };
                 content: {
                     "application/json": components["schemas"]["ActionNeededPage"];
+                };
+            };
+        };
+    };
+    post_action_needed: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["ActionNeededRequest"];
+            };
+        };
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionNeededResult"];
+                };
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
                 };
             };
         };

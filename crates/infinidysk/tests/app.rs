@@ -2904,3 +2904,97 @@ async fn lists_the_files_that_need_action_a_page_at_a_time() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+async fn set_state(db: &infinidysk_db::Db, id: ItemId, state: infinidysk_db::HealthState) {
+    use infinidysk_db::{HealthStatus, Recheck};
+    let status = HealthStatus {
+        state,
+        ..HealthStatus::default()
+    };
+    db.set_health(id, &status, Recheck::None).await.unwrap();
+}
+
+async fn act(addr: SocketAddr, action: &str, ids: &[ItemId]) -> (String, Value) {
+    let body = json!({ "action": action, "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() });
+    let request = admin_request("POST", "/api/v1/health/action-needed", &body.to_string());
+    let (code, body) = send(addr, &request).await;
+    (code, serde_json::from_str(&body).unwrap_or(Value::Null))
+}
+
+/// Remove acts on the files the user confirmed, never on files that joined the list since:
+/// a swap that keeps the count the same cannot redirect it.
+#[tokio::test]
+async fn acts_only_on_confirmed_files_that_still_need_action() {
+    use infinidysk_db::HealthState;
+    let (addr, cancel, server, database_url) = start().await;
+    let all = admin_request("GET", "/api/v1/health/action-needed", "");
+    assert_eq!(status(addr, &all).await, "HTTP/1.1 200 OK");
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let ids = files_that_need_action(&db, 94).await;
+    let (confirmed, later) = (&ids[..93], ids[93]);
+    set_state(&db, later, HealthState::Healthy).await;
+
+    // While the dialog is open, one confirmed file recovers and another file joins.
+    set_state(&db, confirmed[0], HealthState::Healthy).await;
+    set_state(&db, later, HealthState::ActionNeeded).await;
+    let (_, body) = send(addr, &all).await;
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["total"], 93);
+
+    let (code, result) = act(addr, "remove", confirmed).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    assert_eq!(
+        result,
+        json!({
+            "applied": 92,
+            "skipped": [{ "reason": "left_state", "files": 1 }],
+            "unfinished": [],
+            "error": null,
+        })
+    );
+    assert!(
+        db.item(confirmed[0]).await.unwrap().is_some(),
+        "it recovered"
+    );
+    assert!(db.item(confirmed[1]).await.unwrap().is_none());
+    assert!(
+        db.item(later).await.unwrap().is_some(),
+        "it was not confirmed"
+    );
+    let (_, body) = send(addr, &all).await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(listed(&page), [later.to_string()]);
+
+    // Sending the same request again changes nothing.
+    let (_, result) = act(addr, "remove", confirmed).await;
+    assert_eq!(result["applied"], 0);
+    assert_eq!(
+        result["skipped"],
+        json!([
+            { "reason": "left_state", "files": 1 },
+            { "reason": "not_found", "files": 92 },
+        ])
+    );
+
+    // A re-check starts the file over; a repeated id counts once.
+    let (_, result) = act(addr, "check", &[later, later]).await;
+    assert_eq!(
+        (
+            result["applied"].as_u64(),
+            result["skipped"].as_array().map(Vec::len)
+        ),
+        (Some(1), Some(0))
+    );
+    let (_, status) = db.health(later).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Unchecked);
+
+    // 1 to 1000 ids.
+    let (code, _) = act(addr, "remove", &[]).await;
+    assert_eq!(code, "HTTP/1.1 400 Bad Request");
+    let many = vec![later; 1001];
+    let (code, _) = act(addr, "check", &many).await;
+    assert_eq!(code, "HTTP/1.1 400 Bad Request");
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}

@@ -10,9 +10,9 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
 use uuid::Uuid;
 
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Item, ItemRow, JobStatus, ListingChange,
-    Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows, item_columns, now_ms, on,
-    release_nzb, select_items,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
+    JobStatus, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows,
+    item_columns, now_ms, on, release_nzb, select_items,
 };
 
 /// `1` when a file is anywhere below item `$1`.
@@ -135,6 +135,51 @@ impl Db {
         // A job whose download directory is gone reports as failed.
         self.notify(Change::History);
         Ok(())
+    }
+
+    /// Deletes file `id` like [`Db::delete_item`] while it is in health state `state`,
+    /// checked in the same transaction, so a file that left the state stays. A folder is
+    /// never deleted here: it reads as [`Guarded::NotFound`].
+    pub async fn delete_item_in_state(
+        &self,
+        id: ItemId,
+        state: HealthState,
+    ) -> Result<Guarded, Error> {
+        // The files `files_in_state!` lists; a folder has no metadata blob.
+        const LOCK: &str = "SELECT health_state FROM items \
+                            WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL FOR UPDATE";
+        const STATE: &str = "SELECT health_state FROM items \
+                             WHERE id = $1 AND kind <> $2 AND meta_blob IS NOT NULL";
+        let read = if matches!(self.pool, Pool::Postgres(_)) {
+            LOCK
+        } else {
+            STATE
+        };
+        let done = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let stored: Option<i16> = sqlx::query_scalar(read)
+                .bind(id.0)
+                .bind(ItemKind::Directory as i16)
+                .fetch_optional(&mut *tx)
+                .await?;
+            match stored {
+                None => Guarded::NotFound,
+                Some(stored) if stored != state as i16 => Guarded::LeftState,
+                Some(_) => {
+                    delete_subtree!(self, tx, id.0);
+                    tx.commit().await?;
+                    Guarded::Applied
+                }
+            }
+        });
+        if done == Guarded::Applied {
+            self.listing_changed(|| ListingChange::Tree);
+            // A job whose download directory is gone reports as failed, and the file left
+            // the list of its health state.
+            self.notify(Change::History);
+            self.notify(Change::Health);
+        }
+        Ok(done)
     }
 
     /// Deletes folder `id` like [`Db::delete_item`] if no file is below it, checked in the
