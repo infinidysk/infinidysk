@@ -15,6 +15,7 @@ import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, D
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { Empty, Failure, IconButton, InfoTip, Loading, PAGE, PageHeader, Pager, Panel, ReleaseName, RowActions, Status } from "../ui";
 
 const RING = 2 * Math.PI * 6;
@@ -39,35 +40,47 @@ function Importing({ id }: { id: string }) {
   }
   const eta = progress.eta_ms == null ? null : duration(Math.max(1, Math.round(progress.eta_ms / 1000)));
   return (
-    <span
-      className="text-primary inline-flex items-center gap-2 tabular-nums"
-      title={eta ? progress.step : t("queue.importing.estimating", { step: progress.step })}
-    >
-      <svg
-        viewBox="0 0 16 16"
-        className="size-3.5 shrink-0 -rotate-90"
-        role="progressbar"
-        aria-label={t("queue.importing.progress")}
-        aria-valuemin={0}
-        aria-valuemax={100}
-        aria-valuenow={progress.percent}
-      >
-        <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2.5" className="stroke-muted" />
-        <circle
-          cx="8"
-          cy="8"
-          r="6"
-          fill="none"
-          strokeWidth="2.5"
-          stroke="currentColor"
-          strokeDasharray={RING}
-          strokeDashoffset={RING * (1 - progress.percent / 100)}
-          className="transition-[stroke-dashoffset] duration-500"
-        />
-      </svg>
-      {pct(progress.percent)}
-      {eta && <span className="text-muted-foreground hidden sm:inline">· {t("queue.importing.time_left", { time: eta })}</span>}
-    </span>
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span className="text-primary inline-flex items-center gap-2 tabular-nums">
+          <svg
+            viewBox="0 0 16 16"
+            className="size-3.5 shrink-0 -rotate-90"
+            role="progressbar"
+            aria-label={t("queue.importing.progress")}
+            aria-valuemin={0}
+            aria-valuemax={100}
+            aria-valuenow={progress.percent}
+          >
+            <circle cx="8" cy="8" r="6" fill="none" strokeWidth="2.5" className="stroke-muted" />
+            <circle
+              cx="8"
+              cy="8"
+              r="6"
+              fill="none"
+              strokeWidth="2.5"
+              stroke="currentColor"
+              strokeDasharray={RING}
+              strokeDashoffset={RING * (1 - progress.percent / 100)}
+              className="transition-[stroke-dashoffset] duration-500"
+            />
+          </svg>
+          {pct(progress.percent)}
+          {eta && <span className="text-muted-foreground hidden sm:inline">· {t("queue.importing.time_left", { time: eta })}</span>}
+        </span>
+      </TooltipTrigger>
+      <TooltipContent className="max-w-xs text-pretty">
+        {eta ? (
+          <span lang="en">{progress.step}</span>
+        ) : (
+          <Trans
+            i18nKey="queue.importing.estimating"
+            values={{ step: progress.step }}
+            components={{ step: <span lang="en" /> }}
+          />
+        )}
+      </TooltipContent>
+    </Tooltip>
   );
 }
 

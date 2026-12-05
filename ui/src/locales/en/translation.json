@@ -655,7 +655,7 @@
     },
     "finished_at": "Finished {{time}}",
     "importing": {
-      "estimating": "{{step}}. Estimating time left",
+      "estimating": "<step>{{step}}</step>. Estimating time left",
       "progress": "Import progress",
       "time_left": "{{time}} left"
     },
