@@ -707,6 +707,8 @@ export function Settings() {
       <Locked locked={locked(path)} />
     </>
   );
+  /** Whether the last save failed on this field, edited since or not. */
+  const rejected = (path: string) => save.error instanceof HttpError && save.error.path === path;
   /** The save error, on the field it is about, until that field changes. */
   const invalid = (path: string) =>
     save.error instanceof HttpError && save.error.path === path && same(at(draft, path), at(submitted.current, path))
@@ -1277,7 +1279,7 @@ export function Settings() {
                     onChange={(enabled) => patch("rclone_rc", { enabled })}
                   />
                   {/* Saving checks the URL even when off, so a rejected one stays editable. */}
-                  {(draft.rclone_rc.enabled || invalid("rclone_rc.url")) && (
+                  {(draft.rclone_rc.enabled || rejected("rclone_rc.url")) && (
                     <Field id="rclone-rc-url" label={label("RC URL", "rclone_rc.url")} error={invalid("rclone_rc.url")}>
                       <Input
                         id="rclone-rc-url"
