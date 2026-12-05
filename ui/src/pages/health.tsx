@@ -321,7 +321,10 @@ function confirmation(
 }
 
 /** What the last action did; it stays until the next action, also when the list is empty. */
-/** `kept`: the files a failure left were selected again; not when the user changed the selection meanwhile. */
+/**
+ * `kept`: the files a failure left were selected again; not when the user changed the selection meanwhile. The line
+ * says so in the past tense, because it stays while the user changes the selection afterwards.
+ */
 function Outcome({
   action,
   requested,
@@ -342,8 +345,8 @@ function Outcome({
         <CircleAlert />
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}, then a request failed: {result.error}.
-          Some of the {files(result.unfinished.length)} {kept ? "that are still selected" : "it did not finish"} may have
-          been {mayBeDone[action]}.{" "}
+          Some of the {files(result.unfinished.length)} it did not finish may have been {mayBeDone[action]}.{" "}
+          {kept && `${result.unfinished.length === 1 ? "It was" : "They were"} selected again. `}
           {skipped.join(" ")}
         </AlertDescription>
       </Alert>
@@ -357,7 +360,7 @@ function Outcome({
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}. {result.unfinished.length.toLocaleString()}{" "}
           {notDone[action][one ? 0 : 1]}: {result.error}.{" "}
-          {kept ? `${one ? "It is" : "They are"} still selected.` : "You changed the selection meanwhile, so it stays as you left it."}{" "}
+          {kept ? `${one ? "It was" : "They were"} selected again.` : "You changed the selection meanwhile, so it stays as you left it."}{" "}
           {skipped.join(" ")}
         </AlertDescription>
       </Alert>
@@ -454,7 +457,8 @@ function Attention() {
   // The list has nothing to say until it has files, so it shows no loading state. A failure it does show, with the
   // last result and the selection, which stay until the next action even when no page could be read.
   if (!data && !list.isError) return null;
-  if (data && total === 0 && inProgress === 0 && !outcome && selected.size === 0) return null;
+  // A failed refresh can keep an earlier empty answer; its error still shows.
+  if (data && total === 0 && inProgress === 0 && !outcome && selected.size === 0 && !list.isError) return null;
   const page = data?.files ?? [];
   const ids = page.map((file) => file.item_id);
   const chosen = [...selected];
