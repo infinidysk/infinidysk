@@ -182,35 +182,35 @@ function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: str
                 </div>
                 {/* The notes come from the server in English. */}
                 <div lang="en">
-                {release.sections.map((section) => (
-                  <div key={section.title} className="mt-3">
-                    <h4 className="text-muted-foreground flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
-                      {section.breaking && <TriangleAlert className="text-warning-text size-3.5" aria-hidden />}
-                      {section.title}
-                    </h4>
-                    <ul className="marker:text-muted-foreground mt-1.5 list-disc space-y-1 pl-5">
-                      {section.changes.map((change, i) => (
-                        <li key={i} className="text-pretty">
-                          {change.scope && <span className="text-muted-foreground font-mono text-xs">{change.scope}: </span>}
-                          {change.text}
-                          {change.links.map((link) => (
-                            <Fragment key={link.url}>
-                              {" "}
-                              <a
-                                href={link.url}
-                                target="_blank"
-                                rel="noreferrer"
-                                className="text-muted-foreground hover:text-foreground font-mono text-xs underline-offset-4 hover:underline"
-                              >
-                                {link.label}
-                              </a>
-                            </Fragment>
-                          ))}
-                        </li>
-                      ))}
-                    </ul>
-                  </div>
-                ))}
+                  {release.sections.map((section) => (
+                    <div key={section.title} className="mt-3">
+                      <h4 className="text-muted-foreground flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
+                        {section.breaking && <TriangleAlert className="text-warning-text size-3.5" aria-hidden />}
+                        {section.title}
+                      </h4>
+                      <ul className="marker:text-muted-foreground mt-1.5 list-disc space-y-1 pl-5">
+                        {section.changes.map((change, i) => (
+                          <li key={i} className="text-pretty">
+                            {change.scope && <span className="text-muted-foreground font-mono text-xs">{change.scope}: </span>}
+                            {change.text}
+                            {change.links.map((link) => (
+                              <Fragment key={link.url}>
+                                {" "}
+                                <a
+                                  href={link.url}
+                                  target="_blank"
+                                  rel="noreferrer"
+                                  className="text-muted-foreground hover:text-foreground font-mono text-xs underline-offset-4 hover:underline"
+                                >
+                                  {link.label}
+                                </a>
+                              </Fragment>
+                            ))}
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ))}
                 </div>
               </section>
             ))}
@@ -741,7 +741,7 @@ function Logs() {
                   <span lang="en">{e.message}</span>
                   {e.task && !task && (
                     <Badge variant="outline" className="ml-1.5 max-w-full align-middle font-sans">
-                      {e.task in jobTitles ? t(jobTitles[e.task as keyof typeof jobTitles]) : e.task}
+                      {Object.hasOwn(jobTitles, e.task) ? t(jobTitles[e.task as keyof typeof jobTitles]) : e.task}
                     </Badge>
                   )}
                   {e.fields && (

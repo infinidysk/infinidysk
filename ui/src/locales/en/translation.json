@@ -102,11 +102,11 @@
     "upload": {
       "button": "Upload backup",
       "failed": "Uploading {{name}} failed: <error>{{error}}</error>",
+      "failed_unreachable": "Uploading {{name}} failed: The upload did not reach infinidysk.",
       "file": "Backup file",
       "hint": "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.",
       "progress": "Uploading {{name}}",
-      "tip": "A .sqlite file from a backup download. It shows up in the list; restore checks it first.",
-      "unreachable": "The upload did not reach infinidysk."
+      "tip": "A .sqlite file from a backup download. It shows up in the list; restore checks it first."
     },
     "wait": {
       "reload": "infinidysk restarts when it is ready; this page reloads its data then.",
@@ -288,6 +288,7 @@
       "another_running": "Another job is running",
       "downloads": "Downloads",
       "dry_run": "Dry run",
+      "dry_run_badge": "Dry run",
       "dry_run_step": "Dry run: <step>{{step}}</step>",
       "files": "Files",
       "logs": "Logs",

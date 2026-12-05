@@ -191,7 +191,7 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
   const refresh = () => void client.invalidateQueries({ queryKey: ["database"] });
   const cancel = useMutation({
     mutationFn: () => body(api.DELETE("/api/v1/database/migration")),
-    onSuccess: (done) => done.warnings.forEach((warning) => toast.warning(warning, { duration: Infinity })),
+    onSuccess: (done) => done.warnings.forEach((warning) => toast.warning(<span lang="en">{warning}</span>, { duration: Infinity })),
     onSettled: refresh,
   });
   const cutover = useMutation({

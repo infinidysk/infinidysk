@@ -61,7 +61,7 @@ export function UpdateMethod() {
   );
 }
 
-const reasons: Partial<Record<string, MessageKey>> = {
+const reasons: Record<Schemas["UpdateFailure"], MessageKey> = {
   no_network: "update.reason.no_network",
   not_published: "update.reason.not_published",
   rate_limited: "update.reason.rate_limited",
@@ -198,7 +198,7 @@ export function UpdateNotice() {
 
   if (problem && problem.at > seen && !job && !install.isPending) {
     // A reason a later version writes still gets a sentence.
-    const reason = problem.reason ? reasons[problem.reason] : undefined;
+    const reason = problem.reason && Object.hasOwn(reasons, problem.reason) ? reasons[problem.reason as Schemas["UpdateFailure"]] : undefined;
     const dismiss = () => {
       localStorage.setItem(SEEN, String(problem.at));
       setSeen(problem.at);
@@ -235,7 +235,7 @@ export function UpdateNotice() {
             </div>
             {download.isError && (
               <p role="alert" className="mt-2">
-                {download.error.message}
+                <span lang="en">{download.error.message}</span>
               </p>
             )}
           </AlertDescription>
@@ -293,7 +293,7 @@ export function UpdateNotice() {
               </div>
               {download.isError && (
                 <p role="alert" className="text-destructive mt-2">
-                  {download.error.message}
+                  <span lang="en">{download.error.message}</span>
                 </p>
               )}
             </>

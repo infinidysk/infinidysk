@@ -329,7 +329,7 @@ export function BackupsPanel({
             <Field
               id="backup-dir"
               label={t("backups.storage.dir")}
-              error={v?.dir_error}
+              error={v?.dir_error && <span lang="en">{v.dir_error}</span>}
               hint={t("backups.storage.dir_hint")}
             >
               <Input
@@ -540,8 +540,8 @@ function useUpload(busy: boolean, onUploaded: () => void) {
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [sent, setSent] = useState<number | null>(null);
-  /** Why the upload failed; `server` marks text the server wrote, which stays English. */
-  const [error, setError] = useState<{ text: string; server: boolean } | null>(null);
+  /** Why the upload failed: the text the server or a proxy wrote, or `unreachable` when no answer came. */
+  const [error, setError] = useState<{ text: string } | "unreachable" | null>(null);
   const upload = (picked: File) => {
     setFile(picked);
     setError(null);
@@ -563,11 +563,11 @@ function useUpload(busy: boolean, onUploaded: () => void) {
       } catch {
         // A proxy's error page is not JSON; keep the status text.
       }
-      setError({ text: message, server: true });
+      setError({ text: message });
     };
     xhr.onerror = () => {
       setSent(null);
-      setError({ text: t("backups.upload.unreachable"), server: false });
+      setError("unreachable");
     };
     xhr.send(picked);
   };
@@ -618,11 +618,15 @@ function useUpload(busy: boolean, onUploaded: () => void) {
           <CircleAlert />
           <AlertDescription>
             <p className="wrap-anywhere">
-              <Trans
-                i18nKey="backups.upload.failed"
-                values={{ name: file?.name ?? "", error: error.text }}
-                components={{ error: error.server ? <span lang="en" /> : <span /> }}
-              />
+              {error === "unreachable" ? (
+                t("backups.upload.failed_unreachable", { name: file?.name ?? "" })
+              ) : (
+                <Trans
+                  i18nKey="backups.upload.failed"
+                  values={{ name: file?.name ?? "", error: error.text }}
+                  components={{ error: <span lang="en" /> }}
+                />
+              )}
             </p>
             <p className="text-xs">{t("backups.upload.hint")}</p>
           </AlertDescription>

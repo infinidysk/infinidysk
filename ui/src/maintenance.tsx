@@ -321,7 +321,11 @@ export function MaintenancePanel({
             </JobCard>
           ),
         )}
-        {view.isError && <p className="text-destructive">{view.error.message}</p>}
+        {view.isError && (
+          <p lang="en" className="text-destructive">
+            {view.error.message}
+          </p>
+        )}
       </div>
 
       <Runs runs={view.data?.runs ?? []} />
@@ -564,7 +568,7 @@ export function JobCard({
           <div className="space-y-1 text-xs">
             <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
               <Status tone={outcomeTones[r.outcome]}>{t(outcomeLabels[r.outcome])}</Status>
-              {r.dry_run && <Badge variant="outline">{t("maintenance.job.dry_run")}</Badge>}
+              {r.dry_run && <Badge variant="outline">{t("maintenance.job.dry_run_badge")}</Badge>}
               <span className="text-muted-foreground" title={stamp(r.finished_ms)}>
                 {ago(r.finished_ms)}
               </span>
@@ -726,7 +730,7 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
         {page.isError ? (
           <Alert variant="destructive">
             <CircleAlert />
-            <AlertDescription>{page.error.message}</AlertDescription>
+            <AlertDescription lang="en">{page.error.message}</AlertDescription>
           </Alert>
         ) : p && r ? (
           <div className="min-w-0 space-y-3">
@@ -780,7 +784,11 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
               <p className="text-muted-foreground text-xs">{t("maintenance.report.unread_note")}</p>
             )}
             {unsaved && reviewable(r) && <p className="text-muted-foreground text-xs">{t("maintenance.report.save_first")}</p>}
-            {confirm.isError && <p className="text-destructive text-xs">{confirm.error.message}</p>}
+            {confirm.isError && (
+              <p lang="en" className="text-destructive text-xs">
+                {confirm.error.message}
+              </p>
+            )}
           </div>
         ) : (
           <p className="text-muted-foreground flex items-center gap-2">
