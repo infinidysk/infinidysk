@@ -103,10 +103,12 @@ export function mbps(mbPerSecond: number, digits = 1, trim = false): string {
   return `${fixed(mbPerSecond, digits, trim)} MB/s`;
 }
 
+/** "59 min 59 s" or "1 h 0 min". Whole seconds: a fraction rounds first, so 3599.9996 reads "1 h 0 min", not "59 min 60 s". */
 export function duration(seconds: number): string {
-  if (seconds < 60) return `${fixed(seconds, 3, true)} s`;
-  const m = Math.floor(seconds / 60);
-  return m < 60 ? `${fixed(m)} min ${fixed(seconds % 60, 3, true)} s` : `${fixed(Math.floor(m / 60))} h ${fixed(m % 60)} min`;
+  const s = Math.round(seconds);
+  if (s < 60) return `${fixed(s)} s`;
+  const m = Math.floor(s / 60);
+  return m < 60 ? `${fixed(m)} min ${fixed(s % 60)} s` : `${fixed(Math.floor(m / 60))} h ${fixed(m % 60)} min`;
 }
 
 /** A long time in its largest unit: "2.5 d", "3.4 h", "12 min", "40 s". */
