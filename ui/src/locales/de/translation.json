@@ -792,6 +792,10 @@
       "in_queue_one": "{{count, number}} in der Warteschlange",
       "in_queue_other": "{{count, number}} in der Warteschlange"
     },
+    "language": {
+      "browser": "Wie im Browser",
+      "label": "Sprache"
+    },
     "main_nav": "Hauptnavigation",
     "menu": {
       "close": "Menü schließen",

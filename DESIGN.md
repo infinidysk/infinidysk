@@ -628,7 +628,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 - Dropdown and select content: `bg-popover rounded-lg ring-1 ring-foreground/10 shadow-md p-1`; items `rounded-md px-1.5 py-1 text-sm` with `bg-accent` on focus; destructive items `variant="destructive"`; labels and separators to group.
 - Overflow menus for extra row or panel actions: a ghost `icon-sm` trigger with `Ellipsis` and an `aria-label` (Supabase Table › Multiple actions).
-- The account menu holds the theme choice (System, Light, Dark) and Sign out.
+- The account menu holds the theme choice (System, Light, Dark), the language choice (Same as the browser, then each language the UI ships) and Sign out.
 
 ### Dialogs
 
@@ -973,6 +973,10 @@ English is the source. Its text lives in one catalog, `ui/src/locales/en/transla
 - A feature never waits for a translation. A missing or empty translation shows the English text, for each message and for each plural form on its own.
 - A feature PR adds, changes and removes keys in the English catalog only. It never touches the catalog of another language. Translations come in their own PRs, read by a person fluent in the language.
 - The language is the user's stored choice, else the first browser language the UI ships (`languages` in `ui/src/i18n.ts`), else English. A change of language reloads the page.
+- The choice is the Language radio group in the account menu, below Theme. "Same as the browser" comes first, with the `Languages` icon, and removes the stored choice. Then each language, named in its own language ("English", "Deutsch"): a language name is not a message, and its item carries the `lang` attribute of that language. The choice is stored in this browser only (`localStorage` key `language`), like the theme. There is no Settings page for it. `cimode` stays a console-only option.
+- No country flags, in the picker or anywhere else. A flag means a country, not a language, and the UI uses lucide icons and palette colors only.
+- Numbers follow the language. `ui/src/i18n.ts` calls `setLocale()` in `ui/src/format.ts` before the app renders. English keeps counts and dates in the browser's locale and sizes with a decimal point. Another language uses one tag for counts, dates and sizes: the first browser language with the same base language (`de-CH` for a Swiss browser), else the language's own tag. A typed decimal value is read with `typedNumber()`, so it takes the same separator the page shows.
+- To add a language: write `ui/src/locales/<tag>/translation.json` on the current English keys, add `{ tag, name }` to `languages` in `ui/src/i18n.ts` (the name in the language itself), and find a person fluent in the language to review it and later translation PRs. That reviewer is listed in `.github/CODEOWNERS` for the language's folder. `locales` in `ui/i18next.config.ts` stays `["en"]`: CI checks the English catalog only, because a feature never waits for a translation.
 - Left-to-right languages only: the layout uses physical sides.
 
 **Checks**

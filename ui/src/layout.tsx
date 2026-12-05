@@ -14,6 +14,7 @@ import {
   type LucideIcon,
   LogOut,
   Menu,
+  Languages,
   Monitor,
   Moon,
   RefreshCw,
@@ -41,7 +42,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
 import { buildChannel, num, rate } from "./format";
-import type { MessageKey } from "./i18n";
+import { languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
@@ -281,6 +282,21 @@ function Account() {
           <DropdownMenuRadioItem value="dark">
             <Moon /> {t("layout.theme.dark")}
           </DropdownMenuRadioItem>
+        </DropdownMenuRadioGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuLabel>{t("layout.language.label")}</DropdownMenuLabel>
+        <DropdownMenuRadioGroup
+          value={storedLanguage() ?? "browser"}
+          onValueChange={(value) => setLanguage(value === "browser" ? undefined : value)}
+        >
+          <DropdownMenuRadioItem value="browser">
+            <Languages /> {t("layout.language.browser")}
+          </DropdownMenuRadioItem>
+          {languages.map(({ tag, name }) => (
+            <DropdownMenuRadioItem key={tag} value={tag} lang={tag}>
+              {name}
+            </DropdownMenuRadioItem>
+          ))}
         </DropdownMenuRadioGroup>
         {user && (
           <>

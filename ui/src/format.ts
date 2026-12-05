@@ -23,7 +23,8 @@ export function setLocale(forCounts: string | undefined, forMeasures: string) {
   decimal = nextDecimal;
 }
 
-// Until the UI has a language setting: counts and dates in the browser's locale, sizes with a decimal point.
+// English: counts and dates in the browser's locale, sizes with a decimal point. `i18n.ts` calls `setLocale()` again,
+// before the app renders, when the page uses another language.
 setLocale(undefined, "en");
 
 /** A count ("1,234 files"): digit grouping, in the locale for counts. */

@@ -792,6 +792,10 @@
       "in_queue_one": "{{count, number}} in queue",
       "in_queue_other": "{{count, number}} in queue"
     },
+    "language": {
+      "browser": "Same as the browser",
+      "label": "Language"
+    },
     "main_nav": "Main",
     "menu": {
       "close": "Close menu",
