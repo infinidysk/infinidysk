@@ -1,8 +1,8 @@
 import { type FormEvent, type RefObject, useEffect, useRef, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { num } from "../format";
 import { MASK, notAPassword, type Settings } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -21,26 +21,29 @@ const destination = (p: Proxy) => `${p.host.trim().toLowerCase()}:${p.port}`;
 
 /** The SOCKS5 proxy every provider connection takes, and the dialog that edits it. */
 export function ProviderProxy({ view, locked }: { view: View; locked: (path: string) => boolean }) {
+  const { t } = useTranslation();
   const [editing, setEditing] = useState(false);
   const proxy = view.settings.network.provider_proxy;
   return (
-    <SettingsPanel title="Provider proxy">
+    <SettingsPanel title={t("providers.proxy.panel")}>
       <div className="flex flex-wrap items-center justify-between gap-3">
         <div className="min-w-0">
-          <p className="font-medium">SOCKS5 proxy</p>
+          <p className="font-medium">{t("providers.proxy.name")}</p>
           <p className="text-muted-foreground mt-1 text-xs break-all">
             {proxy.enabled ? (
-              <>
-                Every provider connection goes through <span className="font-mono">{`${proxy.host}:${proxy.port}`}</span>
-              </>
+              <Trans
+                i18nKey="providers.proxy.summary_on"
+                values={{ address: `${proxy.host}:${proxy.port}` }}
+                components={{ code: <span className="font-mono" /> }}
+              />
             ) : (
-              "Off. Providers are reached directly."
+              t("providers.proxy.summary_off")
             )}
           </p>
         </div>
         <Button variant="outline" size="sm" onClick={() => setEditing(true)}>
           <Pencil />
-          Edit proxy
+          {t("providers.proxy.edit")}
         </Button>
       </div>
       {/* Mounted while open, so each edit starts from the saved settings. */}
@@ -55,6 +58,7 @@ export function ProviderProxy({ view, locked }: { view: View; locked: (path: str
  * masked settings cannot show a rotated proxy password, so the user saves again.
  */
 function useSaveProxy(base: { revision: RefObject<string>; proxy: Proxy }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   return useMutation({
     mutationFn: async (proxy: Proxy): Promise<View> => {
@@ -69,14 +73,11 @@ function useSaveProxy(base: { revision: RefObject<string>; proxy: Proxy }) {
         const fresh = await body(api.GET("/api/v1/settings"));
         client.setQueryData(["settings"], fresh);
         if (JSON.stringify(fresh.settings.network.provider_proxy) !== JSON.stringify(base.proxy))
-          throw new HttpError(
-            409,
-            "The provider proxy was changed elsewhere since you opened this dialog. Cancel to see the saved proxy, then edit it again.",
-          );
+          throw new HttpError(409, t("providers.proxy.conflict_changed"));
         // The visible proxy is unchanged: the next save goes on top of the new settings.
         // A kept password follows whatever password is saved by then.
         base.revision.current = fresh.revision;
-        throw new HttpError(409, "Settings changed elsewhere since you opened this dialog. Save again to apply this proxy on top of them.");
+        throw new HttpError(409, t("providers.proxy.conflict_settings"));
       }
     },
     onSuccess: (view) => client.setQueryData(["settings"], view),
@@ -92,6 +93,7 @@ function ProxyDialog({
   locked: (path: string) => boolean;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const settings: Settings = view.settings;
   // The revision and proxy the draft started from; a refetch while open does not move them.
   const revision = useRef(view.revision);
@@ -140,11 +142,15 @@ function ProxyDialog({
   // A save or test error appears after an action, so it is announced; it stays on its field.
   const fieldError = (field: keyof Proxy) => {
     const message = serverError(field);
-    return message ? <span role="alert">{message}</span> : undefined;
+    return message ? (
+      <span role="alert" lang="en">
+        {message}
+      </span>
+    ) : undefined;
   };
   // A kept password belongs to the saved address; a new address needs its password typed again.
   const moved = draft.password === MASK && destination(draft) !== destination(saved);
-  const passwordError = fieldError("password") ?? (moved ? "The address changed: enter its password, or clear it." : undefined);
+  const passwordError = fieldError("password") ?? (moved ? t("providers.proxy.moved") : undefined);
   // A result for other proxy settings is stale.
   const current = check.variables?.revision === view.revision && same(check.variables?.proxy) ? check : null;
   const failed = current?.data?.error ?? (current?.error && !(current.error instanceof HttpError && current.error.path) ? current.error.message : undefined);
@@ -163,27 +169,25 @@ function ProxyDialog({
         <DialogContent className="sm:max-w-lg">
           <form className="space-y-4" onSubmit={submit}>
             <DialogHeader>
-              <DialogTitle>Edit provider proxy</DialogTitle>
-              <DialogDescription>
-                Every Usenet provider connection goes through this SOCKS5 proxy, at every priority level, and the proxy looks up
-                provider names. If it fails, providers wait for it; nothing connects directly. Arr and webhook traffic do not use it.
-              </DialogDescription>
+              <DialogTitle>{t("providers.proxy.title")}</DialogTitle>
+              <DialogDescription>{t("providers.proxy.description")}</DialogDescription>
             </DialogHeader>
             <Toggle
               id="proxy-enabled"
-              label={label("Use the proxy", "enabled")}
-              hint="Off keeps the settings below for later."
+              label={label(t("providers.proxy.enabled"), "enabled")}
+              hint={t("providers.proxy.enabled_hint")}
               disabled={frozen("enabled")}
               checked={draft.enabled}
               onChange={(enabled) => set({ enabled })}
             />
             <div className="grid gap-4 sm:grid-cols-[1fr_7rem]">
-              <Field id="proxy-host" label={label("Host", "host")} error={fieldError("host")}>
+              <Field id="proxy-host" label={label(t("providers.proxy.host"), "host")} error={fieldError("host")}>
                 <Input
                   id="proxy-host"
                   className="font-mono"
                   autoComplete="off"
                   spellCheck={false}
+                  // An example host name. i18next-instrument-ignore-next-line
                   placeholder="socks.example.com"
                   required={draft.enabled}
                   disabled={frozen("host")}
@@ -191,7 +195,7 @@ function ProxyDialog({
                   onChange={(e) => set({ host: e.target.value })}
                 />
               </Field>
-              <Field id="proxy-port" label={label("Port", "port")} error={fieldError("port")}>
+              <Field id="proxy-port" label={label(t("providers.proxy.port"), "port")} error={fieldError("port")}>
                 <Input
                   id="proxy-port"
                   type="number"
@@ -206,7 +210,7 @@ function ProxyDialog({
               </Field>
             </div>
             <div className="grid gap-4 sm:grid-cols-2">
-              <Field id="proxy-username" label={label("Username (optional)", "username")} error={fieldError("username")}>
+              <Field id="proxy-username" label={label(t("providers.proxy.username"), "username")} error={fieldError("username")}>
                 <Input
                   id="proxy-username"
                   autoComplete="off"
@@ -217,30 +221,32 @@ function ProxyDialog({
                   onChange={(e) => set({ username: e.target.value })}
                 />
               </Field>
-              <Field id="proxy-password" label={label("Password (optional)", "password")} error={passwordError}>
+              <Field id="proxy-password" label={label(t("providers.proxy.password"), "password")} error={passwordError}>
                 <Input
                   id="proxy-password"
                   type="password"
                   {...notAPassword}
                   disabled={frozen("password")}
+                  // The mask of a saved password. i18next-instrument-ignore-next-line
                   placeholder={draft.password === MASK ? "••••••••" : ""}
                   value={draft.password === MASK ? "" : draft.password}
                   onChange={(e) => set({ password: e.target.value || (saved.password ? MASK : "") })}
                 />
                 {draft.password === MASK && !fieldLocked("password") && (
                   <Button type="button" variant="link" size="xs" disabled={save.isPending} onClick={() => set({ password: "" })}>
-                    Clear saved password
+                    {t("providers.proxy.clear_password")}
                   </Button>
                 )}
               </Field>
             </div>
-            <p className="text-muted-foreground text-xs">SOCKS5 sends the proxy username and password unencrypted.</p>
+            <p className="text-muted-foreground text-xs">{t("providers.proxy.unencrypted")}</p>
             {draft.enabled && plain.length > 0 && (
               <Alert>
                 <TriangleAlert className="text-warning-text" />
                 <AlertDescription>
-                  {plain.length === 1 ? `${plain[0]?.name} has` : `${num(plain.length)} providers have`} TLS off, so the proxy can
-                  read their login and articles.
+                  {plain.length === 1
+                    ? t("providers.proxy.plain_named", { name: plain[0]?.name })
+                    : t("providers.proxy.plain", { count: plain.length })}
                 </AlertDescription>
               </Alert>
             )}
@@ -253,45 +259,49 @@ function ProxyDialog({
                   onClick={() => check.mutate({ proxy: draft, providerId: target?.id, revision: view.revision })}
                 >
                   {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
-                  Test proxy
+                  {t("providers.proxy.test")}
                 </Button>
                 {current &&
                   !current.isPending &&
                   (failed ? (
                     <p role="alert" className="text-destructive flex min-w-0 items-start gap-2">
                       <CircleAlert className="mt-0.5 size-4 shrink-0" />
-                      <span className="min-w-0 break-words">{failed}</span>
+                      <span lang="en" className="min-w-0 break-words">
+                        {failed}
+                      </span>
                     </p>
                   ) : (
                     current.isSuccess && (
                       <Status tone="success" className="min-w-0 whitespace-normal">
-                        <span className="min-w-0 break-words">Reached {target?.name ?? "the provider"}</span>
+                        <span className="min-w-0 break-words">
+                          {target ? t("providers.proxy.reached", { name: target.name }) : t("providers.proxy.reached_any")}
+                        </span>
                       </Status>
                     )
                   ))}
               </div>
               <p className="text-muted-foreground text-xs">
                 {target
-                  ? `Opens a tunnel to ${target.name} and reads its greeting, without saving. Your provider login is not sent.`
+                  ? t("providers.proxy.test_hint", { name: target.name })
                   : settings.providers.length > 0
-                    ? "Enable a provider first: the test opens a tunnel to one."
-                    : "Add a provider first: the test opens a tunnel to one."}
+                    ? t("providers.proxy.test_enable_first")
+                    : t("providers.proxy.test_add_first")}
               </p>
             </div>
             {save.isError && !(save.error instanceof HttpError && save.error.path?.startsWith(PATH)) && <Failure error={save.error} />}
             <DialogFooter>
               <Button type="button" variant="outline" onClick={guard.requestClose}>
-                Cancel
+                {t("common.cancel")}
               </Button>
               {/* Blocked by a kept password, it stays focusable so its tooltip can say why. */}
               <Tooltip>
                 <TooltipTrigger asChild>
                   <Button disabled={save.isPending || !dirty} aria-disabled={moved || undefined} className="aria-disabled:opacity-50">
                     {save.isPending && <Loader2 className="animate-spin" />}
-                    Save proxy
+                    {t("providers.proxy.save")}
                   </Button>
                 </TooltipTrigger>
-                {moved && <TooltipContent>Enter the password for the new address, or clear it, to save.</TooltipContent>}
+                {moved && <TooltipContent>{t("providers.proxy.moved_save")}</TooltipContent>}
               </Tooltip>
             </DialogFooter>
           </form>
