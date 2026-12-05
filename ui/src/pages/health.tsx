@@ -3,7 +3,7 @@ import { type ReactNode, type SetStateAction, useEffect, useRef, useState } from
 import { Link } from "react-router";
 import { CircleAlert, Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
-import { api, body, type Schemas } from "../api/client";
+import { api, body, HttpError, type Schemas } from "../api/client";
 import { ago, stamp } from "../format";
 import { useSettings } from "../settings";
 import { Par2Jobs } from "../par2";
@@ -234,8 +234,9 @@ const skipReason = (reason: Schemas["SkipReason"], n: number) =>
 const errorText = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Sends `ids` a batch at a time. A failed batch stops the run; its ids and every later id come back unfinished. A
- * request that got no answer may have been handled anyway, so its run comes back `unknown`.
+ * Sends `ids` a batch at a time. A failed batch stops the run; its ids and every later id come back unfinished. A 4xx
+ * answer means the server rejected the batch before touching a file. Any other failure, such as a lost answer or a
+ * gateway error, may have followed some writes, so its run comes back `unknown`.
  */
 async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
   const all: ActionResult = { applied: 0, skipped: [], unfinished: [], error: null };
@@ -244,7 +245,8 @@ async function actOn(action: Action, ids: string[]): Promise<ActionResult> {
     try {
       result = await body(api.POST("/api/v1/health/action-needed", { body: { action, ids: ids.slice(at, at + BATCH) } }));
     } catch (error) {
-      return { ...all, unfinished: ids.slice(at), error: errorText(error), unknown: true };
+      const rejected = error instanceof HttpError && error.status >= 400 && error.status < 500;
+      return { ...all, unfinished: ids.slice(at), error: errorText(error), unknown: !rejected };
     }
     all.applied += result.applied;
     for (const skip of result.skipped) {
@@ -284,7 +286,7 @@ function confirmation(
         : "";
   const links =
     removesDeadLinks === undefined
-      ? ""
+      ? " If the Remove dead links job is scheduled, it can remove those links later; otherwise they stay until you run it."
       : removesDeadLinks
         ? " The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media."
         : " Remove dead links is not scheduled, so the links stay until you run it.";
@@ -430,16 +432,11 @@ function Attention() {
       setSelectingAll(false);
     }
   };
-  // The list has nothing to say until it has files, so it shows no loading state; a failure it does show.
-  if (!data || (total === 0 && inProgress === 0 && !outcome)) {
-    return list.isError ? (
-      <section className="mb-6">
-        <h2 className="mb-3 font-medium">Needs action</h2>
-        <Failure error={list.error} />
-      </section>
-    ) : null;
-  }
-  const page = data.files;
+  // The list has nothing to say until it has files, so it shows no loading state. A failure it does show, with the
+  // last result and the selection, which stay until the next action even when no page could be read.
+  if (!data && !list.isError) return null;
+  if (data && total === 0 && inProgress === 0 && !outcome && selected.size === 0) return null;
+  const page = data?.files ?? [];
   const ids = page.map((file) => file.item_id);
   const chosen = [...selected];
   const busy = act.isPending;
@@ -450,7 +447,8 @@ function Attention() {
   return (
     <section className="mb-6">
       <h2 className="mb-1 font-medium">
-        Needs action <span className="text-muted-foreground tabular-nums">{total.toLocaleString()}</span>
+        Needs action{" "}
+        {data && <span className="text-muted-foreground tabular-nums">{total.toLocaleString()}</span>}
       </h2>
       <p className="text-muted-foreground mb-3">
         Automatic repair gave up on these files.{" "}
@@ -474,123 +472,127 @@ function Attention() {
         </p>
       )}
       {outcome && <Outcome {...outcome} />}
+      {/* Files a failed request left stay selected, so the toolbar stays while anything is selected. */}
+      {(page.length > 0 || selected.size > 0) && (
+        <SelectionBar
+          selected={selected.size}
+          total={total}
+          pageSelected={ids.length > 0 && ids.every((id) => selected.has(id))}
+          onSelectAll={() => void selectAll()}
+          onClear={() => setSelected(new Set())}
+          selectingAll={selectingAll}
+          idle={
+            <span>
+              {files(total)} · showing {offset + 1}–{offset + page.length}
+            </span>
+          }
+        >
+          <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("check", chosen)}>
+            {pending("check") ? <Loader2 className="animate-spin" /> : <Stethoscope />}
+            Re-check
+          </Button>
+          {autoRepair !== false ? (
+            <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("repair", chosen)}>
+              {pending("repair") ? <Loader2 className="animate-spin" /> : <Wrench />}
+              Try another replacement
+            </Button>
+          ) : (
+            <Tooltip>
+              <TooltipTrigger asChild>
+                <Button variant="outline" size="sm" aria-disabled="true" className="aria-disabled:opacity-50">
+                  <Wrench />
+                  Try another replacement
+                </Button>
+              </TooltipTrigger>
+              <TooltipContent className="max-w-xs text-pretty">
+                Automatic repair is off, so replacements are not offered.
+              </TooltipContent>
+            </Tooltip>
+          )}
+          <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("remove", chosen)}>
+            {pending("remove") ? <Loader2 className="animate-spin" /> : <Trash2 />}
+            Remove
+          </Button>
+        </SelectionBar>
+      )}
       {page.length > 0 && (
-        <>
-          <SelectionBar
-            selected={selected.size}
-            total={total}
-            pageSelected={ids.every((id) => selected.has(id))}
-            onSelectAll={() => void selectAll()}
-            onClear={() => setSelected(new Set())}
-            selectingAll={selectingAll}
-            idle={
-              <span>
-                {files(total)} · showing {offset + 1}–{offset + page.length}
-              </span>
-            }
-          >
-            <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("check", chosen)}>
-              {pending("check") ? <Loader2 className="animate-spin" /> : <Stethoscope />}
-              Re-check
-            </Button>
-            {autoRepair !== false ? (
-              <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("repair", chosen)}>
-                {pending("repair") ? <Loader2 className="animate-spin" /> : <Wrench />}
-                Try another replacement
-              </Button>
-            ) : (
-              <Tooltip>
-                <TooltipTrigger asChild>
-                  <Button variant="outline" size="sm" aria-disabled="true" className="aria-disabled:opacity-50">
-                    <Wrench />
-                    Try another replacement
-                  </Button>
-                </TooltipTrigger>
-                <TooltipContent className="max-w-xs text-pretty">
-                  Automatic repair is off, so replacements are not offered.
-                </TooltipContent>
-              </Tooltip>
-            )}
-            <Button variant="outline" size="sm" disabled={!selected.size || busy} onClick={() => start("remove", chosen)}>
-              {pending("remove") ? <Loader2 className="animate-spin" /> : <Trash2 />}
-              Remove
-            </Button>
-          </SelectionBar>
-          <Panel className={cn(list.isFetching && "opacity-80")}>
-            <Table>
-              <TableHeader>
-                <TableRow>
-                  <TableHead className="w-8">
-                    <PageCheckbox
-                      ids={ids}
-                      selected={selected}
-                      onChange={setSelected}
-                      label="Select every file on this page"
-                    />
-                  </TableHead>
-                  <TableHead>Item</TableHead>
-                  <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
-                  <TableHead className="w-20">
-                    <span className="sr-only">Actions</span>
-                  </TableHead>
-                </TableRow>
-              </TableHeader>
-              <TableBody>
-                {page.map((file) => {
-                  const id = file.item_id;
-                  // Once the check that gave up is pruned, the newest check says something else: label it.
-                  const why = file.reason ?? (file.latest?.message && `Last check: ${file.latest.message}`);
-                  return (
-                    <TableRow key={id} data-state={selected.has(id) ? "selected" : undefined}>
-                      <TableCell className="w-8">
-                        <Checkbox
-                          aria-label={`Select ${file.name}`}
-                          checked={selected.has(id)}
-                          onCheckedChange={(on) =>
-                            setSelected((current) => {
-                              const next = new Set(current);
-                              if (on === true) next.add(id);
-                              else next.delete(id);
-                              return next;
-                            })
-                          }
-                        />
-                      </TableCell>
-                      <Item name={file.name} category={file.category} id={id}>
-                        {file.requested && (
-                          <div className="text-muted-foreground text-xs whitespace-normal" title={stamp(file.requested.at)}>
-                            {file.requested.action === "check" ? "Re-check requested" : "Replacement requested"}{" "}
-                            {ago(file.requested.at)}
-                          </div>
-                        )}
-                        {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
-                      </Item>
-                      <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
-                        {ago(file.added)}
-                      </TableCell>
-                      <TableCell>
-                        <RowActions
-                          name={file.name}
-                          actions={[
-                            { label: "Re-check health", icon: <Stethoscope />, disabled: busy, onSelect: () => start("check", [id]) },
-                            autoRepair !== false && {
-                              label: "Try another replacement",
-                              icon: <Wrench />,
-                              disabled: busy,
-                              onSelect: () => start("repair", [id]),
-                            },
-                            { label: "Remove", icon: <Trash2 />, destructive: true, disabled: busy, onSelect: () => start("remove", [id]) },
-                          ]}
-                        />
-                      </TableCell>
-                    </TableRow>
-                  );
-                })}
-              </TableBody>
-            </Table>
-          </Panel>
-          <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
-        </>
+        <Panel className={cn(list.isFetching && "opacity-80")}>
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead className="w-8">
+                  <PageCheckbox
+                    ids={ids}
+                    selected={selected}
+                    onChange={setSelected}
+                    label="Select every file on this page"
+                  />
+                </TableHead>
+                <TableHead>Item</TableHead>
+                <TableHead className="hidden w-32 sm:table-cell">Added</TableHead>
+                <TableHead className="w-20">
+                  <span className="sr-only">Actions</span>
+                </TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {page.map((file) => {
+                const id = file.item_id;
+                // Once the check that gave up is pruned, the newest check says something else: label it.
+                const why = file.reason ?? (file.latest?.message && `Last check: ${file.latest.message}`);
+                return (
+                  <TableRow key={id} data-state={selected.has(id) ? "selected" : undefined}>
+                    <TableCell className="w-8">
+                      <Checkbox
+                        aria-label={`Select ${file.name}`}
+                        checked={selected.has(id)}
+                        onCheckedChange={(on) =>
+                          setSelected((current) => {
+                            const next = new Set(current);
+                            if (on === true) next.add(id);
+                            else next.delete(id);
+                            return next;
+                          })
+                        }
+                      />
+                    </TableCell>
+                    <Item name={file.name} category={file.category} id={id}>
+                      {file.requested && (
+                        <div className="text-muted-foreground text-xs whitespace-normal" title={stamp(file.requested.at)}>
+                          {file.requested.action === "check" ? "Re-check requested" : "Replacement requested"}{" "}
+                          {ago(file.requested.at)}
+                        </div>
+                      )}
+                      {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
+                    </Item>
+                    <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>
+                      {ago(file.added)}
+                    </TableCell>
+                    <TableCell>
+                      <RowActions
+                        name={file.name}
+                        actions={[
+                          { label: "Re-check health", icon: <Stethoscope />, disabled: busy, onSelect: () => start("check", [id]) },
+                          autoRepair !== false && {
+                            label: "Try another replacement",
+                            icon: <Wrench />,
+                            disabled: busy,
+                            onSelect: () => start("repair", [id]),
+                          },
+                          { label: "Remove", icon: <Trash2 />, destructive: true, disabled: busy, onSelect: () => start("remove", [id]) },
+                        ]}
+                      />
+                    </TableCell>
+                  </TableRow>
+                );
+              })}
+            </TableBody>
+          </Table>
+        </Panel>
+      )}
+      {/* A page that failed to load keeps Previous, so the user can go back. */}
+      {(page.length > 0 || offset > 0) && (
+        <Pager offset={offset} more={offset + PAGE < total} onChange={setOffset} />
       )}
       {asking &&
         dialog &&
@@ -607,7 +609,8 @@ function Attention() {
             open
             onOpenChange={closeDialog}
             {...dialog}
-            variant={asking.action === "check" ? "default" : "destructive"}
+            // A re-check deletes nothing only when the settings rule deletion out.
+            variant={asking.action === "check" && deletesUnowned === false ? "default" : "destructive"}
             onConfirm={confirmAsked}
           />
         ))}

@@ -20,9 +20,11 @@ function Checkbox({
     >
       <CheckboxPrimitive.Indicator
         data-slot="checkbox-indicator"
-        className="grid place-content-center text-current transition-none [&>svg]:size-3.5"
+        className="group/indicator grid place-content-center text-current transition-none [&>svg]:size-3.5"
       >
-        {props.checked === "indeterminate" ? <MinusIcon /> : <CheckIcon />}
+        {/* The indicator's own state picks the glyph, so an uncontrolled checkbox shows the dash too. */}
+        <CheckIcon className="group-data-[state=indeterminate]/indicator:hidden" />
+        <MinusIcon className="hidden group-data-[state=indeterminate]/indicator:block" />
       </CheckboxPrimitive.Indicator>
     </CheckboxPrimitive.Root>
   )

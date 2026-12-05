@@ -678,7 +678,8 @@ export interface paths {
          * Re-checks, replaces or removes files that need action.
          * @description Files are handled in order, one write each. A file that no longer needs action is not
          *     touched. A failed write stops the request: the files done so far stay done, and the
-         *     rest come back in `unfinished`.
+         *     rest come back in `unfinished`. A 4xx answer means the request was rejected before any
+         *     file was touched.
          */
         post: operations["post_action_needed"];
         delete?: never;
