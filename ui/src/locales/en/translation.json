@@ -127,7 +127,7 @@
       "setup": "Welcome to <wordmark />",
       "sign_in": "Sign in to <wordmark />"
     },
-    "unreachable": "Cannot reach the server: {{error}}",
+    "unreachable": "Cannot reach the server: <server>{{error}}</server>",
     "upgrade": {
       "counting": "Counting…",
       "done": {

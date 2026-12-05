@@ -237,13 +237,18 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
 }
 
 function Signed({ children }: { children: ReactNode }) {
-  const { t } = useTranslation();
   const auth = useAuth();
   if (auth.isPending) return <Spinner />;
   if (auth.isError) {
     return (
       <main className="grid min-h-screen place-items-center p-4">
-        <Failure error={new Error(t("auth.unreachable", { error: auth.error.message }))} />
+        <Alert variant="destructive">
+          <CircleAlert />
+          <AlertDescription>
+            {/* The server's own message, in English, so it is marked as English on a translated page. */}
+            <Trans i18nKey="auth.unreachable" values={{ error: auth.error.message }} components={{ server: <span lang="en" /> }} />
+          </AlertDescription>
+        </Alert>
       </main>
     );
   }
