@@ -4,7 +4,7 @@ import { Link } from "react-router";
 import { CircleAlert, Loader2, Search, Stethoscope, Trash2, TriangleAlert, Wrench } from "lucide-react";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { ago, stamp } from "../format";
+import { ago, num, stamp } from "../format";
 import { useSettings } from "../settings";
 import { Par2Jobs } from "../par2";
 import { cn } from "@/lib/utils";
@@ -98,7 +98,7 @@ function Summary() {
     <div className="mb-6 flex flex-wrap gap-x-6 gap-y-2">
       {summary.data.map(({ state, files }) => (
         <Status key={state} tone={healthStates[state][1]}>
-          {healthStates[state][0]} <span className="text-muted-foreground tabular-nums">{files.toLocaleString()}</span>
+          {healthStates[state][0]} <span className="text-muted-foreground tabular-nums">{num(files)}</span>
           <InfoTip label={`About ${healthStates[state][0].toLowerCase()}`}>{stateHints[state]}</InfoTip>
         </Status>
       ))}
@@ -122,7 +122,7 @@ function Reconcile() {
     },
     onSuccess: (result, { confirm }) => {
       const n = result?.deleted ?? 0;
-      if (confirm) toast.success(`Deleted ${n} ${n === 1 ? "file" : "files"}`);
+      if (confirm) toast.success(`Deleted ${num(n)} ${n === 1 ? "file" : "files"}`);
       void client.invalidateQueries({ queryKey: ["arr-reconcile"] });
       void client.invalidateQueries({ queryKey: ["files"] });
     },
@@ -143,7 +143,7 @@ function Reconcile() {
             <div className="flex flex-wrap items-center justify-between gap-2 border-b px-4 py-3">
               <div>
                 <div className="font-medium">
-                  {run.name} lacks {run.files.length.toLocaleString()} of {run.owned.toLocaleString()}{" "}
+                  {run.name} lacks {num(run.files.length)} of {num(run.owned)}{" "}
                   {run.owned === 1 ? "file" : "files"}
                 </div>
                 <div className="text-muted-foreground text-xs" title={stamp(run.at_ms)}>
@@ -177,7 +177,7 @@ function Reconcile() {
       <TextConfirmDialog
         open={!!deleting}
         onOpenChange={(open) => !open && setDeleting(undefined)}
-        title={`Delete ${deleting?.files.length.toLocaleString()} ${deleting?.files.length === 1 ? "file" : "files"}?`}
+        title={`Delete ${num(deleting?.files.length ?? 0)} ${deleting?.files.length === 1 ? "file" : "files"}?`}
         message={`${deleting?.name} no longer lists these files. They leave the library and any library links to them break. This cannot be undone.`}
         expected={String(deleting?.files.length ?? "")}
         confirm="Delete files"
@@ -194,7 +194,7 @@ type ActionResult = Schemas["ActionNeededResult"] & { unknown?: boolean };
 /** The most ids one request may carry; a larger selection is sent in batches, in order. */
 const BATCH = 1000;
 
-const files = (n: number) => `${n.toLocaleString()} ${n === 1 ? "file" : "files"}`;
+const files = (n: number) => `${num(n)} ${n === 1 ? "file" : "files"}`;
 
 /** What an action did, before a count of files: "Removed 3 files". */
 const verb: Record<Action, string> = {
@@ -338,13 +338,13 @@ function Outcome({
 }) {
   const skipped = result.skipped
     .filter((skip) => skip.files > 0)
-    .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
+    .map((skip) => `${num(skip.files)} skipped: ${skipReason(skip.reason, skip.files)}.`);
   if (result.error && result.unknown) {
     return (
       <Alert variant="destructive" className="mb-3">
         <CircleAlert />
         <AlertDescription className="break-words">
-          {verb[action]} {result.applied.toLocaleString()} of {files(requested)}, then a request failed: {result.error}.
+          {verb[action]} {num(result.applied)} of {files(requested)}, then a request failed: {result.error}.
           Some of the {files(result.unfinished.length)} it did not finish may have been {mayBeDone[action]}.{" "}
           {kept && `${result.unfinished.length === 1 ? "It was" : "They were"} selected again. `}
           {skipped.join(" ")}
@@ -358,7 +358,7 @@ function Outcome({
       <Alert variant="destructive" className="mb-3">
         <CircleAlert />
         <AlertDescription className="break-words">
-          {verb[action]} {result.applied.toLocaleString()} of {files(requested)}. {result.unfinished.length.toLocaleString()}{" "}
+          {verb[action]} {num(result.applied)} of {files(requested)}. {num(result.unfinished.length)}{" "}
           {notDone[action][one ? 0 : 1]}: {result.error}.{" "}
           {kept ? `${one ? "It was" : "They were"} selected again.` : "You changed the selection meanwhile, so it stays as you left it."}{" "}
           {skipped.join(" ")}
@@ -474,7 +474,7 @@ function Attention() {
     <section className="mb-6">
       <h2 className="mb-1 font-medium">
         Needs action{" "}
-        {data && <span className="text-muted-foreground tabular-nums">{total.toLocaleString()}</span>}
+        {data && <span className="text-muted-foreground tabular-nums">{num(total)}</span>}
       </h2>
       <p className="text-muted-foreground mb-3">
         Automatic repair gave up on these files.{" "}
@@ -493,7 +493,7 @@ function Attention() {
       {list.isError && <Failure error={list.error} className="mb-3" />}
       {inProgress > 0 && (
         <p className="text-muted-foreground mb-3 tabular-nums">
-          {inProgress === 1 ? "1 file is" : `${inProgress.toLocaleString()} files are`} waiting for a re-check or a
+          {inProgress === 1 ? "1 file is" : `${num(inProgress)} files are`} waiting for a re-check or a
           replacement.
         </p>
       )}
@@ -510,7 +510,7 @@ function Attention() {
           idle={
             <span>
               {files(total)} ·{" "}
-              {stale ? `loading page ${Math.floor(offset / PAGE) + 1}` : `showing ${offset + 1}–${offset + page.length}`}
+              {stale ? `loading page ${num(Math.floor(offset / PAGE) + 1)}` : `showing ${num(offset + 1)}–${num(offset + page.length)}`}
             </span>
           }
         >
@@ -691,7 +691,7 @@ function Rejected() {
       {rejected.data.length > REJECTED_ROWS && (
         <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
           <span className="tabular-nums">
-            {Math.min(limit, rejected.data.length)} of {rejected.data.length}
+            {num(Math.min(limit, rejected.data.length))} of {num(rejected.data.length)}
           </span>
           {limit > REJECTED_ROWS && (
             <Button variant="ghost" size="sm" onClick={() => setLimit(REJECTED_ROWS)}>

@@ -5,7 +5,7 @@ import { CircleAlert, Loader2, RefreshCw, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, type Schemas } from "./api/client";
-import { ago, day } from "./format";
+import { ago, day, num } from "./format";
 import { ConfirmButton, Failure } from "./ui";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -44,7 +44,7 @@ function useAction(run: () => Promise<View>, done?: string) {
 const formName = (s?: Strategy | null) => (s === "strm" ? "STRM files" : "symlinks");
 
 function count(n: number, one: string, many = `${one}s`) {
-  return `${n.toLocaleString()} ${n === 1 ? one : many}`;
+  return `${num(n)} ${n === 1 ? one : many}`;
 }
 
 function Bar({ done, total }: { done: number; total: number }) {
@@ -60,9 +60,9 @@ function Bar({ done, total }: { done: number; total: number }) {
 function status(v: View) {
   const p = v.progress;
   if (v.state === "waiting") return `Waiting: ${v.reason ?? "retrying soon"}`;
-  if (p.phase === "rescanning") return `Arr rescans: ${p.rescans_done} of ${p.rescans_total}`;
+  if (p.phase === "rescanning") return `Arr rescans: ${num(p.rescans_done)} of ${num(p.rescans_total)}`;
   if (p.phase === "walking" || p.total === 0) return `Reading ${p.folder ?? "library folders"}`;
-  return `${p.done.toLocaleString()} of ${p.total.toLocaleString()} files`;
+  return `${num(p.done)} of ${num(p.total)} files`;
 }
 
 /** On every page while the library is converting, stopped half-way, or not in the saved form. */
@@ -215,7 +215,7 @@ export function PreviewDialog({ request, onClose }: { request: PreviewRequest | 
                         {f.arr_path !== f.path && <span className="text-muted-foreground"> → {f.arr_path}</span>}
                       </span>
                       <span className={cn("shrink-0 text-xs", f.ok ? "text-muted-foreground" : "text-destructive")}>
-                        {f.ok ? `${f.convert + f.rewrite} to change` : "Left out"}
+                        {f.ok ? `${num(f.convert + f.rewrite)} to change` : "Left out"}
                       </span>
                     </div>
                     {f.reason && <p className="text-destructive text-xs">{f.reason}</p>}
@@ -284,19 +284,19 @@ function Details({ v, open, onOpenChange }: { v: View; open: boolean; onOpenChan
         </DialogHeader>
         <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
           <dt className="text-muted-foreground">Converted</dt>
-          <dd className="tabular-nums">{p.converted.toLocaleString()}</dd>
+          <dd className="tabular-nums">{num(p.converted)}</dd>
           <dt className="text-muted-foreground">Rewritten in place</dt>
-          <dd className="tabular-nums">{p.rewritten.toLocaleString()}</dd>
+          <dd className="tabular-nums">{num(p.rewritten)}</dd>
           <dt className="text-muted-foreground">Subtitles copied</dt>
-          <dd className="tabular-nums">{p.copied.toLocaleString()}</dd>
+          <dd className="tabular-nums">{num(p.copied)}</dd>
           <dt className="text-muted-foreground">Arr rescans</dt>
           <dd className="tabular-nums">
-            {p.rescans_done} of {p.rescans_total}
+            {num(p.rescans_done)} of {num(p.rescans_total)}
           </dd>
           <dt className="text-muted-foreground">Waiting for a rescan</dt>
-          <dd className="tabular-nums">{v.pending_remaps}</dd>
+          <dd className="tabular-nums">{num(v.pending_remaps)}</dd>
           <dt className="text-muted-foreground">Pointing at deleted downloads</dt>
-          <dd className="tabular-nums">{p.dangling}</dd>
+          <dd className="tabular-nums">{num(p.dangling)}</dd>
         </dl>
         {p.problems_total > 0 && (
           <div>
@@ -374,7 +374,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
             <Button type="button" size="sm" variant="ghost" onClick={() => setDetails(true)}>
               {p.problems_total > 0 && count(p.problems_total, "file") + " not converted"}
               {p.problems_total > 0 && v.pending_remaps > 0 && " · "}
-              {v.pending_remaps > 0 && `${v.pending_remaps} waiting for an Arr rescan`}
+              {v.pending_remaps > 0 && `${num(v.pending_remaps)} waiting for an Arr rescan`}
             </Button>
           )}
           <span className="text-muted-foreground">Converts anything not in the current form and retries rescans.</span>
@@ -402,7 +402,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
           <span>
             STRM links made by infinidysk 1.x still play: {count(v.legacy.uses, "use")}
-            {v.legacy.last_used_ms ? `, last ${ago(v.legacy.last_used_ms)}` : ""}; {v.legacy.rewritten} rewritten in the
+            {v.legacy.last_used_ms ? `, last ${ago(v.legacy.last_used_ms)}` : ""}; {num(v.legacy.rewritten)} rewritten in the
             library.{" "}
             {v.legacy.retires_ms
               ? `They stop on ${day(v.legacy.retires_ms)} unless used again.`

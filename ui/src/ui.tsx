@@ -32,6 +32,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Schemas } from "./api/client";
+import { num } from "./format";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -576,7 +577,7 @@ export function Pager({ offset, more, onChange }: { offset: number; more: boolea
   if (offset === 0 && !more) return null;
   return (
     <div className="mt-4 flex items-center justify-end gap-2">
-      <span className="text-muted-foreground mr-2 tabular-nums">Page {offset / PAGE + 1}</span>
+      <span className="text-muted-foreground mr-2 tabular-nums">Page {num(offset / PAGE + 1)}</span>
       <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => onChange(Math.max(0, offset - PAGE))}>
         <ChevronLeft />
         Previous
@@ -623,11 +624,11 @@ export function SelectionBar({
           <>
             {/* Rows come and go while ids stay selected, so equal counts do not prove that every row is selected:
                 the bar never says "all", and Select all stays offered to take the current list again. */}
-            <span>{selected.toLocaleString()} selected</span>
+            <span>{num(selected)} selected</span>
             {pageSelected && (
               <Button variant="link" size="sm" className={link} disabled={selectingAll} onClick={onSelectAll}>
                 {selectingAll && <Loader2 className="animate-spin" />}
-                Select all {total.toLocaleString()}
+                Select all {num(total)}
               </Button>
             )}
             <Button variant="link" size="sm" className={link} onClick={onClear}>
@@ -919,7 +920,7 @@ export function TextList({
       {value.map((entry, i) => (
         <div key={i} className="flex gap-2">
           <Input
-            aria-label={`${item} ${i + 1}`}
+            aria-label={`${item} ${num(i + 1)}`}
             className="font-mono"
             placeholder={placeholder}
             spellCheck={false}
@@ -929,7 +930,7 @@ export function TextList({
             onChange={(e) => onChange(value.map((p, j) => (j === i ? e.target.value : p)))}
           />
           {!locked && (
-            <IconButton size="icon" label={`Remove ${item.toLowerCase()} ${i + 1}`} onClick={() => onChange(value.filter((_, j) => j !== i))}>
+            <IconButton size="icon" label={`Remove ${item.toLowerCase()} ${num(i + 1)}`} onClick={() => onChange(value.filter((_, j) => j !== i))}>
               <Trash2 />
             </IconButton>
           )}

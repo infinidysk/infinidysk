@@ -3,7 +3,7 @@ import { Activity, Copy, Download, ExternalLink, FileDown, RotateCcw } from "luc
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { bytes } from "../format";
+import { bytes, fixed, num, rate, seconds, time, timecode } from "../format";
 import { copyText, uuid } from "../settings";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -158,18 +158,6 @@ function audioWarning(info: Schemas["MediaInfo"] | null | undefined): string | n
   return `The audio is ${codec}, which this browser cannot decode; the video plays without sound.`;
 }
 
-function clock(seconds: number): string {
-  if (!Number.isFinite(seconds)) return "–";
-  const s = Math.floor(seconds);
-  const h = Math.floor(s / 3600);
-  const mm = String(Math.floor((s % 3600) / 60)).padStart(h ? 2 : 1, "0");
-  return `${h ? `${h}:` : ""}${mm}:${String(s % 60).padStart(2, "0")}`;
-}
-
-function rate(bytesPerSecond: number): string {
-  return `${bytes(bytesPerSecond)}/s`;
-}
-
 export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClose: () => void }) {
   const player = useMemo(uuid, []);
   const audio = AUDIO.test(entry.name);
@@ -204,7 +192,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       const s = stats.current;
       if (!el || !src) return;
       if (!force && s.recoveries >= MAX_RECOVERIES) {
-        setFailed(`Playback failed: ${why}. Gave up after ${MAX_RECOVERIES} attempts.`);
+        setFailed(`Playback failed: ${why}. Gave up after ${num(MAX_RECOVERIES)} attempts.`);
         return;
       }
       if (!force) s.recoveries++;
@@ -462,12 +450,12 @@ function Diagnostics({
       <div className="grid gap-3 md:grid-cols-2">
         <Section title="Player">
           <Row label="Status">{s.paused ? "Paused" : s.seeking ? "Seeking" : s.stallStartedAt != null ? "Waiting" : "Playing"}</Row>
-          <Row label="Startup">{s.startupMs == null ? "–" : `${Math.round(s.startupMs)} ms`}</Row>
+          <Row label="Startup">{s.startupMs == null ? "–" : `${fixed(Math.round(s.startupMs))} ms`}</Row>
           <Row label="Position">
-            {clock(s.position)} / {clock(s.duration)}
+            {timecode(s.position)} / {timecode(s.duration)}
           </Row>
-          <Row label="Buffer ahead">{s.bufferAhead.toFixed(1)} s</Row>
-          <Row label="Buffered">{s.buffered.map(([a, b]) => `${clock(a)}–${clock(b)}`).join(", ") || "–"}</Row>
+          <Row label="Buffer ahead">{fixed(s.bufferAhead, 1)} s</Row>
+          <Row label="Buffered">{s.buffered.map(([a, b]) => `${timecode(a)}–${timecode(b)}`).join(", ") || "–"}</Row>
           <Row label="Ready state">{READY[s.readyState] ?? s.readyState}</Row>
           <Row label="Network state">{NETWORK[s.networkState] ?? s.networkState}</Row>
           {s.width > 0 && (
@@ -475,22 +463,22 @@ function Diagnostics({
               {s.width}×{s.height}
             </Row>
           )}
-          <Row label="Playback rate">{s.rate}×</Row>
+          <Row label="Playback rate">{fixed(s.rate, 3, true)}×</Row>
           <Row label="Seeks">
-            {s.seeks}
-            {s.lastSeekMs != null && ` · last ${Math.round(s.lastSeekMs)} ms`}
+            {num(s.seeks)}
+            {s.lastSeekMs != null && ` · last ${fixed(Math.round(s.lastSeekMs))} ms`}
           </Row>
           <Row label="Stalls">
-            {s.stalls} · {(s.stalledMs / 1000).toFixed(1)} s
+            {num(s.stalls)} · {seconds(s.stalledMs)}
           </Row>
           {s.dropped != null && (
             <Row label="Dropped frames">
-              {s.dropped} / {s.total}
+              {num(s.dropped)} / {num(s.total ?? 0)}
             </Row>
           )}
-          <Row label="Last progress">{s.lastProgressAt ? `${Math.round((now - s.lastProgressAt) / 1000)} s ago` : "–"}</Row>
+          <Row label="Last progress">{s.lastProgressAt ? `${fixed(Math.round((now - s.lastProgressAt) / 1000))} s ago` : "–"}</Row>
           <Row label="Recoveries">
-            {s.recoveries} / {MAX_RECOVERIES}
+            {num(s.recoveries)} / {num(MAX_RECOVERIES)}
           </Row>
           <Row label="Online · visible">
             {s.online ? "yes" : "no"} · {s.visible ? "yes" : "no"}
@@ -529,12 +517,12 @@ function Diagnostics({
               </Row>
               <Row label="Served">{bytes(served)}</Row>
               <Row label="Rate">{rate(throughput)}</Row>
-              <Row label="Stream first byte">{current.first_byte_ms == null ? "–" : `${current.first_byte_ms} ms`}</Row>
+              <Row label="Stream first byte">{current.first_byte_ms == null ? "–" : `${fixed(current.first_byte_ms)} ms`}</Row>
               <Row label="Stalls">
-                {stalls} · {(stallMs / 1000).toFixed(1)} s
+                {num(stalls)} · {seconds(stallMs)}
               </Row>
-              <Row label="Seeks">{all.reduce((sum, r) => sum + r.seeks, 0)}</Row>
-              <Row label="Reads opened">{all.length}</Row>
+              <Row label="Seeks">{num(all.reduce((sum, r) => sum + r.seeks, 0))}</Row>
+              <Row label="Reads opened">{num(all.length)}</Row>
               <Row label="Traced">{traced ? `#${traced.id}` : "no"}</Row>
             </>
           )}
@@ -546,7 +534,7 @@ function Diagnostics({
           <ul className="space-y-1 text-xs">
             {s.errors.map((e) => (
               <li key={e.at + e.text} className="flex gap-3">
-                <span className="text-muted-foreground shrink-0 tabular-nums">{new Date(e.at).toLocaleTimeString()}</span>
+                <span className="text-muted-foreground shrink-0 tabular-nums">{time(e.at)}</span>
                 <span className="min-w-0 break-words">{e.text}</span>
               </li>
             ))}

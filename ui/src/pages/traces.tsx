@@ -3,7 +3,7 @@ import { ArrowLeft, ChevronDown, ChevronLeft, ChevronRight, Download, Square } f
 import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, stamp } from "../format";
+import { ago, bytes, fixed, nanos, num, pct, stamp, time } from "../format";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -109,13 +109,6 @@ const causes: { cause: Cause; label: string; hint: string; color: string }[] = [
 ];
 const color = Object.fromEntries(causes.map((c) => [c.cause, c.color])) as Record<Cause, string>;
 
-/** "12.3 ms" or "4.1 s". */
-function ms(ns: number): string {
-  const v = ns / 1e6;
-  if (v >= 10_000) return `${(v / 1000).toFixed(1)} s`;
-  return `${v.toFixed(v < 10 ? 1 : 0)} ms`;
-}
-
 const durations = [15, 30, 60];
 
 /** The tracing switch and the kept traces, for the System page. */
@@ -149,7 +142,7 @@ export function Tracing() {
         {on ? (
           <>
             <Status tone="primary">
-              <span>Tracing until {new Date(tracing.data!.until!).toLocaleTimeString()}</span>
+              <span>Tracing until {time(tracing.data!.until!)}</span>
             </Status>
             <Button variant="outline" size="sm" disabled={set.isPending} onClick={() => set.mutate(0)}>
               <Square />
@@ -165,7 +158,7 @@ export function Tracing() {
               disabled={set.isPending || tracing.isPending}
               onClick={() => set.mutate(durations[0]!)}
             >
-              Trace {durations[0]} min
+              Trace {fixed(durations[0]!)} min
             </Button>
             <DropdownMenu>
               <DropdownMenuTrigger asChild>
@@ -182,7 +175,7 @@ export function Tracing() {
               <DropdownMenuContent align="end">
                 {durations.slice(1).map((m) => (
                   <DropdownMenuItem key={m} onSelect={() => set.mutate(m)}>
-                    Trace {m} min
+                    Trace {fixed(m)} min
                   </DropdownMenuItem>
                 ))}
               </DropdownMenuContent>
@@ -234,12 +227,12 @@ export function Tracing() {
                     </TableCell>
                     <TableCell className="hidden text-right tabular-nums md:table-cell">{bytes(t.served)}</TableCell>
                     <TableCell className="hidden text-right tabular-nums md:table-cell">
-                      {s.first_byte_ns == null ? "–" : ms(s.first_byte_ns)}
+                      {s.first_byte_ns == null ? "–" : nanos(s.first_byte_ns)}
                     </TableCell>
                     <TableCell className={cn("text-right tabular-nums", s.stalls > 0 && "text-warning-text")}>
-                      {s.stalls > 0 ? `${s.stalls} · ${ms(s.stall_ns)}` : "0"}
+                      {s.stalls > 0 ? `${num(s.stalls)} · ${nanos(s.stall_ns)}` : "0"}
                     </TableCell>
-                    <TableCell className="hidden text-right tabular-nums lg:table-cell">{s.stalls > 0 ? ms(s.longest_stall_ns) : "–"}</TableCell>
+                    <TableCell className="hidden text-right tabular-nums lg:table-cell">{s.stalls > 0 ? nanos(s.longest_stall_ns) : "–"}</TableCell>
                     <TableCell className="text-right">
                       <IconButton label="Export for a bug report" asChild>
                         <a href={`/api/v1/traces/${t.id}/export`} download={`trace-${t.id}.ndjson`}>
@@ -396,22 +389,22 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
   const [page, setPage] = useState(0);
   const shown = all.slice(page * ROWS, (page + 1) * ROWS);
   const pages = Math.ceil(all.length / ROWS);
-  const opt = (ns: number | null | undefined) => (ns == null ? "–" : ms(ns));
-  const wait = (total = 0, longest = 0) => (total > 0 ? `${ms(total)} · longest ${ms(longest)}` : "–");
+  const opt = (ns: number | null | undefined) => (ns == null ? "–" : nanos(ns));
+  const wait = (total = 0, longest = 0) => (total > 0 ? `${nanos(total)} · longest ${nanos(longest)}` : "–");
   const requests = s.requests ?? 0;
   const stats: [string, string, boolean?, string?][] = [
     ["Client", `${read.delivery === "fuse" ? "FUSE" : "WebDAV"} · ${read.client || "unknown"}`],
     ["Read", `${bytes(read.served)} of ${bytes(read.size)}`],
     ["Stream first byte", opt(s.first_byte_ns), false, "From the reader’s first prefetch window to its first bytes. Not click-to-play."],
-    ["Stalls", s.stalls > 0 ? `${s.stalls} · ${ms(s.stall_ns)}` : "none", s.stalls > 0],
-    ["Longest stall", s.stalls > 0 ? ms(s.longest_stall_ns) : "–"],
-    ["Segments served", s.cached > 0 ? `${s.served} · ${s.cached} cached` : String(s.served)],
-    ["Attempts", s.failed > 0 ? `${s.attempts} · ${s.failed} failed` : String(s.attempts), s.failed > 0],
-    ["Hedges won · seeks", `${s.hedges_won} of ${s.hedges} · ${s.seeks}`],
-    ["Drained", s.drained_bytes > 0 ? `${bytes(s.drained_bytes)} · ${ms(s.drained_ns)}` : "–"],
+    ["Stalls", s.stalls > 0 ? `${num(s.stalls)} · ${nanos(s.stall_ns)}` : "none", s.stalls > 0],
+    ["Longest stall", s.stalls > 0 ? nanos(s.longest_stall_ns) : "–"],
+    ["Segments served", s.cached > 0 ? `${num(s.served)} · ${num(s.cached)} cached` : num(s.served)],
+    ["Attempts", s.failed > 0 ? `${num(s.attempts)} · ${num(s.failed)} failed` : num(s.attempts), s.failed > 0],
+    ["Hedges won · seeks", `${num(s.hedges_won)} of ${num(s.hedges)} · ${num(s.seeks)}`],
+    ["Drained", s.drained_bytes > 0 ? `${bytes(s.drained_bytes)} · ${nanos(s.drained_ns)}` : "–"],
     [
       "Between stream reads",
-      s.client_ns > 0 ? ms(s.client_ns) : "–",
+      s.client_ns > 0 ? nanos(s.client_ns) : "–",
       false,
       "Gaps of 50 ms or more between reads of the stream. Includes request ordering and handle-lock waits; not proof the player paused.",
     ],
@@ -429,7 +422,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
     stats.push(
       [
         "FUSE requests",
-        [`${requests}`, failed > 0 && `${failed} failed`, cancelled > 0 && `${cancelled} cancelled`, pending > 0 && `${pending} pending`]
+        [num(requests), failed > 0 && `${num(failed)} failed`, cancelled > 0 && `${num(cancelled)} cancelled`, pending > 0 && `${num(pending)} pending`]
           .filter(Boolean)
           .join(" · "),
         failed + pending > 0,
@@ -453,7 +446,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
     <>
       {s.dropped > 0 && (
         <p className="text-warning-text mb-3 text-xs">
-          {s.dropped.toLocaleString()} events from the middle of the read were dropped; totals cover only what was kept.
+          {num(s.dropped)} events from the middle of the read were dropped; totals cover only what was kept.
         </p>
       )}
       <dl className="bg-card mb-6 grid grid-cols-2 gap-px overflow-hidden rounded-lg border sm:grid-cols-4">
@@ -489,7 +482,7 @@ export function TraceBody({ header, events }: { header: Header; events: TraceEve
             {pages > 1 && (
               <div className="mt-4 flex items-center justify-end gap-2">
                 <span className="text-muted-foreground mr-2 tabular-nums">
-                  Page {page + 1} of {pages}
+                  Page {num(page + 1)} of {num(pages)}
                 </span>
                 <Button variant="outline" size="sm" disabled={page === 0} onClick={() => setPage(page - 1)}>
                   <ChevronLeft />
@@ -519,7 +512,7 @@ function Attribution({ summary }: { summary: Summary }) {
             <div
               key={cause}
               style={{ width: `${(summary.causes[cause] / summary.stall_ns) * 100}%`, background: color[cause] }}
-              title={`${label}: ${ms(summary.causes[cause])}`}
+              title={`${label}: ${nanos(summary.causes[cause])}`}
             />
           ) : null,
         )}
@@ -532,7 +525,7 @@ function Attribution({ summary }: { summary: Summary }) {
               <span className="size-2 shrink-0 rounded-full" style={{ background: color[cause] }} aria-hidden />
               <span>{label}</span>
               <span className="text-muted-foreground ml-auto tabular-nums">
-                {ms(summary.causes[cause])} · {Math.round((summary.causes[cause] / summary.stall_ns) * 100)}%
+                {nanos(summary.causes[cause])} · {pct(Math.round((summary.causes[cause] / summary.stall_ns) * 100))}
               </span>
             </li>
           ))}
@@ -551,15 +544,15 @@ function Samples({ samples }: { samples: Sample[] }) {
     <section className="mb-6">
       <h2 className="mb-1 font-medium">Read-ahead</h2>
       <p className="text-muted-foreground mb-3 text-xs">
-        Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {low.ready} at{" "}
-        {ms(low.at_ns)}, with {low.permits_free} permits and {bytes(low.budget_free)} budget free.
+        Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {num(low.ready)} at{" "}
+        {nanos(low.at_ns)}, with {num(low.permits_free)} permits and {bytes(low.budget_free)} budget free.
       </p>
       <div className="bg-card flex h-16 items-end gap-px overflow-hidden rounded-lg border p-1">
         {samples.map((x) => (
           <div
             key={x.at_ns}
             className="flex min-w-px flex-1 flex-col justify-end"
-            title={`${ms(x.at_ns)}: ${x.ready} ready, ${x.in_flight} downloading of a ${x.window}-segment window, ${x.idle_connections} of ${x.connections} connections idle, ${x.permits_free} permits free, ${bytes(x.budget_free)} budget free`}
+            title={`${nanos(x.at_ns)}: ${num(x.ready)} ready, ${num(x.in_flight)} downloading of a ${num(x.window)}-segment window, ${num(x.idle_connections)} of ${num(x.connections)} connections idle, ${num(x.permits_free)} permits free, ${bytes(x.budget_free)} budget free`}
           >
             <div className="bg-primary/30" style={{ height: `${(x.in_flight / peak) * 100}%` }} />
             <div className={cn(x.ready === 0 ? "bg-destructive" : "bg-primary")} style={{ height: `${Math.max(x.ready === 0 ? 4 : 0, (x.ready / peak) * 100)}%` }} />
@@ -614,9 +607,9 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
       <div className="text-muted-foreground flex border-b px-3 py-1.5">
         <span className="w-16 shrink-0">Segment</span>
         <div className="flex flex-1 justify-between tabular-nums">
-          <span>{ms(start)}</span>
-          <span>{ms(start + span / 2)}</span>
-          <span>{ms(end)}</span>
+          <span>{nanos(start)}</span>
+          <span>{nanos(start + span / 2)}</span>
+          <span>{nanos(end)}</span>
         </div>
       </div>
       <ul className="divide-y">
@@ -629,7 +622,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                   key={`s${i}`}
                   className="bg-destructive/25 absolute inset-y-0"
                   style={pos(st.start, st.end)}
-                  title={`Reader stalled ${ms(st.end - st.start)}`}
+                  title={`Reader stalled ${nanos(st.end - st.start)}`}
                 />
               ))}
               {r.waits.map((b, i) => (
@@ -637,7 +630,7 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                   key={`w${i}`}
                   className="absolute top-0.5 h-1 rounded-sm"
                   style={{ ...pos(b.start, b.end), background: color[b.cause] }}
-                  title={`${b.cause} ${ms(b.end - b.start)}`}
+                  title={`${b.cause} ${nanos(b.end - b.start)}`}
                 />
               ))}
               {r.attempts.map((a, j) =>
@@ -646,12 +639,12 @@ function Waterfall({ rows, providers }: { rows: Row[]; providers: string[] }) {
                     key={`a${j}-${i}`}
                     className={cn("absolute h-1 rounded-sm", a.outcome !== undefined && a.outcome !== "retrieved" && "opacity-50")}
                     style={{ ...pos(b.start, b.end), top: `${j * 6 + 2}px`, background: color[b.cause] }}
-                    title={`${name(a.provider)} · ${b.cause} ${ms(b.end - b.start)} · ${outcomeLabel(a.outcome)}`}
+                    title={`${name(a.provider)} · ${b.cause} ${nanos(b.end - b.start)} · ${outcomeLabel(a.outcome)}`}
                   />
                 )),
               )}
               {r.served !== undefined && (
-                <div className="bg-foreground absolute inset-y-0 w-0.5" style={{ left: pos(r.served, r.served).left }} title={`Served at ${ms(r.served)}`} />
+                <div className="bg-foreground absolute inset-y-0 w-0.5" style={{ left: pos(r.served, r.served).left }} title={`Served at ${nanos(r.served)}`} />
               )}
             </div>
           </li>

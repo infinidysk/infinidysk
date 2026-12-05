@@ -8,7 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Failure, useTitle } from "./ui";
-import { duration } from "./format";
+import { duration, num, pct } from "./format";
 import { switching, useSwitching } from "./database";
 
 export const authKey = ["auth"];
@@ -111,9 +111,9 @@ function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeSta
             <div className="flex items-center justify-between gap-4 text-sm">
               <p role="status">
                 {reconnecting ? "Connection lost. Reconnecting…" : phase}
-                {!reconnecting && step ? <span className="text-muted-foreground"> · Step {step} of {upgradeSteps.length}</span> : null}
+                {!reconnecting && step ? <span className="text-muted-foreground"> · Step {num(step)} of {num(upgradeSteps.length)}</span> : null}
               </p>
-              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : `${percent.toFixed(1)}%`}</span>
+              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : pct(percent, 1)}</span>
             </div>
             <div
               className="bg-muted h-1.5 w-full overflow-hidden rounded-full"
@@ -133,16 +133,16 @@ function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeSta
             <dl className="space-y-3 text-sm">
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
                 <dt className="text-muted-foreground">{labels.done}</dt>
-                <dd className="font-mono tabular-nums">{progress.done.toLocaleString()}</dd>
+                <dd className="font-mono tabular-nums">{num(progress.done)}</dd>
               </div>
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
                 <dt className="text-muted-foreground">{labels.total}</dt>
-                <dd className="font-mono tabular-nums">{total == null ? "Counting…" : total.toLocaleString()}</dd>
+                <dd className="font-mono tabular-nums">{total == null ? "Counting…" : num(total)}</dd>
               </div>
               {stage === "files" ? (
                 <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
                   <dt className="text-muted-foreground">Skipped</dt>
-                  <dd className="font-mono tabular-nums">{progress.skipped.toLocaleString()}</dd>
+                  <dd className="font-mono tabular-nums">{num(progress.skipped)}</dd>
                 </div>
               ) : null}
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
@@ -186,7 +186,7 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
                 {phase}
                 {progress?.table ? <span className="text-muted-foreground font-mono"> · {progress.table}</span> : null}
               </p>
-              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : `${percent.toFixed(1)}%`}</span>
+              <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : pct(percent, 1)}</span>
             </div>
             <div
               className="bg-muted h-1.5 w-full overflow-hidden rounded-full"

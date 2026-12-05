@@ -2,6 +2,7 @@ import { type FormEvent, type RefObject, useEffect, useRef, useState } from "rea
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Loader2, Pencil, PlugZap, TriangleAlert } from "lucide-react";
 import { api, body, HttpError, type Schemas } from "../api/client";
+import { num } from "../format";
 import { MASK, notAPassword, type Settings } from "../settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -238,7 +239,7 @@ function ProxyDialog({
               <Alert>
                 <TriangleAlert className="text-warning-text" />
                 <AlertDescription>
-                  {plain.length === 1 ? `${plain[0]?.name} has` : `${plain.length} providers have`} TLS off, so the proxy can
+                  {plain.length === 1 ? `${plain[0]?.name} has` : `${num(plain.length)} providers have`} TLS off, so the proxy can
                   read their login and articles.
                 </AlertDescription>
               </Alert>

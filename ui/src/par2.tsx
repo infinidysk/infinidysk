@@ -3,7 +3,7 @@ import { useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { bytes, duration } from "./format";
+import { bytes, duration, num, stamp } from "./format";
 import { Button } from "@/components/ui/button";
 import { ConfirmButton, Failure, Loading } from "./ui";
 
@@ -29,13 +29,13 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
   return (
     <>
       {job.transferred_bytes > 0 && <span>{bytes(job.transferred_bytes)} {job.verify_only ? "read for checks" : "from providers"}</span>}
-      {job.verify_only && job.total_articles > 0 && <span>{job.checked_articles.toLocaleString()} of {job.total_articles.toLocaleString()} articles checked</span>}
-      {!job.verify_only && job.completed_requests > 0 && <span>{job.completed_requests.toLocaleString()} provider reads finished · {job.missing_requests.toLocaleString()} missing</span>}
+      {job.verify_only && job.total_articles > 0 && <span>{num(job.checked_articles)} of {num(job.total_articles)} articles checked</span>}
+      {!job.verify_only && job.completed_requests > 0 && <span>{num(job.completed_requests)} provider reads finished · {num(job.missing_requests)} missing</span>}
       {job.stored_bytes > 0 && <span>{bytes(job.stored_bytes)} saved</span>}
       {job.verified_bytes > 0 && <span>{bytes(job.verified_bytes)} verified</span>}
       {job.duration_ms > 0 && <span>{duration(Math.ceil(job.duration_ms / 1000))}</span>}
-      <span>Attempts used: {job.attempts}</span>
-      {job.state === Par2State.Deferred && <span>Retry after {new Date(job.next_at).toLocaleString()}</span>}
+      <span>Attempts used: {num(job.attempts)}</span>
+      {job.state === Par2State.Deferred && <span>Retry after {stamp(job.next_at)}</span>}
     </>
   );
 }
@@ -196,7 +196,7 @@ export function Par2Jobs() {
         </p>
       )}
       <p role="status" className="text-muted-foreground text-sm">
-        {pending_jobs.toLocaleString()} pending jobs ·{" "}
+        {num(pending_jobs)} pending jobs ·{" "}
         {storage_used_bytes == null ? "saved repair size unavailable" : `${bytes(storage_used_bytes)} of saved repairs`}
       </p>
       <p role="status" className="sr-only">
