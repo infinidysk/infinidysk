@@ -3,7 +3,7 @@ import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tansta
 import { ArrowRight, CircleAlert, Loader2, ScrollText, TriangleAlert } from "lucide-react";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "./api/client";
-import { ago, bytes, duration, stamp } from "./format";
+import { ago, bytes, duration, num, pct, seconds, stamp, wallClock } from "./format";
 import type { Settings as Doc } from "./settings";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -81,7 +81,7 @@ const outcomes: Record<Outcome, [string, Tone]> = {
 
 const triggers: Record<Schemas["RunTrigger"], string> = { manual: "Manual", window: "Scheduled", review: "Review" };
 
-const plural = (n: number, word: string) => `${n.toLocaleString()} ${word}${n === 1 ? "" : "s"}`;
+const plural = (n: number, word: string) => `${num(n)} ${word}${n === 1 ? "" : "s"}`;
 
 export function useMaintenance() {
   return useQuery({
@@ -96,7 +96,7 @@ const reviewable = (r: Report) => r.unlinked > 0 && (r.outcome === "held" || (r.
 
 /** `done / total` of a running job; backup work counts bytes. */
 export function progress(job: Job, live: Schemas["LiveMaintenance"]): string {
-  const n = job === "backup-database" ? (v: number) => bytes(v) : (v: number) => v.toLocaleString();
+  const n = job === "backup-database" ? (v: number) => bytes(v) : num;
   return live.total ? `${n(live.done)} / ${n(live.total)}` : live.done ? n(live.done) : "";
 }
 
@@ -113,7 +113,7 @@ function summary(r: Report): string {
       const name = databaseNames[d.name] ?? d.name;
       if (d.skipped_reason) return `${name}: skipped, ${d.skipped_reason}.`;
       const reclaimed = d.size_bytes_before - (d.size_bytes_after ?? d.size_bytes_before);
-      return `${name}: reclaimed ${bytes(reclaimed)} in ${((d.duration_ms ?? 0) / 1000).toFixed(1)} s.`;
+      return `${name}: reclaimed ${bytes(reclaimed)} in ${seconds(d.duration_ms ?? 0)}.`;
     });
     return lines.join(" ") || "Nothing to compact.";
   }
@@ -138,7 +138,7 @@ function summary(r: Report): string {
     return `${parts.join(", ")}.`;
   }
   if (r.outcome === "held")
-    return `Found ${plural(r.unlinked, "unlinked file")} out of ${r.checked.toLocaleString()} checked, ${r.newly_unlinked.toLocaleString()} of them newly unlinked. Nothing was removed or recorded: ${r.reason ?? "more than 90% are newly unlinked"}.`;
+    return `Found ${plural(r.unlinked, "unlinked file")} out of ${num(r.checked)} checked, ${num(r.newly_unlinked)} of them newly unlinked. Nothing was removed or recorded: ${r.reason ?? "more than 90% are newly unlinked"}.`;
   const waiting = r.deferred ? `${plural(r.deferred, "file")} waiting 20 hours after a run first found ${r.deferred === 1 ? "it" : "them"}` : "";
   if (r.dry_run) {
     if (!r.unlinked) return "Nothing to remove.";
@@ -173,9 +173,6 @@ export function MaintenancePanel({
 }) {
   const view = useMaintenance();
   const w = view.data?.window;
-  // `*_local` is server wall-clock time; read it as UTC so the browser's zone does not shift it.
-  const clock = (local: string, weekday: boolean) =>
-    new Date(`${local}Z`).toLocaleString([], { weekday: weekday ? "short" : undefined, hour: "2-digit", minute: "2-digit", timeZone: "UTC" });
   const sameDay = w && w.start_local.slice(0, 10) === w.end_local.slice(0, 10);
   return (
     <div className="space-y-8">
@@ -187,8 +184,8 @@ export function MaintenancePanel({
             below. An end before the start runs past midnight.
             {w &&
               (w.active
-                ? ` Open now until ${clock(w.end_local, !sameDay)}.`
-                : ` Next: ${clock(w.start_local, true)} to ${clock(w.end_local, !sameDay)}.`)}
+                ? ` Open now until ${wallClock(w.end_local, !sameDay)}.`
+                : ` Next: ${wallClock(w.start_local, true)} to ${wallClock(w.end_local, !sameDay)}.`)}
           </>
         }
       >
@@ -551,7 +548,7 @@ function reviewAction(r: Report): string {
   const now = dueNow(r);
   if (!now) return `Schedule removal of ${plural(r.deferred, "file")}`;
   if (!r.deferred) return `Remove ${plural(now, "file")} now`;
-  return `Remove ${plural(now, "file")} now, schedule ${r.deferred.toLocaleString()}`;
+  return `Remove ${plural(now, "file")} now, schedule ${num(r.deferred)}`;
 }
 
 /** What confirming a review does to each group of files. */
@@ -683,7 +680,7 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
 
 /** What a finished run removed, found or wrote, for the run history. */
 function amount(run: Schemas["MaintenanceRun"]): string {
-  const waiting = run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred ? `${run.deferred.toLocaleString()} waiting` : "";
+  const waiting = run.job === "remove-unlinked" && !run.dry_run && run.outcome !== "held" && run.deferred ? `${num(run.deferred)} waiting` : "";
   if (!run.files) return waiting;
   if (run.job === "backup-database") return `Wrote ${bytes(run.bytes)}`;
   if (run.job === "compact-database") return `${plural(run.files, "database")} · ${bytes(run.bytes)} reclaimed`;
@@ -733,7 +730,7 @@ function Runs({ runs }: { runs: Schemas["MaintenanceRun"][] }) {
 
 /** The running maintenance job in the sidebar, from the live view. */
 export function MaintenanceNow({ live }: { live: Schemas["LiveMaintenance"] }) {
-  const amount = live.total ? `${Math.round((live.done / live.total) * 100)}%` : progress(live.job, live);
+  const amount = live.total ? pct(Math.round((live.done / live.total) * 100)) : progress(live.job, live);
   return (
     <Link
       to={live.job === "backup-database" ? "/settings/backups" : "/settings/maintenance"}

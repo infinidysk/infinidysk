@@ -4,7 +4,7 @@ import { type RefObject, useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "./api/client";
-import { ago, bytes, stamp } from "./format";
+import { ago, bytes, num, stamp } from "./format";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -23,7 +23,7 @@ const SEEN = "infinidysk.update-seen";
 /** The version of a release tag: `v2.1.0` is `2.1.0`. */
 const release = (tag: string) => tag.replace(/^v/, "");
 
-const plural = (n: number, one: string) => `${n} ${one}${n === 1 ? "" : "s"}`;
+const plural = (n: number, one: string) => `${num(n)} ${one}${n === 1 ? "" : "s"}`;
 
 /** How this install is updated, the release on offer and the update in progress. */
 export function useUpdate() {

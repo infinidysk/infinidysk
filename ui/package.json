@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "test": "node --test tests/format.test.ts",
     "api": "cargo run -q -p infinidysk -- openapi > openapi.json && npx -y -p typescript@5.9.3 -p openapi-typescript@7.13.0 openapi-typescript openapi.json -o src/api/schema.d.ts && rm openapi.json"
   },
   "dependencies": {

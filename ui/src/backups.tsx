@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, Download, Loader2, NotebookPen, Pin, PinOff, RotateCcw, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { api, body, type Schemas } from "./api/client";
-import { ago, bytes, stamp } from "./format";
+import { ago, bytes, num, stamp } from "./format";
 import { JobCard, useMaintenance } from "./maintenance";
 import { type Settings as Doc, waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -229,7 +229,7 @@ export function BackupsPanel({
               <CircleAlert />
               <AlertDescription className="space-y-2">
                 <p>
-                  {v.legacy.folders.toLocaleString()} backups from infinidysk 1.x use {bytes(v.legacy.bytes)}. 2.x cannot restore them.
+                  {num(v.legacy.folders)} backups from infinidysk 1.x use {bytes(v.legacy.bytes)}. 2.x cannot restore them.
                 </p>
                 <Button type="button" variant="outline" size="sm" disabled={dropLegacy.isPending} onClick={() => setLegacyOpen(true)}>
                   Delete 1.x backups
@@ -242,7 +242,7 @@ export function BackupsPanel({
             open={legacyOpen}
             onOpenChange={setLegacyOpen}
             title="Delete 1.x backups?"
-            message={`Deletes ${v?.legacy?.folders ?? 0} backup folders from infinidysk 1.x (${bytes(v?.legacy?.bytes ?? 0)}). They cannot be brought back.`}
+            message={`Deletes ${num(v?.legacy?.folders ?? 0)} backup folders from infinidysk 1.x (${bytes(v?.legacy?.bytes ?? 0)}). They cannot be brought back.`}
             expected="delete"
             confirm="Delete 1.x backups"
             onConfirm={() => dropLegacy.mutate()}
@@ -389,7 +389,7 @@ function BackupList({
                     <Badge variant="outline">{kinds[b.kind]}</Badge>
                   </TableCell>
                   <TableCell className="hidden text-right tabular-nums xl:table-cell">{bytes(b.size_bytes)}</TableCell>
-                  <TableCell className="hidden text-right tabular-nums xl:table-cell">{b.items?.toLocaleString() ?? "–"}</TableCell>
+                  <TableCell className="hidden text-right tabular-nums xl:table-cell">{b.items == null ? "–" : num(b.items)}</TableCell>
                   <TableCell className="hidden xl:table-cell">
                     <span title={tip}>
                       <Status tone={tone}>{label}</Status>
@@ -498,7 +498,7 @@ function NoteDialog({ backup, onClose, onSave }: { backup: Backup; onClose: () =
             <DialogTitle>Edit note</DialogTitle>
             <DialogDescription className="break-words">{backup.name}</DialogDescription>
           </DialogHeader>
-          <Field id="backup-note" label="Note" hint={`${note.length} / ${NOTE_MAX}`}>
+          <Field id="backup-note" label="Note" hint={`${num(note.length)} / ${num(NOTE_MAX)}`}>
             <Textarea id="backup-note" maxLength={NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} />
           </Field>
           {error && <Failure error={error} />}

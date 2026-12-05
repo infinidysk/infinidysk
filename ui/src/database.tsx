@@ -3,7 +3,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, DatabaseZap, Loader2, PlugZap, TriangleAlert } from "lucide-react";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
-import { ago, stamp } from "./format";
+import { ago, num, pct, stamp } from "./format";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -216,7 +216,7 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
               </span>
             </span>
             <span className="text-muted-foreground shrink-0 tabular-nums">
-              {migration.total ? `${migration.done.toLocaleString()} / ${migration.total.toLocaleString()} · ${percent!.toFixed(0)}%` : ""}
+              {migration.total ? `${num(migration.done)} / ${num(migration.total)} · ${pct(percent!)}` : ""}
             </span>
           </div>
           <div
@@ -243,7 +243,7 @@ function Move({ migration, target }: { migration: Migration; target?: string | n
           </div>
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
             <dt className="text-muted-foreground">Changes not yet copied</dt>
-            <dd className="tabular-nums">{migration.pending_changes == null ? "Checking…" : migration.pending_changes.toLocaleString()}</dd>
+            <dd className="tabular-nums">{migration.pending_changes == null ? "Checking…" : num(migration.pending_changes)}</dd>
           </div>
           <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
             <dt className="text-muted-foreground">Last synced</dt>

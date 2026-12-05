@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { cn } from "@/lib/utils";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import { useAuth } from "../auth";
+import { num, pct } from "../format";
 import { copyPending, copyText, MASK, notAPassword, type Settings as Doc, usePatchSettings, useRestart, useSettings } from "../settings";
 import { LibraryPanel, PreviewDialog, type PreviewRequest, previewTitle } from "../library";
 import { BackupsPanel } from "../backups";
@@ -476,7 +477,7 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
           />
           <IconButton
             size="icon"
-            label={`Remove folder ${i + 1}`}
+            label={`Remove folder ${num(i + 1)}`}
             disabled={locked}
             onClick={() => onChange(value.filter((_, j) => j !== i))}
           >
@@ -492,7 +493,7 @@ function LibraryDirs({ value, locked, onChange }: { value: LibraryDir[]; locked:
 }
 
 function plural(n: number, one: string) {
-  return `${n} ${one}${n === 1 ? "" : "s"}`;
+  return `${num(n)} ${one}${n === 1 ? "" : "s"}`;
 }
 
 /** Offers a restart when a save starts needing one, and keeps offering it until then. */
@@ -977,7 +978,7 @@ export function Settings() {
                     label={
                       <span className="flex w-full justify-between">
                         {label("Imports at once", "queue.concurrency", "Playback always goes first. Lowering it lets running imports finish.")}
-                        <span className="font-mono tabular-nums">{draft.queue.concurrency}</span>
+                        <span className="font-mono tabular-nums">{num(draft.queue.concurrency)}</span>
                       </span>
                     }
                     hint="More clear a long queue sooner but share your provider connections."
@@ -1001,7 +1002,7 @@ export function Settings() {
                       <span className="flex w-full flex-wrap items-center justify-between gap-2">
                         {label("Import sample size", "health.import_check_percent")}
                         <span className="font-mono tabular-nums">
-                          {draft.health.import_check_percent === 100 ? "Every segment" : `${draft.health.import_check_percent}%`}
+                          {draft.health.import_check_percent === 100 ? "Every segment" : pct(draft.health.import_check_percent)}
                         </span>
                       </span>
                     }
@@ -1096,7 +1097,7 @@ export function Settings() {
                       <span className="flex w-full flex-wrap items-center justify-between gap-2">
                         {label("Health sample size", "health.check_percent")}
                         <span className="font-mono tabular-nums">
-                          {draft.health.check_percent === 100 ? "Every segment" : `${draft.health.check_percent}%`}
+                          {draft.health.check_percent === 100 ? "Every segment" : pct(draft.health.check_percent)}
                         </span>
                       </span>
                     }

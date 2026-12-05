@@ -53,7 +53,7 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ago, bytes, duration } from "../format";
+import { ago, bytes, duration, gigabytes, mbps, monthDay, num } from "../format";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -65,10 +65,6 @@ type ConnectionStatus = Schemas["ProviderStatus"];
 
 const USAGE = ["provider-usage"];
 const STATUS = ["provider-status"];
-
-/** Decimal gigabytes, as providers sell quotas; usage without a quota uses `bytes()`. */
-const gb = (n: number) => `${(n / 1e9).toFixed(n < 1e10 ? 2 : 1)} GB`;
-const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** The level under the pointer; keyboard drags have no pointer and fall back to overlap. */
 const collision: CollisionDetection = (args) => {
@@ -260,7 +256,7 @@ export function Providers({ title, description }: { title: string; description: 
                     Articles still missing
                   </div>
                 )}
-                <Level id={String(i)} title={i === 0 ? "Primary" : `Fallback ${i}`} disabled={locked}>
+                <Level id={String(i)} title={i === 0 ? "Primary" : `Fallback ${num(i)}`} disabled={locked}>
                   {level.map((p) => {
                     const twin = levels
                       .slice(0, i)
@@ -439,8 +435,8 @@ function UsageLine({ usage }: { usage: Usage }) {
         </div>
       )}
       <span className="text-muted-foreground truncate tabular-nums">
-        {usage.cap != null ? `${gb(usage.used)} of ${gb(usage.cap)}` : `${bytes(usage.used)} since ${day(usage.since)}`}
-        {usage.resets_at != null && usage.cap != null && ` · resets ${day(usage.resets_at)}`}
+        {usage.cap != null ? `${gigabytes(usage.used)} of ${gigabytes(usage.cap)}` : `${bytes(usage.used)} since ${monthDay(usage.since)}`}
+        {usage.resets_at != null && usage.cap != null && ` · resets ${monthDay(usage.resets_at)}`}
       </span>
       {usage.exhausted && <Badge variant="destructive">Quota used up</Badge>}
     </div>
@@ -658,12 +654,12 @@ function Row({
           {provider.hostname}:{provider.port}
         </div>
         <div className="text-muted-foreground text-xs sm:truncate">
-          {provider.max_connections} connections · depth {provider.pipeline_depth}
+          {num(provider.max_connections)} connections · depth {num(provider.pipeline_depth)}
           {provider.tls ? "" : " · no TLS"}
           {speed && (
             <span title={`Last speed test ${ago(speed.at)}`}>
               {" · "}
-              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span>
+              <span className="text-foreground tabular-nums">{mbps(speed.mb_per_s)}</span>
               {speed.route && (speed.route === "socks5" ? " via SOCKS5" : " direct")} {ago(speed.at)}
             </span>
           )}

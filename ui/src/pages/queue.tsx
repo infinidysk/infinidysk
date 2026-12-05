@@ -4,7 +4,7 @@ import { type ReactNode, useRef, useState } from "react";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, duration, stamp } from "../format";
+import { ago, bytes, duration, num, pct, stamp } from "../format";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -63,7 +63,7 @@ function Importing({ id }: { id: string }) {
           className="transition-[stroke-dashoffset] duration-500"
         />
       </svg>
-      {progress.percent}%
+      {pct(progress.percent)}
       {eta && <span className="text-muted-foreground hidden sm:inline">· {eta} left</span>}
     </span>
   );
@@ -218,7 +218,7 @@ function AddNzbs() {
       return queued;
     },
     onSuccess: (queued) => {
-      if (queued > 0) toast.success(`Queued ${queued} ${queued === 1 ? "NZB" : "NZBs"} in ${chosen}`);
+      if (queued > 0) toast.success(`Queued ${num(queued)} ${queued === 1 ? "NZB" : "NZBs"} in ${chosen}`);
     },
     onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
   });
@@ -289,7 +289,7 @@ function ArrIssues() {
           <AlertDescription>
             {partial.map((p) => (
               <div key={p.arr}>
-                {p.arr}: reads the first {p.read.toLocaleString()} {p.total != null ? `of ${p.total.toLocaleString()} entries` : "entries, and there may be more"}
+                {p.arr}: reads the first {num(p.read)} {p.total != null ? `of ${num(p.total)} entries` : "entries, and there may be more"}
               </div>
             ))}
             <div>Stuck downloads past them wait until the queue is shorter, as does a download split across the end, if there is one.</div>
@@ -300,10 +300,10 @@ function ArrIssues() {
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {issues.length === 1 ? "1 download needs you in the Arr before it can import" : `${issues.length} downloads need you in the Arr before they can import`}
+            {issues.length === 1 ? "1 download needs you in the Arr before it can import" : `${num(issues.length)} downloads need you in the Arr before they can import`}
           </AlertTitle>
           <AlertDescription>
-            <div>{instances.map((i) => `${i.downloads.length} in ${i.name}`).join(" · ")}</div>
+            <div>{instances.map((i) => `${num(i.downloads.length)} in ${i.name}`).join(" · ")}</div>
             <Collapsible className="group/issues w-full">
               <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
                 <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/issues:rotate-90" />
@@ -412,7 +412,7 @@ export function Queue() {
       >
         {queue.data && queue.data.length > 0 && (
           <span className="text-muted-foreground whitespace-nowrap tabular-nums">
-            {queue.data.length} {queue.data.length === 1 ? "job" : "jobs"} ·{" "}
+            {num(queue.data.length)} {queue.data.length === 1 ? "job" : "jobs"} ·{" "}
             {bytes(queue.data.reduce((sum, job) => sum + job.total_bytes, 0))}
           </span>
         )}
@@ -533,8 +533,8 @@ export function Queue() {
                               message={job.last_error}
                               note={
                                 [
-                                  job.attempts > 1 && `${job.attempts} attempts`,
-                                  job.stuck_count > 0 && `stalled ${job.stuck_count === 1 ? "once" : `${job.stuck_count} times`}`,
+                                  job.attempts > 1 && `${num(job.attempts)} attempts`,
+                                  job.stuck_count > 0 && `stalled ${job.stuck_count === 1 ? "once" : `${num(job.stuck_count)} times`}`,
                                   job.retry_at && `next try ${stamp(job.retry_at)}`,
                                 ]
                                   .filter(Boolean)

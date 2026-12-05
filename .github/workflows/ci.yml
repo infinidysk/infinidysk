@@ -121,7 +121,7 @@ jobs:
           node-version: 26
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - run: npm ci && npm run build
+      - run: npm ci && npm run build && npm test
         working-directory: ui
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
