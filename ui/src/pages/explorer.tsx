@@ -339,6 +339,19 @@ function subtitleLine(t: TFunction, subs: Schemas["MediaStream"][]): string {
   return [t("explorer.media.subtitles", { count: subs.length }), codecs, tracks.join(", ")].join(" · ");
 }
 
+/** An analysis outcome with the reason ffprobe gave, which stays English: "Analysis failed: <reason>". */
+function OutcomeReason({ outcome, reason }: { outcome: Exclude<Schemas["AnalysisOutcome"], "discovered">; reason: string }) {
+  const components = { reason: <span lang="en" /> };
+  switch (outcome) {
+    case "no_streams":
+      return <Trans i18nKey="explorer.media.outcome_reason.no_streams" values={{ reason }} components={components} />;
+    case "unsupported":
+      return <Trans i18nKey="explorer.media.outcome_reason.unsupported" values={{ reason }} components={components} />;
+    case "inconclusive":
+      return <Trans i18nKey="explorer.media.outcome_reason.inconclusive" values={{ reason }} components={components} />;
+  }
+}
+
 function Media({ media }: { media: Schemas["MediaView"] }) {
   const { t } = useTranslation();
   const { info, defect } = media;
@@ -386,13 +399,8 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
         media.outcome &&
         media.outcome !== "discovered" && (
           <p className="text-muted-foreground mt-1 text-xs" title={media.attempted_at ? stamp(media.attempted_at) : undefined}>
-            {t(outcomes[media.outcome])}
-            {media.reason && (
-              <>
-                : <span lang="en">{media.reason}</span>
-              </>
-            )}
-            {media.attempted_at && ` (${ago(media.attempted_at)})`}
+            {media.reason ? <OutcomeReason outcome={media.outcome} reason={media.reason} /> : t(outcomes[media.outcome])}
+            {media.attempted_at && <> {t("explorer.media.attempted", { time: ago(media.attempted_at) })}</>}
           </p>
         )
       )}

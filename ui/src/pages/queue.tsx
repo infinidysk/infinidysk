@@ -557,7 +557,8 @@ export function Queue() {
                               note={
                                 [
                                   job.attempts > 1 && t("queue.error.attempts", { count: job.attempts }),
-                                  job.stuck_count > 0 && t("queue.error.stalled", { count: job.stuck_count }),
+                                  job.stuck_count > 0 &&
+                                    (job.stuck_count === 1 ? t("queue.error.stalled_once") : t("queue.error.stalled", { count: job.stuck_count })),
                                   job.retry_at && t("queue.error.next_try", { time: stamp(job.retry_at) }),
                                 ]
                                   .filter(Boolean)

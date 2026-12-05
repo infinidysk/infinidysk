@@ -316,12 +316,18 @@ function confirmation(
   deletesUnowned: boolean | undefined,
   removesDeadLinks: boolean | undefined,
 ) {
+  // "This file" names exactly one file, which is not a plural form: in some languages `_one` also covers 21.
+  const one = n === 1;
   const count = { count: n };
   const unowned =
     deletesUnowned === undefined
-      ? t("health.confirm.unowned_maybe", count)
+      ? one
+        ? t("health.confirm.unowned_maybe_single")
+        : t("health.confirm.unowned_maybe_many")
       : deletesUnowned
-        ? t("health.confirm.unowned_deleted", count)
+        ? one
+          ? t("health.confirm.unowned_deleted_single")
+          : t("health.confirm.unowned_deleted_many")
         : null;
   const links =
     removesDeadLinks === undefined
@@ -333,29 +339,33 @@ function confirmation(
   switch (action) {
     case "check":
       return {
-        title: t("health.confirm.check.title", count),
+        title: one ? t("health.confirm.check.title_single") : t("health.confirm.check.title", count),
         message:
           autoRepair === false
             ? t("health.confirm.check.repair_off")
             : sentences(autoRepair ? t("health.confirm.check.repair_on") : t("health.confirm.check.repair_maybe"), unowned),
-        confirm: t("health.confirm.check.confirm", count),
+        confirm: one ? t("health.confirm.check.confirm_single") : t("health.confirm.check.confirm_many"),
       };
     case "repair":
       return {
-        title: t("health.confirm.repair.title", count),
+        title: one ? t("health.confirm.repair.title_single") : t("health.confirm.repair.title", count),
         // Confirming only queues the attempt: automatic repair decides, and may give up before it asks an Arr.
         message: sentences(
-          t("health.confirm.repair.message", count),
-          !autoRepair && t("health.confirm.repair.needs_repair", count),
+          one ? t("health.confirm.repair.message_single") : t("health.confirm.repair.message_many"),
+          !autoRepair && (one ? t("health.confirm.repair.needs_repair_single") : t("health.confirm.repair.needs_repair_many")),
           unowned,
         ),
         confirm: t("health.confirm.repair.confirm"),
       };
     case "remove":
       return {
-        title: t("health.confirm.remove.title", count),
-        message: sentences(t("health.confirm.remove.message", count), links, t("health.confirm.cannot_undo")),
-        confirm: t("health.confirm.remove.confirm", count),
+        title: one ? t("health.confirm.remove.title_single") : t("health.confirm.remove.title", count),
+        message: sentences(
+          one ? t("health.confirm.remove.message_single") : t("health.confirm.remove.message_many"),
+          links,
+          t("health.confirm.cannot_undo"),
+        ),
+        confirm: one ? t("health.confirm.remove.confirm_single") : t("health.confirm.remove.confirm_many"),
       };
   }
 }
@@ -388,7 +398,7 @@ function Outcome({
         <CircleAlert />
         <AlertDescription className="break-words">
           <PartlyUnknown action={action} requested={requested} applied={result.applied} error={result.error} />{" "}
-          {t(mayBeDone[action], { count: left })} {kept && `${t("health.outcome.kept", { count: left })} `}
+          {t(mayBeDone[action], { count: left })} {kept && `${left === 1 ? t("health.outcome.kept_single") : t("health.outcome.kept_many")} `}
           {lines}
         </AlertDescription>
       </Alert>
@@ -401,7 +411,11 @@ function Outcome({
         <AlertDescription className="break-words">
           {t(partly[action], { count: requested, applied: result.applied })}{" "}
           <NotDone action={action} left={left} error={result.error} />{" "}
-          {kept ? t("health.outcome.kept", { count: left }) : t("health.outcome.selection_changed")} {lines}
+          {kept
+            ? left === 1
+              ? t("health.outcome.kept_single")
+              : t("health.outcome.kept_many")
+            : t("health.outcome.selection_changed")} {lines}
         </AlertDescription>
       </Alert>
     );
@@ -633,10 +647,12 @@ function Attention() {
                             : t("health.attention.requested_replacement", { time: ago(file.requested.at) })}
                         </div>
                       )}
-                      {file.reason ? (
-                        <div lang="en" className="text-muted-foreground text-xs whitespace-normal">
-                          {file.reason}
-                        </div>
+                      {file.reason != null ? (
+                        file.reason && (
+                          <div lang="en" className="text-muted-foreground text-xs whitespace-normal">
+                            {file.reason}
+                          </div>
+                        )
                       ) : (
                         last && (
                           <div className="text-muted-foreground text-xs whitespace-normal">

@@ -129,6 +129,7 @@
     "loading": "Loading…",
     "media": {
       "about": "About media analysis",
+      "attempted": "({{time}})",
       "channels_one": "{{count, number}} ch",
       "channels_other": "{{count, number}} ch",
       "default": "default",
@@ -149,6 +150,11 @@
         "inconclusive": "Analysis failed",
         "no_streams": "No audio or video found",
         "unsupported": "Not a format analysis reads"
+      },
+      "outcome_reason": {
+        "inconclusive": "Analysis failed: <reason>{{reason}}</reason>",
+        "no_streams": "No audio or video found: <reason>{{reason}}</reason>",
+        "unsupported": "Not a format analysis reads: <reason>{{reason}}</reason>"
       },
       "queued": "Analysis queued; it runs while nothing is streaming or importing.",
       "subtitles_one": "{{count, number}} subtitle",
@@ -269,38 +275,41 @@
     "confirm": {
       "cannot_undo": "This cannot be undone.",
       "check": {
-        "confirm_one": "Re-check file",
-        "confirm_other": "Re-check files",
+        "confirm_many": "Re-check files",
+        "confirm_single": "Re-check file",
         "repair_maybe": "A file that is still broken goes through automatic repair again, if it is on.",
         "repair_off": "Automatic repair is off, so a file that is still broken comes back here.",
         "repair_on": "A file that is still broken goes through automatic repair again.",
-        "title_one": "Re-check this file?",
-        "title_other": "Re-check {{count, number}} files?"
+        "title_one": "Re-check {{count, number}} files?",
+        "title_other": "Re-check {{count, number}} files?",
+        "title_single": "Re-check this file?"
       },
       "links_maybe": "If the Remove dead links job is scheduled, it can remove those links later; otherwise they stay until you run it.",
       "links_scheduled": "The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media.",
       "links_unscheduled": "Remove dead links is not scheduled, so the links stay until you run it.",
       "remove": {
-        "confirm_one": "Remove file",
-        "confirm_other": "Remove files",
-        "message_one": "Library links that point to this file stop working.",
-        "message_other": "Library links that point to these files stop working.",
-        "title_one": "Remove this file?",
-        "title_other": "Remove {{count, number}} files?"
+        "confirm_many": "Remove files",
+        "confirm_single": "Remove file",
+        "message_many": "Library links that point to these files stop working.",
+        "message_single": "Library links that point to this file stop working.",
+        "title_one": "Remove {{count, number}} files?",
+        "title_other": "Remove {{count, number}} files?",
+        "title_single": "Remove this file?"
       },
       "repair": {
         "confirm": "Try another replacement",
-        "message_one": "This queues a replacement attempt. If the file's Arr starts a replacement, the file is hidden while it waits. If automatic repair cannot replace it, for example after repeated replacements brought no working copy, it comes back here.",
-        "message_other": "This queues a replacement attempt for each file. A file whose Arr starts a replacement is hidden while it waits. A file automatic repair cannot replace, for example after repeated replacements brought no working copy, comes back here.",
-        "needs_repair_one": "This needs automatic repair to be on; with it off, the file comes back here.",
-        "needs_repair_other": "This needs automatic repair to be on; with it off, the files come back here.",
-        "title_one": "Try another replacement for this file?",
-        "title_other": "Try another replacement for {{count, number}} files?"
+        "message_many": "This queues a replacement attempt for each file. A file whose Arr starts a replacement is hidden while it waits. A file automatic repair cannot replace, for example after repeated replacements brought no working copy, comes back here.",
+        "message_single": "This queues a replacement attempt. If the file's Arr starts a replacement, the file is hidden while it waits. If automatic repair cannot replace it, for example after repeated replacements brought no working copy, it comes back here.",
+        "needs_repair_many": "This needs automatic repair to be on; with it off, the files come back here.",
+        "needs_repair_single": "This needs automatic repair to be on; with it off, the file comes back here.",
+        "title_one": "Try another replacement for {{count, number}} files?",
+        "title_other": "Try another replacement for {{count, number}} files?",
+        "title_single": "Try another replacement for this file?"
       },
-      "unowned_deleted_one": "If no Arr imported this file, it is deleted, as set in Health settings.",
-      "unowned_deleted_other": "Files that no Arr imported are deleted, as set in Health settings.",
-      "unowned_maybe_one": "If no Arr imported this file and Health settings delete such files, it is deleted.",
-      "unowned_maybe_other": "Files that no Arr imported are deleted if Health settings say so."
+      "unowned_deleted_many": "Files that no Arr imported are deleted, as set in Health settings.",
+      "unowned_deleted_single": "If no Arr imported this file, it is deleted, as set in Health settings.",
+      "unowned_maybe_many": "Files that no Arr imported are deleted if Health settings say so.",
+      "unowned_maybe_single": "If no Arr imported this file and Health settings delete such files, it is deleted."
     },
     "description": "Article checks against your providers from the last 30 days",
     "disabled": {
@@ -347,8 +356,8 @@
         "toast_one": "Re-check requested for {{count, number}} file",
         "toast_other": "Re-check requested for {{count, number}} files"
       },
-      "kept_one": "It was selected again.",
-      "kept_other": "They were selected again.",
+      "kept_many": "They were selected again.",
+      "kept_single": "It was selected again.",
       "remove": {
         "done_one": "Removed {{count, number}} file.",
         "done_other": "Removed {{count, number}} files.",
@@ -530,8 +539,10 @@
       "articles_checked_other": "{{checked, number}} of {{count, number}} articles checked",
       "attempts": "Attempts used: {{attempts, number}}",
       "from_providers": "{{size}} from providers",
-      "provider_reads_one": "{{count, number}} provider reads finished · {{missing, number}} missing",
-      "provider_reads_other": "{{count, number}} provider reads finished · {{missing, number}} missing",
+      "missing_one": "{{count, number}} missing",
+      "missing_other": "{{count, number}} missing",
+      "provider_reads_one": "{{count, number}} provider reads finished",
+      "provider_reads_other": "{{count, number}} provider reads finished",
       "read_for_checks": "{{size}} read for checks",
       "retry_after": "Retry after {{time}}",
       "saved": "{{size}} saved",
@@ -602,8 +613,9 @@
       "last_attempt": "Last import attempt failed",
       "next_try": "next try {{time}}",
       "show": "Show error",
-      "stalled_one": "stalled once",
-      "stalled_other": "stalled {{count, number}} times"
+      "stalled_one": "stalled {{count, number}} times",
+      "stalled_other": "stalled {{count, number}} times",
+      "stalled_once": "stalled once"
     },
     "filter": {
       "any": "Any status",

@@ -83,7 +83,10 @@ function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
         <span>{t("par2.progress.articles_checked", { count: job.total_articles, checked: job.checked_articles })}</span>
       )}
       {!job.verify_only && job.completed_requests > 0 && (
-        <span>{t("par2.progress.provider_reads", { count: job.completed_requests, missing: job.missing_requests })}</span>
+        <span>
+          {t("par2.progress.provider_reads", { count: job.completed_requests })} ·{" "}
+          {t("par2.progress.missing", { count: job.missing_requests })}
+        </span>
       )}
       {job.stored_bytes > 0 && <span>{t("par2.progress.saved", { size: bytes(job.stored_bytes) })}</span>}
       {job.verified_bytes > 0 && <span>{t("par2.progress.verified", { size: bytes(job.verified_bytes) })}</span>}
@@ -184,11 +187,12 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
 }
 
 function describe(t: TFunction, job: Schemas["Par2Job"]) {
-  const values = { file: job.file_path ?? job.id, state: stateName(t, job.state), reason: job.reason };
+  const values = { file: job.file_path ?? job.id, state: stateName(t, job.state) };
+  const reason = job.reason;
   if (job.verify_only) {
-    return job.reason ? t("par2.announce.verify_reason", values) : t("par2.announce.verify", values);
+    return reason ? t("par2.announce.verify_reason", { ...values, reason }) : t("par2.announce.verify", values);
   }
-  return job.reason ? t("par2.announce.repair_reason", values) : t("par2.announce.repair", values);
+  return reason ? t("par2.announce.repair_reason", { ...values, reason }) : t("par2.announce.repair", values);
 }
 
 /** The latest change of a listed job's state or reason, for a polite live region. */
