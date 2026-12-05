@@ -1,9 +1,11 @@
 import { useMutation, useQuery } from "@tanstack/react-query";
 import { Activity, Copy, Download, ExternalLink, FileDown, RotateCcw } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
 import { bytes, fixed, num, rate, seconds, time, timecode } from "../format";
+import i18n, { type MessageKey } from "../i18n";
 import { copyText, uuid } from "../settings";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
@@ -31,9 +33,9 @@ export async function streamLink(path: string): Promise<string> {
 export async function copyStreamLink(path: string) {
   try {
     await copyText(await streamLink(path));
-    toast.success("Stream link copied; it works for 6 hours");
+    toast.success(i18n.t("player.link_copied"));
   } catch (e) {
-    toast.error(e instanceof Error ? e.message : "Could not copy the link");
+    toast.error(e instanceof Error ? e.message : i18n.t("player.copy_failed"));
   }
 }
 
@@ -44,7 +46,7 @@ export async function download(path: string, name: string) {
     a.download = name;
     a.click();
   } catch (e) {
-    toast.error(e instanceof Error ? e.message : "Could not start the download");
+    toast.error(e instanceof Error ? e.message : i18n.t("player.download_failed"));
   }
 }
 
@@ -129,8 +131,24 @@ function snapshot(el: HTMLMediaElement, s: Stats): Snapshot {
   };
 }
 
-const READY = ["nothing", "metadata", "current data", "future data", "enough data"];
-const NETWORK = ["empty", "idle", "loading", "no source"];
+/** `readyState` and `networkState` of the media element. */
+// The key check does not follow number keys: t("player.ready_state.nothing") t("player.ready_state.metadata")
+// t("player.ready_state.current_data") t("player.ready_state.future_data") t("player.ready_state.enough_data")
+// t("player.network_state.empty") t("player.network_state.idle") t("player.network_state.loading")
+// t("player.network_state.no_source")
+const READY: Record<number, MessageKey> = {
+  0: "player.ready_state.nothing",
+  1: "player.ready_state.metadata",
+  2: "player.ready_state.current_data",
+  3: "player.ready_state.future_data",
+  4: "player.ready_state.enough_data",
+};
+const NETWORK: Record<number, MessageKey> = {
+  0: "player.network_state.empty",
+  1: "player.network_state.idle",
+  2: "player.network_state.loading",
+  3: "player.network_state.no_source",
+};
 
 /** Codecs every current browser decodes; others are asked via `canPlayType`. */
 const SAFE_AUDIO = new Set(["aac", "mp3", "opus", "vorbis", "flac"]);
@@ -149,16 +167,16 @@ function browserDecodes(codec: string): boolean {
   return mime != null && document.createElement("audio").canPlayType(mime) !== "";
 }
 
-/** A warning when the track the browser plays (the default, else the first) has audio it cannot decode. */
-function audioWarning(info: Schemas["MediaInfo"] | null | undefined): string | null {
+/** The codec ("E-AC-3 5.1(side)") when the track the browser plays (the default, else the first) has audio it cannot decode. */
+function undecodableAudio(info: Schemas["MediaInfo"] | null | undefined): string | null {
   const tracks = info?.streams.filter((s) => s.kind === "audio") ?? [];
   const track = tracks.find((s) => s.default) ?? tracks[0];
   if (!track || browserDecodes(track.codec)) return null;
-  const codec = [AUDIO_NAMES[track.codec] ?? track.codec, track.channel_layout].filter(Boolean).join(" ");
-  return `The audio is ${codec}, which this browser cannot decode; the video plays without sound.`;
+  return [AUDIO_NAMES[track.codec] ?? track.codec, track.channel_layout].filter(Boolean).join(" ");
 }
 
 export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClose: () => void }) {
+  const { t } = useTranslation();
   const player = useMemo(uuid, []);
   const audio = AUDIO.test(entry.name);
   const link = useQuery({
@@ -173,7 +191,8 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     queryFn: () => body(api.GET("/api/v1/files/{id}", { params: { path: { id: id! } } })),
     enabled: id != null,
   });
-  const silent = audioWarning(details.data?.media?.info);
+  const codec = undecodableAudio(details.data?.media?.info);
+  const silent = codec ? t("player.silent", { codec }) : null;
   const media = useRef<HTMLVideoElement & HTMLAudioElement>(null);
   const stats = useRef<Stats>(freshStats());
   const [snap, setSnap] = useState<Snapshot | null>(null);
@@ -185,14 +204,17 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     stats.current.errors = [...stats.current.errors.slice(-19), { at: Date.now(), text }];
   }, []);
 
-  /** Reloads the source and resumes where playback last made progress. */
+  /**
+   * Reloads the source and resumes where playback last made progress. `why` goes to the events, which stay English
+   * because the export carries them; `shown` is the reason the user reads when recovery gives up.
+   */
   const recover = useCallback(
-    (why: string, force = false) => {
+    (why: string, force = false, shown = why) => {
       const el = media.current;
       const s = stats.current;
       if (!el || !src) return;
       if (!force && s.recoveries >= MAX_RECOVERIES) {
-        setFailed(`Playback failed: ${why}. Gave up after ${num(MAX_RECOVERIES)} attempts.`);
+        setFailed(t("player.gave_up", { reason: shown, count: MAX_RECOVERIES }));
         return;
       }
       if (!force) s.recoveries++;
@@ -210,7 +232,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
         { once: true },
       );
     },
-    [src, note],
+    [src, note, t],
   );
 
   useEffect(() => {
@@ -224,7 +246,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       },
       loadedmetadata: () => {
         if (!audio && el.videoWidth === 0 && el.videoHeight === 0)
-          setUnsupported("The browser found no video track it can decode; audio may still play.");
+          setUnsupported(t("player.no_video"));
       },
       seeking: () => {
         s.seeks++;
@@ -252,14 +274,16 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       },
       error: () => {
         const err = el.error;
-        const message = err?.message || `media error ${err?.code ?? "?"}`;
-        note(message);
+        // The browser's message, in its own language; without one, the error code. The events keep English.
+        const raw = err?.message || `media error ${err?.code ?? "?"}`;
+        const message = err?.message || t("player.media_error", { code: err?.code ?? "?" });
+        note(raw);
         if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED && s.startupMs == null) {
-          setUnsupported(`The browser cannot play this format (${message}).`);
+          setUnsupported(t("player.unsupported_format", { message }));
         } else if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
-          setFailed(`The browser stopped decoding this file (${message}).`);
+          setFailed(t("player.decode_stopped", { message }));
         } else {
-          recover(message);
+          recover(raw, false, message);
         }
       },
     };
@@ -267,7 +291,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
     const tick = window.setInterval(() => {
       if (s.stallStartedAt != null && navigator.onLine && performance.now() - s.stallStartedAt > STUCK_MS) {
         s.stalledMs += performance.now() - s.stallStartedAt;
-        recover(`no data for ${STUCK_MS / 1000} s`);
+        recover(`no data for ${STUCK_MS / 1000} s`, false, t("player.stuck", { seconds: fixed(STUCK_MS / 1000) }));
       }
       setSnap(snapshot(el, s));
     }, 1000);
@@ -275,7 +299,7 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       for (const [name, fn] of Object.entries(handlers)) el.removeEventListener(name, fn);
       window.clearInterval(tick);
     };
-  }, [src, audio, recover, note]);
+  }, [src, audio, recover, note, t]);
 
   const name = entry.name;
   return (
@@ -310,35 +334,33 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
             {(unsupported || failed || silent) && (
               <div className="border-warning/40 bg-warning/10 rounded-md border px-3 py-2">
                 <p>{unsupported ?? failed ?? silent}</p>
-                <p className="text-muted-foreground mt-0.5 text-xs">
-                  Download it, or copy the stream link into a player such as mpv or VLC.
-                </p>
+                <p className="text-muted-foreground mt-0.5 text-xs">{t("player.fallback")}</p>
               </div>
             )}
             <div className="flex flex-wrap items-center gap-2">
               <Button variant={diagnostics ? "secondary" : "outline"} size="sm" onClick={() => setDiagnostics((d) => !d)}>
                 <Activity />
-                Diagnostics
+                {t("player.diagnostics")}
               </Button>
               <Button variant="outline" size="sm" asChild>
                 <a href={link.data} target="_blank" rel="noreferrer">
                   <ExternalLink />
-                  Open direct
+                  {t("player.open_direct")}
                 </a>
               </Button>
               <Button variant="outline" size="sm" asChild>
                 <a href={link.data} download={name}>
                   <Download />
-                  Download
+                  {t("player.download")}
                 </a>
               </Button>
               <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
                 <Copy />
-                Copy link
+                {t("player.copy_link")}
               </Button>
-              <Button variant="ghost" size="sm" onClick={() => recover("manual", true)} title="Reload and resume where it left off">
+              <Button variant="ghost" size="sm" onClick={() => recover("manual", true)} title={t("player.reload_hint")}>
                 <RotateCcw />
-                Reload
+                {t("player.reload")}
               </Button>
               {entry.size != null && <span className="text-muted-foreground ml-auto tabular-nums">{bytes(entry.size)}</span>}
             </div>
@@ -423,6 +445,7 @@ function Diagnostics({
     onSuccess: reload,
   });
 
+  const { t } = useTranslation();
   const exportBundle = async () => {
     const ext = fileName.includes(".") ? fileName.slice(fileName.lastIndexOf(".")) : "";
     let traceExport: string | null = null;
@@ -445,55 +468,67 @@ function Diagnostics({
   };
 
   const s = snap;
+  const ready = READY[s.readyState];
+  const network = NETWORK[s.networkState];
   return (
     <div className="space-y-3">
       <div className="grid gap-3 md:grid-cols-2">
-        <Section title="Player">
-          <Row label="Status">{s.paused ? "Paused" : s.seeking ? "Seeking" : s.stallStartedAt != null ? "Waiting" : "Playing"}</Row>
-          <Row label="Startup">{s.startupMs == null ? "–" : `${fixed(Math.round(s.startupMs))} ms`}</Row>
-          <Row label="Position">
+        <Section title={t("player.section.player")}>
+          <Row label={t("player.row.status")}>
+            {s.paused
+              ? t("player.status.paused")
+              : s.seeking
+                ? t("player.status.seeking")
+                : s.stallStartedAt != null
+                  ? t("player.status.waiting")
+                  : t("player.status.playing")}
+          </Row>
+          <Row label={t("player.row.startup")}>{s.startupMs == null ? "–" : `${fixed(Math.round(s.startupMs))} ms`}</Row>
+          <Row label={t("player.row.position")}>
             {timecode(s.position)} / {timecode(s.duration)}
           </Row>
-          <Row label="Buffer ahead">{fixed(s.bufferAhead, 1)} s</Row>
-          <Row label="Buffered">{s.buffered.map(([a, b]) => `${timecode(a)}–${timecode(b)}`).join(", ") || "–"}</Row>
-          <Row label="Ready state">{READY[s.readyState] ?? s.readyState}</Row>
-          <Row label="Network state">{NETWORK[s.networkState] ?? s.networkState}</Row>
+          <Row label={t("player.row.buffer_ahead")}>{fixed(s.bufferAhead, 1)} s</Row>
+          <Row label={t("player.row.buffered")}>{s.buffered.map(([a, b]) => `${timecode(a)}–${timecode(b)}`).join(", ") || "–"}</Row>
+          <Row label={t("player.row.ready_state")}>{ready ? t(ready) : s.readyState}</Row>
+          <Row label={t("player.row.network_state")}>{network ? t(network) : s.networkState}</Row>
           {s.width > 0 && (
-            <Row label="Resolution">
+            <Row label={t("player.row.resolution")}>
               {s.width}×{s.height}
             </Row>
           )}
-          <Row label="Playback rate">{fixed(s.rate, 3, true)}×</Row>
-          <Row label="Seeks">
+          <Row label={t("player.row.playback_rate")}>{fixed(s.rate, 3, true)}×</Row>
+          <Row label={t("player.row.seeks")}>
             {num(s.seeks)}
-            {s.lastSeekMs != null && ` · last ${fixed(Math.round(s.lastSeekMs))} ms`}
+            {s.lastSeekMs != null && <> · {t("player.last_seek", { time: `${fixed(Math.round(s.lastSeekMs))} ms` })}</>}
           </Row>
-          <Row label="Stalls">
+          <Row label={t("player.row.stalls")}>
             {num(s.stalls)} · {seconds(s.stalledMs)}
           </Row>
           {s.dropped != null && (
-            <Row label="Dropped frames">
+            <Row label={t("player.row.dropped_frames")}>
               {num(s.dropped)} / {num(s.total ?? 0)}
             </Row>
           )}
-          <Row label="Last progress">{s.lastProgressAt ? `${fixed(Math.round((now - s.lastProgressAt) / 1000))} s ago` : "–"}</Row>
-          <Row label="Recoveries">
+          <Row label={t("player.row.last_progress")}>
+            {s.lastProgressAt ? t("player.seconds_ago", { seconds: fixed(Math.round((now - s.lastProgressAt) / 1000)) }) : "–"}
+          </Row>
+          <Row label={t("player.row.recoveries")}>
             {num(s.recoveries)} / {num(MAX_RECOVERIES)}
           </Row>
-          <Row label="Online · visible">
-            {s.online ? "yes" : "no"} · {s.visible ? "yes" : "no"}
+          <Row label={t("player.row.online_visible")}>
+            {s.online ? t("player.yes") : t("player.no")} · {s.visible ? t("player.yes") : t("player.no")}
           </Row>
         </Section>
         <Section
-          title="Server read"
+          title={t("player.section.server")}
           aside={
             <Button
               variant="ghost"
               size="xs"
-              title="Copy player session id"
+              title={t("player.copy_session")}
               onClick={() =>
                 void copyText(player)
-                  .then(() => toast.success("Session id copied"))
+                  .then(() => toast.success(t("player.session_copied")))
                   .catch((e: Error) => toast.error(e.message))
               }
             >
@@ -503,35 +538,37 @@ function Diagnostics({
           }
         >
           {reads.isError ? (
-            <Row label="Error">{reads.error.message}</Row>
+            <Row label={t("player.row.error")}>
+              <span lang="en">{reads.error.message}</span>
+            </Row>
           ) : !current ? (
-            <Row label="Read">none open</Row>
+            <Row label={t("player.row.read")}>{t("player.none_open")}</Row>
           ) : (
             <>
-              <Row label="Read">
-                #{current.id}
-                {current.closed_at != null && " (closed)"}
+              <Row label={t("player.row.read")}>
+                {current.closed_at != null ? t("player.read_closed", { id: current.id }) : `#${current.id}`}
               </Row>
-              <Row label="Offset">
+              <Row label={t("player.row.offset")}>
                 {bytes(current.position)} / {bytes(current.size)}
               </Row>
-              <Row label="Served">{bytes(served)}</Row>
-              <Row label="Rate">{rate(throughput)}</Row>
-              <Row label="Stream first byte">{current.first_byte_ms == null ? "–" : `${fixed(current.first_byte_ms)} ms`}</Row>
-              <Row label="Stalls">
+              <Row label={t("player.row.served")}>{bytes(served)}</Row>
+              <Row label={t("player.row.rate")}>{rate(throughput)}</Row>
+              <Row label={t("player.row.first_byte")}>{current.first_byte_ms == null ? "–" : `${fixed(current.first_byte_ms)} ms`}</Row>
+              <Row label={t("player.row.stalls")}>
                 {num(stalls)} · {seconds(stallMs)}
               </Row>
-              <Row label="Seeks">{num(all.reduce((sum, r) => sum + r.seeks, 0))}</Row>
-              <Row label="Reads opened">{num(all.length)}</Row>
-              <Row label="Traced">{traced ? `#${traced.id}` : "no"}</Row>
+              <Row label={t("player.row.seeks")}>{num(all.reduce((sum, r) => sum + r.seeks, 0))}</Row>
+              <Row label={t("player.row.reads_opened")}>{num(all.length)}</Row>
+              <Row label={t("player.row.traced")}>{traced ? `#${traced.id}` : t("player.no")}</Row>
             </>
           )}
         </Section>
       </div>
       {s.errors.length > 0 && (
         <section className="rounded-md border p-3">
-          <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">Events</h3>
-          <ul className="space-y-1 text-xs">
+          <h3 className="text-muted-foreground mb-2 text-xs font-medium tracking-wide uppercase">{t("player.events")}</h3>
+          {/* Diagnostics for a bug report, which the export carries, so they stay English. */}
+          <ul lang="en" className="space-y-1 text-xs">
             {s.errors.map((e) => (
               <li key={e.at + e.text} className="flex gap-3">
                 <span className="text-muted-foreground shrink-0 tabular-nums">{time(e.at)}</span>
@@ -547,16 +584,20 @@ function Diagnostics({
           size="sm"
           disabled={startTrace.isPending}
           onClick={() => startTrace.mutate()}
-          title="Turns on read tracing for 15 minutes and reloads, so this playback is traced"
+          title={t("player.trace_hint")}
         >
           <Activity />
-          {traced ? "Trace again" : "Trace this playback"}
+          {traced ? t("player.trace_again") : t("player.trace")}
         </Button>
-        <Button variant="outline" size="sm" onClick={() => void exportBundle()} title="File and provider names redacted">
+        <Button variant="outline" size="sm" onClick={() => void exportBundle()} title={t("player.export_hint")}>
           <FileDown />
-          Export bundle
+          {t("player.export")}
         </Button>
-        {startTrace.isError && <span className="text-destructive text-xs">{startTrace.error.message}</span>}
+        {startTrace.isError && (
+          <span lang="en" className="text-destructive text-xs">
+            {startTrace.error.message}
+          </span>
+        )}
       </div>
       {traced && (
         <div className={cn("rounded-md border p-3", trace.isFetching && "opacity-90")}>
