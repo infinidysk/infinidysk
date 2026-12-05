@@ -920,7 +920,7 @@ export function Settings() {
                     {saved.imports.strategy === "symlinks" ? (
                       <Trans
                         i18nKey="settings.library.strategy.note_symlinks"
-                        components={{ link: <Link to="/settings/mount" className={inlineLink} /> }}
+                        components={{ settings_link: <Link to="/settings/mount" className={inlineLink} /> }}
                       />
                     ) : (
                       t("settings.library.strategy.note_strm")
@@ -974,7 +974,7 @@ export function Settings() {
                       hint={
                         <Trans
                           i18nKey="settings.library.strm.address_hint"
-                          components={{ link: <Link to="/settings/network" className={inlineLink} /> }}
+                          components={{ settings_link: <Link to="/settings/network" className={inlineLink} /> }}
                         />
                       }
                     >
@@ -1728,7 +1728,12 @@ export function Settings() {
           {save.isError || (refused && dirty) ? (
             <p role="alert" className="text-destructive mr-auto flex items-start gap-2">
               <CircleAlert className="mt-0.5 size-4 shrink-0" />
-              {save.isError ? save.error.message : t(refusedMessages[previewKind(refused!)])}
+              {save.isError ? (
+                // A 409 carries this page's own translated message; any other failure is server or browser text.
+                <span lang={save.error instanceof HttpError && save.error.status === 409 ? undefined : "en"}>{save.error.message}</span>
+              ) : (
+                t(refusedMessages[previewKind(refused!)])
+              )}
             </p>
           ) : (
             <span className="text-muted-foreground mr-auto">{t("settings.save.unsaved")}</span>

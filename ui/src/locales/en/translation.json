@@ -470,7 +470,7 @@
         "current": "Current",
         "label": "Import strategy",
         "note_strm": "Each video becomes a small file holding a playback link to infinidysk, so media servers need no mount. Release subtitles are copied beside it. Switching shows a preview, then converts the files in your library folders.",
-        "note_symlinks": "Symlinks point into the mount, so it must be up here and on the media server’s host (<link>Settings → Mount</link>). Switching shows a preview, then converts the files in your library folders.",
+        "note_symlinks": "Symlinks point into the mount, so it must be up here and on the media server’s host (<settings_link>Settings → Mount</settings_link>). Switching shows a preview, then converts the files in your library folders.",
         "strm": {
           "blurb": "Emby, Jellyfin or Kodi without the mount",
           "switch": "Switch to STRM files",
@@ -484,7 +484,7 @@
       },
       "strm": {
         "address": "Playback address",
-        "address_hint": "The Public URL from <link>Settings → Network</link>. Media servers, and players that open the link directly, must reach it.",
+        "address_hint": "The Public URL from <settings_link>Settings → Network</settings_link>. Media servers, and players that open the link directly, must reach it.",
         "dir": "Completed STRM directory",
         "dir_hint": "An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing.",
         "key": "STRM key",
