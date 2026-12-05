@@ -1,8 +1,11 @@
 import { useEffect, useRef, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import type { TFunction } from "i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { CircleAlert, Download, Loader2, NotebookPen, Pin, PinOff, RotateCcw, ShieldCheck, Trash2, Upload } from "lucide-react";
 import { api, body, type Schemas } from "./api/client";
 import { ago, bytes, num, stamp } from "./format";
+import type { MessageKey } from "./i18n";
 import { JobCard, useMaintenance } from "./maintenance";
 import { type Settings as Doc, waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -30,12 +33,14 @@ import {
 type Backup = Schemas["BackupView"];
 type Live = Schemas["LiveMaintenance"];
 
-const kinds: Record<Schemas["BackupKind"], string> = { scheduled: "Scheduled", manual: "Manual", uploaded: "Uploaded", added: "Added" };
+const kinds: Record<Schemas["BackupKind"], MessageKey> = {
+  scheduled: "backups.kind.scheduled",
+  manual: "backups.kind.manual",
+  uploaded: "backups.kind.uploaded",
+  added: "backups.kind.added",
+};
 
 const NOTE_MAX = 500;
-
-const UPLOAD_HINT =
-  "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.";
 
 /** A restore or undo the browser is waiting on, then the attempt it checks `last_restore` against. */
 type Wait = { action: "restore" | "undo"; attempt: string; live?: Live | null };
@@ -50,12 +55,13 @@ function useBackups(fast: boolean) {
   });
 }
 
-function check(b: Backup): [string, Tone, string | undefined] {
-  if (b.incomplete) return ["Incomplete", "warning", "The file is shorter than its header says."];
-  if (b.newer) return ["Newer version", "warning", "A newer infinidysk wrote it; this version cannot restore it."];
-  if (b.verify_error) return ["Check failed", "destructive", b.verify_error];
-  if (b.verified_ms != null) return [`Checked ${ago(b.verified_ms)}`, "success", stamp(b.verified_ms)];
-  return ["Not checked", "muted", undefined];
+/** The check state of a backup: its label, tone and tooltip. A failed check's tooltip is the server's reason. */
+function check(t: TFunction, b: Backup): [string, Tone, string | undefined] {
+  if (b.incomplete) return [t("backups.check.incomplete"), "warning", t("backups.check.incomplete_tip")];
+  if (b.newer) return [t("backups.check.newer"), "warning", t("backups.check.newer_tip")];
+  if (b.verify_error) return [t("backups.check.failed"), "destructive", b.verify_error];
+  if (b.verified_ms != null) return [t("backups.check.checked", { time: ago(b.verified_ms) }), "success", stamp(b.verified_ms)];
+  return [t("backups.check.unchecked"), "muted", undefined];
 }
 
 /** Settings → Backups: the backup job, where copies go, the backup list, restore and undo. */
@@ -72,6 +78,7 @@ export function BackupsPanel({
   locked: (path: string) => boolean;
   onChange: (value: Doc["maintenance"]) => void;
 }) {
+  const { t } = useTranslation();
   const value = maintenance.backup;
   const jobsView = useMaintenance();
   const jobs = jobsView.data;
@@ -132,20 +139,32 @@ export function BackupsPanel({
   return (
     <SettingsSection title={title} description={description} actions={!v?.unavailable_reason && upload.button}>
       {v?.unavailable_reason ? (
-        <Empty title="No backups for this database">{v.unavailable_reason}</Empty>
+        <Empty title={t("backups.unavailable")}>
+          <span lang="en">{v.unavailable_reason}</span>
+        </Empty>
       ) : (
         <>
           {wait && (
             <Alert>
               <Loader2 className="animate-spin" />
-              <AlertTitle>{wait.action === "restore" ? "Restoring" : "Undoing the restore"}</AlertTitle>
+              <AlertTitle>{wait.action === "restore" ? t("backups.wait.restoring") : t("backups.wait.undoing")}</AlertTitle>
               <AlertDescription>
                 <p>
-                  {wait.live
-                    ? `${wait.live.step}${wait.live.total ? `: ${bytes(wait.live.done)} / ${bytes(wait.live.total)}` : ""}.`
-                    : "Waiting for infinidysk to restart."}
+                  {wait.live ? (
+                    wait.live.total ? (
+                      <Trans
+                        i18nKey="backups.wait.step_progress"
+                        values={{ step: wait.live.step, done: bytes(wait.live.done), total: bytes(wait.live.total) }}
+                        components={{ step: <span lang="en" /> }}
+                      />
+                    ) : (
+                      <Trans i18nKey="backups.wait.step" values={{ step: wait.live.step }} components={{ step: <span lang="en" /> }} />
+                    )
+                  ) : (
+                    t("backups.wait.restart")
+                  )}
                 </p>
-                <p>infinidysk restarts when it is ready; this page reloads its data then.</p>
+                <p>{t("backups.wait.reload")}</p>
               </AlertDescription>
             </Alert>
           )}
@@ -153,7 +172,7 @@ export function BackupsPanel({
           {applied?.action === "restore" && v && last?.attempt !== applied.attempt && (
             <Alert variant="destructive">
               <CircleAlert />
-              <AlertDescription>infinidysk restarted, but the restore was not applied. Check the logs.</AlertDescription>
+              <AlertDescription>{t("backups.not_applied")}</AlertDescription>
             </Alert>
           )}
           {last && (last.failed || last.undo_failed || v?.undo) && (
@@ -162,19 +181,24 @@ export function BackupsPanel({
               <AlertDescription className="space-y-2">
                 {last.failed ? (
                   <>
-                    <p>The restore of {last.backup} did not open, so infinidysk kept the database you had.</p>
-                    <p className="font-mono text-xs break-words">{last.failed}</p>
+                    <p>{t("backups.last.failed", { backup: last.backup })}</p>
+                    <p lang="en" className="font-mono text-xs break-words">
+                      {last.failed}
+                    </p>
                   </>
                 ) : (
                   <p>
-                    Restored {last.backup}
-                    {last.backup_created_ms != null && <> from {stamp(last.backup_created_ms)}</>}, {ago(last.at_ms)}.
+                    {last.backup_created_ms != null
+                      ? t("backups.last.restored_from", { backup: last.backup, date: stamp(last.backup_created_ms), time: ago(last.at_ms) })
+                      : t("backups.last.restored", { backup: last.backup, time: ago(last.at_ms) })}
                   </p>
                 )}
                 {last.undo_failed && (
                   <>
-                    <p>Undo did not open the earlier database, so infinidysk kept the restored one. The undo copy is still there.</p>
-                    <p className="font-mono text-xs break-words">{last.undo_failed}</p>
+                    <p>{t("backups.last.undo_failed")}</p>
+                    <p lang="en" className="font-mono text-xs break-words">
+                      {last.undo_failed}
+                    </p>
                   </>
                 )}
                 <div className="flex flex-wrap gap-2">
@@ -182,26 +206,26 @@ export function BackupsPanel({
                     <>
                       <ConfirmButton
                         variant="outline"
-                        label="Undo restore"
+                        label={t("backups.undo.button")}
                         disabled={busy}
-                        title="Undo the restore?"
-                        message="Put back the database you had before the restore? infinidysk restarts. Changes made since the restore are lost. The restored copy is deleted; the backup itself stays."
-                        confirm="Undo restore"
+                        title={t("backups.undo.title")}
+                        message={t("backups.undo.message")}
+                        confirm={t("backups.undo.confirm")}
                         onConfirm={undo}
                       />
                       <ConfirmButton
-                        label={`Delete undo copy (${bytes(v.undo.size_bytes)})`}
+                        label={t("backups.undo_copy.button", { size: bytes(v.undo.size_bytes) })}
                         disabled={busy || dropUndo.isPending}
-                        title="Delete the undo copy?"
-                        message="Deletes the database you had before the restore. You can no longer undo it."
-                        confirm="Delete undo copy"
+                        title={t("backups.undo_copy.title")}
+                        message={t("backups.undo_copy.message")}
+                        confirm={t("backups.undo_copy.confirm")}
                         onConfirm={() => dropUndo.mutate()}
                       />
                     </>
                   )}
                   {(last.failed || !v?.undo) && (
                     <Button type="button" variant="outline" size="sm" disabled={dismiss.isPending} onClick={() => dismiss.mutate()}>
-                      Dismiss
+                      {t("backups.dismiss")}
                     </Button>
                   )}
                 </div>
@@ -214,13 +238,17 @@ export function BackupsPanel({
             <Alert variant="destructive">
               <CircleAlert />
               <AlertTitle>
-                {v.task.action === "verify" ? "Verify failed" : v.task.action === "undo" ? "Undo stopped" : "Restore stopped"}
+                {v.task.action === "verify"
+                  ? t("backups.task.verify_failed")
+                  : v.task.action === "undo"
+                    ? t("backups.task.undo_stopped")
+                    : t("backups.task.restore_stopped")}
               </AlertTitle>
               <AlertDescription>
-                <p>
-                  {v.task.name}, {ago(v.task.finished_ms)}
+                <p>{t("backups.task.when", { name: v.task.name, time: ago(v.task.finished_ms) })}</p>
+                <p lang="en" className="font-mono text-xs break-words">
+                  {v.task.reason}
                 </p>
-                <p className="font-mono text-xs break-words">{v.task.reason}</p>
               </AlertDescription>
             </Alert>
           )}
@@ -228,11 +256,9 @@ export function BackupsPanel({
             <Alert>
               <CircleAlert />
               <AlertDescription className="space-y-2">
-                <p>
-                  {num(v.legacy.folders)} backups from infinidysk 1.x use {bytes(v.legacy.bytes)}. 2.x cannot restore them.
-                </p>
+                <p>{t("backups.legacy.found", { count: v.legacy.folders, size: bytes(v.legacy.bytes) })}</p>
                 <Button type="button" variant="outline" size="sm" disabled={dropLegacy.isPending} onClick={() => setLegacyOpen(true)}>
-                  Delete 1.x backups
+                  {t("backups.legacy.button")}
                 </Button>
                 {dropLegacy.isError && <Failure error={dropLegacy.error} />}
               </AlertDescription>
@@ -241,10 +267,10 @@ export function BackupsPanel({
           <TextConfirmDialog
             open={legacyOpen}
             onOpenChange={setLegacyOpen}
-            title="Delete 1.x backups?"
-            message={`Deletes ${num(v?.legacy?.folders ?? 0)} backup folders from infinidysk 1.x (${bytes(v?.legacy?.bytes ?? 0)}). They cannot be brought back.`}
-            expected="delete"
-            confirm="Delete 1.x backups"
+            title={t("backups.legacy.title")}
+            message={t("backups.legacy.message", { count: v?.legacy?.folders ?? 0, size: bytes(v?.legacy?.bytes ?? 0) })}
+            expected={t("backups.legacy.word")}
+            confirm={t("backups.legacy.confirm")}
             onConfirm={() => dropLegacy.mutate()}
           />
 
@@ -266,27 +292,22 @@ export function BackupsPanel({
 
           <section aria-labelledby="backup-list" className="space-y-2">
             <h3 id="backup-list" className="text-muted-foreground text-xs font-medium tracking-wide uppercase">
-              Saved backups
+              {t("backups.list.title")}
             </h3>
             {upload.status}
             {view.isError ? (
               <Failure error={view.error} />
             ) : !v ? (
-              <p className="text-muted-foreground text-xs">Loading…</p>
+              <p className="text-muted-foreground text-xs">{t("common.loading")}</p>
             ) : v.backups.length > 0 ? (
               <BackupList backups={v.backups} busy={busy} onRestore={restore} onChanged={done} />
             ) : (
-              <Empty title="No backups yet">Run the backup now, turn on Run daily, or upload a backup you downloaded.</Empty>
+              <Empty title={t("backups.list.empty_title")}>{t("backups.list.empty")}</Empty>
             )}
           </section>
 
-          <SettingsPanel title="Storage">
-            <Field
-              id="backup-keep"
-              layout="row"
-              label="Copies to keep"
-              hint="Scheduled and manual backups. Pinned, uploaded and added backups do not count."
-            >
+          <SettingsPanel title={t("backups.storage.title")}>
+            <Field id="backup-keep" layout="row" label={t("backups.storage.keep")} hint={t("backups.storage.keep_hint")}>
               <Input
                 id="backup-keep"
                 type="number"
@@ -299,16 +320,17 @@ export function BackupsPanel({
               />
               {v && v.database_bytes > 0 && (
                 <p className={free != null && need > free ? "text-warning-text text-xs" : "text-muted-foreground text-xs"}>
-                  About {bytes(v.database_bytes)} each, {bytes(need)} in all
-                  {free != null && <>; {bytes(free)} free</>}.
+                  {free != null
+                    ? t("backups.storage.need_free", { each: bytes(v.database_bytes), total: bytes(need), free: bytes(free) })
+                    : t("backups.storage.need", { each: bytes(v.database_bytes), total: bytes(need) })}
                 </p>
               )}
             </Field>
             <Field
               id="backup-dir"
-              label="Backup folder"
+              label={t("backups.storage.dir")}
               error={v?.dir_error}
-              hint="Changing the folder does not move existing backups. Files you copy in must end in .sqlite and use letters, digits, spaces, dots, dashes or underscores; they then show up in the list."
+              hint={t("backups.storage.dir_hint")}
             >
               <Input
                 id="backup-dir"
@@ -337,6 +359,7 @@ function BackupList({
   onRestore: (name: string) => void;
   onChanged: () => void;
 }) {
+  const { t } = useTranslation();
   const [restoring, setRestoring] = useState<Backup | null>(null);
   const [noting, setNoting] = useState<Backup | null>(null);
   const [error, setError] = useState<Error | null>(null);
@@ -351,19 +374,19 @@ function BackupList({
         <Table>
           <TableHeader>
             <TableRow>
-              <TableHead>Created</TableHead>
-              <TableHead className="hidden xl:table-cell">Kind</TableHead>
-              <TableHead className="hidden text-right xl:table-cell">Size</TableHead>
-              <TableHead className="hidden text-right xl:table-cell">Items</TableHead>
-              <TableHead className="hidden xl:table-cell">Check</TableHead>
+              <TableHead>{t("backups.list.created")}</TableHead>
+              <TableHead className="hidden xl:table-cell">{t("backups.list.kind")}</TableHead>
+              <TableHead className="hidden text-right xl:table-cell">{t("backups.list.size")}</TableHead>
+              <TableHead className="hidden text-right xl:table-cell">{t("backups.list.items")}</TableHead>
+              <TableHead className="hidden xl:table-cell">{t("backups.list.check")}</TableHead>
               <TableHead className="w-0">
-                <span className="sr-only">Actions</span>
+                <span className="sr-only">{t("backups.list.actions")}</span>
               </TableHead>
             </TableRow>
           </TableHeader>
           <TableBody>
             {backups.map((b) => {
-              const [label, tone, tip] = check(b);
+              const [label, tone, tip] = check(t, b);
               return (
                 <TableRow key={b.name}>
                   <TableCell className="max-w-0 min-w-0 whitespace-normal">
@@ -371,14 +394,14 @@ function BackupList({
                       <span className="tabular-nums" title={stamp(b.created_ms)}>
                         {ago(b.created_ms)}
                       </span>
-                      {b.pinned && <Pin className="text-muted-foreground size-3.5 shrink-0" aria-label="Pinned" />}
+                      {b.pinned && <Pin className="text-muted-foreground size-3.5 shrink-0" aria-label={t("backups.list.pinned")} />}
                     </div>
                     <div className="text-muted-foreground truncate font-mono text-xs" title={b.source_name ?? b.name}>
                       {b.name}
                     </div>
                     {b.note && <div className="text-muted-foreground text-xs break-words">{b.note}</div>}
                     <div className="text-muted-foreground mt-1 flex flex-wrap items-center gap-x-2 gap-y-1 text-xs xl:hidden">
-                      <Badge variant="outline">{kinds[b.kind]}</Badge>
+                      <Badge variant="outline">{t(kinds[b.kind])}</Badge>
                       <span>{bytes(b.size_bytes)}</span>
                       <span title={tip}>
                         <Status tone={tone}>{label}</Status>
@@ -386,7 +409,7 @@ function BackupList({
                     </div>
                   </TableCell>
                   <TableCell className="hidden xl:table-cell">
-                    <Badge variant="outline">{kinds[b.kind]}</Badge>
+                    <Badge variant="outline">{t(kinds[b.kind])}</Badge>
                   </TableCell>
                   <TableCell className="hidden text-right tabular-nums xl:table-cell">{bytes(b.size_bytes)}</TableCell>
                   <TableCell className="hidden text-right tabular-nums xl:table-cell">{b.items == null ? "–" : num(b.items)}</TableCell>
@@ -399,36 +422,34 @@ function BackupList({
                     <RowActions
                       name={b.name}
                       actions={[
-                        { label: "Download", icon: <Download />, href: fileUrl(b.name) },
+                        { label: t("backups.action.download"), icon: <Download />, href: fileUrl(b.name) },
                         {
-                          label: "Verify",
+                          label: t("backups.action.verify"),
                           icon: <ShieldCheck />,
                           disabled: busy,
                           onSelect: () => run(body(api.POST("/api/v1/backups/{name}/verify", path(b.name)))),
                         },
                         {
-                          label: "Restore…",
+                          label: t("backups.action.restore"),
                           icon: <RotateCcw />,
                           disabled: busy || b.incomplete || b.newer,
                           onSelect: () => setRestoring(b),
                         },
                         {
-                          label: b.pinned ? "Unpin" : "Pin",
+                          label: b.pinned ? t("backups.action.unpin") : t("backups.action.pin"),
                           icon: b.pinned ? <PinOff /> : <Pin />,
                           onSelect: () => run(body(api.PATCH("/api/v1/backups/{name}", { ...path(b.name), body: { pinned: !b.pinned } }))),
                         },
-                        { label: "Edit note", icon: <NotebookPen />, onSelect: () => setNoting(b) },
+                        { label: t("backups.action.note"), icon: <NotebookPen />, onSelect: () => setNoting(b) },
                         {
-                          label: "Delete",
+                          label: t("backups.action.delete"),
                           icon: <Trash2 />,
                           disabled: busy,
                           onSelect: () => run(body(api.DELETE("/api/v1/backups/{name}", path(b.name)))),
                           confirm: {
-                            title: "Delete this backup?",
-                            message: b.pinned
-                              ? `${b.name} is pinned. Deleting it cannot be undone.`
-                              : `Deletes ${b.name}. This cannot be undone.`,
-                            confirm: "Delete backup",
+                            title: t("backups.delete.title"),
+                            message: b.pinned ? t("backups.delete.message_pinned", { name: b.name }) : t("backups.delete.message", { name: b.name }),
+                            confirm: t("backups.delete.confirm"),
                           },
                         },
                       ]}
@@ -444,13 +465,10 @@ function BackupList({
       <TextConfirmDialog
         open={!!restoring}
         onOpenChange={(open) => !open && setRestoring(null)}
-        title="Restore this backup?"
-        message={
-          restoring &&
-          `Restore ${restoring.name} from ${stamp(restoring.created_ms)}? infinidysk restarts into this backup. Settings, logins, downloads and history go back to how they were then; anything added since is gone, and imports queued then start again. You sign in with the password you had then. The current database is kept as an undo copy and replaces any earlier undo copy. Afterwards, run Remove dead links to clean up library links to downloads added since the backup.`
-        }
-        expected="restore"
-        confirm="Restore"
+        title={t("backups.restore.title")}
+        message={restoring && t("backups.restore.message", { name: restoring.name, date: stamp(restoring.created_ms) })}
+        expected={t("backups.restore.word")}
+        confirm={t("backups.restore.confirm")}
         onConfirm={() => {
           if (restoring) onRestore(restoring.name);
           setRestoring(null);
@@ -472,6 +490,7 @@ function BackupList({
 }
 
 function NoteDialog({ backup, onClose, onSave }: { backup: Backup; onClose: () => void; onSave: (note: string) => Promise<void> }) {
+  const { t } = useTranslation();
   const [note, setNote] = useState(backup.note);
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<Error | null>(null);
@@ -495,18 +514,18 @@ function NoteDialog({ backup, onClose, onSave }: { backup: Backup; onClose: () =
           }}
         >
           <DialogHeader>
-            <DialogTitle>Edit note</DialogTitle>
+            <DialogTitle>{t("backups.note.title")}</DialogTitle>
             <DialogDescription className="break-words">{backup.name}</DialogDescription>
           </DialogHeader>
-          <Field id="backup-note" label="Note" hint={`${num(note.length)} / ${num(NOTE_MAX)}`}>
+          <Field id="backup-note" label={t("backups.note.label")} hint={`${num(note.length)} / ${num(NOTE_MAX)}`}>
             <Textarea id="backup-note" maxLength={NOTE_MAX} value={note} onChange={(e) => setNote(e.target.value)} />
           </Field>
           {error && <Failure error={error} />}
           <DialogFooter>
             <Button type="button" variant="outline" disabled={saving} onClick={guard.requestClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
-            <Button disabled={saving}>Save note</Button>
+            <Button disabled={saving}>{t("backups.note.save")}</Button>
           </DialogFooter>
         </form>
       </DialogContent>
@@ -517,6 +536,7 @@ function NoteDialog({ backup, onClose, onSave }: { backup: Backup; onClose: () =
 
 /** Uploads with `XMLHttpRequest`: `fetch` reports no upload progress. */
 function useUpload(busy: boolean, onUploaded: () => void) {
+  const { t } = useTranslation();
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [sent, setSent] = useState<number | null>(null);
@@ -546,7 +566,7 @@ function useUpload(busy: boolean, onUploaded: () => void) {
     };
     xhr.onerror = () => {
       setSent(null);
-      setError("The upload did not reach infinidysk.");
+      setError(t("backups.upload.unreachable"));
     };
     xhr.send(picked);
   };
@@ -558,7 +578,7 @@ function useUpload(busy: boolean, onUploaded: () => void) {
         type="file"
         accept=".sqlite"
         hidden
-        aria-label="Backup file"
+        aria-label={t("backups.upload.file")}
         onChange={(e) => {
           const picked = e.target.files?.[0];
           e.target.value = "";
@@ -568,12 +588,12 @@ function useUpload(busy: boolean, onUploaded: () => void) {
       <Button
         type="button"
         variant="outline"
-        title="A .sqlite file from a backup download. It shows up in the list; restore checks it first."
+        title={t("backups.upload.tip")}
         disabled={busy || sent != null}
         onClick={() => input.current?.click()}
       >
         {sent != null ? <Loader2 className="animate-spin" /> : <Upload />}
-        Upload backup
+        {t("backups.upload.button")}
       </Button>
     </>
   );
@@ -582,7 +602,7 @@ function useUpload(busy: boolean, onUploaded: () => void) {
       {file && sent != null && (
         <div className="space-y-1">
           <div className="text-muted-foreground flex justify-between gap-2 text-xs tabular-nums">
-            <span className="min-w-0 truncate">Uploading {file.name}</span>
+            <span className="min-w-0 truncate">{t("backups.upload.progress", { name: file.name })}</span>
             <span className="shrink-0">
               {bytes(sent)} / {bytes(file.size)}
             </span>
@@ -596,10 +616,8 @@ function useUpload(busy: boolean, onUploaded: () => void) {
         <Alert variant="destructive">
           <CircleAlert />
           <AlertDescription>
-            <p className="wrap-anywhere">
-              Uploading {file?.name} failed: {error}
-            </p>
-            <p className="text-xs">{UPLOAD_HINT}</p>
+            <p className="wrap-anywhere">{t("backups.upload.failed", { name: file?.name ?? "", error })}</p>
+            <p className="text-xs">{t("backups.upload.hint")}</p>
           </AlertDescription>
         </Alert>
       )}

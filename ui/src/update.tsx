@@ -1,10 +1,12 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { CircleAlert, CircleArrowUp, Loader2, TriangleAlert } from "lucide-react";
 import { type RefObject, useEffect, useRef, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "./api/client";
-import { ago, bytes, num, stamp } from "./format";
+import { ago, bytes, stamp } from "./format";
+import type { MessageKey } from "./i18n";
 import { waitForRestart } from "./settings";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Badge } from "@/components/ui/badge";
@@ -23,8 +25,6 @@ const SEEN = "infinidysk.update-seen";
 /** The version of a release tag: `v2.1.0` is `2.1.0`. */
 const release = (tag: string) => tag.replace(/^v/, "");
 
-const plural = (n: number, one: string) => `${num(n)} ${one}${n === 1 ? "" : "s"}`;
-
 /** How this install is updated, the release on offer and the update in progress. */
 export function useUpdate() {
   return useQuery({
@@ -38,56 +38,57 @@ export function useUpdate() {
   });
 }
 
-const methods: Record<Schemas["UpdateMethod"], string> = {
-  in_app: "In-app",
-  container: "Container image",
-  package: "Package manager",
-  manual: "By hand",
+const methods: Record<Schemas["UpdateMethod"], MessageKey> = {
+  in_app: "update.method.in_app",
+  container: "update.method.container",
+  package: "update.method.package",
+  manual: "update.method.manual",
 };
 
 /** The line of the version card that says how this install gets a newer version. */
 export function UpdateMethod() {
+  const { t } = useTranslation();
   const view = useUpdate().data;
   if (!view) return null;
   return (
     <span className="flex items-center gap-1.5">
-      <span className="text-muted-foreground">Updates</span>
-      <Badge variant="outline">{methods[view.method]}</Badge>
-      <InfoTip label="About updates">
-        {view.advice ?? "When a new release is out, this page offers to download and install it."}
+      <span className="text-muted-foreground">{t("update.method.label")}</span>
+      <Badge variant="outline">{t(methods[view.method])}</Badge>
+      <InfoTip label={t("update.method.about")}>
+        {view.advice ? <span lang="en">{view.advice}</span> : t("update.method.advice")}
       </InfoTip>
     </span>
   );
 }
 
-const reasons: Record<Schemas["UpdateFailure"], string> = {
-  no_network: "The download server could not be reached. Check the internet connection, then try again.",
-  not_published: "This release has no download for this system yet. Try again later, or update by hand.",
-  rate_limited: "The download server asked to slow down. Try again later.",
-  too_large: "The download is larger than a release can be, so it was stopped. Update by hand.",
-  bad_signature: "The download does not match its signature, so it was removed. Try again; if this repeats, update by hand.",
-  unknown_key: "This release is signed with a key this version does not know. Update by hand once.",
-  wrong_release: "The signature belongs to another release, so the download was removed. Try again later.",
-  bad_archive: "The download is not a release infinidysk can install, so it was removed. Update by hand.",
-  does_not_run: "The new version does not run on this system. Nothing changed.",
-  not_writable: "infinidysk cannot write to its install folder. Give the folder to the user that runs infinidysk, or update by hand.",
-  no_space: "There is not enough free disk space for the download. Free some space, then try again.",
-  no_way_back: "The new version did not start after it changed the database. The logs give the steps to go back.",
-  interrupted: "infinidysk stopped before the new version was installed. Nothing changed.",
-  swap_failed: "The files could not be replaced. The previous version is still installed.",
-  start_failed: "The new version did not start. The previous version is running again.",
-  start_timeout: "The new version was not ready in time, so infinidysk went back to the previous version.",
+const reasons: Partial<Record<string, MessageKey>> = {
+  no_network: "update.reason.no_network",
+  not_published: "update.reason.not_published",
+  rate_limited: "update.reason.rate_limited",
+  too_large: "update.reason.too_large",
+  bad_signature: "update.reason.bad_signature",
+  unknown_key: "update.reason.unknown_key",
+  wrong_release: "update.reason.wrong_release",
+  bad_archive: "update.reason.bad_archive",
+  does_not_run: "update.reason.does_not_run",
+  not_writable: "update.reason.not_writable",
+  no_space: "update.reason.no_space",
+  no_way_back: "update.reason.no_way_back",
+  interrupted: "update.reason.interrupted",
+  swap_failed: "update.reason.swap_failed",
+  start_failed: "update.reason.start_failed",
+  start_timeout: "update.reason.start_timeout",
 };
 
 /** A download that failed in this process, else the last update that did not hold. */
 function problemOf(view: View) {
   if (view.failure) {
     const { version, reason, detail, at_ms } = view.failure;
-    return { title: `${release(version)} could not be downloaded`, reason, detail, at: at_ms };
+    return { failed: "download" as const, version: release(version), reason, detail, at: at_ms };
   }
   if (view.last && view.last.outcome !== "updated") {
     const { to, reason, detail, at_ms } = view.last;
-    return { title: `${to} was not installed`, reason, detail, at: at_ms };
+    return { failed: "install" as const, version: to, reason, detail, at: at_ms };
   }
   return null;
 }
@@ -111,6 +112,7 @@ async function installTaken(before: number, version: string): Promise<boolean> {
 
 /** System page notice: the release on offer, its download and install, and how the last update ended. */
 export function UpdateNotice() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const view = useUpdate().data;
   const [seen, setSeen] = useState(() => Number(localStorage.getItem(SEEN)) || 0);
@@ -136,14 +138,14 @@ export function UpdateNotice() {
         // A refusal from infinidysk is final; a lost answer or a proxy error may hide an install that started.
         if (error instanceof HttpError && error.status < 500) throw error;
         if (!(await installTaken(before, version))) {
-          throw new Error("The install request did not reach infinidysk, so nothing changed. Check the connection, then try again.");
+          throw new Error(t("update.install.unreachable"));
         }
       }
       let outcome;
       try {
         outcome = await waitForRestart(before, { deadlineMs: RESTART_WAIT_MS });
       } catch {
-        throw new NotBack("infinidysk has not come back after 15 minutes; check its logs");
+        throw new NotBack(t("update.install.not_back"));
       }
       if (outcome === "signed-out") {
         window.location.reload();
@@ -155,7 +157,7 @@ export function UpdateNotice() {
     onSuccess: (next, version) => {
       setOpen(false);
       if (next) client.setQueryData(["update"], next);
-      if (next?.last?.outcome === "updated" && release(next.last.to) === release(version)) toast.success(`Updated to ${release(version)}`);
+      if (next?.last?.outcome === "updated" && release(next.last.to) === release(version)) toast.success(t("update.install.done", { version: release(version) }));
       void client.invalidateQueries();
     },
   });
@@ -195,6 +197,8 @@ export function UpdateNotice() {
     ) : null;
 
   if (problem && problem.at > seen && !job && !install.isPending) {
+    // A reason a later version writes still gets a sentence.
+    const reason = problem.reason ? reasons[problem.reason] : undefined;
     const dismiss = () => {
       localStorage.setItem(SEEN, String(problem.at));
       setSeen(problem.at);
@@ -204,21 +208,29 @@ export function UpdateNotice() {
       <>
         <Alert variant="destructive" className="mb-6">
           <CircleAlert />
-          <AlertTitle>{problem.title}</AlertTitle>
+          <AlertTitle>
+            {problem.failed === "download"
+              ? t("update.problem.download", { version: problem.version })
+              : t("update.problem.install", { version: problem.version })}
+          </AlertTitle>
           <AlertDescription>
             <p>
-              {reasons[problem.reason as Schemas["UpdateFailure"]] ?? "The update did not finish."}
-              {problem.detail && <span className="mt-1 block font-mono text-xs break-words">{problem.detail}</span>}
+              {reason ? t(reason) : t("update.problem.unknown")}
+              {problem.detail && (
+                <span lang="en" className="mt-1 block font-mono text-xs break-words">
+                  {problem.detail}
+                </span>
+              )}
             </p>
             <div className="flex flex-wrap gap-2">
               {retry && (
                 <Button size="sm" variant="outline" disabled={download.isPending} onClick={retry}>
                   {download.isPending && <Loader2 className="animate-spin" />}
-                  Try again
+                  {t("update.problem.retry")}
                 </Button>
               )}
               <Button size="sm" variant="ghost" onClick={dismiss}>
-                Dismiss
+                {t("update.problem.dismiss")}
               </Button>
             </div>
             {download.isError && (
@@ -238,44 +250,44 @@ export function UpdateNotice() {
   const restarting = install.isPending || job?.step === "restarting";
   const viewRelease = offered && (
     <a href={offered.url} target="_blank" rel="noreferrer">
-      View release
+      {t("update.offer.view_release")}
     </a>
   );
   return (
     <>
       <Alert className="mb-6">
         <CircleArrowUp />
-        <AlertTitle>infinidysk {version} is available</AlertTitle>
+        <AlertTitle>{t("update.offer.title", { version })}</AlertTitle>
         <AlertDescription>
           {!can && !job ? (
             <>
-              <p>{view.advice}</p>
+              <p lang="en">{view.advice}</p>
               {viewRelease}
             </>
           ) : restarting ? (
             <p className="flex items-center gap-2">
               <Loader2 className="size-4 shrink-0 animate-spin" />
-              Waiting for infinidysk to restart.
+              {t("update.offer.restarting")}
             </p>
           ) : job && job.step !== "ready" ? (
             <Progress job={job} />
           ) : job ? (
             <>
-              <p>{version} is downloaded and checked. Installing it restarts infinidysk.</p>
+              <p>{t("update.offer.ready", { version })}</p>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <Button ref={installButton} size="sm" variant="outline" onClick={() => ask(job)}>
-                  Install
+                  {t("update.offer.install")}
                 </Button>
                 {viewRelease}
               </div>
             </>
           ) : (
             <>
-              <p>The download interrupts nothing. infinidysk asks before it restarts.</p>
+              <p>{t("update.offer.idle")}</p>
               <div className="flex flex-wrap items-center gap-x-4 gap-y-2">
                 <Button size="sm" variant="outline" disabled={download.isPending} onClick={retry}>
                   {download.isPending && <Loader2 className="animate-spin" />}
-                  Update
+                  {t("update.offer.update")}
                 </Button>
                 {viewRelease}
               </div>
@@ -293,31 +305,33 @@ export function UpdateNotice() {
   );
 }
 
-const steps: Record<Job["step"], string> = {
-  downloading: "Downloading",
-  verifying: "Verifying",
-  checking: "Checking",
-  ready: "Downloaded",
-  restarting: "Installing",
+/** The name of the progress bar for each step. */
+const steps: Record<Job["step"], MessageKey> = {
+  downloading: "update.step.downloading",
+  verifying: "update.step.verifying",
+  checking: "update.step.checking",
+  ready: "update.step.ready",
+  restarting: "update.step.restarting",
 };
 
 function Progress({ job }: { job: Job }) {
+  const { t } = useTranslation();
   const downloading = job.step === "downloading";
   const percent = downloading && job.total_bytes ? Math.min(100, Math.round((job.done_bytes / job.total_bytes) * 100)) : undefined;
   const label = !downloading
     ? job.step === "verifying"
-      ? "Verifying the signature…"
-      : "Checking that the new version runs on this system…"
+      ? t("update.progress.verifying")
+      : t("update.progress.checking")
     : job.total_bytes
-      ? `Downloading ${bytes(job.done_bytes)} of ${bytes(job.total_bytes)}`
-      : `Downloading ${bytes(job.done_bytes)}`;
+      ? t("update.progress.downloading_of", { done: bytes(job.done_bytes), total: bytes(job.total_bytes) })
+      : t("update.progress.downloading", { done: bytes(job.done_bytes) });
   return (
     <div className="space-y-1.5">
       <p className="tabular-nums">{label}</p>
       <div
         className="bg-muted h-1.5 overflow-hidden rounded-full"
         role="progressbar"
-        aria-label={`${steps[job.step]} ${release(job.version)}`}
+        aria-label={t(steps[job.step], { version: release(job.version) })}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={percent}
@@ -348,6 +362,7 @@ function InstallDialog({
   onInstall: () => void;
   returnFocus: RefObject<HTMLButtonElement | null>;
 }) {
+  const { t } = useTranslation();
   const version = release(job.version);
   // Kept fresh by the `live` server-sent event.
   const live = useQuery({ queryKey: ["live"], queryFn: () => body(api.GET("/api/v1/live")), staleTime: Infinity }).data;
@@ -375,16 +390,16 @@ function InstallDialog({
         }}
       >
         <DialogHeader>
-          <DialogTitle>Install {version} and restart?</DialogTitle>
+          <DialogTitle>{t("update.dialog.title", { version })}</DialogTitle>
           <DialogDescription>
-            The restart takes a few seconds, and the mount is unavailable until infinidysk is back.{" "}
+            {t("update.dialog.restart")}{" "}
             {!live
-              ? "What is streaming or importing right now is not known yet; open streams will stop."
+              ? t("update.dialog.activity_unknown")
               : reads + imports === 0
-                ? "Nothing is streaming or importing right now."
+                ? t("update.dialog.idle")
                 : [
-                    reads > 0 && `${plural(reads, "open stream")} will stop; press play again afterwards.`,
-                    imports > 0 && `${plural(imports, "import")} will continue after the restart.`,
+                    reads > 0 && t("update.dialog.streams", { count: reads }),
+                    imports > 0 && t("update.dialog.imports", { count: imports }),
                   ]
                     .filter(Boolean)
                     .join(" ")}
@@ -393,26 +408,26 @@ function InstallDialog({
         {job.schema_changed ? (
           <Alert>
             <TriangleAlert className="text-warning-text" />
-            <AlertTitle>{version} changes the database</AlertTitle>
+            <AlertTitle>{t("update.dialog.schema_title", { version })}</AlertTitle>
             <AlertDescription>
-              <p>
-                If it does not start, infinidysk cannot go back by itself. To go back you need a backup made before this update.
-              </p>
+              <p>{t("update.dialog.schema")}</p>
               {database?.backend === "postgres" ? (
-                <p>Take a database dump first.</p>
+                <p>{t("update.dialog.dump")}</p>
               ) : database ? (
                 <p>
                   {backup ? (
-                    <>
-                      Your newest scheduled or manual backup is from <span title={stamp(backup)}>{ago(backup)}</span>.
-                    </>
+                    <Trans
+                      i18nKey="update.dialog.backup"
+                      values={{ time: ago(backup) }}
+                      components={{ time: <span title={stamp(backup)} /> }}
+                    />
                   ) : (
-                    "No scheduled or manual backup was found."
+                    t("update.dialog.no_backup")
                   )}
                   {!pending && (
                     <>
                       {" "}
-                      <Link to="/settings/backups">Open backups</Link>
+                      <Link to="/settings/backups">{t("update.dialog.open_backups")}</Link>
                     </>
                   )}
                 </p>
@@ -421,26 +436,26 @@ function InstallDialog({
           </Alert>
         ) : (
           <p className="text-muted-foreground text-sm">
-            If {version} does not start, infinidysk goes back to {current ?? "the previous version"} by itself.
+            {current ? t("update.dialog.rollback", { version, current }) : t("update.dialog.rollback_previous", { version })}
           </p>
         )}
         {error && <Failure error={error} />}
         <DialogFooter>
           <Button type="button" variant="outline" disabled={pending} onClick={() => onOpenChange(false)}>
-            {notBack ? "Close" : "Cancel"}
+            {notBack ? t("common.close") : t("common.cancel")}
           </Button>
           {notBack ? (
             <Button type="button" onClick={() => window.location.reload()}>
-              Reload page
+              {t("update.dialog.reload")}
             </Button>
           ) : (
             <Button type="button" disabled={pending} onClick={onInstall}>
               {pending ? (
                 <>
-                  <Loader2 className="animate-spin" /> Restarting…
+                  <Loader2 className="animate-spin" /> {t("update.dialog.restarting")}
                 </>
               ) : (
-                "Install and restart"
+                t("update.dialog.install")
               )}
             </Button>
           )}

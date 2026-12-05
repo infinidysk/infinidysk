@@ -1,10 +1,12 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Archive, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
 import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { ago, buildChannel, bytes, date, fixed, num, stamp, time } from "../format";
-import { jobCopy } from "../maintenance";
+import { ago, buildChannel, bytes, date, fixed, stamp, time } from "../format";
+import type { MessageKey } from "../i18n";
+import { jobTitles } from "../maintenance";
 import { cn } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -15,16 +17,16 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice } from "../update";
-import { count, ImportReportDialog } from "./overview";
+import { ImportReportDialog } from "./overview";
 import { Tracing } from "./traces";
 
 type Level = Schemas["Level"];
 
-const levels: { level: Level; label: string }[] = [
-  { level: "error", label: "Errors" },
-  { level: "warn", label: "Warnings" },
-  { level: "info", label: "Info" },
-  { level: "debug", label: "Debug" },
+const levels: { level: Level; label: MessageKey }[] = [
+  { level: "error", label: "system.logs.level.error" },
+  { level: "warn", label: "system.logs.level.warn" },
+  { level: "info", label: "system.logs.level.info" },
+  { level: "debug", label: "system.logs.level.debug" },
 ];
 
 const tone: Record<Level, string> = {
@@ -38,6 +40,7 @@ const tone: Record<Level, string> = {
 const LOG_ROWS = 50;
 
 export function System() {
+  const { t } = useTranslation();
   const status = useQuery({
     queryKey: ["status"],
     queryFn: () => body(api.GET("/api/v1/status")),
@@ -52,12 +55,12 @@ export function System() {
 
   return (
     <>
-      <PageHeader title="System" description="Version, mount and disk cache status, CPU and memory use, read traces and recent logs">
+      <PageHeader title={t("system.title")} description={t("system.description")}>
         {status.data?.api_docs && (
           <Button variant="outline" size="sm" asChild>
             <a href="/api/v1/docs" target="_blank" rel="noreferrer">
               <ExternalLink />
-              Open the API browser
+              {t("system.api_docs")}
             </a>
           </Button>
         )}
@@ -77,14 +80,22 @@ export function System() {
               <div className="flex flex-wrap items-center gap-x-3">
                 <Status tone={!status.data.mount.enabled ? "muted" : status.data.mount.mounted ? "success" : "warning"}>
                   <span className="font-medium">
-                    {!status.data.mount.enabled ? "Built-in FUSE mount off" : status.data.mount.mounted ? "Mounted" : "Not mounted"}
+                    {!status.data.mount.enabled
+                      ? t("system.mount.off")
+                      : status.data.mount.mounted
+                        ? t("system.mount.mounted")
+                        : t("system.mount.not_mounted")}
                   </span>
                 </Status>
                 <span className="text-muted-foreground truncate font-mono text-xs" title={status.data.mount.dir}>
                   {status.data.mount.dir}
                 </span>
               </div>
-              {status.data.mount.reason && <p className="text-muted-foreground mt-0.5">{status.data.mount.reason}</p>}
+              {status.data.mount.reason && (
+                <p lang="en" className="text-muted-foreground mt-0.5">
+                  {status.data.mount.reason}
+                </p>
+              )}
             </Card>
           </>
         )}
@@ -99,27 +110,28 @@ export function System() {
 }
 
 function Version({ status }: { status: Schemas["Status"] }) {
+  const { t } = useTranslation();
   const report = useQuery({ queryKey: ["upgrade", "report"], queryFn: () => body(api.GET("/api/v1/upgrade/report")) }).data?.report;
   const [open, setOpen] = useState(false);
   const [notes, setNotes] = useState(false);
   return (
     <Card icon={Tag}>
       <div className="flex flex-wrap items-baseline gap-x-3">
-        <span className="font-medium">infinidysk {status.build ?? status.version}</span>
+        <span className="font-medium">{t("system.version.name", { version: status.build ?? status.version })}</span>
         {status.build && <Badge variant="outline">{buildChannel(status.build)}</Badge>}
-        {status.build && <span className="text-muted-foreground text-xs">built after {status.version}</span>}
+        {status.build && <span className="text-muted-foreground text-xs">{t("system.version.built_after", { version: status.version })}</span>}
         {status.commit && <span className="text-muted-foreground font-mono text-xs">{status.commit.slice(0, 7)}</span>}
       </div>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <UpdateMethod />
         <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
-          View release notes
+          {t("system.version.release_notes")}
         </Button>
         <ReleaseNotesDialog installed={status.build ? undefined : status.version} open={notes} onOpenChange={setNotes} />
         {report && (
           <>
             <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setOpen(true)}>
-              View import report
+              {t("system.version.import_report")}
             </Button>
             <ImportReportDialog text={report} open={open} onOpenChange={setOpen} />
           </>
@@ -130,6 +142,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
 }
 
 function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: string; open: boolean; onOpenChange: (open: boolean) => void }) {
+  const { t } = useTranslation();
   // The notes are built into the server, so they only change with a new version.
   const notes = useQuery({
     queryKey: ["release-notes"],
@@ -141,8 +154,8 @@ function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: str
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl">
         <DialogHeader>
-          <DialogTitle>Release notes</DialogTitle>
-          <DialogDescription>What changed in each release, newest first.</DialogDescription>
+          <DialogTitle>{t("system.release_notes.title")}</DialogTitle>
+          <DialogDescription>{t("system.release_notes.description")}</DialogDescription>
         </DialogHeader>
         {notes.isPending ? (
           <Loading />
@@ -162,9 +175,13 @@ function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: str
                       release.version
                     )}
                   </h3>
-                  {release.version === installed && <Badge variant="outline">Installed</Badge>}
+                  {release.version === installed && (
+                    <Badge variant="outline">{t("system.release_notes.installed")}</Badge>
+                  )}
                   {release.date && <span className="text-muted-foreground text-xs">{date(Date.parse(release.date), true)}</span>}
                 </div>
+                {/* The notes come from the server in English. */}
+                <div lang="en">
                 {release.sections.map((section) => (
                   <div key={section.title} className="mt-3">
                     <h4 className="text-muted-foreground flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
@@ -194,6 +211,7 @@ function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: str
                     </ul>
                   </div>
                 ))}
+                </div>
               </section>
             ))}
           </div>
@@ -204,6 +222,7 @@ function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: str
 }
 
 function SupportPack() {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   const [note, setNote] = useState("");
   const [traces, setTraces] = useState(false);
@@ -237,7 +256,7 @@ function SupportPack() {
     >
       <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
         <Download />
-        Download support pack
+        {t("system.support.download")}
       </Button>
       <DialogContent>
         <form
@@ -248,40 +267,32 @@ function SupportPack() {
           }}
         >
           <DialogHeader>
-            <DialogTitle>Download support pack</DialogTitle>
-            <DialogDescription>
-              A ZIP of recent logs, settings, provider and queue status to attach to a bug report. It is built when you download
-              it and not kept on the server.
-            </DialogDescription>
+            <DialogTitle>{t("system.support.download")}</DialogTitle>
+            <DialogDescription>{t("system.support.description")}</DialogDescription>
           </DialogHeader>
-          <Field id="support-note" label="Note" hint="Optional. What went wrong and roughly when; saved as NOTE.txt in the pack.">
+          <Field id="support-note" label={t("system.support.note")} hint={t("system.support.note_hint")}>
             <Textarea id="support-note" rows={4} maxLength={10000} value={note} onChange={(e) => setNote(e.target.value)} />
           </Field>
           <Toggle
             id="support-traces"
-            label="Include read traces"
-            hint={
-              count > 0
-                ? `${num(count)} ${count === 1 ? "trace is" : "traces are"} kept. They show how playback read a file, segment by segment.`
-                : "No read traces are kept. Start one under Read traces on this page, reproduce the problem, then come back."
-            }
+            label={t("system.support.traces")}
+            hint={count > 0 ? t("system.support.traces_kept", { count }) : t("system.support.no_traces")}
             checked={traces && count > 0}
             disabled={count === 0}
             onChange={setTraces}
           />
           <p className="text-muted-foreground flex gap-2 text-xs">
             <Info className="mt-px size-3.5 shrink-0" />
-            Passwords, API keys, provider usernames and public IP addresses are removed. File and release names, paths and host
-            names stay, so share the pack only with people you trust.
+            {t("system.support.privacy")}
           </p>
           {pack.isError && <Failure error={pack.error} />}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button disabled={pack.isPending}>
               {pack.isPending ? <Loader2 className="animate-spin" /> : <Download />}
-              Download support pack
+              {t("system.support.download")}
             </Button>
           </DialogFooter>
         </form>
@@ -301,15 +312,16 @@ function Card({ icon: Icon, children }: { icon: LucideIcon; children: ReactNode 
   );
 }
 
-const notCounted: Record<Schemas["LeftoverReason"], string> = {
-  live_data: "2.x uses this path; keep it",
-  symlink: "a symlink; not followed or counted",
-  unreadable: "could not be read; not counted",
-  changed: "appeared since the last measurement; measure again",
+const notCounted: Record<Schemas["LeftoverReason"], MessageKey> = {
+  live_data: "system.leftovers.not_counted.live_data",
+  symlink: "system.leftovers.not_counted.symlink",
+  unreadable: "system.leftovers.not_counted.unreadable",
+  changed: "system.leftovers.not_counted.changed",
 };
 
 /** 1.x data an upgraded install no longer reads; measured once per start unless refreshed. */
 function Leftovers() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const view = useQuery({ queryKey: ["upgrade", "leftovers"], queryFn: () => body(api.GET("/api/v1/upgrade/leftovers")) });
   const measure = useMutation({
@@ -337,7 +349,11 @@ function Leftovers() {
             {i.path}
           </span>
           <span className="text-muted-foreground tabular-nums">
-            {i.reason ? notCounted[i.reason] : `${bytes(i.bytes ?? 0)}${i.complete ? "" : " or more"}`}
+            {i.reason
+              ? t(notCounted[i.reason])
+              : i.complete
+                ? bytes(i.bytes ?? 0)
+                : t("system.leftovers.or_more", { size: bytes(i.bytes ?? 0) })}
           </span>
         </li>
       ))}
@@ -346,52 +362,58 @@ function Leftovers() {
   return (
     <Card icon={Archive}>
       <div className="flex flex-wrap items-baseline justify-between gap-x-3">
-        <span className="font-medium">infinidysk 1.x data</span>
+        <span className="font-medium">{t("system.leftovers.title")}</span>
         <span className="text-muted-foreground tabular-nums">
           {measure.isPending ? (
             <span className="flex items-center gap-1.5">
               <Loader2 className="text-primary size-3.5 animate-spin" />
-              Measuring…
+              {t("system.leftovers.measuring")}
             </span>
           ) : scan ? (
-            `${bytes(scan.bytes)} estimated disk usage`
+            t("system.leftovers.estimate", { size: bytes(scan.bytes) })
           ) : (
             "–"
           )}
         </span>
       </div>
       {v.in_use ? (
-        <p className="text-warning-text mt-0.5">Still in use. {v.in_use} Keep it until then.</p>
+        <p className="text-warning-text mt-0.5">
+          <Trans i18nKey="system.leftovers.in_use" values={{ reason: v.in_use }} components={{ reason: <span lang="en" /> }} />
+        </p>
       ) : (
         measured.length > 0 && (
-          <p className="text-muted-foreground mt-0.5">
-            2.x no longer reads these. Once your library plays as expected, you can delete them to free disk space.
-          </p>
+          <p className="text-muted-foreground mt-0.5">{t("system.leftovers.unused")}</p>
         )
       )}
       {measured.length > 0 && paths(measured)}
       {skipped.length > 0 && (
         <>
-          <p className="text-muted-foreground mt-1.5">Not measured, and not part of the estimate:</p>
+          <p className="text-muted-foreground mt-1.5">{t("system.leftovers.skipped")}</p>
           {paths(skipped)}
         </>
       )}
       <div className="text-muted-foreground mt-1.5 space-y-1 text-xs">
-        <p>Paths inside this installation; in Docker, inside the container.</p>
-        {partial && <p>Some of it could not be read, so the estimate is low.</p>}
-        {v.source === "postgres" && (
-          <p>1.x kept its database in PostgreSQL, which is not counted here. Drop it on your PostgreSQL server once you no longer need 1.x.</p>
-        )}
+        <p>{t("system.leftovers.paths")}</p>
+        {partial && <p>{t("system.leftovers.partial")}</p>}
+        {v.source === "postgres" && <p>{t("system.leftovers.postgres")}</p>}
         {v.scan_error && (
           <p className="text-warning-text">
-            Measuring failed {v.scan_failed_at_ms ? stamp(v.scan_failed_at_ms) : ""}: {v.scan_error}
+            {v.scan_failed_at_ms ? (
+              <Trans
+                i18nKey="system.leftovers.failed_at"
+                values={{ time: stamp(v.scan_failed_at_ms), error: v.scan_error }}
+                components={{ error: <span lang="en" /> }}
+              />
+            ) : (
+              <Trans i18nKey="system.leftovers.failed" values={{ error: v.scan_error }} components={{ error: <span lang="en" /> }} />
+            )}
           </p>
         )}
         {measure.isError && <Failure error={measure.error} />}
         <p className="flex flex-wrap items-center gap-x-3">
-          {scan && <span>Measured {ago(scan.at_ms)}</span>}
+          {scan && <span>{t("system.leftovers.measured", { time: ago(scan.at_ms) })}</span>}
           <Button variant="link" size="sm" className="h-auto p-0 text-xs" disabled={measure.isPending} onClick={() => measure.mutate()}>
-            Measure again
+            {t("system.leftovers.measure")}
           </Button>
         </p>
       </div>
@@ -403,61 +425,84 @@ const cores = (n: number) => fixed(n, Number.isInteger(n) ? 0 : 1);
 const share = (part: number, whole: number) => (whole > 0 ? Math.min((part / whole) * 100, 100) : 0);
 const percent = (part: number, whole: number) => `${share(part, whole)}%`;
 
+const resourceCards: { id: string; icon: LucideIcon; title: MessageKey }[] = [
+  { id: "cpu", icon: Cpu, title: "system.resources.cpu" },
+  { id: "memory", icon: MemoryStick, title: "system.resources.memory" },
+];
+
 function Resources({ live }: { live?: Schemas["LiveView"] }) {
+  const { t } = useTranslation();
   const r = live?.resources;
   if (!r) {
     const reason = live?.resources_unavailable;
     return (
       <>
-        {([
-          [Cpu, "CPU"],
-          [MemoryStick, "Memory"],
-        ] as const).map(([icon, title]) => (
-          <Card key={title} icon={icon}>
-            <div className="font-medium">{title}</div>
-            <p className="text-muted-foreground mt-0.5">{live ? `Unavailable${reason ? `: ${reason}` : ""}` : "–"}</p>
+        {resourceCards.map((card) => (
+          <Card key={card.id} icon={card.icon}>
+            <div className="font-medium">{t(card.title)}</div>
+            <p className="text-muted-foreground mt-0.5">
+              {!live ? (
+                "–"
+              ) : reason ? (
+                <Trans i18nKey="system.resources.unavailable_reason" values={{ reason }} components={{ reason: <span lang="en" /> }} />
+              ) : (
+                t("system.resources.unavailable")
+              )}
+            </p>
           </Card>
         ))}
       </>
     );
   }
-  const of = `of ${bytes(r.memory_limit_bytes)} ${r.memory_limited ? "limit" : "host"}`;
+  const used = bytes(r.memory_process_bytes);
+  const limit = bytes(r.memory_limit_bytes);
   const app = r.memory_process_bytes - r.memory_segment_cache_bytes;
   const budget = r.memory_segment_cache_limit_bytes;
+  const segments = bytes(r.memory_segment_cache_bytes);
   const memory = [
     {
-      label: "App",
+      id: "app",
       tone: "bg-primary",
       size: app,
-      hint: "Connections, read buffers and everything else infinidysk holds.",
+      text: t("system.resources.app", { size: bytes(app) }),
+      about: t("system.resources.app_about"),
+      hint: t("system.resources.app_hint"),
     },
     {
-      label: "Segment cache",
+      id: "segments",
       tone: "bg-primary/45",
       size: r.memory_segment_cache_bytes,
-      limit: budget,
-      hint: "Decoded segments kept in memory so repeat reads skip the provider. The tick marks where it ends when full.",
+      text: budget
+        ? t("system.resources.segments_of", { size: segments, limit: bytes(budget) })
+        : t("system.resources.segments_off", { size: segments }),
+      about: t("system.resources.segments_about"),
+      hint: t("system.resources.segments_hint"),
     },
     {
-      label: "Kernel cache",
+      id: "kernel",
       tone: "bg-primary/20",
       size: r.memory_kernel_cache_bytes,
-      hint: "File contents and file metadata the kernel keeps cached. It may free this under memory pressure, but it still counts toward a container memory limit.",
+      text: t("system.resources.kernel", { size: bytes(r.memory_kernel_cache_bytes) }),
+      about: t("system.resources.kernel_about"),
+      hint: t("system.resources.kernel_hint"),
     },
   ];
   return (
     <>
       <Card icon={Cpu}>
         <div className="flex items-baseline justify-between gap-3">
-          <span className="font-medium">CPU</span>
+          <span className="font-medium">{t("system.resources.cpu")}</span>
           <span className="text-muted-foreground tabular-nums">
-            {r.cpu_cores == null ? "–" : fixed(r.cpu_cores, r.cpu_cores < 1 ? 2 : 1)} of {cores(r.cpu_limit_cores)} cores
+            {t("system.resources.cores", {
+              used: r.cpu_cores == null ? "–" : fixed(r.cpu_cores, r.cpu_cores < 1 ? 2 : 1),
+              limit: cores(r.cpu_limit_cores),
+            })}
           </span>
         </div>
         <div
           className="bg-muted mt-2 h-1.5 overflow-hidden rounded-full"
           role="progressbar"
-          aria-label="CPU use"
+          aria-label={t("system.resources.cpu_use")}
           aria-valuemin={0}
           aria-valuemax={100}
           aria-valuenow={Math.round(share(r.cpu_cores ?? 0, r.cpu_limit_cores))}
@@ -467,16 +512,18 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
       </Card>
       <Card icon={MemoryStick}>
         <div className="flex items-baseline justify-between gap-3">
-          <span className="font-medium">Memory</span>
+          <span className="font-medium">{t("system.resources.memory")}</span>
           <span className="text-muted-foreground tabular-nums">
-            {bytes(r.memory_process_bytes)} {of}
+            {r.memory_limited
+              ? t("system.resources.memory_of_limit", { used, limit })
+              : t("system.resources.memory_of_host", { used, limit })}
           </span>
         </div>
         <div className="relative mt-2">
           <div
             className="bg-muted flex h-1.5 overflow-hidden rounded-full"
             role="progressbar"
-            aria-label="Memory use"
+            aria-label={t("system.resources.memory_use")}
             aria-valuemin={0}
             aria-valuemax={100}
             aria-valuenow={Math.round(
@@ -484,7 +531,7 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
             )}
           >
             {memory.map((m) => (
-              <div key={m.label} className={cn(m.tone, "h-full")} style={{ width: percent(m.size, r.memory_limit_bytes) }} />
+              <div key={m.id} className={cn(m.tone, "h-full")} style={{ width: percent(m.size, r.memory_limit_bytes) }} />
             ))}
           </div>
           {budget > 0 && (
@@ -497,11 +544,10 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
         </div>
         <div className="text-muted-foreground mt-1.5 flex flex-wrap gap-x-4 gap-y-1 text-xs tabular-nums">
           {memory.map((m) => (
-            <span key={m.label} className="flex items-center gap-1.5">
+            <span key={m.id} className="flex items-center gap-1.5">
               <span className={cn(m.tone, "size-2 rounded-full")} aria-hidden />
-              {m.label} {bytes(m.size)}
-              {m.limit ? ` of ${bytes(m.limit)}` : m.limit === 0 ? " (off)" : ""}
-              <InfoTip label={`About ${m.label.toLowerCase()}`}>{m.hint}</InfoTip>
+              {m.text}
+              <InfoTip label={m.about}>{m.hint}</InfoTip>
             </span>
           ))}
         </div>
@@ -511,6 +557,7 @@ function Resources({ live }: { live?: Schemas["LiveView"] }) {
 }
 
 function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
+  const { t } = useTranslation();
   const dir = (
     <span className="text-muted-foreground truncate font-mono text-xs" title={c.dir}>
       {c.dir}
@@ -521,37 +568,45 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
       <Card icon={Database}>
         <div className="flex flex-wrap items-center gap-x-3">
           <Status tone="warning">
-            <span className="font-medium">Disk cache not running</span>
+            <span className="font-medium">{t("system.disk.not_running")}</span>
           </Status>
           {dir}
         </div>
         <p className="text-muted-foreground mt-0.5">
-          The directory is not writable: {c.reason}. Fix its permissions or pick another in{" "}
-          <Link to="/settings/performance" className="text-primary relative underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0 hover:underline">
-            Performance settings
-          </Link>
-          .
+          <Trans
+            i18nKey="system.disk.not_writable"
+            values={{ reason: c.reason }}
+            components={{
+              reason: <span lang="en" />,
+              settings: (
+                <Link
+                  to="/settings/performance"
+                  className="text-primary relative underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0 hover:underline"
+                />
+              ),
+            }}
+          />
         </p>
       </Card>
     );
   }
   const h = c.max_age_hours;
-  const age = h % 24 ? count(h, "hour") : count(h / 24, "day");
+  const evictions = h % 24 ? t("system.disk.evictions_hint_hours", { count: h }) : t("system.disk.evictions_hint_days", { count: h / 24 });
   return (
     <Card icon={Database}>
       <div className="flex items-baseline justify-between gap-3">
         <span className="flex min-w-0 items-baseline gap-3">
-          <span className="shrink-0 font-medium">Disk cache</span>
+          <span className="shrink-0 font-medium">{t("system.disk.title")}</span>
           {dir}
         </span>
         <span className="text-muted-foreground shrink-0 tabular-nums">
-          {bytes(c.used_bytes)} of {bytes(c.capacity_bytes)}
+          {t("system.disk.used", { used: bytes(c.used_bytes), capacity: bytes(c.capacity_bytes) })}
         </span>
       </div>
       <div
         className="bg-muted mt-2 h-1.5 overflow-hidden rounded-full"
         role="progressbar"
-        aria-label="Disk cache use"
+        aria-label={t("system.disk.use")}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={Math.round(share(c.used_bytes, c.capacity_bytes))}
@@ -560,35 +615,32 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
       </div>
       <div className="text-muted-foreground mt-1.5 space-y-1 text-xs tabular-nums">
         <p>
-          {count(c.segments, "segment")}
-          {c.free_bytes != null && ` · ${bytes(c.free_bytes)} free on the volume`}
+          {c.free_bytes != null
+            ? t("system.disk.segments_free", { count: c.segments, free: bytes(c.free_bytes) })
+            : t("system.disk.segments", { count: c.segments })}
         </p>
         <p className="flex items-center gap-1.5">
-          Since start: {count(c.hits, "hit")} · {bytes(c.written_bytes)} written · {bytes(c.evicted_bytes)} evicted
-          <InfoTip label="About evictions">
-            When the cache is full the least recently read segments go first, and segments not read for {age} are deleted.
-          </InfoTip>
+          {t("system.disk.since_start", { count: c.hits, written: bytes(c.written_bytes), evicted: bytes(c.evicted_bytes) })}
+          <InfoTip label={t("system.disk.evictions_about")}>{evictions}</InfoTip>
         </p>
         {c.indexing && (
           <p className="flex items-center gap-1.5">
             <Loader2 className="text-primary size-3.5 animate-spin" />
-            Indexing segments from the last run…
+            {t("system.disk.indexing")}
           </p>
         )}
         {c.capacity_bytes < c.limit_bytes && (
-          <p className="text-warning-text">Lowered from {bytes(c.limit_bytes)} to keep 1 GB free on the volume.</p>
+          <p className="text-warning-text">{t("system.disk.lowered", { size: bytes(c.limit_bytes) })}</p>
         )}
         {c.skipped_writes > 0 && (
           <p className="flex items-center gap-1.5">
-            {count(c.skipped_writes, "segment")} not cached while the disk was busy
-            <InfoTip label="About skipped segments">
-              The disk wrote slower than segments arrived, so these were served without being kept; a faster disk keeps more.
-            </InfoTip>
+            {t("system.disk.skipped", { count: c.skipped_writes })}
+            <InfoTip label={t("system.disk.skipped_about")}>{t("system.disk.skipped_hint")}</InfoTip>
           </p>
         )}
         {c.failed_writes > 0 && (
           <p className="text-warning-text">
-            {count(c.failed_writes, "write")} failed. Check the directory’s free space and permissions.
+            {t("system.disk.failed", { count: c.failed_writes })}
           </p>
         )}
       </div>
@@ -597,6 +649,7 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
 }
 
 function Logs() {
+  const { t } = useTranslation();
   const [level, setLevel] = useState<Level>("info");
   const [filter, setFilter] = useState("");
   const [limit, setLimit] = useState(LOG_ROWS);
@@ -616,7 +669,7 @@ function Logs() {
   return (
     <section>
       <div className="mb-3 flex flex-wrap items-center gap-2">
-        <h2 className="mr-auto font-medium">Logs</h2>
+        <h2 className="mr-auto font-medium">{t("system.logs.title")}</h2>
         <Select
           value={task ?? "all"}
           onValueChange={(v) =>
@@ -630,14 +683,14 @@ function Logs() {
             )
           }
         >
-          <SelectTrigger aria-label="Task" className="w-full sm:w-52">
+          <SelectTrigger aria-label={t("system.logs.task")} className="w-full sm:w-52">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
-            <SelectItem value="all">All events</SelectItem>
-            {Object.entries(jobCopy).map(([job, copy]) => (
+            <SelectItem value="all">{t("system.logs.all")}</SelectItem>
+            {Object.entries(jobTitles).map(([job, title]) => (
               <SelectItem key={job} value={job}>
-                {copy.title}
+                {t(title)}
               </SelectItem>
             ))}
           </SelectContent>
@@ -647,8 +700,8 @@ function Logs() {
           <Input
             type="search"
             className="pl-8"
-            placeholder="Filter"
-            aria-label="Filter logs"
+            placeholder={t("system.logs.filter")}
+            aria-label={t("system.logs.filter_label")}
             value={filter}
             onChange={(e) => setFilter(e.target.value)}
           />
@@ -656,13 +709,13 @@ function Logs() {
         <ToggleGroup
           type="single"
           variant="outline"
-          aria-label="Level"
+          aria-label={t("system.logs.level_label")}
           value={level}
           onValueChange={(value) => value && setLevel(value as Level)}
         >
           {levels.map((l) => (
             <ToggleGroupItem key={l.level} value={l.level} className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-              {l.label}
+              {t(l.label)}
             </ToggleGroupItem>
           ))}
         </ToggleGroup>
@@ -672,7 +725,7 @@ function Logs() {
       ) : logs.isError ? (
         <Failure error={logs.error} />
       ) : shown.length === 0 ? (
-        <Empty title="Nothing logged">{search ? "No entries match the filter." : "Entries at this level show up here as they happen."}</Empty>
+        <Empty title={t("system.logs.empty_title")}>{search ? t("system.logs.no_match") : t("system.logs.empty")}</Empty>
       ) : (
         <>
         <ul className="bg-card divide-y rounded-lg border font-mono text-xs">
@@ -685,20 +738,25 @@ function Logs() {
                 </time>
                 <span className={cn("w-10 shrink-0 uppercase", tone[e.level])}>{e.level}</span>
                 <div className="min-w-0 flex-1 basis-full break-words sm:basis-auto">
-                  <span>{e.message}</span>
+                  <span lang="en">{e.message}</span>
                   {e.task && !task && (
                     <Badge variant="outline" className="ml-1.5 max-w-full align-middle font-sans">
-                      {jobCopy[e.task as keyof typeof jobCopy]?.title ?? e.task}
+                      {e.task in jobTitles ? t(jobTitles[e.task as keyof typeof jobTitles]) : e.task}
                     </Badge>
                   )}
-                  {e.fields && <span className="text-muted-foreground"> {e.fields}</span>}
+                  {e.fields && (
+                    <span lang="en" className="text-muted-foreground">
+                      {" "}
+                      {e.fields}
+                    </span>
+                  )}
                   <span className="text-muted-foreground"> · {e.target}</span>
                 </div>
               </li>
               {i + 1 < Math.min(limit, shown.length) && shown[i + 1]?.run !== e.run && (
                 <li className="bg-muted/40 text-muted-foreground flex items-center gap-2 px-3 py-1.5 font-sans">
                   <span className="bg-primary size-1.5 rounded-full" />
-                  <span className="text-foreground font-medium">Restarted</span>
+                  <span className="text-foreground font-medium">{t("system.logs.restarted")}</span>
                   {e.run && <time className="tabular-nums">{stamp(e.run)}</time>}
                 </li>
               )}
@@ -708,16 +766,16 @@ function Logs() {
         {shown.length > LOG_ROWS && (
           <div className="text-muted-foreground mt-3 flex items-center justify-end gap-2 text-xs">
             <span className="tabular-nums">
-              {num(Math.min(limit, shown.length))} of {num(shown.length)}
+              {t("system.logs.shown", { shown: Math.min(limit, shown.length), total: shown.length })}
             </span>
             {limit > LOG_ROWS && (
               <Button variant="ghost" size="sm" onClick={() => setLimit(LOG_ROWS)}>
-                Show fewer
+                {t("system.logs.fewer")}
               </Button>
             )}
             {limit < shown.length && (
               <Button variant="outline" size="sm" onClick={() => setLimit((n) => n + LOG_ROWS)}>
-                Show more
+                {t("system.logs.more")}
               </Button>
             )}
           </div>
