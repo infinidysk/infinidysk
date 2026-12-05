@@ -4,6 +4,7 @@
 use infinidysk_core::{ItemId, ItemKind, name::fold};
 use uuid::Uuid;
 
+use crate::files::latest_check;
 use crate::{
     Change, Db, Defect, Error, Item, ItemRow, ListingChange, Pool, health_result, item_columns,
     like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
@@ -12,6 +13,59 @@ use crate::{
 /// Files per health state; `items_health_summary` covers it.
 const HEALTH_SUMMARY: &str = "SELECT health_state, CAST(COUNT(*) AS BIGINT) FROM items \
                               WHERE kind <> $1 AND meta_blob IS NOT NULL GROUP BY health_state";
+
+/// `FROM … WHERE …` of the files in state `$1`, directories (`$2`) left out: the files
+/// [`HEALTH_SUMMARY`] counts in that state, so `items_health_summary` covers it too.
+macro_rules! files_in_state {
+    () => {
+        "FROM items WHERE health_state = $1 AND kind <> $2 AND meta_blob IS NOT NULL"
+    };
+}
+
+const STATE_COUNT: &str = concat!("SELECT CAST(COUNT(*) AS BIGINT) ", files_in_state!());
+
+/// The ids of every file in state `$1`, newest first, in the order of [`STATE_PAGE`].
+const STATE_IDS: &str = concat!(
+    "SELECT id ",
+    files_in_state!(),
+    " ORDER BY created_at DESC, id DESC"
+);
+
+/// One page of the files in state `$1` (`$3` rows from `$4`), newest first, each with its
+/// newest check and the message of its newest check whose repair step is `$5`.
+const STATE_PAGE: &str = concat!(
+    "SELECT i.*, h.created_at AS h_created_at, h.result AS h_result, h.repair AS h_repair, \
+     h.message AS h_message, (SELECT g.message FROM health_checks g \
+     WHERE g.item_id = i.id AND g.repair = $5 ORDER BY g.created_at DESC, g.id DESC LIMIT 1) \
+     AS reason FROM (SELECT ",
+    item_columns!(),
+    ", user_action, user_action_at ",
+    files_in_state!(),
+    " ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4) i LEFT JOIN health_checks h ON h.id = ",
+    latest_check!("i.id"),
+    " ORDER BY i.created_at DESC, i.id DESC"
+);
+
+/// The files whose user request (re-check or replacement) is still running: requested
+/// and in states `$1`–`$4` (unchecked, suspect, repairing, hidden).
+const AWAITING_USER_ACTION: &str = "SELECT CAST(COUNT(*) AS BIGINT) FROM items \
+                                    WHERE user_action IS NOT NULL \
+                                    AND health_state IN ($1, $2, $3, $4)";
+
+/// [`AWAITING_USER_ACTION`] with its states bound.
+fn bind_awaiting<'q, DB, O>(
+    query: sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>,
+) -> sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>
+where
+    DB: sqlx::Database,
+    i16: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    query
+        .bind(HealthState::Unchecked as i16)
+        .bind(HealthState::Suspect as i16)
+        .bind(HealthState::Repairing as i16)
+        .bind(HealthState::Hidden as i16)
+}
 
 /// Where an item is in the health state machine. Stored as `SMALLINT`; values must never
 /// change.
@@ -46,6 +100,14 @@ impl HealthState {
     ];
 }
 
+impl HealthState {
+    /// A file that reaches this state is done with the user's request: it works, or it is
+    /// not checked at all. A file that needs action again keeps the request on record.
+    const fn ends_user_action(self) -> bool {
+        matches!(self, Self::Healthy | Self::Degraded | Self::Ignored)
+    }
+}
+
 impl TryFrom<i16> for HealthState {
     type Error = Error;
 
@@ -55,6 +117,45 @@ impl TryFrom<i16> for HealthState {
             .find(|s| *s as i16 == v)
             .ok_or(Error::Corrupt("unknown health state"))
     }
+}
+
+/// What a write meant for files in one health state did to one file: the state is checked
+/// in the write's own transaction, so a file that left it is never touched.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Guarded {
+    Applied,
+    /// There is no such item.
+    NotFound,
+    /// The file is in another state now.
+    LeftState,
+}
+
+/// What the user last asked for a file that needed action. Stored as `SMALLINT`; values
+/// must never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i16)]
+pub enum UserAction {
+    Recheck = 1,
+    Replacement = 2,
+}
+
+impl TryFrom<i16> for UserAction {
+    type Error = Error;
+
+    fn try_from(v: i16) -> Result<Self, Error> {
+        match v {
+            1 => Ok(Self::Recheck),
+            2 => Ok(Self::Replacement),
+            _ => Err(Error::Corrupt("unknown user action")),
+        }
+    }
+}
+
+/// A user request and when it was made, Unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserRequest {
+    pub action: UserAction,
+    pub at: i64,
 }
 
 /// Why an item is due before its schedule. Stored as `SMALLINT`; ordered by urgency.
@@ -86,8 +187,8 @@ pub struct HealthStatus {
     /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
-    /// How many times the user asked to repair the file. Read only: [`Db::request_repair`]
-    /// raises it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
+    /// How many times the user asked to repair or re-check the file. Read only:
+    /// [`Db::request_repair`] and [`Db::restart_action_needed`] raise it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
     /// stores it only while this is unchanged.
     pub repair_request: i64,
 }
@@ -406,7 +507,10 @@ impl Db {
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
                    ELSE recheck_requested END, suspect_since = $8, \
                    blocklist_arr = CASE WHEN $10 THEN blocklist_arr END, \
-                   blocklist_since = CASE WHEN $10 THEN blocklist_since END WHERE id = $1";
+                   blocklist_since = CASE WHEN $10 THEN blocklist_since END, \
+                   user_action = CASE WHEN $11 THEN NULL ELSE user_action END, \
+                   user_action_at = CASE WHEN $11 THEN NULL ELSE user_action_at END \
+                   WHERE id = $1";
         let grants = "DELETE FROM replacement_attempts \
                       WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
         let attempts = "UPDATE replacement_attempts SET requested_at = $2 \
@@ -465,6 +569,7 @@ impl Db {
                 .bind(suspect_since)
                 .bind(pending as i16)
                 .bind(status.state == HealthState::Repairing)
+                .bind(status.state.ends_user_action())
                 .execute(&mut *tx)
                 .await?;
             if let Some((attempt, now)) = replaced {
@@ -563,6 +668,56 @@ impl Db {
         Ok(())
     }
 
+    /// Starts the health work of `id` over, as the user asked for a file that needs action:
+    /// unchecked, its repair budget reset and a check due soon, only while it still needs
+    /// action. The rest of its bookkeeping is kept, as [`Self::set_health`] keeps it.
+    ///
+    /// It raises [`HealthStatus::repair_request`], so a routine check of the file that is
+    /// already running cannot write its older state over the reset. The file's user action
+    /// becomes `request`; `None` clears an earlier one.
+    pub async fn restart_action_needed(
+        &self,
+        id: ItemId,
+        request: Option<UserAction>,
+    ) -> Result<Guarded, Error> {
+        // A `repairing` file is never written here, so the blocklist marker clears.
+        let sql = "UPDATE items SET health_state = $2, repair_attempts = 0, suspect_since = NULL, \
+                   blocklist_arr = NULL, blocklist_since = NULL, repair_request = repair_request + 1, \
+                   recheck_requested = CASE WHEN recheck_requested < $3 THEN $3 \
+                   ELSE recheck_requested END, user_action = $5, user_action_at = $6 \
+                   WHERE id = $1 AND health_state = $4";
+        let changed = on!(self, pool => sqlx::query(sql)
+            .bind(id.0)
+            .bind(HealthState::Unchecked as i16)
+            .bind(Recheck::User as i16)
+            .bind(HealthState::ActionNeeded as i16)
+            .bind(request.map(|r| r as i16))
+            .bind(request.map(|_| now_ms()))
+            .execute(pool)
+            .await?
+            .rows_affected());
+        if changed == 0 {
+            return self.why_unchanged(id).await;
+        }
+        self.notify(Change::Health);
+        Ok(Guarded::Applied)
+    }
+
+    /// Why a guarded write left `id` alone.
+    pub(crate) async fn why_unchanged(&self, id: ItemId) -> Result<Guarded, Error> {
+        let exists: Option<i32> = on!(self, pool => sqlx::query_scalar(
+            "SELECT 1 FROM items WHERE id = $1",
+        )
+        .bind(id.0)
+        .fetch_optional(pool)
+        .await?);
+        Ok(if exists.is_some() {
+            Guarded::LeftState
+        } else {
+            Guarded::NotFound
+        })
+    }
+
     /// Files per health state.
     pub async fn health_summary(&self) -> Result<Vec<(HealthState, u64)>, Error> {
         let rows: Vec<(i16, i64)> = on!(self, pool => sqlx::query_as(HEALTH_SUMMARY)
@@ -572,6 +727,65 @@ impl Db {
         rows.into_iter()
             .map(|(s, n)| Ok((HealthState::try_from(s)?, n.cast_unsigned())))
             .collect()
+    }
+
+    /// One page of the files that need action (`limit` rows from `offset`), newest first,
+    /// with how many there are and how many wait for what the user requested, all read
+    /// from one snapshot: a file is never both listed and waiting. The total is the one
+    /// [`Self::health_summary`] gives; the waiting count is [`Self::awaiting_user_action`].
+    pub async fn action_needed(&self, limit: i64, offset: i64) -> Result<ActionNeededList, Error> {
+        let state = HealthState::ActionNeeded as i16;
+        let directory = ItemKind::Directory as i16;
+        let (rows, total, in_progress): (Vec<ActionNeededRow>, i64, i64) = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_read()).await?;
+            let rows = sqlx::query_as(STATE_PAGE)
+                .bind(state)
+                .bind(directory)
+                .bind(limit)
+                .bind(offset)
+                .bind(Repair::ActionNeeded as i16)
+                .fetch_all(&mut *tx)
+                .await?;
+            let total = sqlx::query_scalar(STATE_COUNT)
+                .bind(state)
+                .bind(directory)
+                .fetch_one(&mut *tx)
+                .await?;
+            let in_progress = bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (rows, total, in_progress)
+        });
+        let files = rows
+            .into_iter()
+            .map(ActionNeeded::try_from)
+            .collect::<Result<_, _>>()?;
+        Ok(ActionNeededList {
+            files,
+            total: total.cast_unsigned(),
+            in_progress: in_progress.cast_unsigned(),
+        })
+    }
+
+    /// How many files still wait for a re-check or a replacement the user requested.
+    pub async fn awaiting_user_action(&self) -> Result<u64, Error> {
+        let count: i64 = on!(self, pool => bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
+            .fetch_one(pool)
+            .await?);
+        Ok(count.cast_unsigned())
+    }
+
+    /// The ids of every file that needs action, newest first. One query reads them all, so
+    /// a file that leaves the state while they are read cannot move another out of view,
+    /// as it can between pages.
+    pub async fn action_needed_ids(&self) -> Result<Vec<ItemId>, Error> {
+        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(STATE_IDS)
+            .bind(HealthState::ActionNeeded as i16)
+            .bind(ItemKind::Directory as i16)
+            .fetch_all(pool)
+            .await?);
+        Ok(ids.into_iter().map(ItemId).collect())
     }
 
     /// Remembers, at `now`, a release we asked an Arr to replace until `expires_at`, by
@@ -857,6 +1071,74 @@ pub struct FirstCheck {
     pub analyze: bool,
 }
 
+/// One page of [`Db::action_needed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionNeededList {
+    /// Newest first.
+    pub files: Vec<ActionNeeded>,
+    /// Files that need action, across all pages.
+    pub total: u64,
+    /// Files that wait for a re-check or a replacement the user requested.
+    pub in_progress: u64,
+}
+
+/// A file that needs action, as [`Db::action_needed`] lists it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionNeeded {
+    pub item: Item,
+    /// The message of the newest check that gave up on the file: why it needs action.
+    /// `None` once that check was pruned.
+    pub reason: Option<String>,
+    pub latest: Option<HealthCheck>,
+    /// What the user last requested for the file, when it came back after that request.
+    pub requested: Option<UserRequest>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ActionNeededRow {
+    #[sqlx(flatten)]
+    item: ItemRow,
+    user_action: Option<i16>,
+    user_action_at: Option<i64>,
+    h_created_at: Option<i64>,
+    h_result: Option<i16>,
+    h_repair: Option<i16>,
+    h_message: Option<String>,
+    reason: Option<String>,
+}
+
+impl TryFrom<ActionNeededRow> for ActionNeeded {
+    type Error = Error;
+
+    fn try_from(r: ActionNeededRow) -> Result<Self, Error> {
+        let item = Item::try_from(r.item)?;
+        let latest = match (r.h_created_at, r.h_result, r.h_repair) {
+            (Some(created_at), Some(result), Some(repair)) => Some(HealthCheck {
+                created_at,
+                item_id: item.id,
+                path: item.path.clone(),
+                result: health_result(result)?,
+                repair: repair_action(repair)?,
+                message: r.h_message,
+            }),
+            _ => None,
+        };
+        let requested = match (r.user_action, r.user_action_at) {
+            (Some(action), Some(at)) => Some(UserRequest {
+                action: UserAction::try_from(action)?,
+                at,
+            }),
+            _ => None,
+        };
+        Ok(Self {
+            item,
+            reason: r.reason,
+            latest,
+            requested,
+        })
+    }
+}
+
 /// A release we asked an Arr to replace; matching NZBs fail until `expires_at`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RejectedRelease {
@@ -871,8 +1153,8 @@ pub struct RejectedRelease {
 mod tests {
     use super::*;
 
-    #[tokio::test]
-    async fn the_health_summary_reads_its_index() {
+    /// The query plan of `sql` on a new SQLite database, one row per step.
+    async fn plan(sql: &str, binds: &[i64]) -> Vec<String> {
         let path = std::env::temp_dir().join(format!("infinidysk-db-{}.sqlite", ItemId::new()));
         let db = Db::connect(&format!("sqlite:{}", path.display()))
             .await
@@ -880,19 +1162,46 @@ mod tests {
         let Pool::Sqlite(pool) = &db.pool else {
             unreachable!("the test opens SQLite")
         };
-        let plan: Vec<(i64, i64, i64, String)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
-            "EXPLAIN QUERY PLAN {HEALTH_SUMMARY}"
-        )))
-        .bind(ItemKind::Directory as i16)
-        .fetch_all(pool)
-        .await
-        .expect("plan");
-        let plan: Vec<_> = plan.into_iter().map(|row| row.3).collect();
-        assert_eq!(plan, ["SCAN items USING INDEX items_health_summary"]);
-
+        let explain = format!("EXPLAIN QUERY PLAN {sql}");
+        let mut query = sqlx::query_as(sqlx::AssertSqlSafe(explain));
+        for bind in binds {
+            query = query.bind(*bind);
+        }
+        let plan: Vec<(i64, i64, i64, String)> = query.fetch_all(pool).await.expect("plan");
         db.close().await;
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+        plan.into_iter().map(|row| row.3).collect()
+    }
+
+    #[tokio::test]
+    async fn the_health_summary_reads_its_index() {
+        let plan = plan(HEALTH_SUMMARY, &[ItemKind::Directory as i64]).await;
+        assert_eq!(plan, ["SCAN items USING INDEX items_health_summary"]);
+    }
+
+    /// The Health page refreshes this list on every health event, so it must not scan the
+    /// library.
+    #[tokio::test]
+    async fn the_files_in_one_state_are_read_through_the_summary_index() {
+        let search = "SEARCH items USING INDEX items_health_summary (health_state=?)";
+        let state = HealthState::ActionNeeded as i64;
+        let directory = ItemKind::Directory as i64;
+        assert_eq!(plan(STATE_COUNT, &[state, directory]).await, [search]);
+        let ids = plan(STATE_IDS, &[state, directory]).await;
+        assert_eq!(ids[0], search, "{ids:?}");
+        let page = plan(STATE_PAGE, &[state, directory, 50, 0, 3]).await;
+        assert!(page.iter().any(|step| step == search), "{page:?}");
+        assert!(!page.iter().any(|step| step == "SCAN items"), "{page:?}");
+    }
+
+    #[tokio::test]
+    async fn the_files_awaiting_a_user_request_are_read_through_their_index() {
+        let plan = plan(AWAITING_USER_ACTION, &[0, 3, 4, 5]).await;
+        assert_eq!(
+            plan,
+            ["SEARCH items USING INDEX items_user_action (health_state=?)"]
+        );
     }
 }

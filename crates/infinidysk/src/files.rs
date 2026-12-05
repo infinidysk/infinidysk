@@ -561,7 +561,7 @@ fn segment_stats(meta: &FileMeta) -> SegmentStats {
     }
 }
 
-/// Queues a health check ahead of schedule; a file needing attention starts over as
+/// Queues a health check ahead of schedule; a file that needs action starts over as
 /// unchecked. The result lands in `checks`.
 #[utoipa::path(post, path = "/api/v1/files/{id}/check", tag = "files",
     params(("id" = Uuid, Path)),

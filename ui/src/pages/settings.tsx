@@ -1131,7 +1131,7 @@ export function Settings() {
                   <Toggle
                     id="health-repair"
                     label={label("Replace broken files automatically", "health.auto_repair")}
-                    hint="Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs attention."
+                    hint="Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs action."
                     disabled={locked("health.auto_repair")}
                     checked={draft.health.auto_repair}
                     onChange={(auto_repair) => patch("health", { auto_repair })}
@@ -1153,7 +1153,7 @@ export function Settings() {
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="delete">Delete them</SelectItem>
-                          <SelectItem value="action_needed">Keep them in Needs attention</SelectItem>
+                          <SelectItem value="action_needed">Keep them in Needs action</SelectItem>
                         </SelectContent>
                       </Select>
                     </Field>

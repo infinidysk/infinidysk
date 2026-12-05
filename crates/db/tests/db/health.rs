@@ -3,7 +3,7 @@ use crate::{remove_set, temp_sqlite};
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     Db, Defect, Finish, FirstCheck, HealthCheck, HealthResult, HealthState, HealthStatus,
-    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair,
+    HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction,
 };
 
 pub(super) async fn first_checks(db: &Db) {
@@ -248,4 +248,341 @@ async fn a_failed_repair_end_leaves_the_repair_as_it_was() {
     );
     db.close().await;
     remove_set(&path);
+}
+
+/// The Health page's list of files that need action: newest first, paged, with why repair
+/// gave up and the newest check, and counted as the summary counts them.
+pub(super) async fn files_that_need_action(db: &Db) {
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let dir = Item::child(&content, "needs-action", ItemKind::Directory).expect("valid");
+    let mut items = vec![dir.clone()];
+    let mut blobs = Vec::new();
+    for (n, name) in ["old.mkv", "mid.mkv", "new.mkv", "healthy.mkv"]
+        .into_iter()
+        .enumerate()
+    {
+        let mut file = Item::child(&dir, name, ItemKind::NzbFile).expect("valid");
+        file.created_at = 1_000 + i64::try_from(n).expect("small");
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        items.push(file);
+        blobs.push((blob, b"meta".as_slice()));
+    }
+    // Without metadata a file is never checked, so it is not counted either.
+    let bare = Item::child(&dir, "bare.mkv", ItemKind::NzbFile).expect("valid");
+    items.push(bare.clone());
+    db.insert(&items, &blobs).await.expect("insert");
+    let [old, mid, new, healthy] = [&items[1], &items[2], &items[3], &items[4]];
+    let needs_action = HealthStatus {
+        state: HealthState::ActionNeeded,
+        ..HealthStatus::default()
+    };
+    for item in [old, mid, new, &bare, &dir] {
+        db.set_health(item.id, &needs_action, Recheck::None)
+            .await
+            .expect("state");
+    }
+    let check = |item: &Item, at, repair, message: &str| HealthCheck {
+        created_at: at,
+        item_id: item.id,
+        path: item.path.clone(),
+        result: HealthResult::Missing,
+        repair,
+        message: Some(message.to_owned()),
+    };
+    for row in [
+        check(old, 10, Repair::ActionNeeded, "first give-up"),
+        check(old, 20, Repair::ActionNeeded, "automatic repair is off"),
+        check(old, 30, Repair::None, "12 of 40 articles are missing"),
+        check(mid, 10, Repair::None, "3 of 40 articles are missing"),
+        check(healthy, 10, Repair::ActionNeeded, "not listed"),
+    ] {
+        db.record_health_check(&row).await.expect("check");
+    }
+
+    let list = db.action_needed(2, 0).await.expect("list");
+    let (page, total) = (list.files, list.total);
+    assert_eq!(total, 3);
+    let ids: Vec<_> = page.iter().map(|f| f.item.id).collect();
+    assert_eq!(ids, [new.id, mid.id], "newest first");
+    assert_eq!((page[0].reason.as_deref(), &page[0].latest), (None, &None));
+    assert_eq!(page[1].reason, None, "a routine check is not a reason");
+    let list = db.action_needed(2, 2).await.expect("list");
+    let (page, total) = (list.files, list.total);
+    assert_eq!(total, 3);
+    assert_eq!(page.len(), 1);
+    assert_eq!(page[0].item.id, old.id);
+    assert_eq!(
+        page[0].reason.as_deref(),
+        Some("automatic repair is off"),
+        "the newest give-up is the reason"
+    );
+    let latest = page[0].latest.as_ref().expect("checked");
+    assert_eq!(
+        (latest.created_at, latest.repair, latest.message.as_deref()),
+        (30, Repair::None, Some("12 of 40 articles are missing"))
+    );
+    let summary = db.health_summary().await.expect("summary");
+    assert!(summary.contains(&(HealthState::ActionNeeded, total)));
+    let all = db.action_needed_ids().await.expect("ids");
+    assert_eq!(all, [new.id, mid.id, old.id], "every file, in page order");
+}
+
+/// Writes for files that need action check the state in their own transaction: a file
+/// that left the state, or is gone, is left alone and says why.
+pub(super) async fn guarded_writes_for_files_that_need_action(db: &Db) {
+    use infinidysk_db::Guarded;
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let mut files = Vec::new();
+    let mut blobs = Vec::new();
+    let mut items = Vec::new();
+    let mut folders = Vec::new();
+    for name in ["check", "repair", "remove", "healthy"] {
+        // A job folder, so a removal takes the folder it leaves empty with it.
+        let mut dir =
+            Item::child(&content, &format!("guarded-{name}"), ItemKind::Directory).expect("valid");
+        dir.nzb_blob = Some(BlobId::new());
+        let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        blobs.push((blob, b"meta".as_slice()));
+        folders.push(dir.clone());
+        items.push(dir);
+        items.push(file.clone());
+        files.push(file);
+    }
+    let nzbs: Vec<_> = folders
+        .iter()
+        .filter_map(|dir| dir.nzb_blob)
+        .map(|blob| (blob, b"nzb".as_slice()))
+        .collect();
+    db.insert(&items, &[blobs.as_slice(), nzbs.as_slice()].concat())
+        .await
+        .expect("insert");
+    let [check, repair, remove, healthy] = [&files[0], &files[1], &files[2], &files[3]];
+    for (file, state) in [
+        (check, HealthState::ActionNeeded),
+        (repair, HealthState::ActionNeeded),
+        (remove, HealthState::ActionNeeded),
+        (healthy, HealthState::Healthy),
+    ] {
+        let status = HealthStatus {
+            state,
+            repair_attempts: 3,
+            last_check: Some(5),
+            next_check: Some(9_999),
+            ..HealthStatus::default()
+        };
+        db.set_health(file.id, &status, Recheck::None)
+            .await
+            .expect("state");
+    }
+    let gone = ItemId::new();
+    let unchanged = |status: HealthStatus| (status.state, status.repair_attempts);
+
+    // Re-check: starts over with the budget reset and a check due.
+    let (_, running) = db.health(check.id).await.expect("query").expect("file");
+    assert_eq!(
+        db.restart_action_needed(check.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
+        Guarded::Applied
+    );
+    let (_, status) = db.health(check.id).await.expect("query").expect("file");
+    assert_eq!(
+        (status.state, status.repair_attempts, status.recheck),
+        (HealthState::Unchecked, 0, Recheck::User)
+    );
+    assert_eq!(status.last_check, Some(5), "its history is kept");
+    assert!(
+        !db.set_health(check.id, &running, Recheck::None)
+            .await
+            .expect("write"),
+        "a check that read the file before the request does not undo it"
+    );
+    let (_, status) = db.health(check.id).await.expect("query").expect("file");
+    assert_eq!(unchanged(status), (HealthState::Unchecked, 0));
+    assert_eq!(
+        db.restart_action_needed(check.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
+        Guarded::LeftState,
+        "a second request finds it unchecked"
+    );
+
+    // Repair: moves to repairing.
+    assert_eq!(
+        db.request_repair_in_state(repair.id, 10, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::Applied
+    );
+    let (_, status) = db.health(repair.id).await.expect("query").expect("file");
+    assert_eq!(status.state, HealthState::Repairing);
+
+    // Remove: the file goes, and its download folder with it.
+    assert_eq!(
+        db.delete_item_in_state(remove.id, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::Applied
+    );
+    assert_eq!(db.item(remove.id).await.expect("query"), None);
+    assert_eq!(db.item(folders[2].id).await.expect("query"), None);
+    assert_eq!(db.blob(blobs[2].0).await.expect("query"), None);
+
+    // A folder is never removed here, whatever its state.
+    assert_eq!(
+        db.delete_item_in_state(folders[3].id, HealthState::Unchecked)
+            .await
+            .expect("write"),
+        Guarded::NotFound
+    );
+    assert!(db.item(folders[3].id).await.expect("query").is_some());
+
+    // A file that recovered is left alone by every write.
+    assert_eq!(
+        db.restart_action_needed(healthy.id, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
+        Guarded::LeftState
+    );
+    assert_eq!(
+        db.request_repair_in_state(healthy.id, 10, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::LeftState
+    );
+    assert_eq!(
+        db.delete_item_in_state(healthy.id, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::LeftState
+    );
+    let (_, status) = db.health(healthy.id).await.expect("query").expect("file");
+    assert_eq!(unchanged(status), (HealthState::Healthy, 3));
+
+    // So is an id with no file.
+    assert_eq!(
+        db.restart_action_needed(gone, Some(UserAction::Recheck))
+            .await
+            .expect("write"),
+        Guarded::NotFound
+    );
+    assert_eq!(
+        db.request_repair_in_state(gone, 10, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::NotFound
+    );
+    assert_eq!(
+        db.delete_item_in_state(gone, HealthState::ActionNeeded)
+            .await
+            .expect("write"),
+        Guarded::NotFound
+    );
+    // The unguarded request keeps its answer.
+    assert!(!db.request_repair(gone, 10).await.expect("write"));
+}
+
+/// The Health page actions record what the user asked for; a file that needs action again
+/// shows it, and a file that works again forgets it.
+pub(super) async fn user_requests_for_files_that_need_action(db: &Db) {
+    use infinidysk_db::UserRequest;
+    let content = db
+        .item(ItemId::CONTENT)
+        .await
+        .expect("query")
+        .expect("seeded");
+    let mut items = Vec::new();
+    let mut blobs = Vec::new();
+    let mut files = Vec::new();
+    for name in ["recheck", "replace"] {
+        let dir = Item::child(&content, &format!("requested-{name}"), ItemKind::Directory)
+            .expect("valid");
+        let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).expect("valid");
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        blobs.push((blob, b"meta".as_slice()));
+        items.push(dir);
+        items.push(file.clone());
+        files.push(file);
+    }
+    db.insert(&items, &blobs).await.expect("insert");
+    let [recheck, replace] = [&files[0], &files[1]];
+    // A health step writes with the request counter it read.
+    let set = |id: ItemId, state: HealthState| async move {
+        let (_, current) = db.health(id).await.expect("query").expect("file");
+        let status = HealthStatus { state, ..current };
+        assert!(
+            db.set_health(id, &status, Recheck::None)
+                .await
+                .expect("state")
+        );
+    };
+    let requested = |id: ItemId| async move {
+        db.action_needed(1_000, 0)
+            .await
+            .expect("list")
+            .files
+            .into_iter()
+            .find(|file| file.item.id == id)
+            .expect("listed")
+            .requested
+    };
+    set(recheck.id, HealthState::ActionNeeded).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    let before = db.awaiting_user_action().await.expect("count");
+    assert_eq!(requested(recheck.id).await, None, "nothing was asked yet");
+
+    db.restart_action_needed(recheck.id, Some(UserAction::Recheck))
+        .await
+        .expect("write");
+    db.request_repair_in_state(replace.id, 10, HealthState::ActionNeeded)
+        .await
+        .expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before + 2);
+
+    // Repair gives up again: the request stays on record.
+    set(recheck.id, HealthState::ActionNeeded).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    let asked = requested(recheck.id).await.expect("kept");
+    assert_eq!(asked.action, UserAction::Recheck);
+    assert_eq!(
+        requested(replace.id).await,
+        Some(UserRequest {
+            action: UserAction::Replacement,
+            at: 10
+        })
+    );
+
+    // A file that works again forgets it.
+    set(replace.id, HealthState::Healthy).await;
+    set(replace.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(replace.id).await, None);
+
+    // Explorer's requests record nothing, and clear what the Health page asked before.
+    db.request_repair(recheck.id, 20).await.expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    set(recheck.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(recheck.id).await, None);
+    db.restart_action_needed(recheck.id, Some(UserAction::Recheck))
+        .await
+        .expect("write");
+    set(recheck.id, HealthState::ActionNeeded).await;
+    db.restart_action_needed(recheck.id, None)
+        .await
+        .expect("write");
+    assert_eq!(db.awaiting_user_action().await.expect("count"), before);
+    set(recheck.id, HealthState::ActionNeeded).await;
+    assert_eq!(requested(recheck.id).await, None);
 }

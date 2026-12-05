@@ -652,7 +652,7 @@ impl Health {
             .finish(item, &next, status.recheck, Recheck::None, finish)
             .await?
         {
-            tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "broken file needs attention");
+            tracing::warn!(target: TARGET, path = %item.path, reason = %reason, "broken file needs action");
         }
         Ok(())
     }
