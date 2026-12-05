@@ -321,10 +321,12 @@ function useNavCounts(): Record<string, NavCount[]> {
     const label = t("layout.count.arr_issues", { count: arrIssues, replace: { count: arrIssues.toLocaleString() } });
     queueCounts.push({ count: arrIssues, label, warning: true });
   }
-  return {
-    "/queue": queueCounts,
-    "/health": actionNeeded ? [{ count: actionNeeded, label: t("layout.count.action_needed", { count: actionNeeded }), warning: true }] : [],
-  };
+  const healthCounts: NavCount[] = [];
+  if (actionNeeded) {
+    const label = t("layout.count.action_needed", { count: actionNeeded, replace: { count: actionNeeded.toLocaleString() } });
+    healthCounts.push({ count: actionNeeded, label, warning: true });
+  }
+  return { "/queue": queueCounts, "/health": healthCounts };
 }
 
 export function Nav() {
