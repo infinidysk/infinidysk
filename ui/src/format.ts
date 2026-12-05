@@ -13,10 +13,14 @@ let relative: Intl.RelativeTimeFormat;
  * measured values their decimal separator. Call it before the app renders; the tags must be ones `Intl` accepts.
  */
 export function setLocale(forCounts: string | undefined, forMeasures: string) {
+  // Build everything first: a tag `Intl` rejects throws here and leaves the previous locale whole.
+  const nextGrouped = new Intl.NumberFormat(forCounts);
+  const nextRelative = new Intl.RelativeTimeFormat(forCounts, { numeric: "auto" });
+  const nextDecimal = new Intl.NumberFormat(forMeasures).formatToParts(1.5).find((part) => part.type === "decimal")?.value ?? ".";
   counts = forCounts;
-  grouped = new Intl.NumberFormat(forCounts);
-  relative = new Intl.RelativeTimeFormat(forCounts, { numeric: "auto" });
-  decimal = new Intl.NumberFormat(forMeasures).formatToParts(1.5).find((part) => part.type === "decimal")?.value ?? ".";
+  grouped = nextGrouped;
+  relative = nextRelative;
+  decimal = nextDecimal;
 }
 
 // Until the UI has a language setting: counts and dates in the browser's locale, sizes with a decimal point.
@@ -37,15 +41,21 @@ export function fixed(n: number, digits = 0, trim = false): string {
   return decimal === "." ? text : text.replace(".", decimal);
 }
 
-/** A number the user typed, read with the decimal separator `fixed()` and `bytes()` show. NaN when it is not one. */
+/**
+ * A number the user typed, read with the decimal separator `fixed()` and `bytes()` show. NaN when it is not one.
+ * Digit grouping is not read: `fixed()` never shows it, and in German "1.5" stays 1.5 instead of becoming 15.
+ */
 export function typedNumber(text: string): number {
   return Number.parseFloat(text.replace(decimal, "."));
 }
 
+// The no-break spaces some locales group digits with (fr: U+202F, ru and sv: U+00A0); a keyboard types U+0020.
+const spaces = /[\u00a0\u202f]/g;
+
 /** Whether `typed` is the count `n`: the plain digits of the prompt, or the count as `num()` shows it. */
 export function typedCount(typed: string, n: number): boolean {
-  const text = typed.trim();
-  return text === String(n) || text === num(n);
+  const text = typed.trim().replace(spaces, " ");
+  return text === String(n) || text === num(n).replace(spaces, " ");
 }
 
 /** "45%" for a value in percent. */
@@ -78,7 +88,7 @@ export function gigabytes(n: number): string {
 }
 
 /** A setting in MB or KB, moved up one unit from 1000 (1250 MB reads "1.25 GB"). Without a unit, the plain value. */
-export function setting(value: number, unit?: string): string {
+export function setting(value: number, unit?: "KB" | "MB"): string {
   if (!unit) return fixed(value, 3, true);
   return value >= 1000 ? `${fixed(value / 1000, 2, true)} ${unit === "MB" ? "GB" : "MB"}` : `${fixed(value, 3, true)} ${unit}`;
 }
@@ -114,7 +124,7 @@ export function seconds(ms: number, digits = 1): string {
 
 /** "12 ms" for whole milliseconds. Cached and local reads round down to 0 and read "<1 ms". */
 export function millis(ms: number): string {
-  return ms < 1 ? `<${fixed(1)} ms` : `${fixed(ms, 3, true)} ms`;
+  return ms < 1 ? "<1 ms" : `${fixed(ms, 3, true)} ms`;
 }
 
 /** "12.3 ms" or "4.1 s" for nanoseconds. */

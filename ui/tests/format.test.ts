@@ -138,6 +138,13 @@ test("typed numbers accept what the page shows", () => {
   f.setLocale("ar-EG", "en");
   assert.ok(f.typedCount(f.num(1234), 1234));
   assert.ok(f.typedCount("1234", 1234));
+  // Locales that group with a no-break space: the space bar types a plain space.
+  for (const locale of ["fr-FR", "ru-RU", "sv-SE"]) {
+    f.setLocale(locale, "en");
+    assert.ok(f.typedCount("1 234", 1234), locale);
+    assert.ok(f.typedCount(f.num(1234), 1234), locale);
+    assert.ok(!f.typedCount("12 34", 1234), locale);
+  }
 });
 
 test("the locale is one decision", () => {
@@ -154,4 +161,9 @@ test("the locale is one decision", () => {
   f.setLocale("de-DE", "en");
   assert.equal(f.num(1234567), "1.234.567");
   assert.equal(f.bytes(1.4e12), "1.4 TB");
+  // A tag `Intl` rejects changes nothing: the previous locale stays whole.
+  f.setLocale("en-US", "en");
+  assert.throws(() => f.setLocale("de-DE", "not a tag"), RangeError);
+  assert.equal(f.num(1234567), "1,234,567");
+  assert.equal(f.date(at), "Oct 23, 2026");
 });

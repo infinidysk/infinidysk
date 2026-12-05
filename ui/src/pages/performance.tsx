@@ -340,7 +340,7 @@ function PowerSlider({
   value: number;
   min: number;
   max: number;
-  unit?: string;
+  unit?: "KB" | "MB";
   hint: string;
   tip?: string;
   disabled: boolean;
