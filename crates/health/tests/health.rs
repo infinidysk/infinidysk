@@ -3977,6 +3977,35 @@ async fn a_recheck_of_a_broken_unowned_file_that_needs_action_can_delete_it() {
     assert_eq!(checks[0].repair, Repair::Deleted);
 }
 
+/// A check from Explorer starts a file that needs action over with one check, without
+/// recording a request; a file that is gone is reported as gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explorer_check_of_a_file_that_needs_action_runs_once() {
+    let (articles, len) = mkv("explorer");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+
+    assert!(health.request_check(item.id).await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.repair_attempts),
+        (HealthState::Unchecked, 0)
+    );
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+    assert!(!health.step().await.unwrap(), "nothing else is due");
+    assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
+
+    assert!(!health.request_check(ItemId::new()).await.unwrap());
+}
+
 /// With PAR2 on, a file whose repair budget is spent is repaired with PAR2, never judged
 /// unowned and deleted.
 #[tokio::test]

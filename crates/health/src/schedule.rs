@@ -180,8 +180,16 @@ impl Health {
             return Ok(false);
         };
         if status.state == HealthState::ActionNeeded {
-            // A file that left the state meanwhile still gets the check below.
-            self.db.restart_action_needed(id, None).await?;
+            // The restart queues the check itself; asking again could make the file due
+            // twice. A file that left the state meanwhile still gets the check below.
+            match self.db.restart_action_needed(id, None).await? {
+                Guarded::Applied => {
+                    self.wake.notify_one();
+                    return Ok(true);
+                }
+                Guarded::NotFound => return Ok(false),
+                Guarded::LeftState => {}
+            }
         }
         self.db.request_recheck(id, Recheck::User).await?;
         self.wake.notify_one();
