@@ -49,7 +49,11 @@ i18next.on("languageChanged", () => {
   document.documentElement.lang = i18next.resolvedLanguage ?? "en";
 });
 
-void i18next
+/**
+ * Settles once the catalog of the language in use is loaded, or failed to load and left English. Render after it:
+ * `useTranslation` suspends until then, and parts of the page sit outside a `Suspense` boundary.
+ */
+export const ready = i18next
   .use(backend)
   .use(initReactI18next)
   .init({
@@ -58,7 +62,7 @@ void i18next
     supportedLngs: languages,
     resources: { en: { translation: en } },
     partialBundledLanguages: true,
-    // English needs no loading, so its text is ready as soon as this module is.
+    // English needs no loading, so its text is ready as soon as this module is (the test pages rely on this).
     initAsync: false,
     // A translation nobody filled in yet shows the English text.
     returnEmptyString: false,
