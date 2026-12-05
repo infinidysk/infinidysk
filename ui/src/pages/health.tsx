@@ -321,7 +321,18 @@ function confirmation(
 }
 
 /** What the last action did; it stays until the next action, also when the list is empty. */
-function Outcome({ action, requested, result }: { action: Action; requested: number; result: ActionResult }) {
+/** `kept`: the files a failure left were selected again; not when the user changed the selection meanwhile. */
+function Outcome({
+  action,
+  requested,
+  result,
+  kept,
+}: {
+  action: Action;
+  requested: number;
+  result: ActionResult;
+  kept: boolean;
+}) {
   const skipped = result.skipped
     .filter((skip) => skip.files > 0)
     .map((skip) => `${skip.files.toLocaleString()} skipped: ${skipReason(skip.reason, skip.files)}.`);
@@ -331,7 +342,8 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
         <CircleAlert />
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}, then a request failed: {result.error}.
-          Some of the {files(result.unfinished.length)} that are still selected may have been {mayBeDone[action]}.{" "}
+          Some of the {files(result.unfinished.length)} {kept ? "that are still selected" : "it did not finish"} may have
+          been {mayBeDone[action]}.{" "}
           {skipped.join(" ")}
         </AlertDescription>
       </Alert>
@@ -344,7 +356,8 @@ function Outcome({ action, requested, result }: { action: Action; requested: num
         <CircleAlert />
         <AlertDescription className="break-words">
           {verb[action]} {result.applied.toLocaleString()} of {files(requested)}. {result.unfinished.length.toLocaleString()}{" "}
-          {notDone[action][one ? 0 : 1]}: {result.error}. {one ? "It is" : "They are"} still selected.{" "}
+          {notDone[action][one ? 0 : 1]}: {result.error}.{" "}
+          {kept ? `${one ? "It is" : "They are"} still selected.` : "You changed the selection meanwhile, so it stays as you left it."}{" "}
           {skipped.join(" ")}
         </AlertDescription>
       </Alert>
@@ -374,7 +387,7 @@ function Attention() {
     setSelectedState(next);
   };
   const [asking, setAsking] = useState<{ action: Action; ids: string[] }>();
-  const [outcome, setOutcome] = useState<{ action: Action; requested: number; result: ActionResult }>();
+  const [outcome, setOutcome] = useState<{ action: Action; requested: number; result: ActionResult; kept: boolean }>();
   const query = { limit: PAGE, offset };
   const list = useQuery({
     queryKey: ["health", "action-needed", query],
@@ -396,15 +409,18 @@ function Attention() {
       // The action owns the selection now; a Select all still reading ids would bring handled files back.
       selection.current += 1;
       setOutcome(undefined);
+      return { started: selection.current };
     },
-    onSuccess: (result, { action, ids }) => {
-      setOutcome({ action, requested: ids.length, result });
-      // Handled and skipped files leave the selection; the ones a failure left stay selected for a retry.
+    onSuccess: (result, { action, ids }, context) => {
+      // Handled and skipped files leave the selection. The ones a failure left are selected again for a retry, unless
+      // the user changed the selection while the action ran: their edit wins, so a file they cleared stays cleared.
+      const kept = selection.current === context.started;
+      setOutcome({ action, requested: ids.length, result, kept });
       const left = new Set(result.unfinished);
       setSelected((current) => {
         const next = new Set(current);
         for (const id of ids) if (!left.has(id)) next.delete(id);
-        for (const id of left) next.add(id);
+        if (kept) for (const id of left) next.add(id);
         return next;
       });
       // A failure is reported by the alert, which also counts what was applied.
