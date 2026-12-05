@@ -2899,6 +2899,8 @@ async fn lists_the_files_that_need_action_a_page_at_a_time() {
     assert_eq!(file["size_bytes"], 2_000_000);
     assert_eq!(file["added"], 1_001);
     assert_eq!(file["reason"], Value::Null);
+    assert_eq!(file["requested"], Value::Null);
+    assert_eq!(page["in_progress"], 0);
 
     // Select all reads every id in one answer, in list order.
     let get = admin_request("GET", "/api/v1/health/action-needed/ids", "");
@@ -2915,11 +2917,10 @@ async fn lists_the_files_that_need_action_a_page_at_a_time() {
 
 async fn set_state(db: &infinidysk_db::Db, id: ItemId, state: infinidysk_db::HealthState) {
     use infinidysk_db::{HealthStatus, Recheck};
-    let status = HealthStatus {
-        state,
-        ..HealthStatus::default()
-    };
-    db.set_health(id, &status, Recheck::None).await.unwrap();
+    // Built on the file's status, so its `repair_request` guard matches.
+    let (_, current) = db.health(id).await.unwrap().unwrap();
+    let status = HealthStatus { state, ..current };
+    assert!(db.set_health(id, &status, Recheck::None).await.unwrap());
 }
 
 async fn act(addr: SocketAddr, action: &str, ids: &[ItemId]) -> (String, Value) {
@@ -2994,6 +2995,19 @@ async fn acts_only_on_confirmed_files_that_still_need_action() {
     );
     let (_, status) = db.health(later).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Unchecked);
+    let (_, body) = send(addr, &all).await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(
+        (page["total"].as_u64(), page["in_progress"].as_u64()),
+        (Some(0), Some(1))
+    );
+    // It needs action again: the list says what was asked, and nothing is in progress.
+    set_state(&db, later, HealthState::ActionNeeded).await;
+    let (_, body) = send(addr, &all).await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["in_progress"], 0);
+    assert_eq!(page["files"][0]["requested"]["action"], "check");
+    assert!(page["files"][0]["requested"]["at"].as_i64().unwrap() > 0);
 
     // 1 to 1000 ids.
     let (code, _) = act(addr, "remove", &[]).await;

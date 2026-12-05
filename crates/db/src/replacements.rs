@@ -15,7 +15,9 @@ use std::collections::BTreeSet;
 use infinidysk_core::ItemId;
 use uuid::Uuid;
 
-use crate::{Change, DAY_MS, Db, Error, Guarded, HealthResult, HealthState, Pool, Repair, on};
+use crate::{
+    Change, DAY_MS, Db, Error, Guarded, HealthResult, HealthState, Pool, Repair, UserAction, on,
+};
 
 /// Automatic replacements one piece of media may have per [`REPLACEMENT_WINDOW_MS`].
 pub const REPLACEMENT_LIMIT: usize = 3;
@@ -807,7 +809,10 @@ impl Db {
         let request = "UPDATE items SET health_state = $2, next_health_check = $3, \
                        suspect_since = NULL, repair_request = repair_request + 1, \
                        blocklist_arr = CASE WHEN health_state = $2 THEN blocklist_arr END, \
-                       blocklist_since = CASE WHEN health_state = $2 THEN blocklist_since END \
+                       blocklist_since = CASE WHEN health_state = $2 THEN blocklist_since END, \
+                       user_action = CASE WHEN health_state = $4 THEN $5 ELSE user_action END, \
+                       user_action_at = CASE WHEN health_state = $4 THEN $6 \
+                       ELSE user_action_at END \
                        WHERE id = $1";
         let _serial = self.replacements.lock().await;
         let found = on!(self, pool => {
@@ -844,6 +849,11 @@ impl Db {
                     .bind(item.0)
                     .bind(HealthState::Repairing as i16)
                     .bind(now)
+                    // Only the Health page asks with an expected state; it records the
+                    // request. Explorer clears an earlier one of a file that needs action.
+                    .bind(HealthState::ActionNeeded as i16)
+                    .bind(expected.map(|_| UserAction::Replacement as i16))
+                    .bind(expected.map(|_| now))
                     .execute(&mut *tx)
                     .await?;
             }

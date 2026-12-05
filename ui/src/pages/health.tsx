@@ -378,6 +378,7 @@ function Attention() {
   });
   const data = list.data;
   const total = data?.total ?? 0;
+  const inProgress = data?.in_progress ?? 0;
   // Handled files leave the list; once a page empties, show the one before it. Only a settled response
   // clamps: a cached or placeholder page can carry an older total than the list has now.
   const settled = !list.isFetching;
@@ -430,7 +431,7 @@ function Attention() {
     }
   };
   // The list has nothing to say until it has files, so it shows no loading state; a failure it does show.
-  if (!data || (total === 0 && !outcome)) {
+  if (!data || (total === 0 && inProgress === 0 && !outcome)) {
     return list.isError ? (
       <section className="mb-6">
         <h2 className="mb-3 font-medium">Needs action</h2>
@@ -466,6 +467,12 @@ function Attention() {
         Remove deletes the file.{deletesUnowned && " A file that no Arr imported is deleted when it is still broken."}
       </p>
       {list.isError && <Failure error={list.error} className="mb-3" />}
+      {inProgress > 0 && (
+        <p className="text-muted-foreground mb-3 tabular-nums">
+          {inProgress === 1 ? "1 file is" : `${inProgress.toLocaleString()} files are`} waiting for a re-check or a
+          replacement.
+        </p>
+      )}
       {outcome && <Outcome {...outcome} />}
       {page.length > 0 && (
         <>
@@ -550,6 +557,12 @@ function Attention() {
                         />
                       </TableCell>
                       <Item name={file.name} category={file.category} id={id}>
+                        {file.requested && (
+                          <div className="text-muted-foreground text-xs whitespace-normal" title={stamp(file.requested.at)}>
+                            {file.requested.action === "check" ? "Re-check requested" : "Replacement requested"}{" "}
+                            {ago(file.requested.at)}
+                          </div>
+                        )}
                         {why && <div className="text-muted-foreground text-xs whitespace-normal">{why}</div>}
                       </Item>
                       <TableCell className="text-muted-foreground hidden sm:table-cell" title={stamp(file.added)}>

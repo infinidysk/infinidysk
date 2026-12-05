@@ -39,12 +39,33 @@ const STATE_PAGE: &str = concat!(
      WHERE g.item_id = i.id AND g.repair = $5 ORDER BY g.created_at DESC, g.id DESC LIMIT 1) \
      AS reason FROM (SELECT ",
     item_columns!(),
-    " ",
+    ", user_action, user_action_at ",
     files_in_state!(),
     " ORDER BY created_at DESC, id DESC LIMIT $3 OFFSET $4) i LEFT JOIN health_checks h ON h.id = ",
     latest_check!("i.id"),
     " ORDER BY i.created_at DESC, i.id DESC"
 );
+
+/// The files whose user request (re-check or replacement) is still running: requested
+/// and in states `$1`–`$4` (unchecked, suspect, repairing, hidden).
+const AWAITING_USER_ACTION: &str = "SELECT CAST(COUNT(*) AS BIGINT) FROM items \
+                                    WHERE user_action IS NOT NULL \
+                                    AND health_state IN ($1, $2, $3, $4)";
+
+/// [`AWAITING_USER_ACTION`] with its states bound.
+fn bind_awaiting<'q, DB, O>(
+    query: sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>,
+) -> sqlx::query::QueryScalar<'q, DB, O, <DB as sqlx::Database>::Arguments>
+where
+    DB: sqlx::Database,
+    i16: sqlx::Encode<'q, DB> + sqlx::Type<DB>,
+{
+    query
+        .bind(HealthState::Unchecked as i16)
+        .bind(HealthState::Suspect as i16)
+        .bind(HealthState::Repairing as i16)
+        .bind(HealthState::Hidden as i16)
+}
 
 /// Where an item is in the health state machine. Stored as `SMALLINT`; values must never
 /// change.
@@ -79,6 +100,14 @@ impl HealthState {
     ];
 }
 
+impl HealthState {
+    /// A file that reaches this state is done with the user's request: it works, or it is
+    /// not checked at all. A file that needs action again keeps the request on record.
+    const fn ends_user_action(self) -> bool {
+        matches!(self, Self::Healthy | Self::Degraded | Self::Ignored)
+    }
+}
+
 impl TryFrom<i16> for HealthState {
     type Error = Error;
 
@@ -99,6 +128,34 @@ pub enum Guarded {
     NotFound,
     /// The file is in another state now.
     LeftState,
+}
+
+/// What the user last asked for a file that needed action. Stored as `SMALLINT`; values
+/// must never change.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(i16)]
+pub enum UserAction {
+    Recheck = 1,
+    Replacement = 2,
+}
+
+impl TryFrom<i16> for UserAction {
+    type Error = Error;
+
+    fn try_from(v: i16) -> Result<Self, Error> {
+        match v {
+            1 => Ok(Self::Recheck),
+            2 => Ok(Self::Replacement),
+            _ => Err(Error::Corrupt("unknown user action")),
+        }
+    }
+}
+
+/// A user request and when it was made, Unix milliseconds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct UserRequest {
+    pub action: UserAction,
+    pub at: i64,
 }
 
 /// Why an item is due before its schedule. Stored as `SMALLINT`; ordered by urgency.
@@ -450,7 +507,10 @@ impl Db {
                    recheck_requested = CASE WHEN recheck_requested = $7 THEN $9 \
                    ELSE recheck_requested END, suspect_since = $8, \
                    blocklist_arr = CASE WHEN $10 THEN blocklist_arr END, \
-                   blocklist_since = CASE WHEN $10 THEN blocklist_since END WHERE id = $1";
+                   blocklist_since = CASE WHEN $10 THEN blocklist_since END, \
+                   user_action = CASE WHEN $11 THEN NULL ELSE user_action END, \
+                   user_action_at = CASE WHEN $11 THEN NULL ELSE user_action_at END \
+                   WHERE id = $1";
         let grants = "DELETE FROM replacement_attempts \
                       WHERE item_id = $1 AND instance_id IS NULL AND requested_at IS NULL";
         let attempts = "UPDATE replacement_attempts SET requested_at = $2 \
@@ -509,6 +569,7 @@ impl Db {
                 .bind(suspect_since)
                 .bind(pending as i16)
                 .bind(status.state == HealthState::Repairing)
+                .bind(status.state.ends_user_action())
                 .execute(&mut *tx)
                 .await?;
             if let Some((attempt, now)) = replaced {
@@ -612,18 +673,26 @@ impl Db {
     /// action. The rest of its bookkeeping is kept, as [`Self::set_health`] keeps it.
     ///
     /// It raises [`HealthStatus::repair_request`], so a routine check of the file that is
-    /// already running cannot write its older state over the reset.
-    pub async fn restart_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
+    /// already running cannot write its older state over the reset. The file's user action
+    /// becomes `request`; `None` clears an earlier one.
+    pub async fn restart_action_needed(
+        &self,
+        id: ItemId,
+        request: Option<UserAction>,
+    ) -> Result<Guarded, Error> {
         // A `repairing` file is never written here, so the blocklist marker clears.
         let sql = "UPDATE items SET health_state = $2, repair_attempts = 0, suspect_since = NULL, \
                    blocklist_arr = NULL, blocklist_since = NULL, repair_request = repair_request + 1, \
                    recheck_requested = CASE WHEN recheck_requested < $3 THEN $3 \
-                   ELSE recheck_requested END WHERE id = $1 AND health_state = $4";
+                   ELSE recheck_requested END, user_action = $5, user_action_at = $6 \
+                   WHERE id = $1 AND health_state = $4";
         let changed = on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(HealthState::Unchecked as i16)
             .bind(Recheck::User as i16)
             .bind(HealthState::ActionNeeded as i16)
+            .bind(request.map(|r| r as i16))
+            .bind(request.map(|_| now_ms()))
             .execute(pool)
             .await?
             .rows_affected());
@@ -661,35 +730,50 @@ impl Db {
     }
 
     /// One page of the files that need action (`limit` rows from `offset`), newest first,
-    /// and how many there are. The count is the one [`Self::health_summary`] gives.
-    pub async fn action_needed(
-        &self,
-        limit: i64,
-        offset: i64,
-    ) -> Result<(Vec<ActionNeeded>, u64), Error> {
+    /// with how many there are and how many wait for what the user requested, all read
+    /// from one snapshot: a file is never both listed and waiting. The total is the one
+    /// [`Self::health_summary`] gives; the waiting count is [`Self::awaiting_user_action`].
+    pub async fn action_needed(&self, limit: i64, offset: i64) -> Result<ActionNeededList, Error> {
         let state = HealthState::ActionNeeded as i16;
         let directory = ItemKind::Directory as i16;
-        let (rows, total): (Vec<ActionNeededRow>, i64) = on!(self, pool => {
+        let (rows, total, in_progress): (Vec<ActionNeededRow>, i64, i64) = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_read()).await?;
             let rows = sqlx::query_as(STATE_PAGE)
                 .bind(state)
                 .bind(directory)
                 .bind(limit)
                 .bind(offset)
                 .bind(Repair::ActionNeeded as i16)
-                .fetch_all(pool)
+                .fetch_all(&mut *tx)
                 .await?;
             let total = sqlx::query_scalar(STATE_COUNT)
                 .bind(state)
                 .bind(directory)
-                .fetch_one(pool)
+                .fetch_one(&mut *tx)
                 .await?;
-            (rows, total)
+            let in_progress = bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
+                .fetch_one(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            (rows, total, in_progress)
         });
         let files = rows
             .into_iter()
             .map(ActionNeeded::try_from)
             .collect::<Result<_, _>>()?;
-        Ok((files, total.cast_unsigned()))
+        Ok(ActionNeededList {
+            files,
+            total: total.cast_unsigned(),
+            in_progress: in_progress.cast_unsigned(),
+        })
+    }
+
+    /// How many files still wait for a re-check or a replacement the user requested.
+    pub async fn awaiting_user_action(&self) -> Result<u64, Error> {
+        let count: i64 = on!(self, pool => bind_awaiting(sqlx::query_scalar(AWAITING_USER_ACTION))
+            .fetch_one(pool)
+            .await?);
+        Ok(count.cast_unsigned())
     }
 
     /// The ids of every file that needs action, newest first. One query reads them all, so
@@ -987,6 +1071,17 @@ pub struct FirstCheck {
     pub analyze: bool,
 }
 
+/// One page of [`Db::action_needed`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ActionNeededList {
+    /// Newest first.
+    pub files: Vec<ActionNeeded>,
+    /// Files that need action, across all pages.
+    pub total: u64,
+    /// Files that wait for a re-check or a replacement the user requested.
+    pub in_progress: u64,
+}
+
 /// A file that needs action, as [`Db::action_needed`] lists it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ActionNeeded {
@@ -995,12 +1090,16 @@ pub struct ActionNeeded {
     /// `None` once that check was pruned.
     pub reason: Option<String>,
     pub latest: Option<HealthCheck>,
+    /// What the user last requested for the file, when it came back after that request.
+    pub requested: Option<UserRequest>,
 }
 
 #[derive(sqlx::FromRow)]
 struct ActionNeededRow {
     #[sqlx(flatten)]
     item: ItemRow,
+    user_action: Option<i16>,
+    user_action_at: Option<i64>,
     h_created_at: Option<i64>,
     h_result: Option<i16>,
     h_repair: Option<i16>,
@@ -1024,10 +1123,18 @@ impl TryFrom<ActionNeededRow> for ActionNeeded {
             }),
             _ => None,
         };
+        let requested = match (r.user_action, r.user_action_at) {
+            (Some(action), Some(at)) => Some(UserRequest {
+                action: UserAction::try_from(action)?,
+                at,
+            }),
+            _ => None,
+        };
         Ok(Self {
             item,
             reason: r.reason,
             latest,
+            requested,
         })
     }
 }
@@ -1087,5 +1194,14 @@ mod tests {
         let page = plan(STATE_PAGE, &[state, directory, 50, 0, 3]).await;
         assert!(page.iter().any(|step| step == search), "{page:?}");
         assert!(!page.iter().any(|step| step == "SCAN items"), "{page:?}");
+    }
+
+    #[tokio::test]
+    async fn the_files_awaiting_a_user_request_are_read_through_their_index() {
+        let plan = plan(AWAITING_USER_ACTION, &[0, 3, 4, 5]).await;
+        assert_eq!(
+            plan,
+            ["SEARCH items USING INDEX items_user_action (health_state=?)"]
+        );
     }
 }

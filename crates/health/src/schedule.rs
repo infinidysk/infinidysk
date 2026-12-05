@@ -9,7 +9,7 @@ use futures_util::FutureExt as _;
 use infinidysk_core::{ItemId, media};
 use infinidysk_db::{
     Guarded, HealthState, HealthStatus, Item, MediaProbe, ProbeAttempt, ProbeOutcome, Recheck,
-    now_ms, replacements::REPLACEMENT_WINDOW_MS,
+    UserAction, now_ms, replacements::REPLACEMENT_WINDOW_MS,
 };
 
 use crate::{Analysis, Analyzer, DAY_MS, Error, HOUR_MS, Health, TARGET, Writing, check};
@@ -172,16 +172,24 @@ impl Health {
         self.db.health_schedule(now_ms(), routine, limit).await
     }
 
-    /// Asks for a check of `id` soon; an `action_needed` file starts over as unchecked.
-    /// `false` if there is no such file.
+    /// Asks for a check of `id` soon; an `action_needed` file starts over as unchecked, as
+    /// [`Self::recheck_action_needed`] starts it, without recording the request (an earlier
+    /// one from the Health page is cleared). `false` if there is no such file.
     pub async fn request_check(&self, id: ItemId) -> Result<bool, Error> {
-        let Some((_, mut status)) = self.db.health(id).await? else {
+        let Some((_, status)) = self.db.health(id).await? else {
             return Ok(false);
         };
         if status.state == HealthState::ActionNeeded {
-            status.state = HealthState::Unchecked;
-            status.repair_attempts = 0;
-            self.db.set_health(id, &status, Recheck::None).await?;
+            // The restart queues the check itself; asking again could make the file due
+            // twice. A file that left the state meanwhile still gets the check below.
+            match self.db.restart_action_needed(id, None).await? {
+                Guarded::Applied => {
+                    self.wake.notify_one();
+                    return Ok(true);
+                }
+                Guarded::NotFound => return Ok(false),
+                Guarded::LeftState => {}
+            }
         }
         self.db.request_recheck(id, Recheck::User).await?;
         self.wake.notify_one();
@@ -202,7 +210,10 @@ impl Health {
     /// Starts `id` over as unchecked, its repair budget reset and a check due soon, as
     /// [`Self::request_check`] does for a file that needs action, only while it still does.
     pub async fn recheck_action_needed(&self, id: ItemId) -> Result<Guarded, Error> {
-        let done = self.db.restart_action_needed(id).await?;
+        let done = self
+            .db
+            .restart_action_needed(id, Some(UserAction::Recheck))
+            .await?;
         if done == Guarded::Applied {
             self.wake.notify_one();
         }
