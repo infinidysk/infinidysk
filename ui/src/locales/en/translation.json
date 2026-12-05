@@ -101,7 +101,7 @@
     },
     "upload": {
       "button": "Upload backup",
-      "failed": "Uploading {{name}} failed: {{error}}",
+      "failed": "Uploading {{name}} failed: <error>{{error}}</error>",
       "file": "Backup file",
       "hint": "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.",
       "progress": "Uploading {{name}}",

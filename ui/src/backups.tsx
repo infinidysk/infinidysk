@@ -540,7 +540,8 @@ function useUpload(busy: boolean, onUploaded: () => void) {
   const input = useRef<HTMLInputElement>(null);
   const [file, setFile] = useState<File | null>(null);
   const [sent, setSent] = useState<number | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  /** Why the upload failed; `server` marks text the server wrote, which stays English. */
+  const [error, setError] = useState<{ text: string; server: boolean } | null>(null);
   const upload = (picked: File) => {
     setFile(picked);
     setError(null);
@@ -562,11 +563,11 @@ function useUpload(busy: boolean, onUploaded: () => void) {
       } catch {
         // A proxy's error page is not JSON; keep the status text.
       }
-      setError(message);
+      setError({ text: message, server: true });
     };
     xhr.onerror = () => {
       setSent(null);
-      setError(t("backups.upload.unreachable"));
+      setError({ text: t("backups.upload.unreachable"), server: false });
     };
     xhr.send(picked);
   };
@@ -616,7 +617,13 @@ function useUpload(busy: boolean, onUploaded: () => void) {
         <Alert variant="destructive">
           <CircleAlert />
           <AlertDescription>
-            <p className="wrap-anywhere">{t("backups.upload.failed", { name: file?.name ?? "", error })}</p>
+            <p className="wrap-anywhere">
+              <Trans
+                i18nKey="backups.upload.failed"
+                values={{ name: file?.name ?? "", error: error.text }}
+                components={{ error: error.server ? <span lang="en" /> : <span /> }}
+              />
+            </p>
             <p className="text-xs">{t("backups.upload.hint")}</p>
           </AlertDescription>
         </Alert>
