@@ -1,6 +1,7 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { type FormEvent, type ReactNode, useEffect, useRef, useState } from "react";
 import { CircleAlert, Loader2, RotateCcw } from "lucide-react";
+import { Trans, useTranslation } from "react-i18next";
 import { useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "./api/client";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -10,6 +11,8 @@ import { Label } from "@/components/ui/label";
 import { Failure, useTitle } from "./ui";
 import { duration, num, pct } from "./format";
 import { switching, useSwitching } from "./database";
+import type { MessageKey } from "./i18n";
+import type { TFunction } from "i18next";
 
 export const authKey = ["auth"];
 
@@ -20,6 +23,7 @@ export function useAuth() {
 export function Wordmark() {
   return (
     <span translate="no">
+      {/* The product name is the same in every language. i18next-instrument-ignore-next-line */}
       infini<span className="text-primary">dysk</span>
     </span>
   );
@@ -76,42 +80,59 @@ export function Gate({ children }: { children: ReactNode }) {
 }
 
 type CountedStage = Exclude<Schemas["UpgradeStage"], "finishing">;
-const upgradeStages: Record<CountedStage, { phase: string; done: string; total: string }> = {
-  copying: { phase: "Copying 1.x PostgreSQL data", done: "Rows copied", total: "Rows to copy" },
-  checking: { phase: "Checking 1.x files", done: "Files checked", total: "Files to check" },
-  directories: { phase: "Writing folders", done: "Folders written", total: "Total folders" },
-  nzbs: { phase: "Storing NZBs", done: "NZBs processed", total: "Total NZBs" },
-  files: { phase: "Importing files", done: "Files written", total: "Total files" },
+const upgradePhases: Record<CountedStage, MessageKey> = {
+  copying: "auth.upgrade.phase.copying",
+  checking: "auth.upgrade.phase.checking",
+  directories: "auth.upgrade.phase.directories",
+  nzbs: "auth.upgrade.phase.nzbs",
+  files: "auth.upgrade.phase.files",
+};
+const upgradeDone: Record<CountedStage, MessageKey> = {
+  copying: "auth.upgrade.done.copying",
+  checking: "auth.upgrade.done.checking",
+  directories: "auth.upgrade.done.directories",
+  nzbs: "auth.upgrade.done.nzbs",
+  files: "auth.upgrade.done.files",
+};
+const upgradeTotals: Record<CountedStage, MessageKey> = {
+  copying: "auth.upgrade.total.copying",
+  checking: "auth.upgrade.total.checking",
+  directories: "auth.upgrade.total.directories",
+  nzbs: "auth.upgrade.total.nzbs",
+  files: "auth.upgrade.total.files",
 };
 // SQLite installs skip the copy, so it is not a numbered step.
 const upgradeSteps: CountedStage[] = ["checking", "directories", "nzbs", "files"];
 
 function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeStatus"]; reconnecting: boolean }) {
-  useTitle("Upgrading");
+  const { t } = useTranslation();
+  useTitle(t("auth.upgrade.tab"));
   const progress = status.progress;
   const stage = progress?.stage;
   const finishing = stage === "finishing";
-  const labels = stage && stage !== "finishing" ? upgradeStages[stage] : undefined;
+  const counted = stage && stage !== "finishing" ? stage : undefined;
   const total = progress?.total;
   const completed = progress ? progress.done + progress.skipped : 0;
   const percent = finishing || total == null ? undefined : total > 0 ? Math.min(100, completed / total * 100) : 100;
   const step = stage && stage !== "finishing" ? upgradeSteps.indexOf(stage) + 1 : undefined;
-  const phase = finishing ? "Finalizing import" : labels?.phase ?? "Preparing import";
+  const phase = finishing ? t("auth.upgrade.finishing") : counted ? t(upgradePhases[counted]) : t("auth.upgrade.preparing");
   return (
     <main className="grid min-h-screen place-items-center p-4">
       <div className="w-full max-w-md space-y-6">
         <div className="flex flex-col items-center gap-3 text-center">
           <img src="/mark.svg" alt="" className="size-12" />
           <h1 className="text-xl font-medium">
-            Upgrading <Wordmark />
+            <Trans i18nKey="auth.upgrade.title" components={{ wordmark: <Wordmark /> }} />
           </h1>
         </div>
         <div className="space-y-5 border-y py-5">
           <div className="space-y-2">
             <div className="flex items-center justify-between gap-4 text-sm">
               <p role="status">
-                {reconnecting ? "Connection lost. Reconnecting…" : phase}
-                {!reconnecting && step ? <span className="text-muted-foreground"> · Step {num(step)} of {num(upgradeSteps.length)}</span> : null}
+                {reconnecting ? t("auth.upgrade.reconnecting") : phase}
+                {!reconnecting && step ? (
+                  <span className="text-muted-foreground"> · {t("auth.upgrade.step", { step, total: upgradeSteps.length })}</span>
+                ) : null}
               </p>
               <span className="text-muted-foreground shrink-0 tabular-nums">{percent === undefined ? "" : pct(percent, 1)}</span>
             </div>
@@ -129,25 +150,31 @@ function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeSta
               />
             </div>
           </div>
-          {progress && labels ? (
+          {progress && counted ? (
             <dl className="space-y-3 text-sm">
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-                <dt className="text-muted-foreground">{labels.done}</dt>
+                <dt className="text-muted-foreground">{t(upgradeDone[counted])}</dt>
                 <dd className="font-mono tabular-nums">{num(progress.done)}</dd>
               </div>
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-                <dt className="text-muted-foreground">{labels.total}</dt>
-                <dd className="font-mono tabular-nums">{total == null ? "Counting…" : num(total)}</dd>
+                <dt className="text-muted-foreground">{t(upgradeTotals[counted])}</dt>
+                <dd className="font-mono tabular-nums">{total == null ? t("auth.upgrade.counting") : num(total)}</dd>
               </div>
               {stage === "files" ? (
                 <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-                  <dt className="text-muted-foreground">Skipped</dt>
+                  <dt className="text-muted-foreground">{t("auth.upgrade.skipped")}</dt>
                   <dd className="font-mono tabular-nums">{num(progress.skipped)}</dd>
                 </div>
               ) : null}
               <div className="flex flex-wrap justify-between gap-x-4 gap-y-1">
-                <dt className="text-muted-foreground">Time left in this step</dt>
-                <dd className="tabular-nums">{total != null && completed >= total ? "Finishing…" : progress.eta_seconds == null ? "Estimating…" : duration(progress.eta_seconds)}</dd>
+                <dt className="text-muted-foreground">{t("auth.upgrade.time_left")}</dt>
+                <dd className="tabular-nums">
+                  {total != null && completed >= total
+                    ? t("auth.upgrade.step_finishing")
+                    : progress.eta_seconds == null
+                      ? t("auth.upgrade.estimating")
+                      : duration(progress.eta_seconds)}
+                </dd>
               </div>
             </dl>
           ) : null}
@@ -157,17 +184,18 @@ function UpgradeProgress({ status, reconnecting }: { status: Schemas["UpgradeSta
   );
 }
 
-const cutoverStages: Record<Schemas["ProgressStage"], string> = {
-  copying: "Applying last changes",
-  syncing: "Applying last changes",
-  verifying: "Checking",
-  switching: "Switching",
+const cutoverStages: Record<Schemas["ProgressStage"], MessageKey> = {
+  copying: "auth.cutover.stage.applying",
+  syncing: "auth.cutover.stage.applying",
+  verifying: "auth.cutover.stage.verifying",
+  switching: "auth.cutover.stage.switching",
 };
 
 /** The switch to PostgreSQL; without `progress`, the old process is stopping or the new one is starting. */
 function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | null }) {
-  useTitle("Switching to PostgreSQL");
-  const phase = progress ? cutoverStages[progress.stage] : "Restarting…";
+  const { t } = useTranslation();
+  useTitle(t("auth.cutover.title"));
+  const phase = progress ? t(cutoverStages[progress.stage]) : t("auth.cutover.restarting");
   const percent = progress && progress.total > 0 ? Math.min(100, (progress.done / progress.total) * 100) : undefined;
   return (
     <main className="grid min-h-screen place-items-center p-4">
@@ -175,8 +203,8 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
         <div className="flex flex-col items-center gap-3 text-center">
           <img src="/mark.svg" alt="" className="size-12" />
           <div>
-            <h1 className="text-xl font-medium">Switching to PostgreSQL</h1>
-            <p className="text-muted-foreground mt-1">Playback, WebDAV and imports pause until the switch finishes.</p>
+            <h1 className="text-xl font-medium">{t("auth.cutover.title")}</h1>
+            <p className="text-muted-foreground mt-1">{t("auth.cutover.description")}</p>
           </div>
         </div>
         <div className="space-y-5 border-y py-5">
@@ -209,12 +237,13 @@ function CutoverProgress({ progress }: { progress: Schemas["CutoverProgress"] | 
 }
 
 function Signed({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   const auth = useAuth();
   if (auth.isPending) return <Spinner />;
   if (auth.isError) {
     return (
       <main className="grid min-h-screen place-items-center p-4">
-        <Failure error={new Error(`Cannot reach the server: ${auth.error.message}`)} />
+        <Failure error={new Error(t("auth.unreachable", { error: auth.error.message }))} />
       </main>
     );
   }
@@ -234,54 +263,51 @@ function UpgradeFailed({ status }: { status: Schemas["UpgradeStatus"] }) {
     },
     onSettled: () => client.invalidateQueries(),
   });
-  useTitle("Upgrade failed");
+  const { t } = useTranslation();
+  useTitle(t("auth.failed.tab"));
   return (
     <main className="grid min-h-screen place-items-center p-4">
       <div className="w-full max-w-2xl space-y-6">
         <div className="flex flex-col items-center gap-3 text-center">
           <img src="/mark.svg" alt="" className="size-12" />
           <div>
-            <h1 className="text-xl font-medium tracking-tight">Upgrading from your C# install failed</h1>
-            <p className="text-muted-foreground mt-1">
-              Your C# data was not changed. Until the import succeeds, the download client and WebDAV answer “unavailable”,
-              so your Arrs and media servers wait instead of seeing an empty library.
-            </p>
+            <h1 className="text-xl font-medium tracking-tight">{t("auth.failed.title")}</h1>
+            <p className="text-muted-foreground mt-1">{t("auth.failed.description")}</p>
           </div>
         </div>
         <Alert variant="destructive">
           <CircleAlert />
-          <AlertTitle>What went wrong</AlertTitle>
+          <AlertTitle>{t("auth.failed.cause")}</AlertTitle>
           <AlertDescription>
-            <pre className="font-mono text-xs break-words whitespace-pre-wrap">{status.error}</pre>
+            <pre lang="en" className="font-mono text-xs break-words whitespace-pre-wrap">{status.error}</pre>
           </AlertDescription>
         </Alert>
         <div className="flex flex-col items-center gap-2">
           <Button onClick={() => retry.mutate()} disabled={retry.isPending}>
             {retry.isPending ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-            {retry.isPending ? "Importing…" : "Retry the import"}
+            {retry.isPending ? t("auth.failed.retrying") : t("auth.failed.retry")}
           </Button>
           {retry.isError && <Failure error={retry.error} />}
-          <p className="text-muted-foreground text-center text-xs">
-            Fix the cause first, for example a provider that cannot be reached or a missing folder. A large install takes a
-            few minutes; restarting also retries.
-          </p>
+          <p className="text-muted-foreground text-center text-xs">{t("auth.failed.hint")}</p>
         </div>
       </div>
     </main>
   );
 }
 
-function credentialsError(error: Error, setup: boolean): string {
-  if (!(error instanceof HttpError)) return "Cannot reach the server. Check that infinidysk is running, then try again.";
-  if (error.status === 401 && !setup) return "Wrong username or password. The username is case-sensitive.";
-  if (error.status === 409) return "An admin account already exists. Reload the page to sign in.";
+function credentialsError(t: TFunction, error: Error, setup: boolean): string {
+  if (!(error instanceof HttpError)) return t("auth.error.unreachable");
+  if (error.status === 401 && !setup) return t("auth.error.wrong");
+  if (error.status === 409) return t("auth.error.exists");
+  // The server's own message, in English.
   const message = error.message.charAt(0).toUpperCase() + error.message.slice(1);
   return error.status === 400 || error.status === 403 || error.status === 429
-    ? `${message}.`
-    : `${message}. Check the server log for details.`;
+    ? t("auth.error.server", { message })
+    : t("auth.error.server_log", { message });
 }
 
 function Credentials({ setup, status }: { setup: boolean; status?: Schemas["AuthStatus"] }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const passwordRef = useRef<HTMLInputElement>(null);
   const [params, setParams] = useSearchParams();
@@ -318,7 +344,7 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
     },
   });
   const wrong = !setup && submit.error instanceof HttpError && submit.error.status === 401;
-  useTitle(setup ? "Set up" : "Sign in");
+  useTitle(setup ? t("auth.tab.setup") : t("auth.tab.sign_in"));
   const onSubmit = (event: FormEvent) => {
     event.preventDefault();
     if (setup && confirm !== password) return;
@@ -332,16 +358,20 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
           <img src="/mark.svg" alt="" className="size-12" />
           <div>
             <h1 className="text-xl font-medium tracking-tight">
-              {setup ? "Welcome to" : "Sign in to"} <Wordmark />
+              {setup ? (
+                <Trans i18nKey="auth.title.setup" components={{ wordmark: <Wordmark /> }} />
+              ) : (
+                <Trans i18nKey="auth.title.sign_in" components={{ wordmark: <Wordmark /> }} />
+              )}
             </h1>
             <p className="text-muted-foreground mt-1">
               {setup
-                ? "Create the admin account to finish setting up."
+                ? t("auth.description.setup")
                 : sso && passwordLogin
-                  ? `Use ${ssoName} or the admin account.`
+                  ? t("auth.description.sso_or_password", { name: ssoName })
                   : sso
-                    ? "Use your identity provider."
-                    : "Use the admin account created during setup."}
+                    ? t("auth.description.sso")
+                    : t("auth.description.password")}
             </p>
           </div>
         </div>
@@ -350,20 +380,22 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
             <Alert variant="destructive">
               <CircleAlert />
               <AlertDescription>
-                {ssoName} sign-in failed. Try again{passwordLogin ? ", or use your password" : ""}. The server log says why.
+                {passwordLogin
+                  ? t("auth.sso.failed_or_password", { name: ssoName })
+                  : t("auth.sso.failed", { name: ssoName })}
               </AlertDescription>
             </Alert>
           )}
           {outcome === "off" && (
             <Alert>
               <CircleAlert />
-              <AlertDescription>SSO is not set up. Sign in with your password.</AlertDescription>
+              <AlertDescription>{t("auth.sso.off")}</AlertDescription>
             </Alert>
           )}
           {passwordLogin && (
             <>
               <div className="space-y-2">
-                <Label htmlFor="username">Username</Label>
+                <Label htmlFor="username">{t("auth.username")}</Label>
                 <Input
                   id="username"
                   autoComplete="username"
@@ -379,7 +411,7 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                 />
               </div>
               <div className="space-y-2">
-                <Label htmlFor="password">Password</Label>
+                <Label htmlFor="password">{t("auth.password")}</Label>
                 <Input
                   ref={passwordRef}
                   id="password"
@@ -392,11 +424,11 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                 />
-                {setup && <p className="text-muted-foreground text-xs">At least 8 characters.</p>}
+                {setup && <p className="text-muted-foreground text-xs">{t("auth.password_hint")}</p>}
               </div>
               {setup && (
                 <div className="space-y-2">
-                  <Label htmlFor="confirm-password">Confirm password</Label>
+                  <Label htmlFor="confirm-password">{t("auth.confirm_password")}</Label>
                   <Input
                     id="confirm-password"
                     type="password"
@@ -409,7 +441,7 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                   />
                   {mismatch && (
                     <p id="confirm-password-error" className="text-destructive text-xs">
-                      Passwords do not match.
+                      {t("auth.mismatch")}
                     </p>
                   )}
                 </div>
@@ -418,15 +450,15 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
                 {submit.isPending && <Loader2 className="animate-spin" />}
                 {submit.isPending
                   ? setup
-                    ? "Creating account…"
-                    : "Signing in…"
+                    ? t("auth.submit.setup_pending")
+                    : t("auth.submit.sign_in_pending")
                   : setup
-                    ? "Create account"
-                    : "Sign in"}
+                    ? t("auth.submit.setup")
+                    : t("auth.submit.sign_in")}
               </Button>
               {submit.isError && (
                 <div id="credentials-error">
-                  <Failure error={new Error(credentialsError(submit.error, setup))} />
+                  <Failure error={new Error(credentialsError(t, submit.error, setup))} />
                 </div>
               )}
             </>
@@ -436,13 +468,13 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
               {passwordLogin && (
                 <div className="text-muted-foreground flex items-center gap-3 text-xs">
                   <span className="bg-border h-px flex-1" />
-                  or
+                  {t("auth.or")}
                   <span className="bg-border h-px flex-1" />
                 </div>
               )}
               <Button asChild className="w-full" variant={passwordLogin ? "outline" : "default"}>
-                <a href="/auth/oidc/login" title={`Sign in with ${ssoName}`}>
-                  <span className="min-w-0 truncate">Sign in with {ssoName}</span>
+                <a href="/auth/oidc/login" title={t("auth.sso.sign_in", { name: ssoName })}>
+                  <span className="min-w-0 truncate">{t("auth.sso.sign_in", { name: ssoName })}</span>
                 </a>
               </Button>
             </>

@@ -1,20 +1,189 @@
 {
+  "arr": {
+    "add": "Add Arr instance",
+    "binding": {
+      "other": "Another server",
+      "unverified": "Unconfirmed",
+      "verified": "This install"
+    },
+    "binding_about": {
+      "other": "About Another server",
+      "unverified": "About Unconfirmed",
+      "verified": "About This install"
+    },
+    "binding_hint": {
+      "other": "Its API key belongs to a different SABnzbd.",
+      "unverified": "Its API key is hidden and this Arr cannot test it, so it is not used to route imports.",
+      "verified": "Confirmed: this client sends its downloads here."
+    },
+    "checking": "Checking…",
+    "clients": {
+      "here_one": "sends to infinidysk through {{count, number}} download client",
+      "here_other": "sends to infinidysk through {{count, number}} download clients",
+      "none_here": "add infinidysk as a SABnzbd download client in this Arr"
+    },
+    "connected": "Connected",
+    "discovered": {
+      "checked": "checked {{when}}",
+      "clients": "SABnzbd download clients",
+      "looking": "Looking for download clients…",
+      "no_category": "no category",
+      "none": "None. Add this install to the Arr as a SABnzbd download client."
+    },
+    "edit": "Edit {{name}}",
+    "empty": {
+      "description": "Add Sonarr, Radarr or another Arr so broken files can be replaced.",
+      "title": "No Arr instances"
+    },
+    "issue": {
+      "delivery_failed": "last webhook delivery failed",
+      "setting": "a setting needs changing",
+      "webhook_missing": "webhook not registered"
+    },
+    "locked": "Arr instances are set by environment variables and cannot be changed here.",
+    "not_connected": "Not connected",
+    "remove": {
+      "label": "Remove {{name}}",
+      "message": "It is no longer asked to replace broken files.",
+      "title": "Remove {{name}}?"
+    },
+    "retry": "Retry",
+    "sheet": {
+      "api_key": "API key",
+      "description": "Asked for a replacement when one of its files breaks.",
+      "description_locked": "Set by environment variables.",
+      "discovered": "Discovered",
+      "name": "Name",
+      "submit_add": "Add Arr instance",
+      "title_add": "Add Arr instance",
+      "title_edit": "Edit {{name}}",
+      "type": "Type",
+      "url": "URL"
+    },
+    "view": "View {{name}}",
+    "webhook": {
+      "delivered": "Last delivery {{when}}",
+      "delivery_failed": "Last delivery failed: <server>{{error}}</server>",
+      "missing": "Webhook not registered: <server>{{error}}</server>",
+      "no_deliveries": "No deliveries since start",
+      "url": "Webhook <code>{{url}}</code>"
+    }
+  },
+  "auth": {
+    "confirm_password": "Confirm password",
+    "cutover": {
+      "description": "Playback, WebDAV and imports pause until the switch finishes.",
+      "restarting": "Restarting…",
+      "stage": {
+        "applying": "Applying last changes",
+        "switching": "Switching",
+        "verifying": "Checking"
+      },
+      "title": "Switching to PostgreSQL"
+    },
+    "description": {
+      "password": "Use the admin account created during setup.",
+      "setup": "Create the admin account to finish setting up.",
+      "sso": "Use your identity provider.",
+      "sso_or_password": "Use {{name}} or the admin account."
+    },
+    "error": {
+      "exists": "An admin account already exists. Reload the page to sign in.",
+      "server": "{{message}}.",
+      "server_log": "{{message}}. Check the server log for details.",
+      "unreachable": "Cannot reach the server. Check that infinidysk is running, then try again.",
+      "wrong": "Wrong username or password. The username is case-sensitive."
+    },
+    "failed": {
+      "cause": "What went wrong",
+      "description": "Your C# data was not changed. Until the import succeeds, the download client and WebDAV answer “unavailable”, so your Arrs and media servers wait instead of seeing an empty library.",
+      "hint": "Fix the cause first, for example a provider that cannot be reached or a missing folder. A large install takes a few minutes; restarting also retries.",
+      "retry": "Retry the import",
+      "retrying": "Importing…",
+      "tab": "Upgrade failed",
+      "title": "Upgrading from your C# install failed"
+    },
+    "mismatch": "Passwords do not match.",
+    "or": "or",
+    "password": "Password",
+    "password_hint": "At least 8 characters.",
+    "sso": {
+      "failed": "{{name}} sign-in failed. Try again. The server log says why.",
+      "failed_or_password": "{{name}} sign-in failed. Try again, or use your password. The server log says why.",
+      "off": "SSO is not set up. Sign in with your password.",
+      "sign_in": "Sign in with {{name}}"
+    },
+    "submit": {
+      "setup": "Create account",
+      "setup_pending": "Creating account…",
+      "sign_in": "Sign in",
+      "sign_in_pending": "Signing in…"
+    },
+    "tab": {
+      "setup": "Set up",
+      "sign_in": "Sign in"
+    },
+    "title": {
+      "setup": "Welcome to <wordmark />",
+      "sign_in": "Sign in to <wordmark />"
+    },
+    "unreachable": "Cannot reach the server: {{error}}",
+    "upgrade": {
+      "counting": "Counting…",
+      "done": {
+        "checking": "Files checked",
+        "copying": "Rows copied",
+        "directories": "Folders written",
+        "files": "Files written",
+        "nzbs": "NZBs processed"
+      },
+      "estimating": "Estimating…",
+      "finishing": "Finalizing import",
+      "phase": {
+        "checking": "Checking 1.x files",
+        "copying": "Copying 1.x PostgreSQL data",
+        "directories": "Writing folders",
+        "files": "Importing files",
+        "nzbs": "Storing NZBs"
+      },
+      "preparing": "Preparing import",
+      "reconnecting": "Connection lost. Reconnecting…",
+      "skipped": "Skipped",
+      "step": "Step {{step, number}} of {{total, number}}",
+      "step_finishing": "Finishing…",
+      "tab": "Upgrading",
+      "time_left": "Time left in this step",
+      "title": "Upgrading <wordmark />",
+      "total": {
+        "checking": "Files to check",
+        "copying": "Rows to copy",
+        "directories": "Total folders",
+        "files": "Total files",
+        "nzbs": "Total NZBs"
+      }
+    },
+    "username": "Username"
+  },
   "common": {
     "advanced_settings": "Advanced settings",
     "cancel": "Cancel",
     "close": "Close",
+    "disabled": "Disabled",
     "discard": {
       "confirm": "Discard changes",
       "description": "Your unsaved changes will be lost.",
       "keep": "Keep editing",
       "title": "Discard changes?"
     },
+    "enabled": "Enabled",
     "more_actions": "More actions for {{name}}",
     "pager": {
       "next": "Next",
       "page": "Page {{page, number}}",
       "previous": "Previous"
     },
+    "remove": "Remove",
+    "save_changes": "Save changes",
     "selection": {
       "clear": "Clear selection",
       "select_all_one": "Select all {{count, number}}",
@@ -24,6 +193,7 @@
       "selected_other": "{{count, number}} selected"
     },
     "set_by_environment": "Set by environment",
+    "test_connection": "Test connection",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
   },
   "health": {
@@ -109,6 +279,258 @@
       "link_channel": "infinidysk {{channel}} build {{version}}. System",
       "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
       "link_update": "infinidysk {{version}}. System. Update available"
+    }
+  },
+  "performance": {
+    "advanced": {
+      "fuse_background": "Mount background requests",
+      "fuse_background_hint": "Kernel requests in flight on the mount. Takes effect after a restart.",
+      "fuse_readahead": "Mount read-ahead",
+      "fuse_readahead_hint": "How far the kernel reads ahead on the mount. Takes effect after a restart.",
+      "read_ahead_memory": "Read-ahead memory, all files",
+      "read_ahead_memory_hint": "Upper bound on data fetched ahead across every open file. Takes effect after a restart."
+    },
+    "cache": {
+      "title": "Read-ahead and cache"
+    },
+    "disk_cache": {
+      "age": "Keep for",
+      "age_hint_one": "{{days}} day since last read.",
+      "age_hint_other": "{{days}} days since last read.",
+      "age_unit": "hours",
+      "dir": "Directory",
+      "dir_free": "{{size}} free on this volume.",
+      "dir_hint": "An absolute path.",
+      "hint": "Keeps segments on disk across restarts. Use a fast local disk, not the mount.",
+      "label": "Disk cache",
+      "size": "Size limit",
+      "size_hint": "Shrinks to leave 1 GB free.",
+      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use."
+    },
+    "download": {
+      "limit": "Limit download speed",
+      "limit_hint": "Caps the combined download speed from all your Usenet providers, so infinidysk leaves room on a shared connection. Playback and imports share the cap; serving files to players is not limited.",
+      "slider": "Download speed limit",
+      "speed": "Speed",
+      "speed_hint": "{{share}} of a gigabit connection. Protocol overhead adds a few percent on the wire.",
+      "title": "Download speed"
+    },
+    "memory_cache": {
+      "hint": "Keeps recent segments in memory, so rewinds and a second viewer of the same file need no download.",
+      "label": "Memory cache",
+      "size": "Memory cache size"
+    },
+    "preset": {
+      "balanced": "Balanced",
+      "custom": "Custom",
+      "label": "Preset",
+      "low_resources": "Low resources",
+      "max_playback": "Max playback",
+      "meta": "{{ahead}} ahead · {{cache}} cache"
+    },
+    "preset_blurb": {
+      "balanced": "Smooth 4K playback on most machines.",
+      "low_resources": "Less memory and shallower read-ahead for small machines.",
+      "max_playback": "Deeper read-ahead and cache for fast links and many viewers."
+    },
+    "read_ahead": {
+      "label": "Read-ahead per file",
+      "tip": "Higher keeps playback smooth through slow providers; lower makes seeking respond faster.",
+      "tip_label": "About read-ahead per file"
+    },
+    "reset_to": {
+      "balanced": "Reset to Balanced",
+      "low_resources": "Reset to Low resources",
+      "max_playback": "Reset to Max playback"
+    },
+    "since_start": {
+      "hits": "Since start: {{rate}} hit rate · {{served}} served without a download",
+      "label": "About cache results",
+      "no_reads": "Since start: no reads yet · {{served}} served without a download",
+      "tip_one": "{{memory, number}} memory hits, {{disk, number}} disk hits, {{joined, number}} shared fetches and {{missing, number}} known-missing skips out of {{count, number}} segment.",
+      "tip_other": "{{memory, number}} memory hits, {{disk, number}} disk hits, {{joined, number}} shared fetches and {{missing, number}} known-missing skips out of {{count, number}} segments."
+    },
+    "video_time": "About {{time}} of 4K video.",
+    "video_time_in_use": "About {{time}} of 4K video. {{used}} of {{capacity}} in use."
+  },
+  "providers": {
+    "add": "Add provider",
+    "auto_tune": "Auto-tune pipeline",
+    "backbones": {
+      "label": "About backbones",
+      "tip": "Providers on the same backbone store the same articles, so a miss on one counts for all."
+    },
+    "connection": {
+      "connected": "Connected",
+      "failing": "Can’t connect",
+      "login_rejected": "Login rejected",
+      "paused": "Paused",
+      "waiting": "Not connected yet"
+    },
+    "connection_hint": {
+      "connected": "Logged in; the last connection opened fine.",
+      "failing": "No connection could be opened; the reason is below.",
+      "login_rejected": "The provider refused the username, password or account. New connections wait, then one tries again.",
+      "paused": "Requests failed, so this provider rests before the next try.",
+      "waiting": "Nothing has needed this provider since it was saved."
+    },
+    "connections_depth_one": "{{count, number}} connection · depth {{depth, number}}",
+    "connections_depth_other": "{{count, number}} connections · depth {{depth, number}}",
+    "empty": {
+      "description": "Add a Usenet provider to start importing and streaming.",
+      "title": "No providers yet"
+    },
+    "intro": "Providers on one level share the load; the next level only fetches articles the levels above it miss.",
+    "level": {
+      "drop_new": "Drop here to make a new fallback level",
+      "fallback": "Fallback {{level, number}}",
+      "primary": "Primary",
+      "still_missing": "Articles still missing"
+    },
+    "locked": "Providers are set by environment variables and cannot be changed here.",
+    "proxy": {
+      "clear_password": "Clear saved password",
+      "conflict_changed": "The provider proxy was changed elsewhere since you opened this dialog. Cancel to see the saved proxy, then edit it again.",
+      "conflict_settings": "Settings changed elsewhere since you opened this dialog. Save again to apply this proxy on top of them.",
+      "description": "Every Usenet provider connection goes through this SOCKS5 proxy, at every priority level, and the proxy looks up provider names. If it fails, providers wait for it; nothing connects directly. Arr and webhook traffic do not use it.",
+      "edit": "Edit proxy",
+      "enabled": "Use the proxy",
+      "enabled_hint": "Off keeps the settings below for later.",
+      "host": "Host",
+      "moved": "The address changed: enter its password, or clear it.",
+      "moved_save": "Enter the password for the new address, or clear it, to save.",
+      "name": "SOCKS5 proxy",
+      "panel": "Provider proxy",
+      "password": "Password (optional)",
+      "plain_one": "{{count, number}} provider has TLS off, so the proxy can read their login and articles.",
+      "plain_other": "{{count, number}} providers have TLS off, so the proxy can read their login and articles.",
+      "plain_named": "{{name}} has TLS off, so the proxy can read their login and articles.",
+      "port": "Port",
+      "reached": "Reached {{name}}",
+      "reached_any": "Reached the provider",
+      "save": "Save proxy",
+      "summary_off": "Off. Providers are reached directly.",
+      "summary_on": "Every provider connection goes through <code>{{address}}</code>",
+      "test": "Test proxy",
+      "test_add_first": "Add a provider first: the test opens a tunnel to one.",
+      "test_enable_first": "Enable a provider first: the test opens a tunnel to one.",
+      "test_hint": "Opens a tunnel to {{name}} and reads its greeting, without saving. Your provider login is not sent.",
+      "title": "Edit provider proxy",
+      "unencrypted": "SOCKS5 sends the proxy username and password unencrypted.",
+      "username": "Username (optional)"
+    },
+    "remove": {
+      "description": "Imports and playback stop using this provider right away.",
+      "title": "Remove {{name}}?"
+    },
+    "reset": {
+      "action": "Reset usage",
+      "description": "Usage starts over from now. A provider that hit its quota is used again right away.",
+      "title": "Reset usage of {{name}}",
+      "today": "Make today the monthly reset day",
+      "used": "Already used (GB)",
+      "used_hint": "Data used elsewhere this period, if any."
+    },
+    "retry_login": {
+      "action": "Retry login",
+      "pending": "Retrying…"
+    },
+    "row": {
+      "drag": "Drag to another level",
+      "edit": "Edit {{name}}",
+      "move": "Move {{name}}",
+      "no_tls": "no TLS",
+      "speed": "<rate>{{rate}}</rate> {{when}}",
+      "speed_direct": "<rate>{{rate}}</rate> direct {{when}}",
+      "speed_socks5": "<rate>{{rate}}</rate> via SOCKS5 {{when}}",
+      "speed_test": "Speed test {{name}}",
+      "speed_title": "Last speed test {{when}}",
+      "twin": "Same backbone as {{name}}: covers its outages, not its missing articles"
+    },
+    "sheet": {
+      "add_anyway": "Add anyway",
+      "backbone": "Backbone",
+      "backbone_hint": "Providers on the same backbone share articles, so a miss on one is not retried on the other.",
+      "backbone_none": "Unknown (its own group)",
+      "connections": "Connections",
+      "connections_hint": "Your plan’s connection limit.",
+      "custom": "Custom server",
+      "description_add": "Pick your provider, or enter a custom server.",
+      "description_edit": "Changes apply to new connections right away.",
+      "group": {
+        "account": "Account",
+        "connections": "Connections",
+        "quota": "Quota",
+        "server": "Server"
+      },
+      "hostname": "Hostname",
+      "logged_in": "Logged in",
+      "login_failed": "Could not log in with these settings.",
+      "name": "Display name",
+      "password": "Password",
+      "period_block": "Never (block)",
+      "period_monthly": "Monthly",
+      "pipeline": "Pipeline depth",
+      "pipeline_hint": "Requests per connection; Auto-tune sets it.",
+      "port": "Port",
+      "profile": "Provider",
+      "profile_placeholder": "Pick your provider",
+      "quota": "Download quota",
+      "quota_gb": "Quota (GB)",
+      "quota_hint_block": "Usage only resets when you reset it. At the cap, other providers take over.",
+      "quota_hint_monthly": "Usage resets at 00:00 UTC on the reset day; short months reset on their last day. At the cap, other providers take over.",
+      "quota_hint_off": "For plans with a data cap. Usage is tracked either way.",
+      "quota_period": "Resets",
+      "reset_day": "Reset day",
+      "save_anyway": "Save anyway",
+      "server": "Server",
+      "submit_add": "Add provider",
+      "superseded": "Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the current settings.",
+      "test_proxied": "The test goes through the saved SOCKS5 proxy.",
+      "title_add": "Add provider",
+      "title_edit": "Edit {{name}}",
+      "tls": "Use TLS",
+      "use_custom": "Use a custom server",
+      "username": "Username"
+    },
+    "test": {
+      "already_fastest": "Depth {{depth, number}} is already the fastest.",
+      "connections_testing_one": "{{count, number}} connection while testing",
+      "connections_testing_other": "{{count, number}} connections while testing",
+      "depth": "Depth {{depth, number}}",
+      "description_speed": "Downloads test articles at the provider’s saved settings: 5 seconds to warm up, then 20 measured. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
+      "description_tune": "Measures pipeline depths 1, 4, 8 and 16 on 4 connections per enabled provider for 13 seconds each and saves the fastest. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
+      "direct": "Direct",
+      "downloaded": "{{size}} in {{time}}",
+      "failed_one": "{{count, number}} failed",
+      "failed_other": "{{count, number}} failed",
+      "left": "{{time}} left",
+      "not_saved": "Best depth {{depth, number}}; not saved.",
+      "proxied": "This test uses your SOCKS5 proxy. The proxy may affect the measured throughput.",
+      "saved": "Saved depth {{depth, number}} (was {{was, number}}).",
+      "start_speed": "Start speed test",
+      "start_tune": "Start auto-tune",
+      "starting": "Starting…",
+      "state": {
+        "cancelled": "Stopped",
+        "done": "Done",
+        "failed": "Failed",
+        "pending": "Waiting",
+        "running": "Running"
+      },
+      "stop": "Stop",
+      "title_speed": "Speed test",
+      "title_speed_named": "Speed test {{name}}",
+      "title_tune": "Auto-tune pipeline",
+      "via_socks5": "Via SOCKS5",
+      "warming": "warming up"
+    },
+    "test_running": "Test running",
+    "usage": {
+      "exhausted": "Quota used up",
+      "of_cap": "{{used}} of {{cap}}",
+      "resets": "resets {{date}}",
+      "since": "{{used}} since {{date}}"
     }
   }
 }

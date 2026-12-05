@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
+import { useTranslation } from "react-i18next";
 import { CircleAlert, Loader2, PlugZap } from "lucide-react";
 import { api, body, type Schemas } from "../api/client";
 import { MASK, useSettings, uuid } from "../settings";
@@ -57,6 +58,7 @@ export function ProviderSheet({
   onSave: (provider: Provider) => void;
   onClose: () => void;
 }) {
+  const { t } = useTranslation();
   const [draft, setDraft] = useState<Provider | null>(provider);
   // The settings revision also changes when a masked proxy password is rotated.
   const check = useMutation({
@@ -114,8 +116,8 @@ export function ProviderSheet({
   return (
     <EditorSheet
       open={provider !== null}
-      title={isNew ? "Add provider" : `Edit ${provider?.name}`}
-      description={isNew ? "Pick your provider, or enter a custom server." : "Changes apply to new connections right away."}
+      title={isNew ? t("providers.sheet.title_add") : t("providers.sheet.title_edit", { name: provider?.name })}
+      description={isNew ? t("providers.sheet.description_add") : t("providers.sheet.description_edit")}
       dirty={dirty}
       saving={saving || check.isPending}
       error={error}
@@ -123,33 +125,32 @@ export function ProviderSheet({
         draft && superseded === loginOf(draft) && !showBlocked ? (
           <Alert variant="destructive">
             <CircleAlert />
-            <AlertDescription>
-              Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the
-              current settings.
-            </AlertDescription>
+            <AlertDescription>{t("providers.sheet.superseded")}</AlertDescription>
           </Alert>
         ) : (
           showBlocked && (
             <Alert variant="destructive">
               <CircleAlert />
               <AlertDescription>
-                <p>Could not log in with these settings. {failed}</p>
+                <p>
+                  {t("providers.sheet.login_failed")} <span lang="en">{failed}</span>
+                </p>
                 <Button type="button" variant="outline" size="sm" className="mt-2" onClick={() => draft && onSave(draft)}>
-                  {isNew ? "Add anyway" : "Save anyway"}
+                  {isNew ? t("providers.sheet.add_anyway") : t("providers.sheet.save_anyway")}
                 </Button>
               </AlertDescription>
             </Alert>
           )
         )
       }
-      submit={isNew ? "Add provider" : "Save changes"}
+      submit={isNew ? t("providers.sheet.submit_add") : t("common.save_changes")}
       onSubmit={submit}
       onClose={onClose}
     >
       {draft && (
         <>
-          <FieldGroup title="Server">
-            <Field id="profile" label="Provider" layout="horizontal">
+          <FieldGroup title={t("providers.sheet.group.server")}>
+            <Field id="profile" label={t("providers.sheet.profile")} layout="horizontal">
               <Select
                 required
                 value={picked ? (draft.profile ?? CUSTOM) : ""}
@@ -164,7 +165,7 @@ export function ProviderSheet({
                 }}
               >
                 <SelectTrigger id="profile" className="w-full">
-                  <SelectValue placeholder="Pick your provider" />
+                  <SelectValue placeholder={t("providers.sheet.profile_placeholder")} />
                 </SelectTrigger>
                 <SelectContent>
                   {catalog.profiles.map((p) => (
@@ -173,12 +174,13 @@ export function ProviderSheet({
                     </SelectItem>
                   ))}
                   <SelectSeparator />
-                  <SelectItem value={CUSTOM}>Custom server</SelectItem>
+                  <SelectItem value={CUSTOM}>{t("providers.sheet.custom")}</SelectItem>
                 </SelectContent>
               </Select>
               {profile && (
                 <div className="flex flex-wrap items-center justify-between gap-x-3 text-xs">
                   <span className="text-muted-foreground font-mono break-all">
+                    {/* Technical values: host, port, protocol and backbone. i18next-instrument-ignore-next-line */}
                     {draft.hostname}:{draft.port} · TLS{backboneName && ` · ${backboneName}`}
                   </span>
                   <Button
@@ -188,14 +190,14 @@ export function ProviderSheet({
                     className="h-auto p-0 text-xs"
                     onClick={() => set({ profile: null, backbone: backbone ?? null })}
                   >
-                    Use a custom server
+                    {t("providers.sheet.use_custom")}
                   </Button>
                 </div>
               )}
             </Field>
 
             {profile && profile.servers.length > 1 && (
-              <Field id="server" label="Server" layout="horizontal">
+              <Field id="server" label={t("providers.sheet.server")} layout="horizontal">
                 <Select
                   value={draft.hostname}
                   onValueChange={(hostname) => set({ hostname, port: profile.servers.find((s) => s.hostname === hostname)?.port ?? draft.port })}
@@ -217,16 +219,17 @@ export function ProviderSheet({
 
             {picked && !profile && (
               <>
-                <Field id="hostname" label="Hostname" layout="horizontal">
+                <Field id="hostname" label={t("providers.sheet.hostname")} layout="horizontal">
                   <Input
                     id="hostname"
                     required
+                    // An example host name. i18next-instrument-ignore-next-line
                     placeholder="news.example.com"
                     value={draft.hostname}
                     onChange={(e) => set({ hostname: e.target.value.trim() })}
                   />
                 </Field>
-                <Field id="port" label="Port" layout="horizontal">
+                <Field id="port" label={t("providers.sheet.port")} layout="horizontal">
                   <Input
                     id="port"
                     type="number"
@@ -238,19 +241,19 @@ export function ProviderSheet({
                     onChange={(e) => set({ port: Number(e.target.value) })}
                   />
                 </Field>
-                <Toggle id="tls" label="Use TLS" checked={draft.tls} onChange={(tls) => set({ tls })} />
+                <Toggle id="tls" label={t("providers.sheet.tls")} checked={draft.tls} onChange={(tls) => set({ tls })} />
                 <Field
                   id="backbone"
-                  label="Backbone"
+                  label={t("providers.sheet.backbone")}
                   layout="horizontal"
-                  hint="Providers on the same backbone share articles, so a miss on one is not retried on the other."
+                  hint={t("providers.sheet.backbone_hint")}
                 >
                   <Select value={backbone ?? NONE} onValueChange={(value) => set({ backbone: value === NONE ? null : value })}>
                     <SelectTrigger id="backbone" className="w-full">
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value={NONE}>Unknown (its own group)</SelectItem>
+                      <SelectItem value={NONE}>{t("providers.sheet.backbone_none")}</SelectItem>
                       <SelectSeparator />
                       {catalog.backbones.map((b) => (
                         <SelectItem key={b.id} value={b.id}>
@@ -264,8 +267,8 @@ export function ProviderSheet({
             )}
           </FieldGroup>
 
-          <FieldGroup title="Account">
-            <Field id="name" label="Display name" layout="horizontal">
+          <FieldGroup title={t("providers.sheet.group.account")}>
+            <Field id="name" label={t("providers.sheet.name")} layout="horizontal">
               <Input
                 id="name"
                 placeholder={profile?.name ?? draft.hostname}
@@ -273,14 +276,15 @@ export function ProviderSheet({
                 onChange={(e) => set({ name: e.target.value })}
               />
             </Field>
-            <Field id="username" label="Username" layout="horizontal">
+            <Field id="username" label={t("providers.sheet.username")} layout="horizontal">
               <Input id="username" autoComplete="off" value={draft.username} onChange={(e) => set({ username: e.target.value })} />
             </Field>
-            <Field id="password" label="Password" layout="horizontal">
+            <Field id="password" label={t("providers.sheet.password")} layout="horizontal">
               <Input
                 id="password"
                 type="password"
                 autoComplete="new-password"
+                // The mask of a saved password. i18next-instrument-ignore-next-line
                 placeholder={draft.password === MASK ? "••••••••" : ""}
                 value={draft.password === MASK ? "" : draft.password}
                 onChange={(e) => set({ password: e.target.value || (isNew ? "" : MASK) })}
@@ -297,23 +301,23 @@ export function ProviderSheet({
                 }}
               >
                 {check.isPending ? <Loader2 className="animate-spin" /> : <PlugZap />}
-                Test connection
+                {t("common.test_connection")}
               </Button>
               {current && !current.isPending && !showBlocked &&
                 (failed ? (
-                  <p className="text-destructive flex items-start gap-2">
+                  <p lang="en" className="text-destructive flex items-start gap-2">
                     <CircleAlert className="mt-0.5 size-4 shrink-0" />
                     {failed}
                   </p>
                 ) : (
-                  <Status tone="success">Logged in</Status>
+                  <Status tone="success">{t("providers.sheet.logged_in")}</Status>
                 ))}
             </div>
-            {proxied && <p className="text-muted-foreground text-xs">The test goes through the saved SOCKS5 proxy.</p>}
+            {proxied && <p className="text-muted-foreground text-xs">{t("providers.sheet.test_proxied")}</p>}
           </FieldGroup>
 
-          <FieldGroup title="Connections">
-            <Field id="connections" label="Connections" layout="horizontal" hint="Your plan’s connection limit.">
+          <FieldGroup title={t("providers.sheet.group.connections")}>
+            <Field id="connections" label={t("providers.sheet.connections")} layout="horizontal" hint={t("providers.sheet.connections_hint")}>
               <Input
                 id="connections"
                 type="number"
@@ -325,26 +329,26 @@ export function ProviderSheet({
                 onChange={(e) => set({ max_connections: Number(e.target.value) })}
               />
             </Field>
-            <Toggle id="enabled" label="Enabled" checked={draft.enabled} onChange={(enabled) => set({ enabled })} />
+            <Toggle id="enabled" label={t("common.enabled")} checked={draft.enabled} onChange={(enabled) => set({ enabled })} />
           </FieldGroup>
 
-          <FieldGroup title="Quota">
+          <FieldGroup title={t("providers.sheet.group.quota")}>
             <Toggle
               id="quota"
-              label="Download quota"
+              label={t("providers.sheet.quota")}
               hint={
                 draft.quota
                   ? draft.quota.period === "monthly"
-                    ? "Usage resets at 00:00 UTC on the reset day; short months reset on their last day. At the cap, other providers take over."
-                    : "Usage only resets when you reset it. At the cap, other providers take over."
-                  : "For plans with a data cap. Usage is tracked either way."
+                    ? t("providers.sheet.quota_hint_monthly")
+                    : t("providers.sheet.quota_hint_block")
+                  : t("providers.sheet.quota_hint_off")
               }
               checked={!!draft.quota}
               onChange={(on) => set({ quota: on ? { gb: 1000, period: "monthly", reset_day: 1 } : null })}
             />
             {draft.quota && (
               <>
-                <Field id="quota-gb" label="Quota (GB)" layout="horizontal">
+                <Field id="quota-gb" label={t("providers.sheet.quota_gb")} layout="horizontal">
                   <Input
                     id="quota-gb"
                     type="number"
@@ -355,7 +359,7 @@ export function ProviderSheet({
                     onChange={(e) => draft.quota && set({ quota: { ...draft.quota, gb: Number(e.target.value) } })}
                   />
                 </Field>
-                <Field id="quota-period" label="Resets" layout="horizontal">
+                <Field id="quota-period" label={t("providers.sheet.quota_period")} layout="horizontal">
                   <Select
                     value={draft.quota.period}
                     onValueChange={(period) => draft.quota && set({ quota: { ...draft.quota, period: period as Quota["period"] } })}
@@ -364,13 +368,13 @@ export function ProviderSheet({
                       <SelectValue />
                     </SelectTrigger>
                     <SelectContent>
-                      <SelectItem value="monthly">Monthly</SelectItem>
-                      <SelectItem value="block">Never (block)</SelectItem>
+                      <SelectItem value="monthly">{t("providers.sheet.period_monthly")}</SelectItem>
+                      <SelectItem value="block">{t("providers.sheet.period_block")}</SelectItem>
                     </SelectContent>
                   </Select>
                 </Field>
                 {draft.quota.period === "monthly" && (
-                  <Field id="quota-day" label="Reset day" layout="horizontal">
+                  <Field id="quota-day" label={t("providers.sheet.reset_day")} layout="horizontal">
                     <Input
                       id="quota-day"
                       type="number"
@@ -388,7 +392,7 @@ export function ProviderSheet({
           </FieldGroup>
 
           <AdvancedSettings>
-            <Field id="pipeline" label="Pipeline depth" layout="horizontal" hint="Requests per connection; Auto-tune sets it.">
+            <Field id="pipeline" label={t("providers.sheet.pipeline")} layout="horizontal" hint={t("providers.sheet.pipeline_hint")}>
               <Input
                 id="pipeline"
                 type="number"
