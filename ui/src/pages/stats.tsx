@@ -287,9 +287,8 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                   {latency(s?.p50_us)}
                   {s?.p95_us != null && (
                     <div className="text-muted-foreground text-xs">
-                      {t("stats.latency.p95", { time: latency(s.p95_us) })}
-                      <br />
-                      {t("stats.latency.p99", { time: latency(s.p99_us) })}
+                      <div>{t("stats.latency.p95", { time: latency(s.p95_us) })}</div>
+                      <div>{t("stats.latency.p99", { time: latency(s.p99_us) })}</div>
                     </div>
                   )}
                 </TableCell>
@@ -337,7 +336,8 @@ const Workloads = memo(function Workloads({ history: h, span }: { history: Histo
                 <TableCell className="whitespace-normal">
                   <span className="flex items-center gap-2 font-medium">
                     <span className="size-2 rounded-full" style={{ background: s?.color }} aria-hidden />
-                    {s ? t(s.label) : w.workload}
+                    {/* A workload this UI does not know yet shows as the server names it. */}
+                    {s ? t(s.label) : <span lang="en">{w.workload}</span>}
                   </span>
                 </TableCell>
                 <TableCell className="text-right tabular-nums">
@@ -520,7 +520,7 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
       <div className="flex items-baseline gap-4">
         <span className="font-mono text-lg font-medium tabular-nums">{num(totals.rescues)}</span>
         <div>
-          <div>{t("stats.rescues.rescued")}</div>
+          <div>{t("stats.rescues.rescued", { count: totals.rescues })}</div>
           <div className="text-muted-foreground text-xs">{t("stats.rescues.share", { share: share(totals.rescues, totals.requests) })}</div>
         </div>
       </div>
@@ -562,7 +562,8 @@ const Rescues = memo(function Rescues({ history: h, span }: { history: History; 
               {reasons.map(([reason, n], i) => (
                 <span key={reason} className="inline-flex items-center gap-1.5">
                   <span className="size-2 rounded-full" style={{ background: reasonColors[i % reasonColors.length] }} aria-hidden />
-                  {reasonLabel(reason)} <span className="text-muted-foreground tabular-nums">{num(n)}</span>
+                  <span lang={reasonLabels[reason] ? undefined : "en"}>{reasonLabel(reason)}</span>{" "}
+                  <span className="text-muted-foreground tabular-nums">{num(n)}</span>
                 </span>
               ))}
             </div>

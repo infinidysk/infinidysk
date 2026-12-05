@@ -274,14 +274,16 @@ export function Player({ entry, onClose }: { entry: Schemas["FileEntry"]; onClos
       },
       error: () => {
         const err = el.error;
-        const message = err?.message || `media error ${err?.code ?? "?"}`;
-        note(message);
+        // The browser's message, in its own language; without one, the error code. The events keep English.
+        const raw = err?.message || `media error ${err?.code ?? "?"}`;
+        const message = err?.message || t("player.media_error", { code: err?.code ?? "?" });
+        note(raw);
         if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED && s.startupMs == null) {
           setUnsupported(t("player.unsupported_format", { message }));
         } else if (err?.code === MediaError.MEDIA_ERR_SRC_NOT_SUPPORTED || err?.code === MediaError.MEDIA_ERR_DECODE) {
           setFailed(t("player.decode_stopped", { message }));
         } else {
-          recover(message);
+          recover(raw, false, message);
         }
       },
     };

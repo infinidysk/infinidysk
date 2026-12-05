@@ -320,6 +320,7 @@
     "gave_up_other": "Playback failed: {{reason}}. Gave up after {{count, number}} attempts.",
     "last_seek": "last {{time}}",
     "link_copied": "Stream link copied; it works for 6 hours",
+    "media_error": "media error {{code}}",
     "network_state": {
       "empty": "empty",
       "idle": "idle",
@@ -519,7 +520,8 @@
         "timeout": "Timed out"
       },
       "reason_count": "{{reason}}: {{rescues, number}}",
-      "rescued": "segments rescued by another provider",
+      "rescued_one": "segment rescued by another provider",
+      "rescued_other": "segments rescued by another provider",
       "saves_one": "<n>{{count, number}}</n> <unit>save</unit>",
       "saves_other": "<n>{{count, number}}</n> <unit>saves</unit>",
       "share": "{{share}} of all requests needed a second provider",
