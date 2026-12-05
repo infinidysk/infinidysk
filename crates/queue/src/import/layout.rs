@@ -33,8 +33,6 @@ pub(super) async fn layout(
         .filter(|&last| first.offset == 0 && last > 0 && last <= part);
     let proven = proof.as_ref().map(|p| p.file_length);
     let complete = |end: u64| end == total || proven == Some(end) || (archive && end > total);
-    // Known short: measuring it would download every segment only to fail.
-    let mut short = gap || first.total.is_some_and(|t| u64::from(t) > n);
     let tail = usize::try_from(n - 1).expect("segment count came from a Vec");
     // The listing is then not the posted order, and only decoded offsets can place it.
     // For a RAR volume or a file PAR2 sizes, the last article is still read first: it can
@@ -52,6 +50,11 @@ pub(super) async fn layout(
             "not trusting the listed order"
         );
     }
+    // Known short: measuring it would download every segment only to fail. A gap in the
+    // part numbers proves nothing for a repeated listing: its numbers are not the posted
+    // order, and the repeated id can hold the skipped part on another provider.
+    let gap = gap && !repeated;
+    let mut short = gap || first.total.is_some_and(|t| u64::from(t) > n);
     let uniform = |ids: Vec<String>, last: u64| -> Vec<(String, u64)> {
         ids.into_iter()
             .zip(1..)

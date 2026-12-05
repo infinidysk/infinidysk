@@ -1665,6 +1665,44 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_gap_in_the_part_numbers_of_an_article_listed_twice_does_not_fail_a_complete_file() {
+    use tokio::io::AsyncReadExt as _;
+    let (data, c) = distinct_parts(55, 5);
+    // The NZB lists the fifth article twice and not the third, and numbers its entries
+    // 1, 2, 3, 4, 6. The second provider holds the third part under the fifth article's id.
+    let listed = listing(&c, &[0, 1, 4, 3, 4]);
+    let mut backup = c.clone();
+    backup[4].wire.clone_from(&c[2].wire);
+    let first = LoopbackServer::start(c.clone()).await.unwrap();
+    let second = LoopbackServer::start(backup).await.unwrap();
+    let xml = String::from_utf8(nzb(&[("Clip.mkv", &listed, 5000, 1000)])).unwrap();
+    let xml = xml.replace(r#"number="5""#, r#"number="6""#);
+
+    // Only one provider: the third part is nowhere, as the gap said.
+    let queue = queue_on(&[&first]).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, xml.as_bytes()).await;
+    assert_eq!(history.status, JobStatus::Failed);
+    let reason = history.fail_message.unwrap();
+    assert!(reason.contains("the NZB lacks segments"), "{reason}");
+
+    let queue = queue_on(&[&first, &second]).await;
+    let db = queue.db().clone();
+    let history = run(&queue, &db, xml.as_bytes()).await;
+    assert_eq!(
+        history.status,
+        JobStatus::Completed,
+        "{:?}",
+        history.fail_message
+    );
+    let vfs = vfs_over(&[&first, &second], &db);
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    assert!(bytes == data, "the clip reads back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn an_nzb_file_with_an_article_listed_twice_reads_each_part_from_the_provider_holding_it() {
     let clip = post("c", "Clip.mkv", &mkv(200_000, 1), 1000);
     let release = nzb(&[("Clip.mkv", &clip, 200_000, 1000)]);
