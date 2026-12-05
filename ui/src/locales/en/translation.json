@@ -283,8 +283,10 @@
     }
   },
   "common": {
+    "actions": "Actions",
     "advanced_settings": "Advanced settings",
     "cancel": "Cancel",
+    "clear_filters": "Clear filters",
     "close": "Close",
     "copied": "Copied",
     "disabled": "Disabled",
@@ -297,6 +299,7 @@
     "enabled": "Enabled",
     "loading": "Loading…",
     "more_actions": "More actions for {{name}}",
+    "no_results": "No results found",
     "pager": {
       "next": "Next",
       "page": "Page {{page, number}}",
@@ -313,6 +316,8 @@
       "selected_other": "{{count, number}} selected"
     },
     "set_by_environment": "Set by environment",
+    "show_fewer": "Show fewer",
+    "show_more": "Show more",
     "test_connection": "Test connection",
     "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
   },
@@ -363,7 +368,236 @@
       "test": "Test connection"
     }
   },
+  "explorer": {
+    "action": {
+      "details": "Details",
+      "download": "Download",
+      "play": "Play",
+      "recheck_health": "Re-check health",
+      "remove": "Remove"
+    },
+    "column": {
+      "added": "Added",
+      "health": "Health",
+      "name": "Name",
+      "next_check": "Next check",
+      "size": "Size"
+    },
+    "description": "Everything in the library, as served over WebDAV and the mount",
+    "details": {
+      "added": "Added",
+      "analysis_queued": "Analysis queued",
+      "analyze": "Analyze",
+      "category": "Category",
+      "contents": "Contents",
+      "contents_value_one": "{{count, number}} files in {{folders, number}} folders, {{size}}",
+      "contents_value_other": "{{count, number}} files in {{folders, number}} folders, {{size}}",
+      "copy_link": "Copy stream link",
+      "corrupt_one": "{{count, number}} corrupt",
+      "corrupt_other": "{{count, number}} corrupt",
+      "encrypted": "Encrypted",
+      "encrypted_no": "No",
+      "encrypted_yes": "Yes, decrypted on read",
+      "export_nzb": "Export NZB",
+      "health": "Health",
+      "health_history": "Health history",
+      "id": "ID",
+      "job": "Job",
+      "job_completed": "completed",
+      "job_failed": "failed",
+      "kind": "Kind",
+      "kind_file": "File",
+      "kind_folder": "Folder",
+      "kind_multipart": "Archive or multipart file",
+      "last_check": "Last check",
+      "missing_one": "{{count, number}} missing",
+      "missing_other": "{{count, number}} missing",
+      "mount_paths": "Mount paths",
+      "next_check": "Next check",
+      "no_mount_path": "No stable mount path; library symlinks cannot point here.",
+      "not_checked": "Not checked yet.",
+      "nzb": "NZB",
+      "reanalyze": "Re-analyze",
+      "recheck": "Re-check",
+      "repair": "Repair via Arr",
+      "repair_message": "The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives.",
+      "repair_started": "Repair started",
+      "repair_title": "Repair via Arr?",
+      "segments": "Segments",
+      "segments_parts_one": "{{segments, number}} in {{count, number}} part",
+      "segments_parts_other": "{{segments, number}} in {{count, number}} parts",
+      "size": "Size",
+      "title": "File details"
+    },
+    "empty": {
+      "description": "Files show up here once a download is imported.",
+      "title": "The library is empty"
+    },
+    "filter": {
+      "added": "Added",
+      "any_encryption": "Any encryption",
+      "any_health": "Any health",
+      "any_kind": "Any kind",
+      "any_repair": "Any repair",
+      "any_time": "Any time",
+      "button": "Filters",
+      "category": "Category",
+      "encrypted": "Encrypted",
+      "encryption": "Encryption",
+      "health": "Health",
+      "kind": "Kind",
+      "kind_file": "Plain file",
+      "kind_folder": "Folder",
+      "kind_multipart": "Archive or multipart",
+      "last_24h": "Last 24 hours",
+      "last_30d": "Last 30 days",
+      "last_7d": "Last 7 days",
+      "min_size": "Min size (GB)",
+      "not_encrypted": "Not encrypted",
+      "repair": "Repair",
+      "repair_none": "None"
+    },
+    "list": {
+      "no_match": "No files match “{{term}}” with these filters.",
+      "no_match_filters": "No files match these filters.",
+      "showing_one": "{{count, number}} matching · showing {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} matching · showing {{first, number}}–{{last, number}}"
+    },
+    "loading": "Loading…",
+    "media": {
+      "about": "About media analysis",
+      "attempted": "({{time}})",
+      "channels_one": "{{count, number}} ch",
+      "channels_other": "{{count, number}} ch",
+      "default": "default",
+      "defect": "Broken container: the box at byte {{offset, number}} claims {{size}}.",
+      "forced": "forced",
+      "hint": "Analyze reads the container with ffprobe and lists its streams.",
+      "kind": {
+        "attachment": "Attachment",
+        "audio": "Audio",
+        "data": "Data",
+        "subtitle": "Subtitle",
+        "video": "Video"
+      },
+      "no_ffprobe": "Install ffprobe to analyze media.",
+      "not_analyzed": "Not analyzed yet.",
+      "outcome": {
+        "discovered": "Analyzed",
+        "inconclusive": "Analysis failed",
+        "no_streams": "No audio or video found",
+        "unsupported": "Not a format analysis reads"
+      },
+      "outcome_reason": {
+        "inconclusive": "Analysis failed: <reason>{{reason}}</reason>",
+        "no_streams": "No audio or video found: <reason>{{reason}}</reason>",
+        "unsupported": "Not a format analysis reads: <reason>{{reason}}</reason>"
+      },
+      "queued": "Analysis queued; it runs while nothing is streaming or importing.",
+      "subtitles_one": "{{count, number}} subtitle",
+      "subtitles_other": "{{count, number}} subtitles",
+      "title": "Media"
+    },
+    "reads": {
+      "first_byte": "stream first byte {{time}} median",
+      "none": "Not read in the last 90 days.",
+      "opens_one": "{{count, number}} open",
+      "opens_other": "{{count, number}} opens",
+      "served": "{{size}} read",
+      "stalls_one": "{{count, number}} stall",
+      "stalls_other": "{{count, number}} stalls",
+      "title": "Reads",
+      "to_end": "to the end"
+    },
+    "refresh": "Refresh",
+    "remove": {
+      "confirm": "Remove",
+      "confirm_file": "Remove file",
+      "confirm_folder": "Remove folder",
+      "count_failed": "Could not count what this removes.",
+      "counting": "Counting what this removes…",
+      "done": "Removed",
+      "failed": "Could not remove {{path}}: <error>{{error}}</error>",
+      "forget": "Also remove it from the download history",
+      "kept_configured": "This category is still offered to download clients, so the folder would come back. Remove it under <link>Download client</link> first.",
+      "kept_not_empty": "A category folder can be removed once no files are left in it. Remove the items inside it first.",
+      "kept_root": "This folder is part of the library layout and stays.",
+      "links_break": "Library symlinks pointing at it through the mount will break.",
+      "no_files": "There are no files in this folder.",
+      "only_file": "Only this file",
+      "scope": "What to remove",
+      "summary_one": "{{count, number}} file, {{size}}.",
+      "summary_other": "{{count, number}} files, {{size}}.",
+      "summary_folders_one": "{{count, number}} file in {{folders, number}} folders, {{size}}.",
+      "summary_folders_other": "{{count, number}} files in {{folders, number}} folders, {{size}}.",
+      "title": "Remove from the library?",
+      "whole_folder": "Whole folder"
+    },
+    "search": "Search file names",
+    "sort": {
+      "added": "Added",
+      "ascending": "Sort ascending",
+      "descending": "Sort descending",
+      "label": "Sort by",
+      "name": "Name",
+      "size": "Size"
+    },
+    "system": {
+      "about": "About system folders",
+      "hint": "Shows /nzbs, /.ids, /completed-symlinks and the README. These are for WebDAV, the mount and the Arrs; most actions are unavailable for them here.",
+      "label": "System folders"
+    },
+    "title": "Explorer",
+    "toast": {
+      "check_started": "Health check started"
+    },
+    "tree": {
+      "empty": "Empty",
+      "load_more_one": "Load {{shown, number}} more of {{count, number}}",
+      "load_more_other": "Load {{shown, number}} more of {{count, number}}"
+    },
+    "view": {
+      "label": "View",
+      "list": "List",
+      "tree": "Tree"
+    }
+  },
   "health": {
+    "about": {
+      "action_needed": "About needs action",
+      "degraded": "About degraded",
+      "healthy": "About healthy",
+      "hidden": "About hidden",
+      "ignored": "About ignored",
+      "repairing": "About repairing",
+      "suspect": "About suspect",
+      "unchecked": "About unchecked"
+    },
+    "attention": {
+      "gave_up": "Automatic repair gave up on these files.",
+      "in_progress_one": "{{count, number}} file is waiting for a re-check or a replacement.",
+      "in_progress_other": "{{count, number}} files are waiting for a re-check or a replacement.",
+      "last_check": "Last check: <message>{{message}}</message>",
+      "loading_page_one": "{{count, number}} file · loading page {{page, number}}",
+      "loading_page_other": "{{count, number}} files · loading page {{page, number}}",
+      "recheck": "Re-check",
+      "recheck_health": "Re-check health",
+      "remove": "Remove deletes the file.",
+      "remove_button": "Remove",
+      "repair_off": "<link>Automatic repair</link> is off, so Re-check only checks the files again and replacements are not offered.",
+      "repair_on": "Re-check starts the check and repair again. Try another replacement queues a request to the Arr for a different release.",
+      "replace": "Try another replacement",
+      "replace_off": "Automatic repair is off, so replacements are not offered.",
+      "requested_check": "Re-check requested {{time}}",
+      "requested_replacement": "Replacement requested {{time}}",
+      "select_all_failed": "Could not select every file: <error>{{error}}</error>",
+      "select_file": "Select {{name}}",
+      "select_page": "Select every file on this page",
+      "showing_one": "{{count, number}} file · showing {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} files · showing {{first, number}}–{{last, number}}",
+      "title": "Needs action",
+      "unowned_deleted": "A file that no Arr imported is deleted when it is still broken."
+    },
     "check": {
       "damaged": "Broken container",
       "degraded": "Degraded",
@@ -371,11 +605,167 @@
       "inconclusive": "Inconclusive",
       "missing": "Missing articles"
     },
+    "column": {
+      "added": "Added",
+      "item": "Item"
+    },
+    "confirm": {
+      "cannot_undo": "This cannot be undone.",
+      "check": {
+        "confirm_many": "Re-check files",
+        "confirm_single": "Re-check file",
+        "repair_maybe": "A file that is still broken goes through automatic repair again, if it is on.",
+        "repair_off": "Automatic repair is off, so a file that is still broken comes back here.",
+        "repair_on": "A file that is still broken goes through automatic repair again.",
+        "title_one": "Re-check {{count, number}} files?",
+        "title_other": "Re-check {{count, number}} files?",
+        "title_single": "Re-check this file?"
+      },
+      "links_maybe": "If the Remove dead links job is scheduled, it can remove those links later; otherwise they stay until you run it.",
+      "links_scheduled": "The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media.",
+      "links_unscheduled": "Remove dead links is not scheduled, so the links stay until you run it.",
+      "remove": {
+        "confirm_many": "Remove files",
+        "confirm_single": "Remove file",
+        "message_many": "Library links that point to these files stop working.",
+        "message_single": "Library links that point to this file stop working.",
+        "title_one": "Remove {{count, number}} files?",
+        "title_other": "Remove {{count, number}} files?",
+        "title_single": "Remove this file?"
+      },
+      "repair": {
+        "confirm": "Try another replacement",
+        "message_many": "This queues a replacement attempt for each file. A file whose Arr starts a replacement is hidden while it waits. A file automatic repair cannot replace, for example after repeated replacements brought no working copy, comes back here.",
+        "message_single": "This queues a replacement attempt. If the file's Arr starts a replacement, the file is hidden while it waits. If automatic repair cannot replace it, for example after repeated replacements brought no working copy, it comes back here.",
+        "needs_repair_many": "This needs automatic repair to be on; with it off, the files come back here.",
+        "needs_repair_single": "This needs automatic repair to be on; with it off, the file comes back here.",
+        "title_one": "Try another replacement for {{count, number}} files?",
+        "title_other": "Try another replacement for {{count, number}} files?",
+        "title_single": "Try another replacement for this file?"
+      },
+      "unowned_deleted_many": "Files that no Arr imported are deleted, as set in Health settings.",
+      "unowned_deleted_single": "If no Arr imported this file, it is deleted, as set in Health settings.",
+      "unowned_maybe_many": "Files that no Arr imported are deleted if Health settings say so.",
+      "unowned_maybe_single": "If no Arr imported this file and Health settings delete such files, it is deleted."
+    },
+    "description": "Article checks against your providers from the last 30 days",
+    "disabled": {
+      "description": "Files are not checked on a schedule. New files stay unchecked and are not analyzed, unless the import sample size is 100%: then each import is a file’s first check. Re-checks you start and problems found during playback are still handled.",
+      "locked": "The <code>{{variable}}</code> environment variable turns them off; remove it to turn them on.",
+      "open_settings": "Open health settings",
+      "title": "Routine health checks are off",
+      "turn_on": "Turn them on in Settings"
+    },
+    "hint": {
+      "action_needed": "Automatic repair could not fix these files. They are listed under Needs action.",
+      "degraded": "A few articles are missing, too few to stop playback: the file stays and plays, with a brief glitch where a gap is. It is not replaced automatically.",
+      "healthy": "The last check found every article it looked for.",
+      "hidden": "An Arr is fetching a replacement. The file is hidden from the library until it arrives.",
+      "ignored": "Not a media file, so it is not checked.",
+      "repairing": "Missing articles are confirmed, and a replacement is being requested from the Arr that imported the file.",
+      "suspect": "A check found missing articles. A second check 15 minutes later confirms them before any repair starts.",
+      "unchecked": "Imported, but not checked against your providers yet."
+    },
+    "history": {
+      "any_result": "Any result",
+      "checked": "Checked",
+      "empty": "Imported files are checked against your providers over time. Results from the last 30 days show up here.",
+      "empty_disabled": "Routine checks are off, so only re-checks you start and problems found during playback show up here.",
+      "empty_title": "No health checks yet",
+      "no_match": "No checks match “{{term}}” with this result.",
+      "no_result": "No checks have this result.",
+      "result": "Result",
+      "search": "Search file names",
+      "title": "History"
+    },
+    "outcome": {
+      "check": {
+        "done_one": "Re-check requested for {{count, number}} file.",
+        "done_other": "Re-check requested for {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been re-checked. Trying again skips the ones that no longer need action, and re-checks again any that came back here.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been re-checked. Trying again skips the ones that no longer need action, and re-checks again any that came back here.",
+        "not_done_one": "{{count, number}} was not re-checked: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} were not re-checked: <error>{{error}}</error>.",
+        "partly_one": "Re-check requested for {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Re-check requested for {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Re-check requested for {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Re-check requested for {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Re-check requested for {{count, number}} file",
+        "toast_other": "Re-check requested for {{count, number}} files"
+      },
+      "kept_many": "They were selected again.",
+      "kept_single": "It was selected again.",
+      "remove": {
+        "done_one": "Removed {{count, number}} file.",
+        "done_other": "Removed {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been removed. Trying again skips those.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been removed. Trying again skips those.",
+        "not_done_one": "{{count, number}} was not removed: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} were not removed: <error>{{error}}</error>.",
+        "partly_one": "Removed {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Removed {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Removed {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Removed {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Removed {{count, number}} file",
+        "toast_other": "Removed {{count, number}} files"
+      },
+      "repair": {
+        "done_one": "Replacement requested for {{count, number}} file.",
+        "done_other": "Replacement requested for {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been sent for a replacement. Trying again skips the ones that no longer need action, and asks again for any that came back here.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been sent for a replacement. Trying again skips the ones that no longer need action, and asks again for any that came back here.",
+        "not_done_one": "{{count, number}} got no replacement request: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} got no replacement request: <error>{{error}}</error>.",
+        "partly_one": "Replacement requested for {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Replacement requested for {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Replacement requested for {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Replacement requested for {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Replacement requested for {{count, number}} file",
+        "toast_other": "Replacement requested for {{count, number}} files"
+      },
+      "selection_changed": "You changed the selection meanwhile, so it stays as you left it.",
+      "skipped": {
+        "left_state_one": "{{count, number}} skipped: it no longer needs action.",
+        "left_state_other": "{{count, number}} skipped: they no longer need action.",
+        "not_found_one": "{{count, number}} skipped: it is no longer in the library.",
+        "not_found_other": "{{count, number}} skipped: they are no longer in the library."
+      }
+    },
+    "reconcile": {
+      "confirm_message": "{{arr}} no longer lists these files. They leave the library and any library links to them break. This cannot be undone.",
+      "confirm_title_one": "Delete {{count, number}} file?",
+      "confirm_title_other": "Delete {{count, number}} files?",
+      "delete": "Delete files",
+      "deleted_one": "Deleted {{count, number}} file",
+      "deleted_other": "Deleted {{count, number}} files",
+      "description": "These Arrs no longer list many files they imported from here. That is more than 5% of their files at once, so nothing was deleted. Confirm to delete the files the Arr still lacks, or keep them all.",
+      "found": "Found {{time}}",
+      "keep_all": "Keep all",
+      "lacks_one": "{{arr}} lacks {{missing, number}} of {{count, number}} file",
+      "lacks_other": "{{arr}} lacks {{missing, number}} of {{count, number}} files",
+      "title": "Library cleanup on hold"
+    },
+    "rejected": {
+      "description": "Health asked an Arr to replace these. An NZB with the same name or the same articles fails to import until the block expires, so the Arr picks a different release.",
+      "expires": "Expires",
+      "rejected": "Rejected",
+      "release": "Release",
+      "shown": "{{shown, number}} of {{total, number}}",
+      "title": "Rejected releases"
+    },
     "repair": {
       "action_needed": "Needs action",
       "deleted": "Deleted",
       "replaced": "Replaced",
       "replacement_requested": "Replacement requested"
+    },
+    "schedule": {
+      "due": "Due",
+      "empty": "Files due for a check or a repair show up here.",
+      "empty_title": "Nothing scheduled",
+      "now": "Now",
+      "state": "State",
+      "title": "Schedule"
     },
     "state": {
       "action_needed": "Needs action",
@@ -386,7 +776,8 @@
       "repairing": "Repairing",
       "suspect": "Suspect",
       "unchecked": "Unchecked"
-    }
+    },
+    "title": "Health"
   },
   "layout": {
     "account": {
@@ -981,6 +1372,108 @@
     },
     "writer_error": "<error>{{error}}</error> Live numbers still work; history resumes once it can be saved."
   },
+  "par2": {
+    "actions": {
+      "check": "Check availability",
+      "check_message": "Checks every article with small availability requests and a few body spot checks. It does not download the whole file or verify every byte.",
+      "check_title": "Check article availability?",
+      "label": "Article availability and PAR2 repair",
+      "needs_nzb": "Reconstruction needs the original NZB. Availability checks need no PAR2 proof.",
+      "repair": "Repair with PAR2",
+      "repair_message": "This can read a complete recovery set and saves verified replacement articles in your config folder. Existing library paths stay in place.",
+      "repair_title": "Repair original articles?"
+    },
+    "announce": {
+      "repair": {
+        "available": "PAR2 repair for {{file}}: available",
+        "cancelled": "PAR2 repair for {{file}}: cancelled",
+        "damaged": "PAR2 repair for {{file}}: damaged",
+        "deferred": "PAR2 repair for {{file}}: deferred",
+        "failed": "PAR2 repair for {{file}}: failed",
+        "queued": "PAR2 repair for {{file}}: queued",
+        "repaired": "PAR2 repair for {{file}}: repaired",
+        "running": "PAR2 repair for {{file}}: running",
+        "unavailable": "PAR2 repair for {{file}}: unavailable",
+        "verified": "PAR2 repair for {{file}}: verified"
+      },
+      "repair_unknown": "PAR2 repair for {{file}}: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability for {{file}}: available",
+        "cancelled": "Availability for {{file}}: cancelled",
+        "damaged": "Availability for {{file}}: damaged",
+        "deferred": "Availability for {{file}}: deferred",
+        "failed": "Availability for {{file}}: failed",
+        "queued": "Availability for {{file}}: queued",
+        "repaired": "Availability for {{file}}: repaired",
+        "running": "Availability for {{file}}: running",
+        "unavailable": "Availability for {{file}}: unavailable",
+        "verified": "Availability for {{file}}: verified"
+      },
+      "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
+    },
+    "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
+    "jobs": {
+      "cancel": "Cancel job",
+      "current": "Current job",
+      "description": "Arr replacement comes first. PAR2 repair is the fallback, and degraded files are checked before they fail. Start a check or repair for one file in the Explorer.",
+      "label": "Article checks and PAR2 repairs",
+      "list_label": "Pending work and recent results",
+      "list_title": "Pending work and latest 20 results",
+      "pending_no_storage_one": "{{count, number}} pending jobs · saved repair size unavailable",
+      "pending_no_storage_other": "{{count, number}} pending jobs · saved repair size unavailable",
+      "pending_storage_one": "{{count, number}} pending jobs · {{size}} of saved repairs",
+      "pending_storage_other": "{{count, number}} pending jobs · {{size}} of saved repairs",
+      "source_set": "Source set / import {{id}}",
+      "title": "Article checks and repairs"
+    },
+    "progress": {
+      "articles_checked_one": "{{checked, number}} of {{count, number}} articles checked",
+      "articles_checked_other": "{{checked, number}} of {{count, number}} articles checked",
+      "attempts": "Attempts used: {{attempts, number}}",
+      "from_providers": "{{size}} from providers",
+      "missing_one": "{{count, number}} missing",
+      "missing_other": "{{count, number}} missing",
+      "provider_reads_one": "{{count, number}} provider reads finished",
+      "provider_reads_other": "{{count, number}} provider reads finished",
+      "read_for_checks": "{{size}} read for checks",
+      "retry_after": "Retry after {{time}}",
+      "saved": "{{size}} saved",
+      "verified": "{{size}} verified"
+    },
+    "status": {
+      "repair": {
+        "available": "PAR2 repair: available",
+        "cancelled": "PAR2 repair: cancelled",
+        "damaged": "PAR2 repair: damaged",
+        "deferred": "PAR2 repair: deferred",
+        "failed": "PAR2 repair: failed",
+        "queued": "PAR2 repair: queued",
+        "repaired": "PAR2 repair: repaired",
+        "running": "PAR2 repair: running",
+        "unavailable": "PAR2 repair: unavailable",
+        "verified": "PAR2 repair: verified"
+      },
+      "repair_unknown": "PAR2 repair: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability: available",
+        "cancelled": "Availability: cancelled",
+        "damaged": "Availability: damaged",
+        "deferred": "Availability: deferred",
+        "failed": "Availability: failed",
+        "queued": "Availability: queued",
+        "repaired": "Availability: repaired",
+        "running": "Availability: running",
+        "unavailable": "Availability: unavailable",
+        "verified": "Availability: verified"
+      },
+      "verify_unknown": "Availability: <state>{{state}}</state>"
+    },
+    "toast": {
+      "cancel_requested": "Cancellation requested",
+      "check_queued": "Availability check queued",
+      "repair_queued": "PAR2 repair queued"
+    }
+  },
   "performance": {
     "advanced": {
       "fuse_background": "Mount background requests",
@@ -1313,6 +1806,112 @@
       "of_cap": "{{used}} of {{cap}}",
       "resets": "resets {{date}}",
       "since": "{{used}} since {{date}}"
+    }
+  },
+  "queue": {
+    "action": {
+      "download_nzb": "Download NZB",
+      "pause": "Pause",
+      "remove": "Remove",
+      "remove_history_message": "The imported files stay in place; only the history entry goes.",
+      "remove_history_title": "Remove from history?",
+      "remove_queue_title": "Remove from queue?",
+      "resume": "Resume"
+    },
+    "add": {
+      "button": "Add NZBs",
+      "category": "Category",
+      "category_label": "Category for new NZBs",
+      "category_value": "<muted>Category </muted>{{category}}",
+      "queued_one": "Queued {{count, number}} NZB in {{category}}",
+      "queued_other": "Queued {{count, number}} NZBs in {{category}}"
+    },
+    "added_at": "Added {{time}}",
+    "column": {
+      "category": "Category",
+      "name": "Name",
+      "size": "Size",
+      "status": "Status",
+      "time": "Time",
+      "took": "Took",
+      "took_about": "About Took",
+      "took_hint": "How long the download took. A dash means under a second, or not recorded."
+    },
+    "description": "NZBs importing now, then finished imports, newest first. Failures older than a day show under the Failed filter.",
+    "empty": {
+      "description": "NZBs sent by Sonarr, Radarr and the other Arrs show up here while they import. Use Add NZBs to queue one yourself.",
+      "title": "No imports yet"
+    },
+    "error": {
+      "attempts_one": "{{count, number}} attempt",
+      "attempts_other": "{{count, number}} attempts",
+      "import_failed": "Import failed",
+      "last_attempt": "Last import attempt failed",
+      "next_try": "next try {{time}}",
+      "show": "Show error",
+      "stalled_one": "stalled {{count, number}} times",
+      "stalled_other": "stalled {{count, number}} times",
+      "stalled_once": "stalled once"
+    },
+    "filter": {
+      "any": "Any status",
+      "label": "Status"
+    },
+    "finished_at": "Finished {{time}}",
+    "importing": {
+      "estimating": "<step>{{step}}</step>. Estimating time left",
+      "progress": "Import progress",
+      "time_left": "{{time}} left"
+    },
+    "issues": {
+      "downloads": "Downloads",
+      "in_arr_one": "{{count, number}} in {{arr}}",
+      "in_arr_other": "{{count, number}} in {{arr}}",
+      "title_one": "{{count, number}} download needs you in the Arr before it can import",
+      "title_other": "{{count, number}} downloads need you in the Arr before they can import"
+    },
+    "jobs_size_one": "{{count, number}} job · {{size}}",
+    "jobs_size_other": "{{count, number}} jobs · {{size}}",
+    "no_results": {
+      "search": "No imports match “{{term}}” with this status.",
+      "status": "No imports have this status."
+    },
+    "partial": {
+      "note": "Stuck downloads past them wait until the queue is shorter, as does a download split across the end, if there is one.",
+      "read_more_one": "{{arr}}: reads the first {{count, number}} entries, and there may be more",
+      "read_more_other": "{{arr}}: reads the first {{count, number}} entries, and there may be more",
+      "read_of_total_one": "{{arr}}: reads the first {{read, number}} of {{count, number}} entries",
+      "read_of_total_other": "{{arr}}: reads the first {{read, number}} of {{count, number}} entries",
+      "title_several": "Some Arr queues are too long to read in full",
+      "title_several_maybe": "Some Arr queues may be too long to read in full",
+      "title_single": "The {{arr}} queue is too long to read in full",
+      "title_single_maybe": "The {{arr}} queue may be too long to read in full"
+    },
+    "pause_queue": "Pause queue",
+    "paused": {
+      "description": "No new import starts until you resume it; running imports finish.",
+      "title": "The queue is paused"
+    },
+    "quiet": {
+      "description": "Failed imports older than a day are hidden here.",
+      "show_failed": "Show failed imports",
+      "title": "Nothing in the last day"
+    },
+    "resume_queue": "Resume queue",
+    "retry": "Retry",
+    "search": "Search names",
+    "status": {
+      "completed": "Completed",
+      "failed": "Failed",
+      "importing": "Importing",
+      "paused": "Paused",
+      "queued": "Queued",
+      "retrying": "Retrying {{time}}",
+      "waiting": "Waiting"
+    },
+    "title": "Queue",
+    "toast": {
+      "queued_again": "Queued again"
     }
   },
   "settings": {

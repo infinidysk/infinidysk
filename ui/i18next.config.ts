@@ -15,11 +15,6 @@ export default defineConfig({
     acceptedTags: "all",
     acceptedAttributes: [...recommendedAcceptedAttributes, "hint", "message", "confirm", "submit", "empty", "add", "expected"],
     // Files whose text is not converted to message IDs yet. A conversion deletes its files from this list.
-    ignore: [
-      "src/pages/explorer.tsx",
-      "src/pages/health.tsx",
-      "src/pages/queue.tsx",
-      "src/par2.tsx",
-    ],
+    ignore: [],
   },
 });
