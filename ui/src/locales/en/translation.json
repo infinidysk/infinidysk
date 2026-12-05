@@ -89,8 +89,8 @@
     },
     "error": {
       "exists": "An admin account already exists. Reload the page to sign in.",
-      "server": "{{message}}.",
-      "server_log": "{{message}}. Check the server log for details.",
+      "server": "<server>{{message}}</server>.",
+      "server_log": "<server>{{message}}</server>. Check the server log for details.",
       "unreachable": "Cannot reach the server. Check that infinidysk is running, then try again.",
       "wrong": "Wrong username or password. The username is case-sensitive."
     },

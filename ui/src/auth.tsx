@@ -295,15 +295,18 @@ function UpgradeFailed({ status }: { status: Schemas["UpgradeStatus"] }) {
   );
 }
 
-function credentialsError(t: TFunction, error: Error, setup: boolean): string {
+function credentialsError(t: TFunction, error: Error, setup: boolean): ReactNode {
   if (!(error instanceof HttpError)) return t("auth.error.unreachable");
   if (error.status === 401 && !setup) return t("auth.error.wrong");
   if (error.status === 409) return t("auth.error.exists");
-  // The server's own message, in English.
+  // The server's own message, in English, so it is marked as English on a translated page.
   const message = error.message.charAt(0).toUpperCase() + error.message.slice(1);
-  return error.status === 400 || error.status === 403 || error.status === 429
-    ? t("auth.error.server", { message })
-    : t("auth.error.server_log", { message });
+  const server = <span lang="en" />;
+  return error.status === 400 || error.status === 403 || error.status === 429 ? (
+    <Trans i18nKey="auth.error.server" values={{ message }} components={{ server }} />
+  ) : (
+    <Trans i18nKey="auth.error.server_log" values={{ message }} components={{ server }} />
+  );
 }
 
 function Credentials({ setup, status }: { setup: boolean; status?: Schemas["AuthStatus"] }) {
@@ -458,7 +461,10 @@ function Credentials({ setup, status }: { setup: boolean; status?: Schemas["Auth
               </Button>
               {submit.isError && (
                 <div id="credentials-error">
-                  <Failure error={new Error(credentialsError(t, submit.error, setup))} />
+                  <Alert variant="destructive">
+                    <CircleAlert />
+                    <AlertDescription>{credentialsError(t, submit.error, setup)}</AlertDescription>
+                  </Alert>
                 </div>
               )}
             </>
