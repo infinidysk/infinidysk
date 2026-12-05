@@ -1651,6 +1651,17 @@ async fn a_part_found_under_an_article_listed_twice_on_another_provider_imports(
     let mut bytes = Vec::new();
     reader.read_to_end(&mut bytes).await.unwrap();
     assert!(bytes == data, "the clip reads back");
+    // Without the second provider, the third part is nowhere. Its place is filled and
+    // never served the fifth part's bytes; one of five segments is past the gap caps.
+    let vfs = vfs_on(&first, &db);
+    let (_, mut reader) = open(&vfs, "/content/tv/job/job.mkv").await;
+    let mut bytes = Vec::new();
+    let read = reader.read_to_end(&mut bytes).await;
+    assert!(
+        read.as_ref()
+            .is_err_and(|error| error.to_string().contains("unavailable")),
+        "{read:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -118,6 +118,9 @@ pub(super) async fn layout(
     for (id, held) in cached {
         job.hold(id, held);
     }
+    // A repeated listing is always measured: each place is a decoded offset. Untrusted, a
+    // read would play a copy posted elsewhere, and an id listed twice has one there.
+    let trusted = trusted || repeated;
     let end = sizes.iter().map(|&(_, size)| size).sum();
     let segments: Vec<Segment> = sizes
         .into_iter()
