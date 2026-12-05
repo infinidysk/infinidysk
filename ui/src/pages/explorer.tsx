@@ -828,7 +828,7 @@ function Details({
                       {segments && (
                         <Fact label={t("explorer.details.segments")}>
                           {segments.parts > 1
-                            ? t("explorer.details.segments_parts", { segments: segments.segments, parts: segments.parts })
+                            ? t("explorer.details.segments_parts", { segments: segments.segments, count: segments.parts })
                             : num(segments.segments)}
                           {segments.missing > 0 && (
                             <span className="text-destructive"> · {t("explorer.details.missing", { count: segments.missing })}</span>

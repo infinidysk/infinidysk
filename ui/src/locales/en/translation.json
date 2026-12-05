@@ -87,7 +87,8 @@
       "repair_started": "Repair started",
       "repair_title": "Repair via Arr?",
       "segments": "Segments",
-      "segments_parts": "{{segments, number}} in {{parts, number}} parts",
+      "segments_parts_one": "{{segments, number}} in {{count, number}} part",
+      "segments_parts_other": "{{segments, number}} in {{count, number}} parts",
       "size": "Size",
       "title": "File details"
     },
