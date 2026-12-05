@@ -1501,3 +1501,22 @@ async fn a_variable_turns_on_a_proxy_whose_host_and_login_are_saved() {
     assert_eq!(error.path(), Some("network.provider_proxy.host"));
     drop_db(db, &path).await;
 }
+
+#[test]
+fn the_unread_cleanup_key_must_differ_from_the_sab_key() {
+    let mut s = Settings::default();
+    s.sab.api_key = Secret("same".into());
+    s.sab.unread_api_key = Secret("same".into());
+    assert!(matches!(
+        s.validate(),
+        Err(Error::Invalid {
+            path: "sab.unread_api_key",
+            ..
+        })
+    ));
+    s.sab.unread_api_key = Secret("other".into());
+    assert!(s.validate().is_ok());
+    s.sab.api_key = Secret::default();
+    s.sab.unread_api_key = Secret::default();
+    assert!(s.validate().is_ok(), "both unset is the default");
+}

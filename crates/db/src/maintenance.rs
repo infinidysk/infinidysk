@@ -33,6 +33,7 @@ pub struct UnreadRoot {
     pub folder_category: String,
     /// The job's SAB category, while its history row lasts.
     pub history_category: Option<String>,
+    pub unread_consent: bool,
     /// When the download finished, Unix milliseconds: the later of the folder's creation
     /// and its history row, or the folder's creation once history is gone.
     pub completed_ms: i64,
@@ -104,7 +105,7 @@ macro_rules! unread_roots {
         concat!(
             "WITH roots AS ( \
                 SELECT d.id, d.job_id, d.path, c.name AS folder_category, \
-                    h.category AS history_category, \
+                    h.category AS history_category, d.unread_consent, \
                     CASE WHEN h.created_at > d.created_at THEN h.created_at \
                         ELSE d.created_at END AS completed_ms \
                 FROM items d JOIN items c ON c.id = d.parent_id \
@@ -115,7 +116,7 @@ macro_rules! unread_roots {
                     WHERE h2.download_dir = d.id AND h2.id <> d.job_id) \
                 AND NOT EXISTS (SELECT 1 FROM queue q WHERE q.id = d.job_id) ",
             $extra,
-            ") SELECT id, job_id, path, folder_category, history_category, completed_ms \
+            ") SELECT id, job_id, path, folder_category, history_category, unread_consent, completed_ms \
              FROM roots WHERE completed_ms <= $2 ORDER BY completed_ms, id"
         )
     };
@@ -132,18 +133,19 @@ const UNREAD_MEMBERS: &str = "WITH RECURSIVE sub (id) AS ( \
             WHERE other.download_dir = i.id AND other.id <> $2) AS other_history \
     FROM items i JOIN sub ON sub.id = i.id ORDER BY i.id";
 
-type UnreadRootRow = (Uuid, Uuid, String, String, Option<String>, i64);
+type UnreadRootRow = (Uuid, Uuid, String, String, Option<String>, bool, i64);
 
 type UnreadMemberRow = (Uuid, String, i16, Option<i64>, Option<i64>, bool, bool);
 
 fn unread_root(row: UnreadRootRow) -> UnreadRoot {
-    let (dir, job, path, folder_category, history_category, completed_ms) = row;
+    let (dir, job, path, folder_category, history_category, unread_consent, completed_ms) = row;
     UnreadRoot {
         dir: ItemId(dir),
         job: JobId(job),
         path,
         folder_category,
         history_category,
+        unread_consent,
         completed_ms,
     }
 }

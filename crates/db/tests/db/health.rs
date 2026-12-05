@@ -328,6 +328,8 @@ pub(super) async fn files_that_need_action(db: &Db) {
     );
     let summary = db.health_summary().await.expect("summary");
     assert!(summary.contains(&(HealthState::ActionNeeded, total)));
+    let all = db.action_needed_ids().await.expect("ids");
+    assert_eq!(all, [new.id, mid.id, old.id], "every file, in page order");
 }
 
 /// Writes for files that need action check the state in their own transaction: a file

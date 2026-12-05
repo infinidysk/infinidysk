@@ -687,6 +687,27 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/health/action-needed/ids": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /**
+         * The ids of every file that needs action, read at once for "Select all".
+         * @description One query reads them all. Paging through the list would miss a file when another one
+         *     leaves the state between two pages.
+         */
+        get: operations["get_action_needed_ids"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/health/par2": {
         parameters: {
             query?: never;
@@ -1843,6 +1864,10 @@ export interface components {
             requested?: components["schemas"]["UserRequestView"] | null;
             /** Format: int64 */
             size_bytes: number;
+        };
+        ActionNeededIds: {
+            /** @description Every file that needs action, newest first, in the order of the list. */
+            ids: string[];
         };
         ActionNeededPage: {
             /** @description Newest first. */
@@ -3196,8 +3221,7 @@ export interface components {
             scheduled: components["schemas"]["MaintenanceJob"][];
             /**
              * @description Remove unread downloads: the category folders under `/content` it may remove from,
-             *     matched case-insensitively as literal folder names; empty means every folder no Arr
-             *     downloads into.
+             *     matched case-insensitively as literal folder names; empty means every eligible folder.
              * @default []
              */
             unread_categories: string[];
@@ -4035,7 +4059,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a242c9-afb9-7346-8e86-6a186aea7de3
+             * @default 01a243bf-c591-7237-83e0-d084d7bc1b4f
              */
             id: string;
             /**
@@ -4649,6 +4673,11 @@ export interface components {
              * @default uncategorized
              */
             manual_category: string;
+            /**
+             * @description Optional, distinct key for clients that opt their URL submissions into unread cleanup.
+             * @default
+             */
+            unread_api_key: components["schemas"]["Secret"];
         };
         /** @description NNTP data received in a timed run: a warm-up, then the measured window. */
         Sample: {
@@ -4862,7 +4891,8 @@ export interface components {
              *         "tv",
              *         "movies"
              *       ],
-             *       "manual_category": "uncategorized"
+             *       "manual_category": "uncategorized",
+             *       "unread_api_key": ""
              *     }
              */
             sab: components["schemas"]["Sab"];
@@ -6783,6 +6813,25 @@ export interface operations {
             };
         };
     };
+    get_action_needed_ids: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ActionNeededIds"];
+                };
+            };
+        };
+    };
     get_par2_jobs: {
         parameters: {
             query?: never;
@@ -8166,7 +8215,7 @@ export interface operations {
             query?: never;
             header?: never;
             path: {
-                /** @description `sab.api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
+                /** @description `sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key` */
                 name: string;
             };
             cookie?: never;

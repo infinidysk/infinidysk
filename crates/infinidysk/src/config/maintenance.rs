@@ -19,8 +19,7 @@ pub struct Maintenance {
     /// FUSE or `WebDAV` for this many days.
     pub unread_days: u16,
     /// Remove unread downloads: the category folders under `/content` it may remove from,
-    /// matched case-insensitively as literal folder names; empty means every folder no Arr
-    /// downloads into.
+    /// matched case-insensitively as literal folder names; empty means every eligible folder.
     pub unread_categories: Vec<String>,
 }
 
@@ -123,8 +122,7 @@ pub enum MaintenanceJob {
     BackupDatabase,
     /// Deletes downloads nothing in the library folders points to.
     RemoveUnlinked,
-    /// Deletes downloads in category folders no Arr uses whose files nobody read for a
-    /// while.
+    /// Deletes eligible downloads whose files nobody read during the retention window.
     RemoveUnreadDownloads,
     /// Removes library links and STRM files whose download is gone, and has the Arr
     /// search for it again.

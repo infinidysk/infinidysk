@@ -224,7 +224,7 @@
     await show({ ...idle, last });
     check(notice().getAttribute("role") === "alert", "A rollback must be announced");
     check(notice().textContent.includes("2.1.0 was not installed"), "The rollback must name the version");
-    check(notice().textContent.includes("went back to the previous version"), "The rollback must say what runs now");
+    check(notice().textContent.includes("The previous version is running again."), "The rollback must say what runs now");
     // A reason a later version writes still gets a sentence.
     await show({ ...idle, last: { ...last, reason: "a_later_word", at_ms: 30 } });
     check(notice().textContent.includes("The update did not finish."), "An unknown reason needs a fallback");

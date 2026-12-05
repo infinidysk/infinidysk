@@ -346,6 +346,63 @@ fn nothing_goes_back_after_a_schema_change() {
 }
 
 #[test]
+fn old_files_put_back_by_hand_end_the_update_as_a_failed_start() {
+    for rollback in [Rollback::Files, Rollback::None] {
+        let fixture = Fixture::new();
+        fixture.plan(rollback);
+        fixture.swap();
+        // The new version started, and the admin stopped it before it was ready: a hung
+        // schema change, say. The stop is excused, so it no longer counts as a start.
+        let Start::Candidate(guard) = fixture.start(TO) else {
+            panic!("the new version is no candidate");
+        };
+        guard.candidate().excuse();
+        drop(guard);
+        assert_eq!(fixture.marker().starts, 0);
+        // The admin moved the kept files back, as the warning and the docs say.
+        for name in FILES {
+            fs::rename(fixture.kept().join(name), fixture.install.join(name)).unwrap();
+        }
+        fixture.start_until_it_serves();
+        let marker = fixture.marker();
+        assert_eq!(marker.state, State::RolledBack);
+        // Not `interrupted`: that says the new version never ran and nothing changed.
+        assert_eq!(marker.reason.as_deref(), Some("start_failed"));
+        assert!(marker.detail.unwrap_or_default().contains("by hand"));
+        assert_eq!(fixture.installed(), FROM);
+        assert!(!marker.backup_dir.exists());
+        assert!(!marker.stage_dir.exists());
+    }
+}
+
+/// The new version gave up and started the kept binary, but `rolling_back` never reached
+/// the disk: the kept binary finds `pending`, and nobody put anything back by hand.
+#[test]
+fn the_kept_binary_that_finds_pending_ends_the_update_as_a_failed_start() {
+    // With `started` unwritten too, the write of the start itself failed.
+    for started in [true, false] {
+        let fixture = Fixture::new();
+        fixture.plan(Rollback::Files);
+        fixture.swap();
+        fixture.set_marker(|marker| {
+            marker.starts = u32::from(started);
+            marker.started = started;
+        });
+        let kept = fixture.kept().join(BINARY);
+        let Start::Exec(next) = on_start(&fixture.config, &kept, FROM) else {
+            panic!("the kept binary did not put its files back");
+        };
+        assert_eq!(next, fixture.exe);
+        let marker = fixture.marker();
+        assert_eq!(marker.state, State::RolledBack);
+        assert_eq!(marker.reason.as_deref(), Some("start_failed"));
+        assert!(!marker.detail.unwrap_or_default().contains("by hand"));
+        fixture.start_until_it_serves();
+        assert_eq!(fixture.installed(), FROM);
+    }
+}
+
+#[test]
 fn a_stop_signal_before_the_files_change_ends_the_update() {
     let fixture = Fixture::new();
     fixture.plan(Rollback::Files);

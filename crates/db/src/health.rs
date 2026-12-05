@@ -24,6 +24,13 @@ macro_rules! files_in_state {
 
 const STATE_COUNT: &str = concat!("SELECT CAST(COUNT(*) AS BIGINT) ", files_in_state!());
 
+/// The ids of every file in state `$1`, newest first, in the order of [`STATE_PAGE`].
+const STATE_IDS: &str = concat!(
+    "SELECT id ",
+    files_in_state!(),
+    " ORDER BY created_at DESC, id DESC"
+);
+
 /// One page of the files in state `$1` (`$3` rows from `$4`), newest first, each with its
 /// newest check and the message of its newest check whose repair step is `$5`.
 const STATE_PAGE: &str = concat!(
@@ -769,6 +776,18 @@ impl Db {
         Ok(count.cast_unsigned())
     }
 
+    /// The ids of every file that needs action, newest first. One query reads them all, so
+    /// a file that leaves the state while they are read cannot move another out of view,
+    /// as it can between pages.
+    pub async fn action_needed_ids(&self) -> Result<Vec<ItemId>, Error> {
+        let ids: Vec<Uuid> = on!(self, pool => sqlx::query_scalar(STATE_IDS)
+            .bind(HealthState::ActionNeeded as i16)
+            .bind(ItemKind::Directory as i16)
+            .fetch_all(pool)
+            .await?);
+        Ok(ids.into_iter().map(ItemId).collect())
+    }
+
     /// Remembers, at `now`, a release we asked an Arr to replace until `expires_at`, by
     /// name and article ids. A name is remembered once while it is rejected: rejecting it
     /// again adds the ids to what is remembered and only moves its expiry later, so a
@@ -1170,6 +1189,8 @@ mod tests {
         let state = HealthState::ActionNeeded as i64;
         let directory = ItemKind::Directory as i64;
         assert_eq!(plan(STATE_COUNT, &[state, directory]).await, [search]);
+        let ids = plan(STATE_IDS, &[state, directory]).await;
+        assert_eq!(ids[0], search, "{ids:?}");
         let page = plan(STATE_PAGE, &[state, directory, 50, 0, 3]).await;
         assert!(page.iter().any(|step| step == search), "{page:?}");
         assert!(!page.iter().any(|step| step == "SCAN items"), "{page:?}");

@@ -75,7 +75,7 @@ const reasons: Record<Schemas["UpdateFailure"], string> = {
   no_way_back: "The new version did not start after it changed the database. The logs give the steps to go back.",
   interrupted: "infinidysk stopped before the new version was installed. Nothing changed.",
   swap_failed: "The files could not be replaced. The previous version is still installed.",
-  start_failed: "The new version did not start, so infinidysk went back to the previous version.",
+  start_failed: "The new version did not start. The previous version is running again.",
   start_timeout: "The new version was not ready in time, so infinidysk went back to the previous version.",
 };
 

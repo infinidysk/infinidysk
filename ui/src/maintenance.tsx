@@ -48,8 +48,8 @@ export const jobCopy: Record<Job, { title: string; blurb: string; tip: string; c
   },
   "remove-unread-downloads": {
     title: "Remove unread downloads",
-    blurb: "Deletes whole downloads in category folders no Arr uses once nobody played them for a while.",
-    tip: "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. It only looks at category folders under /content that no enabled Arr downloads into, and only the folders you list, if you list any. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
+    blurb: "Deletes eligible downloads once nobody played them for a while.",
+    tip: "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
     confirm: "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
     noun: "download",
   },
@@ -349,7 +349,7 @@ function UnreadScope({
             <Locked locked={locked("maintenance.unread_categories")} />
           </>
         }
-        hint="Folder names under /content, as they appear there, one per entry; case does not matter. A folder an enabled Arr downloads into is never included, even when listed."
+        hint="Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed."
         error={invalid("maintenance.unread_categories")}
       >
         <TextList
@@ -358,7 +358,7 @@ function UnreadScope({
           onChange={(unread_categories) => onChange({ ...value, unread_categories })}
           item="Category folder"
           placeholder="manual"
-          empty="All unowned category folders"
+          empty="All eligible category folders"
         />
       </Field>
     </div>

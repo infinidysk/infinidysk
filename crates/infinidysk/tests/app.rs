@@ -2902,6 +2902,14 @@ async fn lists_the_files_that_need_action_a_page_at_a_time() {
     assert_eq!(file["requested"], Value::Null);
     assert_eq!(page["in_progress"], 0);
 
+    // Select all reads every id in one answer, in list order.
+    let get = admin_request("GET", "/api/v1/health/action-needed/ids", "");
+    let (code, body) = send(addr, &get).await;
+    assert_eq!(code, "HTTP/1.1 200 OK");
+    let all: Value = serde_json::from_str(&body).unwrap();
+    let newest_first: Vec<_> = ids.iter().rev().map(ToString::to_string).collect();
+    assert_eq!(all["ids"], serde_json::json!(newest_first));
+
     db.close().await;
     cancel.cancel();
     server.await.unwrap().unwrap();

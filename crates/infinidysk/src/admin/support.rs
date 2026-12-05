@@ -658,6 +658,7 @@ impl Redactor {
     fn new(settings: &Settings) -> Self {
         let mut secrets: Vec<String> = [
             &settings.sab.api_key,
+            &settings.sab.unread_api_key,
             &settings.auth.api_key,
             &settings.auth.session_key,
             &settings.auth.oidc.client_secret,
