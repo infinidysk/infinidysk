@@ -1,10 +1,11 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRight, Download, Info, Loader2, Pause, Play, RotateCcw, Search, Trash2, TriangleAlert, Upload } from "lucide-react";
 import { type ReactNode, useRef, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { toast } from "sonner";
 import { api, body, type Schemas } from "../api/client";
-import { ago, bytes, duration, num, pct, stamp } from "../format";
+import { ago, bytes, duration, pct, stamp } from "../format";
 import { useSettings } from "../settings";
 import { cn } from "@/lib/utils";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -20,6 +21,7 @@ const RING = 2 * Math.PI * 6;
 const DAY_MS = 24 * 60 * 60 * 1000;
 
 function Importing({ id }: { id: string }) {
+  const { t } = useTranslation();
   // Kept fresh by the `live` server-sent event every 2 s.
   const live = useQuery({
     queryKey: ["live"],
@@ -31,7 +33,7 @@ function Importing({ id }: { id: string }) {
     return (
       <span className="text-primary inline-flex items-center gap-2">
         <Loader2 className="size-3.5 animate-spin" />
-        Importing
+        {t("queue.status.importing")}
       </span>
     );
   }
@@ -39,13 +41,13 @@ function Importing({ id }: { id: string }) {
   return (
     <span
       className="text-primary inline-flex items-center gap-2 tabular-nums"
-      title={eta ? progress.step : `${progress.step}. Estimating time left`}
+      title={eta ? progress.step : t("queue.importing.estimating", { step: progress.step })}
     >
       <svg
         viewBox="0 0 16 16"
         className="size-3.5 shrink-0 -rotate-90"
         role="progressbar"
-        aria-label="Import progress"
+        aria-label={t("queue.importing.progress")}
         aria-valuemin={0}
         aria-valuemax={100}
         aria-valuenow={progress.percent}
@@ -64,33 +66,34 @@ function Importing({ id }: { id: string }) {
         />
       </svg>
       {pct(progress.percent)}
-      {eta && <span className="text-muted-foreground hidden sm:inline">· {eta} left</span>}
+      {eta && <span className="text-muted-foreground hidden sm:inline">· {t("queue.importing.time_left", { time: eta })}</span>}
     </span>
   );
 }
 
 function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
+  const { t } = useTranslation();
   switch (job.status) {
     case "importing":
       return <Importing id={job.id} />;
     case "waiting":
       return (
-        <span title={job.retry_at ? `Retrying ${stamp(job.retry_at)}` : undefined}>
+        <span title={job.retry_at ? t("queue.status.retrying", { time: stamp(job.retry_at) }) : undefined}>
           <Status tone="warning" compact>
-            Waiting
+            {t("queue.status.waiting")}
           </Status>
         </span>
       );
     case "paused":
       return (
         <Status tone="muted" compact>
-          Paused
+          {t("queue.status.paused")}
         </Status>
       );
     default:
       return (
         <Status tone="muted" compact>
-          Queued
+          {t("queue.status.queued")}
         </Status>
       );
   }
@@ -102,10 +105,12 @@ function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
  * jobs that share a long prefix stay distinguishable on a phone.
  */
 /** Size and relative time for the phone layout, with the absolute time on hover like the wide-screen cells. */
-function Meta({ bytes: size, at, verb }: { bytes: number; at: number; verb: "Added" | "Finished" }) {
+function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finished?: boolean }) {
+  const { t } = useTranslation();
+  const when = finished ? t("queue.finished_at", { time: stamp(at) }) : t("queue.added_at", { time: stamp(at) });
   return (
     <>
-      {bytes(size)} · <span title={`${verb} ${stamp(at)}`}>{ago(at)}</span>
+      {bytes(size)} · <span title={when}>{ago(at)}</span>
     </>
   );
 }
@@ -125,7 +130,7 @@ function Name({ name, href, reason, meta }: { name: string; href?: string; reaso
       )}
       {meta && <div className="text-muted-foreground text-xs tabular-nums sm:hidden">{meta}</div>}
       {reason && (
-        <div className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
+        <div lang="en" className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
           {reason}
         </div>
       )}
@@ -149,11 +154,12 @@ function ErrorDetails({
   note?: string;
   onRetry?: () => void;
 }) {
+  const { t } = useTranslation();
   const [open, setOpen] = useState(false);
   return (
     <span className="inline-flex items-center gap-1">
       {status}
-      <IconButton size="icon-xs" className="text-muted-foreground" label="Show error" onClick={() => setOpen(true)}>
+      <IconButton size="icon-xs" className="text-muted-foreground" label={t("queue.error.show")} onClick={() => setOpen(true)}>
         <Info />
       </IconButton>
       <Dialog open={open} onOpenChange={setOpen}>
@@ -164,7 +170,7 @@ function ErrorDetails({
               <ReleaseName name={name} />
             </DialogDescription>
           </DialogHeader>
-          <div className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs wrap-anywhere whitespace-pre-wrap">
+          <div lang="en" className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs wrap-anywhere whitespace-pre-wrap">
             {message}
           </div>
           {note && <p className="text-muted-foreground text-xs">{note}</p>}
@@ -178,10 +184,10 @@ function ErrorDetails({
                 }}
               >
                 <RotateCcw />
-                Retry
+                {t("queue.retry")}
               </Button>
             )}
-            <Button onClick={() => setOpen(false)}>Close</Button>
+            <Button onClick={() => setOpen(false)}>{t("common.close")}</Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -191,6 +197,7 @@ function ErrorDetails({
 
 /** Picks NZB files and queues each under the chosen category. */
 function AddNzbs() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const settings = useSettings();
   const input = useRef<HTMLInputElement>(null);
@@ -218,7 +225,7 @@ function AddNzbs() {
       return queued;
     },
     onSuccess: (queued) => {
-      if (queued > 0) toast.success(`Queued ${num(queued)} ${queued === 1 ? "NZB" : "NZBs"} in ${chosen}`);
+      if (queued > 0) toast.success(t("queue.add.queued", { count: queued, category: chosen }));
     },
     onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
   });
@@ -226,12 +233,15 @@ function AddNzbs() {
   return (
     <div className="flex items-center gap-2">
       <Select value={chosen ?? ""} onValueChange={setCategory} disabled={!sab}>
-        <SelectTrigger size="sm" className="max-w-56" aria-label="Category for new NZBs">
-          <SelectValue placeholder="Category">
+        <SelectTrigger size="sm" className="max-w-56" aria-label={t("queue.add.category_label")}>
+          <SelectValue placeholder={t("queue.add.category")}>
             {chosen && (
               <span className="truncate">
-                <span className="text-muted-foreground">Category </span>
-                {chosen}
+                <Trans
+                  i18nKey="queue.add.category_value"
+                  values={{ category: chosen }}
+                  components={{ muted: <span className="text-muted-foreground" /> }}
+                />
               </span>
             )}
           </SelectValue>
@@ -246,7 +256,7 @@ function AddNzbs() {
       </Select>
       <Button size="sm" disabled={!sab || upload.isPending} onClick={() => input.current?.click()}>
         {upload.isPending ? <Loader2 className="animate-spin" /> : <Upload />}
-        Add NZBs
+        {t("queue.add.button")}
       </Button>
       <input
         ref={input}
@@ -266,6 +276,7 @@ function AddNzbs() {
 
 /** Finished downloads an Arr will not import for a reason only the user can settle, counted per Arr, and Arr queues too long to read in full. */
 function ArrIssues() {
+  const { t } = useTranslation();
   const status = useQuery({
     queryKey: ["arr-status"],
     queryFn: () => body(api.GET("/api/v1/arr/status")),
@@ -283,16 +294,23 @@ function ArrIssues() {
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {partial.length === 1 ? `The ${partial[0]?.arr} queue` : "Some Arr queues"}{" "}
-            {partial.some((p) => p.total == null) ? "may be" : partial.length === 1 ? "is" : "are"} too long to read in full
+            {partial.length === 1
+              ? partial.some((p) => p.total == null)
+                ? t("queue.partial.title_single_maybe", { arr: partial[0]?.arr })
+                : t("queue.partial.title_single", { arr: partial[0]?.arr })
+              : partial.some((p) => p.total == null)
+                ? t("queue.partial.title_several_maybe")
+                : t("queue.partial.title_several")}
           </AlertTitle>
           <AlertDescription>
             {partial.map((p) => (
               <div key={p.arr}>
-                {p.arr}: reads the first {num(p.read)} {p.total != null ? `of ${num(p.total)} entries` : "entries, and there may be more"}
+                {p.total != null
+                  ? t("queue.partial.read_of_total", { arr: p.arr, read: p.read, count: p.total })
+                  : t("queue.partial.read_more", { arr: p.arr, count: p.read })}
               </div>
             ))}
-            <div>Stuck downloads past them wait until the queue is shorter, as does a download split across the end, if there is one.</div>
+            <div>{t("queue.partial.note")}</div>
           </AlertDescription>
         </Alert>
       )}
@@ -300,14 +318,14 @@ function ArrIssues() {
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
           <AlertTitle>
-            {issues.length === 1 ? "1 download needs you in the Arr before it can import" : `${num(issues.length)} downloads need you in the Arr before they can import`}
+            {t("queue.issues.title", { count: issues.length })}
           </AlertTitle>
           <AlertDescription>
-            <div>{instances.map((i) => `${num(i.downloads.length)} in ${i.name}`).join(" · ")}</div>
+            <div>{instances.map((i) => t("queue.issues.in_arr", { count: i.downloads.length, arr: i.name })).join(" · ")}</div>
             <Collapsible className="group/issues w-full">
               <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative mt-2 flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
                 <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/issues:rotate-90" />
-                Downloads
+                {t("queue.issues.downloads")}
               </CollapsibleTrigger>
               <CollapsibleContent>
                 <ul className="w-full divide-y">
@@ -318,7 +336,7 @@ function ArrIssues() {
                         <span className="text-muted-foreground"> · {issue.arr}</span>
                       </div>
                       {issue.messages.map((m, j) => (
-                        <div key={j} className="truncate text-xs" title={m}>
+                        <div key={j} lang="en" className="truncate text-xs" title={m}>
                           {m}
                         </div>
                       ))}
@@ -336,6 +354,7 @@ function ArrIssues() {
 
 /** Active jobs first, then finished ones, paged as one list. */
 export function Queue() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const [offset, setOffset] = useState(0);
   const [search, setSearch] = useState("");
@@ -384,7 +403,7 @@ export function Queue() {
   });
   const retry = useMutation({
     mutationFn: (id: string) => body(api.POST("/api/v1/history/{id}/retry", { params: { path: { id } } })),
-    onSuccess: () => toast.success("Queued again"),
+    onSuccess: () => toast.success(t("queue.toast.queued_again")),
     onSettled: () => client.invalidateQueries({ queryKey: ["queue"] }),
   });
   const removeError = removeJob.error ?? removeHistory.error ?? retry.error ?? setPaused.error ?? pauseJob.error;
@@ -407,13 +426,15 @@ export function Queue() {
   return (
     <>
       <PageHeader
-        title="Queue"
-        description="NZBs importing now, then finished imports, newest first. Failures older than a day show under the Failed filter."
+        title={t("queue.title")}
+        description={t("queue.description")}
       >
         {queue.data && queue.data.length > 0 && (
           <span className="text-muted-foreground whitespace-nowrap tabular-nums">
-            {num(queue.data.length)} {queue.data.length === 1 ? "job" : "jobs"} ·{" "}
-            {bytes(queue.data.reduce((sum, job) => sum + job.total_bytes, 0))}
+            {t("queue.jobs_size", {
+              count: queue.data.length,
+              size: bytes(queue.data.reduce((sum, job) => sum + job.total_bytes, 0)),
+            })}
           </span>
         )}
         {paused.data && (
@@ -424,7 +445,7 @@ export function Queue() {
             onClick={() => setPaused.mutate(!paused.data.paused)}
           >
             {paused.data.paused ? <Play /> : <Pause />}
-            {paused.data.paused ? "Resume queue" : "Pause queue"}
+            {paused.data.paused ? t("queue.resume_queue") : t("queue.pause_queue")}
           </Button>
         )}
         <AddNzbs />
@@ -432,8 +453,8 @@ export function Queue() {
       {paused.data?.paused && (
         <Alert className="mb-6">
           <TriangleAlert className="text-warning-text" />
-          <AlertTitle>The queue is paused</AlertTitle>
-          <AlertDescription>No new import starts until you resume it; running imports finish.</AlertDescription>
+          <AlertTitle>{t("queue.paused.title")}</AlertTitle>
+          <AlertDescription>{t("queue.paused.description")}</AlertDescription>
         </Alert>
       )}
       {removeError && <Failure error={removeError} className="mb-6" />}
@@ -443,7 +464,7 @@ export function Queue() {
       ) : !queue.data || !history.data || (blank && !anyHistory.data && !anyHistory.isError) ? (
         <Loading />
       ) : blank && !anyHistory.isError && !anyHistory.isFetching && anyHistory.data?.length === 0 ? (
-        <Empty title="No imports yet">NZBs sent by Sonarr, Radarr and the other Arrs show up here while they import. Use Add NZBs to queue one yourself.</Empty>
+        <Empty title={t("queue.empty.title")}>{t("queue.empty.description")}</Empty>
       ) : (
         <>
           <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -451,8 +472,8 @@ export function Queue() {
               <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden />
               <Input
                 className="pl-8"
-                placeholder="Search names"
-                aria-label="Search names"
+                placeholder={t("queue.search")}
+                aria-label={t("queue.search")}
                 value={search}
                 onChange={(e) => {
                   setSearch(e.target.value);
@@ -467,31 +488,33 @@ export function Queue() {
                 setOffset(0);
               }}
             >
-              <SelectTrigger className="w-36" aria-label="Status">
+              <SelectTrigger className="w-36" aria-label={t("queue.filter.label")}>
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value="any">Any status</SelectItem>
-                <SelectItem value="completed">Completed</SelectItem>
-                <SelectItem value="failed">Failed</SelectItem>
+                <SelectItem value="any">{t("queue.filter.any")}</SelectItem>
+                <SelectItem value="completed">{t("queue.status.completed")}</SelectItem>
+                <SelectItem value="failed">{t("queue.status.failed")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           {blank && anyHistory.error && <Failure error={anyHistory.error} className="mb-3 break-all" />}
           {blank ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
-              <p className="font-medium">Nothing in the last day</p>
-              <p className="text-muted-foreground mt-1">Failed imports older than a day are hidden here.</p>
+              <p className="font-medium">{t("queue.quiet.title")}</p>
+              <p className="text-muted-foreground mt-1">{t("queue.quiet.description")}</p>
               <Button variant="outline" size="sm" className="mt-4" onClick={() => setStatus("failed")}>
-                Show failed imports
+                {t("queue.quiet.show_failed")}
               </Button>
             </div>
           ) : offset === 0 && active.length === 0 && finished.length === 0 ? (
             <div className="rounded-lg border border-dashed px-6 py-10 text-center">
-              <p className="font-medium">No results found</p>
-              <p className="text-muted-foreground mt-1">{term ? <>No imports match “{term}” with this status.</> : "No imports have this status."}</p>
+              <p className="font-medium">{t("common.no_results")}</p>
+              <p className="text-muted-foreground mt-1">
+                {term ? t("queue.no_results.search", { term }) : t("queue.no_results.status")}
+              </p>
               <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-                Clear filters
+                {t("common.clear_filters")}
               </Button>
             </div>
           ) : (
@@ -500,42 +523,42 @@ export function Queue() {
                 <Table>
                   <TableHeader>
                     <TableRow>
-                      <TableHead>Name</TableHead>
-                      <TableHead className="hidden w-32 md:table-cell">Category</TableHead>
-                      <TableHead className="hidden w-24 text-right sm:table-cell">Size</TableHead>
+                      <TableHead>{t("queue.column.name")}</TableHead>
+                      <TableHead className="hidden w-32 md:table-cell">{t("queue.column.category")}</TableHead>
+                      <TableHead className="hidden w-24 text-right sm:table-cell">{t("queue.column.size")}</TableHead>
                       <TableHead>
-                        <span className="sr-only sm:not-sr-only">Status</span>
+                        <span className="sr-only sm:not-sr-only">{t("queue.column.status")}</span>
                       </TableHead>
                       <TableHead className="hidden w-24 text-right lg:table-cell">
                         <span className="inline-flex items-center gap-1">
-                          Took
-                          <InfoTip label="About Took">How long the download took. A dash means under a second, or not recorded.</InfoTip>
+                          {t("queue.column.took")}
+                          <InfoTip label={t("queue.column.took_about")}>{t("queue.column.took_hint")}</InfoTip>
                         </span>
                       </TableHead>
-                      <TableHead className="hidden w-28 sm:table-cell">Time</TableHead>
+                      <TableHead className="hidden w-28 sm:table-cell">{t("queue.column.time")}</TableHead>
                       <TableHead className="w-20">
-                        <span className="sr-only">Actions</span>
+                        <span className="sr-only">{t("common.actions")}</span>
                       </TableHead>
                     </TableRow>
                   </TableHeader>
                   <TableBody>
                     {active.map((job) => (
                       <TableRow key={job.id}>
-                        <Name name={job.name} meta={<Meta bytes={job.total_bytes} at={job.created_at} verb="Added" />} />
+                        <Name name={job.name} meta={<Meta bytes={job.total_bytes} at={job.created_at} />} />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
                         <TableCell>
                           {job.last_error && job.status !== "importing" ? (
                             <ErrorDetails
                               status={<JobStatus job={job} />}
-                              title="Last import attempt failed"
+                              title={t("queue.error.last_attempt")}
                               name={job.name}
                               message={job.last_error}
                               note={
                                 [
-                                  job.attempts > 1 && `${num(job.attempts)} attempts`,
-                                  job.stuck_count > 0 && `stalled ${job.stuck_count === 1 ? "once" : `${num(job.stuck_count)} times`}`,
-                                  job.retry_at && `next try ${stamp(job.retry_at)}`,
+                                  job.attempts > 1 && t("queue.error.attempts", { count: job.attempts }),
+                                  job.stuck_count > 0 && t("queue.error.stalled", { count: job.stuck_count }),
+                                  job.retry_at && t("queue.error.next_try", { time: stamp(job.retry_at) }),
                                 ]
                                   .filter(Boolean)
                                   .join(" · ") || undefined
@@ -546,7 +569,7 @@ export function Queue() {
                           )}
                         </TableCell>
                         <TableCell className="text-muted-foreground hidden text-right lg:table-cell">–</TableCell>
-                        <TableCell className="text-muted-foreground hidden sm:table-cell" title={`Added ${stamp(job.created_at)}`}>
+                        <TableCell className="text-muted-foreground hidden sm:table-cell" title={t("queue.added_at", { time: stamp(job.created_at) })}>
                           {ago(job.created_at)}
                         </TableCell>
                         <TableCell>
@@ -554,17 +577,17 @@ export function Queue() {
                             name={job.name}
                             actions={[
                               job.status !== "importing" && {
-                                label: job.status === "paused" ? "Resume" : "Pause",
+                                label: job.status === "paused" ? t("queue.action.resume") : t("queue.action.pause"),
                                 icon: job.status === "paused" ? <Play /> : <Pause />,
                                 disabled: pauseJob.isPending,
                                 onSelect: () => pauseJob.mutate({ id: job.id, value: job.status !== "paused" }),
                               },
-                              { label: "Download NZB", icon: <Download />, href: `/api/v1/queue/${job.id}/nzb` },
+                              { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/queue/${job.id}/nzb` },
                               {
-                                label: "Remove",
+                                label: t("queue.action.remove"),
                                 icon: <Trash2 />,
                                 onSelect: () => removeJob.mutate(job.id),
-                                confirm: { title: "Remove from queue?", message: job.name, confirm: "Remove" },
+                                confirm: { title: t("queue.action.remove_queue_title"), message: job.name, confirm: t("queue.action.remove") },
                               },
                             ]}
                           />
@@ -577,37 +600,37 @@ export function Queue() {
                           name={job.name}
                           href={job.status === "completed" && job.path ? `/explorer?${new URLSearchParams({ search: `${job.path}/` })}` : undefined}
                           reason={job.status === "failed" ? job.fail_message?.split("\n", 1)[0] : undefined}
-                          meta={<Meta bytes={job.total_bytes} at={job.created_at} verb="Finished" />}
+                          meta={<Meta bytes={job.total_bytes} at={job.created_at} finished />}
                         />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
                         <TableCell>
                           {job.status === "completed" ? (
                             <Status tone="success" compact>
-                              Completed
+                              {t("queue.status.completed")}
                             </Status>
                           ) : job.fail_message ? (
                             <ErrorDetails
                               status={
                                 <Status tone="destructive" compact>
-                                  Failed
+                                  {t("queue.status.failed")}
                                 </Status>
                               }
-                              title="Import failed"
+                              title={t("queue.error.import_failed")}
                               name={job.name}
                               message={job.fail_message}
                               onRetry={() => retry.mutate(job.id)}
                             />
                           ) : (
                             <Status tone="destructive" compact>
-                              Failed
+                              {t("queue.status.failed")}
                             </Status>
                           )}
                         </TableCell>
                         <TableCell className="text-muted-foreground hidden text-right tabular-nums lg:table-cell">
                           {job.download_seconds > 0 ? duration(job.download_seconds) : "–"}
                         </TableCell>
-                        <TableCell className="text-muted-foreground hidden sm:table-cell" title={`Finished ${stamp(job.created_at)}`}>
+                        <TableCell className="text-muted-foreground hidden sm:table-cell" title={t("queue.finished_at", { time: stamp(job.created_at) })}>
                           {ago(job.created_at)}
                         </TableCell>
                         <TableCell>
@@ -615,20 +638,20 @@ export function Queue() {
                             name={job.name}
                             actions={[
                               job.status === "failed" && {
-                                label: "Retry",
+                                label: t("queue.retry"),
                                 icon: <RotateCcw />,
                                 disabled: retry.isPending,
                                 onSelect: () => retry.mutate(job.id),
                               },
-                              { label: "Download NZB", icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
+                              { label: t("queue.action.download_nzb"), icon: <Download />, href: `/api/v1/history/${job.id}/nzb` },
                               {
-                                label: "Remove",
+                                label: t("queue.action.remove"),
                                 icon: <Trash2 />,
                                 onSelect: () => removeHistory.mutate(job.id),
                                 confirm: {
-                                  title: "Remove from history?",
-                                  message: "The imported files stay in place; only the history entry goes.",
-                                  confirm: "Remove",
+                                  title: t("queue.action.remove_history_title"),
+                                  message: t("queue.action.remove_history_message"),
+                                  confirm: t("queue.action.remove"),
                                 },
                               },
                             ]}
