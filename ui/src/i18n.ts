@@ -40,11 +40,19 @@ export function storedLanguage(): string | undefined {
   return stored != null && (tags.includes(stored) || stored === "cimode") ? stored : undefined;
 }
 
-/** Stores the choice (`undefined` follows the browser again) and reloads, so the whole page uses the new language. */
-export function setLanguage(tag: string | undefined) {
-  if (tag === undefined) localStorage.removeItem(KEY);
-  else localStorage.setItem(KEY, tag);
+/**
+ * Stores the choice (`undefined` follows the browser again) and reloads, so the whole page uses the new language.
+ * False when the browser refuses to store it (storage full or blocked); the page then stays as it is.
+ */
+export function setLanguage(tag: string | undefined): boolean {
+  try {
+    if (tag === undefined) localStorage.removeItem(KEY);
+    else localStorage.setItem(KEY, tag);
+  } catch {
+    return false;
+  }
   window.location.reload();
+  return true;
 }
 
 /** The stored choice, else the first browser language the UI ships, else English. */

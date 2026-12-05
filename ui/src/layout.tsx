@@ -2,6 +2,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Component, type ReactNode, Suspense, useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link, NavLink, Outlet, useLocation } from "react-router";
+import { toast } from "sonner";
 import {
   Activity,
   ChartColumn,
@@ -287,7 +288,9 @@ function Account() {
         <DropdownMenuLabel>{t("layout.language.label")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup
           value={storedLanguage() ?? "browser"}
-          onValueChange={(value) => setLanguage(value === "browser" ? undefined : value)}
+          onValueChange={(value) => {
+            if (!setLanguage(value === "browser" ? undefined : value)) toast.error(t("layout.language.not_saved"));
+          }}
         >
           <DropdownMenuRadioItem value="browser">
             <Languages /> {t("layout.language.browser")}
