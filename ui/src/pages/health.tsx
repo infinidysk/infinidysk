@@ -413,11 +413,11 @@ function Attention() {
     },
   });
   /**
-   * A single re-check runs at once, once the settings say what it can lead to; every other action asks first and acts on
+   * A single re-check runs at once only when the settings rule out a delete; every other action asks first and acts on
    * the ids it asked about.
    */
   const start = (action: Action, ids: string[]) =>
-    action === "check" && ids.length === 1 && settings
+    action === "check" && ids.length === 1 && deletesUnowned === false
       ? act.mutate({ action, ids })
       : setAsking({ action, ids });
   const selectAll = async () => {
@@ -441,6 +441,9 @@ function Attention() {
   const chosen = [...selected];
   const busy = act.isPending;
   const pending = (action: Action) => busy && act.variables.action === action;
+  // After Previous or Next, the old page's rows stay on screen until the new page arrives. They are not the page the
+  // pager names, so nothing selects them or acts on them meanwhile.
+  const stale = list.isPlaceholderData;
   const dialog = asking && confirmation(asking.action, asking.ids.length, autoRepair, deletesUnowned, removesDeadLinks);
   const closeDialog = (open: boolean) => !open && setAsking(undefined);
   const confirmAsked = () => asking && act.mutate(asking);
@@ -483,7 +486,8 @@ function Attention() {
           selectingAll={selectingAll}
           idle={
             <span>
-              {files(total)} · showing {offset + 1}–{offset + page.length}
+              {files(total)} ·{" "}
+              {stale ? `loading page ${Math.floor(offset / PAGE) + 1}` : `showing ${offset + 1}–${offset + page.length}`}
             </span>
           }
         >
@@ -526,6 +530,7 @@ function Attention() {
                     selected={selected}
                     onChange={setSelected}
                     label="Select every file on this page"
+                    disabled={stale}
                   />
                 </TableHead>
                 <TableHead>Item</TableHead>
@@ -546,6 +551,7 @@ function Attention() {
                       <Checkbox
                         aria-label={`Select ${file.name}`}
                         checked={selected.has(id)}
+                        disabled={stale}
                         onCheckedChange={(on) =>
                           setSelected((current) => {
                             const next = new Set(current);
@@ -572,14 +578,14 @@ function Attention() {
                       <RowActions
                         name={file.name}
                         actions={[
-                          { label: "Re-check health", icon: <Stethoscope />, disabled: busy, onSelect: () => start("check", [id]) },
+                          { label: "Re-check health", icon: <Stethoscope />, disabled: busy || stale, onSelect: () => start("check", [id]) },
                           autoRepair !== false && {
                             label: "Try another replacement",
                             icon: <Wrench />,
-                            disabled: busy,
+                            disabled: busy || stale,
                             onSelect: () => start("repair", [id]),
                           },
-                          { label: "Remove", icon: <Trash2 />, destructive: true, disabled: busy, onSelect: () => start("remove", [id]) },
+                          { label: "Remove", icon: <Trash2 />, destructive: true, disabled: busy || stale, onSelect: () => start("remove", [id]) },
                         ]}
                       />
                     </TableCell>

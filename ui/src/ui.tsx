@@ -647,17 +647,21 @@ export function PageCheckbox({
   selected,
   onChange,
   label = "Select every row on this page",
+  disabled,
 }: {
   ids: string[];
   selected: ReadonlySet<string>;
   onChange: (next: Set<string>) => void;
   label?: string;
+  /** While the rows shown belong to another page than the one asked for. */
+  disabled?: boolean;
 }) {
   const on = ids.filter((id) => selected.has(id)).length;
   const all = ids.length > 0 && on === ids.length;
   return (
     <Checkbox
       aria-label={label}
+      disabled={disabled}
       checked={all ? true : on > 0 ? "indeterminate" : false}
       onCheckedChange={() => {
         const next = new Set(selected);
