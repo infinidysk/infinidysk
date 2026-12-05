@@ -2909,11 +2909,10 @@ async fn lists_the_files_that_need_action_a_page_at_a_time() {
 
 async fn set_state(db: &infinidysk_db::Db, id: ItemId, state: infinidysk_db::HealthState) {
     use infinidysk_db::{HealthStatus, Recheck};
-    let status = HealthStatus {
-        state,
-        ..HealthStatus::default()
-    };
-    db.set_health(id, &status, Recheck::None).await.unwrap();
+    // Built on the file's status, so its `repair_request` guard matches.
+    let (_, current) = db.health(id).await.unwrap().unwrap();
+    let status = HealthStatus { state, ..current };
+    assert!(db.set_health(id, &status, Recheck::None).await.unwrap());
 }
 
 async fn act(addr: SocketAddr, action: &str, ids: &[ItemId]) -> (String, Value) {
