@@ -163,8 +163,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
   );
   if (keys.length === 0) return null;
   // Fallback levels are numbered as in Settings › Providers: the distinct priorities after the first.
-  // Live data leaves out disabled providers, so the levels come from the configured ones.
-  const configured = settings.data?.settings.providers ?? live?.providers ?? [];
+  // Live data leaves out disabled providers, so the levels come from the configured ones, plus any live priority the
+  // cached settings do not hold yet (a provider added in another browser).
+  const configured = [...(settings.data?.settings.providers ?? []), ...(live?.providers ?? [])];
   const levels = [...new Set(configured.map((p) => p.priority))].sort((a, b) => a - b);
   const total = h.providers.reduce((s, p) => s + p.attempts, 0);
   if (total === 0) return null;
