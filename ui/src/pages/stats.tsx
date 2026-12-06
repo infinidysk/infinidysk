@@ -160,7 +160,8 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
     (a, b) => (now.get(a)?.priority ?? Number.MAX_SAFE_INTEGER) - (now.get(b)?.priority ?? Number.MAX_SAFE_INTEGER),
   );
   if (keys.length === 0) return null;
-  const first = Math.min(...(live?.providers.map((p) => p.priority) ?? [0]));
+  // Fallback levels are numbered as in Settings › Providers: the distinct priorities after the first.
+  const levels = [...new Set(live?.providers.map((p) => p.priority) ?? [])].sort((a, b) => a - b);
   const total = h.providers.reduce((s, p) => s + p.attempts, 0);
   if (total === 0) return null;
   const several = h.providers.length > 1;
@@ -222,7 +223,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                         {name}
                       </span>
                     </Status>
-                    {n && n.priority > first && <Badge variant="secondary">{t("stats.providers.backup")}</Badge>}
+                    {n && levels.indexOf(n.priority) > 0 && (
+                      <Badge variant="secondary">{t("stats.providers.fallback", { level: levels.indexOf(n.priority) })}</Badge>
+                    )}
                     {!n && <Badge variant="outline">{t("stats.providers.removed")}</Badge>}
                     {n?.open_for_ms != null && (
                       <span className="text-destructive text-xs">{t("stats.providers.paused", { seconds: fixed(Math.ceil(n.open_for_ms / 1000)) })}</span>
