@@ -76,6 +76,15 @@ const jobAbout: Record<Job, MessageKey> = {
   "compact-database": "maintenance.jobs.compact_database.about",
 };
 
+/** The name of the Run daily switch: one whole message per job, not "Run daily" plus the title. */
+const jobSchedule: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.schedule",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.schedule",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.schedule",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.schedule",
+  "compact-database": "maintenance.jobs.compact_database.schedule",
+};
+
 /** The title of the dialog that asks before Run now; remove unlinked files asks with a typed word instead. */
 const jobRunNow: Record<Exclude<Job, "remove-unlinked">, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.run_now",
@@ -522,7 +531,7 @@ export function JobCard({
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-medium">
             {step != null && <StepNumber step={step} />}
-            <span id={`${id}-title`}>{t(jobTitles[job.job])}</span>
+            {t(jobTitles[job.job])}
             <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
           <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
@@ -531,9 +540,9 @@ export function JobCard({
           <span className="text-muted-foreground shrink-0 text-xs">{t("maintenance.schedule.always")}</span>
         ) : (
           <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
-            <span id={`${id}-toggle`}>{t("maintenance.schedule.toggle")}</span>
-            {/* Every job has this switch, so its name adds the job title to "Run daily". */}
-            <Switch id={id} aria-labelledby={`${id}-toggle ${id}-title`} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
+            {t("maintenance.schedule.toggle")}
+            {/* Every job has this switch, so its name says which job runs daily. */}
+            <Switch id={id} aria-label={t(jobSchedule[job.job])} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
           </label>
         )}
       </div>

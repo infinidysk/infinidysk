@@ -261,7 +261,8 @@ function Account() {
         <button
           type="button"
           // The visible name alone ("Authentication off") does not say the theme and language are in here.
-          aria-label={t("layout.account.menu", { name })}
+          // A user name is not a message, so it may go into one; "Authentication off" gets a whole message.
+          aria-label={user ? t("layout.account.menu", { name: user }) : t("layout.account.menu_auth_off")}
           className="hover:bg-sidebar-accent/60 aria-expanded:bg-sidebar-accent/60 flex h-8 w-full items-center gap-2 rounded-md px-2 font-medium transition-colors"
         >
           <span
