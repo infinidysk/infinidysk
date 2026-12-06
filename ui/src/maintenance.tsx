@@ -651,7 +651,7 @@ function ReportDialog({ job, busy, blocked, onClose }: { job: Job; busy: boolean
             )}
             {job === "remove-unread-downloads" && reviewable(r) && (
               <p className="text-muted-foreground text-xs">
-                Only listed downloads that are still unread and outside Arr folders when you confirm are deleted, with their history.
+                Only listed downloads that still qualify when you confirm are deleted, with their history: still unread, and outside Arr folders unless added with the unread cleanup key.
               </p>
             )}
             {blocked && r && reviewable(r) && <p className="text-muted-foreground text-xs">{blocked}.</p>}
