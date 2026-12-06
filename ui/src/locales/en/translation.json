@@ -578,6 +578,8 @@
       "unchecked": "About unchecked"
     },
     "attention": {
+      "count_one": "{{count, number}} file",
+      "count_other": "{{count, number}} files",
       "gave_up": "Automatic repair gave up on these files.",
       "in_progress_one": "{{count, number}} file is waiting for a re-check or a replacement.",
       "in_progress_other": "{{count, number}} files are waiting for a re-check or a replacement.",
@@ -786,9 +788,9 @@
   "layout": {
     "account": {
       "auth_off": "Authentication off",
+      "menu": "{{name}}, theme and language",
       "sign_out": "Sign out"
     },
-      "menu": "{{name}}, theme and language",
     "count": {
       "action_needed_one": "{{count, number}} need action",
       "action_needed_other": "{{count, number}} need action",
@@ -2376,9 +2378,9 @@
       },
       "error_count_one": "{{count, number}} error",
       "error_count_other": "{{count, number}} errors",
+      "fallback": "Fallback {{level, number}}",
       "latency_tip": "Playback request time: median, then the 95th and 99th percentile.",
       "missing_about": "About missing",
-      "fallback": "Fallback {{level, number}}",
       "missing_count_one": "{{count, number}} missing",
       "missing_count_other": "{{count, number}} missing",
       "missing_tip": "Articles the provider did not have. A fallback provider is asked only for what the levels before it missed, so a high share there is expected.",
