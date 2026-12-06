@@ -1634,8 +1634,8 @@
       "waiting": "Wartet"
     },
     "stuck": "seit {{seconds}} s keine Daten",
-    "trace": "Diese Wiedergabe aufzeichnen",
-    "trace_again": "Erneut aufzeichnen",
+    "trace": "Lese-Trace dieser Wiedergabe aufzeichnen",
+    "trace_again": "Lese-Trace erneut aufzeichnen",
     "trace_hint": "Schaltet den Lese-Trace für 15 Minuten ein und lädt neu, damit diese Wiedergabe aufgezeichnet wird",
     "unsupported_format": "Der Browser kann dieses Format nicht abspielen ({{message}}).",
     "yes": "ja"
@@ -2716,7 +2716,7 @@
       "description": "Zeichnet jeden Segmentabruf neuer Lesevorgänge auf, um Hänger zu erklären. Kostet wenig; lass die Aufzeichnung aus, solange du nichts untersuchst.",
       "empty": "Keine Traces",
       "empty_off": "Starte einen Trace und spiele dann die Datei ab, die hängt.",
-      "empty_on": "Öffne eine Datei über den Mount oder WebDAV, um sie aufzuzeichnen.",
+      "empty_on": "Öffne eine Datei über den Mount oder WebDAV, um einen Lese-Trace aufzuzeichnen.",
       "export": "Für einen Fehlerbericht exportieren",
       "file": "Datei",
       "first_byte_tip": "Vom ersten Prefetch-Fenster bis zu seinen ersten Bytes.",
