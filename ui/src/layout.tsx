@@ -8,6 +8,7 @@ import {
   ChartColumn,
   CircleAlert,
   CircleArrowUp,
+  ChevronsUpDown,
   FolderTree,
   Gauge,
   HardDrive,
@@ -43,7 +44,7 @@ import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip
 import { api, body } from "./api/client";
 import { authKey, useAuth, Wordmark } from "./auth";
 import { buildChannel, num, rate } from "./format";
-import { languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
+import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
@@ -247,6 +248,8 @@ function Account() {
   const client = useQueryClient();
   const user = useAuth().data?.user;
   const name = user ?? t("layout.account.auth_off");
+  // A language name is not a message: each language is named in its own language.
+  const browserLanguageName = languages.find((l) => l.tag === browserLanguage())?.name ?? "English";
   const theme = useTheme();
   const logout = async () => {
     await api.POST("/api/v1/auth/logout");
@@ -257,6 +260,8 @@ function Account() {
       <DropdownMenuTrigger asChild>
         <button
           type="button"
+          // The visible name alone ("Authentication off") does not say the theme and language are in here.
+          aria-label={t("layout.account.menu", { name })}
           className="hover:bg-sidebar-accent/60 aria-expanded:bg-sidebar-accent/60 flex h-8 w-full items-center gap-2 rounded-md px-2 font-medium transition-colors"
         >
           <span
@@ -269,9 +274,10 @@ function Account() {
             {user ? user[0] : <User className="size-3.5" />}
           </span>
           <span className="truncate">{name}</span>
+          <ChevronsUpDown aria-hidden className="text-muted-foreground ml-auto size-4 shrink-0" />
         </button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align="start" side="top" className="w-52">
+      <DropdownMenuContent align="start" side="top" className="w-60">
         <DropdownMenuLabel>{t("layout.theme.label")}</DropdownMenuLabel>
         <DropdownMenuRadioGroup value={theme} onValueChange={(value) => setTheme(value as Theme)}>
           <DropdownMenuRadioItem value="system">
@@ -293,7 +299,7 @@ function Account() {
           }}
         >
           <DropdownMenuRadioItem value="browser">
-            <Languages /> {t("layout.language.browser")}
+            <Languages /> {t("layout.language.browser_shows", { language: browserLanguageName })}
           </DropdownMenuRadioItem>
           {languages.map(({ tag, name }) => (
             <DropdownMenuRadioItem key={tag} value={tag} lang={tag} inset>
