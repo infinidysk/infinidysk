@@ -76,7 +76,7 @@ const jobAbout: Record<Job, MessageKey> = {
   "compact-database": "maintenance.jobs.compact_database.about",
 };
 
-/** The name of the Run daily switch: one whole message per job, not "Run daily" plus the title. */
+/** The name of the Run daily switch: one whole message per job that starts with the visible "Run daily" label. */
 const jobSchedule: Record<Job, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.schedule",
   "remove-unlinked": "maintenance.jobs.remove_unlinked.schedule",
