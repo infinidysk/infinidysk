@@ -522,7 +522,7 @@ export function JobCard({
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 font-medium">
             {step != null && <StepNumber step={step} />}
-            {t(jobTitles[job.job])}
+            <span id={`${id}-title`}>{t(jobTitles[job.job])}</span>
             <InfoTip label={t(jobAbout[job.job])}>{t(jobTips[job.job])}</InfoTip>
           </div>
           <p className="text-muted-foreground mt-0.5 text-xs">{t(jobBlurbs[job.job])}</p>
@@ -531,8 +531,9 @@ export function JobCard({
           <span className="text-muted-foreground shrink-0 text-xs">{t("maintenance.schedule.always")}</span>
         ) : (
           <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
-            {t("maintenance.schedule.toggle")}
-            <Switch id={id} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
+            <span id={`${id}-toggle`}>{t("maintenance.schedule.toggle")}</span>
+            {/* Every job has this switch, so its name adds the job title to "Run daily". */}
+            <Switch id={id} aria-labelledby={`${id}-toggle ${id}-title`} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
           </label>
         )}
       </div>
