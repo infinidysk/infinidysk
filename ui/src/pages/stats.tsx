@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
+import { useSettings } from "../settings";
 import {
   Card,
   type History,
@@ -154,6 +155,7 @@ function outages(key: string, name: string, score: Score | undefined, h: History
 
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
+  const settings = useSettings();
   const now = new Map(live?.providers.map((p) => [p.key, p]));
   const scores = new Map(h.providers.map((p) => [p.key, p]));
   const keys = [...new Set([...(live?.providers.map((p) => p.key) ?? []), ...h.providers.map((p) => p.key)])].sort(
@@ -161,7 +163,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
   );
   if (keys.length === 0) return null;
   // Fallback levels are numbered as in Settings › Providers: the distinct priorities after the first.
-  const levels = [...new Set(live?.providers.map((p) => p.priority) ?? [])].sort((a, b) => a - b);
+  // Live data leaves out disabled providers, so the levels come from the configured ones.
+  const configured = settings.data?.settings.providers ?? live?.providers ?? [];
+  const levels = [...new Set(configured.map((p) => p.priority))].sort((a, b) => a - b);
   const total = h.providers.reduce((s, p) => s + p.attempts, 0);
   if (total === 0) return null;
   const several = h.providers.length > 1;
