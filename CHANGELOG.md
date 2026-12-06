@@ -1,5 +1,85 @@
 # Changelog
 
+## [2.1.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0...v2.1.0) (2026-12-06)
+
+
+### Features
+
+* **api:** find the admin API reference from Settings, with an optional API browser ([#2089](https://github.com/infinidysk/infinidysk/issues/2089)) ([c5f02f7](https://github.com/infinidysk/infinidysk/commit/c5f02f75ff498819f275c738c327f134386cb437))
+* **api:** the admin API tells how each install gets a newer version ([#2085](https://github.com/infinidysk/infinidysk/issues/2085)) ([91a3996](https://github.com/infinidysk/infinidysk/commit/91a399695ae89f7ed20d572235f754be842ab657))
+* **health:** stop repeated automatic replacements of the same episode or movie, and show whether a replacement passed its health check ([#2019](https://github.com/infinidysk/infinidysk/issues/2019)) ([28f4954](https://github.com/infinidysk/infinidysk/commit/28f4954798769cea31e3ee2e1fecb12fbbdec186))
+* **nntp:** route every Usenet provider connection through an optional SOCKS5 proxy ([#2021](https://github.com/infinidysk/infinidysk/issues/2021)) ([7e1053a](https://github.com/infinidysk/infinidysk/commit/7e1053af7f49b506907ba36b772eaab3221bf80e))
+* **queue:** add a maintenance job to remove unread downloads in unowned categories ([#2056](https://github.com/infinidysk/infinidysk/issues/2056)) ([b4c7688](https://github.com/infinidysk/infinidysk/commit/b4c7688ff85aaf06302b1898711598d3ef5f4fb0))
+* **queue:** stored RAR volumes inside an encrypted 7z now import as one playable video ([#2069](https://github.com/infinidysk/infinidysk/issues/2069)) ([869d238](https://github.com/infinidysk/infinidysk/commit/869d2386525b3c3f9c03571225ed34e59f8042c7))
+* **sab:** the API browser documents the SABnzbd API ([#2090](https://github.com/infinidysk/infinidysk/issues/2090)) ([36ffb26](https://github.com/infinidysk/infinidysk/commit/36ffb263c25391909e557e46851fce931fcc3d5e))
+* **ui:** add English (Straya), an opt-in joke language ([#2113](https://github.com/infinidysk/infinidysk/issues/2113)) ([fbe6d2b](https://github.com/infinidysk/infinidysk/commit/fbe6d2b474b118bbb5deae9c7aaa5414ca85f9dc)), closes [#2049](https://github.com/infinidysk/infinidysk/issues/2049)
+* **ui:** archive installs can update from the System page ([#2091](https://github.com/infinidysk/infinidysk/issues/2091)) ([efaee23](https://github.com/infinidysk/infinidysk/commit/efaee2387a53e76bd7b5e20f41589f1e89fe2170))
+* **ui:** remove files and whole folders straight from the Explorer row menu ([#2014](https://github.com/infinidysk/infinidysk/issues/2014)) ([e934376](https://github.com/infinidysk/infinidysk/commit/e93437634a6e6c75d7629dd2080669aa74da2036))
+* **ui:** the admin UI is available in German, with a language choice in the account menu ([#2109](https://github.com/infinidysk/infinidysk/issues/2109)) ([52ac9c0](https://github.com/infinidysk/infinidysk/commit/52ac9c0269dcdb28d2d58e16134e28c1492da100))
+
+
+### Bug Fixes
+
+* **api:** say that the previous version was put back by hand after a failed update ([#2097](https://github.com/infinidysk/infinidysk/issues/2097)) ([e4a6cfb](https://github.com/infinidysk/infinidysk/commit/e4a6cfbcfd6b5b0ed098f029e156a804c3f65e08))
+* **api:** support bundles no longer leak API keys spelled with a hyphen or other common names ([#2003](https://github.com/infinidysk/infinidysk/issues/2003)) ([3ff7678](https://github.com/infinidysk/infinidysk/commit/3ff76785f5d14d252e0dd95ba8764c9c3f7af6b9))
+* **arr:** a season pack at the end of a very long Arr queue is no longer judged on part of its episodes ([#2032](https://github.com/infinidysk/infinidysk/issues/2032)) ([9058550](https://github.com/infinidysk/infinidysk/commit/9058550e8af2cc641c5bbcc47c1aefe16c7e4bce))
+* **arr:** show when an Arr queue is too long to read in full ([#2031](https://github.com/infinidysk/infinidysk/issues/2031)) ([5064137](https://github.com/infinidysk/infinidysk/commit/5064137acd4384d818e2bf7e710cf4e846fc66f1))
+* **auth:** repeated wrong passwords now slow down sign-in from that client ([#2001](https://github.com/infinidysk/infinidysk/issues/2001)) ([071aca7](https://github.com/infinidysk/infinidysk/commit/071aca7036623640fc67d7fcbb8deb76850fdd97))
+* **db:** a download that returns to history while remove unlinked files runs is kept on PostgreSQL ([#2017](https://github.com/infinidysk/infinidysk/issues/2017)) ([c43d1d4](https://github.com/infinidysk/infinidysk/commit/c43d1d4bc9861094bd7b7eca737cf98fa70655c2))
+* **db:** fold names in Rust for searches and sibling-name checks ([#2010](https://github.com/infinidysk/infinidysk/issues/2010)) ([aa4946b](https://github.com/infinidysk/infinidysk/commit/aa4946b083409f2b1eaec08823fba176fce452ad))
+* **db:** keep PostgreSQL passwords out of error messages ([#2064](https://github.com/infinidysk/infinidysk/issues/2064)) ([157bf2b](https://github.com/infinidysk/infinidysk/commit/157bf2bc3817d756826ae6e4352d0e9f3f33db5a))
+* **db:** no SQLite WAL file is left behind after shutdown or a failed database open ([#2078](https://github.com/infinidysk/infinidysk/issues/2078)) ([1631e7d](https://github.com/infinidysk/infinidysk/commit/1631e7d0d8c4256cf131d307923da7668577a326))
+* **deps:** Bump cross-spawn from 7.0.6 to 7.1.2 in /ui ([#2046](https://github.com/infinidysk/infinidysk/issues/2046)) ([72fae40](https://github.com/infinidysk/infinidysk/commit/72fae40e8f1cae83917e12e6c00a955a1c473dad))
+* **deps:** Bump encoding_rs ([#2052](https://github.com/infinidysk/infinidysk/issues/2052)) ([4ce1b8f](https://github.com/infinidysk/infinidysk/commit/4ce1b8fbd36b474590967c7b921611996a7982b9))
+* **deps:** Bump ipnet ([#2041](https://github.com/infinidysk/infinidysk/issues/2041)) ([c886451](https://github.com/infinidysk/infinidysk/commit/c88645166fd1cc5cff4f0b53dbf8591f27f26e7e))
+* **deps:** Bump lucide-react in /ui in the npm-minor-patch group ([#2039](https://github.com/infinidysk/infinidysk/issues/2039)) ([fd49b76](https://github.com/infinidysk/infinidysk/commit/fd49b76ed608dcd2843216c25929f1b5ab5c2e82))
+* **deps:** Bump minimatch from 11.0.9 to 11.0.10 in /ui ([#2100](https://github.com/infinidysk/infinidysk/issues/2100)) ([9412056](https://github.com/infinidysk/infinidysk/commit/9412056c6686c0643f8f4ddba53f507fab45e79a))
+* **deps:** Bump the cargo-minor-patch group with 2 updates ([#2099](https://github.com/infinidysk/infinidysk/issues/2099)) ([04cbd1a](https://github.com/infinidysk/infinidysk/commit/04cbd1ab34497edb31198c458b175816506c07b5))
+* **deps:** Bump the npm-minor-patch group in /ui with 4 updates ([#2111](https://github.com/infinidysk/infinidysk/issues/2111)) ([07c493c](https://github.com/infinidysk/infinidysk/commit/07c493cc42a0b84563e90534c7a04a161f8b3e36))
+* **deps:** update infinidysk-fuse to 0.12.0 ([#2020](https://github.com/infinidysk/infinidysk/issues/2020)) ([2624fee](https://github.com/infinidysk/infinidysk/commit/2624feeb730553f3a3a83fd5ed1b0fa77b7b161c))
+* **deps:** update pin-project-lite to 0.2.19 ([#2059](https://github.com/infinidysk/infinidysk/issues/2059)) ([149dff1](https://github.com/infinidysk/infinidysk/commit/149dff1de4bef44a949f0bfecddbb797d72da9b5))
+* **docker:** copy vendored crates before cargo chef cook ([#2103](https://github.com/infinidysk/infinidysk/issues/2103)) ([b3e6e79](https://github.com/infinidysk/infinidysk/commit/b3e6e79d43cb0682b2351b97a99a4f02df7b95a3))
+* **docker:** preserve the v prefix on rolling release tags ([#2045](https://github.com/infinidysk/infinidysk/issues/2045)) ([5c4b74b](https://github.com/infinidysk/infinidysk/commit/5c4b74b6ad4c3939f6ab19e8b538d94a283e8295))
+* **health:** a playback problem no longer erases damage a health check had just recorded ([#2023](https://github.com/infinidysk/infinidysk/issues/2023)) ([55c3ff3](https://github.com/infinidysk/infinidysk/commit/55c3ff34912149ff2f7e6ae0f954ed7499fa023c))
+* **health:** a restart no longer blocklists a repair's release again in its Arr ([#2007](https://github.com/infinidysk/infinidysk/issues/2007)) ([635bd8a](https://github.com/infinidysk/infinidysk/commit/635bd8aec0cf575db369807b377388d93e81cfc7))
+* **health:** check suspect files before new imports once confirmation is due ([#2012](https://github.com/infinidysk/infinidysk/issues/2012)) ([b42615e](https://github.com/infinidysk/infinidysk/commit/b42615ed372439be8da49bd6bc9787a64a2678cb))
+* **import:** a hung library mount no longer stops Arrs from adding downloads ([#2029](https://github.com/infinidysk/infinidysk/issues/2029)) ([e07e61f](https://github.com/infinidysk/infinidysk/commit/e07e61fc97abaf38d5480c401092e5234ad233b4))
+* **import:** installs upgraded from 1.x no longer lose library links to files the import skipped ([#2011](https://github.com/infinidysk/infinidysk/issues/2011)) ([70764e4](https://github.com/infinidysk/infinidysk/commit/70764e49765a99e15cd10c410f3449886e107428))
+* **import:** STRM files carried over from 1.x are cleaned up with their download history ([#2004](https://github.com/infinidysk/infinidysk/issues/2004)) ([968cc07](https://github.com/infinidysk/infinidysk/commit/968cc07d8b1857caba408104dd221babaaf52c96))
+* **import:** the dead link review no longer ends early or removes a link you did not confirm ([#2048](https://github.com/infinidysk/infinidysk/issues/2048)) ([32c03a1](https://github.com/infinidysk/infinidysk/commit/32c03a1faa9978744b476e45e617194d92c01a07))
+* **mount:** the mount background request setting now applies in rootless containers and from the first read ([#2030](https://github.com/infinidysk/infinidysk/issues/2030)) ([7559656](https://github.com/infinidysk/infinidysk/commit/755965647366c4c05eeff14b5ae4b9ea4c06d51b))
+* **mount:** warn about a private parent mount on Kubernetes and other containers ([#2027](https://github.com/infinidysk/infinidysk/issues/2027)) ([e119eed](https://github.com/infinidysk/infinidysk/commit/e119eed1837fb680ab5fd4755c26f3fde235b44e))
+* **nntp:** a provider connection that falls out of step no longer serves the wrong article ([#2079](https://github.com/infinidysk/infinidysk/issues/2079)) ([915425a](https://github.com/infinidysk/infinidysk/commit/915425a0123b72cceb1fb24bc2e5d021e098d977))
+* **nntp:** a provider that rejects the login pauses and retries on its own, with a retry button ([#2080](https://github.com/infinidysk/infinidysk/issues/2080)) ([22f38a2](https://github.com/infinidysk/infinidysk/commit/22f38a224acc5187e8348e975982bbbd65776a6f))
+* **queue:** an import stuck on hung provider requests is retried even with a small connection limit ([#2009](https://github.com/infinidysk/infinidysk/issues/2009)) ([bfca460](https://github.com/infinidysk/infinidysk/commit/bfca4607799ce5efde8d083159a743faecf4e402))
+* **queue:** an NZB that lists the same article twice and lacks another no longer imports as complete ([#2093](https://github.com/infinidysk/infinidysk/issues/2093)) ([217840d](https://github.com/infinidysk/infinidysk/commit/217840d7f9418c481aa43478ecb58a32c4872ca6))
+* **queue:** an NZB with a duplicate article listed early now imports ([#2025](https://github.com/infinidysk/infinidysk/issues/2025)) ([a1c70f0](https://github.com/infinidysk/infinidysk/commit/a1c70f05e26c094446000c2ecef7fc5a525b635d))
+* **queue:** bzip2-compressed and UTF-16 NZBs now import instead of failing ([#2024](https://github.com/infinidysk/infinidysk/issues/2024)) ([694c0e2](https://github.com/infinidysk/infinidysk/commit/694c0e275bb8ba6e86b648f45d76645ff6cbff14))
+* **queue:** deleting a job that is downloading stops it right away ([#2005](https://github.com/infinidysk/infinidysk/issues/2005)) ([5df2810](https://github.com/infinidysk/infinidysk/commit/5df2810b09e46b9c3889e9425decd3d01a8b5661))
+* **queue:** RAR sets whose file name changes after the first volume now import instead of failing with "RAR volumes are missing" ([#2084](https://github.com/infinidysk/infinidysk/issues/2084)) ([7423799](https://github.com/infinidysk/infinidysk/commit/7423799f4f448bd5fab8976d4c742eef5d663e39))
+* remove unlinked files no longer deletes a file after one run that could not see its link ([#2015](https://github.com/infinidysk/infinidysk/issues/2015)) ([f6caee4](https://github.com/infinidysk/infinidysk/commit/f6caee4cb8e1df87d2402141584c3693ff984504))
+* remove unlinked files waits for review when part of the library looks out of view ([#2016](https://github.com/infinidysk/infinidysk/issues/2016)) ([f0ff5ca](https://github.com/infinidysk/infinidysk/commit/f0ff5cadcfe855a383a469ec725e99460a65de15))
+* **sab:** jobs added by URL take the indexer's NZB name instead of a time-based name ([#2028](https://github.com/infinidysk/infinidysk/issues/2028)) ([d8a24e3](https://github.com/infinidysk/infinidysk/commit/d8a24e338f3c40e1b42cfce2c0cd796f78bdb3ac))
+* **sab:** support nested playback files and unread cleanup in shared categories ([#2094](https://github.com/infinidysk/infinidysk/issues/2094)) ([4022baf](https://github.com/infinidysk/infinidysk/commit/4022baf670e09235170dda0b483fc3fb985c53bb))
+* **stream:** validate article placement using decoded length ([#2057](https://github.com/infinidysk/infinidysk/issues/2057)) ([6112597](https://github.com/infinidysk/infinidysk/commit/611259783ea8e4e35b4e490c1d22b27869d0cea2))
+* **ui:** add German text for the Explorer file counts and the language error ([#2114](https://github.com/infinidysk/infinidysk/issues/2114)) ([db34a3c](https://github.com/infinidysk/infinidysk/commit/db34a3c37ff18087d0bfbfd30c0a1837c389a524)), closes [#2049](https://github.com/infinidysk/infinidysk/issues/2049)
+* **ui:** amber warning icons, phone layouts, file details in a side sheet and clearer login errors ([#2081](https://github.com/infinidysk/infinidysk/issues/2081)) ([199fc0d](https://github.com/infinidysk/infinidysk/commit/199fc0d10235c1833b5e78e268e22f20e62cd482))
+* **ui:** counts of 1,000 and more show digit grouping on every page ([#2101](https://github.com/infinidysk/infinidysk/issues/2101)) ([7a93a77](https://github.com/infinidysk/infinidysk/commit/7a93a778d8cf5b7cea899390848be8f39d9dc1d3))
+* **ui:** keep Explorer file details readable on narrow screens ([#2013](https://github.com/infinidysk/infinidysk/issues/2013)) ([15e4066](https://github.com/infinidysk/infinidysk/commit/15e4066b02b2f6943f3f0499d4c5d73ca129b5a6))
+* **ui:** pick the folder plural on its own in Explorer counts ([#2110](https://github.com/infinidysk/infinidysk/issues/2110)) ([111bc5f](https://github.com/infinidysk/infinidysk/commit/111bc5fd5ba49192953051b386effea69da8d85d)), closes [#2049](https://github.com/infinidysk/infinidysk/issues/2049)
+* **ui:** provider speed tests report the full speed the provider delivered ([#2063](https://github.com/infinidysk/infinidysk/issues/2063)) ([466c477](https://github.com/infinidysk/infinidysk/commit/466c4770953ff327ac84cd0153a20696ced8e209))
+* **ui:** say which downloads a confirmed unread cleanup dry run removes ([#2116](https://github.com/infinidysk/infinidysk/issues/2116)) ([e21e684](https://github.com/infinidysk/infinidysk/commit/e21e68487cc49461c878d546647b8bf9f73a1c6a))
+* **ui:** the Health page shows how many files need action, pages through all of them and updates as files change ([#2095](https://github.com/infinidysk/infinidysk/issues/2095)) ([ad1cbe0](https://github.com/infinidysk/infinidysk/commit/ad1cbe01ed404b275a5a6c11cedbfbfef7a1b1c2))
+* **webdav:** a restart no longer loses the count of STRM files still using the 1.x link form ([#2006](https://github.com/infinidysk/infinidysk/issues/2006)) ([5cfaf14](https://github.com/infinidysk/infinidysk/commit/5cfaf14df157e3d275a9ff1cb32939967478a50c))
+* **webdav:** links an Arr deleted from completed downloads no longer come back during a long import ([#2008](https://github.com/infinidysk/infinidysk/issues/2008)) ([12d00e0](https://github.com/infinidysk/infinidysk/commit/12d00e040045482c3f7c13d09e0af2dd52f082b2))
+
+
+### Performance Improvements
+
+* **queue:** borrow segment IDs during import checks ([#2058](https://github.com/infinidysk/infinidysk/issues/2058)) ([462b0d0](https://github.com/infinidysk/infinidysk/commit/462b0d02ac32828264b90ee27d6644ff5fa88703))
+* **queue:** importing a release split into many RAR volumes needs less memory ([#2061](https://github.com/infinidysk/infinidysk/issues/2061)) ([7c6c5d7](https://github.com/infinidysk/infinidysk/commit/7c6c5d711a23eb4488c73ae4e6a27a89197894cc))
+* **stream:** reading a segment that is still downloading uses less CPU ([#2043](https://github.com/infinidysk/infinidysk/issues/2043)) ([b91be24](https://github.com/infinidysk/infinidysk/commit/b91be24a57b0c1311f86c356ef44bd3cee934b9e))
+
 ## [2.0.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0-beta.12...v2.0.0) (2026-12-01)
 
 
