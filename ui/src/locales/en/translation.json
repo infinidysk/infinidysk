@@ -1069,7 +1069,7 @@
       "total_files_other": "{{count, number}} files",
       "total_links_one": "{{count, number}} link",
       "total_links_other": "{{count, number}} links",
-      "unread_note": "Only listed downloads that are still unread and outside Arr folders when you confirm are deleted, with their history."
+      "unread_confirm_note": "Only listed downloads that still qualify when you confirm are deleted, with their history: still unread, and outside Arr folders unless added with the unread cleanup key."
     },
     "review": {
       "note_later_one": "{{count, number}} file goes once 20 hours have passed since a run first found it unlinked.",

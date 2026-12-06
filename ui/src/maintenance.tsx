@@ -781,7 +781,7 @@ function ReportDialog({ job, busy, unsaved, onClose }: { job: Job; busy: boolean
               <p className="text-muted-foreground text-xs">{reviewNote(t, r)}</p>
             )}
             {job === "remove-unread-downloads" && reviewable(r) && (
-              <p className="text-muted-foreground text-xs">{t("maintenance.report.unread_note")}</p>
+              <p className="text-muted-foreground text-xs">{t("maintenance.report.unread_confirm_note")}</p>
             )}
             {unsaved && reviewable(r) && <p className="text-muted-foreground text-xs">{t("maintenance.report.save_first")}</p>}
             {confirm.isError && (
