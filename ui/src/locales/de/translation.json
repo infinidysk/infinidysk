@@ -12,8 +12,8 @@
       "verified": "Info zu „Diese Installation“"
     },
     "binding_hint": {
-      "other": "Sein API-Schlüssel gehört zu einem anderen SABnzbd.",
-      "unverified": "Sein API-Schlüssel ist verborgen und dieses Arr kann ihn nicht testen, daher wird er nicht zum Zuordnen von Importen genutzt.",
+      "other": "Der API-Schlüssel gehört zu einem anderen SABnzbd.",
+      "unverified": "Der API-Schlüssel ist verborgen und dieses Arr kann ihn nicht testen, daher wird er nicht zum Zuordnen von Importen genutzt.",
       "verified": "Bestätigt: Dieser Client sendet seine Downloads hierher."
     },
     "checking": "Wird geprüft…",
@@ -95,7 +95,7 @@
       "wrong": "Benutzername oder Passwort falsch. Beim Benutzernamen wird zwischen Groß- und Kleinschreibung unterschieden."
     },
     "failed": {
-      "cause": "Was schiefgelaufen ist",
+      "cause": "Fehlerursache",
       "description": "Deine C#-Daten wurden nicht geändert. Bis der Import gelingt, antworten der Download-Client und WebDAV mit „nicht verfügbar“, sodass deine Arrs und Medienserver warten, statt eine leere Bibliothek zu sehen.",
       "hint": "Behebe zuerst die Ursache, zum Beispiel einen nicht erreichbaren Anbieter oder einen fehlenden Ordner. Eine große Installation braucht einige Minuten; ein Neustart versucht es ebenfalls erneut.",
       "retry": "Import erneut versuchen",
@@ -147,7 +147,7 @@
         "nzbs": "NZBs werden gespeichert"
       },
       "preparing": "Import wird vorbereitet",
-      "reconnecting": "Verbindung verloren. Verbindung wird wiederhergestellt…",
+      "reconnecting": "Verbindung verloren. Neuer Verbindungsversuch…",
       "skipped": "Übersprungen",
       "step": "Schritt {{step, number}} von {{total, number}}",
       "step_finishing": "Wird abgeschlossen…",
@@ -171,7 +171,7 @@
       "note": "Notiz bearbeiten",
       "pin": "Anheften",
       "restore": "Wiederherstellen…",
-      "unpin": "Lösen",
+      "unpin": "Nicht mehr anheften",
       "verify": "Prüfen"
     },
     "check": {
@@ -180,7 +180,7 @@
       "incomplete": "Unvollständig",
       "incomplete_tip": "Die Datei ist kürzer, als ihr Header angibt.",
       "newer": "Neuere Version",
-      "newer_tip": "Ein neueres infinidysk hat es geschrieben; diese Version kann es nicht wiederherstellen.",
+      "newer_tip": "Von einer neueren infinidysk-Version erstellt; diese Version kann es nicht wiederherstellen.",
       "unchecked": "Nicht geprüft"
     },
     "delete": {
@@ -255,7 +255,7 @@
     "undo": {
       "button": "Wiederherstellung rückgängig machen",
       "confirm": "Wiederherstellung rückgängig machen",
-      "message": "Die Datenbank von vor der Wiederherstellung zurücklegen? infinidysk startet neu. Änderungen seit der Wiederherstellung gehen verloren. Die wiederhergestellte Kopie wird gelöscht; das Backup selbst bleibt.",
+      "message": "Zur Datenbank von vor der Wiederherstellung zurückkehren? infinidysk startet neu. Änderungen seit der Wiederherstellung gehen verloren. Die wiederhergestellte Kopie wird gelöscht; das Backup selbst bleibt.",
       "title": "Wiederherstellung rückgängig machen?"
     },
     "undo_copy": {
@@ -275,7 +275,7 @@
     },
     "wait": {
       "reload": "infinidysk startet neu, sobald es bereit ist; diese Seite lädt ihre Daten dann neu.",
-      "restart": "Es wird auf den Neustart von infinidysk gewartet.",
+      "restart": "Warten auf den Neustart von infinidysk…",
       "restoring": "Wird wiederhergestellt",
       "step": "<step>{{step}}</step>.",
       "step_progress": "<step>{{step}}</step>: {{done}} / {{total}}.",
@@ -315,7 +315,7 @@
       "selected_one": "{{count, number}} ausgewählt",
       "selected_other": "{{count, number}} ausgewählt"
     },
-    "set_by_environment": "Per Umgebungsvariable gesetzt",
+    "set_by_environment": "Per Umgebungsvariable festgelegt",
     "show_fewer": "Weniger anzeigen",
     "show_more": "Mehr anzeigen",
     "test_connection": "Verbindung testen",
@@ -347,7 +347,7 @@
       "target": "Nach <target>{{target}}</target>"
     },
     "not_now": "Nicht jetzt",
-    "sqlite": "Gespeichert in <code>{{path}}</code>. Kopiere sie nach PostgreSQL, um stattdessen einen Datenbankserver zu nutzen.",
+    "sqlite": "Gespeichert in <code>{{path}}</code>. Kopiere die Datenbank nach PostgreSQL, um stattdessen einen Datenbankserver zu nutzen.",
     "stage": {
       "copying": "Wird kopiert",
       "preparing": "Wird vorbereitet",
@@ -421,10 +421,10 @@
       "nzb": "NZB",
       "reanalyze": "Erneut analysieren",
       "recheck": "Erneut prüfen",
-      "repair": "Über Arr reparieren",
+      "repair": "Über das Arr reparieren",
       "repair_message": "Das Arr, das diese Datei importiert hat, wird um Ersatz gebeten, auch wenn sie sich noch abspielen lässt. Die Datei ist ausgeblendet, bis der Ersatz da ist.",
       "repair_started": "Reparatur gestartet",
-      "repair_title": "Über Arr reparieren?",
+      "repair_title": "Über das Arr reparieren?",
       "segments": "Segmente",
       "segments_parts_one": "{{segments, number}} in {{count, number}} Teil",
       "segments_parts_other": "{{segments, number}} in {{count, number}} Teilen",
@@ -437,10 +437,10 @@
     },
     "filter": {
       "added": "Hinzugefügt",
-      "any_encryption": "Jede Verschlüsselung",
-      "any_health": "Jeder Zustand",
-      "any_kind": "Jede Art",
-      "any_repair": "Jede Reparatur",
+      "any_encryption": "Alle",
+      "any_health": "Alle Zustände",
+      "any_kind": "Alle Arten",
+      "any_repair": "Alle",
       "any_time": "Beliebige Zeit",
       "button": "Filter",
       "category": "Kategorie",
@@ -460,8 +460,8 @@
       "repair_none": "Keine"
     },
     "list": {
-      "no_match": "Keine Dateien passen mit diesen Filtern zu „{{term}}“.",
-      "no_match_filters": "Keine Dateien passen zu diesen Filtern.",
+      "no_match": "Keine Datei passt mit diesen Filtern zu „{{term}}“.",
+      "no_match_filters": "Keine Datei passt zu diesen Filtern.",
       "showing_one": "{{count, number}} Treffer · Anzeige {{first, number}}–{{last, number}}",
       "showing_other": "{{count, number}} Treffer · Anzeige {{first, number}}–{{last, number}}"
     },
@@ -501,7 +501,7 @@
       "title": "Medien"
     },
     "reads": {
-      "first_byte": "erstes Byte im Stream, Median {{time}}",
+      "first_byte": "erstes Byte im Stream {{time}} (Median)",
       "none": "In den letzten 90 Tagen nicht gelesen.",
       "opens_one": "{{count, number}} Zugriff",
       "opens_other": "{{count, number}} Zugriffe",
@@ -517,11 +517,11 @@
       "confirm_file": "Datei entfernen",
       "confirm_folder": "Ordner entfernen",
       "count_failed": "Es konnte nicht gezählt werden, was entfernt wird.",
-      "counting": "Wird gezählt, was entfernt wird…",
+      "counting": "Umfang wird ermittelt…",
       "done": "Entfernt",
       "failed": "{{path}} konnte nicht entfernt werden: <error>{{error}}</error>",
       "forget": "Auch aus dem Download-Verlauf entfernen",
-      "kept_configured": "Diese Kategorie wird Download-Clients noch angeboten, daher würde der Ordner wiederkommen. Entferne sie zuerst unter <link>Download-Client</link>.",
+      "kept_configured": "Diese Kategorie wird Download-Clients noch angeboten, daher würde der Ordner neu angelegt. Entferne sie zuerst unter <link>Download-Client</link>.",
       "kept_not_empty": "Ein Kategorieordner kann entfernt werden, sobald keine Dateien mehr darin sind. Entferne zuerst die Einträge darin.",
       "kept_root": "Dieser Ordner gehört zum Aufbau der Bibliothek und bleibt bestehen.",
       "links_break": "Symlinks in der Bibliothek, die über den Mount hierauf zeigen, werden ungültig.",
@@ -590,8 +590,8 @@
       "recheck_health": "Integrität erneut prüfen",
       "remove": "„Entfernen“ löscht die Datei.",
       "remove_button": "Entfernen",
-      "repair_off": "Die <link>automatische Reparatur</link> ist aus, daher prüft „Erneut prüfen“ die Dateien nur noch einmal, und es wird kein Ersatz angeboten.",
-      "repair_on": "„Erneut prüfen“ startet Prüfung und Reparatur von vorn. „Anderen Ersatz versuchen“ stellt eine Anfrage an das Arr in die Warteschlange, ein anderes Release zu holen.",
+      "repair_off": "Die <link>automatische Reparatur</link> ist aus, daher prüft „Erneut prüfen“ die Dateien nur erneut, und es wird kein Ersatz angeboten.",
+      "repair_on": "„Erneut prüfen“ startet Prüfung und Reparatur von vorn. „Anderen Ersatz versuchen“ stellt eine Anfrage in die Warteschlange, damit das Arr ein anderes Release holt.",
       "replace": "Anderen Ersatz versuchen",
       "replace_off": "Die automatische Reparatur ist aus, daher wird kein Ersatz angeboten.",
       "requested_check": "Erneute Prüfung angefordert {{time}}",
@@ -652,11 +652,11 @@
       "unowned_deleted_many": "Dateien, die kein Arr importiert hat, werden gelöscht, wie in den Integritätseinstellungen festgelegt.",
       "unowned_deleted_single": "Hat kein Arr diese Datei importiert, wird sie gelöscht, wie in den Integritätseinstellungen festgelegt.",
       "unowned_maybe_many": "Dateien, die kein Arr importiert hat, werden gelöscht, wenn die Integritätseinstellungen das vorsehen.",
-      "unowned_maybe_single": "Hat kein Arr diese Datei importiert und löschen die Integritätseinstellungen solche Dateien, wird sie gelöscht."
+      "unowned_maybe_single": "Hat kein Arr diese Datei importiert, wird sie gelöscht, wenn die Integritätseinstellungen das vorsehen."
     },
     "description": "Artikelprüfungen bei deinen Anbietern aus den letzten 30 Tagen",
     "disabled": {
-      "description": "Dateien werden nicht nach Zeitplan geprüft. Neue Dateien bleiben ungeprüft und werden nicht analysiert, außer die Stichprobe beim Import steht auf 100 %: Dann ist jeder Import die erste Prüfung einer Datei. Erneute Prüfungen, die du startest, und Probleme, die bei der Wiedergabe auffallen, werden weiterhin behandelt.",
+      "description": "Dateien werden nicht nach Zeitplan geprüft. Neue Dateien bleiben ungeprüft und werden nicht analysiert, es sei denn, die Stichprobe beim Import steht auf 100 %: Dann ist jeder Import die erste Prüfung einer Datei. Erneute Prüfungen, die du startest, und Probleme, die bei der Wiedergabe auffallen, werden weiterhin behandelt.",
       "locked": "Die Umgebungsvariable <code>{{variable}}</code> schaltet sie aus; entferne die Variable, um sie wieder einzuschalten.",
       "open_settings": "Integritätseinstellungen öffnen",
       "title": "Regelmäßige Integritätsprüfungen sind aus",
@@ -673,7 +673,7 @@
       "unchecked": "Importiert, aber noch nicht bei deinen Anbietern geprüft."
     },
     "history": {
-      "any_result": "Jedes Ergebnis",
+      "any_result": "Alle Ergebnisse",
       "checked": "Geprüft",
       "empty": "Importierte Dateien werden nach und nach bei deinen Anbietern geprüft. Ergebnisse der letzten 30 Tage erscheinen hier.",
       "empty_disabled": "Regelmäßige Prüfungen sind aus, daher erscheinen hier nur erneute Prüfungen, die du startest, und Probleme, die bei der Wiedergabe auffallen.",
@@ -690,8 +690,8 @@
         "done_other": "Erneute Prüfung für {{count, number}} Dateien angefordert.",
         "may_be_done_one": "Die {{count, number}} nicht abgeschlossene Datei wurde möglicherweise schon erneut geprüft. Ein neuer Versuch überspringt Dateien, die kein Eingreifen mehr brauchen, und prüft alle erneut, die wieder hier gelandet sind.",
         "may_be_done_other": "Einige der {{count, number}} nicht abgeschlossenen Dateien wurden möglicherweise schon erneut geprüft. Ein neuer Versuch überspringt die, die kein Eingreifen mehr brauchen, und prüft alle erneut, die wieder hier gelandet sind.",
-        "not_done_one": "{{count, number}} wurde nicht erneut geprüft: <error>{{error}}</error>.",
-        "not_done_other": "{{count, number}} wurden nicht erneut geprüft: <error>{{error}}</error>.",
+        "not_done_one": "{{count, number}} Datei wurde nicht erneut geprüft: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} Dateien wurden nicht erneut geprüft: <error>{{error}}</error>.",
         "partly_one": "Erneute Prüfung für {{applied, number}} von {{count, number}} Datei angefordert.",
         "partly_other": "Erneute Prüfung für {{applied, number}} von {{count, number}} Dateien angefordert.",
         "partly_unknown_one": "Erneute Prüfung für {{applied, number}} von {{count, number}} Datei angefordert, dann ist eine Anfrage fehlgeschlagen: <error>{{error}}</error>.",
@@ -699,15 +699,15 @@
         "toast_one": "Erneute Prüfung für {{count, number}} Datei angefordert",
         "toast_other": "Erneute Prüfung für {{count, number}} Dateien angefordert"
       },
-      "kept_many": "Sie wurden wieder ausgewählt.",
-      "kept_single": "Sie wurde wieder ausgewählt.",
+      "kept_many": "Die Dateien wurden wieder ausgewählt.",
+      "kept_single": "Die Datei wurde wieder ausgewählt.",
       "remove": {
         "done_one": "{{count, number}} Datei entfernt.",
         "done_other": "{{count, number}} Dateien entfernt.",
         "may_be_done_one": "Die {{count, number}} nicht abgeschlossene Datei wurde möglicherweise schon entfernt. Ein neuer Versuch überspringt sie dann.",
         "may_be_done_other": "Einige der {{count, number}} nicht abgeschlossenen Dateien wurden möglicherweise schon entfernt. Ein neuer Versuch überspringt diese.",
-        "not_done_one": "{{count, number}} wurde nicht entfernt: <error>{{error}}</error>.",
-        "not_done_other": "{{count, number}} wurden nicht entfernt: <error>{{error}}</error>.",
+        "not_done_one": "{{count, number}} Datei wurde nicht entfernt: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} Dateien wurden nicht entfernt: <error>{{error}}</error>.",
         "partly_one": "{{applied, number}} von {{count, number}} Datei entfernt.",
         "partly_other": "{{applied, number}} von {{count, number}} Dateien entfernt.",
         "partly_unknown_one": "{{applied, number}} von {{count, number}} Datei entfernt, dann ist eine Anfrage fehlgeschlagen: <error>{{error}}</error>.",
@@ -720,8 +720,8 @@
         "done_other": "Ersatz für {{count, number}} Dateien angefordert.",
         "may_be_done_one": "Für die {{count, number}} nicht abgeschlossene Datei wurde möglicherweise schon ein Ersatz angefordert. Ein neuer Versuch überspringt Dateien, die kein Eingreifen mehr brauchen, und fragt für alle erneut an, die wieder hier gelandet sind.",
         "may_be_done_other": "Für einige der {{count, number}} nicht abgeschlossenen Dateien wurde möglicherweise schon ein Ersatz angefordert. Ein neuer Versuch überspringt die, die kein Eingreifen mehr brauchen, und fragt für alle erneut an, die wieder hier gelandet sind.",
-        "not_done_one": "Für {{count, number}} wurde kein Ersatz angefordert: <error>{{error}}</error>.",
-        "not_done_other": "Für {{count, number}} wurde kein Ersatz angefordert: <error>{{error}}</error>.",
+        "not_done_one": "Für {{count, number}} Datei wurde kein Ersatz angefordert: <error>{{error}}</error>.",
+        "not_done_other": "Für {{count, number}} Dateien wurde kein Ersatz angefordert: <error>{{error}}</error>.",
         "partly_one": "Ersatz für {{applied, number}} von {{count, number}} Datei angefordert.",
         "partly_other": "Ersatz für {{applied, number}} von {{count, number}} Dateien angefordert.",
         "partly_unknown_one": "Ersatz für {{applied, number}} von {{count, number}} Datei angefordert, dann ist eine Anfrage fehlgeschlagen: <error>{{error}}</error>.",
@@ -729,16 +729,16 @@
         "toast_one": "Ersatz für {{count, number}} Datei angefordert",
         "toast_other": "Ersatz für {{count, number}} Dateien angefordert"
       },
-      "selection_changed": "Du hast die Auswahl inzwischen geändert, daher bleibt sie, wie du sie verlassen hast.",
+      "selection_changed": "Du hast die Auswahl inzwischen geändert, daher bleibt sie so, wie sie ist.",
       "skipped": {
-        "left_state_one": "{{count, number}} übersprungen: Die Datei braucht kein Eingreifen mehr.",
-        "left_state_other": "{{count, number}} übersprungen: Diese Dateien brauchen kein Eingreifen mehr.",
-        "not_found_one": "{{count, number}} übersprungen: Die Datei ist nicht mehr in der Bibliothek.",
-        "not_found_other": "{{count, number}} übersprungen: Diese Dateien sind nicht mehr in der Bibliothek."
+        "left_state_one": "{{count, number}} Datei übersprungen: Sie braucht kein Eingreifen mehr.",
+        "left_state_other": "{{count, number}} Dateien übersprungen: Sie brauchen kein Eingreifen mehr.",
+        "not_found_one": "{{count, number}} Datei übersprungen: Sie ist nicht mehr in der Bibliothek.",
+        "not_found_other": "{{count, number}} Dateien übersprungen: Sie sind nicht mehr in der Bibliothek."
       }
     },
     "reconcile": {
-      "confirm_message": "{{arr}} führt diese Dateien nicht mehr. Sie verlassen die Bibliothek, und alle Bibliothekslinks darauf werden ungültig. Das kann nicht rückgängig gemacht werden.",
+      "confirm_message": "{{arr}} führt diese Dateien nicht mehr. Sie werden aus der Bibliothek entfernt, und alle Bibliothekslinks darauf werden ungültig. Das kann nicht rückgängig gemacht werden.",
       "confirm_title_one": "{{count, number}} Datei löschen?",
       "confirm_title_other": "{{count, number}} Dateien löschen?",
       "delete": "Dateien löschen",
@@ -792,10 +792,10 @@
       "sign_out": "Abmelden"
     },
     "count": {
-      "action_needed_one": "Bei {{count, number}} ist Eingreifen nötig",
-      "action_needed_other": "Bei {{count, number}} ist Eingreifen nötig",
-      "arr_issues_one": "{{count, number}} Download braucht dich im Arr",
-      "arr_issues_other": "{{count, number}} Downloads brauchen dich im Arr",
+      "action_needed_one": "Bei {{count, number}} Datei ist Eingreifen nötig",
+      "action_needed_other": "Bei {{count, number}} Dateien ist Eingreifen nötig",
+      "arr_issues_one": "{{count, number}} Download muss im Arr bearbeitet werden",
+      "arr_issues_other": "{{count, number}} Downloads müssen im Arr bearbeitet werden",
       "in_queue_one": "{{count, number}} in der Warteschlange",
       "in_queue_other": "{{count, number}} in der Warteschlange"
     },
@@ -821,7 +821,7 @@
     "new_build": {
       "pending": "In diesem Tab läuft noch die vorherige Version. Beim nächsten Seitenwechsel wird er neu geladen.",
       "reload": "Jetzt neu laden",
-      "stuck": "Neu laden lädt weiterhin die vorherige Version, also liefert ein Cache zwischen diesem Browser und infinidysk eine alte Kopie der Seite. Lösche die Websitedaten dieser Seite im Browser oder den Cache deines Reverse-Proxys.",
+      "stuck": "Auch nach dem Neuladen erscheint die vorherige Version: Ein Cache zwischen diesem Browser und infinidysk liefert eine alte Kopie der Seite. Lösche die Websitedaten dieser Seite im Browser oder den Cache deines Reverse-Proxys.",
       "title": "infinidysk wurde aktualisiert"
     },
     "now": {
@@ -843,8 +843,8 @@
       "system": "System"
     },
     "version": {
-      "built_after": "{{build}}, gebaut nach {{version}}",
-      "built_after_commit": "{{build}}, gebaut nach {{version}} aus {{commit}}",
+      "built_after": "{{build}}, nach {{version}} gebaut",
+      "built_after_commit": "{{build}}, nach {{version}} aus {{commit}} gebaut",
       "link": "infinidysk {{version}}. System",
       "link_channel": "infinidysk-Build {{version}} ({{channel}}). System",
       "link_channel_update": "infinidysk-Build {{version}} ({{channel}}). System. Update verfügbar",
@@ -868,7 +868,7 @@
     "details": {
       "converted": "Umgewandelt",
       "copied": "Untertitel kopiert",
-      "dangling": "Verweisen auf gelöschte Downloads",
+      "dangling": "Verweise auf gelöschte Downloads",
       "last_run": "Letzter Lauf",
       "now_in": "Gerade in {{folder}}",
       "rescans": "Arr-Rescans",
@@ -888,22 +888,22 @@
       "used_retires": "Der vorherige STRM-Schlüssel funktioniert noch: zuletzt benutzt {{used}}; läuft {{retires}} ab, wenn er nicht benutzt wird."
     },
     "legacy": {
-      "plain_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden 7 Tage, nachdem ein vollständiger Durchlauf keine mehr findet.",
-      "plain_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden 7 Tage, nachdem ein vollständiger Durchlauf keine mehr findet.",
+      "plain_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden 7 Tage nach einem vollständigen Durchlauf ohne Fund abgeschaltet.",
+      "plain_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden 7 Tage nach einem vollständigen Durchlauf ohne Fund abgeschaltet.",
       "stop_confirm": "Nicht mehr akzeptieren",
       "stop_label": "Jetzt nicht mehr akzeptieren",
       "stop_message": "Von infinidysk 1.x erstellte STRM-Dateien, die nicht umgeschrieben wurden, lassen sich sofort nicht mehr abspielen.",
       "stop_title": "Alte STRM-Links nicht mehr akzeptieren?",
-      "stops_on_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden am {{day}}, sofern sie nicht erneut genutzt werden.",
-      "stops_on_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden am {{day}}, sofern sie nicht erneut genutzt werden.",
-      "used_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden 7 Tage, nachdem ein vollständiger Durchlauf keine mehr findet.",
-      "used_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden 7 Tage, nachdem ein vollständiger Durchlauf keine mehr findet.",
-      "used_stops_on_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden am {{day}}, sofern sie nicht erneut genutzt werden.",
-      "used_stops_on_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie enden am {{day}}, sofern sie nicht erneut genutzt werden."
+      "stops_on_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden am {{day}} abgeschaltet, sofern sie nicht erneut genutzt werden.",
+      "stops_on_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden am {{day}} abgeschaltet, sofern sie nicht erneut genutzt werden.",
+      "used_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden 7 Tage nach einem vollständigen Durchlauf ohne Fund abgeschaltet.",
+      "used_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden 7 Tage nach einem vollständigen Durchlauf ohne Fund abgeschaltet.",
+      "used_stops_on_one": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzung, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden am {{day}} abgeschaltet, sofern sie nicht erneut genutzt werden.",
+      "used_stops_on_other": "Von infinidysk 1.x erstellte STRM-Links funktionieren noch: {{count, number}} Nutzungen, zuletzt {{last}}; {{rewritten, number}} in der Bibliothek umgeschrieben. Sie werden am {{day}} abgeschaltet, sofern sie nicht erneut genutzt werden."
     },
     "not_converted_one": "{{count, number}} Datei nicht umgewandelt",
     "not_converted_other": "{{count, number}} Dateien nicht umgewandelt",
-    "not_current": "Die Importeinstellungen haben sich seit der letzten Umwandlung der Bibliothek geändert. Bisher wurde nichts umgewandelt.",
+    "not_current": "Die Bibliothekseinstellungen haben sich seit der letzten Umwandlung der Bibliothek geändert. Bisher wurde nichts umgewandelt.",
     "panel": {
       "check": "Bibliothek prüfen",
       "check_hint": "Wandelt alles um, was nicht in der aktuellen Form ist, und wiederholt Rescans.",
@@ -918,8 +918,8 @@
         "strm": "Umwandlung in STRM-Dateien gestoppt",
         "symlinks": "Umwandlung in Symlinks gestoppt"
       },
-      "waiting_rescan_one": "{{count, number}} wartet auf einen Arr-Rescan",
-      "waiting_rescan_other": "{{count, number}} warten auf einen Arr-Rescan"
+      "waiting_rescan_one": "{{count, number}} Datei wartet auf einen Arr-Rescan",
+      "waiting_rescan_other": "{{count, number}} Dateien warten auf einen Arr-Rescan"
     },
     "preview": {
       "accept_left_out_one": "Ohne den ausgelassenen Ordner umwandeln",
@@ -935,10 +935,10 @@
       "arr_rescans_one": "{{arr}} scannt {{count, number}} Datei neu und behält Qualität, Release-Details und Überwachung bei",
       "arr_rescans_other": "{{arr}} scannt {{count, number}} Dateien neu und behält Qualität, Release-Details und Überwachung bei",
       "arr_roots": "Arr-Stammordner: {{roots}}",
-      "convert_one": "{{count, number}} Datei wechselt die Form",
-      "convert_other": "{{count, number}} Dateien wechseln die Form",
-      "copy_one": "{{count, number}} Untertitel als echte Datei kopiert",
-      "copy_other": "{{count, number}} Untertitel als echte Dateien kopiert",
+      "convert_one": "{{count, number}} Datei wird umgewandelt",
+      "convert_other": "{{count, number}} Dateien werden umgewandelt",
+      "copy_one": "{{count, number}} Untertitel wird als echte Datei kopiert",
+      "copy_other": "{{count, number}} Untertitel werden als echte Dateien kopiert",
       "dangling_one": "{{count, number}} Datei verweist auf Downloads, die nicht mehr existieren; sie bleibt unverändert",
       "dangling_other": "{{count, number}} Dateien verweisen auf Downloads, die nicht mehr existieren; sie bleiben unverändert",
       "description": "Bis zur Bestätigung ändert sich nichts.",
@@ -1008,15 +1008,15 @@
         "blurb": "Schreibt eine Kopie der Bibliotheksdatenbank in den Backup-Ordner und behält die neuesten Kopien.",
         "confirm": "Schreibt eine Kopie, etwa so groß wie der belegte Platz der Datenbank plus gespeicherte Reparaturbytes. Importe und Wiedergabe laufen weiter.",
         "run_now": "Datenbank jetzt sichern?",
-        "tip": "Kopiert die SQLite-Bibliotheksdatenbank (Einstellungen, Anmeldedaten, Downloads, Verlauf und Dateidetails) und verifizierte Reparaturbytes, während infinidysk weiterläuft. Jede Kopie wird geprüft und erhält eine SHA-256-Prüfsumme. Nach einer guten Kopie werden die ältesten geplanten und manuellen Backups über „Zu behaltende Kopien“ hinaus gelöscht; angeheftete, hochgeladene und hinzugefügte Backups bleiben. Fehlt im Backup-Ordner Platz für die Kopie plus eine Reserve, stoppt die Aufgabe, ohne etwas zu löschen. Sie läuft als erste im Fenster, vor den Aufgaben, die löschen. Das eingebaute Sichern und Wiederherstellen unterstützt nur SQLite. Bei PostgreSQL stoppst du infinidysk, erstellst mit pg_dump einen Datenbank-Dump und kopierst das Reparaturverzeichnis in deinem Konfigurationsordner (standardmäßig /config/repairs) als zusammengehöriges Paar. Zum Wiederherstellen lädst du den Dump in eine neue, leere Datenbank, prüfst, dass der Import ohne Fehler abgeschlossen wurde, und legst dann diese Datenbank und das passende Reparaturverzeichnis zurück, bevor du infinidysk neu startest. Ein Dump allein kann die Reparaturbytes nicht wiederherstellen. Beim Start werden fehlende Reparaturen zur erneuten Prüfung markiert.",
+        "tip": "Kopiert die SQLite-Bibliotheksdatenbank (Einstellungen, Anmeldedaten, Downloads, Verlauf und Dateidetails) und verifizierte Reparaturbytes, während infinidysk weiterläuft. Jede Kopie wird geprüft und erhält eine SHA-256-Prüfsumme. Nach einer erfolgreichen Kopie werden die ältesten geplanten und manuellen Backups über „Zu behaltende Kopien“ hinaus gelöscht; angeheftete, hochgeladene und hinzugefügte Backups bleiben. Fehlt im Backup-Ordner Platz für die Kopie plus eine Reserve, stoppt die Aufgabe, ohne etwas zu löschen. Sie läuft als erste im Wartungsfenster, vor den Aufgaben, die löschen. Das eingebaute Sichern und Wiederherstellen unterstützt nur SQLite. Bei PostgreSQL stoppst du infinidysk, erstellst mit pg_dump einen Datenbank-Dump und kopierst das Reparaturverzeichnis in deinem Konfigurationsordner (standardmäßig /config/repairs) als zusammengehöriges Paar. Zum Wiederherstellen lädst du den Dump in eine neue, leere Datenbank, prüfst, dass der Import ohne Fehler abgeschlossen wurde, und stellst dann diese Datenbank und das passende Reparaturverzeichnis wieder an ihren Platz, bevor du infinidysk neu startest. Ein Dump allein kann die Reparaturbytes nicht wiederherstellen. Beim Start werden fehlende Reparaturen zur erneuten Prüfung markiert.",
         "title": "Datenbank sichern"
       },
       "compact_database": {
         "about": "Info zu „Datenbank komprimieren“",
-        "blurb": "Gibt Speicher, den die Datenbank nicht mehr nutzt, an die Festplatte zurück.",
+        "blurb": "Gibt Speicherplatz, den die Datenbank nicht mehr nutzt, an die Festplatte zurück.",
         "confirm": "Importe und andere Schreibvorgänge warten, bis die Aufgabe fertig ist; bei einer großen Datenbank kann das eine Minute dauern.",
         "run_now": "Datenbank jetzt komprimieren?",
-        "tip": "Läuft in jedem Fenster, sobald mindestens 25 % und 100 MB einer Datenbankdatei frei werden können; „Jetzt ausführen“ gibt auch kleinere Mengen frei. Die Aufgabe umfasst die Bibliotheksdatenbank und den Metrikspeicher und überspringt eine Datei, wenn auf ihrer Festplatte kein Platz für die doppelte Größe oder im Temp-Ordner kein Platz für ihre Größe ist. Sie wartet, solange Importe laufen, und Schreibvorgänge warten, solange sie läuft. Eine PostgreSQL-Datenbank wird übersprungen; PostgreSQL gibt Speicher selbst frei.",
+        "tip": "Läuft in jedem Wartungsfenster, sobald mindestens 25 % und 100 MB einer Datenbankdatei frei werden können; „Jetzt ausführen“ gibt auch kleinere Mengen frei. Die Aufgabe umfasst die Bibliotheksdatenbank und den Metrikspeicher und überspringt eine Datei, wenn auf ihrer Festplatte kein Platz für die doppelte Größe oder im Temp-Ordner kein Platz für ihre Größe ist. Sie wartet, solange Importe laufen, und Schreibvorgänge warten, solange sie läuft. Eine PostgreSQL-Datenbank wird übersprungen; PostgreSQL gibt Speicherplatz selbst frei.",
         "title": "Datenbank komprimieren"
       },
       "remove_dead_links": {
@@ -1031,7 +1031,7 @@
         "about": "Info zu „Unverknüpfte Dateien entfernen“",
         "blurb": "Löscht Dateien, auf die kein Symlink und keine STRM-Datei in deiner Bibliothek verweist.",
         "confirm": "Dateien, die ein Lauf vor mindestens 20 Stunden als unverknüpft erkannt hat, werden aus infinidysk gelöscht und lassen sich nicht zurückholen. Erstmals als unverknüpft erkannte Dateien warten auf einen späteren Lauf. Starte zuerst einen Probelauf, um die Liste zu sehen.",
-        "tip": "Eine Datei ist unverknüpft, wenn kein Symlink und keine STRM-Datei in deinen Bibliotheksordnern auf sie verweist und sie nicht mehr im Download-Verlauf steht. Dateien, die du nur über den Mount oder WebDAV abspielst, gelten als unverknüpft. Eine Datei wird erst entfernt, wenn zwei Läufe im Abstand von mindestens 20 Stunden sie beide als unverknüpft erkannt haben; fehlt ein Bibliotheksordner bei einem Lauf, kostet das also nichts. Ein Probelauf listet auf, was entfernt würde, ohne etwas zu löschen oder zu vermerken. Die Aufgabe stoppt ohne zu löschen, wenn ein Bibliotheksordner leer oder nicht lesbar ist oder ein Arr-Stammordner außerhalb deiner Bibliotheksordner liegt. Sie wartet auf deine Prüfung der Liste, wenn mehr als 90 % der geprüften Dateien neu unverknüpft sind, wenn seit dem letzten Lauf ein Bibliotheksordner aus den Einstellungen entfernt wurde oder wenn mehr als 20 Dateien neu unverknüpft sind und diese mehr als 10 % der Dateien ausmachen, die der letzte Lauf als verknüpft erkannt hat; mit der Bestätigung beginnt für diese Dateien die 20-stündige Wartezeit. Nach dem Entfernen eines Bibliotheksordners beginnt die Wartezeit jeder Datei von vorn.",
+        "tip": "Eine Datei ist unverknüpft, wenn kein Symlink und keine STRM-Datei in deinen Bibliotheksordnern auf sie verweist und sie nicht mehr im Download-Verlauf steht. Dateien, die du nur über den Mount oder WebDAV abspielst, gelten als unverknüpft. Eine Datei wird erst entfernt, wenn zwei Läufe im Abstand von mindestens 20 Stunden sie beide als unverknüpft erkannt haben; fehlt ein Bibliotheksordner bei einem Lauf, kostet das also nichts. Ein Probelauf listet auf, was entfernt würde, ohne etwas zu löschen oder zu vermerken. Die Aufgabe stoppt, ohne etwas zu löschen, wenn ein Bibliotheksordner leer oder nicht lesbar ist oder ein Arr-Stammordner außerhalb deiner Bibliotheksordner liegt. Sie wartet auf deine Prüfung der Liste, wenn mehr als 90 % der geprüften Dateien neu unverknüpft sind, wenn seit dem letzten Lauf ein Bibliotheksordner aus den Einstellungen entfernt wurde oder wenn mehr als 20 Dateien neu unverknüpft sind und diese mehr als 10 % der Dateien ausmachen, die der letzte Lauf als verknüpft erkannt hat; mit der Bestätigung beginnt für diese Dateien die 20-stündige Wartezeit. Nach dem Entfernen eines Bibliotheksordners beginnt die Wartezeit jeder Datei von vorn.",
         "title": "Unverknüpfte Dateien entfernen"
       },
       "remove_unread_downloads": {
@@ -1048,16 +1048,16 @@
       "cancelled": "Abgebrochen",
       "finished": "Abgeschlossen",
       "held": "Wartet auf deine Prüfung",
-      "interrupted": "Fenster abgelaufen",
+      "interrupted": "Wartungsfenster abgelaufen",
       "stopped": "Gestoppt"
     },
     "report": {
-      "added": "Hinzugefügt {{time}}",
-      "arrs": "Arrs, die ihn führen",
+      "added": "Hinzugefügt am {{time}}",
+      "arrs": "Arrs, die diesen Link führen",
       "dismiss": "Bericht verwerfen",
       "loading": "Bericht wird geladen…",
       "no_arr": "Kein Arr",
-      "not_seen": "Noch von keinem Lauf gesehen",
+      "not_seen": "Noch von keinem Lauf erkannt",
       "removable": "Entfernbar",
       "removable_in": "Entfernbar {{time}}",
       "remove_downloads_one": "{{count, number}} Download entfernen",
@@ -1128,13 +1128,13 @@
         "held_one": "{{count, number}} toter Link unter {{checked, number}} Links gefunden.",
         "held_other": "{{count, number}} tote Links unter {{checked, number}} Links gefunden.",
         "held_reason": "Das sind mehr als 5 %, daher wurde nichts entfernt.",
-        "later_one": "{{count, number}} Link wartet auf einen späteren Lauf: zuletzt zu oft gesucht.",
-        "later_other": "{{count, number}} Links warten auf einen späteren Lauf: zuletzt zu oft gesucht.",
+        "later_one": "{{count, number}} Link wartet auf einen späteren Lauf: in letzter Zeit zu oft gesucht.",
+        "later_other": "{{count, number}} Links warten auf einen späteren Lauf: in letzter Zeit zu oft gesucht.",
         "none": "Keine toten Links.",
         "removed_one": "{{count, number}} toter Link entfernt.",
         "removed_other": "{{count, number}} tote Links entfernt.",
-        "would_remove_one": "Würde {{count, number}} toten Link entfernen.",
-        "would_remove_other": "Würde {{count, number}} tote Links entfernen."
+        "would_remove_one": "{{count, number}} toter Link würde entfernt.",
+        "would_remove_other": "{{count, number}} tote Links würden entfernt."
       },
       "nothing_to_remove": "Nichts zu entfernen.",
       "removed_nothing": "Nichts entfernt.",
@@ -1147,22 +1147,22 @@
         "held_other": "{{count, number}} unverknüpfte Dateien unter {{checked, number}} geprüften gefunden, davon {{newly, number}} neu unverknüpft. Nichts wurde entfernt oder vermerkt: <reason>{{reason}}</reason>.",
         "held_mostly_new_one": "{{count, number}} unverknüpfte Datei unter {{checked, number}} geprüften gefunden, davon {{newly, number}} neu unverknüpft. Nichts wurde entfernt oder vermerkt: mehr als 90 % sind neu unverknüpft.",
         "held_mostly_new_other": "{{count, number}} unverknüpfte Dateien unter {{checked, number}} geprüften gefunden, davon {{newly, number}} neu unverknüpft. Nichts wurde entfernt oder vermerkt: mehr als 90 % sind neu unverknüpft.",
-        "open_one": "{{count, number}} geöffnete Datei bleibt fürs nächste Mal.",
-        "open_other": "{{count, number}} geöffnete Dateien bleiben fürs nächste Mal.",
+        "open_one": "{{count, number}} geöffnete Datei wartet auf den nächsten Lauf.",
+        "open_other": "{{count, number}} geöffnete Dateien warten auf den nächsten Lauf.",
         "removed_one": "{{count, number}} Datei entfernt ({{size}}).",
         "removed_other": "{{count, number}} Dateien entfernt ({{size}}).",
         "waiting_one": "{{count, number}} Datei wartet 20 Stunden, nachdem ein Lauf sie erstmals erkannt hat.",
         "waiting_other": "{{count, number}} Dateien warten 20 Stunden, nachdem ein Lauf sie erstmals erkannt hat.",
-        "would_remove_one": "Würde {{count, number}} von {{total, number}} unverknüpften Dateien entfernen ({{size}}).",
-        "would_remove_other": "Würde {{count, number}} von {{total, number}} unverknüpften Dateien entfernen ({{size}})."
+        "would_remove_one": "{{count, number}} von {{total, number}} unverknüpften Dateien würde entfernt ({{size}}).",
+        "would_remove_other": "{{count, number}} von {{total, number}} unverknüpften Dateien würden entfernt ({{size}})."
       },
       "unread": {
         "later_one": "{{count, number}} Download wartet auf einen späteren Lauf.",
         "later_other": "{{count, number}} Downloads warten auf einen späteren Lauf.",
         "removed_one": "{{count, number}} Download entfernt ({{size}}).",
         "removed_other": "{{count, number}} Downloads entfernt ({{size}}).",
-        "would_remove_one": "Würde {{count, number}} Download entfernen ({{size}}).",
-        "would_remove_other": "Würde {{count, number}} Downloads entfernen ({{size}})."
+        "would_remove_one": "{{count, number}} Download würde entfernt ({{size}}).",
+        "would_remove_other": "{{count, number}} Downloads würden entfernt ({{size}})."
       }
     },
     "trigger": {
@@ -1176,15 +1176,15 @@
       "categories": "Betroffene Kategorieordner",
       "categories_hint": "Ordnernamen unter /content, so wie sie dort stehen, einer pro Eintrag; Groß- und Kleinschreibung spielt keine Rolle. In einem Ordner, in den ein aktiviertes Arr herunterlädt, kommen nur Downloads infrage, die mit dem Schlüssel für ungelesene Downloads hinzugefügt wurden, auch wenn der Ordner aufgeführt ist.",
       "category": "Kategorieordner {{n, number}}",
-      "days": "Ungelesen seit (Tagen)",
+      "days": "Ungelesen (Tage)",
       "days_hint": "Ein Download wird entfernt, sobald so lange keine seiner Dateien abgespielt wurde. Mindestens 7.",
       "remove_category": "Kategorieordner {{n, number}} entfernen"
     },
     "window": {
       "end": "Fensterende",
-      "hint": "Zeiten gelten in der Zeitzone des Servers. Geplante Aufgaben laufen nacheinander in der Reihenfolge unten. Ein Ende vor dem Beginn reicht über Mitternacht hinaus.",
-      "hint_zone": "Zeiten gelten in {{zone}}, der Zeitzone des Servers. Geplante Aufgaben laufen nacheinander in der Reihenfolge unten. Ein Ende vor dem Beginn reicht über Mitternacht hinaus.",
-      "label": "Tägliches Fenster",
+      "hint": "Zeiten gelten in der Zeitzone des Servers. Geplante Aufgaben laufen nacheinander in der unten gezeigten Reihenfolge. Liegt das Ende vor dem Beginn, reicht das Fenster über Mitternacht hinaus.",
+      "hint_zone": "Zeiten gelten in {{zone}}, der Zeitzone des Servers. Geplante Aufgaben laufen nacheinander in der unten gezeigten Reihenfolge. Liegt das Ende vor dem Beginn, reicht das Fenster über Mitternacht hinaus.",
+      "label": "Tägliches Wartungsfenster",
       "next": "Nächstes: {{start}} bis {{end}}.",
       "open_until": "Jetzt offen bis {{end}}.",
       "start": "Fensterbeginn",
@@ -1237,15 +1237,15 @@
     "attention": {
       "action_needed_one": "Bei {{count, number}} Datei ist Eingreifen nötig",
       "action_needed_other": "Bei {{count, number}} Dateien ist Eingreifen nötig",
-      "arr_issues_one": "{{count, number}} Download braucht dich im Arr, bevor er importiert werden kann",
-      "arr_issues_other": "{{count, number}} Downloads brauchen dich im Arr, bevor sie importiert werden können",
+      "arr_issues_one": "{{count, number}} Download muss im Arr bearbeitet werden, bevor er importiert werden kann",
+      "arr_issues_other": "{{count, number}} Downloads müssen im Arr bearbeitet werden, bevor sie importiert werden können",
       "not_mounted": "Nicht eingehängt",
       "not_mounted_reason": "Nicht eingehängt: <reason>{{reason}}</reason>",
       "provider_paused": "{{name}} ist nach Fehlern für {{seconds}} s pausiert",
       "queue_maybe_too_long": "Die Warteschlange von {{name}} ist möglicherweise zu lang, um sie vollständig zu lesen",
       "queue_paused": "Die Warteschlange ist pausiert",
       "queue_too_long": "Die Warteschlange von {{name}} ist zu lang, um sie vollständig zu lesen",
-      "title": "Braucht Aufmerksamkeit"
+      "title": "Erfordert Aufmerksamkeit"
     },
     "bucket": {
       "week_of": "Woche ab {{date}}"
@@ -1273,7 +1273,7 @@
     },
     "now": {
       "active_reads": "Aktive Lesevorgänge",
-      "article_cap": "von {{size}} Limit",
+      "article_cap": "von max. {{size}}",
       "article_memory": "Artikelspeicher",
       "busy_connections_one": "{{count, number}} belegte Verbindung",
       "busy_connections_other": "{{count, number}} belegte Verbindungen",
@@ -1282,12 +1282,12 @@
       "fetch_errors_hint": "fehlgeschlagene Anfragen / min",
       "opened": "geöffnet {{ago}}",
       "position": "Position",
-      "rate": "Rate",
+      "rate": "Datenrate",
       "requests": "Anfragen / s",
       "source_articles_one": "{{count, number}} Artikel, {{size}}",
       "source_articles_other": "{{count, number}} Artikel, {{size}}",
       "throughput": "Lesedurchsatz",
-      "title": "Gerade jetzt",
+      "title": "Aktuell",
       "unknown_provider": "Unbekannter Anbieter",
       "warm_one": "{{count, number}} bereit",
       "warm_other": "{{count, number}} bereit",
@@ -1429,20 +1429,20 @@
       "current": "Aktuelle Aufgabe",
       "description": "Ersatz über das Arr hat Vorrang. Die PAR2-Reparatur ist die Rückfalllösung, und beeinträchtigte Dateien werden geprüft, bevor sie ausfallen. Eine Prüfung oder Reparatur für eine einzelne Datei startest du im Explorer.",
       "label": "Artikelprüfungen und PAR2-Reparaturen",
-      "list_label": "Ausstehende Arbeit und letzte Ergebnisse",
-      "list_title": "Ausstehende Arbeit und die letzten 20 Ergebnisse",
+      "list_label": "Ausstehende Aufgaben und letzte Ergebnisse",
+      "list_title": "Ausstehende Aufgaben und die letzten 20 Ergebnisse",
       "pending_no_storage_one": "{{count, number}} ausstehende Aufgabe · Größe gespeicherter Reparaturen nicht verfügbar",
       "pending_no_storage_other": "{{count, number}} ausstehende Aufgaben · Größe gespeicherter Reparaturen nicht verfügbar",
-      "pending_storage_one": "{{count, number}} ausstehende Aufgabe · {{size}} gespeicherte Reparaturen",
-      "pending_storage_other": "{{count, number}} ausstehende Aufgaben · {{size}} gespeicherte Reparaturen",
+      "pending_storage_one": "{{count, number}} ausstehende Aufgabe · {{size}} an gespeicherten Reparaturen",
+      "pending_storage_other": "{{count, number}} ausstehende Aufgaben · {{size}} an gespeicherten Reparaturen",
       "source_set": "Quellsatz / Import {{id}}",
       "title": "Artikelprüfungen und Reparaturen"
     },
     "progress": {
       "articles_checked_one": "{{checked, number}} von {{count, number}} Artikel geprüft",
       "articles_checked_other": "{{checked, number}} von {{count, number}} Artikeln geprüft",
-      "attempts": "Verbrauchte Versuche: {{attempts, number}}",
-      "from_providers": "{{size}} von Anbietern",
+      "attempts": "Bisherige Versuche: {{attempts, number}}",
+      "from_providers": "{{size}} von Anbietern heruntergeladen",
       "missing_one": "{{count, number}} fehlt",
       "missing_other": "{{count, number}} fehlen",
       "provider_reads_one": "{{count, number}} Lesevorgang beim Anbieter abgeschlossen",
@@ -1500,8 +1500,8 @@
     },
     "disk_cache": {
       "age": "Aufbewahren für",
-      "age_hint_one": "{{days}} Tag seit dem letzten Lesen.",
-      "age_hint_other": "{{days}} Tage seit dem letzten Lesen.",
+      "age_hint_one": "{{days}} Tag nach dem letzten Lesezugriff.",
+      "age_hint_other": "{{days}} Tage nach dem letzten Lesezugriff.",
       "age_unit": "Stunden",
       "dir": "Verzeichnis",
       "dir_free": "{{size}} frei auf diesem Volume.",
@@ -1514,10 +1514,10 @@
     },
     "download": {
       "limit": "Download-Geschwindigkeit begrenzen",
-      "limit_hint": "Begrenzt die gesamte Download-Geschwindigkeit von all deinen Usenet-Anbietern, damit infinidysk auf einer geteilten Leitung Platz lässt. Wiedergabe und Importe teilen sich das Limit; das Ausliefern von Dateien an Player wird nicht begrenzt.",
+      "limit_hint": "Begrenzt die gesamte Download-Geschwindigkeit von all deinen Usenet-Anbietern, damit infinidysk auf einer gemeinsam genutzten Leitung Bandbreite übrig lässt. Wiedergabe und Importe teilen sich das Limit; das Ausliefern von Dateien an Player wird nicht begrenzt.",
       "slider": "Download-Geschwindigkeitslimit",
       "speed": "Geschwindigkeit",
-      "speed_hint": "{{share}} einer Gigabit-Leitung. Der Protokoll-Overhead kommt auf der Leitung mit einigen Prozent hinzu.",
+      "speed_hint": "{{share}} einer Gigabit-Leitung. Auf der Leitung kommen einige Prozent Protokoll-Overhead hinzu.",
       "title": "Download-Geschwindigkeit"
     },
     "memory_cache": {
@@ -1529,8 +1529,8 @@
       "balanced": "Ausgewogen",
       "custom": "Angepasst",
       "label": "Voreinstellung",
-      "low_resources": "Wenig Ressourcen",
-      "max_playback": "Maximale Wiedergabe",
+      "low_resources": "Ressourcenschonend",
+      "max_playback": "Beste Wiedergabe",
       "meta": "{{ahead}} voraus · {{cache}} Cache"
     },
     "preset_blurb": {
@@ -1540,13 +1540,13 @@
     },
     "read_ahead": {
       "label": "Vorauslesen pro Datei",
-      "tip": "Höher hält die Wiedergabe bei langsamen Anbietern flüssig; niedriger lässt Sprünge schneller reagieren.",
+      "tip": "Ein höherer Wert hält die Wiedergabe auch bei langsamen Anbietern flüssig; ein niedrigerer verkürzt die Wartezeit nach Sprüngen.",
       "tip_label": "Info zum Vorauslesen pro Datei"
     },
     "reset_to": {
       "balanced": "Auf „Ausgewogen“ zurücksetzen",
-      "low_resources": "Auf „Wenig Ressourcen“ zurücksetzen",
-      "max_playback": "Auf „Maximale Wiedergabe“ zurücksetzen"
+      "low_resources": "Auf „Ressourcenschonend“ zurücksetzen",
+      "max_playback": "Auf „Beste Wiedergabe“ zurücksetzen"
     },
     "since_start": {
       "hits": "Seit dem Start: {{rate}} Trefferquote · {{served}} ohne Download ausgeliefert",
@@ -1596,7 +1596,7 @@
     "reload": "Neu laden",
     "reload_hint": "Neu laden und an der letzten Stelle fortsetzen",
     "row": {
-      "buffer_ahead": "Puffer voraus",
+      "buffer_ahead": "Puffervorlauf",
       "buffered": "Gepuffert",
       "dropped_frames": "Verworfene Frames",
       "error": "Fehler",
@@ -1607,7 +1607,7 @@
       "online_visible": "Online · sichtbar",
       "playback_rate": "Wiedergabegeschwindigkeit",
       "position": "Position",
-      "rate": "Rate",
+      "rate": "Datenrate",
       "read": "Lesevorgang",
       "reads_opened": "Geöffnete Lesevorgänge",
       "ready_state": "Pufferstatus",
@@ -1616,7 +1616,7 @@
       "seeks": "Sprünge",
       "served": "Ausgeliefert",
       "stalls": "Hänger",
-      "startup": "Start",
+      "startup": "Startzeit",
       "status": "Status",
       "traced": "Trace"
     },
@@ -1626,7 +1626,7 @@
       "server": "Lesevorgang auf dem Server"
     },
     "session_copied": "Sitzungs-ID kopiert",
-    "silent": "Der Ton ist {{codec}}, das dieser Browser nicht dekodieren kann; das Video läuft ohne Ton.",
+    "silent": "Die Tonspur ist im Format {{codec}}, das dieser Browser nicht dekodieren kann; das Video läuft ohne Ton.",
     "status": {
       "paused": "Pausiert",
       "playing": "Läuft",
@@ -1657,7 +1657,7 @@
     "connection_hint": {
       "connected": "Angemeldet; die letzte Verbindung wurde problemlos geöffnet.",
       "failing": "Es konnte keine Verbindung geöffnet werden; den Grund siehst du unten.",
-      "login_rejected": "Der Anbieter hat Benutzername, Passwort oder Konto abgelehnt. Neue Verbindungen warten, dann versucht es eine erneut.",
+      "login_rejected": "Der Anbieter hat Benutzername, Passwort oder Konto abgelehnt. Neue Verbindungen warten, danach versucht es eine Verbindung erneut.",
       "paused": "Anfragen sind fehlgeschlagen, daher pausiert dieser Anbieter bis zum nächsten Versuch.",
       "waiting": "Seit dem Speichern wurde dieser Anbieter noch nicht gebraucht."
     },
@@ -1678,13 +1678,13 @@
     "proxy": {
       "clear_password": "Gespeichertes Passwort löschen",
       "conflict_changed": "Der Anbieter-Proxy wurde an anderer Stelle geändert, seit du diesen Dialog geöffnet hast. Brich ab, um den gespeicherten Proxy zu sehen, und bearbeite ihn dann erneut.",
-      "conflict_settings": "Die Einstellungen wurden an anderer Stelle geändert, seit du diesen Dialog geöffnet hast. Speichere erneut, um diesen Proxy zusätzlich zu übernehmen.",
+      "conflict_settings": "Die Einstellungen wurden an anderer Stelle geändert, seit du diesen Dialog geöffnet hast. Speichere erneut, um diesen Proxy in die geänderten Einstellungen zu übernehmen.",
       "description": "Jede Verbindung zu einem Usenet-Anbieter läuft auf jeder Prioritätsstufe über diesen SOCKS5-Proxy, und der Proxy löst die Anbieternamen auf. Fällt er aus, warten die Anbieter auf ihn; nichts verbindet sich direkt. Arr- und Webhook-Verkehr nutzen ihn nicht.",
       "edit": "Proxy bearbeiten",
       "enabled": "Proxy verwenden",
       "enabled_hint": "Ist der Proxy aus, bleiben die Einstellungen unten für später erhalten.",
       "host": "Host",
-      "moved": "Die Adresse hat sich geändert: Gib ihr Passwort ein oder leere das Feld.",
+      "moved": "Die Adresse hat sich geändert: Gib das Passwort für die neue Adresse ein oder leere das Feld.",
       "moved_save": "Gib zum Speichern das Passwort für die neue Adresse ein oder leere das Feld.",
       "name": "SOCKS5-Proxy",
       "panel": "Anbieter-Proxy",
@@ -1712,7 +1712,7 @@
     },
     "reset": {
       "action": "Verbrauch zurücksetzen",
-      "description": "Der Verbrauch beginnt ab jetzt neu. Ein Anbieter, der sein Kontingent erreicht hat, wird sofort wieder genutzt.",
+      "description": "Der Verbrauch wird ab jetzt neu gezählt. Ein Anbieter, der sein Kontingent erreicht hat, wird sofort wieder genutzt.",
       "title": "Verbrauch von {{name}} zurücksetzen",
       "today": "Heute als monatlichen Rücksetztag festlegen",
       "used": "Bereits verbraucht (GB)",
@@ -1730,7 +1730,7 @@
       "speed": "<rate>{{rate}}</rate> {{when}}",
       "speed_direct": "<rate>{{rate}}</rate> direkt {{when}}",
       "speed_socks5": "<rate>{{rate}}</rate> über SOCKS5 {{when}}",
-      "speed_test": "Geschwindigkeitstest {{name}}",
+      "speed_test": "Geschwindigkeitstest für {{name}}",
       "speed_title": "Letzter Geschwindigkeitstest {{when}}",
       "twin": "Gleicher Backbone wie {{name}}: hilft bei dessen Ausfällen, nicht bei fehlenden Artikeln"
     },
@@ -1785,8 +1785,8 @@
       "connections_testing_one": "{{count, number}} Verbindung beim Testen",
       "connections_testing_other": "{{count, number}} Verbindungen beim Testen",
       "depth": "Tiefe {{depth, number}}",
-      "description_speed": "Lädt Testartikel mit den gespeicherten Einstellungen des Anbieters: 5 Sekunden zum Aufwärmen, dann 20 Sekunden Messung. Stoppt, wenn eine Wiedergabe startet. Die Daten zählen zum Kontingent des Anbieters; eine schnelle Leitung kann mehrere GB verbrauchen.",
-      "description_tune": "Misst die Pipeline-Tiefen 1, 4, 8 und 16 mit je 4 Verbindungen pro aktiviertem Anbieter für jeweils 13 Sekunden und speichert die schnellste. Stoppt, wenn eine Wiedergabe startet. Die Daten zählen zum Kontingent des Anbieters; eine schnelle Leitung kann mehrere GB verbrauchen.",
+      "description_speed": "Lädt Testartikel mit den gespeicherten Einstellungen des Anbieters: 5 Sekunden zum Aufwärmen, dann 20 Sekunden Messung. Stoppt, wenn eine Wiedergabe startet. Die Daten werden auf das Kontingent des Anbieters angerechnet; eine schnelle Leitung kann mehrere GB verbrauchen.",
+      "description_tune": "Misst die Pipeline-Tiefen 1, 4, 8 und 16 mit je 4 Verbindungen pro aktiviertem Anbieter für jeweils 13 Sekunden und speichert die schnellste. Stoppt, wenn eine Wiedergabe startet. Die Daten werden auf das Kontingent des Anbieters angerechnet; eine schnelle Leitung kann mehrere GB verbrauchen.",
       "direct": "Direkt",
       "downloaded": "{{size}} in {{time}}",
       "failed_one": "{{count, number}} fehlgeschlagen",
@@ -1807,7 +1807,7 @@
       },
       "stop": "Stoppen",
       "title_speed": "Geschwindigkeitstest",
-      "title_speed_named": "Geschwindigkeitstest {{name}}",
+      "title_speed_named": "Geschwindigkeitstest für {{name}}",
       "title_tune": "Pipeline automatisch abstimmen",
       "via_socks5": "Über SOCKS5",
       "warming": "Aufwärmen"
@@ -1838,7 +1838,7 @@
       "queued_one": "{{count, number}} NZB in {{category}} eingereiht",
       "queued_other": "{{count, number}} NZBs in {{category}} eingereiht"
     },
-    "added_at": "Hinzugefügt {{time}}",
+    "added_at": "Hinzugefügt am {{time}}",
     "column": {
       "category": "Kategorie",
       "name": "Name",
@@ -1847,7 +1847,7 @@
       "time": "Zeit",
       "took": "Dauer",
       "took_about": "Info zur Dauer",
-      "took_hint": "Wie lange der Download gedauert hat. Ein Strich bedeutet unter einer Sekunde oder nicht erfasst."
+      "took_hint": "Wie lange der Download gedauert hat. Ein Strich steht für weniger als eine Sekunde oder keinen erfassten Wert."
     },
     "description": "Laufende NZB-Importe, dann abgeschlossene Importe, neueste zuerst. Fehlschläge, die älter als einen Tag sind, erscheinen unter dem Filter „Fehlgeschlagen“.",
     "empty": {
@@ -1866,10 +1866,10 @@
       "stalled_once": "einmal hängen geblieben"
     },
     "filter": {
-      "any": "Jeder Status",
+      "any": "Alle Status",
       "label": "Status"
     },
-    "finished_at": "Beendet {{time}}",
+    "finished_at": "Beendet am {{time}}",
     "importing": {
       "estimating": "<step>{{step}}</step>. Restzeit wird geschätzt",
       "progress": "Importfortschritt",
@@ -1879,14 +1879,14 @@
       "downloads": "Downloads",
       "in_arr_one": "{{count, number}} in {{arr}}",
       "in_arr_other": "{{count, number}} in {{arr}}",
-      "title_one": "{{count, number}} Download braucht dich im Arr, bevor er importiert werden kann",
-      "title_other": "{{count, number}} Downloads brauchen dich im Arr, bevor sie importiert werden können"
+      "title_one": "{{count, number}} Download muss im Arr bearbeitet werden, bevor er importiert werden kann",
+      "title_other": "{{count, number}} Downloads müssen im Arr bearbeitet werden, bevor sie importiert werden können"
     },
     "jobs_size_one": "{{count, number}} Auftrag · {{size}}",
     "jobs_size_other": "{{count, number}} Aufträge · {{size}}",
     "no_results": {
       "search": "Keine Importe mit diesem Status passen zu „{{term}}“.",
-      "status": "Keine Importe haben diesen Status."
+      "status": "Kein Import hat diesen Status."
     },
     "partial": {
       "note": "Hängende Downloads dahinter warten, bis die Warteschlange kürzer ist, ebenso ein Download, der über das Ende hinausreicht, falls es einen gibt.",
@@ -1918,7 +1918,7 @@
       "importing": "Wird importiert",
       "paused": "Pausiert",
       "queued": "Eingereiht",
-      "retrying": "Neuer Versuch {{time}}",
+      "retrying": "Neuer Versuch am {{time}}",
       "waiting": "Wartet"
     },
     "title": "Warteschlange",
@@ -1968,7 +1968,7 @@
         "label": "Passwort",
         "new": "Neues Passwort",
         "new_hint": "Mindestens 8 Zeichen.",
-        "no_account": "Es gibt noch kein Admin-Konto. Wenn eine Anmeldung verlangt wird, fordert dich der nächste Besuch auf, eines anzulegen.",
+        "no_account": "Es gibt noch kein Admin-Konto. Wenn eine Anmeldung verlangt wird, wirst du beim nächsten Aufruf aufgefordert, eines anzulegen.",
         "no_account_sso": "Kein Admin-Konto; die Anmeldung läuft über SSO. Ist dein Identitätsanbieter ausgefallen, setze INFINIDYSK__AUTH__MODE=local, starte neu und öffne infinidysk dann aus deinem lokalen Netzwerk."
       },
       "prometheus": "Prometheus-Metriken",
@@ -2043,7 +2043,7 @@
         "title": "Bibliothek"
       },
       "maintenance": {
-        "description": "Aufräumaufgaben, die du sofort ausführen, als Probelauf testen oder für ein tägliches Zeitfenster planen kannst",
+        "description": "Aufräumaufgaben, die du sofort ausführen, als Probelauf testen oder für ein tägliches Wartungsfenster planen kannst",
         "discard": "Deine ungespeicherten Änderungen unter Wartung gehen verloren.",
         "title": "Wartung"
       },
@@ -2075,7 +2075,7 @@
     },
     "conflict": {
       "reload_failed": "Die Einstellungen wurden seit dem Laden dieser Seite an anderer Stelle geändert, und das Neuladen ist fehlgeschlagen. Lade die Seite neu und nimm die Änderung dann erneut vor.",
-      "reloaded": "Die Einstellungen wurden seit dem Laden dieser Seite an anderer Stelle geändert und werden jetzt neu geladen. Nimm die Änderung erneut vor."
+      "reloaded": "Die Einstellungen wurden seit dem Laden dieser Seite an anderer Stelle geändert. Sie wurden neu geladen; nimm die Änderung erneut vor."
     },
     "copy": {
       "blocked": "Der Browser hat das automatische Kopieren blockiert",
@@ -2084,7 +2084,7 @@
     "description": "Gespeicherte Änderungen gelten sofort, sofern nicht anders angegeben",
     "every_segment": "Jedes Segment",
     "experiments": {
-      "warning": "Ein Experiment kann die Wiedergabe langsamer wie auch schneller machen. Jedes gilt nach einem Neustart; schalte es wieder aus, wenn etwas schlechter wird."
+      "warning": "Ein Experiment kann die Wiedergabe sowohl langsamer als auch schneller machen. Jedes greift erst nach einem Neustart; schalte es wieder aus, wenn etwas schlechter wird."
     },
     "group": {
       "automation": "Automatisierung",
@@ -2122,16 +2122,16 @@
       "clear_stuck": "Hängende Importe aufräumen",
       "clear_stuck_about": "Info zu „Hängende Importe aufräumen“",
       "clear_stuck_hint": "Entfernt fertige Downloads, die das Arr aus einem bekannten Grund nicht importiert.",
-      "clear_stuck_tip": "Etwa Samples oder Dateien, die das Arr schon hat. Schlechte Releases kommen auf die Sperrliste, damit das Arr neu sucht; alles andere bleibt für dich zum Klären.",
+      "clear_stuck_tip": "Etwa Samples oder Dateien, die das Arr schon hat. Schlechte Releases kommen auf die Sperrliste, damit das Arr neu sucht; alles andere bleibt liegen, bis du es klärst.",
       "concurrency": "Gleichzeitige Importe",
       "concurrency_about": "Info zu „Gleichzeitige Importe“",
       "concurrency_hint": "Mehr gleichzeitige Importe arbeiten eine lange Warteschlange schneller ab, teilen sich aber die Verbindungen zu deinen Anbietern.",
-      "concurrency_tip": "Wiedergabe hat immer Vorrang. Beim Senken laufen begonnene Importe zu Ende.",
+      "concurrency_tip": "Die Wiedergabe hat immer Vorrang. Wird der Wert gesenkt, laufen begonnene Importe noch zu Ende.",
       "panel": "Importe",
       "retention": "Ungenutzte NZBs aufbewahren (Tage)",
       "retention_about": "Info zu „Ungenutzte NZBs aufbewahren (Tage)“",
       "retention_hint": "Wie lange eine NZB gespeichert bleibt, nachdem ihr Auftrag und ihre Dateien weg sind. Bei 0 wird sie sofort gelöscht.",
-      "retention_tip": "Damit dieselbe NZB beim erneuten Senden wiederverwendet wird. Der Verlauf selbst wird nach 30 Tagen vergessen; Downloads bleiben.",
+      "retention_tip": "Damit dieselbe NZB beim erneuten Senden wiederverwendet wird. Verlaufseinträge selbst werden nach 30 Tagen gelöscht; die Downloads bleiben.",
       "sample": "Stichprobe beim Import",
       "sample_hint": "Wird geprüft, bevor ein Import abgeschlossen ist. Bei 100 % zählt ein bestandener Import als erste Integritätsprüfung; die Datei wird dabei nicht vollständig heruntergeladen."
     },
@@ -2141,13 +2141,13 @@
         "add": "Ordner hinzufügen",
         "arr": "Wie die Arrs ihn sehen",
         "arr_label": "Ordner, wie die Arrs ihn sehen",
-        "empty": "Keine. Ein Wechsel betrifft nur neue Downloads.",
+        "empty": "Keine. Das Umstellen betrifft nur neue Downloads.",
         "here": "Ordner hier",
         "hint": "Die Bibliotheksordner deiner Arrs. Lass „Wie die Arrs ihn sehen“ leer, wenn der Pfad gleich ist.",
         "label": "Bibliotheksordner",
         "panel": "Ordner",
         "remove": "Ordner {{index, number}} entfernen",
-        "tip": "Ein Wechsel wandelt die Symlinks und STRM-Dateien darin um; außerhalb dieser Ordner wird nichts angefasst."
+        "tip": "Beim Umstellen werden die Symlinks und STRM-Dateien darin umgewandelt; außerhalb dieser Ordner wird nichts angefasst."
       },
       "no_strm_arrs": "Lidarr und Chaptarr können keine STRM-Dateien importieren. Ihre Downloads kommen deshalb weiter als Symlinks an, die den Mount brauchen.",
       "strategy": {
@@ -2210,14 +2210,14 @@
       "public_url_hint": "Die Adresse, über die Arrs und Browser infinidysk erreichen, etwa die HTTPS-Adresse deines Reverse-Proxys. STRM-Dateien brauchen sie.",
       "public_url_tip": "Wird für Arr-Webhooks und in STRM-Wiedergabelinks verwendet. Wenn leer, nutzen Webhooks die Adresse, die jedes Arr bereits für seinen SABnzbd-Client verwendet.",
       "update_check": "Nach neuen Versionen suchen",
-      "update_check_hint": "Fragt einmal pro Stunde bei der Image-Registry (<code>ghcr.io</code>) nach, ob ein neueres Release erschienen ist. Wenn aus, wird keine Anfrage gestellt und System bietet kein Update an.",
+      "update_check_hint": "Fragt einmal pro Stunde bei der Image-Registry (<code>ghcr.io</code>) nach, ob ein neueres Release erschienen ist. Wenn aus, wird keine Anfrage gestellt und unter System wird kein Update angeboten.",
       "updates": "Updates"
     },
-    "preview_change": "Änderung vorab ansehen",
+    "preview_change": "Vorschau der Änderung anzeigen",
     "restart": {
       "banner": "Einige Änderungen werden erst nach einem Neustart wirksam.",
       "confirm": "Jetzt neu starten",
-      "description": "Mount-Verzeichnis, Datei-Zeitstempel im Mount, Vorauslese-Speicher, FUSE-Tuning und Experimente gelten nach einem Neustart, der wenige Sekunden dauert.",
+      "description": "Mount-Verzeichnis, Datei-Zeitstempel im Mount, Vorauslese-Speicher, FUSE-Tuning und Experimente werden nach einem Neustart wirksam, der wenige Sekunden dauert.",
       "done": "Neu gestartet",
       "idle": "Gerade läuft kein Stream und kein Import.",
       "imports_one": "{{count, number}} Import läuft nach dem Neustart weiter.",
@@ -2226,7 +2226,7 @@
       "restarting": "Wird neu gestartet…",
       "streams_one": "{{count, number}} offener Stream wird beendet; starte die Wiedergabe danach erneut.",
       "streams_other": "{{count, number}} offene Streams werden beendet; starte die Wiedergabe danach erneut.",
-      "timeout": "infinidysk ist nach 5 Minuten nicht zurückgekommen; prüfe die Protokolle",
+      "timeout": "infinidysk ist nach 5 Minuten nicht wieder erreichbar; prüfe die Protokolle",
       "title": "infinidysk jetzt neu starten?"
     },
     "restore_failed": "Die Wiederherstellung ist fehlgeschlagen.",
@@ -2253,7 +2253,7 @@
       "unread_key_copy": "Schlüssel für ungelesene Downloads kopieren",
       "unread_key_hint": "Optional. Nur in Streaming-Clients verwenden; Arrs behalten den API-Schlüssel.",
       "unread_key_reveal": "Schlüssel für ungelesene Downloads anzeigen",
-      "unread_key_tip": "URLs, die ein Client mit diesem Schlüssel hinzufügt, darf „Ungelesene Downloads entfernen“ löschen, auch in Kategorieordnern, die ein Arr nutzt. Der Schlüssel kann URLs hinzufügen und Warteschlange und Verlauf lesen, sonst nichts.",
+      "unread_key_tip": "URLs, die ein Client mit diesem Schlüssel hinzufügt, können von der Aufgabe „Ungelesene Downloads entfernen“ entfernt werden, auch in Kategorieordnern, die ein Arr nutzt. Der Schlüssel kann URLs hinzufügen und Warteschlange und Verlauf lesen, sonst nichts.",
       "url_base": "URL-Basis",
       "url_base_empty": "Keine. Lass die URL-Basis im Arr leer."
     },
@@ -2313,7 +2313,7 @@
         "month": "Wer Dateien gelesen hat, nach gelesenen Bytes, letzte 30 Tage",
         "week": "Wer Dateien gelesen hat, nach gelesenen Bytes, letzte 7 Tage"
       },
-      "time_open": "Offen",
+      "time_open": "Öffnungsdauer",
       "title": "Nach App",
       "unknown": "Unbekannt"
     },
@@ -2345,7 +2345,7 @@
       "busiest_hour": "Stärkste Stunde",
       "downloaded": "heruntergeladen am {{date}}",
       "empty": "Noch kein Verlauf",
-      "from_providers": "{{size}} von Anbietern",
+      "from_providers": "{{size}} von Anbietern geladen",
       "last_days_one": "Aktivität des letzten Tages",
       "last_days_other": "Aktivität der letzten {{count, number}} Tage",
       "last_months_one": "Aktivität des letzten Monats",
@@ -2364,7 +2364,7 @@
     "providers": {
       "busy_avg": "Ø aktiv",
       "busy_avg_about": "Info zum Durchschnitt im aktiven Betrieb",
-      "busy_avg_tip": "Durchschnittliche Rate, während Daten empfangen werden.",
+      "busy_avg_tip": "Durchschnittliche Datenrate, während Daten empfangen werden.",
       "circuit_trips_one": "{{count, number}} Auslösung des Circuit Breakers",
       "circuit_trips_other": "{{count, number}} Auslösungen des Circuit Breakers",
       "connect_failures_one": "{{count, number}} Verbindungsfehler",
@@ -2385,10 +2385,10 @@
       "missing_count_other": "{{count, number}} fehlen",
       "missing_tip": "Artikel, die der Anbieter nicht hatte. Ein Anbieter einer Ausweichstufe wird nur nach dem gefragt, was den Stufen davor gefehlt hat, daher ist ein hoher Anteil dort normal.",
       "outages": "Ausfälle",
-      "paused": "pausiert {{seconds}} s",
+      "paused": "noch {{seconds}} s pausiert",
       "peak": "Spitze",
       "provider": "Anbieter",
-      "rate": "Rate",
+      "rate": "Datenrate",
       "recovered_one": "{{count, number}} aufgefangen",
       "recovered_other": "{{count, number}} aufgefangen",
       "recovered_about": "Info zu aufgefangenen Fehlern",
@@ -2411,7 +2411,7 @@
     "read": "Gelesen",
     "requests": "Anfragen",
     "rescues": {
-      "busiest": "Spitzenwert {{time}} ({{rescues, number}})",
+      "busiest": "Höchster Wert: {{time}} ({{rescues, number}})",
       "description": {
         "all": "Segmente, die ein Anbieter nicht liefern konnte und ein anderer schon, bevor die Wiedergabe es bemerkte (gesamter Zeitraum)",
         "day": "Segmente, die ein Anbieter nicht liefern konnte und ein anderer schon, bevor die Wiedergabe es bemerkte (letzte 24 h)",
@@ -2425,7 +2425,7 @@
       "misses_column": "Fehltreffer",
       "most_misses": "Meiste Fehltreffer",
       "most_saves": "Meiste Rettungen",
-      "needed_rescuing": "Brauchte Rettung",
+      "needed_rescuing": "Anbieter",
       "reason": {
         "auth": "Anmeldung fehlgeschlagen",
         "cancelled": "Abgebrochen",
@@ -2444,7 +2444,7 @@
       "share": "{{share}} aller Anfragen brauchten einen zweiten Anbieter",
       "title": "Rettungen durch Backup-Anbieter",
       "up": "Gestiegen",
-      "vs_previous": "ggü. vorher",
+      "vs_previous": "ggü. Vorzeitraum",
       "why": "Gründe für Fehltreffer"
     },
     "share": "Anteil",
@@ -2480,10 +2480,10 @@
     "description": "Version, Status von Mount und Festplatten-Cache, CPU- und Speichernutzung, Lese-Traces und aktuelle Protokolle",
     "disk": {
       "evictions_about": "Info zur Verdrängung",
-      "evictions_hint_days_one": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die {{count, number}} Tag nicht gelesen wurden, werden gelöscht.",
-      "evictions_hint_days_other": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die {{count, number}} Tage nicht gelesen wurden, werden gelöscht.",
-      "evictions_hint_hours_one": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die {{count, number}} Stunde nicht gelesen wurden, werden gelöscht.",
-      "evictions_hint_hours_other": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die {{count, number}} Stunden nicht gelesen wurden, werden gelöscht.",
+      "evictions_hint_days_one": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die seit {{count, number}} Tag nicht gelesen wurden, werden gelöscht.",
+      "evictions_hint_days_other": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die seit {{count, number}} Tagen nicht gelesen wurden, werden gelöscht.",
+      "evictions_hint_hours_one": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die seit {{count, number}} Stunde nicht gelesen wurden, werden gelöscht.",
+      "evictions_hint_hours_other": "Ist der Cache voll, werden zuerst die am längsten nicht gelesenen Segmente verdrängt, und Segmente, die seit {{count, number}} Stunden nicht gelesen wurden, werden gelöscht.",
       "failed_one": "{{count, number}} Schreibvorgang fehlgeschlagen. Prüfe freien Speicherplatz und Berechtigungen des Verzeichnisses.",
       "failed_other": "{{count, number}} Schreibvorgänge fehlgeschlagen. Prüfe freien Speicherplatz und Berechtigungen des Verzeichnisses.",
       "indexing": "Segmente aus dem letzten Lauf werden indexiert…",
@@ -2499,13 +2499,13 @@
       "skipped_one": "{{count, number}} Segment nicht zwischengespeichert, weil die Festplatte ausgelastet war",
       "skipped_other": "{{count, number}} Segmente nicht zwischengespeichert, weil die Festplatte ausgelastet war",
       "skipped_about": "Info zu übersprungenen Segmenten",
-      "skipped_hint": "Die Festplatte hat langsamer geschrieben, als Segmente ankamen, daher wurden diese ausgeliefert, ohne sie zu behalten; eine schnellere Festplatte behält mehr.",
+      "skipped_hint": "Die Festplatte hat langsamer geschrieben, als Segmente ankamen. Diese wurden daher ausgeliefert, aber nicht gespeichert; eine schnellere Festplatte speichert mehr.",
       "title": "Festplatten-Cache",
       "use": "Nutzung des Festplatten-Caches",
       "used": "{{used}} von {{capacity}}"
     },
     "leftovers": {
-      "estimate": "{{size}} geschätzter Speicherplatz",
+      "estimate": "{{size}} belegt (geschätzt)",
       "failed": "Messung fehlgeschlagen: <error>{{error}}</error>",
       "failed_at": "Messung am {{time}} fehlgeschlagen: <error>{{error}}</error>",
       "in_use": "Noch in Gebrauch. <reason>{{reason}}</reason> Bis dahin behalten.",
@@ -2566,10 +2566,10 @@
       "cpu_use": "CPU-Nutzung",
       "kernel": "Kernel-Cache {{size}}",
       "kernel_about": "Info zum Kernel-Cache",
-      "kernel_hint": "Dateiinhalte und Datei-Metadaten, die der Kernel zwischenspeichert. Er kann sie bei Speicherknappheit freigeben, sie zählen aber trotzdem zum Speicherlimit eines Containers.",
+      "kernel_hint": "Dateiinhalte und Datei-Metadaten, die der Kernel zwischenspeichert. Er kann sie bei Speicherknappheit freigeben, sie werden aber trotzdem auf das Speicherlimit eines Containers angerechnet.",
       "memory": "Arbeitsspeicher",
       "memory_of_host": "{{used}} von {{limit}} des Hosts",
-      "memory_of_limit": "{{used}} von {{limit}} Limit",
+      "memory_of_limit": "{{used}} von max. {{limit}}",
       "memory_use": "Speichernutzung",
       "segments_about": "Info zum Segment-Cache",
       "segments_hint": "Dekodierte Segmente im Arbeitsspeicher, damit wiederholte Lesevorgänge den Anbieter nicht erneut abfragen müssen. Die Markierung zeigt, wo der Cache endet, wenn er voll ist.",
@@ -2591,7 +2591,7 @@
     },
     "title": "System",
     "version": {
-      "built_after": "gebaut nach {{version}}",
+      "built_after": "nach {{version}} gebaut",
       "import_report": "Importbericht ansehen",
       "name": "infinidysk {{version}}",
       "release_notes": "Versionshinweise ansehen"
@@ -2600,7 +2600,7 @@
   "traces": {
     "attribution": {
       "bar": "{{cause}}: {{time}}",
-      "description": "Hängerzeit, zugeordnet der Phase, in der sich jedes verspätete Segment befand.",
+      "description": "Hängerzeit, aufgeteilt nach der Phase, in der sich das jeweils verspätete Segment befand.",
       "title": "Worauf der Leser gewartet hat"
     },
     "cause": {
@@ -2614,10 +2614,10 @@
       "disk_hint": "Segment wird aus dem Festplatten-Cache gelesen",
       "latency": "Latenz",
       "latency_hint": "Wartet auf die Antwort des Anbieters",
-      "other": "Sonstige",
+      "other": "Sonstiges",
       "other_hint": "Bevor das Segment eingeplant wurde",
-      "permit": "Freigabe",
-      "permit_hint": "Alle Download-Freigaben in Gebrauch",
+      "permit": "Slot",
+      "permit_hint": "Alle Download-Slots belegt",
       "pipeline": "Pipeline",
       "pipeline_hint": "Hinter früheren Antworten auf der Verbindung",
       "shared": "Geteilt",
@@ -2646,9 +2646,9 @@
       "trace": "Trace"
     },
     "samples": {
-      "bar": "{{at}}: {{ready, number}} bereit, {{in_flight, number}} im Download bei einem Fenster von {{window, number}} Segmenten, {{idle, number}} von {{connections, number}} Verbindungen untätig, {{permits, number}} Freigaben frei, {{budget}} Budget frei",
-      "description_one": "Segmente, die vor dem Leser bereitliegen (durchgehend) und noch geladen werden (blass), jede Sekunde erfasst. Am wenigsten bereit: {{ready, number}} um {{at}}, bei {{count, number}} freier Freigabe und {{budget}} freiem Budget.",
-      "description_other": "Segmente, die vor dem Leser bereitliegen (durchgehend) und noch geladen werden (blass), jede Sekunde erfasst. Am wenigsten bereit: {{ready, number}} um {{at}}, bei {{count, number}} freien Freigaben und {{budget}} freiem Budget.",
+      "bar": "{{at}}: {{ready, number}} bereit, {{in_flight, number}} im Download bei einem Fenster von {{window, number}} Segmenten, {{idle, number}} von {{connections, number}} Verbindungen im Leerlauf, {{permits, number}} Slots frei, {{budget}} Budget frei",
+      "description_one": "Segmente, die vor dem Leser bereitliegen (durchgehend) und noch geladen werden (blass), jede Sekunde erfasst. Am wenigsten bereit: {{ready, number}} bei {{at}}, mit {{count, number}} freiem Slot und {{budget}} freiem Budget.",
+      "description_other": "Segmente, die vor dem Leser bereitliegen (durchgehend) und noch geladen werden (blass), jede Sekunde erfasst. Am wenigsten bereit: {{ready, number}} bei {{at}}, mit {{count, number}} freien Slots und {{budget}} freiem Budget.",
       "title": "Vorauslesen"
     },
     "segments": {
@@ -2684,7 +2684,7 @@
       "lock": "Wartezeit für Handle-Sperre",
       "lock_about": "Info zur Wartezeit für Handle-Sperre",
       "lock_hint": "Anfragen, die auf den Leser des Handles warten, weil er mit einer anderen Anfrage beschäftigt ist.",
-      "longest": "längster {{time}}",
+      "longest": "max. {{time}}",
       "longest_stall": "Längster Hänger",
       "no_request": "Keine Anfrage in infinidysk",
       "no_request_about": "Info zu „Keine Anfrage in infinidysk“",
@@ -2693,8 +2693,8 @@
       "open_before": "Öffnen vor dem Stream",
       "open_before_about": "Info zu „Öffnen vor dem Stream“",
       "open_before_hint": "Arbeit beim Öffnen, bevor der Stream startete: Pfad-, Aufrufer- und Metadatenabfragen.",
-      "open_reply": "Antwort auf Öffnen",
-      "open_reply_about": "Info zur Antwort auf Öffnen",
+      "open_reply": "Antwort aufs Öffnen",
+      "open_reply_about": "Info zur Antwort aufs Öffnen",
       "open_reply_hint": "Vom Start des Streams bis zur Antwort auf das Öffnen.",
       "ordering": "Wartezeit für Reihenfolge",
       "ordering_about": "Info zur Wartezeit für Reihenfolge",
@@ -2738,8 +2738,8 @@
         "decode": "Dekodierung {{time}}",
         "disk": "Festplatte {{time}}",
         "latency": "Latenz {{time}}",
-        "other": "Sonstige {{time}}",
-        "permit": "Freigabe {{time}}",
+        "other": "Sonstiges {{time}}",
+        "permit": "Slot {{time}}",
         "pipeline": "Pipeline {{time}}",
         "shared": "Geteilt {{time}}",
         "transfer": "Übertragung {{time}}"
@@ -2790,7 +2790,7 @@
       "idle": "Der Download unterbricht nichts. infinidysk fragt vor dem Neustart nach.",
       "install": "Installieren",
       "ready": "{{version}} ist heruntergeladen und geprüft. Die Installation startet infinidysk neu.",
-      "restarting": "Es wird auf den Neustart von infinidysk gewartet.",
+      "restarting": "Warten auf den Neustart von infinidysk…",
       "title": "infinidysk {{version}} ist verfügbar",
       "update": "Aktualisieren",
       "view_release": "Release ansehen"
@@ -2816,7 +2816,7 @@
       "no_network": "Der Download-Server war nicht erreichbar. Prüfe die Internetverbindung und versuche es dann erneut.",
       "no_space": "Für den Download ist nicht genug freier Speicherplatz vorhanden. Gib Speicherplatz frei und versuche es dann erneut.",
       "no_way_back": "Die neue Version ist nicht gestartet, nachdem sie die Datenbank geändert hat. Die Protokolle nennen die Schritte zum Zurückkehren.",
-      "not_published": "Für dieses System gibt es für dieses Release noch keinen Download. Versuche es später erneut oder aktualisiere manuell.",
+      "not_published": "Dieses Release hat noch keinen Download für dieses System. Versuche es später erneut oder aktualisiere manuell.",
       "not_writable": "infinidysk kann nicht in seinen Installationsordner schreiben. Mach den Benutzer, unter dem infinidysk läuft, zum Besitzer des Ordners, oder aktualisiere manuell.",
       "rate_limited": "Der Download-Server hat um eine Pause gebeten. Versuche es später erneut.",
       "start_failed": "Die neue Version ist nicht gestartet. Die vorherige Version läuft wieder.",
