@@ -1069,7 +1069,7 @@
       "total_files_other": "{{count, number}} Dateien",
       "total_links_one": "{{count, number}} Link",
       "total_links_other": "{{count, number}} Links",
-      "unread_note": "Gelöscht werden nur aufgelistete Downloads, die beim Bestätigen noch infrage kommen, samt ihrem Verlauf: noch ungelesen und außerhalb von Arr-Ordnern, außer sie wurden mit dem Schlüssel für ungelesene Downloads hinzugefügt."
+      "unread_note": "Gelöscht werden nur aufgelistete Downloads, die beim Bestätigen noch ungelesen sind und außerhalb von Arr-Ordnern liegen, samt ihrem Verlauf."
     },
     "review": {
       "note_later_one": "{{count, number}} Datei wird entfernt, sobald 20 Stunden vergangen sind, seit ein Lauf sie erstmals als unverknüpft erkannt hat.",
