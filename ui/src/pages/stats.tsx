@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { ArrowDown, ArrowUp, Settings } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "../api/client";
@@ -156,6 +156,17 @@ function outages(key: string, name: string, score: Score | undefined, h: History
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
   const settings = useSettings();
+  const client = useQueryClient();
+  // Settings are not pushed live, so a provider level changed in another browser reloads them; otherwise a removed
+  // level stays in the cached settings and shifts the fallback numbers.
+  const shape = live ? live.providers.map((p) => `${p.key}:${p.priority}`).sort().join(",") : null;
+  const seen = useRef(shape);
+  useEffect(() => {
+    if (shape == null || shape === seen.current) return;
+    const first = seen.current == null;
+    seen.current = shape;
+    if (!first) void client.invalidateQueries({ queryKey: ["settings"] });
+  }, [shape, client]);
   const now = new Map(live?.providers.map((p) => [p.key, p]));
   const scores = new Map(h.providers.map((p) => [p.key, p]));
   const keys = [...new Set([...(live?.providers.map((p) => p.key) ?? []), ...h.providers.map((p) => p.key)])].sort(
