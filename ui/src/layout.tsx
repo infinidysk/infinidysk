@@ -244,12 +244,14 @@ function Now() {
 }
 
 function Account() {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const client = useQueryClient();
   const user = useAuth().data?.user;
   const name = user ?? t("layout.account.auth_off");
-  // A language name is not a message: each language is named in its own language.
-  const browserLanguageName = languages.find((l) => l.tag === browserLanguage())?.name ?? "English";
+  // A language name is not a message: each language is named in its own language. While the UI follows the browser,
+  // name the language shown: a catalog that failed to load leaves English.
+  const browserTag = storedLanguage() ? browserLanguage() : (i18n.resolvedLanguage ?? "en");
+  const browserLanguageName = languages.find((l) => l.tag === browserTag)?.name ?? "English";
   const theme = useTheme();
   const logout = async () => {
     await api.POST("/api/v1/auth/logout");
