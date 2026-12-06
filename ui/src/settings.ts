@@ -4,8 +4,9 @@ import i18n from "./i18n";
 
 export type Settings = Schemas["Settings"];
 
-export function useSettings() {
-  return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")) });
+/** `refetchInterval` reloads the settings while the page is open, for pages that must notice changes made elsewhere. */
+export function useSettings(refetchInterval?: number) {
+  return useQuery({ queryKey: ["settings"], queryFn: () => body(api.GET("/api/v1/settings")), refetchInterval });
 }
 
 export function useCatalog() {

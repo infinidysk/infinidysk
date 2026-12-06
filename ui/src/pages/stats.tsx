@@ -153,12 +153,16 @@ function outages(key: string, name: string, score: Score | undefined, h: History
   });
 }
 
+/** How often the Stats page reloads settings, to notice provider changes that live data does not show. */
+const SETTINGS_RELOAD_MS = 60_000;
+
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
-  const settings = useSettings();
-  const client = useQueryClient();
   // Settings are not pushed live, so a provider level changed in another browser reloads them; otherwise a removed
-  // level stays in the cached settings and shifts the fallback numbers.
+  // level stays in the cached settings and shifts the fallback numbers. Live data leaves out disabled providers, so a
+  // change to those alone only shows up on the periodic reload.
+  const settings = useSettings(SETTINGS_RELOAD_MS);
+  const client = useQueryClient();
   const shape = live ? live.providers.map((p) => `${p.key}:${p.priority}`).sort().join(",") : null;
   const seen = useRef(shape);
   useEffect(() => {
