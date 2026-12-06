@@ -112,11 +112,48 @@ function JobStatus({ job }: { job: Schemas["QueueJob"] }) {
   }
 }
 
-/**
- * The release name, with an optional reason under it, such as why an import failed.
- * Below `sm` the name wraps to two lines and `meta` shows the hidden size and time, so
- * jobs that share a long prefix stay distinguishable on a phone.
- */
+/** An active job's status; with an error from an earlier attempt, it opens that error. */
+function ActiveStatus({ job }: { job: Schemas["QueueJob"] }) {
+  const { t } = useTranslation();
+  if (!job.last_error || job.status === "importing") return <JobStatus job={job} />;
+  return (
+    <ErrorDetails
+      status={<JobStatus job={job} />}
+      title={t("queue.error.last_attempt")}
+      name={job.name}
+      message={job.last_error}
+      note={
+        [
+          job.attempts > 1 && t("queue.error.attempts", { count: job.attempts }),
+          job.stuck_count > 0 && (job.stuck_count === 1 ? t("queue.error.stalled_once") : t("queue.error.stalled", { count: job.stuck_count })),
+          job.retry_at && t("queue.error.next_try", { time: stamp(job.retry_at) }),
+        ]
+          .filter(Boolean)
+          .join(" · ") || undefined
+      }
+    />
+  );
+}
+
+/** A finished job's status; a failure with a message opens it. */
+function FinishedStatus({ job, onRetry }: { job: Schemas["HistoryJob"]; onRetry: () => void }) {
+  const { t } = useTranslation();
+  if (job.status === "completed") {
+    return (
+      <Status tone="success" compact>
+        {t("queue.status.completed")}
+      </Status>
+    );
+  }
+  const failed = (
+    <Status tone="destructive" compact>
+      {t("queue.status.failed")}
+    </Status>
+  );
+  if (!job.fail_message) return failed;
+  return <ErrorDetails status={failed} title={t("queue.error.import_failed")} name={job.name} message={job.fail_message} onRetry={onRetry} />;
+}
+
 /** Size and relative time for the phone layout, with the absolute time on hover like the wide-screen cells. */
 function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finished?: boolean }) {
   const { t } = useTranslation();
@@ -128,7 +165,13 @@ function Meta({ bytes: size, at, finished }: { bytes: number; at: number; finish
   );
 }
 
-function Name({ name, href, reason, meta }: { name: string; href?: string; reason?: string; meta?: ReactNode }) {
+/**
+ * The release name, with an optional reason under it, such as why an import failed.
+ * Below `sm` the status, size and time columns are hidden: the name takes the row's width and wraps to two lines,
+ * `status` and `meta` show on one line under it, and the reason keeps two lines (the status opens the full text),
+ * so jobs that share a long prefix stay distinguishable on a phone.
+ */
+function Name({ name, href, reason, status, meta }: { name: string; href?: string; reason?: string; status?: ReactNode; meta?: ReactNode }) {
   const nameClass = "line-clamp-2 font-medium whitespace-normal wrap-anywhere sm:line-clamp-1";
   return (
     <TableCell className="w-full max-w-0">
@@ -141,9 +184,14 @@ function Name({ name, href, reason, meta }: { name: string; href?: string; reaso
           <ReleaseName name={name} />
         </div>
       )}
-      {meta && <div className="text-muted-foreground text-xs tabular-nums sm:hidden">{meta}</div>}
+      {(status || meta) && (
+        <div className="text-muted-foreground mt-0.5 flex flex-wrap items-center gap-x-3 text-xs tabular-nums sm:hidden">
+          {status && <span className="text-foreground">{status}</span>}
+          {meta && <span>{meta}</span>}
+        </div>
+      )}
       {reason && (
-        <div lang="en" className="text-muted-foreground text-xs whitespace-normal wrap-anywhere">
+        <div lang="en" className="text-muted-foreground line-clamp-2 text-xs whitespace-normal wrap-anywhere sm:line-clamp-none">
           {reason}
         </div>
       )}
@@ -244,9 +292,9 @@ function AddNzbs() {
   });
 
   return (
-    <div className="flex items-center gap-2">
+    <div className="flex max-w-full min-w-0 items-center gap-2">
       <Select value={chosen ?? ""} onValueChange={setCategory} disabled={!sab}>
-        <SelectTrigger size="sm" className="max-w-56" aria-label={t("queue.add.category_label")}>
+        <SelectTrigger size="sm" className="max-w-56 min-w-0" aria-label={t("queue.add.category_label")}>
           <SelectValue placeholder={t("queue.add.category")}>
             {chosen && (
               <span className="truncate">
@@ -539,9 +587,7 @@ export function Queue() {
                       <TableHead>{t("queue.column.name")}</TableHead>
                       <TableHead className="hidden w-32 md:table-cell">{t("queue.column.category")}</TableHead>
                       <TableHead className="hidden w-24 text-right sm:table-cell">{t("queue.column.size")}</TableHead>
-                      <TableHead>
-                        <span className="sr-only sm:not-sr-only">{t("queue.column.status")}</span>
-                      </TableHead>
+                      <TableHead className="hidden sm:table-cell">{t("queue.column.status")}</TableHead>
                       <TableHead className="hidden w-24 text-right lg:table-cell">
                         <span className="inline-flex items-center gap-1">
                           {t("queue.column.took")}
@@ -557,30 +603,11 @@ export function Queue() {
                   <TableBody>
                     {active.map((job) => (
                       <TableRow key={job.id}>
-                        <Name name={job.name} meta={<Meta bytes={job.total_bytes} at={job.created_at} />} />
+                        <Name name={job.name} status={<ActiveStatus job={job} />} meta={<Meta bytes={job.total_bytes} at={job.created_at} />} />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
-                        <TableCell>
-                          {job.last_error && job.status !== "importing" ? (
-                            <ErrorDetails
-                              status={<JobStatus job={job} />}
-                              title={t("queue.error.last_attempt")}
-                              name={job.name}
-                              message={job.last_error}
-                              note={
-                                [
-                                  job.attempts > 1 && t("queue.error.attempts", { count: job.attempts }),
-                                  job.stuck_count > 0 &&
-                                    (job.stuck_count === 1 ? t("queue.error.stalled_once") : t("queue.error.stalled", { count: job.stuck_count })),
-                                  job.retry_at && t("queue.error.next_try", { time: stamp(job.retry_at) }),
-                                ]
-                                  .filter(Boolean)
-                                  .join(" · ") || undefined
-                              }
-                            />
-                          ) : (
-                            <JobStatus job={job} />
-                          )}
+                        <TableCell className="hidden sm:table-cell">
+                          <ActiveStatus job={job} />
                         </TableCell>
                         <TableCell className="text-muted-foreground hidden text-right lg:table-cell">–</TableCell>
                         <TableCell className="text-muted-foreground hidden sm:table-cell" title={t("queue.added_at", { time: stamp(job.created_at) })}>
@@ -614,32 +641,13 @@ export function Queue() {
                           name={job.name}
                           href={job.status === "completed" && job.path ? `/explorer?${new URLSearchParams({ search: `${job.path}/` })}` : undefined}
                           reason={job.status === "failed" ? job.fail_message?.split("\n", 1)[0] : undefined}
+                          status={<FinishedStatus job={job} onRetry={() => retry.mutate(job.id)} />}
                           meta={<Meta bytes={job.total_bytes} at={job.created_at} finished />}
                         />
                         <TableCell className="text-muted-foreground hidden md:table-cell">{job.category}</TableCell>
                         <TableCell className="hidden text-right tabular-nums sm:table-cell">{bytes(job.total_bytes)}</TableCell>
-                        <TableCell>
-                          {job.status === "completed" ? (
-                            <Status tone="success" compact>
-                              {t("queue.status.completed")}
-                            </Status>
-                          ) : job.fail_message ? (
-                            <ErrorDetails
-                              status={
-                                <Status tone="destructive" compact>
-                                  {t("queue.status.failed")}
-                                </Status>
-                              }
-                              title={t("queue.error.import_failed")}
-                              name={job.name}
-                              message={job.fail_message}
-                              onRetry={() => retry.mutate(job.id)}
-                            />
-                          ) : (
-                            <Status tone="destructive" compact>
-                              {t("queue.status.failed")}
-                            </Status>
-                          )}
+                        <TableCell className="hidden sm:table-cell">
+                          <FinishedStatus job={job} onRetry={() => retry.mutate(job.id)} />
                         </TableCell>
                         <TableCell className="text-muted-foreground hidden text-right tabular-nums lg:table-cell">
                           {job.download_seconds > 0 ? duration(job.download_seconds) : "–"}

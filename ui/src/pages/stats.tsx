@@ -1,7 +1,7 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import type { TFunction } from "i18next";
 import { ArrowDown, ArrowUp, Settings } from "lucide-react";
-import { memo, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { api, body, type Schemas } from "../api/client";
@@ -12,6 +12,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { Failure, InfoTip, Loading, PageHeader, ReleaseName, Status } from "../ui";
+import { useSettings } from "../settings";
 import {
   Card,
   type History,
@@ -152,15 +153,35 @@ function outages(key: string, name: string, score: Score | undefined, h: History
   });
 }
 
+/** How often the Stats page reloads settings, to notice provider changes that live data does not show. */
+const SETTINGS_RELOAD_MS = 60_000;
+
 function Providers({ history: h, live, span }: { history: History; live?: Live; span: Window }) {
   const { t } = useTranslation();
+  // Settings are not pushed live, so a provider level changed in another browser reloads them; otherwise a removed
+  // level stays in the cached settings and shifts the fallback numbers. Live data leaves out disabled providers, so a
+  // change to those alone only shows up on the periodic reload.
+  const settings = useSettings(SETTINGS_RELOAD_MS);
+  const client = useQueryClient();
+  const shape = live ? live.providers.map((p) => `${p.key}:${p.priority}`).sort().join(",") : null;
+  const seen = useRef(shape);
+  useEffect(() => {
+    if (shape == null || shape === seen.current) return;
+    const first = seen.current == null;
+    seen.current = shape;
+    if (!first) void client.invalidateQueries({ queryKey: ["settings"] });
+  }, [shape, client]);
   const now = new Map(live?.providers.map((p) => [p.key, p]));
   const scores = new Map(h.providers.map((p) => [p.key, p]));
   const keys = [...new Set([...(live?.providers.map((p) => p.key) ?? []), ...h.providers.map((p) => p.key)])].sort(
     (a, b) => (now.get(a)?.priority ?? Number.MAX_SAFE_INTEGER) - (now.get(b)?.priority ?? Number.MAX_SAFE_INTEGER),
   );
   if (keys.length === 0) return null;
-  const first = Math.min(...(live?.providers.map((p) => p.priority) ?? [0]));
+  // Fallback levels are numbered as in Settings › Providers: the distinct priorities after the first.
+  // Live data leaves out disabled providers, so the levels come from the configured ones, plus any live priority the
+  // cached settings do not hold yet (a provider added in another browser).
+  const configured = [...(settings.data?.settings.providers ?? []), ...(live?.providers ?? [])];
+  const levels = [...new Set(configured.map((p) => p.priority))].sort((a, b) => a - b);
   const total = h.providers.reduce((s, p) => s + p.attempts, 0);
   if (total === 0) return null;
   const several = h.providers.length > 1;
@@ -222,7 +243,9 @@ function Providers({ history: h, live, span }: { history: History; live?: Live; 
                         {name}
                       </span>
                     </Status>
-                    {n && n.priority > first && <Badge variant="secondary">{t("stats.providers.backup")}</Badge>}
+                    {n && levels.indexOf(n.priority) > 0 && (
+                      <Badge variant="secondary">{t("stats.providers.fallback", { level: levels.indexOf(n.priority) })}</Badge>
+                    )}
                     {!n && <Badge variant="outline">{t("stats.providers.removed")}</Badge>}
                     {n?.open_for_ms != null && (
                       <span className="text-destructive text-xs">{t("stats.providers.paused", { seconds: fixed(Math.ceil(n.open_for_ms / 1000)) })}</span>

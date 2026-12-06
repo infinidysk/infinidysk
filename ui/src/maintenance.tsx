@@ -76,6 +76,15 @@ const jobAbout: Record<Job, MessageKey> = {
   "compact-database": "maintenance.jobs.compact_database.about",
 };
 
+/** The name of the Run daily switch: one whole message per job that starts with the visible "Run daily" label. */
+const jobSchedule: Record<Job, MessageKey> = {
+  "backup-database": "maintenance.jobs.backup_database.schedule",
+  "remove-unlinked": "maintenance.jobs.remove_unlinked.schedule",
+  "remove-unread-downloads": "maintenance.jobs.remove_unread_downloads.schedule",
+  "remove-dead-links": "maintenance.jobs.remove_dead_links.schedule",
+  "compact-database": "maintenance.jobs.compact_database.schedule",
+};
+
 /** The title of the dialog that asks before Run now; remove unlinked files asks with a typed word instead. */
 const jobRunNow: Record<Exclude<Job, "remove-unlinked">, MessageKey> = {
   "backup-database": "maintenance.jobs.backup_database.run_now",
@@ -532,7 +541,8 @@ export function JobCard({
         ) : (
           <label htmlFor={id} className="text-muted-foreground flex shrink-0 items-center gap-2 text-xs">
             {t("maintenance.schedule.toggle")}
-            <Switch id={id} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
+            {/* Every job has this switch, so its name says which job runs daily. */}
+            <Switch id={id} aria-label={t(jobSchedule[job.job])} checked={scheduled} disabled={locked || (!!job.unavailable_reason && !scheduled)} onCheckedChange={onScheduled} />
           </label>
         )}
       </div>
