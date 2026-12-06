@@ -84,6 +84,8 @@ async fn setup_published(
     let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
     let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
     let job = Item::child(&tv, "my job", ItemKind::Directory).unwrap();
+    let nested = Item::child(&job, "nested", ItemKind::Directory).unwrap();
+    let inner = Item::child(&nested, "a & b", ItemKind::NzbFile).unwrap();
     let meta = FileMeta::Nzb(NzbFile {
         segments: Segments {
             items: articles
@@ -119,9 +121,13 @@ async fn setup_published(
         nzb_blob: None,
         storage: None,
     };
-    db.add_history(&history, &[job, file.clone()], &[(blob_id, &encoded)])
-        .await
-        .unwrap();
+    db.add_history(
+        &history,
+        &[job, file.clone(), nested, inner],
+        &[(blob_id, &encoded)],
+    )
+    .await
+    .unwrap();
 
     let vfs = Arc::new(
         Vfs::new(
@@ -305,6 +311,43 @@ async fn serves_the_tree_over_webdav() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+
+    let deep = [auth[0], ("depth", "infinity")];
+    let job = "/content/tv/my%20job";
+    let listing = send(&app, "PROPFIND", job, &deep, Vec::new()).await;
+    assert_eq!(listing.status(), StatusCode::MULTI_STATUS);
+    let xml = String::from_utf8(body(listing).await).unwrap();
+    assert!(
+        xml.contains("<D:href>/content/tv/my%20job/nested/a%20%26%20b</D:href>"),
+        "{xml}"
+    );
+    for denied in ["/content/tv", "/content/tv/my%20job/nested", "/.ids"] {
+        assert_eq!(
+            send(&app, "PROPFIND", denied, &deep, Vec::new())
+                .await
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+    }
+    let r = send(
+        &app,
+        "PROPFIND",
+        job,
+        &[auth[0], ("depth", "Infinity")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::MULTI_STATUS,
+        "depth tokens ignore case"
+    );
+    let r = send(&app, "PROPFIND", "/content/tv/gone", &deep, Vec::new()).await;
+    assert_eq!(
+        r.status(),
+        StatusCode::NOT_FOUND,
+        "a missing download folder"
+    );
 
     let r = send(
         &app,
@@ -617,5 +660,27 @@ async fn a_read_failure_mid_body_logs_one_warning() {
         warnings.0.lock().unwrap().len(),
         1,
         "one warning with a reason"
+    );
+}
+
+#[tokio::test]
+async fn deep_propfind_outlives_the_history_row() {
+    let data = vec![7u8; 100];
+    let (_server, app, _, _, vfs) = setup(&data).await;
+    let ids = vfs.db().history_ids(false).await.unwrap();
+    assert_eq!(vfs.db().delete_history(&ids).await.unwrap(), 1);
+    let r = send(
+        &app,
+        "PROPFIND",
+        "/content/tv/my%20job",
+        &[("authorization", BASIC), ("depth", "infinity")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let xml = String::from_utf8(body(r).await).unwrap();
+    assert!(
+        xml.contains("<D:href>/content/tv/my%20job/nested/a%20%26%20b</D:href>"),
+        "{xml}"
     );
 }

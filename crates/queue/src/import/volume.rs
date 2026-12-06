@@ -10,7 +10,7 @@ use infinidysk_core::{
 use infinidysk_nntp::{Articles, Expect};
 
 use super::articles::fetch;
-use super::{Chain, Error, Held, Job, Volume, failed, missing};
+use super::{Chain, Error, Held, Job, Volume, failed, misplaced, missing};
 
 impl Volume {
     pub(super) fn new(name: String, parts: Vec<FilePart>) -> Self {
@@ -177,9 +177,9 @@ impl Volume {
                 if next > range.start && at < range.end {
                     let from = range.start.max(at) - at;
                     let to = range.end.min(next) - at;
-                    let begin = part.segments.sizes_trusted.then_some(at);
+                    let trusted = part.segments.sizes_trusted;
                     out.extend(
-                        self.segment(job, segment, begin, part.proof.as_ref(), from..to)
+                        self.segment(job, segment, at, trusted, part.proof.as_ref(), from..to)
                             .await?,
                     );
                 }
@@ -192,12 +192,13 @@ impl Volume {
         Ok(out)
     }
 
-    /// Bytes `range` of one segment's body, fetched once per job.
+    /// Bytes `range` of one segment's body posted at `at`, fetched once per job.
     async fn segment(
         &self,
         job: &Job,
         segment: &Segment,
-        begin: Option<u64>,
+        at: u64,
+        trusted: bool,
         proof: Option<&Par2Proof>,
         range: Range<u64>,
     ) -> Result<Vec<u8>, Error> {
@@ -206,8 +207,11 @@ impl Volume {
                 ..usize::try_from(range.end).expect("within a segment in memory");
             data[r].to_vec()
         };
+        // A body posted elsewhere is never the bytes this place needs, trusted sizes or
+        // not: an id listed twice can name another part on another provider in each place.
+        let begin = (trusted || !segment.id.is_empty()).then_some(at);
         if !segment.id.is_empty()
-            && let Some((part, len)) = job.held(&segment.id, range.clone())
+            && let Some((part, len)) = job.held(&segment.id, at, range.clone())
         {
             if len != u64::from(segment.size) {
                 return Err(failed(format!(
@@ -222,7 +226,7 @@ impl Volume {
                 .bodies()
                 .entries
                 .get(&segment.id)
-                .is_some_and(|held| held.data().is_some());
+                .is_some_and(|held| held.offset == at && held.data().is_some());
         let data = if job.inspected() && !cached && !segment.id.is_empty() {
             fetch(job, &segment.id, begin)
                 .await?
@@ -239,8 +243,20 @@ impl Volume {
                     infinidysk_nntp::Error::CrcMismatch { .. }
                     | infinidysk_nntp::Error::Yenc(_)
                     | infinidysk_nntp::Error::TooLarge
-                    | infinidysk_nntp::Error::InvalidArgument(_)
-                    | infinidysk_nntp::Error::Placement(_) => missing(&self.name),
+                    | infinidysk_nntp::Error::InvalidArgument(_) => missing(&self.name),
+                    // Every copy is posted at another place: the layout or the NZB is
+                    // wrong, not the providers.
+                    infinidysk_nntp::Error::Placement(placement) => {
+                        tracing::debug!(
+                            target: "infinidysk_queue::import",
+                            file = %self.name,
+                            expected_offset = begin,
+                            offset = placement.offset,
+                            len = placement.len,
+                            "no copy of a segment is posted where the layout puts it"
+                        );
+                        misplaced(&self.name)
+                    }
                     error => Error::Retry(error),
                 })?
         };
@@ -252,13 +268,20 @@ impl Volume {
         }
         let out = slice(&data);
         if !segment.id.is_empty() {
-            // A read between the kept ends of a cut article keeps it cut.
-            let cut = job
+            // A read between the kept ends of a cut article keeps it cut. A body held for
+            // the other place of an id listed twice stays: later steps read that one.
+            let held = job
                 .bodies()
                 .entries
                 .get(&segment.id)
-                .map_or(0..0, Held::dropped);
-            job.hold(segment.id.clone(), Held::cut(data, cut.start, cut.end));
+                .map(|held| (held.offset, held.dropped()));
+            match held {
+                Some((offset, _)) if offset != at => {}
+                held => {
+                    let cut = held.map_or(0..0, |(_, cut)| cut);
+                    job.hold(segment.id.clone(), Held::cut(at, data, cut.start, cut.end));
+                }
+            }
         }
         Ok(out)
     }

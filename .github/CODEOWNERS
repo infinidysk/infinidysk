@@ -9,4 +9,8 @@
 /release-keys/ @hoivikaj
 /crates/infinidysk/build.rs @hoivikaj
 /crates/infinidysk/src/update/ @hoivikaj
+# The person who reviews changes to the German text. They have no write access at the
+# moment, so GitHub does not request their review by itself and marks this line as an
+# error on the CODEOWNERS page; the entry is the record of who to ask.
+/ui/src/locales/de/ @darknagel
 /.github/CODEOWNERS @hoivikaj

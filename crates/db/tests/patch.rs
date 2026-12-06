@@ -1317,6 +1317,11 @@ async fn additive_migration_keeps_existing_files_and_starts_their_generation_at_
             ALTER TABLE items DROP COLUMN blocklist_since;
             ALTER TABLE items DROP COLUMN repair_request;
             ALTER TABLE items DROP COLUMN last_read_at;
+            DROP INDEX items_user_action;
+            ALTER TABLE items DROP COLUMN user_action;
+            ALTER TABLE items DROP COLUMN user_action_at;
+            ALTER TABLE items DROP COLUMN unread_consent;
+            ALTER TABLE queue DROP COLUMN unread_consent;
             DELETE FROM _sqlx_migrations WHERE version >= 10;";
         fixture.execute(old_schema, old_schema).await;
         fixture.db = Db::connect(&fixture.url).await.unwrap();
@@ -1556,6 +1561,61 @@ async fn evicting_a_live_repair_rechecks_its_items_and_invalidates_caches() {
         fixture.db.set_health(id, &healthy, none).await.unwrap();
         let stored = fixture.db.health(id).await.unwrap().unwrap().1;
         assert_eq!(stored.blocklisted, None, "the end of a repair clears it");
+        fixture.close().await;
+    }
+}
+
+/// A patch reset starts a file that needed action over on its own, so the request the
+/// user made for it before no longer waits or shows.
+#[tokio::test]
+async fn a_patch_reset_forgets_the_request_for_a_file_that_needed_action() {
+    use infinidysk_db::{Guarded, HealthState, HealthStatus, Recheck, UserAction};
+    for fixture in fixtures().await {
+        let (db, id) = (&fixture.db, fixture.file.id);
+        let source = fixture.source().await;
+        let repair = patch();
+        assert!(
+            db.publish_patches((), &source, slice::from_ref(&repair))
+                .await
+                .unwrap()
+        );
+        let requested_then_gave_up = || async {
+            let needs_action = || async {
+                let (_, current) = db.health(id).await.unwrap().unwrap();
+                let status = HealthStatus {
+                    state: HealthState::ActionNeeded,
+                    ..current
+                };
+                assert!(db.set_health(id, &status, Recheck::None).await.unwrap());
+            };
+            needs_action().await;
+            assert_eq!(
+                db.restart_action_needed(id, Some(UserAction::Recheck))
+                    .await
+                    .unwrap(),
+                Guarded::Applied
+            );
+            needs_action().await;
+            assert_eq!(
+                db.action_needed(10, 0).await.unwrap().files[0]
+                    .requested
+                    .map(|r| r.action),
+                Some(UserAction::Recheck)
+            );
+        };
+        requested_then_gave_up().await;
+        db.recheck_missing_repair(repair.id).await.unwrap();
+        assert_eq!(
+            db.health(id).await.unwrap().unwrap().1.state,
+            HealthState::Unchecked
+        );
+        assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
+        requested_then_gave_up().await;
+        assert_eq!(
+            db.evict_patch(repair.id).await.unwrap(),
+            [(id, fixture.file.path.clone())]
+        );
+        assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
         fixture.close().await;
     }
 }

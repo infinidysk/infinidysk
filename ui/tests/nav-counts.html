@@ -5,6 +5,8 @@
 <div id="root"></div>
 <pre id="result">Running</pre>
 <script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
   import { act, createElement } from "react";
   import { createRoot } from "react-dom/client";
   import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -39,7 +41,7 @@
     const text = queueLink().textContent;
     check(text.includes("3 in queue"), `Missing queue count: ${text}`);
     check(text.includes("3 downloads need you in the Arr"), `Issues from every Arr must add up: ${text}`);
-    check(queueLink().querySelectorAll(".bg-warning\\/15").length === 1, "Expected one warning counter");
+    check(queueLink().querySelectorAll(".bg-warning\\/10").length === 1, "Expected one warning counter");
 
     await act(async () => {
       client.setQueryData(["queue"], []);

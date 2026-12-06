@@ -5,6 +5,8 @@
 <div role="dialog"><button id="trigger">Copy fixture</button></div>
 <pre id="result">Running</pre>
 <script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
   import { copyText } from "/src/settings.ts";
 
   async function copyText_preserves_modern_copy_and_cleans_up_legacy_copy() {

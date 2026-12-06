@@ -2393,11 +2393,11 @@ fn broken_mp4(name: &str) -> (Vec<Article>, usize) {
     )
 }
 
-/// A file that needs attention keeps its state and cadence when its broken container is
+/// A file that needs action keeps its state and cadence when its broken container is
 /// confirmed, and the confirmed damage is kept as its first conclusive result, so a file
 /// it replaced hears of the damage and not of a later passing check.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_container_defect_confirmed_on_a_file_that_needs_attention_is_kept() {
+async fn a_container_defect_confirmed_on_a_file_that_needs_action_is_kept() {
     let (articles, len) = broken_mp4("e");
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
     let (db, item, _) = import_at(&server, &articles, len, "e.mp4", 100).await;
@@ -3888,4 +3888,151 @@ async fn a_linked_replacement_reports_before_the_replaced_file_is_deleted() {
             "The replacement /content/new.mkv passed its sampled health check"
         ]
     );
+}
+
+/// Moves `item` to `action_needed` with `attempts` of its repair budget spent.
+async fn needs_action(db: &Db, item: &Item, attempts: i16) {
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    status.state = HealthState::ActionNeeded;
+    status.repair_attempts = attempts;
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+}
+
+/// "Try another replacement" from Needs action with automatic repair off gives up again at
+/// once and says why; a file that recovered meanwhile is not repaired.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_replacement_requested_with_automatic_repair_off_needs_action_again() {
+    use infinidysk_db::Guarded;
+    let (articles, len) = mkv("off");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    let (calls, arr) = fake_sonarr().await;
+    let (_settings_tx, settings) = watch::channel(Settings {
+        auto_repair: false,
+        ..Settings::default()
+    });
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+    assert_eq!(
+        health.repair_action_needed(item.id).await.unwrap(),
+        Guarded::LeftState,
+        "a file that does not need action is not repaired"
+    );
+    needs_action(&db, &item, 0).await;
+
+    assert_eq!(
+        health.repair_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert!(health.step().await.unwrap());
+
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::ActionNeeded);
+    let checks = db.item_checks(item.id, 1).await.unwrap();
+    assert_eq!(
+        (checks[0].repair, checks[0].message.as_deref()),
+        (Repair::ActionNeeded, Some("automatic repair is off"))
+    );
+    assert!(calls.0.lock().unwrap().is_empty(), "no Arr was asked");
+}
+
+/// A re-check from Needs action resets the repair budget, so a file that is still broken
+/// and that no Arr imported goes through repair again and, with the default setting, is
+/// deleted.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_recheck_of_a_broken_unowned_file_that_needs_action_can_delete_it() {
+    use infinidysk_db::Guarded;
+    let (articles, len) = mkv("unowned");
+    let full = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&full, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let empty = LoopbackServer::start(Vec::new()).await.unwrap();
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&empty), arr, settings).unwrap();
+
+    assert_eq!(
+        health.recheck_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert!(health.step().await.unwrap());
+    let (_, mut status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Suspect);
+    // The confirming check is due 15 minutes after the first miss.
+    status.suspect_since = Some(infinidysk_db::now_ms() - 16 * 60 * 1000);
+    status.next_check = Some(0);
+    db.set_health(item.id, &status, Recheck::None)
+        .await
+        .unwrap();
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Repairing
+    );
+    assert!(health.step().await.unwrap());
+
+    assert!(db.item(item.id).await.unwrap().is_none());
+    let checks = db.item_checks(item.id, 1).await.unwrap();
+    assert_eq!(checks[0].repair, Repair::Deleted);
+}
+
+/// A check from Explorer starts a file that needs action over with one check, without
+/// recording a request; a file that is gone is reported as gone.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_explorer_check_of_a_file_that_needs_action_runs_once() {
+    let (articles, len) = mkv("explorer");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+
+    assert!(health.request_check(item.id).await.unwrap());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(
+        (status.state, status.repair_attempts),
+        (HealthState::Unchecked, 0)
+    );
+    assert!(health.step().await.unwrap());
+    assert_eq!(
+        db.health(item.id).await.unwrap().unwrap().1.state,
+        HealthState::Healthy
+    );
+    assert!(!health.step().await.unwrap(), "nothing else is due");
+    assert_eq!(db.awaiting_user_action().await.unwrap(), 0);
+
+    assert!(!health.request_check(ItemId::new()).await.unwrap());
+}
+
+/// With PAR2 on, a file whose repair budget is spent is repaired with PAR2, never judged
+/// unowned and deleted.
+#[tokio::test]
+async fn a_replacement_requested_for_a_file_with_its_budget_spent_tries_par2() {
+    use infinidysk_db::Guarded;
+    let (articles, len) = mkv("spent-par2");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let (db, item, _) = import(&server, &articles, len).await;
+    needs_action(&db, &item, 3).await;
+    let (_arr_tx, arr) = watch::channel(Vec::new());
+    let (_settings_tx, settings) = watch::channel(Settings::default());
+    let health = Health::new(db.clone(), client(&server), arr, settings)
+        .unwrap()
+        .with_par2();
+
+    assert_eq!(
+        health.repair_action_needed(item.id).await.unwrap(),
+        Guarded::Applied
+    );
+    assert!(health.step().await.unwrap());
+
+    assert!(db.item(item.id).await.unwrap().is_some());
+    let (_, status) = db.health(item.id).await.unwrap().unwrap();
+    assert_eq!(status.state, HealthState::Repairing);
+    let job = db
+        .par2_result(infinidysk_db::repair::Owner::Item(item.id), false)
+        .await
+        .unwrap();
+    assert!(job.is_some(), "a PAR2 repair was requested");
 }

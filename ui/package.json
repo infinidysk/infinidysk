@@ -5,6 +5,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
+    "i18n": "i18next-cli extract --ci --dry-run && i18next-cli lint",
+    "test": "node --test tests/format.test.ts",
     "api": "cargo run -q -p infinidysk -- openapi > openapi.json && npx -y -p typescript@5.9.3 -p openapi-typescript@7.13.0 openapi-typescript openapi.json -o src/api/schema.d.ts && rm openapi.json"
   },
   "dependencies": {
@@ -16,11 +18,13 @@
     "@tanstack/react-query": "^5.108.4",
     "class-variance-authority": "^0.7.1",
     "cn": "^0.5.2",
-    "lucide-react": "^1.84.0",
+    "i18next": "^27.2.11",
+    "lucide-react": "^1.87.0",
     "openapi-fetch": "^0.17.0",
     "radix-ui": "^1.8.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
+    "react-i18next": "^18.0.3",
     "react-router": "^8.5.3",
     "sonner": "^2.0.8",
     "tw-animate-css": "^1.4.0"
@@ -29,10 +33,16 @@
     "@tailwindcss/vite": "^4.3.5",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
-    "@vitejs/plugin-react": "^6.3.0",
-    "shadcn": "^4.23.1",
+    "@vitejs/plugin-react": "^6.3.1",
+    "i18next-cli": "^1.97.0",
+    "shadcn": "^4.24.0",
     "tailwindcss": "^4.3.3",
     "typescript": "^7.0.2",
-    "vite": "^8.4.0"
+    "vite": "^8.4.1"
+  },
+  "overrides": {
+    "i18next-cli": {
+      "minimatch": "^11.0.10"
+    }
   }
 }

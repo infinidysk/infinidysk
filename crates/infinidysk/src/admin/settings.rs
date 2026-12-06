@@ -230,7 +230,7 @@ pub(super) struct RevealedKey {
 
 /// A stored key in plain text, so it can be copied. Passwords are never revealed.
 #[utoipa::path(get, path = "/api/v1/settings/keys/{name}", tag = "settings",
-    params(("name" = String, Path, description = "`sab.api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key`")),
+    params(("name" = String, Path, description = "`sab.api_key`, `sab.unread_api_key`, `auth.api_key`, `webdav.download_key` or `imports.strm_key`")),
     responses((status = 200, body = RevealedKey), (status = 404, body = ApiError)))]
 pub(super) async fn get_key(
     State(admin): State<Arc<Admin>>,
@@ -239,6 +239,7 @@ pub(super) async fn get_key(
     let settings = admin.config.read().await.settings().clone();
     let key = match name.as_str() {
         "sab.api_key" => settings.sab.api_key,
+        "sab.unread_api_key" => settings.sab.unread_api_key,
         "auth.api_key" => settings.auth.api_key,
         "webdav.download_key" => settings.webdav.download_key,
         "imports.strm_key" => settings.imports.strm_key,

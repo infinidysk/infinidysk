@@ -55,6 +55,7 @@ Nothing that talks to a Usenet provider ships until everything that talks to a p
 - **Unowned and unlinked, never "orphan".** An *unowned* file is one no Arr instance imported; an *unlinked* file is one no symlink or STRM file in a library folder points to and that is no longer in the download history. Use these words in code, config, API, UI and docs; "orphan" is ambiguous and is not used (C# config keys the importer reads keep their names).
 - **Cascade routing is always on; priority levels are pools.** No toggle. Each provider has a priority number; providers with the same priority form one pool, and the next level is tried only after a level misses. The UI edits this with a drag-and-drop priority editor that moves providers between levels.
 - **The UI follows [`DESIGN.md`](DESIGN.md).** It is the style source of truth for `ui/` (React + Vite, shadcn/ui on Tailwind): tokens, colors, typography, components and patterns. The daisyUI skill is for the C# `v1` branch only. Skip it for all 2.x UI work. Read `DESIGN.md` before adding or changing UI, and amend it in the same commit when the design changes. Keep every page usable on mobile.
+- **UI text is translated from one English catalog.** Components use message IDs, and the English text lives in `ui/src/locales/en/translation.json`. A feature PR edits that catalog only and never waits for a translation; text the server writes stays English. The rules are in [`DESIGN.md`](DESIGN.md) › Copywriting › Translations.
 
 ## Explaining code and systems
 

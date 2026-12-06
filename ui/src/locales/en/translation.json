@@ -1,0 +1,2834 @@
+{
+  "arr": {
+    "add": "Add Arr instance",
+    "binding": {
+      "other": "Another server",
+      "unverified": "Unconfirmed",
+      "verified": "This install"
+    },
+    "binding_about": {
+      "other": "About Another server",
+      "unverified": "About Unconfirmed",
+      "verified": "About This install"
+    },
+    "binding_hint": {
+      "other": "Its API key belongs to a different SABnzbd.",
+      "unverified": "Its API key is hidden and this Arr cannot test it, so it is not used to route imports.",
+      "verified": "Confirmed: this client sends its downloads here."
+    },
+    "checking": "Checking…",
+    "clients": {
+      "here_one": "sends to infinidysk through {{count, number}} download client",
+      "here_other": "sends to infinidysk through {{count, number}} download clients",
+      "none_here": "add infinidysk as a SABnzbd download client in this Arr"
+    },
+    "connected": "Connected",
+    "discovered": {
+      "checked": "checked {{when}}",
+      "clients": "SABnzbd download clients",
+      "looking": "Looking for download clients…",
+      "no_category": "no category",
+      "none": "None. Add this install to the Arr as a SABnzbd download client."
+    },
+    "edit": "Edit {{name}}",
+    "empty": {
+      "description": "Add Sonarr, Radarr or another Arr so broken files can be replaced.",
+      "title": "No Arr instances"
+    },
+    "issue": {
+      "delivery_failed": "last webhook delivery failed",
+      "setting": "a setting needs changing",
+      "webhook_missing": "webhook not registered"
+    },
+    "locked": "Arr instances are set by environment variables and cannot be changed here.",
+    "not_connected": "Not connected",
+    "remove": {
+      "label": "Remove {{name}}",
+      "message": "It is no longer asked to replace broken files.",
+      "title": "Remove {{name}}?"
+    },
+    "retry": "Retry",
+    "sheet": {
+      "api_key": "API key",
+      "description": "Asked for a replacement when one of its files breaks.",
+      "description_locked": "Set by environment variables.",
+      "discovered": "Discovered",
+      "name": "Name",
+      "submit_add": "Add Arr instance",
+      "title_add": "Add Arr instance",
+      "title_edit": "Edit {{name}}",
+      "type": "Type",
+      "url": "URL"
+    },
+    "view": "View {{name}}",
+    "webhook": {
+      "delivered": "Last delivery {{when}}",
+      "delivery_failed": "Last delivery failed: <server>{{error}}</server>",
+      "missing": "Webhook not registered: <server>{{error}}</server>",
+      "no_deliveries": "No deliveries since start",
+      "url": "Webhook <code>{{url}}</code>"
+    }
+  },
+  "auth": {
+    "confirm_password": "Confirm password",
+    "cutover": {
+      "description": "Playback, WebDAV and imports pause until the switch finishes.",
+      "restarting": "Restarting…",
+      "stage": {
+        "applying": "Applying last changes",
+        "switching": "Switching",
+        "verifying": "Checking"
+      },
+      "title": "Switching to PostgreSQL"
+    },
+    "description": {
+      "password": "Use the admin account created during setup.",
+      "setup": "Create the admin account to finish setting up.",
+      "sso": "Use your identity provider.",
+      "sso_or_password": "Use {{name}} or the admin account."
+    },
+    "error": {
+      "exists": "An admin account already exists. Reload the page to sign in.",
+      "server": "<server>{{message}}</server>.",
+      "server_log": "<server>{{message}}</server>. Check the server log for details.",
+      "unreachable": "Cannot reach the server. Check that infinidysk is running, then try again.",
+      "wrong": "Wrong username or password. The username is case-sensitive."
+    },
+    "failed": {
+      "cause": "What went wrong",
+      "description": "Your C# data was not changed. Until the import succeeds, the download client and WebDAV answer “unavailable”, so your Arrs and media servers wait instead of seeing an empty library.",
+      "hint": "Fix the cause first, for example a provider that cannot be reached or a missing folder. A large install takes a few minutes; restarting also retries.",
+      "retry": "Retry the import",
+      "retrying": "Importing…",
+      "tab": "Upgrade failed",
+      "title": "Upgrading from your C# install failed"
+    },
+    "mismatch": "Passwords do not match.",
+    "or": "or",
+    "password": "Password",
+    "password_hint": "At least 8 characters.",
+    "sso": {
+      "failed": "{{name}} sign-in failed. Try again. The server log says why.",
+      "failed_or_password": "{{name}} sign-in failed. Try again, or use your password. The server log says why.",
+      "off": "SSO is not set up. Sign in with your password.",
+      "sign_in": "Sign in with {{name}}"
+    },
+    "submit": {
+      "setup": "Create account",
+      "setup_pending": "Creating account…",
+      "sign_in": "Sign in",
+      "sign_in_pending": "Signing in…"
+    },
+    "tab": {
+      "setup": "Set up",
+      "sign_in": "Sign in"
+    },
+    "title": {
+      "setup": "Welcome to <wordmark />",
+      "sign_in": "Sign in to <wordmark />"
+    },
+    "unreachable": "Cannot reach the server: <server>{{error}}</server>",
+    "upgrade": {
+      "counting": "Counting…",
+      "done": {
+        "checking": "Files checked",
+        "copying": "Rows copied",
+        "directories": "Folders written",
+        "files": "Files written",
+        "nzbs": "NZBs processed"
+      },
+      "estimating": "Estimating…",
+      "finishing": "Finalizing import",
+      "phase": {
+        "checking": "Checking 1.x files",
+        "copying": "Copying 1.x PostgreSQL data",
+        "directories": "Writing folders",
+        "files": "Importing files",
+        "nzbs": "Storing NZBs"
+      },
+      "preparing": "Preparing import",
+      "reconnecting": "Connection lost. Reconnecting…",
+      "skipped": "Skipped",
+      "step": "Step {{step, number}} of {{total, number}}",
+      "step_finishing": "Finishing…",
+      "tab": "Upgrading",
+      "time_left": "Time left in this step",
+      "title": "Upgrading <wordmark />",
+      "total": {
+        "checking": "Files to check",
+        "copying": "Rows to copy",
+        "directories": "Total folders",
+        "files": "Total files",
+        "nzbs": "Total NZBs"
+      }
+    },
+    "username": "Username"
+  },
+  "backups": {
+    "action": {
+      "delete": "Delete",
+      "download": "Download",
+      "note": "Edit note",
+      "pin": "Pin",
+      "restore": "Restore…",
+      "unpin": "Unpin",
+      "verify": "Verify"
+    },
+    "check": {
+      "checked": "Checked {{time}}",
+      "failed": "Check failed",
+      "incomplete": "Incomplete",
+      "incomplete_tip": "The file is shorter than its header says.",
+      "newer": "Newer version",
+      "newer_tip": "A newer infinidysk wrote it; this version cannot restore it.",
+      "unchecked": "Not checked"
+    },
+    "delete": {
+      "confirm": "Delete backup",
+      "message": "Deletes {{name}}. This cannot be undone.",
+      "message_pinned": "{{name}} is pinned. Deleting it cannot be undone.",
+      "title": "Delete this backup?"
+    },
+    "dismiss": "Dismiss",
+    "kind": {
+      "added": "Added",
+      "manual": "Manual",
+      "scheduled": "Scheduled",
+      "uploaded": "Uploaded"
+    },
+    "last": {
+      "failed": "The restore of {{backup}} did not open, so infinidysk kept the database you had.",
+      "restored": "Restored {{backup}}, {{time}}.",
+      "restored_from": "Restored {{backup}} from {{date}}, {{time}}.",
+      "undo_failed": "Undo did not open the earlier database, so infinidysk kept the restored one. The undo copy is still there."
+    },
+    "legacy": {
+      "button": "Delete 1.x backups",
+      "confirm": "Delete 1.x backups",
+      "found_one": "{{count, number}} backups from infinidysk 1.x use {{size}}. 2.x cannot restore them.",
+      "found_other": "{{count, number}} backups from infinidysk 1.x use {{size}}. 2.x cannot restore them.",
+      "message_one": "Deletes {{count, number}} backup folders from infinidysk 1.x ({{size}}). They cannot be brought back.",
+      "message_other": "Deletes {{count, number}} backup folders from infinidysk 1.x ({{size}}). They cannot be brought back.",
+      "title": "Delete 1.x backups?",
+      "word": "delete"
+    },
+    "list": {
+      "actions": "Actions",
+      "check": "Check",
+      "created": "Created",
+      "empty": "Run the backup now, turn on Run daily, or upload a backup you downloaded.",
+      "empty_title": "No backups yet",
+      "items": "Items",
+      "kind": "Kind",
+      "pinned": "Pinned",
+      "size": "Size",
+      "title": "Saved backups"
+    },
+    "not_applied": "infinidysk restarted, but the restore was not applied. Check the logs.",
+    "note": {
+      "label": "Note",
+      "save": "Save note",
+      "title": "Edit note"
+    },
+    "restore": {
+      "confirm": "Restore",
+      "message": "Restore {{name}} from {{date}}? infinidysk restarts into this backup. Settings, logins, downloads and history go back to how they were then; anything added since is gone, and imports queued then start again. You sign in with the password you had then. The current database is kept as an undo copy and replaces any earlier undo copy. Afterwards, run Remove dead links to clean up library links to downloads added since the backup.",
+      "title": "Restore this backup?",
+      "word": "restore"
+    },
+    "storage": {
+      "dir": "Backup folder",
+      "dir_hint": "Changing the folder does not move existing backups. Files you copy in must end in .sqlite and use letters, digits, spaces, dots, dashes or underscores; they then show up in the list.",
+      "keep": "Copies to keep",
+      "keep_hint": "Scheduled and manual backups. Pinned, uploaded and added backups do not count.",
+      "need": "About {{each}} each, {{total}} in all.",
+      "need_free": "About {{each}} each, {{total}} in all; {{free}} free.",
+      "title": "Storage"
+    },
+    "task": {
+      "restore_stopped": "Restore stopped",
+      "undo_stopped": "Undo stopped",
+      "verify_failed": "Verify failed",
+      "when": "{{name}}, {{time}}"
+    },
+    "unavailable": "No backups for this database",
+    "undo": {
+      "button": "Undo restore",
+      "confirm": "Undo restore",
+      "message": "Put back the database you had before the restore? infinidysk restarts. Changes made since the restore are lost. The restored copy is deleted; the backup itself stays.",
+      "title": "Undo the restore?"
+    },
+    "undo_copy": {
+      "button": "Delete undo copy ({{size}})",
+      "confirm": "Delete undo copy",
+      "message": "Deletes the database you had before the restore. You can no longer undo it.",
+      "title": "Delete the undo copy?"
+    },
+    "upload": {
+      "button": "Upload backup",
+      "failed": "Uploading {{name}} failed: <error>{{error}}</error>",
+      "failed_unreachable": "Uploading {{name}} failed: The upload did not reach infinidysk.",
+      "file": "Backup file",
+      "hint": "A reverse proxy may limit upload size. You can also copy the file into the backup folder; it then shows up in this list.",
+      "progress": "Uploading {{name}}",
+      "tip": "A .sqlite file from a backup download. It shows up in the list; restore checks it first."
+    },
+    "wait": {
+      "reload": "infinidysk restarts when it is ready; this page reloads its data then.",
+      "restart": "Waiting for infinidysk to restart.",
+      "restoring": "Restoring",
+      "step": "<step>{{step}}</step>.",
+      "step_progress": "<step>{{step}}</step>: {{done}} / {{total}}.",
+      "undoing": "Undoing the restore"
+    }
+  },
+  "common": {
+    "actions": "Actions",
+    "advanced_settings": "Advanced settings",
+    "cancel": "Cancel",
+    "clear_filters": "Clear filters",
+    "close": "Close",
+    "copied": "Copied",
+    "disabled": "Disabled",
+    "discard": {
+      "confirm": "Discard changes",
+      "description": "Your unsaved changes will be lost.",
+      "keep": "Keep editing",
+      "title": "Discard changes?"
+    },
+    "enabled": "Enabled",
+    "loading": "Loading…",
+    "more_actions": "More actions for {{name}}",
+    "no_results": "No results found",
+    "pager": {
+      "next": "Next",
+      "page": "Page {{page, number}}",
+      "previous": "Previous"
+    },
+    "remove": "Remove",
+    "save_changes": "Save changes",
+    "selection": {
+      "clear": "Clear selection",
+      "select_all_one": "Select all {{count, number}}",
+      "select_all_other": "Select all {{count, number}}",
+      "select_page": "Select every row on this page",
+      "selected_one": "{{count, number}} selected",
+      "selected_other": "{{count, number}} selected"
+    },
+    "set_by_environment": "Set by environment",
+    "show_fewer": "Show fewer",
+    "show_more": "Show more",
+    "test_connection": "Test connection",
+    "type_to_confirm": "Type <code>{{expected}}</code> to confirm"
+  },
+  "database": {
+    "cancel": {
+      "confirm": "Cancel the move",
+      "message": "infinidysk stops copying and empties the PostgreSQL database again. It keeps running on SQLite.",
+      "pending": "Cancelling…",
+      "title": "Cancel the move?"
+    },
+    "copy": {
+      "button": "Copy to PostgreSQL",
+      "confirm": "Start copying",
+      "message": "infinidysk copies the library, queue, history and settings to PostgreSQL, then keeps the copy in sync while you keep using it. Nothing switches until you choose Switch to PostgreSQL. Back up <code>{{folder}}</code> before switching.",
+      "title": "Copy to PostgreSQL?"
+    },
+    "env_managed": "Set by <code>{{variable}}</code>. Remove it from the container’s environment to manage the database here.",
+    "move": {
+      "checking": "Checking…",
+      "copy": "Copy",
+      "in_sync": "In sync",
+      "not_yet": "Not yet",
+      "pending": "Changes not yet copied",
+      "problem": "Problem",
+      "switching": "Switching to PostgreSQL…",
+      "synced": "Last synced",
+      "target": "To <target>{{target}}</target>"
+    },
+    "not_now": "Not now",
+    "sqlite": "Kept in <code>{{path}}</code>. Copy it to PostgreSQL to run on a database server instead.",
+    "stage": {
+      "copying": "Copying",
+      "preparing": "Preparing",
+      "switching": "Switching",
+      "syncing": "Applying changes",
+      "verifying": "Checking"
+    },
+    "switch": {
+      "button": "Switch to PostgreSQL",
+      "confirm": "Switch",
+      "message": "infinidysk restarts. Playback, WebDAV and imports pause until the switch finishes. Your SQLite file is kept as <code>{{file}}</code>.",
+      "title": "Switch to PostgreSQL?"
+    },
+    "url": {
+      "hint": "postgres://user:password@host:5432/database. Use a new, empty database. Add ?sslmode=require for a server on another machine. Percent-encode special characters in the password.",
+      "label": "PostgreSQL URL",
+      "ready": "Ready",
+      "test": "Test connection"
+    }
+  },
+  "explorer": {
+    "action": {
+      "details": "Details",
+      "download": "Download",
+      "play": "Play",
+      "recheck_health": "Re-check health",
+      "remove": "Remove"
+    },
+    "column": {
+      "added": "Added",
+      "health": "Health",
+      "name": "Name",
+      "next_check": "Next check",
+      "size": "Size"
+    },
+    "description": "Everything in the library, as served over WebDAV and the mount",
+    "details": {
+      "added": "Added",
+      "analysis_queued": "Analysis queued",
+      "analyze": "Analyze",
+      "category": "Category",
+      "contents": "Contents",
+      "contents_files_in_folders_one": "{{count, number}} file {{in_folders}}, {{size}}",
+      "contents_files_in_folders_other": "{{count, number}} files {{in_folders}}, {{size}}",
+      "contents_in_folders_one": "in {{count, number}} folder",
+      "contents_in_folders_other": "in {{count, number}} folders",
+      "copy_link": "Copy stream link",
+      "corrupt_one": "{{count, number}} corrupt",
+      "corrupt_other": "{{count, number}} corrupt",
+      "encrypted": "Encrypted",
+      "encrypted_no": "No",
+      "encrypted_yes": "Yes, decrypted on read",
+      "export_nzb": "Export NZB",
+      "health": "Health",
+      "health_history": "Health history",
+      "id": "ID",
+      "job": "Job",
+      "job_completed": "completed",
+      "job_failed": "failed",
+      "kind": "Kind",
+      "kind_file": "File",
+      "kind_folder": "Folder",
+      "kind_multipart": "Archive or multipart file",
+      "last_check": "Last check",
+      "missing_one": "{{count, number}} missing",
+      "missing_other": "{{count, number}} missing",
+      "mount_paths": "Mount paths",
+      "next_check": "Next check",
+      "no_mount_path": "No stable mount path; library symlinks cannot point here.",
+      "not_checked": "Not checked yet.",
+      "nzb": "NZB",
+      "reanalyze": "Re-analyze",
+      "recheck": "Re-check",
+      "repair": "Repair via Arr",
+      "repair_message": "The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives.",
+      "repair_started": "Repair started",
+      "repair_title": "Repair via Arr?",
+      "segments": "Segments",
+      "segments_parts_one": "{{segments, number}} in {{count, number}} part",
+      "segments_parts_other": "{{segments, number}} in {{count, number}} parts",
+      "size": "Size",
+      "title": "File details"
+    },
+    "empty": {
+      "description": "Files show up here once a download is imported.",
+      "title": "The library is empty"
+    },
+    "filter": {
+      "added": "Added",
+      "any_encryption": "Any encryption",
+      "any_health": "Any health",
+      "any_kind": "Any kind",
+      "any_repair": "Any repair",
+      "any_time": "Any time",
+      "button": "Filters",
+      "category": "Category",
+      "encrypted": "Encrypted",
+      "encryption": "Encryption",
+      "health": "Health",
+      "kind": "Kind",
+      "kind_file": "Plain file",
+      "kind_folder": "Folder",
+      "kind_multipart": "Archive or multipart",
+      "last_24h": "Last 24 hours",
+      "last_30d": "Last 30 days",
+      "last_7d": "Last 7 days",
+      "min_size": "Min size (GB)",
+      "not_encrypted": "Not encrypted",
+      "repair": "Repair",
+      "repair_none": "None"
+    },
+    "list": {
+      "no_match": "No files match “{{term}}” with these filters.",
+      "no_match_filters": "No files match these filters.",
+      "showing_one": "{{count, number}} matching · showing {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} matching · showing {{first, number}}–{{last, number}}"
+    },
+    "loading": "Loading…",
+    "media": {
+      "about": "About media analysis",
+      "attempted": "({{time}})",
+      "channels_one": "{{count, number}} ch",
+      "channels_other": "{{count, number}} ch",
+      "default": "default",
+      "defect": "Broken container: the box at byte {{offset, number}} claims {{size}}.",
+      "forced": "forced",
+      "hint": "Analyze reads the container with ffprobe and lists its streams.",
+      "kind": {
+        "attachment": "Attachment",
+        "audio": "Audio",
+        "data": "Data",
+        "subtitle": "Subtitle",
+        "video": "Video"
+      },
+      "no_ffprobe": "Install ffprobe to analyze media.",
+      "not_analyzed": "Not analyzed yet.",
+      "outcome": {
+        "discovered": "Analyzed",
+        "inconclusive": "Analysis failed",
+        "no_streams": "No audio or video found",
+        "unsupported": "Not a format analysis reads"
+      },
+      "outcome_reason": {
+        "inconclusive": "Analysis failed: <reason>{{reason}}</reason>",
+        "no_streams": "No audio or video found: <reason>{{reason}}</reason>",
+        "unsupported": "Not a format analysis reads: <reason>{{reason}}</reason>"
+      },
+      "queued": "Analysis queued; it runs while nothing is streaming or importing.",
+      "subtitles_one": "{{count, number}} subtitle",
+      "subtitles_other": "{{count, number}} subtitles",
+      "title": "Media"
+    },
+    "reads": {
+      "first_byte": "stream first byte {{time}} median",
+      "none": "Not read in the last 90 days.",
+      "opens_one": "{{count, number}} open",
+      "opens_other": "{{count, number}} opens",
+      "served": "{{size}} read",
+      "stalls_one": "{{count, number}} stall",
+      "stalls_other": "{{count, number}} stalls",
+      "title": "Reads",
+      "to_end": "to the end"
+    },
+    "refresh": "Refresh",
+    "remove": {
+      "confirm": "Remove",
+      "confirm_file": "Remove file",
+      "confirm_folder": "Remove folder",
+      "count_failed": "Could not count what this removes.",
+      "counting": "Counting what this removes…",
+      "done": "Removed",
+      "failed": "Could not remove {{path}}: <error>{{error}}</error>",
+      "forget": "Also remove it from the download history",
+      "kept_configured": "This category is still offered to download clients, so the folder would come back. Remove it under <link>Download client</link> first.",
+      "kept_not_empty": "A category folder can be removed once no files are left in it. Remove the items inside it first.",
+      "kept_root": "This folder is part of the library layout and stays.",
+      "links_break": "Library symlinks pointing at it through the mount will break.",
+      "no_files": "There are no files in this folder.",
+      "only_file": "Only this file",
+      "scope": "What to remove",
+      "summary_one": "{{count, number}} file, {{size}}.",
+      "summary_other": "{{count, number}} files, {{size}}.",
+      "summary_files_in_folders_one": "{{count, number}} file {{in_folders}}, {{size}}.",
+      "summary_files_in_folders_other": "{{count, number}} files {{in_folders}}, {{size}}.",
+      "summary_in_folders_one": "in {{count, number}} folder",
+      "summary_in_folders_other": "in {{count, number}} folders",
+      "title": "Remove from the library?",
+      "whole_folder": "Whole folder"
+    },
+    "search": "Search file names",
+    "sort": {
+      "added": "Added",
+      "ascending": "Sort ascending",
+      "descending": "Sort descending",
+      "label": "Sort by",
+      "name": "Name",
+      "size": "Size"
+    },
+    "system": {
+      "about": "About system folders",
+      "hint": "Shows /nzbs, /.ids, /completed-symlinks and the README. These are for WebDAV, the mount and the Arrs; most actions are unavailable for them here.",
+      "label": "System folders"
+    },
+    "title": "Explorer",
+    "toast": {
+      "check_started": "Health check started"
+    },
+    "tree": {
+      "empty": "Empty",
+      "load_more_one": "Load {{shown, number}} more of {{count, number}}",
+      "load_more_other": "Load {{shown, number}} more of {{count, number}}"
+    },
+    "view": {
+      "label": "View",
+      "list": "List",
+      "tree": "Tree"
+    }
+  },
+  "health": {
+    "about": {
+      "action_needed": "About needs action",
+      "degraded": "About degraded",
+      "healthy": "About healthy",
+      "hidden": "About hidden",
+      "ignored": "About ignored",
+      "repairing": "About repairing",
+      "suspect": "About suspect",
+      "unchecked": "About unchecked"
+    },
+    "attention": {
+      "gave_up": "Automatic repair gave up on these files.",
+      "in_progress_one": "{{count, number}} file is waiting for a re-check or a replacement.",
+      "in_progress_other": "{{count, number}} files are waiting for a re-check or a replacement.",
+      "last_check": "Last check: <message>{{message}}</message>",
+      "loading_page_one": "{{count, number}} file · loading page {{page, number}}",
+      "loading_page_other": "{{count, number}} files · loading page {{page, number}}",
+      "recheck": "Re-check",
+      "recheck_health": "Re-check health",
+      "remove": "Remove deletes the file.",
+      "remove_button": "Remove",
+      "repair_off": "<link>Automatic repair</link> is off, so Re-check only checks the files again and replacements are not offered.",
+      "repair_on": "Re-check starts the check and repair again. Try another replacement queues a request to the Arr for a different release.",
+      "replace": "Try another replacement",
+      "replace_off": "Automatic repair is off, so replacements are not offered.",
+      "requested_check": "Re-check requested {{time}}",
+      "requested_replacement": "Replacement requested {{time}}",
+      "select_all_failed": "Could not select every file: <error>{{error}}</error>",
+      "select_file": "Select {{name}}",
+      "select_page": "Select every file on this page",
+      "showing_one": "{{count, number}} file · showing {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} files · showing {{first, number}}–{{last, number}}",
+      "title": "Needs action",
+      "unowned_deleted": "A file that no Arr imported is deleted when it is still broken."
+    },
+    "check": {
+      "damaged": "Broken container",
+      "degraded": "Degraded",
+      "healthy": "Healthy",
+      "inconclusive": "Inconclusive",
+      "missing": "Missing articles"
+    },
+    "column": {
+      "added": "Added",
+      "item": "Item"
+    },
+    "confirm": {
+      "cannot_undo": "This cannot be undone.",
+      "check": {
+        "confirm_many": "Re-check files",
+        "confirm_single": "Re-check file",
+        "repair_maybe": "A file that is still broken goes through automatic repair again, if it is on.",
+        "repair_off": "Automatic repair is off, so a file that is still broken comes back here.",
+        "repair_on": "A file that is still broken goes through automatic repair again.",
+        "title_one": "Re-check {{count, number}} files?",
+        "title_other": "Re-check {{count, number}} files?",
+        "title_single": "Re-check this file?"
+      },
+      "links_maybe": "If the Remove dead links job is scheduled, it can remove those links later; otherwise they stay until you run it.",
+      "links_scheduled": "The Remove dead links job can remove those links later. It may wait for your review, and it asks an Arr to search only for monitored media.",
+      "links_unscheduled": "Remove dead links is not scheduled, so the links stay until you run it.",
+      "remove": {
+        "confirm_many": "Remove files",
+        "confirm_single": "Remove file",
+        "message_many": "Library links that point to these files stop working.",
+        "message_single": "Library links that point to this file stop working.",
+        "title_one": "Remove {{count, number}} files?",
+        "title_other": "Remove {{count, number}} files?",
+        "title_single": "Remove this file?"
+      },
+      "repair": {
+        "confirm": "Try another replacement",
+        "message_many": "This queues a replacement attempt for each file. A file whose Arr starts a replacement is hidden while it waits. A file automatic repair cannot replace, for example after repeated replacements brought no working copy, comes back here.",
+        "message_single": "This queues a replacement attempt. If the file's Arr starts a replacement, the file is hidden while it waits. If automatic repair cannot replace it, for example after repeated replacements brought no working copy, it comes back here.",
+        "needs_repair_many": "This needs automatic repair to be on; with it off, the files come back here.",
+        "needs_repair_single": "This needs automatic repair to be on; with it off, the file comes back here.",
+        "title_one": "Try another replacement for {{count, number}} files?",
+        "title_other": "Try another replacement for {{count, number}} files?",
+        "title_single": "Try another replacement for this file?"
+      },
+      "unowned_deleted_many": "Files that no Arr imported are deleted, as set in Health settings.",
+      "unowned_deleted_single": "If no Arr imported this file, it is deleted, as set in Health settings.",
+      "unowned_maybe_many": "Files that no Arr imported are deleted if Health settings say so.",
+      "unowned_maybe_single": "If no Arr imported this file and Health settings delete such files, it is deleted."
+    },
+    "description": "Article checks against your providers from the last 30 days",
+    "disabled": {
+      "description": "Files are not checked on a schedule. New files stay unchecked and are not analyzed, unless the import sample size is 100%: then each import is a file’s first check. Re-checks you start and problems found during playback are still handled.",
+      "locked": "The <code>{{variable}}</code> environment variable turns them off; remove it to turn them on.",
+      "open_settings": "Open health settings",
+      "title": "Routine health checks are off",
+      "turn_on": "Turn them on in Settings"
+    },
+    "hint": {
+      "action_needed": "Automatic repair could not fix these files. They are listed under Needs action.",
+      "degraded": "A few articles are missing, too few to stop playback: the file stays and plays, with a brief glitch where a gap is. It is not replaced automatically.",
+      "healthy": "The last check found every article it looked for.",
+      "hidden": "An Arr is fetching a replacement. The file is hidden from the library until it arrives.",
+      "ignored": "Not a media file, so it is not checked.",
+      "repairing": "Missing articles are confirmed, and a replacement is being requested from the Arr that imported the file.",
+      "suspect": "A check found missing articles. A second check 15 minutes later confirms them before any repair starts.",
+      "unchecked": "Imported, but not checked against your providers yet."
+    },
+    "history": {
+      "any_result": "Any result",
+      "checked": "Checked",
+      "empty": "Imported files are checked against your providers over time. Results from the last 30 days show up here.",
+      "empty_disabled": "Routine checks are off, so only re-checks you start and problems found during playback show up here.",
+      "empty_title": "No health checks yet",
+      "no_match": "No checks match “{{term}}” with this result.",
+      "no_result": "No checks have this result.",
+      "result": "Result",
+      "search": "Search file names",
+      "title": "History"
+    },
+    "outcome": {
+      "check": {
+        "done_one": "Re-check requested for {{count, number}} file.",
+        "done_other": "Re-check requested for {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been re-checked. Trying again skips the ones that no longer need action, and re-checks again any that came back here.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been re-checked. Trying again skips the ones that no longer need action, and re-checks again any that came back here.",
+        "not_done_one": "{{count, number}} was not re-checked: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} were not re-checked: <error>{{error}}</error>.",
+        "partly_one": "Re-check requested for {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Re-check requested for {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Re-check requested for {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Re-check requested for {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Re-check requested for {{count, number}} file",
+        "toast_other": "Re-check requested for {{count, number}} files"
+      },
+      "kept_many": "They were selected again.",
+      "kept_single": "It was selected again.",
+      "remove": {
+        "done_one": "Removed {{count, number}} file.",
+        "done_other": "Removed {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been removed. Trying again skips those.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been removed. Trying again skips those.",
+        "not_done_one": "{{count, number}} was not removed: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} were not removed: <error>{{error}}</error>.",
+        "partly_one": "Removed {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Removed {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Removed {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Removed {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Removed {{count, number}} file",
+        "toast_other": "Removed {{count, number}} files"
+      },
+      "repair": {
+        "done_one": "Replacement requested for {{count, number}} file.",
+        "done_other": "Replacement requested for {{count, number}} files.",
+        "may_be_done_one": "Some of the {{count, number}} file it did not finish may have been sent for a replacement. Trying again skips the ones that no longer need action, and asks again for any that came back here.",
+        "may_be_done_other": "Some of the {{count, number}} files it did not finish may have been sent for a replacement. Trying again skips the ones that no longer need action, and asks again for any that came back here.",
+        "not_done_one": "{{count, number}} got no replacement request: <error>{{error}}</error>.",
+        "not_done_other": "{{count, number}} got no replacement request: <error>{{error}}</error>.",
+        "partly_one": "Replacement requested for {{applied, number}} of {{count, number}} file.",
+        "partly_other": "Replacement requested for {{applied, number}} of {{count, number}} files.",
+        "partly_unknown_one": "Replacement requested for {{applied, number}} of {{count, number}} file, then a request failed: <error>{{error}}</error>.",
+        "partly_unknown_other": "Replacement requested for {{applied, number}} of {{count, number}} files, then a request failed: <error>{{error}}</error>.",
+        "toast_one": "Replacement requested for {{count, number}} file",
+        "toast_other": "Replacement requested for {{count, number}} files"
+      },
+      "selection_changed": "You changed the selection meanwhile, so it stays as you left it.",
+      "skipped": {
+        "left_state_one": "{{count, number}} skipped: it no longer needs action.",
+        "left_state_other": "{{count, number}} skipped: they no longer need action.",
+        "not_found_one": "{{count, number}} skipped: it is no longer in the library.",
+        "not_found_other": "{{count, number}} skipped: they are no longer in the library."
+      }
+    },
+    "reconcile": {
+      "confirm_message": "{{arr}} no longer lists these files. They leave the library and any library links to them break. This cannot be undone.",
+      "confirm_title_one": "Delete {{count, number}} file?",
+      "confirm_title_other": "Delete {{count, number}} files?",
+      "delete": "Delete files",
+      "deleted_one": "Deleted {{count, number}} file",
+      "deleted_other": "Deleted {{count, number}} files",
+      "description": "These Arrs no longer list many files they imported from here. That is more than 5% of their files at once, so nothing was deleted. Confirm to delete the files the Arr still lacks, or keep them all.",
+      "found": "Found {{time}}",
+      "keep_all": "Keep all",
+      "lacks_one": "{{arr}} lacks {{missing, number}} of {{count, number}} file",
+      "lacks_other": "{{arr}} lacks {{missing, number}} of {{count, number}} files",
+      "title": "Library cleanup on hold"
+    },
+    "rejected": {
+      "description": "Health asked an Arr to replace these. An NZB with the same name or the same articles fails to import until the block expires, so the Arr picks a different release.",
+      "expires": "Expires",
+      "rejected": "Rejected",
+      "release": "Release",
+      "shown": "{{shown, number}} of {{total, number}}",
+      "title": "Rejected releases"
+    },
+    "repair": {
+      "action_needed": "Needs action",
+      "deleted": "Deleted",
+      "replaced": "Replaced",
+      "replacement_requested": "Replacement requested"
+    },
+    "schedule": {
+      "due": "Due",
+      "empty": "Files due for a check or a repair show up here.",
+      "empty_title": "Nothing scheduled",
+      "now": "Now",
+      "state": "State",
+      "title": "Schedule"
+    },
+    "state": {
+      "action_needed": "Needs action",
+      "degraded": "Degraded",
+      "healthy": "Healthy",
+      "hidden": "Hidden",
+      "ignored": "Ignored",
+      "repairing": "Repairing",
+      "suspect": "Suspect",
+      "unchecked": "Unchecked"
+    },
+    "title": "Health"
+  },
+  "layout": {
+    "account": {
+      "auth_off": "Authentication off",
+      "sign_out": "Sign out"
+    },
+    "count": {
+      "action_needed_one": "{{count, number}} need action",
+      "action_needed_other": "{{count, number}} need action",
+      "arr_issues_one": "{{count, number}} download needs you in the Arr",
+      "arr_issues_other": "{{count, number}} downloads need you in the Arr",
+      "in_queue_one": "{{count, number}} in queue",
+      "in_queue_other": "{{count, number}} in queue"
+    },
+    "language": {
+      "browser": "Same as the browser",
+      "label": "Language",
+      "not_saved": "This browser did not save the language. Allow this site to store data, or free up browser storage, and try again."
+    },
+    "main_nav": "Main",
+    "menu": {
+      "close": "Close menu",
+      "open": "Open menu"
+    },
+    "nav": {
+      "explorer": "Explorer",
+      "health": "Health",
+      "overview": "Overview",
+      "queue": "Queue",
+      "settings": "Settings",
+      "stats": "Stats",
+      "system": "System"
+    },
+    "new_build": {
+      "pending": "This tab still runs the previous version. It reloads when you change pages.",
+      "reload": "Reload now",
+      "stuck": "Reloading still loads the previous version, so a cache between this browser and infinidysk serves an old copy of the page. Clear this site’s data in the browser, or the cache of your reverse proxy.",
+      "title": "infinidysk was updated"
+    },
+    "now": {
+      "connections": "Connections",
+      "files_open_one": "{{count, number}} file open",
+      "files_open_other": "{{count, number}} files open",
+      "warm_one": "{{count, number}} warm",
+      "warm_other": "{{count, number}} warm"
+    },
+    "page_error": {
+      "reload": "Reload page",
+      "title": "This page failed to load"
+    },
+    "skip_to_content": "Skip to content",
+    "theme": {
+      "dark": "Dark",
+      "label": "Theme",
+      "light": "Light",
+      "system": "System"
+    },
+    "version": {
+      "built_after": "{{build}}, built after {{version}}",
+      "built_after_commit": "{{build}}, built after {{version}} from {{commit}}",
+      "link": "infinidysk {{version}}. System",
+      "link_channel": "infinidysk {{channel}} build {{version}}. System",
+      "link_channel_update": "infinidysk {{channel}} build {{version}}. System. Update available",
+      "link_update": "infinidysk {{version}}. System. Update available"
+    }
+  },
+  "library": {
+    "banner": {
+      "converting": {
+        "strm": "Converting the library to STRM files",
+        "symlinks": "Converting the library to symlinks"
+      },
+      "not_current": "Library not in the current form",
+      "open_settings": "Open library settings",
+      "progress": "<step></step>. Both forms keep playing meanwhile.",
+      "stopped": "Library conversion stopped",
+      "stopped_mixed": "The library holds both symlinks and STRM files, which both play. Resume it from the import settings.",
+      "stopped_rescans_one": "Every file is converted, but {{count, number}} Arr rescan still has to run. Resume it from the import settings.",
+      "stopped_rescans_other": "Every file is converted, but {{count, number}} Arr rescans still have to run. Resume it from the import settings."
+    },
+    "details": {
+      "converted": "Converted",
+      "copied": "Subtitles copied",
+      "dangling": "Pointing at deleted downloads",
+      "last_run": "Last run",
+      "now_in": "Now in {{folder}}",
+      "rescans": "Arr rescans",
+      "rescans_value": "{{done, number}} of {{total, number}}",
+      "rewritten": "Rewritten in place",
+      "title": "Library conversion",
+      "waiting": "Waiting for a rescan"
+    },
+    "key": {
+      "revoke_confirm": "Revoke",
+      "revoke_label": "Revoke now",
+      "revoke_message": "STRM files still using it stop playing right away.",
+      "revoke_title": "Revoke the previous STRM key?",
+      "unused": "The previous STRM key still plays: not used since; retires 7 days after the rewrite.",
+      "unused_retires": "The previous STRM key still plays: not used since; retires {{retires}} if unused.",
+      "used": "The previous STRM key still plays: last used {{used}}; retires 7 days after the rewrite.",
+      "used_retires": "The previous STRM key still plays: last used {{used}}; retires {{retires}} if unused."
+    },
+    "legacy": {
+      "plain_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "plain_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "stop_confirm": "Stop accepting",
+      "stop_label": "Stop accepting now",
+      "stop_message": "STRM files made by infinidysk 1.x that were not rewritten stop playing right away.",
+      "stop_title": "Stop accepting old STRM links?",
+      "stops_on_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "stops_on_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_stops_on_one": "STRM links made by infinidysk 1.x still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_stops_on_other": "STRM links made by infinidysk 1.x still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+    },
+    "not_converted_one": "{{count, number}} file not converted",
+    "not_converted_other": "{{count, number}} files not converted",
+    "not_current": "Import settings changed since the library was last converted. Nothing has been converted yet.",
+    "panel": {
+      "check": "Check library",
+      "check_hint": "Converts anything not in the current form and retries rescans.",
+      "converting": {
+        "strm": "Converting to STRM files",
+        "symlinks": "Converting to symlinks"
+      },
+      "details": "Details",
+      "preview": "Preview the conversion",
+      "resume": "Resume",
+      "stopped": {
+        "strm": "Stopped converting to STRM files",
+        "symlinks": "Stopped converting to symlinks"
+      },
+      "waiting_rescan_one": "{{count, number}} waiting for an Arr rescan",
+      "waiting_rescan_other": "{{count, number}} waiting for an Arr rescan"
+    },
+    "preview": {
+      "accept_left_out_one": "Convert without the folder left out",
+      "accept_left_out_other": "Convert without the folders left out",
+      "action": {
+        "mount_dir": "Move mount",
+        "new_key": "Generate new key",
+        "public_url": "Change address",
+        "saved": "Convert library",
+        "strm": "Switch to STRM files",
+        "symlinks": "Switch to symlinks"
+      },
+      "arr_rescans_one": "{{arr}} rescans {{count, number}} file, keeping their quality, release details and monitoring",
+      "arr_rescans_other": "{{arr}} rescans {{count, number}} files, keeping their quality, release details and monitoring",
+      "arr_roots": "Arr roots: {{roots}}",
+      "convert_one": "{{count, number}} file change form",
+      "convert_other": "{{count, number}} files change form",
+      "copy_one": "{{count, number}} subtitle copied as real files",
+      "copy_other": "{{count, number}} subtitles copied as real files",
+      "dangling_one": "{{count, number}} file point at downloads that no longer exist; they are left alone",
+      "dangling_other": "{{count, number}} files point at downloads that no longer exist; they are left alone",
+      "description": "Nothing changes until you confirm.",
+      "description_conversion": "Nothing changes until you confirm. Both forms keep playing during the conversion.",
+      "folder_changes_one": "{{count, number}} to change",
+      "folder_changes_other": "{{count, number}} to change",
+      "left_out": "Left out",
+      "no_arr_root": "No Arr root folder is inside it.",
+      "nothing": "Nothing in the library folders changes.",
+      "reading": "Reading the library folders…",
+      "rewrite_one": "{{count, number}} file rewritten in place",
+      "rewrite_other": "{{count, number}} files rewritten in place",
+      "skipped_one": "{{count, number}} file skipped",
+      "skipped_other": "{{count, number}} files skipped",
+      "strm_dir_rewrite_one": "{{count, number}} STRM file waiting for import rewritten",
+      "strm_dir_rewrite_other": "{{count, number}} STRM files waiting for import rewritten",
+      "title": {
+        "mount_dir": "Move the mount",
+        "new_key": "Generate a new STRM key",
+        "public_url": "Change the playback address",
+        "saved": "Convert the library to the saved settings",
+        "strm": "Convert the library to STRM files",
+        "symlinks": "Convert the library to symlinks"
+      }
+    },
+    "progress": {
+      "files_one": "{{done, number}} of {{count, number}} files",
+      "files_other": "{{done, number}} of {{count, number}} files",
+      "reading": "Reading {{folder}}",
+      "reading_folders": "Reading library folders",
+      "rescans": "Arr rescans: {{done, number}} of {{total, number}}",
+      "waiting": "Waiting: <server>{{reason}}</server>",
+      "waiting_retry": "Waiting: retrying soon"
+    },
+    "toast": {
+      "checking": "Checking the library",
+      "legacy_stopped": "Earlier links no longer play",
+      "revoked": "Previous keys revoked",
+      "started": "Conversion started",
+      "stopping": "Stopping after the current file"
+    }
+  },
+  "maintenance": {
+    "backups_link": "Backups",
+    "delete_unlinked": {
+      "confirm": "Delete unlinked files",
+      "title": "Delete unlinked files now?",
+      "word": "delete"
+    },
+    "job": {
+      "another_running": "Another job is running",
+      "downloads": "Downloads",
+      "dry_run": "Dry run",
+      "dry_run_badge": "Dry run",
+      "dry_run_step": "Dry run: <step>{{step}}</step>",
+      "files": "Files",
+      "logs": "Logs",
+      "not_run": "Not run since the last restart.",
+      "review": "Review",
+      "run_now": "Run now",
+      "save_first": "Save these settings first",
+      "save_first_to_run": "Save these settings first to run it."
+    },
+    "jobs": {
+      "backup_database": {
+        "about": "About Back up database",
+        "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
+        "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
+        "run_now": "Back up database now?",
+        "tip": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
+        "title": "Back up database"
+      },
+      "compact_database": {
+        "about": "About Compact database",
+        "blurb": "Gives space the database no longer uses back to the disk.",
+        "confirm": "Imports and other writes wait until it finishes, which can take a minute on a large database.",
+        "run_now": "Compact database now?",
+        "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
+        "title": "Compact database"
+      },
+      "remove_dead_links": {
+        "about": "About Remove dead links",
+        "blurb": "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
+        "confirm": "Dead links it finds are removed and the Arrs search for their media again. Run a dry run first to see the list.",
+        "run_now": "Remove dead links now?",
+        "tip": "A link is dead when the file it points to was deleted from infinidysk, for example by a health check. The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie. Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run. It stops without changing anything if a library folder is unreadable or an Arr does not answer. If more than 5% of links are dead, it waits for you to review the list.",
+        "title": "Remove dead links"
+      },
+      "remove_unlinked": {
+        "about": "About Remove unlinked files",
+        "blurb": "Deletes files that no symlink or STRM file in your library points to.",
+        "confirm": "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
+        "tip": "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file’s wait starts over.",
+        "title": "Remove unlinked files"
+      },
+      "remove_unread_downloads": {
+        "about": "About Remove unread downloads",
+        "blurb": "Deletes eligible downloads once nobody played them for a while.",
+        "confirm": "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
+        "run_now": "Remove unread downloads now?",
+        "tip": "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
+        "title": "Remove unread downloads"
+      }
+    },
+    "jobs_heading": "Jobs",
+    "outcome": {
+      "cancelled": "Cancelled",
+      "finished": "Finished",
+      "held": "Waiting for review",
+      "interrupted": "Window ended",
+      "stopped": "Stopped"
+    },
+    "report": {
+      "added": "Added {{time}}",
+      "arrs": "Arrs that list it",
+      "dismiss": "Dismiss report",
+      "loading": "Loading the report…",
+      "no_arr": "No Arr",
+      "not_seen": "Not seen by a run yet",
+      "removable": "Removable",
+      "removable_in": "Removable {{time}}",
+      "remove_downloads_one": "Remove {{count, number}} download",
+      "remove_downloads_other": "Remove {{count, number}} downloads",
+      "remove_links_one": "Remove {{count, number}} link",
+      "remove_links_other": "Remove {{count, number}} links",
+      "removed": "Removed",
+      "save_first": "Save these settings first.",
+      "total_downloads_one": "{{count, number}} download",
+      "total_downloads_other": "{{count, number}} downloads",
+      "total_files_one": "{{count, number}} file",
+      "total_files_other": "{{count, number}} files",
+      "total_links_one": "{{count, number}} link",
+      "total_links_other": "{{count, number}} links",
+      "unread_confirm_note": "Only listed downloads that still qualify when you confirm are deleted, with their history: still unread, and outside Arr folders unless added with the unread cleanup key."
+    },
+    "review": {
+      "note_later_one": "{{count, number}} file goes once 20 hours have passed since a run first found it unlinked.",
+      "note_later_other": "{{count, number}} files go once 20 hours have passed since a run first found them unlinked.",
+      "note_now_one": "{{count, number}} file a run found unlinked at least 20 hours ago is deleted when you confirm, if still unlinked.",
+      "note_now_other": "{{count, number}} files a run found unlinked at least 20 hours ago are deleted when you confirm, if still unlinked.",
+      "remove_now_one": "Remove {{count, number}} file now",
+      "remove_now_other": "Remove {{count, number}} files now",
+      "remove_now_schedule_one": "Remove {{count, number}} file now, schedule {{later, number}}",
+      "remove_now_schedule_other": "Remove {{count, number}} files now, schedule {{later, number}}",
+      "schedule_one": "Schedule removal of {{count, number}} file",
+      "schedule_other": "Schedule removal of {{count, number}} files"
+    },
+    "runs": {
+      "databases_one": "{{count, number}} database · {{size}} reclaimed",
+      "databases_other": "{{count, number}} databases · {{size}} reclaimed",
+      "downloads_one": "{{count, number}} download · {{size}}",
+      "downloads_other": "{{count, number}} downloads · {{size}}",
+      "dry_run": "dry run",
+      "empty": "No runs yet.",
+      "files_one": "{{count, number}} file · {{size}}",
+      "files_other": "{{count, number}} files · {{size}}",
+      "links_one": "{{count, number}} link",
+      "links_other": "{{count, number}} links",
+      "title": "Recent runs",
+      "waiting_one": "{{count, number}} waiting",
+      "waiting_other": "{{count, number}} waiting",
+      "wrote": "Wrote {{size}}"
+    },
+    "schedule": {
+      "always": "Always runs daily",
+      "daily": "Runs daily",
+      "off": "Not scheduled",
+      "toggle": "Run daily"
+    },
+    "summary": {
+      "backup": {
+        "none": "No backup was written.",
+        "wrote": "Wrote {{name}} ({{size}}) in {{time}}.",
+        "wrote_pruned_one": "Wrote {{name}} ({{size}}) in {{time}}. Removed {{count, number}} old backup ({{pruned_size}}).",
+        "wrote_pruned_other": "Wrote {{name}} ({{size}}) in {{time}}. Removed {{count, number}} old backups ({{pruned_size}})."
+      },
+      "compact": {
+        "library_reclaimed": "Library database: reclaimed {{size}} in {{time}}.",
+        "library_skipped": "Library database: skipped, <reason>{{reason}}</reason>.",
+        "metrics_reclaimed": "Metrics store: reclaimed {{size}} in {{time}}.",
+        "metrics_skipped": "Metrics store: skipped, <reason>{{reason}}</reason>.",
+        "nothing": "Nothing to compact.",
+        "other_reclaimed": "{{name}}: reclaimed {{size}} in {{time}}.",
+        "other_skipped": "{{name}}: skipped, <reason>{{reason}}</reason>."
+      },
+      "links": {
+        "held_one": "Found {{count, number}} dead link out of {{checked, number}} links.",
+        "held_other": "Found {{count, number}} dead links out of {{checked, number}} links.",
+        "held_reason": "That is more than 5%, so nothing was removed.",
+        "later_one": "{{count, number}} link left for a later run: searched too often lately.",
+        "later_other": "{{count, number}} links left for a later run: searched too often lately.",
+        "none": "No dead links.",
+        "removed_one": "Removed {{count, number}} dead link.",
+        "removed_other": "Removed {{count, number}} dead links.",
+        "would_remove_one": "Would remove {{count, number}} dead link.",
+        "would_remove_other": "Would remove {{count, number}} dead links."
+      },
+      "nothing_to_remove": "Nothing to remove.",
+      "removed_nothing": "Removed nothing.",
+      "safety_check_failed": "A safety check failed.",
+      "stopped_early": "The run stopped early:",
+      "unlinked": {
+        "folders_one": "{{count, number}} empty folder removed.",
+        "folders_other": "{{count, number}} empty folders removed.",
+        "held_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
+        "held_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: <reason>{{reason}}</reason>.",
+        "held_mostly_new_one": "Found {{count, number}} unlinked file out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
+        "held_mostly_new_other": "Found {{count, number}} unlinked files out of {{checked, number}} checked, {{newly, number}} of them newly unlinked. Nothing was removed or recorded: more than 90% are newly unlinked.",
+        "open_one": "{{count, number}} open file left for next time.",
+        "open_other": "{{count, number}} open files left for next time.",
+        "removed_one": "Removed {{count, number}} file ({{size}}).",
+        "removed_other": "Removed {{count, number}} files ({{size}}).",
+        "waiting_one": "{{count, number}} file waiting 20 hours after a run first found it.",
+        "waiting_other": "{{count, number}} files waiting 20 hours after a run first found them.",
+        "would_remove_one": "Would remove {{count, number}} file of {{total, number}} unlinked files ({{size}}).",
+        "would_remove_other": "Would remove {{count, number}} files of {{total, number}} unlinked files ({{size}})."
+      },
+      "unread": {
+        "later_one": "{{count, number}} download left for a later run.",
+        "later_other": "{{count, number}} downloads left for a later run.",
+        "removed_one": "Removed {{count, number}} download ({{size}}).",
+        "removed_other": "Removed {{count, number}} downloads ({{size}}).",
+        "would_remove_one": "Would remove {{count, number}} download ({{size}}).",
+        "would_remove_other": "Would remove {{count, number}} downloads ({{size}})."
+      }
+    },
+    "trigger": {
+      "manual": "Manual",
+      "review": "Review",
+      "window": "Scheduled"
+    },
+    "unread": {
+      "add_category": "Add folder",
+      "all_categories": "All eligible category folders",
+      "categories": "Target category folders",
+      "categories_hint": "Folder names under /content, as they appear there, one per entry; case does not matter. In a folder an enabled Arr downloads into, only downloads added with the unread cleanup key qualify, even when listed.",
+      "category": "Category folder {{n, number}}",
+      "days": "Unread for (days)",
+      "days_hint": "A download goes once none of its files was played for this long. At least 7.",
+      "remove_category": "Remove category folder {{n, number}}"
+    },
+    "window": {
+      "end": "Window end",
+      "hint": "Times are in the server’s time zone. Scheduled jobs run one at a time, in the order below. An end before the start runs past midnight.",
+      "hint_zone": "Times are in {{zone}}, the server’s time zone. Scheduled jobs run one at a time, in the order below. An end before the start runs past midnight.",
+      "label": "Daily window",
+      "next": "Next: {{start}} to {{end}}.",
+      "open_until": "Open now until {{end}}.",
+      "start": "Window start",
+      "to": "to"
+    }
+  },
+  "overview": {
+    "activity": {
+      "aloud_one": "{{time}}: {{rates}}, {{count, number}} error",
+      "aloud_other": "{{time}}: {{rates}}, {{count, number}} errors",
+      "aloud_so_far_one": "{{time}} so far: {{rates}}, {{count, number}} error",
+      "aloud_so_far_other": "{{time}} so far: {{rates}}, {{count, number}} errors",
+      "chart_label": "Download speed over time. Arrow keys step through the buckets.",
+      "downloaded": "Downloaded",
+      "empty": "No data for this window",
+      "errors": "Errors",
+      "now": "now",
+      "peak": "peak {{rate}}",
+      "per_day": {
+        "all": "Average download speed per day, all time",
+        "day": "Average download speed per day, last 24 h",
+        "hour": "Average download speed per day, last hour",
+        "month": "Average download speed per day, last 30 days",
+        "week": "Average download speed per day, last 7 days"
+      },
+      "per_unit": {
+        "all": "Average download speed per {{unit}}, all time",
+        "day": "Average download speed per {{unit}}, last 24 h",
+        "hour": "Average download speed per {{unit}}, last hour",
+        "month": "Average download speed per {{unit}}, last 30 days",
+        "week": "Average download speed per {{unit}}, last 7 days"
+      },
+      "per_week": {
+        "all": "Average download speed per week, all time",
+        "day": "Average download speed per week, last 24 h",
+        "hour": "Average download speed per week, last hour",
+        "month": "Average download speed per week, last 30 days",
+        "week": "Average download speed per week, last 7 days"
+      },
+      "served": "Served",
+      "so_far": "so far",
+      "tip_downloaded": "{{size}} downloaded",
+      "tip_downloaded_peak": "{{size}} downloaded, peak {{rate}}",
+      "tip_errors_one": "{{count, number}} error",
+      "tip_errors_other": "{{count, number}} errors",
+      "tip_served": "{{size}} served",
+      "tip_served_peak": "{{size}} served, peak {{rate}}",
+      "title": "Activity"
+    },
+    "attention": {
+      "action_needed_one": "{{count, number}} file needs action",
+      "action_needed_other": "{{count, number}} files need action",
+      "arr_issues_one": "{{count, number}} download needs you in the Arr before it can import",
+      "arr_issues_other": "{{count, number}} downloads need you in the Arr before they can import",
+      "not_mounted": "Not mounted",
+      "not_mounted_reason": "Not mounted: <reason>{{reason}}</reason>",
+      "provider_paused": "{{name}} is paused for {{seconds}} s after errors",
+      "queue_maybe_too_long": "The {{name}} queue may be too long to read in full",
+      "queue_paused": "The queue is paused",
+      "queue_too_long": "The {{name}} queue is too long to read in full",
+      "title": "Needs attention"
+    },
+    "bucket": {
+      "week_of": "Week of {{date}}"
+    },
+    "first_byte": {
+      "about": "About stream first byte",
+      "label": "Stream first byte",
+      "tip": "The stream’s wait for the first bytes it returned. Not click-to-play time."
+    },
+    "history": {
+      "description": {
+        "all": "Activity, all time. Providers, workloads and rescues are in <stats>Stats</stats>.",
+        "day": "Activity, last 24 h. Providers, workloads and rescues are in <stats>Stats</stats>.",
+        "hour": "Activity, last hour. Providers, workloads and rescues are in <stats>Stats</stats>.",
+        "month": "Activity, last 30 days. Providers, workloads and rescues are in <stats>Stats</stats>.",
+        "week": "Activity, last 7 days. Providers, workloads and rescues are in <stats>Stats</stats>."
+      },
+      "title": "History"
+    },
+    "import_report": {
+      "copied": "Copied",
+      "copy": "Copy",
+      "description": "What the upgrade from C# carried over and what it left behind.",
+      "title": "Import report"
+    },
+    "now": {
+      "active_reads": "Active reads",
+      "article_cap": "of {{size}} cap",
+      "article_memory": "Article memory",
+      "connections_one": "{{count, number}} connection",
+      "connections_other": "{{count, number}} connections",
+      "empty": "Nothing is being read. Files opened through the mount or WebDAV show up here.",
+      "fetch_errors": "Fetch errors",
+      "fetch_errors_hint": "failed requests / min",
+      "opened": "opened {{ago}}",
+      "position": "Position",
+      "rate": "Rate",
+      "requests": "Requests / s",
+      "source_articles_one": "{{count, number}} article, {{size}}",
+      "source_articles_other": "{{count, number}} articles, {{size}}",
+      "throughput": "Read throughput",
+      "title": "Right now",
+      "unknown_provider": "Unknown provider",
+      "warm_one": "{{count, number}} warm",
+      "warm_other": "{{count, number}} warm",
+      "warm_about": "About warm connections",
+      "warm_tip": "Open connections waiting for work; a play reuses them without a new handshake."
+    },
+    "reads": {
+      "closed": "Closed",
+      "closed_at": "closed {{time}}",
+      "empty": "No finished reads yet",
+      "file": "File",
+      "median_one": "Median of {{count, number}} open; {{min}}–{{max}} ms",
+      "median_other": "Median of {{count, number}} opens; {{min}}–{{max}} ms",
+      "opened_at": "Opened {{time}}",
+      "opens_one": "{{count, number}} open",
+      "opens_other": "{{count, number}} opens",
+      "process_details": "Process details",
+      "read": "Read",
+      "seeks": "Seeks",
+      "show_fewer": "Show fewer",
+      "show_more": "Show more",
+      "shown": "{{shown, number}} of {{total, number}}",
+      "stall_count_one": "{{count, number}} stall",
+      "stall_count_other": "{{count, number}} stalls",
+      "stalls": "Stalls",
+      "stalls_about": "About stalls",
+      "stalls_tip": "A stall is a read that waited 1 s or more for data after the first byte arrived. The wait for the first byte after a seek is not a stall. Shown as the number of stalls and their total wait. 0 is ideal. Several stalls likely means the player paused to buffer. Reads from older versions may also count shorter waits and waits after a seek.",
+      "title": "Recent reads",
+      "to_the_end": "read to the end",
+      "unknown_client": "unknown client"
+    },
+    "series": {
+      "health": "Health checks",
+      "health_aloud": "Health checks {{rate}}",
+      "health_tip": "{{rate}} health checks",
+      "queue": "Imports",
+      "queue_aloud": "Imports {{rate}}",
+      "queue_tip": "{{rate}} imports",
+      "stream": "Playback",
+      "stream_aloud": "Playback {{rate}}",
+      "stream_tip": "{{rate}} playback"
+    },
+    "star": {
+      "action": "Star on GitHub",
+      "description": "GitHub stars help increase our CodeRabbit review rate limits and make the project easier to discover.",
+      "dismiss": "Dismiss GitHub star notice",
+      "title": "Enjoying infinidysk?"
+    },
+    "title": "Overview",
+    "totals": {
+      "cache": "Cache",
+      "cache_hint": "segments served from cache",
+      "checks": "Health checks",
+      "first_byte_avg": "stream first byte {{time}} avg",
+      "import_avg": "{{time}} avg",
+      "import_failed_one": "{{count, number}} failed",
+      "import_failed_other": "{{count, number}} failed",
+      "import_retried_one": "{{count, number}} retried",
+      "import_retried_other": "{{count, number}} retried",
+      "imported": "{{size}} imported",
+      "imports": "Imports",
+      "inconclusive_one": "{{count, number}} inconclusive",
+      "inconclusive_other": "{{count, number}} inconclusive",
+      "misses": "Provider misses",
+      "misses_about": "About provider misses",
+      "misses_hint_one": "{{missing, number}} of {{count, number}} playback request",
+      "misses_hint_other": "{{missing, number}} of {{count, number}} playback requests",
+      "misses_tip": "Playback requests a provider answered without the article. Another provider may still fetch it, so the viewer may not notice a miss.",
+      "none_finished": "none finished",
+      "none_run": "none run",
+      "reads": "Reads",
+      "repaired_one": "{{count, number}} repaired",
+      "repaired_other": "{{count, number}} repaired",
+      "seeks_one": "{{count, number}} seek",
+      "seeks_other": "{{count, number}} seeks",
+      "stall_time": "{{time}} · {{share}} of read time",
+      "unhealthy_one": "{{count, number}} unhealthy",
+      "unhealthy_other": "{{count, number}} unhealthy"
+    },
+    "upgrade": {
+      "dismiss": "Dismiss",
+      "done": "Done",
+      "imported_description": "Your files, history, queue and settings were carried over. The report lists what was left behind and where empty values came from.",
+      "imported_title": "Imported from your C# install",
+      "leftovers_description": "Once you have checked that 2.x plays your library, review it on System. System shows which paths you can delete and estimates their size.",
+      "leftovers_title": "Some 1.x data is still in your config folder",
+      "view_import_report": "View import report",
+      "view_on_system": "View on System",
+      "view_report": "View report"
+    },
+    "window": {
+      "all": "All",
+      "label": "Window"
+    },
+    "writer_error": "<error>{{error}}</error> Live numbers still work; history resumes once it can be saved."
+  },
+  "par2": {
+    "actions": {
+      "check": "Check availability",
+      "check_message": "Checks every article with small availability requests and a few body spot checks. It does not download the whole file or verify every byte.",
+      "check_title": "Check article availability?",
+      "label": "Article availability and PAR2 repair",
+      "needs_nzb": "Reconstruction needs the original NZB. Availability checks need no PAR2 proof.",
+      "repair": "Repair with PAR2",
+      "repair_message": "This can read a complete recovery set and saves verified replacement articles in your config folder. Existing library paths stay in place.",
+      "repair_title": "Repair original articles?"
+    },
+    "announce": {
+      "repair": {
+        "available": "PAR2 repair for {{file}}: available",
+        "cancelled": "PAR2 repair for {{file}}: cancelled",
+        "damaged": "PAR2 repair for {{file}}: damaged",
+        "deferred": "PAR2 repair for {{file}}: deferred",
+        "failed": "PAR2 repair for {{file}}: failed",
+        "queued": "PAR2 repair for {{file}}: queued",
+        "repaired": "PAR2 repair for {{file}}: repaired",
+        "running": "PAR2 repair for {{file}}: running",
+        "unavailable": "PAR2 repair for {{file}}: unavailable",
+        "verified": "PAR2 repair for {{file}}: verified"
+      },
+      "repair_unknown": "PAR2 repair for {{file}}: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability for {{file}}: available",
+        "cancelled": "Availability for {{file}}: cancelled",
+        "damaged": "Availability for {{file}}: damaged",
+        "deferred": "Availability for {{file}}: deferred",
+        "failed": "Availability for {{file}}: failed",
+        "queued": "Availability for {{file}}: queued",
+        "repaired": "Availability for {{file}}: repaired",
+        "running": "Availability for {{file}}: running",
+        "unavailable": "Availability for {{file}}: unavailable",
+        "verified": "Availability for {{file}}: verified"
+      },
+      "verify_unknown": "Availability for {{file}}: <state>{{state}}</state>"
+    },
+    "enable_hint": "Enable PAR2 repair in <link>Settings → Experiments</link> and restart first.",
+    "jobs": {
+      "cancel": "Cancel job",
+      "current": "Current job",
+      "description": "Arr replacement comes first. PAR2 repair is the fallback, and degraded files are checked before they fail. Start a check or repair for one file in the Explorer.",
+      "label": "Article checks and PAR2 repairs",
+      "list_label": "Pending work and recent results",
+      "list_title": "Pending work and latest 20 results",
+      "pending_no_storage_one": "{{count, number}} pending jobs · saved repair size unavailable",
+      "pending_no_storage_other": "{{count, number}} pending jobs · saved repair size unavailable",
+      "pending_storage_one": "{{count, number}} pending jobs · {{size}} of saved repairs",
+      "pending_storage_other": "{{count, number}} pending jobs · {{size}} of saved repairs",
+      "source_set": "Source set / import {{id}}",
+      "title": "Article checks and repairs"
+    },
+    "progress": {
+      "articles_checked_one": "{{checked, number}} of {{count, number}} articles checked",
+      "articles_checked_other": "{{checked, number}} of {{count, number}} articles checked",
+      "attempts": "Attempts used: {{attempts, number}}",
+      "from_providers": "{{size}} from providers",
+      "missing_one": "{{count, number}} missing",
+      "missing_other": "{{count, number}} missing",
+      "provider_reads_one": "{{count, number}} provider reads finished",
+      "provider_reads_other": "{{count, number}} provider reads finished",
+      "read_for_checks": "{{size}} read for checks",
+      "retry_after": "Retry after {{time}}",
+      "saved": "{{size}} saved",
+      "verified": "{{size}} verified"
+    },
+    "status": {
+      "repair": {
+        "available": "PAR2 repair: available",
+        "cancelled": "PAR2 repair: cancelled",
+        "damaged": "PAR2 repair: damaged",
+        "deferred": "PAR2 repair: deferred",
+        "failed": "PAR2 repair: failed",
+        "queued": "PAR2 repair: queued",
+        "repaired": "PAR2 repair: repaired",
+        "running": "PAR2 repair: running",
+        "unavailable": "PAR2 repair: unavailable",
+        "verified": "PAR2 repair: verified"
+      },
+      "repair_unknown": "PAR2 repair: <state>{{state}}</state>",
+      "verify": {
+        "available": "Availability: available",
+        "cancelled": "Availability: cancelled",
+        "damaged": "Availability: damaged",
+        "deferred": "Availability: deferred",
+        "failed": "Availability: failed",
+        "queued": "Availability: queued",
+        "repaired": "Availability: repaired",
+        "running": "Availability: running",
+        "unavailable": "Availability: unavailable",
+        "verified": "Availability: verified"
+      },
+      "verify_unknown": "Availability: <state>{{state}}</state>"
+    },
+    "toast": {
+      "cancel_requested": "Cancellation requested",
+      "check_queued": "Availability check queued",
+      "repair_queued": "PAR2 repair queued"
+    }
+  },
+  "performance": {
+    "advanced": {
+      "fuse_background": "Mount background requests",
+      "fuse_background_hint": "Kernel requests in flight on the mount. Takes effect after a restart.",
+      "fuse_readahead": "Mount read-ahead",
+      "fuse_readahead_hint": "How far the kernel reads ahead on the mount. Takes effect after a restart.",
+      "read_ahead_memory": "Read-ahead memory, all files",
+      "read_ahead_memory_hint": "Upper bound on data fetched ahead across every open file. Takes effect after a restart."
+    },
+    "cache": {
+      "title": "Read-ahead and cache"
+    },
+    "disk_cache": {
+      "age": "Keep for",
+      "age_hint_one": "{{days}} day since last read.",
+      "age_hint_other": "{{days}} days since last read.",
+      "age_unit": "hours",
+      "dir": "Directory",
+      "dir_free": "{{size}} free on this volume.",
+      "dir_hint": "An absolute path.",
+      "hint": "Keeps segments on disk across restarts. Use a fast local disk, not the mount.",
+      "label": "Disk cache",
+      "size": "Size limit",
+      "size_hint": "Shrinks to leave 1 GB free.",
+      "size_hint_in_use": "Shrinks to leave 1 GB free. {{used}} of {{capacity}} in use."
+    },
+    "download": {
+      "limit": "Limit download speed",
+      "limit_hint": "Caps the combined download speed from all your Usenet providers, so infinidysk leaves room on a shared connection. Playback and imports share the cap; serving files to players is not limited.",
+      "slider": "Download speed limit",
+      "speed": "Speed",
+      "speed_hint": "{{share}} of a gigabit connection. Protocol overhead adds a few percent on the wire.",
+      "title": "Download speed"
+    },
+    "memory_cache": {
+      "hint": "Keeps recent segments in memory, so rewinds and a second viewer of the same file need no download.",
+      "label": "Memory cache",
+      "size": "Memory cache size"
+    },
+    "preset": {
+      "balanced": "Balanced",
+      "custom": "Custom",
+      "label": "Preset",
+      "low_resources": "Low resources",
+      "max_playback": "Max playback",
+      "meta": "{{ahead}} ahead · {{cache}} cache"
+    },
+    "preset_blurb": {
+      "balanced": "Smooth 4K playback on most machines.",
+      "low_resources": "Less memory and shallower read-ahead for small machines.",
+      "max_playback": "Deeper read-ahead and cache for fast links and many viewers."
+    },
+    "read_ahead": {
+      "label": "Read-ahead per file",
+      "tip": "Higher keeps playback smooth through slow providers; lower makes seeking respond faster.",
+      "tip_label": "About read-ahead per file"
+    },
+    "reset_to": {
+      "balanced": "Reset to Balanced",
+      "low_resources": "Reset to Low resources",
+      "max_playback": "Reset to Max playback"
+    },
+    "since_start": {
+      "hits": "Since start: {{rate}} hit rate · {{served}} served without a download",
+      "label": "About cache results",
+      "no_reads": "Since start: no reads yet · {{served}} served without a download",
+      "tip_one": "{{memory, number}} memory hits, {{disk, number}} disk hits, {{joined, number}} shared fetches and {{missing, number}} known-missing skips out of {{count, number}} segment.",
+      "tip_other": "{{memory, number}} memory hits, {{disk, number}} disk hits, {{joined, number}} shared fetches and {{missing, number}} known-missing skips out of {{count, number}} segments."
+    },
+    "video_time": "About {{time}} of 4K video.",
+    "video_time_in_use": "About {{time}} of 4K video. {{used}} of {{capacity}} in use."
+  },
+  "player": {
+    "copy_failed": "Could not copy the link",
+    "copy_link": "Copy link",
+    "copy_session": "Copy player session id",
+    "decode_stopped": "The browser stopped decoding this file ({{message}}).",
+    "diagnostics": "Diagnostics",
+    "download": "Download",
+    "download_failed": "Could not start the download",
+    "events": "Events",
+    "export": "Export bundle",
+    "export_hint": "File and provider names redacted",
+    "fallback": "Download it, or copy the stream link into a player such as mpv or VLC.",
+    "gave_up_one": "Playback failed: {{reason}}. Gave up after {{count, number}} attempt.",
+    "gave_up_other": "Playback failed: {{reason}}. Gave up after {{count, number}} attempts.",
+    "last_seek": "last {{time}}",
+    "link_copied": "Stream link copied; it works for 6 hours",
+    "media_error": "media error {{code}}",
+    "network_state": {
+      "empty": "empty",
+      "idle": "idle",
+      "loading": "loading",
+      "no_source": "no source"
+    },
+    "no": "no",
+    "no_video": "The browser found no video track it can decode; audio may still play.",
+    "none_open": "none open",
+    "open_direct": "Open direct",
+    "read_closed": "#{{id}} (closed)",
+    "ready_state": {
+      "current_data": "current data",
+      "enough_data": "enough data",
+      "future_data": "future data",
+      "metadata": "metadata",
+      "nothing": "nothing"
+    },
+    "reload": "Reload",
+    "reload_hint": "Reload and resume where it left off",
+    "row": {
+      "buffer_ahead": "Buffer ahead",
+      "buffered": "Buffered",
+      "dropped_frames": "Dropped frames",
+      "error": "Error",
+      "first_byte": "Stream first byte",
+      "last_progress": "Last progress",
+      "network_state": "Network state",
+      "offset": "Offset",
+      "online_visible": "Online · visible",
+      "playback_rate": "Playback rate",
+      "position": "Position",
+      "rate": "Rate",
+      "read": "Read",
+      "reads_opened": "Reads opened",
+      "ready_state": "Ready state",
+      "recoveries": "Recoveries",
+      "resolution": "Resolution",
+      "seeks": "Seeks",
+      "served": "Served",
+      "stalls": "Stalls",
+      "startup": "Startup",
+      "status": "Status",
+      "traced": "Traced"
+    },
+    "seconds_ago": "{{seconds}} s ago",
+    "section": {
+      "player": "Player",
+      "server": "Server read"
+    },
+    "session_copied": "Session id copied",
+    "silent": "The audio is {{codec}}, which this browser cannot decode; the video plays without sound.",
+    "status": {
+      "paused": "Paused",
+      "playing": "Playing",
+      "seeking": "Seeking",
+      "waiting": "Waiting"
+    },
+    "stuck": "no data for {{seconds}} s",
+    "trace": "Trace this playback",
+    "trace_again": "Trace again",
+    "trace_hint": "Turns on read tracing for 15 minutes and reloads, so this playback is traced",
+    "unsupported_format": "The browser cannot play this format ({{message}}).",
+    "yes": "yes"
+  },
+  "providers": {
+    "add": "Add provider",
+    "auto_tune": "Auto-tune pipeline",
+    "backbones": {
+      "label": "About backbones",
+      "tip": "Providers on the same backbone store the same articles, so a miss on one counts for all."
+    },
+    "connection": {
+      "connected": "Connected",
+      "failing": "Can’t connect",
+      "login_rejected": "Login rejected",
+      "paused": "Paused",
+      "waiting": "Not connected yet"
+    },
+    "connection_hint": {
+      "connected": "Logged in; the last connection opened fine.",
+      "failing": "No connection could be opened; the reason is below.",
+      "login_rejected": "The provider refused the username, password or account. New connections wait, then one tries again.",
+      "paused": "Requests failed, so this provider rests before the next try.",
+      "waiting": "Nothing has needed this provider since it was saved."
+    },
+    "connections_depth_one": "{{count, number}} connection · depth {{depth, number}}",
+    "connections_depth_other": "{{count, number}} connections · depth {{depth, number}}",
+    "empty": {
+      "description": "Add a Usenet provider to start importing and streaming.",
+      "title": "No providers yet"
+    },
+    "intro": "Providers on one level share the load; the next level only fetches articles the levels above it miss.",
+    "level": {
+      "drop_new": "Drop here to make a new fallback level",
+      "fallback": "Fallback {{level, number}}",
+      "primary": "Primary",
+      "still_missing": "Articles still missing"
+    },
+    "locked": "Providers are set by environment variables and cannot be changed here.",
+    "proxy": {
+      "clear_password": "Clear saved password",
+      "conflict_changed": "The provider proxy was changed elsewhere since you opened this dialog. Cancel to see the saved proxy, then edit it again.",
+      "conflict_settings": "Settings changed elsewhere since you opened this dialog. Save again to apply this proxy on top of them.",
+      "description": "Every Usenet provider connection goes through this SOCKS5 proxy, at every priority level, and the proxy looks up provider names. If it fails, providers wait for it; nothing connects directly. Arr and webhook traffic do not use it.",
+      "edit": "Edit proxy",
+      "enabled": "Use the proxy",
+      "enabled_hint": "Off keeps the settings below for later.",
+      "host": "Host",
+      "moved": "The address changed: enter its password, or clear it.",
+      "moved_save": "Enter the password for the new address, or clear it, to save.",
+      "name": "SOCKS5 proxy",
+      "panel": "Provider proxy",
+      "password": "Password (optional)",
+      "plain_one": "{{count, number}} provider has TLS off, so the proxy can read their login and articles.",
+      "plain_other": "{{count, number}} providers have TLS off, so the proxy can read their login and articles.",
+      "plain_named": "{{name}} has TLS off, so the proxy can read their login and articles.",
+      "port": "Port",
+      "reached": "Reached {{name}}",
+      "reached_any": "Reached the provider",
+      "save": "Save proxy",
+      "summary_off": "Off. Providers are reached directly.",
+      "summary_on": "Every provider connection goes through <code>{{address}}</code>",
+      "test": "Test proxy",
+      "test_add_first": "Add a provider first: the test opens a tunnel to one.",
+      "test_enable_first": "Enable a provider first: the test opens a tunnel to one.",
+      "test_hint": "Opens a tunnel to {{name}} and reads its greeting, without saving. Your provider login is not sent.",
+      "title": "Edit provider proxy",
+      "unencrypted": "SOCKS5 sends the proxy username and password unencrypted.",
+      "username": "Username (optional)"
+    },
+    "remove": {
+      "description": "Imports and playback stop using this provider right away.",
+      "title": "Remove {{name}}?"
+    },
+    "reset": {
+      "action": "Reset usage",
+      "description": "Usage starts over from now. A provider that hit its quota is used again right away.",
+      "title": "Reset usage of {{name}}",
+      "today": "Make today the monthly reset day",
+      "used": "Already used (GB)",
+      "used_hint": "Data used elsewhere this period, if any."
+    },
+    "retry_login": {
+      "action": "Retry login",
+      "pending": "Retrying…"
+    },
+    "row": {
+      "drag": "Drag to another level",
+      "edit": "Edit {{name}}",
+      "move": "Move {{name}}",
+      "no_tls": "no TLS",
+      "speed": "<rate>{{rate}}</rate> {{when}}",
+      "speed_direct": "<rate>{{rate}}</rate> direct {{when}}",
+      "speed_socks5": "<rate>{{rate}}</rate> via SOCKS5 {{when}}",
+      "speed_test": "Speed test {{name}}",
+      "speed_title": "Last speed test {{when}}",
+      "twin": "Same backbone as {{name}}: covers its outages, not its missing articles"
+    },
+    "sheet": {
+      "add_anyway": "Add anyway",
+      "backbone": "Backbone",
+      "backbone_hint": "Providers on the same backbone share articles, so a miss on one is not retried on the other.",
+      "backbone_none": "Unknown (its own group)",
+      "connections": "Connections",
+      "connections_hint": "Your plan’s connection limit.",
+      "custom": "Custom server",
+      "description_add": "Pick your provider, or enter a custom server.",
+      "description_edit": "Changes apply to new connections right away.",
+      "group": {
+        "account": "Account",
+        "connections": "Connections",
+        "quota": "Quota",
+        "server": "Server"
+      },
+      "hostname": "Hostname",
+      "logged_in": "Logged in",
+      "login_failed": "Could not log in with these settings. <server>{{error}}</server>",
+      "name": "Display name",
+      "password": "Password",
+      "period_block": "Never (block)",
+      "period_monthly": "Monthly",
+      "pipeline": "Pipeline depth",
+      "pipeline_hint": "Requests per connection; Auto-tune sets it.",
+      "port": "Port",
+      "profile": "Provider",
+      "profile_placeholder": "Pick your provider",
+      "quota": "Download quota",
+      "quota_gb": "Quota (GB)",
+      "quota_hint_block": "Usage only resets when you reset it. At the cap, other providers take over.",
+      "quota_hint_monthly": "Usage resets at 00:00 UTC on the reset day; short months reset on their last day. At the cap, other providers take over.",
+      "quota_hint_off": "For plans with a data cap. Usage is tracked either way.",
+      "quota_period": "Resets",
+      "reset_day": "Reset day",
+      "save_anyway": "Save anyway",
+      "server": "Server",
+      "submit_add": "Add provider",
+      "superseded": "Settings changed elsewhere while the login was checked, so nothing was saved. Save again to check it with the current settings.",
+      "test_proxied": "The test goes through the saved SOCKS5 proxy.",
+      "title_add": "Add provider",
+      "title_edit": "Edit {{name}}",
+      "tls": "Use TLS",
+      "use_custom": "Use a custom server",
+      "username": "Username"
+    },
+    "test": {
+      "already_fastest": "Depth {{depth, number}} is already the fastest.",
+      "connections_testing_one": "{{count, number}} connection while testing",
+      "connections_testing_other": "{{count, number}} connections while testing",
+      "depth": "Depth {{depth, number}}",
+      "description_speed": "Downloads test articles at the provider’s saved settings: 5 seconds to warm up, then 20 measured. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
+      "description_tune": "Measures pipeline depths 1, 4, 8 and 16 on 4 connections per enabled provider for 13 seconds each and saves the fastest. Stops if playback starts. The data counts against a provider’s quota; a fast line can use several GB.",
+      "direct": "Direct",
+      "downloaded": "{{size}} in {{time}}",
+      "failed_one": "{{count, number}} failed",
+      "failed_other": "{{count, number}} failed",
+      "left": "{{time}} left",
+      "not_saved": "Best depth {{depth, number}}; not saved.",
+      "proxied": "This test uses your SOCKS5 proxy. The proxy may affect the measured throughput.",
+      "saved": "Saved depth {{depth, number}} (was {{was, number}}).",
+      "start_speed": "Start speed test",
+      "start_tune": "Start auto-tune",
+      "starting": "Starting…",
+      "state": {
+        "cancelled": "Stopped",
+        "done": "Done",
+        "failed": "Failed",
+        "pending": "Waiting",
+        "running": "Running"
+      },
+      "stop": "Stop",
+      "title_speed": "Speed test",
+      "title_speed_named": "Speed test {{name}}",
+      "title_tune": "Auto-tune pipeline",
+      "via_socks5": "Via SOCKS5",
+      "warming": "warming up"
+    },
+    "test_running": "Test running",
+    "usage": {
+      "exhausted": "Quota used up",
+      "of_cap": "{{used}} of {{cap}}",
+      "resets": "resets {{date}}",
+      "since": "{{used}} since {{date}}"
+    }
+  },
+  "queue": {
+    "action": {
+      "download_nzb": "Download NZB",
+      "pause": "Pause",
+      "remove": "Remove",
+      "remove_history_message": "The imported files stay in place; only the history entry goes.",
+      "remove_history_title": "Remove from history?",
+      "remove_queue_title": "Remove from queue?",
+      "resume": "Resume"
+    },
+    "add": {
+      "button": "Add NZBs",
+      "category": "Category",
+      "category_label": "Category for new NZBs",
+      "category_value": "<muted>Category </muted>{{category}}",
+      "queued_one": "Queued {{count, number}} NZB in {{category}}",
+      "queued_other": "Queued {{count, number}} NZBs in {{category}}"
+    },
+    "added_at": "Added {{time}}",
+    "column": {
+      "category": "Category",
+      "name": "Name",
+      "size": "Size",
+      "status": "Status",
+      "time": "Time",
+      "took": "Took",
+      "took_about": "About Took",
+      "took_hint": "How long the download took. A dash means under a second, or not recorded."
+    },
+    "description": "NZBs importing now, then finished imports, newest first. Failures older than a day show under the Failed filter.",
+    "empty": {
+      "description": "NZBs sent by Sonarr, Radarr and the other Arrs show up here while they import. Use Add NZBs to queue one yourself.",
+      "title": "No imports yet"
+    },
+    "error": {
+      "attempts_one": "{{count, number}} attempt",
+      "attempts_other": "{{count, number}} attempts",
+      "import_failed": "Import failed",
+      "last_attempt": "Last import attempt failed",
+      "next_try": "next try {{time}}",
+      "show": "Show error",
+      "stalled_one": "stalled {{count, number}} times",
+      "stalled_other": "stalled {{count, number}} times",
+      "stalled_once": "stalled once"
+    },
+    "filter": {
+      "any": "Any status",
+      "label": "Status"
+    },
+    "finished_at": "Finished {{time}}",
+    "importing": {
+      "estimating": "<step>{{step}}</step>. Estimating time left",
+      "progress": "Import progress",
+      "time_left": "{{time}} left"
+    },
+    "issues": {
+      "downloads": "Downloads",
+      "in_arr_one": "{{count, number}} in {{arr}}",
+      "in_arr_other": "{{count, number}} in {{arr}}",
+      "title_one": "{{count, number}} download needs you in the Arr before it can import",
+      "title_other": "{{count, number}} downloads need you in the Arr before they can import"
+    },
+    "jobs_size_one": "{{count, number}} job · {{size}}",
+    "jobs_size_other": "{{count, number}} jobs · {{size}}",
+    "no_results": {
+      "search": "No imports match “{{term}}” with this status.",
+      "status": "No imports have this status."
+    },
+    "partial": {
+      "note": "Stuck downloads past them wait until the queue is shorter, as does a download split across the end, if there is one.",
+      "read_more_one": "{{arr}}: reads the first {{count, number}} entries, and there may be more",
+      "read_more_other": "{{arr}}: reads the first {{count, number}} entries, and there may be more",
+      "read_of_total_one": "{{arr}}: reads the first {{read, number}} of {{count, number}} entries",
+      "read_of_total_other": "{{arr}}: reads the first {{read, number}} of {{count, number}} entries",
+      "title_several": "Some Arr queues are too long to read in full",
+      "title_several_maybe": "Some Arr queues may be too long to read in full",
+      "title_single": "The {{arr}} queue is too long to read in full",
+      "title_single_maybe": "The {{arr}} queue may be too long to read in full"
+    },
+    "pause_queue": "Pause queue",
+    "paused": {
+      "description": "No new import starts until you resume it; running imports finish.",
+      "title": "The queue is paused"
+    },
+    "quiet": {
+      "description": "Failed imports older than a day are hidden here.",
+      "show_failed": "Show failed imports",
+      "title": "Nothing in the last day"
+    },
+    "resume_queue": "Resume queue",
+    "retry": "Retry",
+    "search": "Search names",
+    "status": {
+      "completed": "Completed",
+      "failed": "Failed",
+      "importing": "Importing",
+      "paused": "Paused",
+      "queued": "Queued",
+      "retrying": "Retrying {{time}}",
+      "waiting": "Waiting"
+    },
+    "title": "Queue",
+    "toast": {
+      "queued_again": "Queued again"
+    }
+  },
+  "settings": {
+    "access": {
+      "api": {
+        "browser": "Open the API browser",
+        "docs": "Read the API docs",
+        "hint": "Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in.",
+        "hint_no_browser": "Scripts send the key above in an <code>X-Api-Key</code> header. The spec needs no sign-in. Start infinidysk with <code>INFINIDYSK_API_DOCS=true</code> to try calls in the API browser.",
+        "key": "API key",
+        "key_copy": "Copy API key",
+        "key_hint": "For scripts and scrapers calling the admin API.",
+        "key_reveal": "Reveal API key",
+        "label": "API reference",
+        "panel": "Admin API",
+        "spec": "Open the OpenAPI spec"
+      },
+      "local_login": {
+        "label": "Password sign-in",
+        "off": "Off: only SSO signs in. If your identity provider is down, set INFINIDYSK__AUTH__LOCAL_LOGIN=true and restart.",
+        "refused_edited": "Save the SSO changes and sign in with SSO again before turning password sign-in off.",
+        "refused_unproven": "Sign in with SSO using the saved settings before turning password sign-in off.",
+        "sso_off": "Always on while SSO is off.",
+        "unproven": "To turn this off, first sign in with SSO using the saved settings."
+      },
+      "mode": {
+        "disabled": "Never",
+        "disabled_description": "Anyone who can reach infinidysk can change settings and reveal keys.",
+        "disabled_warning": "Only use this behind your own authentication.",
+        "label": "Require sign-in",
+        "local": "Except on the local network",
+        "local_description": "Anyone on your local network can change settings and reveal keys. A reverse proxy must set X-Forwarded-For, or every visitor counts as local.",
+        "required": "Always",
+        "required_description": "Everyone signs in, wherever they connect from."
+      },
+      "password": {
+        "change": "Change password",
+        "changed": "Password changed",
+        "current": "Current password",
+        "dialog_description": "Every other session is signed out.",
+        "hint": "Changing it signs out every other password session.",
+        "label": "Password",
+        "new": "New password",
+        "new_hint": "At least 8 characters.",
+        "no_account": "No admin account exists yet. When sign-in is required, the next visit asks you to create one.",
+        "no_account_sso": "No admin account; sign-in uses SSO. If your identity provider is down, set INFINIDYSK__AUTH__MODE=local and restart, then open infinidysk from your local network."
+      },
+      "prometheus": "Prometheus metrics",
+      "prometheus_hint": "Serves <code>/metrics</code>. Scrapers send <code>Authorization: Bearer</code> with the admin API key; scripts can also use an <code>X-Api-Key</code> header.",
+      "sign_in": "Sign-in",
+      "sso": {
+        "client_id": "Client ID",
+        "client_secret": "Client secret",
+        "client_secret_copy": "Copy client secret",
+        "display_name": "Display name",
+        "display_name_hint": "Shown on the sign-in page as Sign in with this name.",
+        "issuer": "Issuer URL",
+        "issuer_about": "About issuer URL",
+        "issuer_hint": "Such as https://auth.example.com/application/o/infinidysk/ or https://keycloak.example.com/realms/media.",
+        "issuer_tip": "Your identity provider’s issuer, exactly as it publishes it. Leave empty to turn SSO off.",
+        "panel": "Single sign-on",
+        "redirect_uri": "Redirect URI",
+        "redirect_uri_hint": "Register exactly this address at your identity provider. Empty uses <code>{{callback}}</code> when the server sees the same address; behind a TLS proxy, set the public URL or list the proxy under trusted proxies.",
+        "scopes": "Scopes",
+        "username_claim": "Username claim",
+        "username_claim_hint": "Falls back to preferred_username, email, then sub."
+      }
+    },
+    "address": {
+      "browser": "As this browser reaches infinidysk.",
+      "public_url": "From the Public URL."
+    },
+    "category": {
+      "access": {
+        "description": "Who must sign in to this web UI and the admin API, and the key scripts use. WebDAV and the download client keep their own credentials",
+        "discard": "Your unsaved changes to Access will be lost.",
+        "title": "Access"
+      },
+      "arr": {
+        "description": "Used to repair: when a file loses articles, the Arr that imported it is asked for a replacement",
+        "discard": "Your unsaved changes to Arr instances will be lost.",
+        "title": "Arr instances"
+      },
+      "backups": {
+        "description": "Copies of the library database you can download, upload and restore",
+        "discard": "Your unsaved changes to Backups will be lost.",
+        "title": "Backups"
+      },
+      "database": {
+        "description": "Where infinidysk keeps its library, queue and history, and moving it to PostgreSQL",
+        "discard": "Your unsaved changes to Database will be lost.",
+        "title": "Database"
+      },
+      "download_client": {
+        "description": "Add infinidysk to Sonarr, Radarr and the other Arrs as a SABnzbd client with these details",
+        "discard": "Your unsaved changes to Download client will be lost.",
+        "title": "Download client"
+      },
+      "experiments": {
+        "description": "Unfinished streaming changes you can switch on while they are measured",
+        "discard": "Your unsaved changes to Experiments will be lost.",
+        "title": "Experiments"
+      },
+      "health": {
+        "description": "Checks that imported files are still complete at your providers, and what happens when they are not",
+        "discard": "Your unsaved changes to Health monitoring will be lost.",
+        "title": "Health monitoring"
+      },
+      "imports": {
+        "description": "How queued NZBs are checked and handed to your Arrs",
+        "discard": "Your unsaved changes to Imports will be lost.",
+        "title": "Imports"
+      },
+      "library": {
+        "description": "How imported files reach your media server, and the library folders they land in",
+        "discard": "Your unsaved changes to Library will be lost.",
+        "title": "Library"
+      },
+      "maintenance": {
+        "description": "Housekeeping jobs you can run now, try as a dry run, or schedule for a daily window",
+        "discard": "Your unsaved changes to Maintenance will be lost.",
+        "title": "Maintenance"
+      },
+      "mount": {
+        "description": "Where the library appears on this machine, as the Arrs see it",
+        "discard": "Your unsaved changes to Mount will be lost.",
+        "title": "Mount"
+      },
+      "network": {
+        "description": "How Arrs and browsers reach infinidysk, how it identifies clients behind a reverse proxy, and whether it looks for new versions",
+        "discard": "Your unsaved changes to Network will be lost.",
+        "title": "Network"
+      },
+      "performance": {
+        "description": "Read-ahead, caching and download speed",
+        "discard": "Your unsaved changes to Performance will be lost.",
+        "title": "Performance"
+      },
+      "providers": {
+        "description": "Usenet servers used for imports, health checks and playback",
+        "discard": "Your unsaved changes to Providers will be lost.",
+        "title": "Providers"
+      },
+      "webdav": {
+        "description": "Credentials for media servers and other WebDAV clients",
+        "discard": "Your unsaved changes to WebDAV will be lost.",
+        "title": "WebDAV"
+      }
+    },
+    "conflict": {
+      "reload_failed": "Settings changed elsewhere since this page loaded, and reloading them failed. Reload the page, then make the change again.",
+      "reloaded": "Settings changed elsewhere since this page loaded. They are reloaded now; make the change again."
+    },
+    "copy": {
+      "blocked": "Automatic copying was blocked by the browser",
+      "prompt": "Copy text"
+    },
+    "description": "Saved changes apply right away unless noted",
+    "every_segment": "Every segment",
+    "experiments": {
+      "warning": "An experiment can make playback slower as well as faster. Each applies after a restart; turn it off again if anything gets worse."
+    },
+    "group": {
+      "automation": "Automation",
+      "platform": "Platform",
+      "system": "System"
+    },
+    "health": {
+      "auto_repair": "Replace broken files automatically",
+      "auto_repair_hint": "Asks the Arr that imported a broken file to find another release. When off, broken files wait in Needs action.",
+      "checks": "Checks",
+      "media": "Analyze media automatically",
+      "media_about": "About analyze media automatically",
+      "media_hint": "Lists codecs, resolution and audio tracks once a file passes its first check.",
+      "media_tip": "ffprobe reads each container once, only while nothing is streaming or importing. The Docker image includes ffprobe.",
+      "repair": "Repair",
+      "routine": "Routine checks",
+      "routine_hint": "Checks every file on a schedule that slows as it ages. Re-checks you start and problems found during playback are handled either way.",
+      "sample": "Health sample size",
+      "sample_hint": "Used for scheduled checks, re-checks and playback reports. At 100%, every article is checked for availability; the whole file is not downloaded.",
+      "tolerance": "Keep files with small gaps",
+      "tolerance_hint": "A video missing a few small pieces keeps playing, with a brief glitch, instead of being replaced.",
+      "unowned": "Broken files not imported by an Arr",
+      "unowned_delete": "Delete them",
+      "unowned_hint": "Files added by hand or by an Arr that is no longer configured cannot be replaced.",
+      "unowned_keep": "Keep them in Needs action"
+    },
+    "imports": {
+      "arr_queue": "Arr queue",
+      "blocklist": "Blocked files",
+      "blocklist_add": "Add pattern",
+      "blocklist_empty": "None. Only the built-in list applies.",
+      "blocklist_hint": "Filename patterns left out of every import, on top of the built-in list of executables and junk. <code>*</code> matches any run of characters and <code>?</code> one; case is ignored.",
+      "blocklist_item": "Blocked pattern {{index, number}}",
+      "blocklist_remove": "Remove blocked pattern {{index, number}}",
+      "clear_stuck": "Clear stuck imports",
+      "clear_stuck_about": "About clear stuck imports",
+      "clear_stuck_hint": "Removes finished downloads the Arr will not import for a known reason.",
+      "clear_stuck_tip": "Such as samples or files the Arr already has. Bad releases are blocklisted so the Arr searches again; anything else stays for you to settle.",
+      "concurrency": "Imports at once",
+      "concurrency_about": "About imports at once",
+      "concurrency_hint": "More clear a long queue sooner but share your provider connections.",
+      "concurrency_tip": "Playback always goes first. Lowering it lets running imports finish.",
+      "panel": "Imports",
+      "retention": "Keep unused NZBs (days)",
+      "retention_about": "About keep unused NZBs (days)",
+      "retention_hint": "How long an NZB stays stored after its job and files are gone. 0 deletes it at once.",
+      "retention_tip": "So the same NZB sent again reuses it. History itself is forgotten after 30 days; downloads stay.",
+      "sample": "Import sample size",
+      "sample_hint": "Checked before an import completes. At 100%, a passed import counts as its first health check; the whole file is not downloaded."
+    },
+    "library": {
+      "dirs": {
+        "about": "About library folders",
+        "add": "Add folder",
+        "arr": "As the Arrs see it",
+        "arr_label": "Folder as the Arrs see it",
+        "empty": "None. Switching changes only new downloads.",
+        "here": "Folder here",
+        "hint": "Your Arrs' library folders. Leave “As the Arrs see it” empty when the path is the same.",
+        "label": "Library folders",
+        "panel": "Folders",
+        "remove": "Remove folder {{index, number}}",
+        "tip": "Switching converts the symlinks and STRM files in them; nothing outside these folders is touched."
+      },
+      "no_strm_arrs": "Lidarr and Chaptarr cannot import STRM files, so their downloads still arrive as symlinks, which need the mount.",
+      "strategy": {
+        "current": "Current",
+        "label": "Import strategy",
+        "note_strm": "Each video becomes a small file holding a playback link to infinidysk, so media servers need no mount. Release subtitles are copied beside it. Switching shows a preview, then converts the files in your library folders.",
+        "note_symlinks": "Symlinks point into the mount, so it must be up here and on the media server’s host (<settings_link>Settings → Mount</settings_link>). Switching shows a preview, then converts the files in your library folders.",
+        "strm": {
+          "blurb": "Emby, Jellyfin or Kodi without the mount",
+          "switch": "Switch to STRM files",
+          "title": "STRM files"
+        },
+        "symlinks": {
+          "blurb": "Plex, or any media server that sees the mount",
+          "switch": "Switch to Symlinks",
+          "title": "Symlinks"
+        }
+      },
+      "strm": {
+        "address": "Playback address",
+        "address_hint": "The Public URL from <settings_link>Settings → Network</settings_link>. Media servers, and players that open the link directly, must reach it.",
+        "dir": "Completed STRM directory",
+        "dir_hint": "An absolute path, shared with your Arrs: each download’s STRM files are written here for them to import. Created if missing.",
+        "key": "STRM key",
+        "key_about": "About STRM key",
+        "key_copy": "Copy STRM key",
+        "key_hint": "Signs the playback link in each STRM file.",
+        "key_reveal": "Reveal STRM key",
+        "key_tip": "A new key rewrites every STRM file; the previous key keeps playing until nothing used it for 7 days.",
+        "new_key": "New key",
+        "no_address": "Set a Public URL first; STRM files cannot be written without it.",
+        "panel": "STRM"
+      }
+    },
+    "mount": {
+      "dir": "Directory",
+      "dir_hint": "An absolute path. Takes effect after a restart; symlinks in your library folders are rewritten then.",
+      "epoch": "Disable file timestamps",
+      "epoch_hint": "Every file shows a 1970 date. Turn on if your old rclone mount used <code>--no-modtime</code>, before your media server scans, so it does not re-read every file. Takes effect after a restart.",
+      "fuse": "Built-in FUSE mount",
+      "fuse_hint": "Turn off if you do not use the built-in FUSE mount. Takes effect after a restart.",
+      "status_mounted": "Mounted",
+      "status_off": "Built-in FUSE mount off",
+      "status_unmounted": "Not mounted"
+    },
+    "nav": {
+      "category": "Settings category"
+    },
+    "network": {
+      "proxies": "Trusted proxies",
+      "proxies_about": "About trusted proxies",
+      "proxies_add": "Add proxy",
+      "proxies_empty": "None. Clients are shown by the address that connected.",
+      "proxies_hint": "Proxies whose <code>X-Forwarded-For</code> header is believed. Addresses or CIDR ranges, such as <code>172.18.0.0/16</code>.",
+      "proxies_item": "Trusted proxy {{index, number}}",
+      "proxies_remove": "Remove trusted proxy {{index, number}}",
+      "proxies_tip": "The client it names is used for read history and local-network sign-in. Every local range is trusted by default; make sure your reverse proxy sets X-Forwarded-For.",
+      "public_url": "Public URL",
+      "public_url_about": "About public URL",
+      "public_url_hint": "The address Arrs and browsers use to reach infinidysk, such as your HTTPS reverse-proxy address. STRM files need it set.",
+      "public_url_tip": "Used for Arr webhooks and in STRM playback links. When empty, webhooks use the address each Arr already uses for its SABnzbd client.",
+      "update_check": "Check for new versions",
+      "update_check_hint": "Asks the image registry (<code>ghcr.io</code>) once an hour whether a newer release is out. When off, no request is made and System offers no update.",
+      "updates": "Updates"
+    },
+    "preview_change": "Preview change",
+    "restart": {
+      "banner": "Some changes take effect after a restart.",
+      "confirm": "Restart now",
+      "description": "The mount directory, mount file dates, read-ahead memory, FUSE tuning and experiments apply after a restart, which takes a few seconds.",
+      "done": "Restarted",
+      "idle": "Nothing is streaming or importing right now.",
+      "imports_one": "{{count, number}} import will continue after the restart.",
+      "imports_other": "{{count, number}} imports will continue after the restart.",
+      "open": "Restart",
+      "restarting": "Restarting…",
+      "streams_one": "{{count, number}} open stream will stop; press play again afterwards.",
+      "streams_other": "{{count, number}} open streams will stop; press play again afterwards.",
+      "timeout": "infinidysk has not come back after 5 minutes; check its logs",
+      "title": "Restart infinidysk now?"
+    },
+    "restore_failed": "The restore failed.",
+    "sab": {
+      "api_key": "API key",
+      "api_key_copy": "Copy API key",
+      "api_key_reveal": "Reveal API key",
+      "categories": "Categories",
+      "categories_hint": "Categories available to SAB clients for organizing imported NZBs. Only letters, numbers, and dashes are allowed.",
+      "clear_key": "Clear saved key",
+      "connection": "Connection",
+      "copy_host": "Copy host",
+      "copy_port": "Copy port",
+      "copy_url_base": "Copy URL base",
+      "default_category": "Default category",
+      "default_category_hint": "For NZBs sent without a category.",
+      "host": "Host",
+      "port": "Port",
+      "ssl": "Use SSL",
+      "ssl_no": "No",
+      "ssl_yes": "Yes",
+      "unread_key": "Unread cleanup key",
+      "unread_key_about": "About unread cleanup key",
+      "unread_key_copy": "Copy unread cleanup key",
+      "unread_key_hint": "Optional. Use it in streaming clients only; Arrs keep the API key.",
+      "unread_key_reveal": "Reveal unread cleanup key",
+      "unread_key_tip": "URLs a client adds with this key may be removed by Remove unread downloads, even in category folders an Arr uses. The key can add URLs and read the queue and history, nothing else.",
+      "url_base": "URL base",
+      "url_base_empty": "None. Leave URL base empty in the Arr."
+    },
+    "save": {
+      "discard": "Discard",
+      "done": "Settings saved",
+      "refused": {
+        "mount_dir": "Save or discard your changes first, then move the mount.",
+        "new_key": "Save or discard your changes first, then generate a new STRM key.",
+        "public_url": "Save or discard your changes first, then change the playback address.",
+        "saved": "Save or discard your changes first, then convert the library to the saved settings.",
+        "strm": "Save or discard your changes first, then convert the library to STRM files.",
+        "symlinks": "Save or discard your changes first, then convert the library to symlinks."
+      },
+      "save": "Save changes",
+      "saving": "Saving changes…",
+      "unsaved": "You have unsaved changes."
+    },
+    "secret": {
+      "cannot_reveal": "This key cannot be revealed",
+      "copy_now": "Copy it now; it is hidden once saved.",
+      "generate": "Generate",
+      "not_set": "Not set",
+      "reveal_failed": "Could not reveal the key"
+    },
+    "title": "Settings",
+    "webdav": {
+      "address": "Address",
+      "address_copy": "Copy address",
+      "clear_password": "Clear saved password",
+      "connection": "Connection",
+      "download_key": "Download key",
+      "download_key_copy": "Copy download key",
+      "download_key_hint": "Lets /view links play without a login.",
+      "download_key_reveal": "Reveal download key",
+      "links": "Download links",
+      "password": "Password",
+      "password_copy": "Copy password",
+      "rc_fs": "VFS name (optional)",
+      "rc_password": "RC password",
+      "rc_password_copy": "Copy RC password",
+      "rc_url": "RC URL",
+      "rc_user": "RC username",
+      "rclone": "Remote rclone mount",
+      "rclone_notify": "Notify rclone of directory changes",
+      "rclone_notify_hint": "For an external WebDAV mount when the built-in FUSE mount is not available. Takes effect after a restart.",
+      "user": "Username"
+    }
+  },
+  "stats": {
+    "apps": {
+      "app": "App",
+      "description": {
+        "all": "Who read files, by bytes read, last 90 days",
+        "day": "Who read files, by bytes read, last 24 h",
+        "hour": "Who read files, by bytes read, last hour",
+        "month": "Who read files, by bytes read, last 30 days",
+        "week": "Who read files, by bytes read, last 7 days"
+      },
+      "time_open": "Time open",
+      "title": "By app",
+      "unknown": "Unknown"
+    },
+    "description": {
+      "all": "Providers, workloads, rescues and reads, all time",
+      "day": "Providers, workloads, rescues and reads, last 24 h",
+      "hour": "Providers, workloads, rescues and reads, last hour",
+      "month": "Providers, workloads, rescues and reads, last 30 days",
+      "week": "Providers, workloads, rescues and reads, last 7 days"
+    },
+    "errors": "Errors",
+    "latency": {
+      "about": "About latency",
+      "label": "Latency",
+      "p95": "p95 {{time}}",
+      "p99": "p99 {{time}}"
+    },
+    "library": {
+      "added_7d": "Added last 7 days",
+      "description": "Every file you can play, right now",
+      "files": "Files",
+      "largest_file": "Largest file",
+      "title": "Library",
+      "total_size": "Total size"
+    },
+    "lifetime": {
+      "articles": "Articles",
+      "busiest_day": "Busiest day",
+      "busiest_hour": "Busiest hour",
+      "downloaded": "downloaded {{date}}",
+      "empty": "No history yet",
+      "from_providers": "{{size}} from providers",
+      "last_days_one": "Last {{count, number}} day of activity",
+      "last_days_other": "Last {{count, number}} days of activity",
+      "last_months_one": "Last {{count, number}} month of activity",
+      "last_months_other": "Last {{count, number}} months of activity",
+      "last_years_one": "Last {{count, number}} year of activity",
+      "last_years_other": "Last {{count, number}} years of activity",
+      "rescued_one": "{{count, number}} rescued",
+      "rescued_other": "{{count, number}} rescued",
+      "sessions": "Read sessions",
+      "since": "Since {{date}}",
+      "time_reading": "Time reading",
+      "title": "All time"
+    },
+    "missing": "Missing",
+    "opens": "Opens",
+    "providers": {
+      "backup": "Backup",
+      "busy_avg": "Busy avg",
+      "busy_avg_about": "About busy average",
+      "busy_avg_tip": "Average rate while receiving.",
+      "circuit_trips_one": "{{count, number}} circuit trip",
+      "circuit_trips_other": "{{count, number}} circuit trips",
+      "connect_failures_one": "{{count, number}} connect",
+      "connect_failures_other": "{{count, number}} connect",
+      "description": {
+        "all": "Requests to each provider, all time",
+        "day": "Requests to each provider, last 24 h",
+        "hour": "Requests to each provider, last hour",
+        "month": "Requests to each provider, last 30 days",
+        "week": "Requests to each provider, last 7 days"
+      },
+      "error_count_one": "{{count, number}} error",
+      "error_count_other": "{{count, number}} errors",
+      "latency_tip": "Playback request time: median, then the 95th and 99th percentile.",
+      "missing_about": "About missing",
+      "missing_count_one": "{{count, number}} missing",
+      "missing_count_other": "{{count, number}} missing",
+      "missing_tip": "Articles the provider did not have. A backup is asked only for what the providers before it missed, so a high share there is expected.",
+      "outages": "Outages",
+      "paused": "paused {{seconds}} s",
+      "peak": "Peak",
+      "provider": "Provider",
+      "rate": "Rate",
+      "recovered_one": "{{count, number}} recovered",
+      "recovered_other": "{{count, number}} recovered",
+      "recovered_about": "About recovered",
+      "recovered_tip": "Failed attempts that a retry or another provider recovered.",
+      "removed": "Removed",
+      "settings": "Settings",
+      "title": "Providers",
+      "trip_count_one": "{{count, number}} trip",
+      "trip_count_other": "{{count, number}} trips",
+      "trips_about": "About trips",
+      "trips_tip": "Circuit breaker openings, and connections that could not be opened."
+    },
+    "quiet": {
+      "all": "No reads or provider requests yet.",
+      "day": "No reads or provider requests in the last 24 h.",
+      "hour": "No reads or provider requests in the last hour.",
+      "month": "No reads or provider requests in the last 30 days.",
+      "week": "No reads or provider requests in the last 7 days."
+    },
+    "read": "Read",
+    "requests": "Requests",
+    "rescues": {
+      "busiest": "Busiest {{time}} ({{rescues, number}})",
+      "description": {
+        "all": "Segments one provider could not deliver and another did, before playback noticed (all time)",
+        "day": "Segments one provider could not deliver and another did, before playback noticed (last 24 h)",
+        "hour": "Segments one provider could not deliver and another did, before playback noticed (last hour)",
+        "month": "Segments one provider could not deliver and another did, before playback noticed (last 30 days)",
+        "week": "Segments one provider could not deliver and another did, before playback noticed (last 7 days)"
+      },
+      "down": "Down",
+      "misses_one": "<n>{{count, number}}</n> <unit>miss</unit>",
+      "misses_other": "<n>{{count, number}}</n> <unit>misses</unit>",
+      "misses_column": "Misses",
+      "most_misses": "Most misses",
+      "most_saves": "Most saves",
+      "needed_rescuing": "Needed rescuing",
+      "reason": {
+        "auth": "Sign-in failed",
+        "cancelled": "Cancelled",
+        "corrupt": "Corrupt",
+        "network": "Network error",
+        "not_found": "Not found",
+        "other": "Other",
+        "protocol": "Protocol error",
+        "timeout": "Timed out"
+      },
+      "reason_count": "{{reason}}: {{rescues, number}}",
+      "rescued_one": "segment rescued by another provider",
+      "rescued_other": "segments rescued by another provider",
+      "saves_one": "<n>{{count, number}}</n> <unit>save</unit>",
+      "saves_other": "<n>{{count, number}}</n> <unit>saves</unit>",
+      "share": "{{share}} of all requests needed a second provider",
+      "title": "Backup rescues",
+      "up": "Up",
+      "vs_previous": "vs previous",
+      "why": "Why they missed"
+    },
+    "share": "Share",
+    "title": "Stats",
+    "top_reads": {
+      "description": {
+        "all": "By bytes read, last 90 days",
+        "day": "By bytes read, last 24 h",
+        "hour": "By bytes read, last hour",
+        "month": "By bytes read, last 30 days",
+        "week": "By bytes read, last 7 days"
+      },
+      "file": "File",
+      "last_read": "Last read",
+      "title": "Most read files"
+    },
+    "workloads": {
+      "description": {
+        "all": "What playback, imports and health checks took from providers, all time",
+        "day": "What playback, imports and health checks took from providers, last 24 h",
+        "hour": "What playback, imports and health checks took from providers, last hour",
+        "month": "What playback, imports and health checks took from providers, last 30 days",
+        "week": "What playback, imports and health checks took from providers, last 7 days"
+      },
+      "downloaded": "Downloaded",
+      "latency_tip": "Request time: median, then the 95th percentile.",
+      "title": "By workload",
+      "workload": "Workload"
+    }
+  },
+  "system": {
+    "api_docs": "Open the API browser",
+    "description": "Version, mount and disk cache status, CPU and memory use, read traces and recent logs",
+    "disk": {
+      "evictions_about": "About evictions",
+      "evictions_hint_days_one": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} day are deleted.",
+      "evictions_hint_days_other": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} days are deleted.",
+      "evictions_hint_hours_one": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} hour are deleted.",
+      "evictions_hint_hours_other": "When the cache is full the least recently read segments go first, and segments not read for {{count, number}} hours are deleted.",
+      "failed_one": "{{count, number}} write failed. Check the directory’s free space and permissions.",
+      "failed_other": "{{count, number}} writes failed. Check the directory’s free space and permissions.",
+      "indexing": "Indexing segments from the last run…",
+      "lowered": "Lowered from {{size}} to keep 1 GB free on the volume.",
+      "not_running": "Disk cache not running",
+      "not_writable": "The directory is not writable: <reason>{{reason}}</reason>. Fix its permissions or pick another in <settings>Performance settings</settings>.",
+      "segments_one": "{{count, number}} segment",
+      "segments_other": "{{count, number}} segments",
+      "segments_free_one": "{{count, number}} segment · {{free}} free on the volume",
+      "segments_free_other": "{{count, number}} segments · {{free}} free on the volume",
+      "since_start_one": "Since start: {{count, number}} hit · {{written}} written · {{evicted}} evicted",
+      "since_start_other": "Since start: {{count, number}} hits · {{written}} written · {{evicted}} evicted",
+      "skipped_one": "{{count, number}} segment not cached while the disk was busy",
+      "skipped_other": "{{count, number}} segments not cached while the disk was busy",
+      "skipped_about": "About skipped segments",
+      "skipped_hint": "The disk wrote slower than segments arrived, so these were served without being kept; a faster disk keeps more.",
+      "title": "Disk cache",
+      "use": "Disk cache use",
+      "used": "{{used}} of {{capacity}}"
+    },
+    "leftovers": {
+      "estimate": "{{size}} estimated disk usage",
+      "failed": "Measuring failed: <error>{{error}}</error>",
+      "failed_at": "Measuring failed {{time}}: <error>{{error}}</error>",
+      "in_use": "Still in use. <reason>{{reason}}</reason> Keep it until then.",
+      "measure": "Measure again",
+      "measured": "Measured {{time}}",
+      "measuring": "Measuring…",
+      "not_counted": {
+        "changed": "appeared since the last measurement; measure again",
+        "live_data": "2.x uses this path; keep it",
+        "symlink": "a symlink; not followed or counted",
+        "unreadable": "could not be read; not counted"
+      },
+      "or_more": "{{size}} or more",
+      "partial": "Some of it could not be read, so the estimate is low.",
+      "paths": "Paths inside this installation; in Docker, inside the container.",
+      "postgres": "1.x kept its database in PostgreSQL, which is not counted here. Drop it on your PostgreSQL server once you no longer need 1.x.",
+      "skipped": "Not measured, and not part of the estimate:",
+      "title": "infinidysk 1.x data",
+      "unused": "2.x no longer reads these. Once your library plays as expected, you can delete them to free disk space."
+    },
+    "logs": {
+      "all": "All events",
+      "empty": "Entries at this level show up here as they happen.",
+      "empty_title": "Nothing logged",
+      "fewer": "Show fewer",
+      "filter": "Filter",
+      "filter_label": "Filter logs",
+      "level": {
+        "debug": "Debug",
+        "error": "Errors",
+        "info": "Info",
+        "warn": "Warnings"
+      },
+      "level_label": "Level",
+      "more": "Show more",
+      "no_match": "No entries match the filter.",
+      "restarted": "Restarted",
+      "shown": "{{shown, number}} of {{total, number}}",
+      "task": "Task",
+      "title": "Logs"
+    },
+    "mount": {
+      "mounted": "Mounted",
+      "not_mounted": "Not mounted",
+      "off": "Built-in FUSE mount off"
+    },
+    "release_notes": {
+      "description": "What changed in each release, newest first.",
+      "installed": "Installed",
+      "title": "Release notes"
+    },
+    "resources": {
+      "app": "App {{size}}",
+      "app_about": "About app",
+      "app_hint": "Connections, read buffers and everything else infinidysk holds.",
+      "cores": "{{used}} of {{limit}} cores",
+      "cpu": "CPU",
+      "cpu_use": "CPU use",
+      "kernel": "Kernel cache {{size}}",
+      "kernel_about": "About kernel cache",
+      "kernel_hint": "File contents and file metadata the kernel keeps cached. It may free this under memory pressure, but it still counts toward a container memory limit.",
+      "memory": "Memory",
+      "memory_of_host": "{{used}} of {{limit}} host",
+      "memory_of_limit": "{{used}} of {{limit}} limit",
+      "memory_use": "Memory use",
+      "segments_about": "About segment cache",
+      "segments_hint": "Decoded segments kept in memory so repeat reads skip the provider. The tick marks where it ends when full.",
+      "segments_of": "Segment cache {{size}} of {{limit}}",
+      "segments_off": "Segment cache {{size}} (off)",
+      "unavailable": "Unavailable",
+      "unavailable_reason": "Unavailable: <reason>{{reason}}</reason>"
+    },
+    "support": {
+      "description": "A ZIP of recent logs, settings, provider and queue status to attach to a bug report. It is built when you download it and not kept on the server.",
+      "download": "Download support pack",
+      "no_traces": "No read traces are kept. Start one under Read traces on this page, reproduce the problem, then come back.",
+      "note": "Note",
+      "note_hint": "Optional. What went wrong and roughly when; saved as NOTE.txt in the pack.",
+      "privacy": "Passwords, API keys, provider usernames and public IP addresses are removed. File and release names, paths and host names stay, so share the pack only with people you trust.",
+      "traces": "Include read traces",
+      "traces_kept_one": "{{count, number}} trace is kept. They show how playback read a file, segment by segment.",
+      "traces_kept_other": "{{count, number}} traces are kept. They show how playback read a file, segment by segment."
+    },
+    "title": "System",
+    "version": {
+      "built_after": "built after {{version}}",
+      "import_report": "View import report",
+      "name": "infinidysk {{version}}",
+      "release_notes": "View release notes"
+    }
+  },
+  "traces": {
+    "attribution": {
+      "bar": "{{cause}}: {{time}}",
+      "description": "Stall time charged to the phase each late segment was in.",
+      "title": "What the reader waited on"
+    },
+    "cause": {
+      "budget": "Budget",
+      "budget_hint": "Decoded-bytes budget held by other reads",
+      "connection": "Connection",
+      "connection_hint": "Waiting for a provider connection",
+      "decode": "Decode",
+      "decode_hint": "yEnc decode and CRC check",
+      "disk": "Disk",
+      "disk_hint": "Reading the segment from the disk cache",
+      "latency": "Latency",
+      "latency_hint": "Waiting for the provider to answer",
+      "other": "Other",
+      "other_hint": "Before the segment was scheduled",
+      "permit": "Permit",
+      "permit_hint": "All download permits in use",
+      "pipeline": "Pipeline",
+      "pipeline_hint": "Behind earlier replies on the connection",
+      "shared": "Shared",
+      "shared_hint": "Waiting for another read fetching the same segment",
+      "transfer": "Transfer",
+      "transfer_hint": "The reply arriving over the network"
+    },
+    "dropped_one": "{{count, number}} event from the middle of the read was dropped; totals cover only what was kept.",
+    "dropped_other": "{{count, number}} events from the middle of the read were dropped; totals cover only what was kept.",
+    "legend": {
+      "served": "Served",
+      "stall": "Stall"
+    },
+    "outcome": {
+      "cancelled": "cancelled",
+      "failed": "failed ({{reason}})",
+      "not_found": "not found",
+      "retrieved": "retrieved",
+      "unfinished": "unfinished"
+    },
+    "page": {
+      "export": "Export for bug report",
+      "export_hint": "File name and provider names redacted, version and tuning included",
+      "json_lines": "JSON lines",
+      "system": "System",
+      "trace": "Trace"
+    },
+    "samples": {
+      "bar": "{{at}}: {{ready, number}} ready, {{in_flight, number}} downloading of a {{window, number}}-segment window, {{idle, number}} of {{connections, number}} connections idle, {{permits, number}} permits free, {{budget}} budget free",
+      "description_one": "Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permit and {{budget}} budget free.",
+      "description_other": "Segments ready ahead of the reader (solid) and still downloading (faint), sampled each second. Fewest ready: {{ready, number}} at {{at}}, with {{count, number}} permits and {{budget}} budget free.",
+      "title": "Read-ahead"
+    },
+    "segments": {
+      "empty": "No segment fetches",
+      "empty_description": "The read ended before any segment was requested.",
+      "page": "Page {{page, number}} of {{pages, number}}",
+      "title": "Segments"
+    },
+    "stat": {
+      "attempts": "Attempts",
+      "between": "Between stream reads",
+      "between_about": "About between stream reads",
+      "between_hint": "Gaps of 50 ms or more between reads of the stream. Includes request ordering and handle-lock waits; not proof the player paused.",
+      "cached_one": "{{count, number}} cached",
+      "cached_other": "{{count, number}} cached",
+      "cancelled_one": "{{count, number}} cancelled",
+      "cancelled_other": "{{count, number}} cancelled",
+      "client": "Client",
+      "drained": "Drained",
+      "failed_one": "{{count, number}} failed",
+      "failed_other": "{{count, number}} failed",
+      "first_byte": "Stream first byte",
+      "first_byte_about": "About stream first byte",
+      "first_byte_hint": "From the reader’s first prefetch window to its first bytes. Not click-to-play.",
+      "first_reply": "First reply",
+      "first_reply_about": "About first reply",
+      "first_reply_hint": "That first request’s time in infinidysk, from arrival to reply.",
+      "first_request": "First request",
+      "first_request_about": "About first request",
+      "first_request_hint": "From the stream start to the first read request reaching infinidysk.",
+      "hedges": "Hedges won · seeks",
+      "hedges_won": "{{won, number}} of {{hedges, number}}",
+      "lock": "Handle lock wait",
+      "lock_about": "About handle lock wait",
+      "lock_hint": "Requests waiting for the handle’s reader, busy with another request.",
+      "longest": "longest {{time}}",
+      "longest_stall": "Longest stall",
+      "no_request": "No request in infinidysk",
+      "no_request_about": "About no request in infinidysk",
+      "no_request_hint": "After the first request, time with no read request in infinidysk. The kernel, its cache or the player had it; the trace cannot tell which.",
+      "no_stalls": "none",
+      "open_before": "Open before stream",
+      "open_before_about": "About open before stream",
+      "open_before_hint": "Open work before the stream started: path, caller and metadata lookups.",
+      "open_reply": "Open reply",
+      "open_reply_about": "About open reply",
+      "open_reply_hint": "From the stream start to the open’s reply.",
+      "ordering": "Ordering wait",
+      "ordering_about": "About ordering wait",
+      "ordering_hint": "Requests waiting for earlier reads of the same handle. Summed; requests overlap.",
+      "pending_one": "{{count, number}} pending",
+      "pending_other": "{{count, number}} pending",
+      "read": "Read",
+      "read_of": "{{read}} of {{size}}",
+      "reader": "In stream reader",
+      "reader_about": "About in stream reader",
+      "reader_hint": "Requests in the stream reader, including segment waits.",
+      "requests": "FUSE requests",
+      "served": "Segments served",
+      "stalls": "Stalls",
+      "unknown_client": "unknown"
+    },
+    "tracing": {
+      "actions": "Actions",
+      "description": "Records every segment fetch of new reads to explain stalls. Costs little; leave it off unless diagnosing.",
+      "empty": "No traces",
+      "empty_off": "Start tracing, then play the file that stalls.",
+      "empty_on": "Open a file through the mount or WebDAV to trace it.",
+      "export": "Export for a bug report",
+      "file": "File",
+      "first_byte_tip": "From the first prefetch window to its first bytes.",
+      "longer": "Trace for longer",
+      "longest": "Longest",
+      "open": "open",
+      "opened": "Opened",
+      "read": "Read",
+      "start": "Trace {{minutes}} min",
+      "stop": "Stop",
+      "title": "Read traces",
+      "unknown_client": "Unknown client",
+      "until": "Tracing until {{time}}"
+    },
+    "waterfall": {
+      "phase": {
+        "budget": "budget {{time}}",
+        "connection": "connection {{time}}",
+        "decode": "decode {{time}}",
+        "disk": "disk {{time}}",
+        "latency": "latency {{time}}",
+        "other": "other {{time}}",
+        "permit": "permit {{time}}",
+        "pipeline": "pipeline {{time}}",
+        "shared": "shared {{time}}",
+        "transfer": "transfer {{time}}"
+      },
+      "provider": "provider {{index}}",
+      "segment": "Segment",
+      "served": "Served at {{time}}",
+      "stalled": "Reader stalled {{time}}"
+    }
+  },
+  "update": {
+    "dialog": {
+      "activity_unknown": "What is streaming or importing right now is not known yet; open streams will stop.",
+      "backup": "Your newest scheduled or manual backup is from <time>{{time}}</time>.",
+      "dump": "Take a database dump first.",
+      "idle": "Nothing is streaming or importing right now.",
+      "imports_one": "{{count, number}} import will continue after the restart.",
+      "imports_other": "{{count, number}} imports will continue after the restart.",
+      "install": "Install and restart",
+      "no_backup": "No scheduled or manual backup was found.",
+      "open_backups": "Open backups",
+      "reload": "Reload page",
+      "restart": "The restart takes a few seconds, and the mount is unavailable until infinidysk is back.",
+      "restarting": "Restarting…",
+      "rollback": "If {{version}} does not start, infinidysk goes back to {{current}} by itself.",
+      "rollback_previous": "If {{version}} does not start, infinidysk goes back to the previous version by itself.",
+      "schema": "If it does not start, infinidysk cannot go back by itself. To go back you need a backup made before this update.",
+      "schema_title": "{{version}} changes the database",
+      "streams_one": "{{count, number}} open stream will stop; press play again afterwards.",
+      "streams_other": "{{count, number}} open streams will stop; press play again afterwards.",
+      "title": "Install {{version}} and restart?"
+    },
+    "install": {
+      "done": "Updated to {{version}}",
+      "not_back": "infinidysk has not come back after 15 minutes; check its logs",
+      "unreachable": "The install request did not reach infinidysk, so nothing changed. Check the connection, then try again."
+    },
+    "method": {
+      "about": "About updates",
+      "advice": "When a new release is out, this page offers to download and install it.",
+      "container": "Container image",
+      "in_app": "In-app",
+      "label": "Updates",
+      "manual": "By hand",
+      "package": "Package manager"
+    },
+    "offer": {
+      "idle": "The download interrupts nothing. infinidysk asks before it restarts.",
+      "install": "Install",
+      "ready": "{{version}} is downloaded and checked. Installing it restarts infinidysk.",
+      "restarting": "Waiting for infinidysk to restart.",
+      "title": "infinidysk {{version}} is available",
+      "update": "Update",
+      "view_release": "View release"
+    },
+    "problem": {
+      "dismiss": "Dismiss",
+      "download": "{{version}} could not be downloaded",
+      "install": "{{version}} was not installed",
+      "retry": "Try again",
+      "unknown": "The update did not finish."
+    },
+    "progress": {
+      "checking": "Checking that the new version runs on this system…",
+      "downloading": "Downloading {{done}}",
+      "downloading_of": "Downloading {{done}} of {{total}}",
+      "verifying": "Verifying the signature…"
+    },
+    "reason": {
+      "bad_archive": "The download is not a release infinidysk can install, so it was removed. Update by hand.",
+      "bad_signature": "The download does not match its signature, so it was removed. Try again; if this repeats, update by hand.",
+      "does_not_run": "The new version does not run on this system. Nothing changed.",
+      "interrupted": "infinidysk stopped before the new version was installed. Nothing changed.",
+      "no_network": "The download server could not be reached. Check the internet connection, then try again.",
+      "no_space": "There is not enough free disk space for the download. Free some space, then try again.",
+      "no_way_back": "The new version did not start after it changed the database. The logs give the steps to go back.",
+      "not_published": "This release has no download for this system yet. Try again later, or update by hand.",
+      "not_writable": "infinidysk cannot write to its install folder. Give the folder to the user that runs infinidysk, or update by hand.",
+      "rate_limited": "The download server asked to slow down. Try again later.",
+      "start_failed": "The new version did not start. The previous version is running again.",
+      "start_timeout": "The new version was not ready in time, so infinidysk went back to the previous version.",
+      "swap_failed": "The files could not be replaced. The previous version is still installed.",
+      "too_large": "The download is larger than a release can be, so it was stopped. Update by hand.",
+      "unknown_key": "This release is signed with a key this version does not know. Update by hand once.",
+      "wrong_release": "The signature belongs to another release, so the download was removed. Try again later."
+    },
+    "step": {
+      "checking": "Checking {{version}}",
+      "downloading": "Downloading {{version}}",
+      "ready": "Downloaded {{version}}",
+      "restarting": "Installing {{version}}",
+      "verifying": "Verifying {{version}}"
+    }
+  }
+}

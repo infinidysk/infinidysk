@@ -6,6 +6,7 @@ import { HttpError } from "./api/client";
 import { authKey, Gate, Spinner } from "./auth";
 import { Toaster } from "@/components/ui/sonner";
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ready } from "./i18n";
 import "./theme";
 import "./index.css";
 
@@ -65,13 +66,17 @@ const router = createBrowserRouter(
   ),
 );
 
-createRoot(document.getElementById("root")!).render(
-  <StrictMode>
-    <QueryClientProvider client={client}>
-      <TooltipProvider>
-      <RouterProvider router={router} />
-      <Toaster position="bottom-right" />
-      </TooltipProvider>
-    </QueryClientProvider>
-  </StrictMode>,
-);
+const render = () =>
+  createRoot(document.getElementById("root")!).render(
+    <StrictMode>
+      <QueryClientProvider client={client}>
+        <TooltipProvider>
+          <RouterProvider router={router} />
+          <Toaster position="bottom-right" />
+        </TooltipProvider>
+      </QueryClientProvider>
+    </StrictMode>,
+  );
+
+// The sign-in screen sits outside every `Suspense` boundary, so its text must be loaded before the first render.
+void ready.then(render, render);

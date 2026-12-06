@@ -23,11 +23,14 @@ import {
   X,
 } from "lucide-react";
 import { type CSSProperties, type ReactNode, useEffect, useRef, useState } from "react";
+import type { TFunction } from "i18next";
+import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { toast } from "sonner";
 import { api, body, HttpError, type Schemas } from "../api/client";
 import type { operations } from "../api/schema";
-import { ago, bytes, duration, stamp } from "../format";
+import { ago, bytes, duration, fixed, millis, num, rate, stamp, typedCount, typedNumber } from "../format";
+import type { MessageKey } from "../i18n";
 import { cn } from "@/lib/utils";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -45,6 +48,7 @@ import {
   Empty,
   Failure,
   healthStates,
+  healthTones,
   IconButton,
   InfoTip,
   Loading,
@@ -74,11 +78,11 @@ async function files(query: Filters) {
 }
 
 function HealthStatus({ entry, compact }: { entry: Entry; compact?: boolean }) {
+  const { t } = useTranslation();
   if (entry.item_id == null || entry.kind === "directory" || !entry.state) return null;
-  const [label, tone] = healthStates[entry.state];
   return (
-    <Status tone={tone} compact={compact}>
-      {label}
+    <Status tone={healthTones[entry.state]} compact={compact}>
+      {t(healthStates[entry.state])}
     </Status>
   );
 }
@@ -99,20 +103,21 @@ type Actions = {
 };
 
 function EntryActions({ entry, actions }: { entry: Entry; actions: Actions }) {
+  const { t } = useTranslation();
   const file = entry.kind === "file";
   const id = entry.item_id;
   return (
     <RowActions
       name={entry.name}
       actions={[
-        file && playable(entry.name) && { label: "Play", icon: <Play />, onSelect: () => actions.play(entry) },
-        !!id && entry.path !== "/content" && { label: "Details", icon: <Info />, onSelect: () => actions.select(entry) },
-        file && { label: "Download", icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
-        !!id && file && { label: "Re-check health", icon: <Stethoscope />, onSelect: () => actions.check(id) },
+        file && playable(entry.name) && { label: t("explorer.action.play"), icon: <Play />, onSelect: () => actions.play(entry) },
+        !!id && entry.path !== "/content" && { label: t("explorer.action.details"), icon: <Info />, onSelect: () => actions.select(entry) },
+        file && { label: t("explorer.action.download"), icon: <Download />, onSelect: () => void download(entry.path, entry.name) },
+        !!id && file && { label: t("explorer.action.recheck_health"), icon: <Stethoscope />, onSelect: () => actions.check(id) },
         // Only library items; the same items under `/.ids` and the symlink folders are views of them.
         !!id &&
           entry.path.startsWith("/content/") && {
-            label: "Remove",
+            label: t("explorer.action.remove"),
             icon: <Trash2 />,
             destructive: true,
             onSelect: () => actions.remove(entry),
@@ -184,6 +189,7 @@ function TreeRows({
   /** At the root, false shows only `/content`. */
   system?: boolean;
 }) {
+  const { t } = useTranslation();
   const [limit, setLimit] = useState(LIMIT);
   const [open, setOpen] = useState<Set<string>>(() => new Set(depth === 0 ? ["/content"] : []));
   const page = useQuery({
@@ -196,7 +202,7 @@ function TreeRows({
     return (
       <TableRow>
         <TableCell colSpan={6} style={depthVar} className={cn(indent, page.isError ? "text-destructive" : "text-muted-foreground")}>
-          {page.isError ? page.error.message : "Loading…"}
+          {page.isError ? <span lang="en">{page.error.message}</span> : t("explorer.loading")}
         </TableCell>
       </TableRow>
     );
@@ -254,8 +260,10 @@ function TreeRows({
         <TableRow>
           <TableCell colSpan={6} style={depthVar} className={inset}>
             <Button variant="ghost" size="xs" onClick={() => setLimit((l) => l + LIMIT)} disabled={page.isFetching}>
-              Load {Math.min(LIMIT, page.data.total - page.data.entries.length)} more of{" "}
-              {page.data.total - page.data.entries.length}
+              {t("explorer.tree.load_more", {
+                shown: Math.min(LIMIT, page.data.total - page.data.entries.length),
+                count: page.data.total - page.data.entries.length,
+              })}
             </Button>
           </TableCell>
         </TableRow>
@@ -263,7 +271,7 @@ function TreeRows({
       {page.data.total === 0 && (
         <TableRow>
           <TableCell colSpan={6} style={depthVar} className={cn(inset, "text-muted-foreground")}>
-            Empty
+            {t("explorer.tree.empty")}
           </TableCell>
         </TableRow>
       )}
@@ -280,53 +288,83 @@ function Fact({ label, children }: { label: string; children: ReactNode }) {
   );
 }
 
-const outcomes: Record<Schemas["AnalysisOutcome"], string> = {
-  discovered: "Analyzed",
-  no_streams: "No audio or video found",
-  unsupported: "Not a format analysis reads",
-  inconclusive: "Analysis failed",
+const outcomes: Record<Schemas["AnalysisOutcome"], MessageKey> = {
+  discovered: "explorer.media.outcome.discovered",
+  no_streams: "explorer.media.outcome.no_streams",
+  unsupported: "explorer.media.outcome.unsupported",
+  inconclusive: "explorer.media.outcome.inconclusive",
 };
 
+/** Stream kinds as ffprobe names them. */
+type StreamKind = "video" | "audio" | "subtitle" | "data" | "attachment";
+
+const streamKinds: Record<StreamKind, MessageKey> = {
+  video: "explorer.media.kind.video",
+  audio: "explorer.media.kind.audio",
+  subtitle: "explorer.media.kind.subtitle",
+  data: "explorer.media.kind.data",
+  attachment: "explorer.media.kind.attachment",
+};
+
+/** The name of a stream kind; one the UI does not know shows as ffprobe names it. */
+function kindName(t: TFunction, kind: string): string {
+  return Object.hasOwn(streamKinds, kind) ? t(streamKinds[kind as StreamKind]) : kind;
+}
+
 /** One stream as a compact line: "Video · hevc Main 10 · 3840×2160 · 23.976 fps · HDR (PQ)". */
-function streamLine(s: Schemas["MediaStream"]): string {
+function streamLine(t: TFunction, s: Schemas["MediaStream"]): string {
   const parts = [
-    s.kind.charAt(0).toUpperCase() + s.kind.slice(1),
+    kindName(t, s.kind),
     [s.codec, s.profile].filter(Boolean).join(" "),
     s.width && s.height ? `${s.width}×${s.height}` : null,
-    s.frame_rate ? `${Number(s.frame_rate.toFixed(3))} fps` : null,
+    s.frame_rate ? `${fixed(s.frame_rate, 3, true)} fps` : null,
     s.hdr ? `HDR (${s.hdr.toUpperCase()})` : null,
-    s.channel_layout ?? (s.channels ? `${s.channels} ch` : null),
-    s.sample_rate ? `${s.sample_rate / 1000} kHz` : null,
-    s.bps ? `${bytes(s.bps)}/s` : null,
+    s.channel_layout ?? (s.channels ? t("explorer.media.channels", { count: s.channels }) : null),
+    s.sample_rate ? `${fixed(s.sample_rate / 1000, 3, true)} kHz` : null,
+    s.bps ? rate(s.bps) : null,
     s.language,
     s.title,
-    s.default ? "default" : null,
-    s.forced ? "forced" : null,
+    s.default ? t("explorer.media.default") : null,
+    s.forced ? t("explorer.media.forced") : null,
   ];
   return parts.filter(Boolean).join(" · ");
 }
 
 /** All subtitle streams as one line: "3 subtitles · subrip · eng, spa (Latin American), fre forced". */
-function subtitleLine(subs: Schemas["MediaStream"][]): string {
+function subtitleLine(t: TFunction, subs: Schemas["MediaStream"][]): string {
   const codecs = [...new Set(subs.map((s) => s.codec))].join(", ");
   const tracks = subs.map((s) =>
-    [s.language ?? "und", s.title && `(${s.title})`, s.forced && "forced"].filter(Boolean).join(" "),
+    [s.language ?? "und", s.title && `(${s.title})`, s.forced && t("explorer.media.forced")].filter(Boolean).join(" "),
   );
-  return [`${subs.length} subtitle${subs.length === 1 ? "" : "s"}`, codecs, tracks.join(", ")].join(" · ");
+  return [t("explorer.media.subtitles", { count: subs.length }), codecs, tracks.join(", ")].join(" · ");
+}
+
+/** An analysis outcome with the reason ffprobe gave, which stays English: "Analysis failed: <reason>". */
+function OutcomeReason({ outcome, reason }: { outcome: Exclude<Schemas["AnalysisOutcome"], "discovered">; reason: string }) {
+  const components = { reason: <span lang="en" /> };
+  switch (outcome) {
+    case "no_streams":
+      return <Trans i18nKey="explorer.media.outcome_reason.no_streams" values={{ reason }} components={components} />;
+    case "unsupported":
+      return <Trans i18nKey="explorer.media.outcome_reason.unsupported" values={{ reason }} components={components} />;
+    case "inconclusive":
+      return <Trans i18nKey="explorer.media.outcome_reason.inconclusive" values={{ reason }} components={components} />;
+  }
 }
 
 function Media({ media }: { media: Schemas["MediaView"] }) {
+  const { t } = useTranslation();
   const { info, defect } = media;
   const subs = info?.streams.filter((s) => s.kind === "subtitle") ?? [];
   return (
     <div>
       <h3 className="text-muted-foreground mb-1.5 flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
-        Media
-        <InfoTip label="About media analysis">Analyze reads the container with ffprobe and lists its streams.</InfoTip>
+        {t("explorer.media.title")}
+        <InfoTip label={t("explorer.media.about")}>{t("explorer.media.hint")}</InfoTip>
       </h3>
       {defect && (
         <p className="text-destructive mb-1.5">
-          Broken container: the box at byte {defect.offset_bytes.toLocaleString()} claims {bytes(defect.claimed_bytes)}.
+          {t("explorer.media.defect", { offset: defect.offset_bytes, size: bytes(defect.claimed_bytes) })}
         </p>
       )}
       {info ? (
@@ -334,36 +372,35 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
           <p>
             {info.container}
             {info.duration_ms != null && ` · ${duration(Math.round(info.duration_ms / 1000))}`}
-            {info.bps != null && ` · ${bytes(info.bps)}/s`}
+            {info.bps != null && ` · ${rate(info.bps)}`}
           </p>
           <ul className="mt-1 space-y-0.5">
             {info.streams
               .filter((s) => s.kind !== "subtitle")
               .map((s, i) => (
                 <li key={i} className="text-muted-foreground text-xs">
-                  {streamLine(s)}
+                  {streamLine(t, s)}
                 </li>
               ))}
-            {subs.length > 0 && <li className="text-muted-foreground text-xs">{subtitleLine(subs)}</li>}
+            {subs.length > 0 && <li className="text-muted-foreground text-xs">{subtitleLine(t, subs)}</li>}
           </ul>
         </>
       ) : (
         !media.pending &&
         !media.outcome && (
           <p className="text-muted-foreground">
-            {media.available ? "Not analyzed yet." : "Install ffprobe to analyze media."}
+            {media.available ? t("explorer.media.not_analyzed") : t("explorer.media.no_ffprobe")}
           </p>
         )
       )}
       {media.pending ? (
-        <p className="text-muted-foreground mt-1 text-xs">Analysis queued; it runs while nothing is streaming or importing.</p>
+        <p className="text-muted-foreground mt-1 text-xs">{t("explorer.media.queued")}</p>
       ) : (
         media.outcome &&
         media.outcome !== "discovered" && (
           <p className="text-muted-foreground mt-1 text-xs" title={media.attempted_at ? stamp(media.attempted_at) : undefined}>
-            {outcomes[media.outcome]}
-            {media.reason && `: ${media.reason}`}
-            {media.attempted_at && ` (${ago(media.attempted_at)})`}
+            {media.reason ? <OutcomeReason outcome={media.outcome} reason={media.reason} /> : t(outcomes[media.outcome])}
+            {media.attempted_at && <> {t("explorer.media.attempted", { time: ago(media.attempted_at) })}</>}
           </p>
         )
       )}
@@ -371,11 +408,8 @@ function Media({ media }: { media: Schemas["MediaView"] }) {
   );
 }
 
-// Cached and local reads round down to 0 ms.
-const firstByte = (ms: number) => (ms < 1 ? "<1 ms" : `${ms} ms`);
-const stallCount = (n: number) => `${n} ${n === 1 ? "stall" : "stalls"}`;
-
 function ReadHistory({ id }: { id: string }) {
+  const { t } = useTranslation();
   const reads = useQuery({
     queryKey: ["file-reads", id],
     queryFn: () => body(api.GET("/api/v1/files/{id}/reads", { params: { path: { id } } })),
@@ -386,19 +420,22 @@ function ReadHistory({ id }: { id: string }) {
   const waits = list.flatMap((r) => (r.first_byte_ms == null ? [] : [r.first_byte_ms])).sort((a, b) => a - b);
   return (
     <div>
-      <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Reads</h3>
+      <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">{t("explorer.reads.title")}</h3>
       {reads.isPending ? (
-        <p className="text-muted-foreground">Loading…</p>
+        <p className="text-muted-foreground">{t("explorer.loading")}</p>
       ) : reads.isError ? (
-        <p className="text-destructive">{reads.error.message}</p>
+        <p lang="en" className="text-destructive">
+          {reads.error.message}
+        </p>
       ) : list.length === 0 ? (
-        <p className="text-muted-foreground">Not read in the last 90 days.</p>
+        <p className="text-muted-foreground">{t("explorer.reads.none")}</p>
       ) : (
         <>
           <p>
-            {list.length} {list.length === 1 ? "open" : "opens"} · {bytes(served)} read
-            {waits.length > 0 && ` · stream first byte ${firstByte(waits[Math.floor(waits.length / 2)]!)} median`}
-            {stalls > 0 && <span className="text-warning-text"> · {stallCount(stalls)}</span>}
+            {t("explorer.reads.opens", { count: list.length })} · {t("explorer.reads.served", { size: bytes(served) })}
+            {waits.length > 0 &&
+              ` · ${t("explorer.reads.first_byte", { time: millis(waits[Math.floor(waits.length / 2)]!) })}`}
+            {stalls > 0 && <span className="text-warning-text"> · {t("explorer.reads.stalls", { count: stalls })}</span>}
           </p>
           <ul className="mt-1 space-y-0.5">
             {list.slice(0, 8).map((r) => (
@@ -408,9 +445,9 @@ function ReadHistory({ id }: { id: string }) {
                 </span>
                 <span className="min-w-0 truncate" title={r.client}>
                   {r.delivery === "fuse" ? "FUSE" : "WebDAV"} · {bytes(r.served)}
-                  {r.first_byte_ms != null && ` · ${firstByte(r.first_byte_ms)}`}
-                  {r.stalls > 0 && ` · ${stallCount(r.stalls)}`}
-                  {r.end_reason === "eof" && " · to the end"}
+                  {r.first_byte_ms != null && ` · ${millis(r.first_byte_ms)}`}
+                  {r.stalls > 0 && ` · ${t("explorer.reads.stalls", { count: r.stalls })}`}
+                  {r.end_reason === "eof" && ` · ${t("explorer.reads.to_end")}`}
                 </span>
               </li>
             ))}
@@ -442,6 +479,7 @@ function RemoveDialog({
    * removal) and the removed path. */
   onRemoved: (ids: string[], path: string) => void;
 }) {
+  const { t } = useTranslation();
   const [forget, setForget] = useState(false);
   const [scope, setScope] = useState<"file" | "folder">("file");
   const [typed, setTyped] = useState("");
@@ -480,14 +518,16 @@ function RemoveDialog({
       return v;
     },
     onSuccess: ({ id: target, path, session: started }) => {
-      toast.success("Removed");
+      toast.success(t("explorer.remove.done"));
       if (started === session.current) close();
       onRemoved([id, target], path);
     },
     onError: (error, { path, session: started }) => {
       // The dialog that would show this failure is gone, so report it here.
       if (started !== session.current) {
-        toast.error(`Could not remove ${path}: ${error.message}`);
+        toast.error(
+          <Trans i18nKey="explorer.remove.failed" values={{ path, error: error.message }} components={{ error: <span lang="en" /> }} />,
+        );
         return;
       }
       // What the item holds changed since the preview: count again and ask for the new count.
@@ -512,17 +552,17 @@ function RemoveDialog({
   // Removing several files at once is a bulk delete, so it asks for the file count to be typed first. This covers a
   // folder opened directly as well as the whole-folder choice for a file.
   const bulk = !!p && p.files > 1;
-  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typed.trim() === String(p.files));
+  const deletable = !!p && !p.kept && !preview.isError && !preview.isFetching && (!bulk || typedCount(typed, p.files));
   return (
     <Dialog open={open} onOpenChange={(next) => (next ? onOpenChange(true) : close())}>
       <DialogContent>
         <DialogHeader>
-          <DialogTitle>Remove from the library?</DialogTitle>
+          <DialogTitle>{t("explorer.remove.title")}</DialogTitle>
           {folderId && (
             <ToggleGroup
               type="single"
               variant="outline"
-              aria-label="What to remove"
+              aria-label={t("explorer.remove.scope")}
               className="w-full"
               value={scope}
               onValueChange={(v) => {
@@ -533,34 +573,50 @@ function RemoveDialog({
               }}
             >
               <ToggleGroupItem value="file" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
-                Only this file
+                {t("explorer.remove.only_file")}
               </ToggleGroupItem>
               <ToggleGroupItem value="folder" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary flex-1">
-                Whole folder
+                {t("explorer.remove.whole_folder")}
               </ToggleGroupItem>
             </ToggleGroup>
           )}
           <DialogDescription>
             {preview.isPending
-              ? "Counting what this removes…"
+              ? t("explorer.remove.counting")
               : preview.isError
-                ? "Could not count what this removes."
+                ? t("explorer.remove.count_failed")
                 : p!.kept === "configured"
-                  ? <>
-                      This category is still offered to download clients, so the folder would come back. Remove it
-                      under{" "}
-                      <Link to="/settings/download-client" className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0">
-                        Download client
-                      </Link>{" "}
-                      first.
-                    </>
+                  ? (
+                      <Trans
+                        i18nKey="explorer.remove.kept_configured"
+                        components={{
+                          link: (
+                            <Link
+                              to="/settings/download-client"
+                              className="text-foreground relative underline underline-offset-4 after:absolute after:-inset-y-1 after:inset-x-0"
+                            />
+                          ),
+                        }}
+                      />
+                    )
                   : p!.kept === "not_empty"
-                    ? "A category folder can be removed once no files are left in it. Remove the items inside it first."
+                    ? t("explorer.remove.kept_not_empty")
                     : p!.kept === "root"
-                      ? "This folder is part of the library layout and stays."
+                      ? t("explorer.remove.kept_root")
                       : p!.files === 0
-                        ? "There are no files in this folder."
-                        : `${p!.files} ${p!.files === 1 ? "file" : "files"}${p!.directories > 1 ? ` in ${p!.directories} folders` : ""}, ${bytes(p!.bytes)}.${p!.links.length > 0 ? " Library symlinks pointing at it through the mount will break." : ""}`}
+                        ? t("explorer.remove.no_files")
+                        : [
+                            p!.directories > 1
+                              ? t("explorer.remove.summary_files_in_folders", {
+                                  count: p!.files,
+                                  in_folders: t("explorer.remove.summary_in_folders", { count: p!.directories }),
+                                  size: bytes(p!.bytes),
+                                })
+                              : t("explorer.remove.summary", { count: p!.files, size: bytes(p!.bytes) }),
+                            p!.links.length > 0 && t("explorer.remove.links_break"),
+                          ]
+                            .filter(Boolean)
+                            .join(" ")}
           </DialogDescription>
         </DialogHeader>
         {preview.isError && <Failure error={preview.error} />}
@@ -570,13 +626,18 @@ function RemoveDialog({
             {p.job && (
               <div className="flex items-center gap-2">
                 <Switch id="forget" checked={forget} onCheckedChange={setForget} />
-                <Label htmlFor="forget">Also remove it from the download history</Label>
+                <Label htmlFor="forget">{t("explorer.remove.forget")}</Label>
               </div>
             )}
             {bulk && (
               <div className="space-y-1.5">
                 <Label htmlFor="remove-count">
-                  Type <span className="font-mono">{p.files}</span> to confirm
+                  {/* Plain digits, as the text to type. The count with digit grouping is accepted too. */}
+                  <Trans
+                    i18nKey="common.type_to_confirm"
+                    values={{ expected: String(p.files) }}
+                    components={{ code: <span className="font-mono" /> }}
+                  />
                 </Label>
                 <Input id="remove-count" value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
               </div>
@@ -586,7 +647,7 @@ function RemoveDialog({
         {remove.isError && <Failure error={remove.error} />}
         <DialogFooter>
           <Button variant="outline" onClick={close}>
-            Cancel
+            {t("common.cancel")}
           </Button>
           <Button variant="destructive" disabled={!deletable || remove.isPending}
             onClick={() => {
@@ -597,13 +658,23 @@ function RemoveDialog({
             }}
           >
             {remove.isPending && <Loader2 className="animate-spin" />}
-            {folderId ? (whole ? "Remove folder" : "Remove file") : "Remove"}
+            {folderId
+              ? whole
+                ? t("explorer.remove.confirm_folder")
+                : t("explorer.remove.confirm_file")
+              : t("explorer.remove.confirm")}
           </Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
   );
 }
+
+/** The state of the import job behind a file. */
+const jobStates: Record<Schemas["JobState"], MessageKey> = {
+  completed: "explorer.details.job_completed",
+  failed: "explorer.details.job_failed",
+};
 
 function Details({
   id,
@@ -620,6 +691,7 @@ function Details({
    */
   onRemove: (id: string) => void;
 }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const details = useQuery({
     queryKey: ["file", id],
@@ -629,7 +701,7 @@ function Details({
   const analyze = useMutation({
     mutationFn: () => body(api.POST("/api/v1/files/{id}/analyze", { params: { path: { id } } })),
     onSuccess: () => {
-      toast.success("Analysis queued");
+      toast.success(t("explorer.details.analysis_queued"));
       void client.invalidateQueries({ queryKey: ["file", id] });
     },
     onError: (e) => toast.error(e.message),
@@ -637,7 +709,7 @@ function Details({
   const repair = useMutation({
     mutationFn: () => body(api.POST("/api/v1/files/{id}/repair", { params: { path: { id } } })),
     onSuccess: () => {
-      toast.success("Repair started");
+      toast.success(t("explorer.details.repair_started"));
       void client.invalidateQueries({ queryKey: ["files"] });
       void client.invalidateQueries({ queryKey: ["file", id] });
     },
@@ -655,7 +727,7 @@ function Details({
     <Sheet open onOpenChange={(open) => !open && onClose()}>
       <SheetContent className="gap-0 data-[side=right]:w-full data-[side=right]:sm:max-w-xl">
         <SheetHeader className="border-b pr-12">
-          <SheetTitle className="wrap-anywhere">{entry ? <ReleaseName name={entry.name} /> : "File details"}</SheetTitle>
+          <SheetTitle className="wrap-anywhere">{entry ? <ReleaseName name={entry.name} /> : t("explorer.details.title")}</SheetTitle>
           <SheetDescription className="font-mono text-xs break-all">{entry?.path ?? "\u00a0"}</SheetDescription>
         </SheetHeader>
         <div className="min-h-0 flex-1 overflow-y-auto p-4">
@@ -680,26 +752,26 @@ function Details({
                         }}
                       >
                         <Play />
-                        Play
+                        {t("explorer.action.play")}
                       </Button>
                     )}
                     {file && (
                       <Button variant="outline" size="sm" onClick={() => void download(entry.path, entry.name)}>
                         <Download />
-                        Download
+                        {t("explorer.action.download")}
                       </Button>
                     )}
                     {file && (
                       <Button variant="outline" size="sm" onClick={() => void copyStreamLink(entry.path)}>
                         <Copy />
-                        Copy stream link
+                        {t("explorer.details.copy_link")}
                       </Button>
                     )}
                     {has_nzb && (
                       <Button variant="outline" size="sm" asChild>
                         <a href={`/api/v1/files/${id}/nzb`} download>
                           <FileArchive />
-                          Export NZB
+                          {t("explorer.details.export_nzb")}
                         </a>
                       </Button>
                     )}
@@ -707,7 +779,7 @@ function Details({
                       <>
                         <Button variant="outline" size="sm" onClick={() => actions.check(id)}>
                           <Stethoscope />
-                          Re-check
+                          {t("explorer.details.recheck")}
                         </Button>
                         <ConfirmButton
                           variant="outline"
@@ -715,12 +787,12 @@ function Details({
                           label={
                             <>
                               <Wrench />
-                              Repair via Arr
+                              {t("explorer.details.repair")}
                             </>
                           }
-                          title="Repair via Arr?"
-                          message="The Arr that imported this file is asked for a replacement, even if this one still plays. The file is hidden until the replacement arrives."
-                          confirm="Repair via Arr"
+                          title={t("explorer.details.repair_title")}
+                          message={t("explorer.details.repair_message")}
+                          confirm={t("explorer.details.repair")}
                           onConfirm={() => repair.mutate()}
                         />
                       </>
@@ -728,52 +800,69 @@ function Details({
                     {media?.available && (
                       <Button variant="outline" size="sm" disabled={analyze.isPending || media.pending} onClick={() => analyze.mutate()}>
                         <ScanSearch />
-                        {media.info || media.outcome ? "Re-analyze" : "Analyze"}
+                        {media.info || media.outcome ? t("explorer.details.reanalyze") : t("explorer.details.analyze")}
                       </Button>
                     )}
                     <Button variant="outline" size="sm" onClick={() => onRemove(id)}>
                       <Trash2 />
-                      Remove
+                      {t("explorer.action.remove")}
                     </Button>
                   </div>
                   {file && <Par2Actions id={id} hasNzb={has_nzb} />}
                   <div className="grid gap-6">
                     <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
-                      <Fact label="Kind">
-                        {entry.kind === "directory" ? "Folder" : entry.storage === "multipart" ? "Archive or multipart file" : "File"}
+                      <Fact label={t("explorer.details.kind")}>
+                        {entry.kind === "directory"
+                          ? t("explorer.details.kind_folder")
+                          : entry.storage === "multipart"
+                            ? t("explorer.details.kind_multipart")
+                            : t("explorer.details.kind_file")}
                       </Fact>
-                      <Fact label="Size">{entry.size != null ? bytes(entry.size) : "–"}</Fact>
+                      <Fact label={t("explorer.details.size")}>{entry.size != null ? bytes(entry.size) : "–"}</Fact>
                       {entry.kind !== "directory" && (
-                        <Fact label="Encrypted">{entry.encrypted ? "Yes, decrypted on read" : "No"}</Fact>
-                      )}
-                      {contents && (
-                        <Fact label="Contents">
-                          {contents.files} files in {contents.directories} folders, {bytes(contents.bytes)}
+                        <Fact label={t("explorer.details.encrypted")}>
+                          {entry.encrypted ? t("explorer.details.encrypted_yes") : t("explorer.details.encrypted_no")}
                         </Fact>
                       )}
-                      {entry.added && <Fact label="Added">{stamp(entry.added)}</Fact>}
-                      <Fact label="Health">
+                      {contents && (
+                        <Fact label={t("explorer.details.contents")}>
+                          {t("explorer.details.contents_files_in_folders", {
+                            count: contents.files,
+                            in_folders: t("explorer.details.contents_in_folders", { count: contents.directories }),
+                            size: bytes(contents.bytes),
+                          })}
+                        </Fact>
+                      )}
+                      {entry.added && <Fact label={t("explorer.details.added")}>{stamp(entry.added)}</Fact>}
+                      <Fact label={t("explorer.details.health")}>
                         <HealthStatus entry={entry} />
                       </Fact>
-                      {entry.last_check && <Fact label="Last check">{stamp(entry.last_check)}</Fact>}
-                      {entry.next_check && <Fact label="Next check">{stamp(entry.next_check)}</Fact>}
+                      {entry.last_check && <Fact label={t("explorer.details.last_check")}>{stamp(entry.last_check)}</Fact>}
+                      {entry.next_check && <Fact label={t("explorer.details.next_check")}>{stamp(entry.next_check)}</Fact>}
                       {segments && (
-                        <Fact label="Segments">
-                          {segments.segments.toLocaleString()}
-                          {segments.parts > 1 && ` in ${segments.parts} parts`}
-                          {segments.missing > 0 && <span className="text-destructive"> · {segments.missing} missing</span>}
-                          {segments.corrupt > 0 && <span className="text-destructive"> · {segments.corrupt} corrupt</span>}
+                        <Fact label={t("explorer.details.segments")}>
+                          {segments.parts > 1
+                            ? t("explorer.details.segments_parts", { segments: segments.segments, count: segments.parts })
+                            : num(segments.segments)}
+                          {segments.missing > 0 && (
+                            <span className="text-destructive"> · {t("explorer.details.missing", { count: segments.missing })}</span>
+                          )}
+                          {segments.corrupt > 0 && (
+                            <span className="text-destructive"> · {t("explorer.details.corrupt", { count: segments.corrupt })}</span>
+                          )}
                         </Fact>
                       )}
                       {job && (
-                        <Fact label="Job">
+                        <Fact label={t("explorer.details.job")}>
                           <span className="break-all">{job.name}</span>
-                          <span className="text-muted-foreground"> · {job.status}</span>
+                          <span className="text-muted-foreground"> · {t(jobStates[job.status])}</span>
                         </Fact>
                       )}
-                      {job && <Fact label="NZB">{job.file_name}</Fact>}
-                      {(job?.category ?? entry.category) && <Fact label="Category">{job?.category ?? entry.category}</Fact>}
-                      <Fact label="ID">
+                      {job && <Fact label={t("explorer.details.nzb")}>{job.file_name}</Fact>}
+                      {(job?.category ?? entry.category) && (
+                        <Fact label={t("explorer.details.category")}>{job?.category ?? entry.category}</Fact>
+                      )}
+                      <Fact label={t("explorer.details.id")}>
                         <span className="font-mono text-xs">{id}</span>
                       </Fact>
                     </dl>
@@ -781,9 +870,11 @@ function Details({
                       {media && <Media media={media} />}
                       {file && <ReadHistory id={id} />}
                       <div>
-                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Mount paths</h3>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                          {t("explorer.details.mount_paths")}
+                        </h3>
                         {links.length === 0 ? (
-                          <p className="text-muted-foreground">No stable mount path; library symlinks cannot point here.</p>
+                          <p className="text-muted-foreground">{t("explorer.details.no_mount_path")}</p>
                         ) : (
                           <ul className="space-y-0.5">
                             {links.map((l) => (
@@ -795,9 +886,11 @@ function Details({
                         )}
                       </div>
                       <div>
-                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">Health history</h3>
+                        <h3 className="text-muted-foreground mb-1.5 text-xs font-medium tracking-wide uppercase">
+                          {t("explorer.details.health_history")}
+                        </h3>
                         {checks.length === 0 ? (
-                          <p className="text-muted-foreground">Not checked yet.</p>
+                          <p className="text-muted-foreground">{t("explorer.details.not_checked")}</p>
                         ) : (
                           <ul className="space-y-1">
                             {checks.map((c) => (
@@ -807,7 +900,11 @@ function Details({
                                 </span>
                                 <span className="min-w-0">
                                   <CheckStatus check={c} />
-                                  {c.message && <span className="text-muted-foreground block text-xs break-words">{c.message}</span>}
+                                  {c.message && (
+                                    <span lang="en" className="text-muted-foreground block text-xs break-words">
+                                      {c.message}
+                                    </span>
+                                  )}
                                 </span>
                               </li>
                             ))}
@@ -827,6 +924,7 @@ function Details({
 }
 
 export function Explorer() {
+  const { t } = useTranslation();
   const client = useQueryClient();
   // Links from other pages open one file (`?item=<id>&search=<name>`), or search and open a lone hit.
   const [params] = useSearchParams();
@@ -869,7 +967,7 @@ export function Explorer() {
   const [removing, setRemoving] = useState<string>();
   const [system, setSystem] = useState(false);
 
-  const minBytes = Number.parseFloat(minSize) * 1e9;
+  const minBytes = typedNumber(minSize) * 1e9;
   const filters: Filters = {
     search: search.trim() || undefined,
     state: health === ANY ? undefined : (health as Filters["state"]),
@@ -935,7 +1033,7 @@ export function Explorer() {
     check: (id) =>
       void body(api.POST("/api/v1/files/{id}/check", { params: { path: { id } } }))
         .then(() => {
-          toast.success("Health check started");
+          toast.success(t("explorer.toast.check_started"));
           window.setTimeout(() => {
             void client.invalidateQueries({ queryKey: ["files"] });
             void client.invalidateQueries({ queryKey: ["file", id] });
@@ -958,15 +1056,15 @@ export function Explorer() {
   const header = (
     <TableHeader>
       <TableRow>
-        <TableHead>Name</TableHead>
+        <TableHead>{t("explorer.column.name")}</TableHead>
         <TableHead className="w-8 sm:w-32">
-          <span className="sr-only sm:not-sr-only">Health</span>
+          <span className="sr-only sm:not-sr-only">{t("explorer.column.health")}</span>
         </TableHead>
-        <TableHead className="hidden w-28 lg:table-cell">Next check</TableHead>
-        <TableHead className="hidden w-28 md:table-cell">Added</TableHead>
-        <TableHead className="hidden w-24 text-right sm:table-cell">Size</TableHead>
+        <TableHead className="hidden w-28 lg:table-cell">{t("explorer.column.next_check")}</TableHead>
+        <TableHead className="hidden w-28 md:table-cell">{t("explorer.column.added")}</TableHead>
+        <TableHead className="hidden w-24 text-right sm:table-cell">{t("explorer.column.size")}</TableHead>
         <TableHead className="w-20">
-          <span className="sr-only">Actions</span>
+          <span className="sr-only">{t("common.actions")}</span>
         </TableHead>
       </TableRow>
     </TableHeader>
@@ -974,14 +1072,14 @@ export function Explorer() {
 
   return (
     <>
-      <PageHeader title="Explorer" description="Everything in the library, as served over WebDAV and the mount" />
+      <PageHeader title={t("explorer.title")} description={t("explorer.description")} />
       <div className="mb-3 flex flex-wrap items-center gap-2">
         <div className="relative min-w-full flex-1 sm:min-w-56">
           <Search className="text-muted-foreground pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2" aria-hidden />
           <Input
             className="pl-8"
-            placeholder="Search file names"
-            aria-label="Search file names"
+            placeholder={t("explorer.search")}
+            aria-label={t("explorer.search")}
             value={search}
             onChange={(e) => reset(setSearch)(e.target.value)}
           />
@@ -989,122 +1087,119 @@ export function Explorer() {
         {/* Grouped so phones get one row for filtering and one for viewing instead of a ragged wrap. */}
         <div className="flex items-center gap-2">
           <Select value={health} onValueChange={reset(setHealth)}>
-            <SelectTrigger className="w-36" aria-label="Health">
+            <SelectTrigger className="w-36" aria-label={t("explorer.filter.health")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value={ANY}>Any health</SelectItem>
-              {Object.entries(healthStates).map(([value, [label]]) => (
+              <SelectItem value={ANY}>{t("explorer.filter.any_health")}</SelectItem>
+              {Object.entries(healthStates).map(([value, label]) => (
                 <SelectItem key={value} value={value}>
-                  {label}
+                  {t(label)}
                 </SelectItem>
               ))}
             </SelectContent>
           </Select>
           <Button variant={showFilters ? "secondary" : "outline"} onClick={() => setShowFilters((s) => !s)}>
             <SlidersHorizontal />
-            Filters
+            {t("explorer.filter.button")}
           </Button>
         </div>
         <div className="flex items-center gap-2">
           <ToggleGroup
             type="single"
             variant="outline"
-            aria-label="View"
+            aria-label={t("explorer.view.label")}
             value={flat ? "list" : "tree"}
             onValueChange={(v) => v && setMode(v as "tree" | "list")}
           >
             <ToggleGroupItem value="tree" disabled={filtered} className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-              Tree
+              {t("explorer.view.tree")}
             </ToggleGroupItem>
             <ToggleGroupItem value="list" className="data-[state=on]:bg-primary/15 data-[state=on]:text-primary px-3">
-              List
+              {t("explorer.view.list")}
             </ToggleGroupItem>
           </ToggleGroup>
           <Select value={sort} onValueChange={(v) => reset(setSort)(v as typeof sort)}>
-            <SelectTrigger className="w-28 sm:w-32" aria-label="Sort by">
+            <SelectTrigger className="w-28 sm:w-32" aria-label={t("explorer.sort.label")}>
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
-              <SelectItem value="name">Name</SelectItem>
-              <SelectItem value="size">Size</SelectItem>
-              <SelectItem value="added">Added</SelectItem>
+              <SelectItem value="name">{t("explorer.sort.name")}</SelectItem>
+              <SelectItem value="size">{t("explorer.sort.size")}</SelectItem>
+              <SelectItem value="added">{t("explorer.sort.added")}</SelectItem>
             </SelectContent>
           </Select>
           <IconButton
             variant="outline"
             size="icon"
-            label={order === "asc" ? "Sort descending" : "Sort ascending"}
+            label={order === "asc" ? t("explorer.sort.descending") : t("explorer.sort.ascending")}
             onClick={() => reset(setOrder)(order === "asc" ? "desc" : "asc")}
           >
             {order === "asc" ? <ArrowUpNarrowWide /> : <ArrowDownNarrowWide />}
           </IconButton>
-          <IconButton variant="outline" size="icon" label="Refresh" onClick={() => void client.invalidateQueries({ queryKey: ["files"] })}>
+          <IconButton variant="outline" size="icon" label={t("explorer.refresh")} onClick={() => void client.invalidateQueries({ queryKey: ["files"] })}>
             <RefreshCw />
           </IconButton>
         </div>
         {!flat && (
           <div className="flex items-center gap-2">
             <Switch id="system" checked={system} onCheckedChange={setSystem} />
-            <Label htmlFor="system">System folders</Label>
-            <InfoTip label="About system folders">
-              Shows /nzbs, /.ids, /completed-symlinks and the README. These are for WebDAV, the mount and the Arrs; most
-              actions are unavailable for them here.
-            </InfoTip>
+            <Label htmlFor="system">{t("explorer.system.label")}</Label>
+            <InfoTip label={t("explorer.system.about")}>{t("explorer.system.hint")}</InfoTip>
           </div>
         )}
       </div>
       {showFilters && (
         <div className="bg-card mb-3 flex flex-wrap items-end gap-3 rounded-lg border p-3">
           <div className="space-y-1">
-            <Label htmlFor="kind">Kind</Label>
+            <Label htmlFor="kind">{t("explorer.filter.kind")}</Label>
             <Select value={kind} onValueChange={reset(setKind)}>
               <SelectTrigger id="kind" className="w-40">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any kind</SelectItem>
-                <SelectItem value="nzb_file">Plain file</SelectItem>
-                <SelectItem value="multipart">Archive or multipart</SelectItem>
-                <SelectItem value="directory">Folder</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_kind")}</SelectItem>
+                <SelectItem value="nzb_file">{t("explorer.filter.kind_file")}</SelectItem>
+                <SelectItem value="multipart">{t("explorer.filter.kind_multipart")}</SelectItem>
+                <SelectItem value="directory">{t("explorer.filter.kind_folder")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="repair">Repair</Label>
+            <Label htmlFor="repair">{t("explorer.filter.repair")}</Label>
             <Select value={repair} onValueChange={reset(setRepair)}>
               <SelectTrigger id="repair" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any repair</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_repair")}</SelectItem>
                 {Object.entries(checkRepairs).map(([value, label]) => (
                   <SelectItem key={value} value={value}>
-                    {label ?? "None"}
+                    {label ? t(label) : t("explorer.filter.repair_none")}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="encryption">Encryption</Label>
+            <Label htmlFor="encryption">{t("explorer.filter.encryption")}</Label>
             <Select value={encrypted} onValueChange={reset(setEncrypted)}>
               <SelectTrigger id="encryption" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any encryption</SelectItem>
-                <SelectItem value="yes">Encrypted</SelectItem>
-                <SelectItem value="no">Not encrypted</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_encryption")}</SelectItem>
+                <SelectItem value="yes">{t("explorer.filter.encrypted")}</SelectItem>
+                <SelectItem value="no">{t("explorer.filter.not_encrypted")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           <div className="space-y-1">
-            <Label htmlFor="category">Category</Label>
+            <Label htmlFor="category">{t("explorer.filter.category")}</Label>
             <Input id="category" className="w-36" value={category} onChange={(e) => reset(setCategory)(e.target.value)} />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="min-size">Min size (GB)</Label>
+            <Label htmlFor="min-size">{t("explorer.filter.min_size")}</Label>
             <Input
               id="min-size"
               className="w-28"
@@ -1114,23 +1209,23 @@ export function Explorer() {
             />
           </div>
           <div className="space-y-1">
-            <Label htmlFor="added">Added</Label>
+            <Label htmlFor="added">{t("explorer.filter.added")}</Label>
             <Select value={within} onValueChange={reset(setWithin)}>
               <SelectTrigger id="added" className="w-36">
                 <SelectValue />
               </SelectTrigger>
               <SelectContent>
-                <SelectItem value={ANY}>Any time</SelectItem>
-                <SelectItem value="24h">Last 24 hours</SelectItem>
-                <SelectItem value="7d">Last 7 days</SelectItem>
-                <SelectItem value="30d">Last 30 days</SelectItem>
+                <SelectItem value={ANY}>{t("explorer.filter.any_time")}</SelectItem>
+                <SelectItem value="24h">{t("explorer.filter.last_24h")}</SelectItem>
+                <SelectItem value="7d">{t("explorer.filter.last_7d")}</SelectItem>
+                <SelectItem value="30d">{t("explorer.filter.last_30d")}</SelectItem>
               </SelectContent>
             </Select>
           </div>
           {filtered && (
             <Button variant="ghost" onClick={clearFilters}>
               <X />
-              Clear filters
+              {t("common.clear_filters")}
             </Button>
           )}
         </div>
@@ -1141,12 +1236,16 @@ export function Explorer() {
         ) : list.isError ? (
           <Failure error={list.error} />
         ) : list.data.total === 0 && !filtered ? (
-          <Empty title="The library is empty">Files show up here once a download is imported.</Empty>
+          <Empty title={t("explorer.empty.title")}>{t("explorer.empty.description")}</Empty>
         ) : (
           <>
             {list.data.total > 0 && (
               <p className="text-muted-foreground mb-2 tabular-nums">
-                {list.data.total.toLocaleString()} matching · showing {offset + 1}–{offset + list.data.entries.length}
+                {t("explorer.list.showing", {
+                  count: list.data.total,
+                  first: offset + 1,
+                  last: offset + list.data.entries.length,
+                })}
               </p>
             )}
             <Panel className={cn(list.isFetching && "opacity-80")}>
@@ -1156,12 +1255,14 @@ export function Explorer() {
                   {list.data.total === 0 && (
                     <TableRow className="[&>td]:hover:bg-inherit">
                       <TableCell colSpan={6} className="py-10 text-center whitespace-normal">
-                        <p className="font-medium">No results found</p>
+                        <p className="font-medium">{t("common.no_results")}</p>
                         <p className="text-muted-foreground mt-1">
-                          {filters.search ? <>No files match “{filters.search}” with these filters.</> : "No files match these filters."}
+                          {filters.search
+                            ? t("explorer.list.no_match", { term: filters.search })
+                            : t("explorer.list.no_match_filters")}
                         </p>
                         <Button variant="outline" size="sm" className="mt-4" onClick={clearFilters}>
-                          Clear filters
+                          {t("common.clear_filters")}
                         </Button>
                       </TableCell>
                     </TableRow>

@@ -231,7 +231,7 @@ The design system for the web UI in `ui/`. Agents read it before adding or chang
 3. Roles, patterns, copy and accessibility rules follow the [Supabase Design System](https://supabase.com/design-system) used by Supabase Studio, translated to this stack. Names in parentheses, like (`FormItemLayout`), are the Supabase source; use the repo building block named next to them.
 4. Values come from this file, not from Supabase. Studio uses 26px buttons, 24px page titles and 16px table cell padding; this UI uses the sizes below. Do not "correct" them toward Supabase.
 
-**Stack.** React 19 and Vite, shadcn/ui (`radix-nova` style) on Tailwind CSS v4, Radix primitives, lucide-react, sonner, TanStack Query, React Router. There is no form library, chart library or Markdown renderer; the patterns below say what to use instead.
+**Stack.** React 19 and Vite, shadcn/ui (`radix-nova` style) on Tailwind CSS v4, Radix primitives, lucide-react, sonner, TanStack Query, React Router, i18next with react-i18next. There is no form library, chart library or Markdown renderer; the patterns below say what to use instead.
 
 ## Overview
 
@@ -517,12 +517,13 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | State label | Badge states, `StatusCode` | `Status`, `CheckStatus` |
 | Metadata tag | `Badge` | `Badge` |
 | Help icon | `InfoTooltip` | `InfoTip` |
-| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled); `Dialog` for richer confirmations |
+| Confirmation | `AlertDialog`, `ConfirmationModal` | `ConfirmButton`, `ConfirmDialog` (controlled; `variant="default"` for a confirmation that deletes nothing); `Dialog` for richer confirmations |
 | Typed confirmation | `TextConfirmDialog` | `TextConfirmDialog` (`ui/src/ui.tsx`) |
 | Table row actions | Row action buttons + overflow menu | `RowActions` (`ui/src/ui.tsx`): up to two inline icon buttons, the rest in a "More actions" menu with destructive items last; `confirm` asks with a `ConfirmDialog`, `destructive` marks an action that opens its own confirmation dialog |
 | Side panel | `Sheet` | `EditorSheet` (`ui/src/ui.tsx`): the provider and Arr editors; a plain `Sheet` for read-only detail views (Explorer file details). An action that opens its own dialog (Play) closes the sheet first |
 | Toast | Sonner | `toast` from `sonner`; `<Toaster position="bottom-right">` |
-| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows) |
+| Pagination | `Pagination` | `Pager` (`PAGE` = 50 rows); `pageWithin` moves to the last page when the current one empties |
+| Row selection | Data table row selection | `SelectionBar`, `PageCheckbox` (`ui/src/ui.tsx`), `Checkbox` per row; the page keeps the selected ids in a `Set` (Health › Needs action) |
 | Segmented control | `ToggleGroup` (segmented) | `ToggleGroup type="single"` |
 | Copy and reveal a value | Data Input | `SecretField` (`pages/settings.tsx`) |
 | Repeated values | `SingleValueFieldArray`, `MultiSelect` | `TextList` (`ui.tsx`), `TagInput` (`components/ui/tag-input.tsx`) |
@@ -530,6 +531,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 | Skip link | `SkipToContent` | The first child of the shell (`layout.tsx`) |
 | Browser title | Page titles | `useTitle`; `PageHeader` sets it from `title` or `tab` (`ui/src/ui.tsx`) |
 | Formatting | — | `bytes`, `ago`, `stamp`, `day`, `duration` (`ui/src/format.ts`) |
+| Translated text | — | `useTranslation` and `Trans` (react-i18next); `MessageKey` for IDs in tables (`ui/src/i18n.ts`); see Copywriting › Translations |
 
 ### Buttons
 
@@ -626,7 +628,7 @@ Reuse these before writing new markup; a second hand-rolled copy of an existing 
 
 - Dropdown and select content: `bg-popover rounded-lg ring-1 ring-foreground/10 shadow-md p-1`; items `rounded-md px-1.5 py-1 text-sm` with `bg-accent` on focus; destructive items `variant="destructive"`; labels and separators to group.
 - Overflow menus for extra row or panel actions: a ghost `icon-sm` trigger with `Ellipsis` and an `aria-label` (Supabase Table › Multiple actions).
-- The account menu holds the theme choice (System, Light, Dark) and Sign out.
+- The account menu holds the theme choice (System, Light, Dark), the language choice (Same as the browser, then each language the UI ships) and Sign out.
 
 ### Dialogs
 
@@ -753,7 +755,8 @@ The signature control of the Providers settings (`AGENTS.md`: cascade routing is
 - **Row navigation**: when opening the item is the only action, the whole row is the target: `tabIndex={0}`, Enter and Space open it, Ctrl or Cmd-click opens a new tab, focus shows an inset outline (Accessibility), and a trailing `ChevronRight` hints at it. Any other actions in such a row go into an overflow menu that stops event propagation.
 - **Sorting**: sortable heads are buttons with an arrow (`ArrowUp`, `ArrowDown`, `ChevronsUpDown` when unsorted) (Supabase `TableHeadSort`). Lists without heads, such as the tree view, use a Sort select and an order button.
 - **Narrow screens**: hide tertiary columns with `hidden sm:table-cell`, `md:table-cell` or `xl:table-cell` on both head and cells; keep name, state and actions. The name cell takes the slack (`w-full max-w-0` with a `truncate` name and the full name in `title`); secondary lines under a name or value may wrap (`whitespace-normal`), and badges beside a name wrap below it (`flex flex-wrap`). Fold a hidden column into a muted line under the name when it matters on phones. Wide tables also hide columns up to `xl` and `2xl` so they fit at 1280px. The panel scrolls sideways as a last resort.
-- **Paging**: `Pager` below the panel, right-aligned ("Page N", Previous, Next as `outline sm`), hidden when everything fits; 50 rows per page, fetching one extra row to learn whether there is a next page.
+- **Paging**: `Pager` below the panel, right-aligned ("Page N", Previous, Next as `outline sm`), hidden when everything fits; 50 rows per page. When the endpoint returns a total, Next shows while `offset + 50 < total`; otherwise the page fetches one extra row to learn whether there is a next page. A page that fails to load keeps Previous, so the user can go back.
+- **Bulk selection**: a checkbox column first (`w-8`); the head checkbox selects or clears the rows on this page and shows a dash when only some are selected. Selected rows set `data-state="selected"`. The selection is a set of ids that survives paging; it is never a filter. The toolbar is a `SelectionBar`: with nothing selected it shows the count ("93 files · showing 1–50"); with a selection, "N selected", a link "Select all N" once the whole page is selected (it reads every id from the server in one answer, never page by page, so a file that leaves the list meanwhile cannot push another out of the selection), and "Clear selection"; the bulk actions sit at the right as `outline sm` buttons with icons, disabled with no selection, and the toolbar wraps on phones. It is not sticky. A bulk action acts on the ids the user confirmed, never on "everything that matches now": the server checks each file in the same write and reports what it skipped. After the action, a result line above the toolbar says what was done and what was skipped and why, and stays until the next action, also when the list is empty; files a failed request left stay selected for a retry (unless the user changed the selection while it ran: their edit wins), and the toolbar stays while anything is selected, also when no rows are left. A request the server rejected (a 4xx answer) did nothing; one without an answer may have done some of its work, and the result line says so. When what an action leads to depends on a setting and the settings have not loaded, its confirmation says what happens either way, and an action that runs without a dialog asks first; it also asks whenever the setting allows a delete. After Previous or Next, the old rows stay on screen until the new page arrives: meanwhile their checkboxes and row actions are disabled and the count reads "loading page N", so nothing acts on rows the pager does not name. A confirmation that may delete files, by the setting or because the setting is unknown, uses the destructive variant.
 - **Feeds** on dashboards (Overview › Recent reads) show 10 rows; below the panel, right-aligned, a muted "10 of N", a ghost Show fewer once expanded, and an `outline sm` Show more that adds 10. System › Logs works the same in steps of 50, and shows only the time below `sm` (full timestamp on hover).
 
 ### Empty states
@@ -922,13 +925,76 @@ Voice: direct (say what it does), action-oriented (what happens, not what we bui
   - **infinidysk** is always lowercase, even at the start of a sentence.
   - **Arr** and **Arrs** for Sonarr, Radarr, Lidarr, Chaptarr, Whisparr and the rest; "Arr instance".
   - **SABnzbd**, **WebDAV**, **NZB**/**NZBs**, **STRM file**, **PAR2**, **yEnc**, **Usenet**, provider, backbone, mount, library.
+  - **Needs action** for a file automatic repair gave up on (`action_needed`): the state label, the Health page list and its counters. "Needs attention" names only the Overview list of every open problem.
   - **Unowned** (no Arr imported it) and **unlinked** (no symlink or STRM file points to it and it's no longer in the download history). Never "orphan".
   - **Sign in**, **Sign out** in the UI; "login" only in code and routes.
 - Numbers and units:
   - Decimal units: KB, MB, GB and TB are 10³ to 10¹² bytes; rates in MB/s; never MiB, GiB or Mbit (`AGENTS.md`). A space before the unit ("1.4 TB", "63 MB/s"), none before % ("80%").
-  - Format with `ui/src/format.ts`: `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Counts with `toLocaleString()`; plurals spelled out ("1 file open", "3 jobs").
+  - Format with `ui/src/format.ts`, the one place that decides the locale: `num()` counts, with digit grouping ("1,234 files"); `fixed()` a measured value before a unit, without grouping ("1234.5 s"); `bytes()` sizes, `ago()` relative times, `stamp()` full timestamps (tooltips), `day()` dates, `duration()` durations. Never call `toFixed`, `toLocaleString` or `Intl` in a page. A text with a count is a plural message, never an appended "s" ("1 file open", "3 files open"; see Translations).
   - Missing value "–" (en dash); truncation and pending labels "…" (one character); join details with " · "; curly quotes (“ ” ’).
 - Never write media titles in examples, placeholders, fixtures or docs (use `<release-name>`), and never name competing projects (`AGENTS.md`).
+- UI text is a message in the English catalog, not a string in the component (Translations).
+
+### Translations
+
+English is the source. Its text lives in one catalog, `ui/src/locales/en/translation.json`, and a component names a message by its ID: `t("layout.account.sign_out")`. Every other language is one more catalog, `ui/src/locales/<tag>/translation.json`, which the browser loads only when that language is in use. The library is i18next with react-i18next, set up in `ui/src/i18n.ts`; `i18next-cli` runs the checks. The conversion is in progress: `lint.ignore` in `ui/i18next.config.ts` lists the files that still hold English text, and a conversion deletes its files from that list.
+
+**Messages**
+
+- In a component: `const { t } = useTranslation()`, then `t("area.name")`. The call holds no English text. Outside a component (a toast in a module-level function): `i18n.t()` from `ui/src/i18n.ts`. `format.ts` holds no text and never calls it: a helper returns the parts, and the caller builds the message (`bucketTime()` returns the date, the caller writes "Week of {{date}}").
+- One message is one whole sentence or label, with a placeholder for each part that varies: `"More actions for {{name}}"`. Never join fragments with `+`, `{" "}` or a template literal; other languages order the words differently.
+- Never insert a translated noun or label into another sentence. Write one message per case, the way `TextList` takes "Trusted proxy 2", "Remove trusted proxy 2" and "Add proxy" as three messages.
+- Never change the case of translated text in code (`toLowerCase()`, `toUpperCase()`). The CSS `uppercase` of a meta-label is fine.
+- A text with a count is a plural message: the forms `_one` and `_other` in English, called with `count` (`t("layout.now.files_open", { count })`). Write both forms even when they read the same, because other languages differ. Never append an "s" and never branch on `=== 1`. The message formats the count: `"files_open_other": "{{count, number}} files open"`, and the call passes the plain number.
+- A message with two counts that each need their own plural form is two plural messages, both named for that sentence: the second count's message holds its own preposition (`"in {{count, number}} folders"`, not a bare noun, because the case after it differs by language), and the code passes its result into the first as a placeholder: `t("explorer.details.contents_files_in_folders", { count: files, in_folders: t("explorer.details.contents_in_folders", { count: folders }) })`. Not i18next nesting (`$t(…)`): the check reports a key used only there as unused.
+- Every plural form shows the count, because `_one` is not "exactly one": some languages use it for 21 too, and others use `_other` for 1. Text for exactly one item that names no count ("Remove this file?", "Remove file", "It was selected again.") is its own message, picked with `n === 1`: `one ? t("…title_single") : t("…title", { count })`.
+- A number in a message takes the `number` format: `{{count, number}}`, `"Page {{page, number}}"`. `ui/src/i18n.ts` binds that format to `num()`, so the message groups digits like the rest of the page. A number outside a message calls `num()` directly (`{num(busy)} / {num(max)}`). A measured value (size, rate, duration, percent) is formatted by its `format.ts` helper first and enters the message as text: `t(key, { size: bytes(n) })`. `format.ts` never imports `i18n.ts`.
+- A text with an element inside is one message with named tags, shown by `<Trans>`: `"Type <code>{{expected}}</code> to confirm"` with `components={{ code: <span className="font-mono" /> }}`. A tag the component does not name shows as text, so a catalog cannot add markup or links.
+- A lookup table at module level holds message IDs, typed `MessageKey`, and the component calls `t()` when it renders. Never call `t()` at module level.
+- Unit symbols (KB, MB, GB, TB, MB/s) are the same in every language and are not messages.
+- Not translated: the product name; technical values (paths, hosts, keys, IDs, versions); text the server writes (error messages, reasons, steps, log lines), which shows as it arrives inside an element with `lang="en"`, so a screen reader reads it as English on a translated page; and text that leaves the page for a maintainer to read (exported diagnostics, a support pack), which stays English.
+
+**Keys**
+
+- Nested JSON, sorted by key. The first level is the area: `common`, or the page or feature the text belongs to (`layout`, `health`, `queue`, `settings`, …). Then an optional group (a component, a table, a dialog), then the message: `layout.new_build.title`, `health.state.healthy`.
+- Names are `snake_case` and say what the message is for, not what it says in English.
+- A name ends in `_zero`, `_one`, `_two`, `_few`, `_many` or `_other` only when it is a plural form.
+- A `common` key is reused only where the meaning is the same ("Cancel" in every dialog). The same English text with another meaning gets its own key: `health.state.healthy` and `health.check.healthy` both read "Healthy".
+- Never build a key at runtime. Every key is a string literal: in a `t()` call, in `<Trans i18nKey>` or in a table. A table is a flat `Record<…, MessageKey>` read as `t(table[id])`, or an array of rows read in a `.map()`; the check can follow these two. It reports a key it cannot follow as unused. Then name the key in a comment, which the check reads: `// t("area.name")`.
+- Placeholders are `{{snake_case}}`, and a number takes the `number` format (`{{page, number}}`). `{{count, number}}` is the number that picks the plural form.
+
+**Changing English text**
+
+- A wording fix keeps the key.
+- A changed fact, number, action or consequence gets a new key, and the old key goes. Every other language then shows the new English text until someone translates it. When in doubt, use a new key: English text on a translated page is safe, a stale translation of what gets deleted is not.
+- A rename that keeps the meaning: `npx i18next-cli rename-key <old> <new>`.
+
+**Other languages**
+
+- A feature never waits for a translation. A missing or empty translation shows the English text, for each message and for each plural form on its own.
+- A feature PR adds, changes and removes keys in the English catalog only. It never touches the catalog of another language. Translations come in their own PRs, read by a person fluent in the language.
+- The language is the user's stored choice, else the first browser language the UI ships (`languages` in `ui/src/i18n.ts`), else English. A change of language reloads the page.
+- The choice is the Language radio group in the account menu, below Theme. "Same as the browser" comes first, with the `Languages` icon, and removes the stored choice. Then each language, named in its own language ("English", "Deutsch"): a language name is not a message, and its item carries the `lang` attribute of that language. The choice is stored in this browser only (`localStorage` key `language`), like the theme. There is no Settings page for it. `cimode` stays a console-only option.
+- No country flags, in the picker or anywhere else. A flag means a country, not a language, and the UI uses lucide icons and palette colors only.
+- Numbers follow the language shown: a catalog that fails to load leaves English text and English numbers. `ui/src/i18n.ts` calls `setLocale()` in `ui/src/format.ts` before the app renders. English keeps counts and dates in the browser's locale and sizes with a decimal point. Another language uses one tag for counts, dates and sizes: the first browser language with the same base language (`de-CH` for a Swiss browser), else the language's own tag. A typed decimal value is read with `typedNumber()`, so it takes the same separator the page shows.
+- To add a language: write `ui/src/locales/<tag>/translation.json` on the current English keys, add `{ tag, name }` to `languages` in `ui/src/i18n.ts` (the name in the language itself), and find a person fluent in the language to review it and later translation PRs. That reviewer is listed in `.github/CODEOWNERS` for the language's folder. `locales` in `ui/i18next.config.ts` stays `["en"]`: CI checks the English catalog only, because a feature never waits for a translation.
+- Left-to-right languages only: the layout uses physical sides.
+
+**The joke language**
+
+"English (Straya)" (`en-AU-x-straya`) is plain English with some everyday Australian slang, for fun. Its tag is private-use, so it never matches a real `en-AU` browser, and its counts and dates always use `en-AU`.
+
+- Opt-in only. Its entry in `languages` has `optIn: true`: the picker lists it after the real languages, and the browser language never chooses it.
+- Partial on purpose. Its catalog holds only the messages it restyles; every other message shows plain English through the fallback.
+- Never restyled: confirmations of destructive actions, errors, warnings, settings labels and hints, anything that says what will be removed or lost, and the page names in the sidebar.
+- The project rules still apply: `infinidysk` lowercase, *unowned* and *unlinked*, decimal units, no media titles, no names of competing projects. The voice rules in Copywriting do not apply to it.
+
+**Checks**
+
+- `tsc` (part of `npm run build`) fails on a key that is not in the English catalog.
+- `npm run i18n` runs in CI after the build and writes nothing. `i18next-cli extract --ci --dry-run` fails when code uses a key the catalog lacks, when the catalog holds a key no code uses, and when the keys are not sorted. `i18next-cli lint` fails on text outside the catalog in the converted files, and on a `t()` call whose values do not match the placeholders. Text that is right as it is (the product name, a technical placeholder) takes the comment `i18next-instrument-ignore-next-line`, with the reason.
+- `npx i18next-cli extract` without the flags sorts the catalog and removes unused keys. It also adds a key the catalog lacks, with the ID as its text, so read its diff.
+- To see what is not converted, run `localStorage.setItem("language", "cimode")` in the browser console and reload. Converted text shows its ID; text that still reads English is not converted, or comes from the server. `localStorage.removeItem("language")` undoes it.
 
 ## Accessibility
 
@@ -1062,6 +1128,7 @@ Report one finding per issue with `file:line`, the rule (section › heading), a
 - [ ] Sentence case everywhere except page names in navigation; verbs on buttons; page descriptions without a trailing period.
 - [ ] None of: `\b(Please|please|Sorry|Oops|successfully)\b`, `!"` in UI strings, `(?i)orphan`, `\b(KiB|MiB|GiB|TiB|Mbps|Mbit|Gbit)\b`, "Log in" or "Logout" in UI copy.
 - [ ] Terms, numbers and formats per Copywriting.
+- [ ] Text per Copywriting › Translations: whole messages, plural messages for counts, no key built at runtime, no case change in code; `npm run i18n` passes.
 
 **Accessibility**
 

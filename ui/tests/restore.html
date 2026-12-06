@@ -5,8 +5,11 @@
 <div id="root"></div>
 <pre id="result">Running</pre>
 <script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
   import { act, createElement } from "react";
   import { createRoot } from "react-dom/client";
+  import i18n from "/src/i18n.ts";
   const originalFetch = globalThis.fetch;
   const originalNow = Date.now;
   const check = (condition, message) => {
@@ -34,13 +37,13 @@
   try {
     const { InfoTip } = await import("/src/ui.tsx");
     const { TooltipProvider } = await import("/src/components/ui/tooltip.tsx");
-    const { jobCopy } = await import("/src/maintenance.tsx");
+    const { jobTips } = await import("/src/maintenance.tsx");
     globalThis.IS_REACT_ACT_ENVIRONMENT = true;
     const root = createRoot(document.getElementById("root"));
     try {
       await act(async () => root.render(
         createElement(TooltipProvider, null,
-          createElement(InfoTip, { label: "About backups" }, jobCopy["backup-database"].tip)),
+          createElement(InfoTip, { label: "About backups" }, i18n.t(jobTips["backup-database"]))),
       ));
       await act(async () => document.querySelector('[aria-label="About backups"]').click());
       const tip = document.querySelector('[role="tooltip"]').textContent;

@@ -5,6 +5,8 @@
   <div id="root"></div>
   <pre id="result">Running</pre>
   <script type="module">
+    // First: the checks read English text (see english.ts).
+    import "/tests/english.ts";
     import { act, createElement } from "react";
     import { createRoot } from "react-dom/client";
     import { QueryClient, QueryClientProvider } from "@tanstack/react-query";

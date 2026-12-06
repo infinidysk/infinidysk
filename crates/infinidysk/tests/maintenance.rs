@@ -16,8 +16,8 @@ use std::time::{Duration, Instant};
 use axum::Json;
 use axum::extract::Request;
 use infinidysk::app::{Boot, serve};
-use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::{Db, HistoryEntry, Item, JobStatus};
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
+use infinidysk_db::{Db, HistoryEntry, Item, JobStatus, QueueEntry};
 use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -1102,6 +1102,185 @@ async fn unread_preview_and_confirm() {
     let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": false })).await;
     assert_eq!(report["removed"], 1, "{report}");
     assert!(!exists(&packs[100][0]).await);
+
+    db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    let _ = fs::remove_dir_all(root);
+}
+
+/// A Radarr whose one SAB client holds our key and downloads into `movies`.
+async fn fake_radarr(
+    axum::extract::State(app): axum::extract::State<SocketAddr>,
+    req: Request,
+) -> Json<Value> {
+    Json(match req.uri().path() {
+        "/api/v3/system/status" => json!({ "appName": "Radarr", "version": "5.0.0" }),
+        "/api/v3/downloadclient" => json!([{
+            "id": 1, "name": "sab", "enable": true, "implementation": "Sabnzbd",
+            "fields": [
+                { "name": "host", "value": "127.0.0.1" },
+                { "name": "port", "value": app.port() },
+                { "name": "useSsl", "value": false },
+                { "name": "urlBase", "value": "" },
+                { "name": "apiKey", "value": "sabkey" },
+                { "name": "movieCategory", "value": "movies" },
+            ],
+        }]),
+        "/api/v3/rootfolder" => json!([{ "path": "/movies" }]),
+        _ if req.method() == axum::http::Method::GET => json!([]),
+        _ => json!({}),
+    })
+}
+
+/// A finished download in `/content/movies` whose submitter opted it into unread cleanup.
+async fn consented(db: &Db, folder: &str) -> Vec<Item> {
+    let mut items = Vec::new();
+    let category = if let Some(found) = db.item_by_path("/content/movies").await.unwrap() {
+        found
+    } else {
+        let content = db.item_by_path("/content").await.unwrap().unwrap();
+        let made = Item::child(&content, "movies", ItemKind::Directory).unwrap();
+        items.push(made.clone());
+        made
+    };
+    let mut dir = Item::child(&category, folder, ItemKind::Directory).unwrap();
+    dir.created_at = 1;
+    let mut file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).unwrap();
+    file.created_at = 1;
+    file.size = Some(1_000);
+    let job = QueueEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: format!("{folder}.nzb"),
+        job_name: folder.to_owned(),
+        category: "Movies".to_owned(),
+        priority: 0,
+        post_processing: 0,
+        nzb_blob: BlobId::new(),
+        nzb_size: 3,
+        total_bytes: 1,
+        paused: true,
+        retry_at: None,
+        attempts: 0,
+        stuck_count: 0,
+        last_error: None,
+        content_hash: None,
+    };
+    db.enqueue_with_unread_consent(&job, b"nzb", true)
+        .await
+        .unwrap();
+    let history = HistoryEntry {
+        id: job.id,
+        created_at: 1,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        category: job.category.clone(),
+        status: JobStatus::Completed,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    items.extend([dir, file.clone()]);
+    assert!(
+        db.finish_job(&history, &items, &[], &[], &[])
+            .await
+            .unwrap()
+    );
+    vec![file]
+}
+
+/// In a category folder an enabled Arr uses, remove unread downloads takes only downloads
+/// their submitter opted in, and Arr ownership and library links still keep those.
+#[tokio::test]
+async fn unread_in_an_arr_folder_takes_only_opted_in_downloads() {
+    let root = std::env::temp_dir().join(format!("infinidysk-unread-{}", ItemId::new()));
+    let (lib, mount) = (root.join("lib"), root.join("mnt"));
+    fs::create_dir_all(&lib).unwrap();
+    fs::create_dir_all(mount.join(".ids")).unwrap();
+    let url = format!("sqlite:{}", root.join("infinidysk.sqlite").display());
+    let db = Db::connect(&url).await.unwrap();
+    db.write_config(
+        &[
+            ("maintenance.unread_observed_since_ms", "1"),
+            ("upgrade.state", "\"done\""),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    db.close().await;
+    let (addr, server, cancel) = start(
+        &root,
+        &[
+            ("INFINIDYSK__SAB__API_KEY", "sabkey"),
+            ("INFINIDYSK__SAB__UNREAD_API_KEY", "cleanupkey"),
+        ],
+    )
+    .await;
+    let radarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let radarr = radarr_listener.local_addr().unwrap();
+    let fake = axum::Router::new().fallback(fake_radarr).with_state(addr);
+    tokio::spawn(async move { axum::serve(radarr_listener, fake).await });
+
+    let instance = ItemId::new().0;
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["arr_instances"] = json!([{
+        "id": instance, "name": "movies", "profile": "radarr",
+        "url": format!("http://{radarr}"), "api_key": "k",
+    }]);
+    settings["imports"]["library_dirs"] = json!([{ "path": lib, "arr_path": "/movies" }]);
+    settings["health"]["enabled"] = json!(false);
+    let (code, saved) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+
+    let db = Db::connect(&url).await.unwrap();
+    let exists = async |item: &Item| db.item(item.id).await.unwrap().is_some();
+    let opted_in = consented(&db, "opted-in").await;
+    let (_, regular) = download_in(&db, "movies", "regular", &["b.mkv"], 1).await;
+    let owned = consented(&db, "owned").await;
+    db.record_owner(instance, owned[0].id, Some(1), "/movies/M/a.mkv", None)
+        .await
+        .unwrap();
+    let linked = consented(&db, "linked").await;
+    std::os::unix::fs::symlink(
+        format!("{}/{}", mount.display(), linked[0].id.ids_path()),
+        lib.join("linked.mkv"),
+    )
+    .unwrap();
+
+    // The run waits for the Arr's first check, which names its categories.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let report = loop {
+        let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": true })).await;
+        if report["outcome"] == "finished" {
+            break report;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the Arr was never checked: {report}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    let (_, page) = admin(addr, "GET", &format!("{UNREAD}/report"), "").await;
+    let listed: Vec<&str> = page["files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|f| f["path"].as_str().unwrap())
+        .collect();
+    assert_eq!(listed, ["/content/movies/opted-in"], "{report}");
+
+    let report = run(addr, &format!("{UNREAD}/run"), json!({ "dry_run": false })).await;
+    assert_eq!(report["removed"], 1, "{report}");
+    assert!(!exists(&opted_in[0]).await);
+    for item in regular.iter().chain(&owned).chain(&linked) {
+        assert!(exists(item).await, "{} was removed", item.path);
+    }
 
     db.close().await;
     cancel.cancel();

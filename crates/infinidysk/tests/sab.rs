@@ -40,6 +40,10 @@ async fn setup() -> (Router, Db) {
         .await
         .unwrap();
     let env = [
+        (
+            "INFINIDYSK__SAB__UNREAD_API_KEY".to_owned(),
+            "cleanup".to_owned(),
+        ),
         ("INFINIDYSK__SAB__API_KEY".to_owned(), "key".to_owned()),
         ("INFINIDYSK__MOUNT__DIR".to_owned(), "/mnt/x/".to_owned()),
     ];
@@ -388,4 +392,61 @@ async fn a_bzip2_upload_is_queued_and_stored_like_a_plain_one() {
         infinidysk_core::blob::decode_nzb(&stored).unwrap(),
         NZB.as_bytes()
     );
+}
+
+#[tokio::test]
+async fn shared_category_consent_follows_all_submitters_after_history_pruning() {
+    let indexer = Router::new().route("/job", axum::routing::get(|| async { NZB }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/job", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, indexer).await });
+
+    for (keys, consent) in [
+        (vec!["cleanup"], true),
+        (vec!["key", "cleanup"], false),
+        (vec!["cleanup", "key"], false),
+    ] {
+        let (app, db) = setup().await;
+        for key in keys {
+            let (_, body) = send(
+                &app,
+                get(&format!("mode=addurl&cat=Movies&name={url}&apikey={key}")),
+            )
+            .await;
+            assert_eq!(body["status"], true, "{body}");
+        }
+        let (_, listing) = send(&app, get("mode=queue&apikey=cleanup")).await;
+        assert!(listing["queue"]["slots"].is_array());
+        let (_, denied) = send(&app, get("mode=queue&name=delete&apikey=cleanup")).await;
+        assert_eq!(denied["error"], "API Key Incorrect");
+        let jobs = db.queue().await.unwrap();
+        assert_eq!(jobs.len(), 1);
+        let job = &jobs[0];
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let category = Item::child(&content, "Movies", ItemKind::Directory).unwrap();
+        let dir = Item::child(&category, "job", ItemKind::Directory).unwrap();
+        let history = HistoryEntry {
+            id: job.id,
+            category: job.category.clone(),
+            created_at: 1,
+            file_name: job.file_name.clone(),
+            job_name: job.job_name.clone(),
+            status: JobStatus::Completed,
+            total_bytes: 1,
+            download_seconds: 1,
+            fail_message: None,
+            download_dir: Some(dir.id),
+            nzb_blob: Some(job.nzb_blob),
+            storage: None,
+        };
+        assert!(
+            db.finish_job(&history, &[category, dir], &[], &[], &[])
+                .await
+                .unwrap()
+        );
+        assert_eq!(db.prune_history(2).await.unwrap(), 1);
+        let roots = db.unread_roots(i64::MAX).await.unwrap();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(roots[0].unread_consent, consent);
+    }
 }

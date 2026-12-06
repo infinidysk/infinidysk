@@ -25,6 +25,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { api, body, type Schemas } from "../api/client";
 import { useCatalog, usePatchSettings, useSettings } from "../settings";
 import { cn } from "@/lib/utils";
@@ -53,7 +54,8 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { ago, bytes, duration } from "../format";
+import { ago, bytes, duration, gigabytes, mbps, monthDay } from "../format";
+import type { MessageKey } from "../i18n";
 import { Empty, Failure, Field, IconButton, InfoTip, Loading, SettingsSection, Status, type Tone } from "../ui";
 import { ProviderProxy } from "./provider-proxy";
 import { blankProvider, ProviderSheet } from "./provider-sheet";
@@ -65,10 +67,6 @@ type ConnectionStatus = Schemas["ProviderStatus"];
 
 const USAGE = ["provider-usage"];
 const STATUS = ["provider-status"];
-
-/** Decimal gigabytes, as providers sell quotas; usage without a quota uses `bytes()`. */
-const gb = (n: number) => `${(n / 1e9).toFixed(n < 1e10 ? 2 : 1)} GB`;
-const day = (ms: number) => new Date(ms).toLocaleDateString(undefined, { month: "short", day: "numeric", timeZone: "UTC" });
 
 /** The level under the pointer; keyboard drags have no pointer and fall back to overlap. */
 const collision: CollisionDetection = (args) => {
@@ -108,6 +106,7 @@ function lanesOf(ordered: Provider[], colors: Map<string, string>): Lane[] {
 }
 
 export function Providers({ title, description }: { title: string; description: string }) {
+  const { t } = useTranslation();
   const settings = useSettings();
   const catalog = useCatalog();
   const save = usePatchSettings();
@@ -193,7 +192,7 @@ export function Providers({ title, description }: { title: string; description: 
           {busy ? (
             <Button variant="outline" onClick={() => setTesting({ id: null, view: true })}>
               <Loader2 className="animate-spin" />
-              Test running
+              {t("providers.test_running")}
             </Button>
           ) : (
             <Button
@@ -202,43 +201,40 @@ export function Providers({ title, description }: { title: string; description: 
               onClick={() => setTesting({ id: null })}
             >
               <Zap />
-              Auto-tune pipeline
+              {t("providers.auto_tune")}
             </Button>
           )}
           <Button disabled={locked} onClick={add}>
             <Plus />
-            Add provider
+            {t("providers.add")}
           </Button>
         </>
       }
     >
       <p className="text-muted-foreground">
-        Providers on one level share the load; the next level only fetches articles the levels above it miss.{" "}
-        <InfoTip label="About backbones">
-          Providers on the same backbone store the same articles, so a miss on one counts for all.
-        </InfoTip>
+        {t("providers.intro")} <InfoTip label={t("providers.backbones.label")}>{t("providers.backbones.tip")}</InfoTip>
       </p>
       {locked && (
         <Alert>
           <Info />
-          <AlertDescription>Providers are set by environment variables and cannot be changed here.</AlertDescription>
+          <AlertDescription>{t("providers.locked")}</AlertDescription>
         </Alert>
       )}
       {save.isError && editing === null && <Failure error={save.error} />}
 
       {providers.length === 0 ? (
         <Empty
-          title="No providers yet"
+          title={t("providers.empty.title")}
           action={
             !locked && (
               <Button variant="outline" onClick={add}>
                 <Plus />
-                Add provider
+                {t("providers.add")}
               </Button>
             )
           }
         >
-          Add a Usenet provider to start importing and streaming.
+          {t("providers.empty.description")}
         </Empty>
       ) : (
         <DndContext
@@ -257,10 +253,10 @@ export function Providers({ title, description }: { title: string; description: 
                 {i > 0 && (
                   <div className="text-muted-foreground flex items-center gap-1.5 py-1.5 pl-4 text-xs">
                     <ArrowDown className="size-3.5" />
-                    Articles still missing
+                    {t("providers.level.still_missing")}
                   </div>
                 )}
-                <Level id={String(i)} title={i === 0 ? "Primary" : `Fallback ${i}`} disabled={locked}>
+                <Level id={String(i)} title={i === 0 ? t("providers.level.primary") : t("providers.level.fallback", { level: i })} disabled={locked}>
                   {level.map((p) => {
                     const twin = levels
                       .slice(0, i)
@@ -280,14 +276,14 @@ export function Providers({ title, description }: { title: string; description: 
                         disabled={locked}
                       >
                         <IconButton
-                          label={`Speed test ${p.name}`}
+                          label={t("providers.row.speed_test", { name: p.name })}
                           disabled={busy}
                           onClick={() => setTesting({ id: p.id, name: p.name })}
                         >
                           <Gauge />
                         </IconButton>
                         <IconButton
-                          label={`Edit ${p.name}`}
+                          label={t("providers.row.edit", { name: p.name })}
                           disabled={locked}
                           onClick={() => {
                             save.reset();
@@ -299,7 +295,7 @@ export function Providers({ title, description }: { title: string; description: 
                         {(p.quota || !locked) && (
                           <DropdownMenu>
                             <DropdownMenuTrigger asChild>
-                              <IconButton label={`More actions for ${p.name}`}>
+                              <IconButton label={t("common.more_actions", { name: p.name })}>
                                 <Ellipsis />
                               </IconButton>
                             </DropdownMenuTrigger>
@@ -307,14 +303,14 @@ export function Providers({ title, description }: { title: string; description: 
                               {p.quota && (
                                 <DropdownMenuItem onSelect={() => setResetting(p)}>
                                   <RotateCcw />
-                                  Reset usage
+                                  {t("providers.reset.action")}
                                 </DropdownMenuItem>
                               )}
                               {p.quota && !locked && <DropdownMenuSeparator />}
                               {!locked && (
                                 <DropdownMenuItem variant="destructive" onSelect={() => setRemoving(p)}>
                                   <Trash2 />
-                                  Remove
+                                  {t("common.remove")}
                                 </DropdownMenuItem>
                               )}
                             </DropdownMenuContent>
@@ -350,16 +346,16 @@ export function Providers({ title, description }: { title: string; description: 
       <AlertDialog open={removing !== null} onOpenChange={(open) => !open && setRemoving(null)}>
         <AlertDialogContent>
           <AlertDialogHeader>
-            <AlertDialogTitle>Remove {removing?.name}?</AlertDialogTitle>
-            <AlertDialogDescription>Imports and playback stop using this provider right away.</AlertDialogDescription>
+            <AlertDialogTitle>{t("providers.remove.title", { name: removing?.name })}</AlertDialogTitle>
+            <AlertDialogDescription>{t("providers.remove.description")}</AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
             <AlertDialogAction
               variant="destructive"
               onClick={() => removing && store(providers.filter((x) => x.id !== removing.id))}
             >
-              Remove
+              {t("common.remove")}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -370,6 +366,7 @@ export function Providers({ title, description }: { title: string; description: 
 
 /** Starts a provider's usage over, optionally from an amount already used and with today as the reset day. */
 function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | null; locked: boolean; onClose: () => void }) {
+  const { t } = useTranslation();
   const client = useQueryClient();
   const [used, setUsed] = useState("");
   const [today, setToday] = useState(false);
@@ -398,26 +395,27 @@ function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | 
       <DialogContent className="sm:max-w-md">
         <form className="space-y-4" onSubmit={submit}>
           <DialogHeader>
-            <DialogTitle>Reset usage of {provider?.name}</DialogTitle>
-            <DialogDescription>Usage starts over from now. A provider that hit its quota is used again right away.</DialogDescription>
+            <DialogTitle>{t("providers.reset.title", { name: provider?.name })}</DialogTitle>
+            <DialogDescription>{t("providers.reset.description")}</DialogDescription>
           </DialogHeader>
-          <Field id="used" label="Already used (GB)" hint="Data used elsewhere this period, if any.">
+          <Field id="used" label={t("providers.reset.used")} hint={t("providers.reset.used_hint")}>
+            {/* A number. i18next-instrument-ignore-next-line */}
             <Input id="used" type="number" min={0} step="any" placeholder="0" value={used} onChange={(e) => setUsed(e.target.value)} />
           </Field>
           {monthly && !locked && (
             <div className="flex items-center gap-3">
               <Switch id="today" checked={today} onCheckedChange={setToday} />
-              <Label htmlFor="today">Make today the monthly reset day</Label>
+              <Label htmlFor="today">{t("providers.reset.today")}</Label>
             </div>
           )}
           {reset.isError && <Failure error={reset.error} />}
           <DialogFooter>
             <Button type="button" variant="outline" onClick={onClose}>
-              Cancel
+              {t("common.cancel")}
             </Button>
             <Button disabled={reset.isPending}>
               {reset.isPending && <Loader2 className="animate-spin" />}
-              Reset usage
+              {t("providers.reset.action")}
             </Button>
           </DialogFooter>
         </form>
@@ -427,6 +425,7 @@ function ResetUsageDialog({ provider, locked, onClose }: { provider: Provider | 
 }
 
 function UsageLine({ usage }: { usage: Usage }) {
+  const { t } = useTranslation();
   const share = usage.cap ? Math.min(1, usage.used / usage.cap) : 0;
   return (
     <div className="mt-1.5 flex items-center gap-2 text-xs">
@@ -439,10 +438,12 @@ function UsageLine({ usage }: { usage: Usage }) {
         </div>
       )}
       <span className="text-muted-foreground truncate tabular-nums">
-        {usage.cap != null ? `${gb(usage.used)} of ${gb(usage.cap)}` : `${bytes(usage.used)} since ${day(usage.since)}`}
-        {usage.resets_at != null && usage.cap != null && ` · resets ${day(usage.resets_at)}`}
+        {usage.cap != null
+          ? t("providers.usage.of_cap", { used: gigabytes(usage.used), cap: gigabytes(usage.cap) })
+          : t("providers.usage.since", { used: bytes(usage.used), date: monthDay(usage.since) })}
+        {usage.resets_at != null && usage.cap != null && ` · ${t("providers.usage.resets", { date: monthDay(usage.resets_at) })}`}
       </span>
-      {usage.exhausted && <Badge variant="destructive">Quota used up</Badge>}
+      {usage.exhausted && <Badge variant="destructive">{t("providers.usage.exhausted")}</Badge>}
     </div>
   );
 }
@@ -514,6 +515,7 @@ function Lanes({ lanes, rows, hidden }: { lanes: Lane[]; rows: RefObject<Map<str
 }
 
 function NewLevel() {
+  const { t } = useTranslation();
   const { setNodeRef, isOver } = useDroppable({ id: "new" });
   return (
     <div
@@ -523,25 +525,40 @@ function NewLevel() {
         isOver ? "border-primary text-primary bg-primary/5" : "text-muted-foreground",
       )}
     >
-      Drop here to make a new fallback level
+      {t("providers.level.drop_new")}
     </div>
   );
 }
 
-const connection: Record<ConnectionStatus["state"], { tone: Tone; label: string; hint: string }> = {
-  connected: { tone: "success", label: "Connected", hint: "Logged in; the last connection opened fine." },
-  waiting: { tone: "muted", label: "Not connected yet", hint: "Nothing has needed this provider since it was saved." },
-  paused: { tone: "warning", label: "Paused", hint: "Requests failed, so this provider rests before the next try." },
-  failing: { tone: "destructive", label: "Can’t connect", hint: "No connection could be opened; the reason is below." },
-  login_rejected: {
-    tone: "destructive",
-    label: "Login rejected",
-    hint: "The provider refused the username, password or account. New connections wait, then one tries again.",
-  },
+const connectionTones: Record<ConnectionStatus["state"], Tone> = {
+  connected: "success",
+  waiting: "muted",
+  paused: "warning",
+  failing: "destructive",
+  login_rejected: "destructive",
+};
+
+const connectionLabels: Record<ConnectionStatus["state"], MessageKey> = {
+  connected: "providers.connection.connected",
+  waiting: "providers.connection.waiting",
+  paused: "providers.connection.paused",
+  failing: "providers.connection.failing",
+  login_rejected: "providers.connection.login_rejected",
+};
+
+const connectionHints: Record<ConnectionStatus["state"], MessageKey> = {
+  connected: "providers.connection_hint.connected",
+  waiting: "providers.connection_hint.waiting",
+  paused: "providers.connection_hint.paused",
+  failing: "providers.connection_hint.failing",
+  login_rejected: "providers.connection_hint.login_rejected",
 };
 
 function ConnectionState({ status }: { status: ConnectionStatus }) {
-  const { tone, label, hint } = connection[status.state];
+  const { t } = useTranslation();
+  const tone = connectionTones[status.state];
+  const label = t(connectionLabels[status.state]);
+  const hint = t(connectionHints[status.state]);
   const left = status.open_for_ms ?? status.retry_in_ms;
   const wait = left != null ? ` · ${duration(Math.ceil(left / 1000))}` : "";
   return (
@@ -558,6 +575,7 @@ function ConnectionState({ status }: { status: ConnectionStatus }) {
 
 /** Tries a login now instead of at the next automatic try; a refused one keeps waiting. */
 function RetryLogin({ provider }: { provider: Provider }) {
+  const { t } = useTranslation();
   const queryClient = useQueryClient();
   const retry = useMutation({
     mutationFn: () => body(api.POST("/api/v1/providers/{id}/retry", { params: { path: { id: provider.id } } })),
@@ -569,10 +587,10 @@ function RetryLogin({ provider }: { provider: Provider }) {
     <div className="flex flex-wrap items-center gap-x-2 gap-y-1 pt-1">
       <Button size="xs" variant="outline" disabled={retry.isPending} onClick={() => retry.mutate()}>
         {retry.isPending ? <Loader2 className="animate-spin" /> : <RotateCcw />}
-        {retry.isPending ? "Retrying…" : "Retry login"}
+        {retry.isPending ? t("providers.retry_login.pending") : t("providers.retry_login.action")}
       </Button>
       {failed && (
-        <span role="alert" className="text-destructive text-xs">
+        <span role="alert" lang="en" className="text-destructive text-xs">
           {failed}
         </span>
       )}
@@ -605,6 +623,7 @@ function Row({
   disabled: boolean;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const { attributes, listeners, setNodeRef, transform, isDragging } = useDraggable({ id: provider.id, disabled });
   const track = useCallback(
     (el: HTMLElement | null) => {
@@ -629,21 +648,21 @@ function Row({
             <button
               type="button"
               className="text-muted-foreground/60 hover:text-foreground -m-1.5 cursor-grab touch-none p-1.5 active:cursor-grabbing"
-              aria-label={`Move ${provider.name}`}
+              aria-label={t("providers.row.move", { name: provider.name })}
               {...attributes}
               {...listeners}
             >
               <GripVertical className="size-4" />
             </button>
           </TooltipTrigger>
-          <TooltipContent>Drag to another level</TooltipContent>
+          <TooltipContent>{t("providers.row.drag")}</TooltipContent>
         </Tooltip>
       )}
       <div className={cn("min-w-0 flex-1", !provider.enabled && "opacity-60")}>
         <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
           {/* Badges wrap below a long name instead of squeezing it. */}
           <span className="max-w-full shrink-0 truncate font-medium">{provider.name}</span>
-          {!provider.enabled && <Badge variant="outline">Disabled</Badge>}
+          {!provider.enabled && <Badge variant="outline">{t("common.disabled")}</Badge>}
           {backbone && (
             <Badge variant="secondary">
               {/* A bar like its lane, so it never reads as a status dot. */}
@@ -658,24 +677,37 @@ function Row({
           {provider.hostname}:{provider.port}
         </div>
         <div className="text-muted-foreground text-xs sm:truncate">
-          {provider.max_connections} connections · depth {provider.pipeline_depth}
-          {provider.tls ? "" : " · no TLS"}
+          {t("providers.connections_depth", { count: provider.max_connections, depth: provider.pipeline_depth })}
+          {provider.tls ? "" : ` · ${t("providers.row.no_tls")}`}
           {speed && (
-            <span title={`Last speed test ${ago(speed.at)}`}>
+            <span title={t("providers.row.speed_title", { when: ago(speed.at) })}>
               {" · "}
-              <span className="text-foreground tabular-nums">{speed.mb_per_s.toFixed(1)} MB/s</span>
-              {speed.route && (speed.route === "socks5" ? " via SOCKS5" : " direct")} {ago(speed.at)}
+              <Trans
+                i18nKey={
+                  speed.route === "socks5"
+                    ? "providers.row.speed_socks5"
+                    : speed.route
+                      ? "providers.row.speed_direct"
+                      : "providers.row.speed"
+                }
+                values={{ rate: mbps(speed.mb_per_s), when: ago(speed.at) }}
+                components={{ rate: <span className="text-foreground tabular-nums" /> }}
+              />
             </span>
           )}
         </div>
         {twin && (
           <div className="text-muted-foreground text-xs">
-            Same backbone as {twin}: covers its outages, not its missing articles
+            {t("providers.row.twin", { name: twin })}
           </div>
         )}
         {provider.enabled && (status?.state === "failing" || status?.state === "login_rejected") && (
           <>
-            {status.error && <div className="text-destructive text-xs">{status.error}</div>}
+            {status.error && (
+              <div lang="en" className="text-destructive text-xs">
+                {status.error}
+              </div>
+            )}
             <RetryLogin provider={provider} />
           </>
         )}

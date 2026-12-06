@@ -4,6 +4,8 @@
 <title>Live refresh regression</title>
 <pre id="result">Running</pre>
 <script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
   import { QueryClient, QueryObserver } from "@tanstack/react-query";
   import { liveRefresh } from "/src/live.ts";
 
@@ -132,6 +134,25 @@
     h.close();
   }
 
+  async function a_delete_refreshes_the_needs_action_list_once_with_health() {
+    const h = harness();
+    const needs = h.watch(["health", "action-needed", { limit: 50, offset: 0 }]);
+    // Deleting a file reports a history change only, and the deleted file must leave the list.
+    h.refresh.change("history");
+    await h.advance(0);
+    check(needs.started === 1, "a history event refreshes the list");
+    await needs.finish();
+    await h.advance(10 * GAP);
+    h.refresh.change("history");
+    h.refresh.change("health");
+    await h.advance(0);
+    check(needs.started === 2, "history and health events together fetch it once");
+    await needs.finish();
+    await h.advance(10 * GAP);
+    check(needs.started === 2, "no extra fetches");
+    h.close();
+  }
+
   async function resync_respects_the_gap() {
     const h = harness();
     const summary = h.watch(["health", "summary"]);
@@ -245,6 +266,7 @@
     a_burst_during_a_fetch_gives_one_follow_up_with_the_latest_value,
     one_event_during_a_pre_existing_fetch_gives_one_follow_up,
     history_and_health_events_fetch_the_summary_once,
+    a_delete_refreshes_the_needs_action_list_once_with_health,
     resync_respects_the_gap,
     reconnect_after_a_drop_refreshes_each_target_once,
     the_next_event_refreshes_after_a_failure,

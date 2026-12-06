@@ -1,4 +1,5 @@
 import { type ComponentProps, type ReactNode, type Ref, useEffect, useId, useState } from "react";
+import { Trans, useTranslation } from "react-i18next";
 import { ChevronLeft, ChevronRight, CircleAlert, Ellipsis, Info, Loader2, Plus, Trash2 } from "lucide-react";
 import { RadioGroup } from "radix-ui";
 import { cn } from "@/lib/utils";
@@ -16,6 +17,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
+import { Checkbox } from "@/components/ui/checkbox";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
 import {
   DropdownMenu,
@@ -31,6 +33,7 @@ import { Skeleton } from "@/components/ui/skeleton";
 import { Switch } from "@/components/ui/switch";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import type { Schemas } from "./api/client";
+import type { MessageKey } from "./i18n";
 
 /** Sets the browser title, most specific part first, and restores the previous one on unmount. */
 export function useTitle(...parts: (string | undefined)[]) {
@@ -194,9 +197,10 @@ export function Field({
 
 /** The visible reason a setting is disabled: an environment variable sets it. */
 export function Locked({ locked }: { locked: boolean }) {
+  const { t } = useTranslation();
   return locked ? (
     <Badge variant="outline" className="text-muted-foreground ml-1">
-      Set by environment
+      {t("common.set_by_environment")}
     </Badge>
   ) : null;
 }
@@ -204,26 +208,28 @@ export function Locked({ locked }: { locked: boolean }) {
 /** Asks "Discard changes?" before throwing edits away. */
 export function DiscardDialog({
   open,
-  description = "Your unsaved changes will be lost.",
+  description,
   onKeep,
   onDiscard,
 }: {
   open: boolean;
+  /** Defaults to "Your unsaved changes will be lost." */
   description?: ReactNode;
   onKeep: () => void;
   onDiscard: () => void;
 }) {
+  const { t } = useTranslation();
   return (
     <AlertDialog open={open} onOpenChange={(next) => !next && onKeep()}>
       <AlertDialogContent>
         <AlertDialogHeader>
-          <AlertDialogTitle>Discard changes?</AlertDialogTitle>
-          <AlertDialogDescription>{description}</AlertDialogDescription>
+          <AlertDialogTitle>{t("common.discard.title")}</AlertDialogTitle>
+          <AlertDialogDescription>{description ?? t("common.discard.description")}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Keep editing</AlertDialogCancel>
+          <AlertDialogCancel>{t("common.discard.keep")}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" onClick={onDiscard}>
-            Discard changes
+            {t("common.discard.confirm")}
           </AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
@@ -279,6 +285,7 @@ export function EditorSheet({
   onClose: () => void;
   children: ReactNode;
 }) {
+  const { t } = useTranslation();
   const guard = useDiscardGuard(dirty, onClose);
   return (
     <>
@@ -305,7 +312,7 @@ export function EditorSheet({
             )}
             <SheetFooter className="flex-row justify-end border-t">
               <Button type="button" variant="outline" onClick={guard.requestClose}>
-                {readOnly ? "Close" : "Cancel"}
+                {readOnly ? t("common.close") : t("common.cancel")}
               </Button>
               {!readOnly && (
                 <Button disabled={saving}>
@@ -354,11 +361,12 @@ export function SettingsPanel({ title, children }: { title?: string; children: R
 
 /** Settings most people never change, behind a disclosure. */
 export function AdvancedSettings({ children }: { children: ReactNode }) {
+  const { t } = useTranslation();
   return (
     <Collapsible className="group/advanced space-y-4">
       <CollapsibleTrigger className="text-muted-foreground hover:text-foreground relative flex items-center gap-1 rounded-sm text-xs font-medium tracking-wide uppercase outline-none after:absolute after:-inset-x-2 after:-inset-y-3 focus-visible:ring-3 focus-visible:ring-ring/50">
         <ChevronRight className="size-3.5 transition-transform group-data-[state=open]/advanced:rotate-90" />
-        Advanced settings
+        {t("common.advanced_settings")}
       </CollapsibleTrigger>
       <CollapsibleContent className="space-y-4">{children}</CollapsibleContent>
     </Collapsible>
@@ -527,59 +535,174 @@ export function ReleaseName({ name }: { name: string }) {
 /** Rows per page; lists fetch one extra row to know whether a next page exists. */
 export const PAGE = 50;
 
-export const healthStates: Record<Schemas["ItemHealth"], [string, Tone]> = {
-  unchecked: ["Unchecked", "muted"],
-  healthy: ["Healthy", "success"],
-  degraded: ["Degraded", "warning"],
-  suspect: ["Suspect", "warning"],
-  repairing: ["Repairing", "primary"],
-  hidden: ["Hidden", "primary"],
-  action_needed: ["Needs action", "destructive"],
-  ignored: ["Ignored", "muted"],
+// The tables below hold message IDs. The component that shows one calls `t()` on it.
+
+export const healthStates: Record<Schemas["ItemHealth"], MessageKey> = {
+  unchecked: "health.state.unchecked",
+  healthy: "health.state.healthy",
+  degraded: "health.state.degraded",
+  suspect: "health.state.suspect",
+  repairing: "health.state.repairing",
+  hidden: "health.state.hidden",
+  action_needed: "health.state.action_needed",
+  ignored: "health.state.ignored",
 };
 
-export const checkResults: Record<Schemas["CheckResult"], [string, Tone]> = {
-  healthy: ["Healthy", "success"],
-  degraded: ["Degraded", "warning"],
-  missing: ["Missing articles", "destructive"],
-  damaged: ["Broken container", "destructive"],
-  inconclusive: ["Inconclusive", "muted"],
+export const healthTones: Record<Schemas["ItemHealth"], Tone> = {
+  unchecked: "muted",
+  healthy: "success",
+  degraded: "warning",
+  suspect: "warning",
+  repairing: "primary",
+  hidden: "primary",
+  action_needed: "destructive",
+  ignored: "muted",
 };
 
-export const checkRepairs: Record<Schemas["CheckRepair"], string | null> = {
+export const checkResults: Record<Schemas["CheckResult"], MessageKey> = {
+  healthy: "health.check.healthy",
+  degraded: "health.check.degraded",
+  missing: "health.check.missing",
+  damaged: "health.check.damaged",
+  inconclusive: "health.check.inconclusive",
+};
+
+const checkTones: Record<Schemas["CheckResult"], Tone> = {
+  healthy: "success",
+  degraded: "warning",
+  missing: "destructive",
+  damaged: "destructive",
+  inconclusive: "muted",
+};
+
+export const checkRepairs: Record<Schemas["CheckRepair"], MessageKey | null> = {
   none: null,
-  replacement_requested: "Replacement requested",
-  replaced: "Replaced",
-  action_needed: "Needs action",
-  deleted: "Deleted",
+  replacement_requested: "health.repair.replacement_requested",
+  replaced: "health.repair.replaced",
+  action_needed: "health.repair.action_needed",
+  deleted: "health.repair.deleted",
 };
 
 /** One health-check row: its result and, when one happened, the repair step. */
 export function CheckStatus({ check }: { check: { result: Schemas["CheckResult"]; repair: Schemas["CheckRepair"] } }) {
-  const [label, tone] = checkResults[check.result];
+  const { t } = useTranslation();
   const repair = checkRepairs[check.repair];
   return (
-    <Status tone={tone}>
-      {label}
-      {repair && <span className="text-muted-foreground">· {repair}</span>}
+    <Status tone={checkTones[check.result]}>
+      {t(checkResults[check.result])}
+      {repair && <span className="text-muted-foreground">· {t(repair)}</span>}
     </Status>
   );
 }
 
+/** `offset` while it is inside a list of `total` rows; otherwise the list's last page, so a list that shrank stays in view. */
+export function pageWithin(offset: number, total: number) {
+  return offset < total ? offset : Math.max(0, Math.ceil(total / PAGE) - 1) * PAGE;
+}
+
 export function Pager({ offset, more, onChange }: { offset: number; more: boolean; onChange: (offset: number) => void }) {
+  const { t } = useTranslation();
   if (offset === 0 && !more) return null;
   return (
     <div className="mt-4 flex items-center justify-end gap-2">
-      <span className="text-muted-foreground mr-2 tabular-nums">Page {offset / PAGE + 1}</span>
+      <span className="text-muted-foreground mr-2 tabular-nums">{t("common.pager.page", { page: offset / PAGE + 1 })}</span>
       <Button variant="outline" size="sm" disabled={offset === 0} onClick={() => onChange(Math.max(0, offset - PAGE))}>
         <ChevronLeft />
-        Previous
+        {t("common.pager.previous")}
       </Button>
       <Button variant="outline" size="sm" disabled={!more} onClick={() => onChange(offset + PAGE)}>
-        Next
+        {t("common.pager.next")}
         <ChevronRight />
       </Button>
     </div>
+  );
+}
+
+/**
+ * The toolbar of a table whose rows can be selected: on the left how many are selected, with links to select every
+ * match once a whole page is selected and to clear the selection (`idle` when nothing is); on the right the bulk
+ * actions in `children`.
+ */
+export function SelectionBar({
+  selected,
+  total,
+  pageSelected,
+  onSelectAll,
+  onClear,
+  selectingAll,
+  idle,
+  children,
+}: {
+  selected: number;
+  total: number;
+  pageSelected: boolean;
+  onSelectAll: () => void;
+  onClear: () => void;
+  selectingAll?: boolean;
+  idle: ReactNode;
+  children: ReactNode;
+}) {
+  const { t } = useTranslation();
+  const link = "h-auto p-0";
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2">
+      <div className="text-muted-foreground mr-auto flex flex-wrap items-center gap-x-3 gap-y-1 tabular-nums" aria-live="polite">
+        {selected === 0 ? (
+          idle
+        ) : (
+          <>
+            {/* Rows come and go while ids stay selected, so equal counts do not prove that every row is selected:
+                the bar never says "all", and Select all stays offered to take the current list again. */}
+            <span>{t("common.selection.selected", { count: selected })}</span>
+            {pageSelected && (
+              <Button variant="link" size="sm" className={link} disabled={selectingAll} onClick={onSelectAll}>
+                {selectingAll && <Loader2 className="animate-spin" />}
+                {t("common.selection.select_all", { count: total })}
+              </Button>
+            )}
+            <Button variant="link" size="sm" className={link} onClick={onClear}>
+              {t("common.selection.clear")}
+            </Button>
+          </>
+        )}
+      </div>
+      <div className="flex flex-wrap items-center gap-2">{children}</div>
+    </div>
+  );
+}
+
+/** The header checkbox of a selectable table: selects the rows `ids` on this page, or clears them when all are. */
+export function PageCheckbox({
+  ids,
+  selected,
+  onChange,
+  label,
+  disabled,
+}: {
+  ids: string[];
+  selected: ReadonlySet<string>;
+  onChange: (next: Set<string>) => void;
+  label?: string;
+  /** While the rows shown belong to another page than the one asked for. */
+  disabled?: boolean;
+}) {
+  const { t } = useTranslation();
+  const on = ids.filter((id) => selected.has(id)).length;
+  const all = ids.length > 0 && on === ids.length;
+  return (
+    <Checkbox
+      aria-label={label ?? t("common.selection.select_page")}
+      disabled={disabled}
+      checked={all ? true : on > 0 ? "indeterminate" : false}
+      onCheckedChange={() => {
+        const next = new Set(selected);
+        for (const id of ids) {
+          if (all) next.delete(id);
+          else next.add(id);
+        }
+        onChange(next);
+      }}
+    />
   );
 }
 
@@ -645,6 +768,7 @@ export function ConfirmDialog({
   message,
   confirm,
   onConfirm,
+  variant = "destructive",
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
@@ -652,7 +776,10 @@ export function ConfirmDialog({
   message: ReactNode;
   confirm: string;
   onConfirm: () => void;
+  /** `default` for a confirmation that deletes nothing. */
+  variant?: "default" | "destructive";
 }) {
+  const { t } = useTranslation();
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
@@ -661,8 +788,8 @@ export function ConfirmDialog({
           <AlertDialogDescription className="break-words">{message}</AlertDialogDescription>
         </AlertDialogHeader>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" onClick={onConfirm}>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
+          <AlertDialogAction variant={variant} onClick={onConfirm}>
             {confirm}
           </AlertDialogAction>
         </AlertDialogFooter>
@@ -689,6 +816,7 @@ export function TextConfirmDialog({
   confirm: string;
   onConfirm: () => void;
 }) {
+  const { t } = useTranslation();
   const [typed, setTyped] = useState("");
   const id = useId();
   return (
@@ -706,12 +834,12 @@ export function TextConfirmDialog({
         </AlertDialogHeader>
         <div className="space-y-1.5">
           <Label htmlFor={id}>
-            Type <span className="font-mono">{expected}</span> to confirm
+            <Trans i18nKey="common.type_to_confirm" values={{ expected }} components={{ code: <span className="font-mono" /> }} />
           </Label>
           <Input id={id} value={typed} autoComplete="off" onChange={(e) => setTyped(e.target.value)} />
         </div>
         <AlertDialogFooter>
-          <AlertDialogCancel>Cancel</AlertDialogCancel>
+          <AlertDialogCancel>{t("common.cancel")}</AlertDialogCancel>
           <AlertDialogAction variant="destructive" disabled={typed.trim() !== expected} onClick={onConfirm}>
             {confirm}
           </AlertDialogAction>
@@ -740,6 +868,7 @@ export type RowAction = {
  * into an overflow menu, destructive ones last after a separator.
  */
 export function RowActions({ name, actions }: { name: string; actions: (RowAction | false | null | undefined)[] }) {
+  const { t } = useTranslation();
   const [confirming, setConfirming] = useState<RowAction>();
   const list = actions.filter((a): a is RowAction => !!a);
   const inline = list.length <= 2 ? list : list.slice(0, 1);
@@ -780,7 +909,7 @@ export function RowActions({ name, actions }: { name: string; actions: (RowActio
       {rest.length > 0 && (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <IconButton label={`More actions for ${name}`}>
+            <IconButton label={t("common.more_actions", { name })}>
               <Ellipsis />
             </IconButton>
           </DropdownMenuTrigger>
@@ -803,19 +932,29 @@ export function RowActions({ name, actions }: { name: string; actions: (RowActio
   );
 }
 
-/** A list of literal strings, one input per entry; nothing is split or rewritten. */
+/**
+ * A list of literal strings, one input per entry; nothing is split or rewritten.
+ * The caller gives every label as a whole message, because a label built from parts cannot be translated.
+ */
 export function TextList({
   value,
   locked,
   onChange,
   item,
+  remove,
+  add,
   placeholder,
   empty,
 }: {
   value: string[];
   locked: boolean;
   onChange: (value: string[]) => void;
-  item: string;
+  /** The accessible name of entry `n`, counted from 1: "Trusted proxy 2". */
+  item: (n: number) => string;
+  /** The label of the button that removes entry `n`: "Remove trusted proxy 2". */
+  remove: (n: number) => string;
+  /** The label of the button that adds an entry: "Add proxy". */
+  add: string;
   placeholder: string;
   empty: string;
 }) {
@@ -824,7 +963,7 @@ export function TextList({
       {value.map((entry, i) => (
         <div key={i} className="flex gap-2">
           <Input
-            aria-label={`${item} ${i + 1}`}
+            aria-label={item(i + 1)}
             className="font-mono"
             placeholder={placeholder}
             spellCheck={false}
@@ -834,7 +973,7 @@ export function TextList({
             onChange={(e) => onChange(value.map((p, j) => (j === i ? e.target.value : p)))}
           />
           {!locked && (
-            <IconButton size="icon" label={`Remove ${item.toLowerCase()} ${i + 1}`} onClick={() => onChange(value.filter((_, j) => j !== i))}>
+            <IconButton size="icon" label={remove(i + 1)} onClick={() => onChange(value.filter((_, j) => j !== i))}>
               <Trash2 />
             </IconButton>
           )}
@@ -844,7 +983,7 @@ export function TextList({
       {!locked && (
         <Button type="button" variant="outline" size="sm" onClick={() => onChange([...value, ""])}>
           <Plus />
-          Add {item.split(" ").pop()?.toLowerCase()}
+          {add}
         </Button>
       )}
     </div>

@@ -23,9 +23,11 @@ FROM rust AS plan
 COPY . .
 RUN cargo chef prepare --recipe-path recipe.json
 
-# Dependencies build in their own layer, reused until Cargo.lock or a manifest changes.
+# Dependencies build in their own layer, reused until Cargo.lock, a manifest or a vendored
+# crate changes. The recipe keeps the `[patch]` paths into vendor/ but not the crates there.
 FROM rust AS build
 COPY --from=plan /src/recipe.json ./
+COPY vendor/ vendor/
 RUN cargo chef cook --release --locked -p infinidysk --recipe-path recipe.json
 COPY . .
 COPY --from=ui /ui/dist ui/dist
