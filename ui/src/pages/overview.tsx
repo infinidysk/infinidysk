@@ -495,7 +495,8 @@ export function Tiles({ tiles, flush }: { tiles: [ReactNode, ReactNode, ReactNod
 function Now({ live }: { live: Live }) {
   const { t } = useTranslation();
   const nearCap = live.article_cap > 0 && live.article_bytes >= live.article_cap * 0.9;
-  const open = live.providers.reduce((n, p) => n + p.live, 0);
+  // The same count as the sidebar's "Connections": busy ones, with the warm ones after them.
+  const busy = live.providers.reduce((n, p) => n + p.active, 0);
   // `live` and `active` are sampled separately and can briefly disagree.
   const warm = live.providers.reduce((n, p) => n + Math.max(0, p.live - p.active), 0);
   return (
@@ -513,7 +514,7 @@ function Now({ live }: { live: Live }) {
             t("overview.now.active_reads"),
             num(live.reads.length),
             <>
-              {t("overview.now.connections", { count: open })}
+              {t("overview.now.busy_connections", { count: busy })}
               {warm > 0 && (
                 <span className="block whitespace-nowrap sm:inline">
                   <span className="hidden sm:inline"> · </span>

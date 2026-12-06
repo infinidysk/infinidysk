@@ -578,6 +578,8 @@
       "unchecked": "About unchecked"
     },
     "attention": {
+      "count_one": "{{count, number}} file",
+      "count_other": "{{count, number}} files",
       "gave_up": "Automatic repair gave up on these files.",
       "in_progress_one": "{{count, number}} file is waiting for a re-check or a replacement.",
       "in_progress_other": "{{count, number}} files are waiting for a re-check or a replacement.",
@@ -786,6 +788,8 @@
   "layout": {
     "account": {
       "auth_off": "Authentication off",
+      "menu": "{{name}}, theme and language",
+      "menu_auth_off": "Authentication off, theme and language",
       "sign_out": "Sign out"
     },
     "count": {
@@ -797,7 +801,7 @@
       "in_queue_other": "{{count, number}} in queue"
     },
     "language": {
-      "browser": "Same as the browser",
+      "browser_shows": "Same as the browser ({{language}})",
       "label": "Language",
       "not_saved": "This browser did not save the language. Allow this site to store data, or free up browser storage, and try again."
     },
@@ -1005,6 +1009,7 @@
         "blurb": "Writes a copy of the library database to the backup folder and keeps the newest copies.",
         "confirm": "Writes a copy about the size of the database’s used space plus any stored repair bytes. Imports and playback keep running.",
         "run_now": "Back up database now?",
+        "schedule": "Run daily: Back up the database",
         "tip": "Copies the SQLite library database (settings, logins, downloads, history and file details) and verified repair bytes while infinidysk keeps running. Each copy is checked and gets a SHA-256 checksum. After a good copy, the oldest scheduled and manual backups beyond Copies to keep are deleted; pinned, uploaded and added backups stay. It stops without deleting anything if the backup folder lacks room for the copy plus a reserve. It runs first in the window, before the jobs that delete. Built-in backup and restore supports SQLite only. For PostgreSQL, stop infinidysk, take a database dump with pg_dump and copy the repair directory in your config folder (/config/repairs by default) as a matched pair. To restore, load the dump into a new, empty database, check that the import finished without errors, then put that database and the matching repair directory back in place before restarting infinidysk. A dump alone cannot recover the repair bytes. Startup flags missing repairs for recheck.",
         "title": "Back up database"
       },
@@ -1013,6 +1018,7 @@
         "blurb": "Gives space the database no longer uses back to the disk.",
         "confirm": "Imports and other writes wait until it finishes, which can take a minute on a large database.",
         "run_now": "Compact database now?",
+        "schedule": "Run daily: Compact the database",
         "tip": "Runs in every window once at least 25% and 100 MB of a database file can be reclaimed; Run now reclaims any amount. It covers the library database and the metrics store, and skips a file when its disk lacks room for twice its size or the temp folder lacks room for its size. It waits while imports run, and writes wait while it runs. A PostgreSQL database is skipped; PostgreSQL reclaims space itself.",
         "title": "Compact database"
       },
@@ -1021,6 +1027,7 @@
         "blurb": "Removes library symlinks and STRM files whose file is gone, and has the Arr search again.",
         "confirm": "Dead links it finds are removed and the Arrs search for their media again. Run a dry run first to see the list.",
         "run_now": "Remove dead links now?",
+        "schedule": "Run daily: Remove dead links",
         "tip": "A link is dead when the file it points to was deleted from infinidysk, for example by a health check. The job removes the link, then has each Sonarr or Radarr that lists it drop that file and search for its monitored episodes or movie. Searches count toward the same limit health checks use; a link whose media was searched too often lately waits for a later run. It stops without changing anything if a library folder is unreadable or an Arr does not answer. If more than 5% of links are dead, it waits for you to review the list.",
         "title": "Remove dead links"
       },
@@ -1028,6 +1035,7 @@
         "about": "About Remove unlinked files",
         "blurb": "Deletes files that no symlink or STRM file in your library points to.",
         "confirm": "Files a run found unlinked at least 20 hours ago are deleted from infinidysk and cannot be brought back. Files found unlinked for the first time wait for a later run. Run a dry run first to see the list.",
+        "schedule": "Run daily: Remove unlinked files",
         "tip": "A file is unlinked when no symlink or STRM file in your library folders points to it and it is no longer in the download history. Files you only play from the mount or WebDAV count as unlinked. A file goes only once two runs at least 20 hours apart both found it unlinked, so a library folder that is away for one run costs nothing. A dry run lists what would go without deleting or recording anything. The job stops without deleting if a library folder is empty or unreadable, or if an Arr root folder is outside your library folders. It waits for you to review the list when more than 90% of the files it checks are newly unlinked, when a library folder was removed from settings since the last run, or when more than 20 files are newly unlinked and they are more than 10% of the files the last run found linked; confirming starts the 20-hour wait for those files. After a library folder is removed, every file’s wait starts over.",
         "title": "Remove unlinked files"
       },
@@ -1036,6 +1044,7 @@
         "blurb": "Deletes eligible downloads once nobody played them for a while.",
         "confirm": "Downloads nobody played in the window are deleted from infinidysk with their history and cannot be brought back. Run a dry run first to see the list.",
         "run_now": "Remove unread downloads now?",
+        "schedule": "Run daily: Remove unread downloads",
         "tip": "For downloads that no Arr imports, such as ones you add by hand and play from the mount or WebDAV. A download goes with its history once none of its files was played through FUSE or WebDAV for the days you set. A play counts when one open of a file reads 10 MB or 1% of the file, whichever is smaller; play times are saved at most once a day per file, so a download stays at least a day longer than the setting. In folders used by an enabled Arr, only downloads a streaming client added with the unread cleanup key from Settings › Download client qualify. If you list category folders, cleanup only checks those folders. A download stays whole when any of its files is open, imported by an Arr, or linked from your library folders, or when another download’s history points into it. Links count as of the last read of your library folders, just before the run removes anything, and Arr categories as of each Arr’s last check, so a link or category made after that does not keep a download. Each run removes at most 100 downloads, oldest first. Play times are recorded from the first start of a version with this job, and again from scratch after a restore; until a whole window is recorded, a run removes nothing and says when it can. A play right before a crash may not be saved. Once history is cleared, the download’s finish time is when its folder was made.",
         "title": "Remove unread downloads"
       }
@@ -1272,8 +1281,8 @@
       "active_reads": "Active reads",
       "article_cap": "of {{size}} cap",
       "article_memory": "Article memory",
-      "connections_one": "{{count, number}} connection",
-      "connections_other": "{{count, number}} connections",
+      "busy_connections_one": "{{count, number}} busy connection",
+      "busy_connections_other": "{{count, number}} busy connections",
       "empty": "Nothing is being read. Files opened through the mount or WebDAV show up here.",
       "fetch_errors": "Fetch errors",
       "fetch_errors_hint": "failed requests / min",
@@ -2359,7 +2368,6 @@
     "missing": "Missing",
     "opens": "Opens",
     "providers": {
-      "backup": "Backup",
       "busy_avg": "Busy avg",
       "busy_avg_about": "About busy average",
       "busy_avg_tip": "Average rate while receiving.",
@@ -2376,11 +2384,12 @@
       },
       "error_count_one": "{{count, number}} error",
       "error_count_other": "{{count, number}} errors",
+      "fallback": "Fallback {{level, number}}",
       "latency_tip": "Playback request time: median, then the 95th and 99th percentile.",
       "missing_about": "About missing",
       "missing_count_one": "{{count, number}} missing",
       "missing_count_other": "{{count, number}} missing",
-      "missing_tip": "Articles the provider did not have. A backup is asked only for what the providers before it missed, so a high share there is expected.",
+      "missing_tip": "Articles the provider did not have. A fallback provider is asked only for what the levels before it missed, so a high share there is expected.",
       "outages": "Outages",
       "paused": "paused {{seconds}} s",
       "peak": "Peak",

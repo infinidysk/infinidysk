@@ -70,10 +70,8 @@ export function setLanguage(tag: string | undefined): boolean {
   return true;
 }
 
-/** The stored choice, else the first browser language the UI ships (opt-in languages aside), else English. */
-function language(): string {
-  const stored = storedLanguage();
-  if (stored) return stored;
+/** The first browser language the UI ships (opt-in languages aside), else English: what "Same as the browser" shows. */
+export function browserLanguage(): string {
   for (const tag of browserTags()) {
     const wanted = tag.toLowerCase();
     const match =
@@ -82,6 +80,11 @@ function language(): string {
     if (match) return match;
   }
   return "en";
+}
+
+/** The stored choice, else the browser's. */
+function language(): string {
+  return storedLanguage() ?? browserLanguage();
 }
 
 /**

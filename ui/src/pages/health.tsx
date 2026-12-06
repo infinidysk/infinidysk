@@ -564,7 +564,9 @@ function Attention() {
             <span>
               {stale
                 ? t("health.attention.loading_page", { count: total, page: Math.floor(offset / PAGE) + 1 })
-                : t("health.attention.showing", { count: total, first: offset + 1, last: offset + page.length })}
+                : page.length >= total
+                  ? t("health.attention.count", { count: total })
+                  : t("health.attention.showing", { count: total, first: offset + 1, last: offset + page.length })}
             </span>
           }
         >
