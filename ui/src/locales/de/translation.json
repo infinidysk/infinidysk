@@ -462,8 +462,8 @@
     "list": {
       "no_match": "Keine Dateien passen mit diesen Filtern zu „{{term}}“.",
       "no_match_filters": "Keine Dateien passen zu diesen Filtern.",
-      "showing_one": "{{count, number}} Treffer · {{first, number}}–{{last, number}} werden angezeigt",
-      "showing_other": "{{count, number}} Treffer · {{first, number}}–{{last, number}} werden angezeigt"
+      "showing_one": "{{count, number}} Treffer · Anzeige {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} Treffer · Anzeige {{first, number}}–{{last, number}}"
     },
     "loading": "Wird geladen…",
     "media": {
@@ -578,6 +578,8 @@
       "unchecked": "Info zu „Ungeprüft“"
     },
     "attention": {
+      "count_one": "{{count, number}} Datei",
+      "count_other": "{{count, number}} Dateien",
       "gave_up": "Die automatische Reparatur hat bei diesen Dateien aufgegeben.",
       "in_progress_one": "{{count, number}} Datei wartet auf eine erneute Prüfung oder einen Ersatz.",
       "in_progress_other": "{{count, number}} Dateien warten auf eine erneute Prüfung oder einen Ersatz.",
@@ -597,8 +599,8 @@
       "select_all_failed": "Nicht alle Dateien konnten ausgewählt werden: <error>{{error}}</error>",
       "select_file": "{{name}} auswählen",
       "select_page": "Alle Dateien auf dieser Seite auswählen",
-      "showing_one": "{{count, number}} Datei · {{first, number}}–{{last, number}} werden angezeigt",
-      "showing_other": "{{count, number}} Dateien · {{first, number}}–{{last, number}} werden angezeigt",
+      "showing_one": "{{count, number}} Datei · Anzeige {{first, number}}–{{last, number}}",
+      "showing_other": "{{count, number}} Dateien · Anzeige {{first, number}}–{{last, number}}",
       "title": "Eingreifen nötig",
       "unowned_deleted": "Eine Datei, die kein Arr importiert hat, wird gelöscht, wenn sie noch defekt ist."
     },
@@ -611,7 +613,7 @@
     },
     "column": {
       "added": "Hinzugefügt",
-      "item": "Element"
+      "item": "Datei"
     },
     "confirm": {
       "cannot_undo": "Das kann nicht rückgängig gemacht werden.",
@@ -786,6 +788,7 @@
   "layout": {
     "account": {
       "auth_off": "Anmeldung deaktiviert",
+      "menu": "{{name}}, Design und Sprache",
       "sign_out": "Abmelden"
     },
     "count": {
@@ -797,7 +800,7 @@
       "in_queue_other": "{{count, number}} in der Warteschlange"
     },
     "language": {
-      "browser": "Wie im Browser",
+      "browser_shows": "Wie im Browser ({{language}})",
       "label": "Sprache",
       "not_saved": "Dieser Browser hat die Sprache nicht gespeichert. Erlaube dieser Seite, Daten zu speichern, oder gib Browserspeicher frei, und versuche es dann erneut."
     },
@@ -1069,7 +1072,7 @@
       "total_files_other": "{{count, number}} Dateien",
       "total_links_one": "{{count, number}} Link",
       "total_links_other": "{{count, number}} Links",
-      "unread_note": "Gelöscht werden nur aufgelistete Downloads, die beim Bestätigen noch ungelesen sind und außerhalb von Arr-Ordnern liegen, samt ihrem Verlauf."
+      "unread_confirm_note": "Gelöscht werden nur aufgelistete Downloads, die beim Bestätigen noch infrage kommen, samt ihrem Verlauf: noch ungelesen und außerhalb von Arr-Ordnern, außer sie wurden mit dem Schlüssel für ungelesene Downloads hinzugefügt."
     },
     "review": {
       "note_later_one": "{{count, number}} Datei wird entfernt, sobald 20 Stunden vergangen sind, seit ein Lauf sie erstmals als unverknüpft erkannt hat.",
@@ -1272,8 +1275,8 @@
       "active_reads": "Aktive Lesevorgänge",
       "article_cap": "von {{size}} Limit",
       "article_memory": "Artikelspeicher",
-      "connections_one": "{{count, number}} Verbindung",
-      "connections_other": "{{count, number}} Verbindungen",
+      "busy_connections_one": "{{count, number}} belegte Verbindung",
+      "busy_connections_other": "{{count, number}} belegte Verbindungen",
       "empty": "Gerade wird nichts gelesen. Dateien, die über den Mount oder WebDAV geöffnet werden, erscheinen hier.",
       "fetch_errors": "Abruffehler",
       "fetch_errors_hint": "fehlgeschlagene Anfragen / min",
@@ -1631,8 +1634,8 @@
       "waiting": "Wartet"
     },
     "stuck": "seit {{seconds}} s keine Daten",
-    "trace": "Diese Wiedergabe tracen",
-    "trace_again": "Erneut tracen",
+    "trace": "Diese Wiedergabe aufzeichnen",
+    "trace_again": "Erneut aufzeichnen",
     "trace_hint": "Schaltet den Lese-Trace für 15 Minuten ein und lädt neu, damit diese Wiedergabe aufgezeichnet wird",
     "unsupported_format": "Der Browser kann dieses Format nicht abspielen ({{message}}).",
     "yes": "ja"
@@ -2359,7 +2362,6 @@
     "missing": "Fehlend",
     "opens": "Zugriffe",
     "providers": {
-      "backup": "Backup",
       "busy_avg": "Ø aktiv",
       "busy_avg_about": "Info zum Durchschnitt im aktiven Betrieb",
       "busy_avg_tip": "Durchschnittliche Rate, während Daten empfangen werden.",
@@ -2376,11 +2378,12 @@
       },
       "error_count_one": "{{count, number}} Fehler",
       "error_count_other": "{{count, number}} Fehler",
+      "fallback": "Ausweichstufe {{level, number}}",
       "latency_tip": "Dauer der Wiedergabeanfragen: Median, dann 95. und 99. Perzentil.",
       "missing_about": "Info zu fehlenden Artikeln",
       "missing_count_one": "{{count, number}} fehlt",
       "missing_count_other": "{{count, number}} fehlen",
-      "missing_tip": "Artikel, die der Anbieter nicht hatte. Ein Backup-Anbieter wird nur nach dem gefragt, was den Anbietern davor gefehlt hat, daher ist ein hoher Anteil dort normal.",
+      "missing_tip": "Artikel, die der Anbieter nicht hatte. Ein Anbieter einer Ausweichstufe wird nur nach dem gefragt, was den Stufen davor gefehlt hat, daher ist ein hoher Anteil dort normal.",
       "outages": "Ausfälle",
       "paused": "pausiert {{seconds}} s",
       "peak": "Spitze",
@@ -2713,16 +2716,16 @@
       "description": "Zeichnet jeden Segmentabruf neuer Lesevorgänge auf, um Hänger zu erklären. Kostet wenig; lass die Aufzeichnung aus, solange du nichts untersuchst.",
       "empty": "Keine Traces",
       "empty_off": "Starte einen Trace und spiele dann die Datei ab, die hängt.",
-      "empty_on": "Öffne eine Datei über den Mount oder WebDAV, um sie zu tracen.",
+      "empty_on": "Öffne eine Datei über den Mount oder WebDAV, um sie aufzuzeichnen.",
       "export": "Für einen Fehlerbericht exportieren",
       "file": "Datei",
       "first_byte_tip": "Vom ersten Prefetch-Fenster bis zu seinen ersten Bytes.",
-      "longer": "Länger tracen",
+      "longer": "Länger aufzeichnen",
       "longest": "Längster",
       "open": "offen",
       "opened": "Geöffnet",
       "read": "Gelesen",
-      "start": "{{minutes}} min tracen",
+      "start": "{{minutes}} min aufzeichnen",
       "stop": "Stoppen",
       "title": "Lese-Traces",
       "unknown_client": "Unbekannter Client",
