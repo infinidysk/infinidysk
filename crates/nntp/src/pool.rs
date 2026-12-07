@@ -1006,13 +1006,15 @@ impl Pool {
                     .workers
                     .iter()
                     .any(|w| fresh_fallback_candidate(w, n, fresh.avoid, stall_age));
-                if now >= fresh.fallback_at {
-                    if has_fallback {
-                        return Ok(());
-                    }
-                    if state.connecting == 0 || peer_expired {
-                        return Err(Failure::Request(Error::Unavailable));
-                    }
+                if now >= fresh.fallback_at && has_fallback {
+                    return Ok(());
+                }
+                // Tired of a hanging peer connect with no healthy socket to fall back
+                // on: fail over now, even before the fallback timer.
+                if !has_fallback
+                    && (peer_expired || (now >= fresh.fallback_at && state.connecting == 0))
+                {
+                    return Err(Failure::Request(Error::Unavailable));
                 }
                 let peer_wake = if state.connecting > 0 && !peer_expired {
                     let since = *peer_wait_since.get_or_insert(now);
@@ -1173,13 +1175,13 @@ impl Pool {
                         state.reserve(reserved);
                         Some(probe)
                     }
-                    // A fresh hedge with fallback armed and no healthy fallback socket
-                    // available (or after tiring of a hanging peer connect) fails over
-                    // to the next provider instead of holding a permit here.
+                    // A fresh hedge with no healthy fallback socket fails over to the
+                    // next provider instead of holding a permit here: once its fallback
+                    // is armed with nothing connecting, or as soon as it tires of a
+                    // hanging peer connect, even before the fallback timer.
                     _ if is_fresh
-                        && fallback_armed
                         && !usable_live
-                        && (state.connecting == 0 || impatient) =>
+                        && (impatient || (fallback_armed && state.connecting == 0)) =>
                     {
                         return Err(Failure::Request(Error::Unavailable));
                     }
@@ -2937,6 +2939,86 @@ mod tests {
         );
 
         drop(load2);
+        drop(load1);
+        peer.abort();
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_hedge_fails_over_on_peer_connect_patience_before_fallback_timer() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // First connection greets right away; second hangs before greeting.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            let (_second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::new(endpoint, config, Downloads::new(8)).unwrap());
+
+        // Hold the sole live connection busy; an unidentified hedge cannot pipeline on it.
+        let Ok((_, load1, _, _)) = pool.worker(true, None, None).await else {
+            panic!("first worker should open");
+        };
+        let peer = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.worker(false, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.lock().connecting == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("peer connect should start");
+
+        // The fallback timer is far away, so only peer patience can end these waits.
+        let fresh = Fresh {
+            avoid: None,
+            fallback_at: tokio::time::Instant::now() + Duration::from_secs(5),
+        };
+        let started = Instant::now();
+        assert!(
+            matches!(
+                pool.wait_fresh_ready(fresh, None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "pre-wait fails over once peer patience expires with no fallback socket"
+        );
+        assert!(
+            matches!(
+                pool.worker(true, Some(fresh), None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "worker() also fails over once peer patience expires with no fallback socket"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "hedge waited {waited:?}, expected about two peer connect patience windows"
+        );
+
         drop(load1);
         peer.abort();
         pool.abort();
