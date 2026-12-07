@@ -68,6 +68,7 @@ function useLiveUpdates() {
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
+    let opened = false;
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
@@ -78,6 +79,9 @@ function useLiveUpdates() {
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
+        // A new version may bring a What's new notice. Reconnect marks cover lists only.
+        if (opened) void client.invalidateQueries({ queryKey: ["whats-new"] });
+        opened = true;
         refresh.opened();
       };
       source.onerror = () => {
