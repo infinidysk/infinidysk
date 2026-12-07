@@ -266,14 +266,15 @@ export function WhatsNew() {
       // A notice fetch that started before the POST would otherwise bring the notice back.
       await client.cancelQueries({ queryKey: ["whats-new"] });
       const current = client.getQueryData<Schemas["WhatsNew"]>(["whats-new"]);
-      if (current && current.releases[0]?.version !== version) {
-        // A newer notice loaded while the POST ran: the server only saw `version`, so ask it.
-        await client.invalidateQueries({ queryKey: ["whats-new"] });
-        return;
+      if (current?.releases[0]?.version === version) {
+        // Hide the notice now; the refetch below confirms it.
+        client.setQueryData<Schemas["WhatsNew"]>(["whats-new"], (old) =>
+          old ? { ...old, since: version, releases: [] } : old,
+        );
       }
-      client.setQueryData<Schemas["WhatsNew"]>(["whats-new"], (old) =>
-        old ? { ...old, since: version, releases: [] } : old,
-      );
+      // Always ask the server: a newer notice can load while the POST runs, and after a
+      // logout the cached notice can belong to another viewer.
+      await client.invalidateQueries({ queryKey: ["whats-new"] });
     },
   });
 
