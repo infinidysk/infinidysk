@@ -142,9 +142,53 @@ struct Metered {
     link: Arc<Link>,
 }
 
+/// Whether `buf` begins with a complete TLS record (5-byte header + full payload).
+fn has_complete_tls_record(buf: &[u8]) -> bool {
+    if buf.len() < 5 {
+        return false;
+    }
+    let payload_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
+    buf.len() >= 5 + payload_len
+}
+
 impl Metered {
-    const fn is_buffer_empty(&self) -> bool {
-        self.accounted == 0
+    /// Whether the next `fill_buf` must wait on the network socket (no exposed bytes,
+    /// no queued decrypted TLS plaintext, and no complete buffered TLS record).
+    fn is_buffer_empty(&mut self) -> bool {
+        if self.accounted > 0 {
+            return false;
+        }
+        match &mut self.inner {
+            Either::Left(buf_tcp) => buf_tcp.buffer().is_empty(),
+            Either::Right(tls) => {
+                let (buf_tcp, conn) = tls.get_mut();
+                if matches!(io::BufRead::fill_buf(&mut conn.reader()), Ok(b) if !b.is_empty()) {
+                    return false;
+                }
+                !has_complete_tls_record(buf_tcp.buffer())
+            }
+        }
+    }
+
+    /// Feeds any already-buffered TLS ciphertext from `BufReader<TcpStream>` into rustls
+    /// without reading from the TCP socket.
+    fn decrypt_buffered_tls(&mut self) {
+        let Either::Right(tls) = &mut self.inner else {
+            return;
+        };
+        let (buf_tcp, conn) = tls.get_mut();
+        while !buf_tcp.buffer().is_empty() {
+            let mut slice = buf_tcp.buffer();
+            match conn.read_tls(&mut slice) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    Pin::new(&mut *buf_tcp).consume(n);
+                    if conn.process_new_packets().is_err() {
+                        break;
+                    }
+                }
+            }
+        }
     }
 
     fn account(&mut self, bytes: u64) {
@@ -160,9 +204,10 @@ impl Metered {
 
 impl Drop for Metered {
     fn drop(&mut self) {
+        self.decrypt_buffered_tls();
         if let Either::Right(tls) = &mut self.inner {
-            // Account for any already-decrypted TLS plaintext queued behind the slice
-            // `poll_fill_buf` exposed so closing with buffered replies never undercounts.
+            // Account for any already-decrypted TLS plaintext (including complete records
+            // buffered below TLS before close) beyond what `poll_fill_buf` exposed.
             let mut total = 0usize;
             let mut sink = [0u8; 4096];
             while let Ok(n) = io::Read::read(&mut tls.get_mut().1.reader(), &mut sink) {
@@ -1929,6 +1974,72 @@ mod tests {
         let expected = (greeting.len() + reply1.len() + reply2.len()) as u64;
         assert_eq!(usage.used(), expected);
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_tls_with_large_buffered_pipelined_reply_charges_all_received_bytes() {
+        use infinidysk_testkit::Corpus;
+
+        let corpus = Corpus::generate(1025, 1, 12 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len() as u64;
+        assert!(wire_len > 8 * 1024);
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        conn.send_stat(&id).unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        // Let both the STAT reply and the >12 KiB TLS BODY record arrive in the socket
+        // buffer so the 128 KiB ciphertext BufReader pulls both in before STAT is parsed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        conn.read_stat().await.unwrap();
+        let after_stat = usage.used();
+        assert!(after_stat > after_greeting);
+        drop(conn);
+        assert!(
+            usage.used() >= after_greeting + wire_len,
+            "buffered TLS BODY record ({wire_len} B) must be accounted on close: got {} after_greeting={after_greeting} after_stat={after_stat}",
+            usage.used()
+        );
+    }
+
+    #[tokio::test]
+    async fn tls_queued_plaintext_is_not_treated_as_empty_buffer() {
+        use infinidysk_testkit::Corpus;
+
+        let corpus = Corpus::generate(1025, 1, 32 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        // Let multiple 16 KiB TLS records arrive before reading the first exposed slice.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let first_len = conn.stream.fill_buf().await.unwrap().len();
+        assert!(first_len > 0);
+        conn.stream.consume(first_len);
+        assert_eq!(conn.stream.accounted, 0);
+        // More decrypted or buffered TLS records remain, so the buffer is not empty.
+        assert!(!conn.stream.is_buffer_empty());
     }
 
     #[tokio::test]
