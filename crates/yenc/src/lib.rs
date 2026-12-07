@@ -72,17 +72,40 @@ pub fn encode(src: &[u8], line_size: u16) -> Vec<u8> {
 ///
 /// Pass `0` as `crc` for the first chunk.
 pub fn crc32(crc: u32, data: &[u8]) -> u32 {
-    #[cfg(target_arch = "aarch64")]
-    if let Some(crc) = crc_chain::one_chain(crc, data) {
-        return crc;
+    use std::sync::atomic::{AtomicPtr, Ordering};
+
+    type CrcFn = fn(u32, &[u8]) -> u32;
+
+    fn crc32fast_crc(crc: u32, data: &[u8]) -> u32 {
+        let mut hasher = crc32fast::Hasher::new_with_initial(crc);
+        hasher.update(data);
+        hasher.finalize()
     }
-    #[cfg(target_arch = "x86_64")]
-    if let Some(crc) = crc_fold::fold(crc, data) {
-        return crc;
+
+    fn resolve(crc: u32, data: &[u8]) -> u32 {
+        let selected: CrcFn = {
+            #[cfg(target_arch = "aarch64")]
+            {
+                crc_chain::select().unwrap_or(crc32fast_crc)
+            }
+            #[cfg(target_arch = "x86_64")]
+            {
+                crc_fold::select().unwrap_or(crc32fast_crc)
+            }
+            #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+            {
+                crc32fast_crc
+            }
+        };
+        CRC_FN.store(selected as *mut (), Ordering::Relaxed);
+        selected(crc, data)
     }
-    let mut hasher = crc32fast::Hasher::new_with_initial(crc);
-    hasher.update(data);
-    hasher.finalize()
+
+    static CRC_FN: AtomicPtr<()> = AtomicPtr::new(resolve as *mut ());
+    let ptr = CRC_FN.load(Ordering::Relaxed);
+    // SAFETY: `CRC_FN` is only ever initialized or written with a valid `CrcFn` pointer.
+    let func: CrcFn = unsafe { core::mem::transmute(ptr) };
+    func(crc, data)
 }
 
 #[cfg(test)]
