@@ -12,7 +12,8 @@ use rustls::pki_types::ServerName;
 use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
 };
 use tokio::net::TcpStream;
 use tokio::time::timeout;
@@ -42,7 +43,7 @@ const ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// only loses the reply.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
 
-type Stream = Either<TcpStream, TlsStream<TcpStream>>;
+type Stream = Either<BufReader<TcpStream>, TlsStream<BufReader<TcpStream>>>;
 
 /// Tries `addrs` in order, one at a time, until one connects by `deadline`. The last
 /// address gets all the time left.
@@ -117,6 +118,25 @@ struct Metered {
     usage: Option<Arc<Usage>>,
     unpaid: u64,
     link: Arc<Link>,
+}
+
+impl AsyncBufRead for Metered {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        // Safety/pinning: `Metered` is `Unpin`, so `get_mut()` is safe.
+        Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+    }
+
+    fn consume(mut self: Pin<&mut Self>, amt: usize) {
+        Pin::new(&mut self.inner).consume(amt);
+        if amt > 0 {
+            let read = amt as u64;
+            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            if let Some(usage) = &self.usage {
+                usage.add(read);
+            }
+            self.unpaid += read;
+        }
+    }
 }
 
 impl AsyncRead for Metered {
@@ -538,7 +558,7 @@ impl Endpoint {
 /// names another article than the one its request asked for fails as
 /// [`Error::WrongArticle`].
 pub struct Connection {
-    stream: BufReader<Metered>,
+    stream: Metered,
     line: Vec<u8>,
     write_buf: Vec<u8>,
     /// Message-ids of the requests sent or queued and not yet answered, oldest first.
@@ -563,7 +583,7 @@ impl Connection {
     }
 
     pub(crate) fn link(&self) -> &Arc<Link> {
-        &self.stream.get_ref().link
+        &self.stream.link
     }
 
     /// Connects, reads the greeting and authenticates.
@@ -614,6 +634,7 @@ impl Connection {
         };
         let tunneled = Instant::now();
         *stage = Stage::Tls;
+        let tcp = BufReader::with_capacity(READ_BUFFER_LEN, tcp);
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
             Some((connector, name)) => Either::Right(
@@ -631,15 +652,12 @@ impl Connection {
         let secured = Instant::now();
 
         let mut conn = Self {
-            stream: BufReader::with_capacity(
-                READ_BUFFER_LEN,
-                Metered {
-                    inner: stream,
-                    usage: endpoint.usage.clone(),
-                    unpaid: 0,
-                    link: Arc::new(Link::new()),
-                },
-            ),
+            stream: Metered {
+                inner: stream,
+                usage: endpoint.usage.clone(),
+                unpaid: 0,
+                link: Arc::new(Link::new()),
+            },
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
             pending: VecDeque::new(),
@@ -794,7 +812,7 @@ impl Connection {
         let _ = timeout(QUIT_WAIT, async {
             self.flush().await?;
             self.read_status().await?;
-            self.stream.get_mut().shutdown().await?;
+            self.stream.shutdown().await?;
             Ok::<(), Error>(())
         })
         .await;
@@ -805,7 +823,7 @@ impl Connection {
         if self.write_buf.is_empty() {
             return Ok(());
         }
-        let stream = self.stream.get_mut();
+        let stream = &mut self.stream;
         timeout(self.timeout, async {
             stream.write_all(&self.write_buf).await?;
             stream.flush().await
@@ -901,9 +919,15 @@ impl Connection {
             checked = true;
         }
 
-        let mut sink = Sink::Owned(Vec::with_capacity(
-            expected.min(MAX_DECODED_LEN) + DECODE_SLACK,
-        ));
+        // Avoid pre-allocating `file_size` (up to 32 MiB) when a multipart `=ypart ` line
+        // was split across read boundaries; the control-line handler allocates `fits` once
+        // `=ypart` is parsed.
+        let initial_cap = if checked || part.is_none() {
+            expected.min(MAX_DECODED_LEN) + DECODE_SLACK
+        } else {
+            0
+        };
+        let mut sink = Sink::Owned(Vec::with_capacity(initial_cap));
         // Decoded bytes kept, and of those, published to `progress`.
         let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
@@ -982,7 +1006,9 @@ impl Connection {
                                 (offset, expected) = (begin, len);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
                                 sink.with(|data| {
-                                    if data.is_empty() && data.capacity() > fits {
+                                    if data.is_empty()
+                                        && (data.capacity() == 0 || data.capacity() > fits)
+                                    {
                                         *data = Vec::with_capacity(fits);
                                     }
                                 });
@@ -1058,9 +1084,7 @@ impl Connection {
 
     /// Buffered bytes, reading more from the socket if none are buffered.
     async fn fill(&mut self) -> Result<&[u8], Error> {
-        if self.stream.buffer().is_empty() {
-            self.pay().await;
-        }
+        self.pay().await;
         let buf = timeout(self.timeout, self.stream.fill_buf())
             .await
             .map_err(|_| Error::Timeout)??;
@@ -1092,10 +1116,13 @@ impl Connection {
     /// so a slow limit never fails a healthy connection.
     async fn pay(&mut self) {
         if let Some(bandwidth) = &self.bandwidth
-            && self.stream.get_ref().unpaid > 0
+            && self.stream.unpaid > 0
         {
-            let unpaid = std::mem::take(&mut self.stream.get_mut().unpaid);
-            let link = &self.stream.get_ref().link;
+            let unpaid = std::mem::take(&mut self.stream.unpaid);
+            if !bandwidth.is_limited() {
+                return;
+            }
+            let link = &self.stream.link;
             let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
             link.set(Phase::Bandwidth);
             bandwidth.take(unpaid).await;
@@ -1416,7 +1443,7 @@ mod tests {
         let mut conn = Connection::connect(&endpoint).await.unwrap();
         let debt = usage.used();
         assert!(debt > 0);
-        assert_eq!(conn.stream.get_ref().unpaid, debt);
+        assert_eq!(conn.stream.unpaid, debt);
 
         let mut payment = Box::pin(conn.pay());
         std::future::poll_fn(|context| {
@@ -1426,7 +1453,7 @@ mod tests {
         .await;
         bandwidth.set_limit(None);
         payment.await;
-        assert_eq!(conn.stream.get_ref().unpaid, 0);
+        assert_eq!(conn.stream.unpaid, 0);
         assert_eq!(usage.used(), debt);
     }
 
@@ -1462,5 +1489,94 @@ mod tests {
         ] {
             assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn split_ypart_across_reads_decodes_without_oversized_preallocation() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"hello split ypart";
+        let encoded: Vec<u8> = payload.iter().map(|&b| b.wrapping_add(42)).collect();
+        let crc = crc32(0, payload);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"200 ready\r\n").await.unwrap();
+            let mut req = [0u8; 128];
+            let _ = sock.read(&mut req).await.unwrap();
+            // Split right inside `=ypart `.
+            sock.write_all(
+                b"222 0 <split@test>\r\n=ybegin part=1 total=100 line=128 size=500000000 name=a.bin\r\n=yp",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut rest = format!("art begin=1 end={}\r\n", payload.len()).into_bytes();
+            rest.extend_from_slice(&encoded);
+            rest.extend_from_slice(
+                format!(
+                    "\r\n=yend size={} part=1 pcrc32={crc:08x}\r\n.\r\n",
+                    payload.len()
+                )
+                .as_bytes(),
+            );
+            sock.write_all(&rest).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn.body("split@test").await.unwrap();
+        assert_eq!(body.data.as_ref(), payload);
+        assert_eq!(body.offset, 0);
+        assert_eq!(body.announced, payload.len() as u64);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_up_does_not_consume_or_meter_buffered_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notice = b"400 idle timeout\r\n";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"200 ready\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(notice).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        assert_eq!(conn.stream.unpaid, after_greeting);
+
+        // `hung_up()` wakes on the unasked notice without consuming or metering it.
+        conn.hung_up().await;
+        assert_eq!(usage.used(), after_greeting);
+        assert_eq!(conn.stream.unpaid, after_greeting);
+
+        // Reading the notice consumes those exact buffered bytes and meters them once.
+        let reason = conn.hang_up_reason().await;
+        assert!(matches!(reason, Error::Status { code: 400, .. }));
+        assert_eq!(usage.used(), after_greeting + notice.len() as u64);
+        assert_eq!(conn.stream.unpaid, after_greeting + notice.len() as u64);
+        server.await.unwrap();
     }
 }
