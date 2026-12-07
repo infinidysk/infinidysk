@@ -13,7 +13,7 @@ use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
 use crate::downloads::{Demand, Downloads};
 use crate::missing::Missing;
-use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
+use crate::pool::{Command, Failure, Guarded, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress};
 
@@ -825,18 +825,41 @@ impl Client {
                     skipped = true;
                     continue;
                 }
-                let Some(attempt) = entry.breaker.attempt(force) else {
+                if !entry.breaker.may_attempt(force) {
                     skipped = true;
                     continue;
-                };
-                attempted = true;
+                }
                 let tag = Tag {
                     provider: entry.id,
                     stats: Some(Arc::clone(&entry.stats)),
                     sink: Some(Arc::clone(&self.sink)),
                     ..base.clone()
                 };
-                let result = entry.provider.pool.fetch(command, message_id, &tag).await;
+                let (result, attempt) = match entry
+                    .provider
+                    .pool
+                    .fetch_guarded(command, message_id, &tag, &entry.breaker, force)
+                    .await
+                {
+                    Guarded::Skipped => {
+                        skipped = true;
+                        continue;
+                    }
+                    Guarded::Unattempted(failure) => {
+                        attempted = true;
+                        match failure {
+                            Failure::Request(Error::Closed) if entry.provider.pool.is_closing() => {
+                                retired = true;
+                            }
+                            _ => skipped = true,
+                        }
+                        continue;
+                    }
+                    Guarded::Finished { result, attempt } => {
+                        attempted = true;
+                        (result, attempt)
+                    }
+                };
                 if let Err(Failure::Request(
                     error @ (Error::Status { .. } | Error::Protocol | Error::WrongArticle),
                 )) = &result
@@ -1450,7 +1473,7 @@ mod tests {
             !fetch.is_finished(),
             "read-ahead stays queued past stream_wait while unpromoted"
         );
-        demand.promote();
+        let _blocker = demand.block();
         tokio::time::sleep(Duration::from_millis(30)).await;
         drop(held);
         let body = fetch.await.unwrap().unwrap();
@@ -1472,7 +1495,7 @@ mod tests {
             }
         });
         tokio::time::sleep(Duration::from_millis(30)).await;
-        demand.promote();
+        let _blocker = demand.block();
         let result = tokio::time::timeout(Duration::from_secs(2), timed_out)
             .await
             .expect("promoted wait times out after stream_wait")
@@ -1480,6 +1503,160 @@ mod tests {
         assert!(matches!(result, Err(Error::Unavailable)));
         drop(held);
         assert_eq!(downloads.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn read_ahead_permit_wait_does_not_reserve_recovery_probe_from_live_reads() {
+        let corpus = Corpus::generate(1025, 2, 1024);
+        // Primary has both articles; fallback has neither.
+        let primary = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let fallback = LoopbackServer::start([]).await.unwrap();
+        let downloads = Downloads::new(1);
+
+        let mut p0 = timed(
+            &primary,
+            &downloads,
+            Duration::from_secs(5),
+            Duration::from_millis(120),
+        );
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = timed(
+            &fallback,
+            &downloads,
+            Duration::from_secs(5),
+            Duration::from_millis(120),
+        );
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        // Trip primary's breaker and lapse its cooldown so exactly one recovery probe is due.
+        {
+            let providers = client.snapshot();
+            let breaker = &providers[0].breaker;
+            assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+            breaker.lapse();
+            assert!(breaker.probe_due());
+        }
+
+        // Hold the only slot and queue a speculative read-ahead past `stream_wait`.
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let ra_demand = Demand::read_ahead();
+        let ra = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[1].message_id.clone();
+            let demand = ra_demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        assert!(
+            client.snapshot()[0].breaker.probe_due(),
+            "queued read-ahead must not hold the circuit-breaker probe"
+        );
+
+        // A live blocking read arrives and a slot frees: it must probe primary and succeed
+        // instead of skipping primary and missing on fallback.
+        let live = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        drop(held);
+
+        let body = tokio::time::timeout(Duration::from_secs(2), live)
+            .await
+            .expect("live read probes the recovered primary")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data[..1024]);
+        assert!(!client.snapshot()[0].breaker.is_open());
+
+        let ra_body = tokio::time::timeout(Duration::from_secs(2), ra)
+            .await
+            .expect("read-ahead finishes after primary closes its breaker")
+            .unwrap()
+            .unwrap();
+        assert_eq!(ra_body.data, corpus.data[1024..]);
+        assert_eq!(downloads.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn promotion_during_worker_setup_gets_full_stream_wait_budget() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        // Handshake takes 650ms across the single connection slot; prewarm starts it.
+        let server = LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            Impairment {
+                handshake_delay: Duration::from_millis(650),
+                ..Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let downloads = Downloads::new(2);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let mut p = provider(&server, &downloads);
+        p.pool = Pool::new(endpoint, config, Arc::clone(&downloads))
+            .unwrap()
+            .with_stream_wait(Duration::from_millis(500));
+        let client = Arc::new(Client::new([p]));
+
+        // Start a prewarm so the only connection slot is connecting for ~650ms.
+        let prewarm = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.prewarm(1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        // Read-ahead immediately gets a permit and waits in `Pool::worker` for prewarm.
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+
+        // Promote after ~350ms: ~300ms remain until prewarm completes, well inside the 500ms
+        // budget if the budget starts at promotion rather than when the permit arrived.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let _blocker = demand.block();
+
+        let body = tokio::time::timeout(Duration::from_secs(2), fetch)
+            .await
+            .expect("promoted fetch must wait out the remaining prewarm within its 500ms budget")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        prewarm.await.unwrap();
+        assert_eq!(downloads.available_permits(), 2);
     }
 
     #[tokio::test]
@@ -1537,7 +1714,7 @@ mod tests {
         arrived0.await.unwrap();
 
         // Promote while in flight on primary, and queue two read-ahead fetches behind it.
-        failover_demand.promote();
+        let _failover_blocker = failover_demand.block();
         let ra1_demand = Demand::read_ahead();
         let ra1 = tokio::spawn({
             let client = Arc::clone(&client);

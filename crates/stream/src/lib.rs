@@ -18,7 +18,7 @@ use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
 use infinidysk_nntp::{
-    Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
+    Blocker, Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
 };
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
@@ -342,6 +342,8 @@ struct Fetch {
     urgent: Option<Arc<Notify>>,
     /// Promotes this fetch from read-ahead to blocking when the reader reaches it.
     demand: Option<Demand>,
+    /// Active blocking claim held while this reader waits on this fetch.
+    blocker: Option<Blocker>,
     /// What it waits on, for pre-response hedging and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
 }
@@ -762,13 +764,15 @@ impl SegmentReader {
                 self.next,
                 self.strict,
             );
-            let (mode, demand) = if strict {
-                (Mode::Strict, None)
+            let (mode, demand, blocker) = if strict {
+                (Mode::Strict, None, None)
             } else if index == read_index {
-                (Mode::Stream(Demand::blocking()), None)
+                let demand = Demand::read_ahead();
+                let blocker = demand.block();
+                (Mode::Stream(demand), None, Some(blocker))
             } else {
                 let demand = Demand::read_ahead();
-                (Mode::Stream(demand.clone()), Some(demand))
+                (Mode::Stream(demand.clone()), Some(demand), None)
             };
             if !strict
                 && !client.may_repair(match &hole.omitted {
@@ -796,6 +800,7 @@ impl SegmentReader {
                     partial: None,
                     urgent: None,
                     demand,
+                    blocker,
                     wait: None,
                 });
                 self.next += 1;
@@ -873,6 +878,7 @@ impl SegmentReader {
                 partial,
                 urgent,
                 demand,
+                blocker,
                 wait,
             });
             self.next += 1;
@@ -939,6 +945,8 @@ impl SegmentReader {
             tx,
             wanted: Arc::clone(&wanted),
         };
+        let demand = Demand::read_ahead();
+        let blocker = demand.block();
         let task = tokio::spawn(async move {
             probe.step(Step::Bypassed);
             let started = Instant::now();
@@ -953,7 +961,7 @@ impl SegmentReader {
                 Some(&probe),
                 Some(progress),
                 &hole,
-                Mode::Stream(Demand::blocking()),
+                Mode::Stream(demand),
             )
             .await?;
             Ok(((data, None, filled), started.elapsed()))
@@ -974,6 +982,7 @@ impl SegmentReader {
             partial: Some(Partial::new(rx, wanted)),
             urgent: None,
             demand: None,
+            blocker: Some(blocker),
             wait,
         };
     }
@@ -991,7 +1000,7 @@ impl SegmentReader {
         if let Some(demand) = head.demand.take()
             && !head.task.is_finished()
         {
-            demand.promote();
+            head.blocker = Some(demand.block());
         }
         let first = !head.waited;
         if first && let Some(watch) = &self.watch {

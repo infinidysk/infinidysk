@@ -53,6 +53,18 @@ impl Breaker {
                 .is_some_and(|until| Instant::now() >= until)
     }
 
+    /// Snapshot of whether [`attempt`](Self::attempt) would admit a request right now,
+    /// without reserving the probe slot.
+    pub(crate) fn may_attempt(&self, force: bool) -> bool {
+        let state = self.lock();
+        let now = Instant::now();
+        match state.open_until {
+            None => true,
+            Some(until) if now >= until && !state.probing => true,
+            _ => force,
+        }
+    }
+
     /// `None` while open and not probing. `force` admits regardless.
     pub(crate) fn attempt(&self, force: bool) -> Option<Attempt<'_>> {
         let probe = self.lock().admit(force, Instant::now())?;

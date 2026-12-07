@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Body, Client, Demand, Error, Expect, Progress, Workload};
+use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
@@ -410,18 +410,18 @@ impl Cache {
             progress.clone(),
         );
         let landed = flight.await;
-        if joined.is_some()
-            && let Some(demand) = priority.demand()
-        {
-            demand.unfollow();
-        }
-        let Some(Joined { expect: theirs }) = joined else {
+        let Some(Joined {
+            expect: theirs,
+            follow,
+        }) = joined
+        else {
             let (entry, from_disk) = landed?;
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
             }
             return Ok(entry.data);
         };
+        drop(follow);
         // Another reader's fetch checked its own layout, not this one.
         match landed {
             Ok((entry, _)) if entry.fits(expect) => {
@@ -551,16 +551,23 @@ impl Cache {
             })
         {
             drop(inflight);
-            if let (Some(demand), Some(leader_demand)) = (priority.demand(), leader_demand) {
-                demand.follow(&leader_demand);
-            }
+            let follow = match (priority.demand(), leader_demand) {
+                (Some(demand), Some(leader_demand)) => Some(demand.follow(&leader_demand)),
+                _ => None,
+            };
             if let Some(probe) = probe {
                 probe.step(Step::Joined { flight: generation });
                 if let (Some(wait), Some(leader)) = (&probe.wait, leader) {
                     wait.follow(leader);
                 }
             }
-            return (flight, Some(Joined { expect: theirs }));
+            return (
+                flight,
+                Some(Joined {
+                    expect: theirs,
+                    follow,
+                }),
+            );
         }
         inflight.generation += 1;
         let generation = inflight.generation;
@@ -629,9 +636,11 @@ impl Cache {
     }
 }
 
-/// A fetch another reader had already started, and the expectation it fetches with.
+/// A fetch another reader had already started, the expectation it fetches with, and
+/// the follow guard that releases our blocking claim on it when this wait ends.
 struct Joined {
     expect: Option<Expect>,
+    follow: Option<FollowGuard>,
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader
