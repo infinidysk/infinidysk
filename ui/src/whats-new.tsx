@@ -129,7 +129,10 @@ function breakingSections(release: Release) {
 function ReleaseHighlights({ release, breakingOnly = false }: { release: Release; breakingOnly?: boolean }) {
   const { t } = useTranslation();
   const breaking = breakingSections(release);
-  const features = breakingOnly ? [] : release.sections.filter((s) => s.kind === "features" && s.changes.length > 0);
+  const featureSections = breakingOnly ? [] : release.sections.filter((s) => s.kind === "features" && s.changes.length > 0);
+  // Merge repeated Features headings so the cap applies to the whole release, not to each heading.
+  const first = featureSections[0];
+  const features: ReleaseSection[] = first ? [{ ...first, changes: featureSections.flatMap((s) => s.changes) }] : [];
   const fixes = release.sections
     .filter((s) => s.kind === "fixes")
     .reduce((sum, s) => sum + s.changes.length, 0);
