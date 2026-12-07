@@ -19,16 +19,27 @@ pub(crate) const DOT_CR: i32 = 5;
 /// After an `=` at the start of a line: a `y` makes it a control line.
 pub(crate) const LINE_EQ: i32 = 6;
 
-/// Decodes one byte of a dot-stuffed body. `out` must have spare capacity for one byte.
-#[inline]
-pub(crate) fn step(byte: u8, out: &mut Vec<u8>, state: &mut DecoderState) -> DecodeEnd {
+/// Decodes one byte of a dot-stuffed body, writing at most one byte to `*out` and advancing
+/// `*out`.
+///
+/// SAFETY: `*out` must be writable for at least one byte.
+#[expect(
+    clippy::inline_always,
+    reason = "small state machine step called in tight scalar and pre-DATA loops"
+)]
+#[inline(always)]
+pub(crate) unsafe fn step_ptr(byte: u8, out: &mut *mut u8, state: &mut DecoderState) -> DecodeEnd {
     let prev = state.0;
     if prev == LINE_EQ && byte == b'y' {
         state.0 = DATA;
         return DecodeEnd::Control;
     }
     if matches!(prev, ESC | LINE_EQ) {
-        out.push(byte.wrapping_sub(106));
+        // SAFETY: caller guarantees `*out` is writable for one byte.
+        unsafe {
+            (*out).write(byte.wrapping_sub(106));
+            *out = (*out).add(1);
+        }
         state.0 = if byte == b'\r' { CR } else { DATA };
         return DecodeEnd::None;
     }
@@ -45,26 +56,40 @@ pub(crate) fn step(byte: u8, out: &mut Vec<u8>, state: &mut DecoderState) -> Dec
         (_, b'\r') => CR,
         (_, b'\n') => DATA,
         _ => {
-            out.push(byte.wrapping_sub(42));
+            // SAFETY: caller guarantees `*out` is writable for one byte.
+            unsafe {
+                (*out).write(byte.wrapping_sub(42));
+                *out = (*out).add(1);
+            }
             DATA
         }
     };
     DecodeEnd::None
 }
 
-/// Decodes `src` byte by byte and stops after an end marker. The caller caps `src` to the
-/// spare capacity of `out`.
+/// Decodes `src` byte by byte and stops after an end marker. Consumes at most the spare
+/// capacity of `out`.
 pub(crate) fn decode_incremental(
     src: &[u8],
     out: &mut Vec<u8>,
     state: &mut DecoderState,
 ) -> (usize, DecodeEnd) {
+    let base_len = out.len();
+    let src = &src[..src.len().min(out.capacity() - base_len)];
+    // SAFETY: `base_len <= out.capacity()`.
+    let start = unsafe { out.as_mut_ptr().add(base_len) };
+    let mut ptr = start;
     for (index, &byte) in src.iter().enumerate() {
-        let end = step(byte, out, state);
+        // SAFETY: `src.len()` is capped to spare capacity, and each step writes at most one byte.
+        let end = unsafe { step_ptr(byte, &mut ptr, state) };
         if end != DecodeEnd::None {
+            // SAFETY: `ptr` advanced within spare capacity and initialized every byte before it.
+            unsafe { out.set_len(base_len + ptr.offset_from_unsigned(start)) };
             return (index + 1, end);
         }
     }
+    // SAFETY: `ptr` advanced within spare capacity and initialized every byte before it.
+    unsafe { out.set_len(base_len + ptr.offset_from_unsigned(start)) };
     (src.len(), DecodeEnd::None)
 }
 

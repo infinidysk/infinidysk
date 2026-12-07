@@ -16,9 +16,15 @@ pub(crate) const NEED: usize = BLOCK + 1;
 /// Shortest tail decoded as a block instead of by scalar steps.
 const MIN_TAIL: usize = 8;
 
+/// One 16-byte shuffle entry in the compaction table, 16-byte aligned so legacy SSE
+/// instructions can fold table loads directly into `pshufb`.
+#[repr(C, align(16))]
+#[derive(Clone, Copy)]
+pub(crate) struct LutEntry([u8; 16]);
+
 /// rapidyenc's compaction table, 32768 entries: for a 15-bit delete mask, the shuffle that
 /// moves the bytes to keep to the front.
-pub(crate) type Lut = *const [u8; 16];
+pub(crate) type Lut = *const LutEntry;
 type BlocksFn = unsafe fn(*const u8, usize, *mut u8, Lut) -> (usize, usize, bool);
 type TailFn = unsafe fn(*const u8, usize, *mut u8, Lut) -> Option<(usize, bool)>;
 
@@ -123,13 +129,13 @@ pub(crate) fn best() -> Option<Supported> {
 }
 
 /// The table behind [`Lut`], built on first use.
-static LUT: LazyLock<Box<[[u8; 16]]>> = LazyLock::new(|| {
-    let mut table = vec![[0x80u8; 16]; 1 << 15].into_boxed_slice();
+static LUT: LazyLock<Box<[LutEntry]>> = LazyLock::new(|| {
+    let mut table = vec![LutEntry([0x80u8; 16]); 1 << 15].into_boxed_slice();
     for (mask, entry) in table.iter_mut().enumerate() {
         let mut kept = 0;
         for bit in 0..16u8 {
             if mask & (1 << bit) == 0 {
-                entry[kept] = bit;
+                entry.0[kept] = bit;
                 kept += 1;
             }
         }
@@ -236,12 +242,24 @@ pub(crate) fn decode_incremental(
     let mut used = 0;
     loop {
         // The kernels start in the DATA state.
-        while used < src.len() && state.0 != DATA {
-            let end = scalar::step(src[used], dst, state);
-            used += 1;
-            if end != DecodeEnd::None {
-                return (used, end);
+        if used < src.len() && state.0 != DATA {
+            let base_len = dst.len();
+            // SAFETY: `base_len <= dst.capacity()`.
+            let start = unsafe { dst.as_mut_ptr().add(base_len) };
+            let mut ptr = start;
+            while used < src.len() && state.0 != DATA {
+                // SAFETY: `src` was capped to initial spare capacity, and output never exceeds
+                // input, so `ptr` stays within `dst`'s spare capacity.
+                let end = unsafe { scalar::step_ptr(src[used], &mut ptr, state) };
+                used += 1;
+                if end != DecodeEnd::None {
+                    // SAFETY: `ptr` initialized `ptr - start` bytes in spare capacity.
+                    unsafe { dst.set_len(base_len + ptr.offset_from_unsigned(start)) };
+                    return (used, end);
+                }
             }
+            // SAFETY: `ptr` initialized `ptr - start` bytes in spare capacity.
+            unsafe { dst.set_len(base_len + ptr.offset_from_unsigned(start)) };
         }
         let rest = src.len() - used;
         if rest < NEED {
@@ -261,6 +279,7 @@ pub(crate) fn decode_incremental(
                     unsafe { dst.set_len(dst.len() + written) };
                     used = src.len();
                     state.0 = exit_state(esc, &src[used - 3..]);
+                    return (used, DecodeEnd::None);
                 }
             }
             break;

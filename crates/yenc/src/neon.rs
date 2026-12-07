@@ -225,34 +225,60 @@ unsafe fn blocks(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, 
 unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option<(usize, bool)> {
     let bits = load16(&BITS);
     let crlf = load16(&CRLF);
-    let veq = vdupq_n_u8(b'=');
+    let (v42, v106, veq) = (vdupq_n_u8(42), vdupq_n_u8(106), vdupq_n_u8(b'='));
     // SAFETY: the caller guarantees the 64-byte read.
     let input = unsafe { vld1q_u8_x4(window) };
     let input = [input.0, input.1, input.2, input.3];
     let eq = input.map(|lane| vceqq_u8(lane, veq));
     let special = [0, 1, 2, 3].map(|lane| vqtbx1q_u8(eq[lane], crlf, input[lane]));
-    let [special, eq] = [special, eq].map(|m| {
+    let [special, eq_bits] = [special, eq].map(|m| {
         vpaddq_u8(
             vpaddq_u8(vandq_u8(m[0], bits), vandq_u8(m[1], bits)),
             vpaddq_u8(vandq_u8(m[2], bits), vandq_u8(m[3], bits)),
         )
     });
-    let lanes = vreinterpretq_u64_u8(vpaddq_u8(special, eq));
+    let lanes = vreinterpretq_u64_u8(vpaddq_u8(special, eq_bits));
     // The first `skip` bytes were consumed before this call reached the tail.
     let live = !0u64 << skip;
     let mask = vgetq_lane_u64::<0>(lanes) & live;
-    let mask_eq = vgetq_lane_u64::<1>(lanes) & live;
-    // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside the
-    // window with two window bytes before it. The window ends where the call ends.
-    let dots = unsafe { stuffed_dots(window, (mask & !mask_eq) << 2, true) }?;
+    let full_eq = vgetq_lane_u64::<1>(lanes);
+    let mask_eq = full_eq & live;
+    let breaks = mask & !mask_eq;
+    let starts = (breaks & (breaks << 1)) << 1;
+    let dots = if starts == 0 {
+        0
+    } else {
+        // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside the
+        // window with two window bytes before it. The window ends where the call ends.
+        unsafe { stuffed_dots(window, starts, true) }?
+    };
     // Deleting the skipped bytes too leaves only the tail's output. Each group's store
     // then ends inside the tail's length, or inside 16 bytes for a shorter tail.
     let remove = mask | dots | !live;
     // SAFETY: the caller guarantees the read, the table and `max(64 - skip, 16)` writable
-    // bytes, which the stores above stay inside. The end pointer comes from `dst`.
+    // bytes, which the stores below stay inside. The end pointer comes from `dst`.
     unsafe {
-        let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, mask_eq << 1);
-        Some((end.offset_from_unsigned(dst), esc))
+        let decoded = if mask_eq == 0 {
+            input.map(|lane| vsubq_u8(lane, v42))
+        } else {
+            let shifted = mask_eq << 1;
+            if mask & shifted != 0 || ((full_eq << 1) & live) != shifted {
+                let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, shifted);
+                return Some((end.offset_from_unsigned(dst), esc));
+            }
+            let zero = vdupq_n_u8(0);
+            [
+                vsubq_u8(input[0], vbslq_u8(vextq_u8::<15>(zero, eq[0]), v106, v42)),
+                vsubq_u8(input[1], vbslq_u8(vextq_u8::<15>(eq[0], eq[1]), v106, v42)),
+                vsubq_u8(input[2], vbslq_u8(vextq_u8::<15>(eq[1], eq[2]), v106, v42)),
+                vsubq_u8(input[3], vbslq_u8(vextq_u8::<15>(eq[2], eq[3]), v106, v42)),
+            ]
+        };
+        let deleted = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vreinterpret_u8_u64(
+            vdup_n_u64(remove),
+        ))));
+        let end = compact_block(dst, lut, remove, deleted, decoded);
+        Some((end.offset_from_unsigned(dst), mask_eq >> 63 != 0))
     }
 }
 

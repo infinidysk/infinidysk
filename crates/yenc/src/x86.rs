@@ -4,21 +4,22 @@
 
 use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
-    _mm_cvtsi64_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8, _mm_or_si128,
-    _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
+    _mm_cvtsi64_si128, _mm_load_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8,
+    _mm_or_si128, _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
     _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
     _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
     _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
     _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
     _mm256_movemask_epi8, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
-    _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
+    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8,
+    _mm256_testz_si256,
 };
 
 use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffed_dots};
 
 pub(crate) static SSSE3: Kernel = Kernel {
     blocks: blocks_ssse3,
-    tail,
+    tail: tail_ssse3,
     table: true,
 };
 
@@ -28,7 +29,7 @@ pub(crate) static SSSE3: Kernel = Kernel {
 /// (`compact_block_loads_first`).
 pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt,
-    tail,
+    tail: tail_ssse3_popcnt,
     table: true,
 };
 
@@ -48,13 +49,13 @@ pub(crate) static SSSE3_POPCNT: Kernel = Kernel {
 /// slower on a Xeon E3-1270 v2.
 pub(crate) static SSSE3_POPCNT_AHEAD: Kernel = Kernel {
     blocks: blocks_ssse3_popcnt_ahead,
-    tail,
+    tail: tail_ssse3_popcnt_ahead,
     table: true,
 };
 
 pub(crate) static AVX: Kernel = Kernel {
     blocks: blocks_avx,
-    tail,
+    tail: tail_avx,
     table: true,
 };
 
@@ -66,13 +67,13 @@ pub(crate) static SSE2: Kernel = Kernel {
 
 pub(crate) static AVX2: Kernel = Kernel {
     blocks: blocks_avx2,
-    tail,
+    tail: tail_avx2,
     table: true,
 };
 
 pub(crate) static VBMI2: Kernel = Kernel {
     blocks: blocks_vbmi2,
-    tail,
+    tail: tail_avx2,
     table: true,
 };
 
@@ -230,7 +231,7 @@ unsafe fn compact_block(
         // SAFETY: the index is below 32768, and the caller guarantees the store. A byte
         // the shuffle keeps past the new end is overwritten by the next group.
         unsafe {
-            let shuffle = _mm_loadu_si128(lut.add((mask & 0x7fff) as usize).cast());
+            let shuffle = _mm_load_si128(lut.add((mask & 0x7fff) as usize).cast());
             _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(group, shuffle));
             dst = dst.add((kept & 0xff) as usize);
         }
@@ -263,7 +264,7 @@ unsafe fn compact_block_popcnt(
         let bits = (mask >> (16 * lane)) & 0xffff;
         // SAFETY: as in `compact_block`.
         unsafe {
-            let shuffle = _mm_loadu_si128(lut.add((bits & 0x7fff) as usize).cast());
+            let shuffle = _mm_load_si128(lut.add((bits & 0x7fff) as usize).cast());
             _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(group, shuffle));
             dst = dst.add(16 - bits.count_ones() as usize);
         }
@@ -291,7 +292,7 @@ unsafe fn compact_block_loads_first(
     let bits = [0, 1, 2, 3].map(|lane| ((mask >> (16 * lane)) & 0xffff) as usize);
     // SAFETY: as in `compact_block`.
     unsafe {
-        let shuffles = bits.map(|bits| _mm_loadu_si128(lut.add(bits & 0x7fff).cast()));
+        let shuffles = bits.map(|bits| _mm_load_si128(lut.add(bits & 0x7fff).cast()));
         let packed = [0, 1, 2, 3].map(|lane| _mm_shuffle_epi8(decoded[lane], shuffles[lane]));
         let second = dst.add(16 - bits[0].count_ones() as usize);
         let third = second.add(16 - bits[1].count_ones() as usize);
@@ -348,7 +349,7 @@ unsafe fn block_from_masks(
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $compact:ident, $ahead:literal) => {
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $tail:ident, $compact:ident, $ahead:literal) => {
         /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
         /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
         /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
@@ -681,6 +682,72 @@ macro_rules! ssse3_kernel {
             }
             (pos, out, false)
         }
+
+        /// See [`Kernel::tail`].
+        #[inline(never)]
+        #[target_feature(enable = $features)]
+        unsafe fn $tail(
+            window: *const u8,
+            skip: usize,
+            dst: *mut u8,
+            lut: Lut,
+        ) -> Option<(usize, bool)> {
+            let table = special_table();
+            let fifteen = _mm_set1_epi8(15);
+            let (v42, v64, veq) = (
+                _mm_set1_epi8(42),
+                _mm_set1_epi8(64),
+                _mm_set1_epi8(b'='.cast_signed()),
+            );
+            // SAFETY: the caller guarantees the 64-byte read.
+            let input = [0, 16, 32, 48].map(|at| unsafe { _mm_loadu_si128(window.add(at).cast()) });
+            let special =
+                input.map(|x| _mm_cmpeq_epi8(x, _mm_shuffle_epi8(table, _mm_min_epu8(x, fifteen))));
+            let eq = input.map(|x| _mm_cmpeq_epi8(x, veq));
+            // The first `skip` bytes were consumed before this call reached the tail.
+            let live = !0u64 << skip;
+            let mask = bitmask(special) & live;
+            let full_eq = bitmask(eq);
+            let mask_eq = full_eq & live;
+            let breaks = mask & !mask_eq;
+            let starts = (breaks & (breaks << 1)) << 1;
+            let dots = if starts == 0 {
+                0
+            } else {
+                // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside
+                // the window with two window bytes before it. The window ends where the call ends.
+                unsafe { stuffed_dots(window, starts, true) }?
+            };
+            // Deleting the skipped bytes too leaves only the tail's output. Each group's store
+            // then ends inside the tail's length, or inside 16 bytes for a shorter tail.
+            let remove = mask | dots | !live;
+            // SAFETY: the caller guarantees the read, the table and `max(64 - skip, 16)` writable
+            // bytes, which the stores below stay inside. The end pointer comes from `dst`.
+            unsafe {
+                let decoded = if mask_eq == 0 {
+                    input.map(|x| _mm_sub_epi8(x, v42))
+                } else {
+                    let shifted = mask_eq << 1;
+                    if mask & shifted != 0 || ((full_eq << 1) & live) != shifted {
+                        let (end, esc) =
+                            block_from_masks(window, dst, lut, remove, mask_eq, shifted, 0);
+                        return Some((end.offset_from_unsigned(dst), esc));
+                    }
+                    let zero = _mm_setzero_si128();
+                    let after = [
+                        _mm_alignr_epi8::<15>(eq[0], zero),
+                        _mm_alignr_epi8::<15>(eq[1], eq[0]),
+                        _mm_alignr_epi8::<15>(eq[2], eq[1]),
+                        _mm_alignr_epi8::<15>(eq[3], eq[2]),
+                    ];
+                    [0, 1, 2, 3].map(|i| {
+                        _mm_sub_epi8(_mm_sub_epi8(input[i], v42), _mm_and_si128(after[i], v64))
+                    })
+                };
+                let end = $compact(dst, lut, remove, decoded);
+                Some((end.offset_from_unsigned(dst), mask_eq >> 63 != 0))
+            }
+        }
     };
 }
 
@@ -689,6 +756,7 @@ ssse3_kernel!(
     blocks_ssse3,
     blocks_ssse3_general,
     dense_ssse3,
+    tail_ssse3,
     compact_block,
     false
 );
@@ -697,6 +765,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
+    tail_ssse3_popcnt,
     compact_block_loads_first,
     false
 );
@@ -705,6 +774,7 @@ ssse3_kernel!(
     blocks_ssse3_popcnt_ahead,
     blocks_ssse3_popcnt_ahead_general,
     dense_ssse3_popcnt_ahead,
+    tail_ssse3_popcnt_ahead,
     compact_block_loads_first,
     true
 );
@@ -713,6 +783,7 @@ ssse3_kernel!(
     blocks_avx,
     blocks_avx_general,
     dense_avx,
+    tail_avx,
     compact_block_popcnt,
     false
 );
@@ -1415,7 +1486,9 @@ unsafe fn compact_avx2(
     // SAFETY: every offset is below `32768 * 16`, and the caller guarantees the stores. A
     // byte the shuffle keeps past the end of a group is overwritten by the next group.
     unsafe {
-        let entry = |group: u64| _mm_loadu_si128(lut.add((group & 0xffff) as usize * 8).cast());
+        #[allow(clippy::cast_ptr_alignment)]
+        // `lut` is 16-byte aligned and `group & 0xffff` is even, so `* 8` is a multiple of 16.
+        let entry = |group: u64| _mm_load_si128(lut.add((group & 0xffff) as usize * 8).cast());
         let shuffle_a =
             _mm256_inserti128_si256::<1>(_mm256_castsi128_si256(entry(twice)), entry(twice >> 16));
         let shuffle_b = _mm256_inserti128_si256::<1>(
@@ -1511,33 +1584,72 @@ unsafe fn general_block(src: *const u8, lut: Lut, cur: &mut Cursor, take: usize)
     }
 }
 
-/// See [`Kernel::tail`]. Both kernels use it: it runs once per call.
+/// See [`Kernel::tail`]. Uses AVX2 for the common plain tail and falls back to
+/// [`block_from_masks`] only for rare escaped special bytes.
 #[inline(never)]
-#[target_feature(enable = "ssse3")]
-unsafe fn tail(window: *const u8, skip: usize, dst: *mut u8, lut: Lut) -> Option<(usize, bool)> {
-    let table = special_table();
-    let fifteen = _mm_set1_epi8(15);
-    let veq = _mm_set1_epi8(b'='.cast_signed());
+#[target_feature(enable = "avx2,popcnt,bmi1")]
+unsafe fn tail_avx2(
+    window: *const u8,
+    skip: usize,
+    dst: *mut u8,
+    lut: Lut,
+) -> Option<(usize, bool)> {
+    let table = _mm256_broadcastsi128_si256(special_table());
+    let fifteen = _mm256_set1_epi8(15);
+    let (v42, v64, veq) = (
+        _mm256_set1_epi8(42),
+        _mm256_set1_epi8(64),
+        _mm256_set1_epi8(b'='.cast_signed()),
+    );
+    let wide = |lane: __m256i| u64::from(_mm256_movemask_epi8(lane).cast_unsigned());
     // SAFETY: the caller guarantees the 64-byte read.
-    let input = [0, 16, 32, 48].map(|at| unsafe { _mm_loadu_si128(window.add(at).cast()) });
-    let special =
-        input.map(|x| _mm_cmpeq_epi8(x, _mm_shuffle_epi8(table, _mm_min_epu8(x, fifteen))));
-    let eq = input.map(|x| _mm_cmpeq_epi8(x, veq));
+    let (a, b) = unsafe {
+        (
+            _mm256_loadu_si256(window.cast()),
+            _mm256_loadu_si256(window.add(32).cast()),
+        )
+    };
+    let sp_a = _mm256_cmpeq_epi8(a, _mm256_shuffle_epi8(table, _mm256_min_epu8(a, fifteen)));
+    let sp_b = _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
+    let eq_a = _mm256_cmpeq_epi8(a, veq);
+    let eq_b = _mm256_cmpeq_epi8(b, veq);
     // The first `skip` bytes were consumed before this call reached the tail.
     let live = !0u64 << skip;
-    let mask = bitmask(special) & live;
-    let mask_eq = bitmask(eq) & live;
-    // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside the
-    // window with two window bytes before it. The window ends where the call ends.
-    let dots = unsafe { stuffed_dots(window, (mask & !mask_eq) << 2, true) }?;
+    let mask = (wide(sp_a) | wide(sp_b) << 32) & live;
+    let full_eq = wide(eq_a) | wide(eq_b) << 32;
+    let mask_eq = full_eq & live;
+    let breaks = mask & !mask_eq;
+    let starts = (breaks & (breaks << 1)) << 1;
+    let dots = if starts == 0 {
+        0
+    } else {
+        // SAFETY: a candidate is two bytes after a CR or LF of the tail, so it is inside the
+        // window with two window bytes before it. The window ends where the call ends.
+        unsafe { stuffed_dots(window, starts, true) }?
+    };
     // Deleting the skipped bytes too leaves only the tail's output. Each group's store
     // then ends inside the tail's length, or inside 16 bytes for a shorter tail.
     let remove = mask | dots | !live;
     // SAFETY: the caller guarantees the read, the table and `max(64 - skip, 16)` writable
-    // bytes, which the stores above stay inside. The end pointer comes from `dst`.
+    // bytes, which the stores below stay inside. The end pointer comes from `dst`.
     unsafe {
-        let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, mask_eq << 1, 0);
-        Some((end.offset_from_unsigned(dst), esc))
+        let (mut out_a, mut out_b) = (_mm256_sub_epi8(a, v42), _mm256_sub_epi8(b, v42));
+        if mask_eq != 0 {
+            let shifted = mask_eq << 1;
+            if mask & shifted != 0 || ((full_eq << 1) & live) != shifted {
+                let (end, esc) = block_from_masks(window, dst, lut, remove, mask_eq, shifted, 0);
+                return Some((end.offset_from_unsigned(dst), esc));
+            }
+            let zero = _mm256_setzero_si256();
+            let below_a = _mm256_permute2x128_si256::<0x21>(zero, eq_a);
+            let below_b = _mm256_permute2x128_si256::<0x21>(eq_a, eq_b);
+            let after_a = _mm256_alignr_epi8::<15>(eq_a, below_a);
+            let after_b = _mm256_alignr_epi8::<15>(eq_b, below_b);
+            out_a = _mm256_sub_epi8(out_a, _mm256_and_si256(after_a, v64));
+            out_b = _mm256_sub_epi8(out_b, _mm256_and_si256(after_b, v64));
+        }
+        let end = compact_avx2(dst, lut.cast(), remove, out_a, out_b);
+        Some((end.offset_from_unsigned(dst), mask_eq >> 63 != 0))
     }
 }
 
