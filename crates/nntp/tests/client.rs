@@ -1752,3 +1752,295 @@ async fn provider_hedge_with_avoids_stalled_connection_and_cascades_to_backup() 
     slow.abort();
     primary_task.abort();
 }
+
+#[tokio::test]
+async fn provider_hedge_without_connection_id_cascades_instead_of_pipelining_sole_busy_socket() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        let (mut stream, _) = primary_listener.accept().await.unwrap();
+        stream.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(8);
+    let primary_endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let primary_pool = Pool::new(
+        primary_endpoint,
+        PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            ..provider(primary_port, 0, Some("primary"), &downloads)
+        },
+        provider(backup.addr().port(), 1, Some("backup"), &downloads),
+    ]));
+
+    let slow = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if client.stats()[0]
+                .connections
+                .first()
+                .is_some_and(|c| c.requests == 1)
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary request should be in flight");
+
+    // Unidentified hedge (the path playback calls without a connection id) must not
+    // pipeline behind the sole busy primary socket and should rescue via backup.
+    let body = client
+        .provider_hedge(&id, None, None)
+        .await
+        .expect("unidentified hedge should rescue via backup provider");
+    assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+    assert_eq!(
+        client.stats()[0].connections[0].requests,
+        1,
+        "primary's sole busy socket must not receive the hedge request"
+    );
+    assert_eq!(client.stats()[0].trips, 0);
+
+    slow.abort();
+    primary_task.abort();
+}
+
+#[tokio::test]
+async fn provider_hedge_with_bounds_wait_on_hanging_peer_handshake_and_cascades_to_backup() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        // First connection greets and holds its request; second hangs before greeting.
+        let (mut first, _) = primary_listener.accept().await.unwrap();
+        first.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = first.read(&mut buf).await;
+        let (_second, _) = primary_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(8);
+    let primary_endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let primary_pool = Pool::new(
+        primary_endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            ..provider(primary_port, 0, Some("primary"), &downloads)
+        },
+        provider(backup.addr().port(), 1, Some("backup"), &downloads),
+    ]));
+
+    let slow1 = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    let stalled_conn = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(conn) = client.stats()[0].connections.first()
+                && conn.requests == 1
+            {
+                return conn.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first primary request should be in flight");
+
+    // Start a peer task that opens the second connection and hangs waiting for greeting.
+    let hanging_peer = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id.clone();
+        async move { client.body(&id, Workload::Queue, None).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while client.stats()[0].connecting == 0 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("second primary connect should be in flight");
+
+    let started = std::time::Instant::now();
+    let body = client
+        .provider_hedge_with(&id, None, None, None, Some(stalled_conn))
+        .await
+        .expect("hedge should cascade to backup instead of waiting out hanging peer connect");
+    let elapsed = started.elapsed();
+    assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+    assert!(
+        elapsed < Duration::from_millis(650),
+        "hedge waited {elapsed:?} on hanging peer handshake, expected bounded cascade"
+    );
+
+    hanging_peer.abort();
+    slow1.abort();
+    primary_task.abort();
+}
+
+#[tokio::test]
+async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let id0 = corpus.articles[0].message_id.clone();
+    let id1 = corpus.articles[1].message_id.clone();
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        for _ in 0..2 {
+            let (mut stream, _) = primary_listener.accept().await.unwrap();
+            tasks.push(tokio::spawn(async move {
+                stream.write_all(b"200 ready\r\n").await.unwrap();
+                let mut buf = [0u8; 256];
+                let _ = stream.read(&mut buf).await;
+                tokio::time::sleep(Duration::from_secs(5)).await;
+            }));
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop(tasks);
+    });
+
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(8);
+    let primary_endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let primary_pool = Pool::new(
+        primary_endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            ..provider(primary_port, 0, Some("primary"), &downloads)
+        },
+        provider(backup.addr().port(), 1, Some("backup"), &downloads),
+    ]));
+
+    let slow0 = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id0.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    let slow1 = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id1.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+
+    // Wait until both live primary sockets are stuck in Reply past STALL_SUSPECT_AGE (500 ms).
+    let first_id = tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let conns = &client.stats()[0].connections;
+            if conns.len() == 2
+                && conns.iter().all(|c| {
+                    c.requests == 1
+                        && c.phase == Phase::Reply
+                        && c.elapsed >= Duration::from_millis(550)
+                })
+            {
+                return conns[0].id;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both primary connections should become suspected stalled");
+
+    // Excluding the first socket while the second is also suspected stalled must cascade
+    // to backup instead of pipelining onto the second stalled socket.
+    let body = client
+        .provider_hedge_with(&id0, None, None, None, Some(first_id))
+        .await
+        .expect("hedge should cascade to backup when every alternative is stalled");
+    assert_eq!(body.data.as_ref(), &corpus.data[..ARTICLE_SIZE]);
+    assert!(
+        client.stats()[0]
+            .connections
+            .iter()
+            .all(|c| c.requests == 1),
+        "stalled alternative socket must not receive the hedge request"
+    );
+    assert_eq!(client.stats()[0].trips, 0);
+
+    slow0.abort();
+    slow1.abort();
+    primary_task.abort();
+}

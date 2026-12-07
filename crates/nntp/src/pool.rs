@@ -948,17 +948,25 @@ impl Pool {
 
     /// Waits (without holding a download permit) until an idle or spare non-avoided
     /// socket is available for a `fresh` hedge, or until `fresh.fallback_at` elapses so
-    /// the hedge can pipeline on the least-loaded healthy non-avoided socket.
+    /// the hedge can pipeline on a healthy fallback socket. If no healthy fallback exists
+    /// (including when a peer handshake hangs past `PEER_CONNECT_PATIENCE`), fails as
+    /// [`Error::Unavailable`] so the client can try the next provider.
     async fn wait_fresh_ready(
         &self,
         fresh: Fresh,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(), Failure> {
+        let mut peer_wait_since: Option<tokio::time::Instant> = None;
+        let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
+        let stall_age = STALL_SUSPECT_AGE
+            .min(self.endpoint.timeout() / 2)
+            .max(Duration::from_millis(1));
         loop {
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
             let now = tokio::time::Instant::now();
-            let held = {
+            let peer_expired = peer_wait_since.is_some_and(|since| now >= since + peer_patience);
+            let (held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
@@ -993,19 +1001,31 @@ impl Pool {
                         Failure::Connect(Error::Unavailable)
                     });
                 }
+                let n = state.workers.len();
+                let has_fallback = state
+                    .workers
+                    .iter()
+                    .any(|w| fresh_fallback_candidate(w, n, fresh.avoid, stall_age));
                 if now >= fresh.fallback_at {
-                    let has_other = state.workers.iter().any(|w| fresh.avoid != Some(w.link.id));
-                    if has_other {
+                    if has_fallback {
                         return Ok(());
                     }
-                    if !state.workers.is_empty() && state.connecting == 0 {
+                    if state.connecting == 0 || peer_expired {
                         return Err(Failure::Request(Error::Unavailable));
                     }
                 }
-                held
+                let peer_wake = if state.connecting > 0 && !peer_expired {
+                    let since = *peer_wait_since.get_or_insert(now);
+                    Some(since + peer_patience)
+                } else {
+                    None
+                };
+                drop(state);
+                (held, peer_wake)
             };
             let wake = [
                 (now < fresh.fallback_at).then_some(fresh.fallback_at),
+                peer_wake,
                 held.map(tokio::time::Instant::from),
                 deadline,
             ]
@@ -1030,7 +1050,8 @@ impl Pool {
     /// with the requests already on it and its id. A `stream` request that tires of a
     /// connect (its own or a peer's) pipelines on a live connection instead. A `fresh`
     /// request prefers an idle non-avoided connection and falls back to the least-loaded
-    /// healthy non-avoided socket once `fresh.fallback_at` elapses.
+    /// healthy non-avoided socket once `fresh.fallback_at` elapses, never pipelining onto
+    /// a suspected-stalled socket or onto the sole busy socket when `avoid` is unknown.
     /// For limits of four or more, background work leaves one idle or unopened slot for
     /// playback and waits for pending connections before pipelining.
     /// Past the admission `deadline` it fails as [`Error::Unavailable`], except that a
@@ -1081,11 +1102,12 @@ impl Pool {
                     && idle_count + limit.saturating_sub(open) <= 1;
                 let spare = open < limit && !hold_headroom && held.is_none() && dial;
                 let live = !state.workers.is_empty();
+                let n = state.workers.len();
                 let usable_live = if is_fresh {
                     state
                         .workers
                         .iter()
-                        .any(|w| avoid_connection != Some(w.link.id))
+                        .any(|w| fresh_fallback_candidate(w, n, avoid_connection, stall_age))
                 } else {
                     live
                 };
@@ -1093,7 +1115,6 @@ impl Pool {
                     && state.fresh_waiters > 0
                     && idle_count == 1
                     && state.workers.len() > 1;
-                let n = state.workers.len();
                 let start = state.next_pick;
                 let best = state
                     .workers
@@ -1118,7 +1139,7 @@ impl Pool {
                             || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
                             || (is_fresh
                                 && fallback_armed
-                                && avoid_connection != Some(w.link.id)
+                                && fresh_fallback_candidate(w, n, avoid_connection, stall_age)
                                 && (impatient || !spare)) =>
                     {
                         let ahead = w.load.load(Ordering::Relaxed);
@@ -1152,14 +1173,13 @@ impl Pool {
                         state.reserve(reserved);
                         Some(probe)
                     }
-                    // A fresh hedge with fallback armed and no non-avoided socket
-                    // available or connecting cannot beat the stalled attempt here,
-                    // even if another connect is held in backoff.
+                    // A fresh hedge with fallback armed and no healthy fallback socket
+                    // available (or after tiring of a hanging peer connect) fails over
+                    // to the next provider instead of holding a permit here.
                     _ if is_fresh
                         && fallback_armed
-                        && live
-                        && state.connecting == 0
-                        && !usable_live =>
+                        && !usable_live
+                        && (state.connecting == 0 || impatient) =>
                     {
                         return Err(Failure::Request(Error::Unavailable));
                     }
@@ -1168,11 +1188,10 @@ impl Pool {
                 };
                 let peer_wake = if reserved.is_none()
                     && stream
-                    && !is_fresh
-                    && live
                     && !spare
                     && state.connecting > 0
                     && !impatient
+                    && ((!is_fresh && live) || (is_fresh && !usable_live))
                 {
                     let since = *peer_wait_since.get_or_insert(now);
                     Some(since + peer_patience)
@@ -1611,6 +1630,21 @@ impl Drop for Retrying<'_> {
         self.0.lock().retrying -= 1;
         self.0.changed.notify_waiters();
     }
+}
+
+/// Whether `worker` is a valid pipelining fallback for a `fresh` hedge once
+/// `fallback_at` elapses: never the avoided socket, never a socket already suspected
+/// stalled, and never the sole live socket when the caller did not identify which socket
+/// it is racing.
+fn fresh_fallback_candidate(
+    worker: &Worker,
+    workers_len: usize,
+    avoid: Option<u32>,
+    stall_age: Duration,
+) -> bool {
+    avoid != Some(worker.link.id)
+        && !worker.link.is_suspected_stalled(stall_age)
+        && (avoid.is_some() || workers_len > 1)
 }
 
 /// Parameters for a `fresh` hedge request: an optional connection to avoid and the
