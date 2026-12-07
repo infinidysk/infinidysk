@@ -47,10 +47,11 @@ const MIN_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
 /// Floor for active socket wait before checking whether a body transfer is trickling,
 /// scaled as `timeout / 6` and capped at the endpoint timeout.
 const MIN_PROGRESS_GRACE: Duration = Duration::from_secs(5);
-/// Minimum body receive rate (bytes/s) over each `progress_grace` window of active socket
-/// wait (excluding configured bandwidth pacing) before declaring the connection stalled.
-/// Low enough to tolerate 50 connections sharing a 1 Mbps link while catching zombie tricklers.
-const MIN_BODY_BPS: u64 = 2 * 1024;
+/// Minimum body receive rate (decimal bytes/s) over each `progress_grace` window of
+/// active socket wait (excluding configured bandwidth pacing) before declaring the
+/// connection stalled. Catches zombie tricklers while tolerating 50 connections sharing
+/// a 0.25 MB/s link with uneven TCP sharing.
+const MIN_BODY_BPS: u64 = 500;
 
 fn reply_timeout_for(timeout: Duration) -> Duration {
     (timeout / 3).max(MIN_REPLY_TIMEOUT).min(timeout)
@@ -917,8 +918,12 @@ impl Connection {
         // Whether the placement was checked against `expect`; a `=ypart` line split across
         // reads is only seen by the decoder, so the check waits for it or the first byte.
         let mut checked = false;
-        if self.fill().await?.starts_with(b"=ypart ") {
-            self.read_line().await?;
+        if self
+            .fill_timeout(reply_limit)
+            .await?
+            .starts_with(b"=ypart ")
+        {
+            self.read_line_timeout(reply_limit).await?;
             match parse_ypart(&self.line) {
                 Some((begin, len)) => (offset, expected) = (begin, len),
                 None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
@@ -1016,7 +1021,7 @@ impl Connection {
                 }
                 DecodeEnd::Control => {
                     // Rest of a `=y…` line; data resumes at a line start.
-                    self.read_line().await?;
+                    self.read_line_timeout(reply_limit).await?;
                     state = DecoderState::default();
                     if wrong {
                         if self.line.starts_with(b"end") {
@@ -1107,13 +1112,22 @@ impl Connection {
     }
 
     /// Buffered bytes, reading more from the socket if none are buffered.
-    async fn fill(&mut self) -> Result<&[u8], Error> {
-        let mut ignored = Duration::ZERO;
-        self.fill_timed(&mut ignored).await
+    async fn fill_timeout(&mut self, limit: Duration) -> Result<&[u8], Error> {
+        if self.stream.buffer().is_empty() {
+            self.pay().await;
+        }
+        let buf = timeout(limit, self.stream.fill_buf())
+            .await
+            .map_err(|_| Error::Timeout)??;
+        if buf.is_empty() {
+            return Err(Error::Closed);
+        }
+        Ok(buf)
     }
 
-    /// [`fill`](Self::fill), accumulating active socket wait time (strictly excluding
-    /// user-configured bandwidth pacing in [`pay`](Self::pay)) into `wait_acc`.
+    /// [`fill_timeout`](Self::fill_timeout) using the endpoint timeout, accumulating
+    /// active socket wait time (strictly excluding user-configured bandwidth pacing in
+    /// [`pay`](Self::pay)) into `wait_acc`.
     async fn fill_timed(&mut self, wait_acc: &mut Duration) -> Result<&[u8], Error> {
         let empty = self.stream.buffer().is_empty();
         if empty {
@@ -1132,11 +1146,7 @@ impl Connection {
         Ok(buf)
     }
 
-    /// Reads one full line, including its `\n`, into `self.line`.
-    async fn read_line(&mut self) -> Result<(), Error> {
-        self.read_line_timeout(self.timeout).await
-    }
-
+    /// Reads one full line, including its `\n`, into `self.line`, timing out after `limit`.
     async fn read_line_timeout(&mut self, limit: Duration) -> Result<(), Error> {
         self.pay().await;
         self.line.clear();
@@ -1222,8 +1232,9 @@ impl Connection {
 
     /// Skips lines through the article terminator.
     async fn drain(&mut self) -> Result<(), Error> {
+        let limit = self.reply_timeout();
         while !is_terminator(&self.line) {
-            self.read_line().await?;
+            self.read_line_timeout(limit).await?;
         }
         Ok(())
     }
@@ -1574,8 +1585,8 @@ mod tests {
             let mut lines = BufReader::new(read);
             let mut line = String::new();
             lines.read_line(&mut line).await.unwrap();
-            // Send a fast 32 KiB initial burst, then trickle 64 bytes every 150 ms
-            // (~426 B/s << MIN_BODY_BPS). The resetting window must still catch it.
+            // Send a fast 32 KB initial burst, then trickle 32 bytes every 150 ms
+            // (~213 B/s << MIN_BODY_BPS). The resetting window must still catch it.
             write
                 .write_all(b"222 0 <trickle@test>\r\n=ybegin line=128 size=200000 name=t.bin\r\n")
                 .await
@@ -1583,7 +1594,7 @@ mod tests {
             let burst = vec![b'a'; 32 * 1024];
             write.write_all(&burst).await.unwrap();
             write.flush().await.unwrap();
-            let chunk = [b'a'; 64];
+            let chunk = [b'a'; 32];
             for _ in 0..40 {
                 tokio::time::sleep(Duration::from_millis(150)).await;
                 if write.write_all(&chunk).await.is_err() || write.flush().await.is_err() {
@@ -1744,10 +1755,10 @@ mod tests {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
         use tokio::net::TcpListener;
 
-        // 3 KiB article delivered in 512 B pieces spaced 25 ms apart (~20 KB/s server rate,
-        // well above MIN_BODY_BPS = 2 KB/s) so `fill_timed` loops with an empty buffer and
-        // sleeps inside `pay()` under a 1 KB/s Bandwidth cap (below MIN_BODY_BPS).
-        let corpus = Corpus::generate(1025, 1, 3 * 1024);
+        // 1 KB article delivered in 256 B pieces spaced 25 ms apart (~10 KB/s server rate,
+        // well above MIN_BODY_BPS = 500 B/s) so `fill_timed` loops with an empty buffer and
+        // sleeps inside `pay()` under a 300 B/s Bandwidth cap (below MIN_BODY_BPS).
+        let corpus = Corpus::generate(1025, 1, 1000);
         let wire = corpus.articles[0].wire.clone();
         let id = corpus.articles[0].message_id.clone();
 
@@ -1767,7 +1778,7 @@ mod tests {
                     .write_all(format!("222 0 <{id}>\r\n").as_bytes())
                     .await
                     .unwrap();
-                for piece in wire.chunks(512) {
+                for piece in wire.chunks(256) {
                     write.write_all(piece).await.unwrap();
                     write.flush().await.unwrap();
                     tokio::time::sleep(Duration::from_millis(25)).await;
@@ -1775,7 +1786,7 @@ mod tests {
             }
         });
 
-        let bandwidth = Arc::new(Bandwidth::new(Some(1024)));
+        let bandwidth = Arc::new(Bandwidth::new(Some(300)));
         let endpoint = Endpoint::new(
             "127.0.0.1",
             port,
