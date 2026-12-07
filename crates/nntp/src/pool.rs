@@ -125,8 +125,8 @@ struct State {
     retrying: usize,
     /// Rotating tie-breaker for equal-load worker selection.
     next_pick: usize,
-    /// Fresh hedges waiting for an idle socket.
-    fresh_waiters: usize,
+    /// Fresh hedges waiting for an idle socket, each with the connection it avoids.
+    fresh_waiters: Vec<Option<u32>>,
 }
 
 struct Pause {
@@ -869,7 +869,7 @@ impl Pool {
             });
             // Keep the reservation alive across pre-wait, permit acquisition and worker
             // selection so regular requests yield the last idle socket to this hedge.
-            let fresh_guard = fresh.map(|_| FreshWaiter::enter(self));
+            let fresh_guard = fresh.map(|fresh| FreshWaiter::enter(self, fresh.avoid));
             // Fresh hedges wait for an idle/spare socket (or their short fallback
             // window) before taking a global download permit, so they never starve
             // active streams while waiting.
@@ -1113,10 +1113,21 @@ impl Pool {
                 } else {
                     live
                 };
+                // Only for a waiting hedge that can use the last idle socket: one that
+                // avoids it leaves it to ordinary requests.
                 let reserve_for_fresh = !is_fresh
-                    && state.fresh_waiters > 0
                     && idle_count == 1
-                    && state.workers.len() > 1;
+                    && state.workers.len() > 1
+                    && state
+                        .workers
+                        .iter()
+                        .find(|w| w.load.load(Ordering::Relaxed) == 0)
+                        .is_some_and(|idle| {
+                            state
+                                .fresh_waiters
+                                .iter()
+                                .any(|&avoid| avoid != Some(idle.link.id))
+                        });
                 let start = state.next_pick;
                 let best = state
                     .workers
@@ -1657,20 +1668,28 @@ struct Fresh {
     fallback_at: tokio::time::Instant,
 }
 
-/// Counts a `fresh` hedge waiting for an idle socket; dropping decrements and wakes.
-struct FreshWaiter<'a>(&'a Pool);
+/// Registers a `fresh` hedge, with the connection it avoids, as waiting for an idle
+/// socket; dropping removes it and wakes.
+struct FreshWaiter<'a> {
+    pool: &'a Pool,
+    avoid: Option<u32>,
+}
 
 impl<'a> FreshWaiter<'a> {
-    fn enter(pool: &'a Pool) -> Self {
-        pool.lock().fresh_waiters += 1;
-        Self(pool)
+    fn enter(pool: &'a Pool, avoid: Option<u32>) -> Self {
+        pool.lock().fresh_waiters.push(avoid);
+        Self { pool, avoid }
     }
 }
 
 impl Drop for FreshWaiter<'_> {
     fn drop(&mut self) {
-        self.0.lock().fresh_waiters -= 1;
-        self.0.changed.notify_waiters();
+        let mut state = self.pool.lock();
+        if let Some(index) = state.fresh_waiters.iter().position(|&a| a == self.avoid) {
+            state.fresh_waiters.swap_remove(index);
+        }
+        drop(state);
+        self.pool.changed.notify_waiters();
     }
 }
 
@@ -3247,7 +3266,7 @@ mod tests {
         let Ok((_, busy_load, _, busy_id)) = pool.worker(true, None, None).await else {
             panic!("first worker should be chosen");
         };
-        let _waiting_hedge = FreshWaiter::enter(&pool);
+        let waiting_hedge = FreshWaiter::enter(&pool, None);
 
         // Regular stream request should pipeline onto the busy healthy socket instead of
         // taking the last idle socket reserved for the waiting hedge.
@@ -3256,6 +3275,23 @@ mod tests {
         };
         assert_eq!(picked, busy_id);
         assert_eq!(ahead, 1);
+        drop(regular_load);
+        drop(waiting_hedge);
+
+        // A hedge that avoids the last idle socket cannot use it, so it is not reserved.
+        let idle_id = pool
+            .lock()
+            .workers
+            .iter()
+            .find(|w| w.load.load(Ordering::Relaxed) == 0)
+            .map(|w| w.link.id)
+            .expect("one worker should be idle");
+        let _avoiding_hedge = FreshWaiter::enter(&pool, Some(idle_id));
+        let Ok((_, regular_load, ahead, picked)) = pool.worker(true, None, None).await else {
+            panic!("regular stream should take the idle worker");
+        };
+        assert_eq!(picked, idle_id);
+        assert_eq!(ahead, 0);
 
         drop(regular_load);
         drop(busy_load);
