@@ -142,22 +142,17 @@ struct Metered {
     link: Arc<Link>,
 }
 
-/// Whether `buf` begins with a complete TLS record (5-byte header + full payload).
-fn has_complete_tls_record(buf: &[u8]) -> bool {
-    if buf.len() < 5 {
-        return false;
-    }
-    let payload_len = usize::from(u16::from_be_bytes([buf[3], buf[4]]));
-    buf.len() >= 5 + payload_len
-}
-
 impl Metered {
     /// Whether the next `fill_buf` must wait on the network socket (no exposed bytes,
-    /// no queued decrypted TLS plaintext, and no complete buffered TLS record).
+    /// no queued decrypted TLS plaintext, and no buffered ciphertext).
+    ///
+    /// Buffered TLS ciphertext is decrypted first: a record can start in rustls and end
+    /// in the `BufReader`, so its bytes cannot be judged by reading a record header.
     fn is_buffer_empty(&mut self) -> bool {
         if self.accounted > 0 {
             return false;
         }
+        self.decrypt_buffered_tls();
         match &mut self.inner {
             Either::Left(buf_tcp) => buf_tcp.buffer().is_empty(),
             Either::Right(tls) => {
@@ -165,7 +160,7 @@ impl Metered {
                 if matches!(io::BufRead::fill_buf(&mut conn.reader()), Ok(b) if !b.is_empty()) {
                     return false;
                 }
-                !has_complete_tls_record(buf_tcp.buffer())
+                buf_tcp.buffer().is_empty()
             }
         }
     }
@@ -2014,12 +2009,15 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn tls_queued_plaintext_is_not_treated_as_empty_buffer() {
+    /// Connects over TLS, asks for one 32 KiB BODY and pulls its ciphertext into the
+    /// `BufReader` without letting rustls see any of it. Returns the connection and the
+    /// length of the first TLS record at the front of the `BufReader`.
+    async fn tls_body_in_tcp_buffer() -> (LoopbackServer, Connection, usize) {
         use infinidysk_testkit::Corpus;
 
         let corpus = Corpus::generate(1025, 1, 32 * 1024);
         let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len();
         let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
         let endpoint = Endpoint::new(
             "127.0.0.1",
@@ -2032,13 +2030,77 @@ mod tests {
         let mut conn = Connection::connect(&endpoint).await.unwrap();
         conn.send_body(&id).unwrap();
         conn.flush().await.unwrap();
-        // Let multiple 16 KiB TLS records arrive before reading the first exposed slice.
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        let first_len = conn.stream.fill_buf().await.unwrap().len();
-        assert!(first_len > 0);
-        conn.stream.consume(first_len);
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        assert_eq!(buf_tcp.buffer().len(), 0);
+        assert!(io::BufRead::fill_buf(&mut rustls_conn.reader()).is_err());
+        // Wait until the socket holds at least the reply's plaintext length in
+        // ciphertext, so one `BufReader` fill takes several whole TLS records.
+        let mut peek = vec![0u8; READ_BUFFER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while buf_tcp.get_ref().peek(&mut peek).await.unwrap() < wire_len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("BODY reply reaches the socket");
+        let buffered = buf_tcp.fill_buf().await.unwrap();
+        assert!(buffered.len() >= wire_len);
+        let first = 5 + usize::from(u16::from_be_bytes([buffered[3], buffered[4]]));
+        assert!(buffered.len() > first);
+        (server, conn, first)
+    }
+
+    #[tokio::test]
+    async fn tls_queued_plaintext_is_not_treated_as_empty_buffer() {
+        let (_server, mut conn, first) = tls_body_in_tcp_buffer().await;
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            unreachable!();
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        // Decrypt the first record and leave its plaintext queued in rustls; drop the
+        // rest of the ciphertext so only the queued plaintext is left.
+        let mut record = &buf_tcp.buffer()[..first];
+        assert_eq!(rustls_conn.read_tls(&mut record).unwrap(), first);
+        rustls_conn.process_new_packets().unwrap();
+        let rest = buf_tcp.buffer().len();
+        Pin::new(&mut *buf_tcp).consume(rest);
+        assert_ne!(
+            io::BufRead::fill_buf(&mut rustls_conn.reader())
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(conn.stream.accounted, 0);
-        // More decrypted or buffered TLS records remain, so the buffer is not empty.
+        assert!(!conn.stream.is_buffer_empty());
+    }
+
+    #[tokio::test]
+    async fn tls_record_split_between_rustls_and_tcp_buffer_is_not_treated_as_empty() {
+        let (_server, mut conn, first) = tls_body_in_tcp_buffer().await;
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            unreachable!();
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        // Hand rustls only the start of the first record; its continuation stays in the
+        // `BufReader`, where it does not begin with a record header. Split where the
+        // continuation, read as a header, announces more bytes than are buffered, so a
+        // header check would call the buffer empty.
+        let buffered = buf_tcp.buffer();
+        let split = (1..first - 5)
+            .find(|&at| {
+                let rest = &buffered[at..];
+                5 + usize::from(u16::from_be_bytes([rest[3], rest[4]])) > rest.len()
+            })
+            .expect("some split point misreads as an incomplete record");
+        let mut head = &buf_tcp.buffer()[..split];
+        assert_eq!(rustls_conn.read_tls(&mut head).unwrap(), split);
+        Pin::new(&mut *buf_tcp).consume(split);
+        rustls_conn.process_new_packets().unwrap();
+        assert!(io::BufRead::fill_buf(&mut rustls_conn.reader()).is_err());
+        assert_eq!(conn.stream.accounted, 0);
         assert!(!conn.stream.is_buffer_empty());
     }
 
