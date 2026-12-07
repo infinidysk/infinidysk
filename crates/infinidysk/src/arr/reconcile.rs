@@ -71,24 +71,30 @@ fn missing(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
 /// that file's id: an Arr rescan or in-place override assigns a new id to the same file.
 fn moved(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
-    let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
-    owners
-        .iter()
-        .enumerate()
-        .filter(|(_, o)| o.file_id.is_none_or(|id| !ids.contains(&id)))
-        .filter_map(|(i, o)| Some((i, *paths.get(o.path.as_str())?)))
-        .collect()
+    claim(owners, files, |o| {
+        o.file_id.is_none_or(|id| !ids.contains(&id))
+    })
 }
 
 /// Owners whose file id an in-place override cleared, with the id of the library file
-/// now at their path. An id another owner holds is never taken twice.
+/// now at their path.
 pub(super) fn reassigned(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
+    claim(owners, files, |o| o.file_id.is_none())
+}
+
+/// The `wanted` owners with the id of the library file at their path. An id another
+/// owner holds, or one an earlier owner here took, is never taken twice.
+fn claim(
+    owners: &[ArrOwner],
+    files: &[LibraryFile],
+    wanted: impl Fn(&ArrOwner) -> bool,
+) -> Vec<(usize, i64)> {
     let mut held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
         .enumerate()
-        .filter(|(_, o)| o.file_id.is_none())
+        .filter(|(_, o)| wanted(o))
         .filter_map(|(i, o)| {
             let id = *paths.get(o.path.as_str())?;
             held.insert(id).then_some((i, id))
@@ -630,6 +636,28 @@ mod tests {
             LibraryFile { id: 10, ..file(3) },
         ];
         assert_eq!(reassigned(&owners, &library), [(2, 10)]);
+    }
+
+    #[test]
+    fn a_moved_file_never_takes_an_id_another_owner_holds() {
+        let cleared = ArrOwner {
+            file_id: None,
+            ..owner(1)
+        };
+        // Owner 2 still holds id 10, now at owner 1's path after a missed rename.
+        let held = ArrOwner {
+            file_id: Some(10),
+            ..owner(2)
+        };
+        let gone = owner(3);
+        let library = [
+            LibraryFile { id: 10, ..file(1) },
+            LibraryFile { id: 11, ..file(3) },
+        ];
+        assert_eq!(
+            moved(&[cleared, held, gone.clone(), gone], &library),
+            [(2, 11)]
+        );
     }
 
     #[test]
