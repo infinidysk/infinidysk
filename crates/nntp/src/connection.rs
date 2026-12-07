@@ -985,8 +985,13 @@ impl Connection {
                 DecodeEnd::None => {
                     // Check and reset per `progress_grace` window only while more body
                     // bytes remain, so completed small articles are never discarded and a
-                    // fast initial burst cannot mask a later mid-body trickle.
-                    if !progress_grace.is_zero() && window_wait >= progress_grace {
+                    // fast initial burst cannot mask a later mid-body trickle. `None` also
+                    // means the decode buffer filled up, so wait until the buffered input
+                    // is consumed: bytes already received are not a stall.
+                    if !progress_grace.is_zero()
+                        && window_wait >= progress_grace
+                        && self.stream.buffer().is_empty()
+                    {
                         let wait_ms = u64::try_from(window_wait.as_millis()).unwrap_or(u64::MAX);
                         if window_bytes.saturating_mul(1000) < wait_ms.saturating_mul(MIN_BODY_BPS)
                         {
@@ -1632,17 +1637,23 @@ mod tests {
                 let mut lines = BufReader::new(read);
                 let mut line = String::new();
                 lines.read_line(&mut line).await.unwrap();
-                let split = wire.iter().position(|&b| b == b'\n').unwrap() + 1;
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
                 write
                     .write_all(format!("222 0 <{id}>\r\n").as_bytes())
                     .await
                     .unwrap();
-                write.write_all(&wire[..split]).await.unwrap();
+                write.write_all(&wire[..data_start + 16]).await.unwrap();
                 write.flush().await.unwrap();
-                // Pause 350 ms, then deliver the whole tiny body in one read.
-                tokio::time::sleep(Duration::from_millis(350)).await;
-                write.write_all(&wire[split..]).await.unwrap();
-                write.flush().await.unwrap();
+                // Two tracked waits, each under the 500 ms timeout and the progress
+                // grace, add up past the 500 ms grace; the last piece ends the article.
+                let cuts = [data_start + 16, data_start + 32, wire.len()];
+                for piece in cuts.windows(2) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
+                    write.flush().await.unwrap();
+                }
             }
         });
 
@@ -1660,6 +1671,70 @@ mod tests {
             .await
             .expect("completed small article must not be discarded");
         assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn buffered_escaped_article_is_not_a_stall() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Every byte of 214 encodes as an escape pair, so the wire is about twice the
+        // announced size and one decode fills the buffer before the input runs out.
+        let data = vec![214u8; 1024];
+        let article = infinidysk_testkit::post("escaped", "e.bin", &data, data.len()).remove(0);
+        let wire = article.wire;
+        let id = article.message_id;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 128]).await.unwrap();
+                write.flush().await.unwrap();
+                // Two waits under the 1 s timeout add up past the 1 s progress grace;
+                // the last piece is the rest of the article in one read.
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                write
+                    .write_all(&wire[data_start + 128..data_start + 192])
+                    .await
+                    .unwrap();
+                write.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                write.write_all(&wire[data_start + 192..]).await.unwrap();
+                write.flush().await.unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("an article already received must not be a stall");
+        assert_eq!(body.data.as_ref(), data.as_slice());
         server.await.unwrap();
     }
 
