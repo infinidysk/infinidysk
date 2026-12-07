@@ -158,7 +158,7 @@ function ReleaseHighlights({ release, breakingOnly = false }: { release: Release
             href={`${RELEASE_URL}${release.version}`}
             target="_blank"
             rel="noreferrer"
-            className="inline-flex items-center gap-1 underline-offset-4 hover:underline"
+            className="relative inline-flex items-center gap-1 underline-offset-4 after:absolute after:-inset-x-2 after:-inset-y-1 hover:underline"
           >
             {release.version}
             <ExternalLink className="text-muted-foreground size-3" aria-hidden />
@@ -184,7 +184,7 @@ function ReleaseHighlights({ release, breakingOnly = false }: { release: Release
           href={`${RELEASE_URL}${release.version}`}
           target="_blank"
           rel="noreferrer"
-          className="hover:text-foreground inline-flex items-center gap-1 underline-offset-4 hover:underline"
+          className="hover:text-foreground relative inline-flex items-center gap-1 underline-offset-4 after:absolute after:-inset-x-2 after:-inset-y-1 hover:underline"
         >
           {t("whats_new.dialog.github_release")}
           <ExternalLink className="size-3" aria-hidden />
