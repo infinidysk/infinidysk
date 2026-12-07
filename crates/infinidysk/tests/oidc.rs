@@ -776,4 +776,31 @@ async fn an_sso_session_is_its_own_viewer() {
     assert_eq!(r.body, "default");
     let r = dysk.call("GET", "/viewer", None, remote, "").await;
     assert_eq!(r.code, StatusCode::UNAUTHORIZED);
+
+    // A wrong API key that the LAN exemption lets through keeps the SSO viewer.
+    let wrong_key = |peer: &str| {
+        Request::builder()
+            .uri("/viewer")
+            .header(header::COOKIE, &session)
+            .header("x-api-key", "wrong-key")
+            .extension(ConnectInfo(SocketAddr::new(peer.parse().unwrap(), 1)))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let res = dysk
+        .app
+        .clone()
+        .oneshot(wrong_key("192.168.1.5"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let bytes = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&bytes[..], br#""sso:alice-sso""#);
+    let res = dysk
+        .app
+        .clone()
+        .oneshot(wrong_key("203.0.113.9"))
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }

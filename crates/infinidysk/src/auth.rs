@@ -341,23 +341,25 @@ fn verify_password(password: &str, hash: &str) -> bool {
 /// Gates admin routes on a session cookie or the admin API key, and inserts [`Viewer`]
 /// into the request extensions.
 pub async fn require(State(auth): State<Arc<Auth>>, mut request: Request, next: Next) -> Response {
-    let viewer = if let Some(given) = Auth::api_key_header(request.headers()) {
-        if auth.api_key_matches(given).await
-            || auth.exempt(request.headers(), request.extensions()).await
-        {
-            Viewer::Default
-        } else {
-            return Fail::Unauthorized.into_response();
-        }
-    } else if let Some(session) = auth.session(request.headers()).await {
-        match session.method {
-            Method::Password => Viewer::Default,
-            Method::Sso => Viewer::Sso(session.user),
-        }
-    } else if auth.exempt(request.headers(), request.extensions()).await {
+    let key = Auth::api_key_header(request.headers());
+    let viewer = if let Some(given) = key
+        && auth.api_key_matches(given).await
+    {
         Viewer::Default
     } else {
-        return Fail::Unauthorized.into_response();
+        // A wrong key passes only for an exempt client, which keeps its session's viewer.
+        let exempt = auth.exempt(request.headers(), request.extensions()).await;
+        if key.is_some() && !exempt {
+            return Fail::Unauthorized.into_response();
+        }
+        match auth.session(request.headers()).await {
+            Some(session) => match session.method {
+                Method::Password => Viewer::Default,
+                Method::Sso => Viewer::Sso(session.user),
+            },
+            None if exempt => Viewer::Default,
+            None => return Fail::Unauthorized.into_response(),
+        }
     };
     request.extensions_mut().insert(viewer);
     next.run(request).await
