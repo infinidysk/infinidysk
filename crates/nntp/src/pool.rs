@@ -136,6 +136,8 @@ struct Backoff {
     until: Instant,
     delay: Duration,
     failures: u32,
+    /// Whether any failure in this retry sequence reached the provider (post-accept).
+    reached: bool,
 }
 
 impl State {
@@ -234,12 +236,14 @@ impl State {
     }
 
     /// Holds back new connects after one that `started` failed to reach the provider;
-    /// `true` when this starts a new run of failures.
-    fn back_off(&mut self, started: Instant, now: Instant) -> bool {
+    /// `true` when this starts a new run of failures. `reached` records whether the
+    /// failure happened after the provider accepted the socket.
+    fn back_off(&mut self, started: Instant, now: Instant, reached: bool) -> bool {
         match &mut self.backoff {
             // Judged by start time: a slow failure is still a retry, not a new run.
             Some(backoff) if started < backoff.until + backoff.delay => {
                 backoff.failures += 1;
+                backoff.reached |= reached;
                 // A burst started before the hold fails within it; only a retry after it lengthens it.
                 if started >= backoff.until {
                     backoff.delay = (backoff.delay * 2).min(MAX_CONNECT_BACKOFF);
@@ -252,6 +256,7 @@ impl State {
                     until: now + CONNECT_BACKOFF,
                     delay: CONNECT_BACKOFF,
                     failures: 1,
+                    reached,
                 });
                 true
             }
@@ -1050,12 +1055,16 @@ impl Pool {
         let retired = self.retired.clone();
         async move {
             let started = Instant::now();
-            let started_after_backoff = {
+            // Capture whether this dial is a retry within the same failure sequence after
+            // a prior post-accept failure (not an unrelated TCP failure or stale backoff).
+            let retry_after_reached_backoff = {
                 let state = slot.lock();
                 if state.closing {
                     return Err(Failure::Request(Error::Closed));
                 }
-                state.backoff.is_some_and(|b| started >= b.until)
+                state
+                    .backoff
+                    .is_some_and(|b| b.reached && started >= b.until && started < b.until + b.delay)
             };
             let limit = tokio::time::Instant::now() + endpoint.timeout();
             let until = until.map_or(limit, |until| until.min(limit));
@@ -1172,19 +1181,19 @@ impl Pool {
                         })
                     } else {
                         let refusal = is_refusal(&error);
-                        // A retry started after backoff that still fails post-accept
-                        // behaves like a silent connection limit (accept-then-EOF or
-                        // silent greeting), whereas a single transient blip only backs off.
-                        // `started_after_backoff` was captured before dialing so a sibling
-                        // dial pushing `state.backoff.until` later cannot mask this retry.
-                        let repeated_after_accept =
-                            stage.reached() && started_after_backoff && state.backoff.is_some();
+                        // A retry within the same backoff sequence after a recent
+                        // post-accept failure behaves like a silent connection limit
+                        // (accept-then-EOF or silent greeting), whereas a single transient
+                        // blip or an old/TCP-only backoff only backs off.
+                        let repeated_after_accept = stage.reached()
+                            && retry_after_reached_backoff
+                            && state.backoff.is_some();
                         if stage.reached() && (refusal || repeated_after_accept) {
                             // Explicitly turned away after accepting, or repeatedly dropped
                             // after backoff while other connections are live. Pace retries
                             // except on an explicit connection-limit reply (throttle governs).
                             if !matches!(error, Error::ConnectionLimit { .. }) {
-                                state.back_off(started, now);
+                                state.back_off(started, now, true);
                             }
                             let limit = live.max(1);
                             if state
@@ -1210,7 +1219,7 @@ impl Pool {
                                     "provider still refuses more connections"
                                 );
                             }
-                        } else if state.back_off(started, now) && !route {
+                        } else if state.back_off(started, now, stage.reached()) && !route {
                             // All failed dials need pacing. The proxy reports its own outage.
                             tracing::warn!(
                                 host,
@@ -2007,11 +2016,11 @@ mod tests {
     fn slow_failing_retries_keep_doubling_the_backoff() {
         let start = Instant::now();
         let mut state = State::default();
-        assert!(state.back_off(start, start));
+        assert!(state.back_off(start, start, false));
         // Each retry starts as the hold ends and takes 6 s to fail.
         let mut retry = start + CONNECT_BACKOFF;
         for _ in 0..6 {
-            assert!(!state.back_off(retry, retry + Duration::from_secs(6)));
+            assert!(!state.back_off(retry, retry + Duration::from_secs(6), false));
             retry = state.backoff.map_or(retry, |b| b.until);
         }
         let backoff = state.backoff.map(|b| (b.delay, b.failures));
@@ -2341,11 +2350,12 @@ mod tests {
         let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
         pool.prewarm(1).await;
 
-        // Seed an already-elapsed backoff so the next dial starts as a post-backoff retry.
+        // Seed an already-elapsed post-accept backoff within the same retry window
+        // (`started < b.until + b.delay`).
         {
             let mut state = pool.lock();
             let now = Instant::now();
-            state.back_off(now, now);
+            state.back_off(now, now, true);
             state.backoff.as_mut().expect("backoff set").until = now;
             drop(state);
         }
@@ -2367,7 +2377,7 @@ mod tests {
         {
             let mut state = pool.lock();
             let now = Instant::now();
-            state.back_off(now, now);
+            state.back_off(now, now, false);
             drop(state);
         }
         let _ = drop_tx.send(());
@@ -2377,6 +2387,97 @@ mod tests {
             let throttled = state.throttle.map(|(limit, _)| limit);
             drop(state);
             assert_eq!(throttled, Some(1));
+        }
+
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn old_or_tcp_backoff_does_not_clamp_single_post_accept_eof() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            first.flush().await.unwrap();
+            for _ in 0..2 {
+                let (dropped, _) = listener.accept().await.unwrap();
+                drop(dropped);
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
+        pool.prewarm(1).await;
+
+        let dial_one = || {
+            let mut state = pool.lock();
+            let (r, p) = state.take_dials(1, Instant::now());
+            state.reserve(r);
+            drop(state);
+            assert_eq!(r, 1);
+            p
+        };
+
+        // 1. A recent TCP-only backoff (`reached == false`) must NOT cause a single
+        //    post-accept greeting EOF to clamp the pool.
+        {
+            let mut state = pool.lock();
+            let now = Instant::now();
+            state.back_off(now, now, false);
+            state.backoff.as_mut().expect("backoff set").until = now;
+            drop(state);
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+        let p1 = dial_one();
+        assert!(matches!(pool.open(pool.slot(p1), None).await, Ok(None)));
+        {
+            let state = pool.lock();
+            let throttled = state.throttle.is_some();
+            drop(state);
+            assert!(
+                !throttled,
+                "TCP-only backoff must not cause post-accept clamp"
+            );
+        }
+
+        // 2. A stale post-accept backoff (`started >= b.until + b.delay`) must NOT cause
+        //    a later single greeting EOF to clamp the pool.
+        {
+            let mut state = pool.lock();
+            let now = Instant::now();
+            let backoff = state.backoff.as_mut().expect("backoff set");
+            backoff.reached = true;
+            backoff.delay = Duration::from_millis(1);
+            backoff.until = now;
+            drop(state);
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let p2 = dial_one();
+        assert!(matches!(pool.open(pool.slot(p2), None).await, Ok(None)));
+        {
+            let state = pool.lock();
+            let throttled = state.throttle.is_some();
+            drop(state);
+            assert!(!throttled, "stale backoff must not cause post-accept clamp");
         }
 
         pool.abort();

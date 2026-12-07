@@ -879,8 +879,9 @@ impl Connection {
             code => return Err(self.unexpected(code)),
         }
 
+        let mut preamble_remaining = reply_limit;
         let (file_size, part, total) = loop {
-            self.read_line_timeout(reply_limit).await?;
+            self.read_line_budget(&mut preamble_remaining).await?;
             if is_terminator(&self.line) {
                 return Err(Error::Yenc("missing =ybegin"));
             }
@@ -945,9 +946,10 @@ impl Connection {
         // connection stays in step without draining from inside an encoded line.
         let mut wrong = false;
         let progress_grace = self.progress_grace();
+        let trailer_allowance = progress_grace / 2;
         let mut window_wait = Duration::ZERO;
         let mut window_bytes: u64 = 0;
-        let mut trailer_pending = false;
+        let mut trailer_until: Option<Duration> = None;
         loop {
             if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
@@ -993,9 +995,10 @@ impl Connection {
                     // bytes remain, so completed small articles are never discarded and a
                     // fast initial burst cannot mask a later mid-body trickle. `None` also
                     // means the decode buffer filled up, so wait until the buffered input
-                    // is consumed: bytes already received are not a stall. On the first
-                    // low-rate window, allow one extra read so a split `=yend` trailer
-                    // arriving next can still complete (even if headers overstated size).
+                    // is consumed: bytes already received are not a stall. On a low-rate
+                    // window, allow a bounded extra active-wait allowance (`trailer_allowance`)
+                    // so a fragmented `=yend` trailer (e.g. `=` then `yend`) still completes
+                    // even when headers overstated payload length.
                     if !progress_grace.is_zero()
                         && window_wait >= progress_grace
                         && self.stream.buffer().is_empty()
@@ -1004,12 +1007,16 @@ impl Connection {
                         let slow = window_bytes.saturating_mul(1000)
                             < wait_ms.saturating_mul(MIN_BODY_BPS);
                         if slow {
-                            if trailer_pending || wrong {
+                            if wrong {
                                 return Err(Error::Timeout);
                             }
-                            trailer_pending = true;
+                            let limit = *trailer_until
+                                .get_or_insert_with(|| window_wait + trailer_allowance);
+                            if window_wait > limit {
+                                return Err(Error::Timeout);
+                            }
                         } else {
-                            trailer_pending = false;
+                            trailer_until = None;
                             window_wait = Duration::ZERO;
                             window_bytes = 0;
                         }
@@ -1157,12 +1164,23 @@ impl Connection {
 
     /// Reads one full line, including its `\n`, into `self.line`, timing out after `limit`.
     async fn read_line_timeout(&mut self, limit: Duration) -> Result<(), Error> {
+        let mut remaining = limit;
+        self.read_line_budget(&mut remaining).await
+    }
+
+    /// Reads one full line while debiting active socket wait from `remaining` (strictly
+    /// excluding local bandwidth pacing in [`pay`](Self::pay)).
+    async fn read_line_budget(&mut self, remaining: &mut Duration) -> Result<(), Error> {
         self.pay().await;
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let started = Instant::now();
         self.line.clear();
         let mut limited = (&mut self.stream).take(MAX_LINE_LEN);
-        let n = timeout(limit, limited.read_until(b'\n', &mut self.line))
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let res = timeout(*remaining, limited.read_until(b'\n', &mut self.line)).await;
+        *remaining = remaining.saturating_sub(started.elapsed());
+        let n = res.map_err(|_| Error::Timeout)??;
         if n == 0 {
             return Err(Error::Closed);
         }
@@ -1803,8 +1821,13 @@ mod tests {
                     write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
                     write.flush().await.unwrap();
                 }
+                // Fragment `=yend` between `=` and `y`: the first read returns `None`
+                // with an empty buffer; the bounded trailer allowance lets `yend` arrive.
                 tokio::time::sleep(Duration::from_millis(10)).await;
-                write.write_all(&wire[yend..]).await.unwrap();
+                write.write_all(&wire[yend..=yend]).await.unwrap();
+                write.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write.write_all(&wire[yend + 1..]).await.unwrap();
                 write.flush().await.unwrap();
             }
         });
@@ -1821,9 +1844,61 @@ mod tests {
         let body = conn
             .body(&id)
             .await
-            .expect("overstated-header payload awaiting split trailer must not be discarded");
+            .expect("overstated-header payload awaiting fragmented trailer must not be discarded");
         assert_eq!(body.data.as_ref(), corpus.data.as_slice());
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn endless_preamble_before_ybegin_times_out_within_reply_budget() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            write.write_all(b"222 0 <preamble@test>\r\n").await.unwrap();
+            write.flush().await.unwrap();
+            // Send complete preamble lines every 120 ms (each well under the 400 ms
+            // endpoint timeout) without ever sending `=ybegin`.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if write.write_all(b"preamble line\r\n").await.is_err()
+                    || write.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let started = Instant::now();
+        let result = conn.body("preamble@test").await;
+        assert!(
+            matches!(result, Err(Error::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "preamble loop must time out within shared reply budget: {:?}",
+            started.elapsed()
+        );
+        server.abort();
     }
 
     #[tokio::test]
