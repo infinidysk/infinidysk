@@ -120,7 +120,10 @@ pub async fn get_whats_new(
     let running = crate::update::running();
     let config = admin.queue.db().config().await?;
     let key = viewer_key(&viewer);
-    let since = config_string(&config, &key).or_else(|| config_string(&config, SINCE_KEY));
+    let since = newer(
+        config_string(&config, &key),
+        config_string(&config, SINCE_KEY),
+    );
     let releases = if crate::update::BUILD.is_some() {
         Vec::new()
     } else {
@@ -265,6 +268,19 @@ fn releases_since(releases: &[Release], running: &str, since: Option<&str>) -> V
         })
         .cloned()
         .collect()
+}
+
+/// The newer of the viewer's seen version and the global baseline. The baseline only
+/// passes a seen version after a downgrade, which must show nothing, so this suppresses
+/// downgrade notices without lowering the viewer's own seen state.
+fn newer(seen: Option<String>, baseline: Option<String>) -> Option<String> {
+    match (seen, baseline) {
+        (Some(seen), Some(baseline)) => match (Version::parse(&seen), Version::parse(&baseline)) {
+            (Ok(s), Ok(b)) if b > s => Some(baseline),
+            _ => Some(seen),
+        },
+        (seen, baseline) => seen.or(baseline),
+    }
 }
 
 pub(crate) fn viewer_key(viewer: &Viewer) -> String {
@@ -604,6 +620,28 @@ directory first.
         assert_eq!(versions("2.1.0", Some("2.3.0")), Vec::<String>::new());
         // Empty or unparsable since -> nothing, never the whole history.
         assert_eq!(versions("2.0.0", Some("")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn newer_suppresses_downgrades_without_lowering_seen() {
+        let s = |v: &str| Some(v.to_owned());
+        // Seen 2.0.0, upgraded to 2.3.0 without dismissing, then downgraded to 2.1.0:
+        // the baseline 2.1.0 wins, so the 2.1.0 features do not show again.
+        assert_eq!(newer(s("2.0.0"), s("2.1.0")), s("2.1.0"));
+        assert_eq!(
+            releases_since(
+                &sample_releases(),
+                "2.1.0",
+                newer(s("2.0.0"), s("2.1.0")).as_deref()
+            ),
+            []
+        );
+        // A normal upgrade keeps the viewer's own, newer seen version.
+        assert_eq!(newer(s("2.3.0"), s("2.1.0")), s("2.3.0"));
+        assert_eq!(newer(None, s("2.1.0")), s("2.1.0"));
+        assert_eq!(newer(s("2.1.0"), None), s("2.1.0"));
+        // An unparsable baseline never overrides a seen version.
+        assert_eq!(newer(s("2.1.0"), s("")), s("2.1.0"));
     }
 
     #[tokio::test]
