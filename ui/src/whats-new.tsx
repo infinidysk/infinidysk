@@ -41,7 +41,7 @@ export function ReleaseSectionBlock({ section, max }: { section: ReleaseSection;
                   href={link.url}
                   target="_blank"
                   rel="noreferrer"
-                  className="text-muted-foreground hover:text-foreground font-mono text-xs underline-offset-4 hover:underline"
+                  className="text-muted-foreground hover:text-foreground relative inline-block font-mono text-xs underline-offset-4 after:absolute after:inset-x-0 after:-inset-y-1 hover:underline"
                 >
                   {link.label}
                 </a>
