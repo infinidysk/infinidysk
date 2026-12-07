@@ -1417,4 +1417,173 @@ mod tests {
         assert_eq!(stats.connect_failures, 0);
         assert!(!client.snapshot()[0].breaker.is_open());
     }
+
+    #[tokio::test]
+    async fn read_ahead_wait_does_not_spend_stream_wait_budget_until_promoted() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(1);
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let mut p = provider(&server, &downloads);
+        p.pool = p.pool.with_stream_wait(Duration::from_millis(120));
+        let client = Arc::new(Client::new([p]));
+
+        // Wait longer than `stream_wait` as read-ahead, then promote and free a slot shortly
+        // after: the full wait budget starts at promotion.
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(
+            !fetch.is_finished(),
+            "read-ahead stays queued past stream_wait while unpromoted"
+        );
+        demand.promote();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        drop(held);
+        let body = fetch.await.unwrap().unwrap();
+        assert_eq!(body.data, corpus.data);
+
+        // Once promoted, holding the slot past `stream_wait` times out as Unavailable.
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let demand = Demand::read_ahead();
+        let timed_out = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        demand.promote();
+        let result = tokio::time::timeout(Duration::from_secs(2), timed_out)
+            .await
+            .expect("promoted wait times out after stream_wait")
+            .unwrap();
+        assert!(matches!(result, Err(Error::Unavailable)));
+        drop(held);
+        assert_eq!(downloads.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn promoted_demand_stays_blocking_when_failing_over_to_second_provider() {
+        let corpus = Corpus::generate(1025, 3, 1024);
+        // Primary holds a corrupt copy of article 0 so the fetch fails over to fallback.
+        let mut corrupt = corpus.articles[0].clone();
+        let key = b"pcrc32=";
+        let at = corrupt
+            .wire
+            .windows(key.len())
+            .rposition(|w| w == key)
+            .unwrap()
+            + key.len();
+        corrupt.wire[at..at + 8].copy_from_slice(b"0badc0de");
+        let primary = LoopbackServer::start([
+            corrupt,
+            corpus.articles[1].clone(),
+            corpus.articles[2].clone(),
+        ])
+        .await
+        .unwrap();
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(2);
+
+        let mut p0 = provider(&primary, &downloads);
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = provider(&fallback, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        let (arrived0, release0) = primary.hold_article(&corpus.articles[0].message_id);
+        let (arrived1, release1) = primary.hold_article(&corpus.articles[1].message_id);
+        let (_arrived2, release2) = primary.hold_article(&corpus.articles[2].message_id);
+
+        // Hold one of the two slots; `failover` starts as read-ahead and takes the other.
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let failover_demand = Demand::read_ahead();
+        let failover = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = failover_demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        arrived0.await.unwrap();
+
+        // Promote while in flight on primary, and queue two read-ahead fetches behind it.
+        failover_demand.promote();
+        let ra1_demand = Demand::read_ahead();
+        let ra1 = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[1].message_id.clone();
+            let demand = ra1_demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::task::yield_now().await;
+        let ra2_demand = Demand::read_ahead();
+        let ra2 = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[2].message_id.clone();
+            let demand = ra2_demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Release primary's corrupt copy: `failover` drops its slot (which `ra1` takes and
+        // holds on primary), then fails over to fallback and queues for a permit ahead of `ra2`.
+        let _ = release0.send(());
+        arrived1.await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!failover.is_finished());
+
+        // Free `held`: `failover` must beat queued `ra2` and finish from fallback while
+        // `ra1` and `ra2` are still held on primary.
+        drop(held);
+        let body = tokio::time::timeout(Duration::from_secs(2), failover)
+            .await
+            .expect("promoted fetch stays blocking across failover to fallback provider")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data[..1024]);
+
+        let _ = release1.send(());
+        let _ = release2.send(());
+        ra1.await.unwrap().unwrap();
+        ra2.await.unwrap().unwrap();
+        assert_eq!(downloads.available_permits(), 2);
+    }
 }

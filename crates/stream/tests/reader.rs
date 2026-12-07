@@ -1528,15 +1528,17 @@ async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
     let mut reader_a = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 12)
         .with_prewarm(false)
         .with_trace(Arc::clone(&trace_a));
-    let mut byte_a = [0_u8; 1];
-    reader_a.read_exact(&mut byte_a).await.unwrap();
-    assert_eq!(byte_a[0], corpus.data[0]);
+    // Read all of segment 0 so `consumed` increments and the full 12-segment read-ahead
+    // window (segments 1..=12) is scheduled rather than the initial partial-stream window.
+    let mut seg0 = vec![0_u8; ARTICLE_SIZE];
+    reader_a.read_exact(&mut seg0).await.unwrap();
+    assert_eq!(seg0, corpus.data[..ARTICLE_SIZE]);
 
     // Wait until both permits are held on the server and all 12 read-ahead fetches
     // have reached permit acquisition.
     let mut arrived = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while arrived.len() < 2 && tokio::time::Instant::now() < deadline {
+    let arrive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arrived.len() < 2 && tokio::time::Instant::now() < arrive_deadline {
         for (idx, (_, rx, _)) in holds.iter_mut().enumerate() {
             if !arrived.contains(&idx) && rx.try_recv().is_ok() {
                 arrived.push(idx);
@@ -1547,8 +1549,11 @@ async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
         }
     }
     assert_eq!(arrived.len(), 2, "two read-ahead fetches hold both permits");
-    while tokio::time::Instant::now() < deadline {
-        let budgeted = trace_a
+
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut budgeted = 0;
+    while tokio::time::Instant::now() < budget_deadline {
+        budgeted = trace_a
             .records()
             .0
             .into_iter()
@@ -1568,6 +1573,10 @@ async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(
+        budgeted, 12,
+        "all 12 read-ahead fetches reached permit wait"
+    );
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
@@ -1587,14 +1596,18 @@ async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
         reader_b.read_exact(&mut buf).await.unwrap();
         (buf[0], reader_b)
     });
-    while tokio::time::Instant::now() < deadline {
+    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut waiting_for_permit = false;
+    while tokio::time::Instant::now() < permit_deadline {
         if let Some((20, Some(view))) = watch_b.head()
             && view.stage == Stage::Permit
         {
+            waiting_for_permit = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(waiting_for_permit, "Reader B reached the permit wait stage");
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
@@ -1686,12 +1699,14 @@ async fn a_blocked_reader_joining_a_cached_read_ahead_promotes_its_permit() {
         .with_prewarm(false)
         .with_cache(Arc::clone(&cache))
         .with_trace(Arc::clone(&trace_a));
-    let mut byte_a = [0_u8; 1];
-    reader_a.read_exact(&mut byte_a).await.unwrap();
+    // Read all of segment 0 so `consumed` increments and segments 1..=12 are all scheduled.
+    let mut seg0 = vec![0_u8; ARTICLE_SIZE];
+    reader_a.read_exact(&mut seg0).await.unwrap();
+    assert_eq!(seg0, corpus.data[..ARTICLE_SIZE]);
 
     let mut arrived = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while arrived.len() < 2 && tokio::time::Instant::now() < deadline {
+    let arrive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arrived.len() < 2 && tokio::time::Instant::now() < arrive_deadline {
         for (idx, (_, rx, _)) in holds.iter_mut().enumerate() {
             if !arrived.contains(&idx) && rx.try_recv().is_ok() {
                 arrived.push(idx);
@@ -1702,8 +1717,11 @@ async fn a_blocked_reader_joining_a_cached_read_ahead_promotes_its_permit() {
         }
     }
     assert_eq!(arrived.len(), 2);
-    while tokio::time::Instant::now() < deadline {
-        let budgeted = trace_a
+
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut budgeted = 0;
+    while tokio::time::Instant::now() < budget_deadline {
+        budgeted = trace_a
             .records()
             .0
             .into_iter()
@@ -1723,6 +1741,10 @@ async fn a_blocked_reader_joining_a_cached_read_ahead_promotes_its_permit() {
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert_eq!(
+        budgeted, 12,
+        "all 12 read-ahead fetches reached permit wait"
+    );
     for _ in 0..16 {
         tokio::task::yield_now().await;
     }
@@ -1751,19 +1773,27 @@ async fn a_blocked_reader_joining_a_cached_read_ahead_promotes_its_permit() {
         reader_b.read_exact(&mut buf).await.unwrap();
         (buf[0], reader_b)
     });
-    while tokio::time::Instant::now() < deadline {
+    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut joined_permit = false;
+    while tokio::time::Instant::now() < join_deadline {
         if let Some((seg, Some(view))) = watch_b.head()
             && seg == target_seg as u32
             && view.joined
             && view.stage == Stage::Permit
         {
+            joined_permit = true;
             break;
         }
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    assert!(
+        joined_permit,
+        "Reader B joined Reader A's cached flight while waiting on a permit"
+    );
     for _ in 0..8 {
         tokio::task::yield_now().await;
     }
+    assert!(!read_b.is_finished(), "both permits are still held");
 
     let _ = holds[arrived[0]].2.take().unwrap().send(());
     let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)

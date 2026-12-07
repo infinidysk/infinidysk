@@ -410,6 +410,11 @@ impl Cache {
             progress.clone(),
         );
         let landed = flight.await;
+        if joined.is_some()
+            && let Some(demand) = priority.demand()
+        {
+            demand.unfollow();
+        }
         let Some(Joined { expect: theirs }) = joined else {
             let (entry, from_disk) = landed?;
             if from_disk {

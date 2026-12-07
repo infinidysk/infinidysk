@@ -762,6 +762,14 @@ impl SegmentReader {
                 self.next,
                 self.strict,
             );
+            let (mode, demand) = if strict {
+                (Mode::Strict, None)
+            } else if index == read_index {
+                (Mode::Stream(Demand::blocking()), None)
+            } else {
+                let demand = Demand::read_ahead();
+                (Mode::Stream(demand.clone()), Some(demand))
+            };
             if !strict
                 && !client.may_repair(match &hole.omitted {
                     Some(key) => RepairKey::Omitted(key),
@@ -778,7 +786,7 @@ impl SegmentReader {
                             None,
                             None,
                             &hole,
-                            Mode::Stream(Demand::read_ahead()),
+                            mode,
                         )
                         .await?;
                         Ok(((data, None, filled), Duration::ZERO))
@@ -787,21 +795,13 @@ impl SegmentReader {
                     waited: false,
                     partial: None,
                     urgent: None,
-                    demand: None,
+                    demand,
                     wait: None,
                 });
                 self.next += 1;
                 continue;
             }
             let urgent = self.budget.as_ref().map(|_| Arc::new(Notify::new()));
-            let (mode, demand) = if strict {
-                (Mode::Strict, None)
-            } else if index == read_index {
-                (Mode::Stream(Demand::blocking()), None)
-            } else {
-                let demand = Demand::read_ahead();
-                (Mode::Stream(demand.clone()), Some(demand))
-            };
             let lease = self
                 .budget
                 .as_ref()

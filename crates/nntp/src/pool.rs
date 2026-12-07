@@ -838,8 +838,6 @@ impl Pool {
         // Shared by retries; only admission waits spend it, not transfers.
         let mut budget = self.stream_wait;
         loop {
-            let admitted = tokio::time::Instant::now();
-            let deadline = stream.then(|| admitted + budget);
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
             let permit_request = if !stream {
                 downloads::Request::Background
@@ -857,13 +855,39 @@ impl Pool {
                     permit = self.downloads.acquire(permit_request, weight) => permit,
                 }
             };
-            let download = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, acquire)
+            let (download, admitted, deadline) = if !stream {
+                let download = acquire.await.ok_or(Failure::Request(Error::Closed))?;
+                (download, tokio::time::Instant::now(), None)
+            } else if let Some(demand) = tag.demand.as_ref().filter(|d| !d.is_blocking()) {
+                // Read-ahead does not spend the stream wait budget while nobody blocks on
+                // it; once promoted, the remaining budget starts then.
+                tokio::pin!(acquire);
+                tokio::select! {
+                    biased;
+                    permit = &mut acquire => {
+                        let download = permit.ok_or(Failure::Request(Error::Closed))?;
+                        let now = tokio::time::Instant::now();
+                        (download, now, Some(now + budget))
+                    }
+                    () = demand.wait_blocking() => {
+                        let admitted = tokio::time::Instant::now();
+                        let deadline = admitted + budget;
+                        let download = tokio::time::timeout_at(deadline, acquire)
+                            .await
+                            .map_err(|_| Failure::Request(Error::Unavailable))?
+                            .ok_or(Failure::Request(Error::Closed))?;
+                        (download, admitted, Some(deadline))
+                    }
+                }
+            } else {
+                let admitted = tokio::time::Instant::now();
+                let deadline = admitted + budget;
+                let download = tokio::time::timeout_at(deadline, acquire)
                     .await
-                    .map_err(|_| Failure::Request(Error::Unavailable))?,
-                None => acquire.await,
-            }
-            .ok_or(Failure::Request(Error::Closed))?;
+                    .map_err(|_| Failure::Request(Error::Unavailable))?
+                    .ok_or(Failure::Request(Error::Closed))?;
+                (download, admitted, Some(deadline))
+            };
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
             let (tx, load, ahead, connection) = self.worker(stream, tag.fresh, deadline).await?;

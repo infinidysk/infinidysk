@@ -2,7 +2,7 @@ use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
 
 /// Request slots shared by every provider pool. A freed slot goes to the oldest stream
 /// request that a reader is blocked on, then to the oldest stream read-ahead request,
@@ -35,17 +35,22 @@ pub(crate) enum Request<'a> {
     Background,
 }
 
-/// Tracks whether a stream fetch is blocking a reader or is still speculative read-ahead.
+/// Tracks whether one stream fetch is blocking a reader or is still speculative
+/// read-ahead.
 ///
+/// One `Demand` belongs to one sequential fetch (its retries and provider failover run
+/// one at a time, never two concurrent `Downloads::acquire` calls on the same `Demand`).
 /// Once [`promote`](Self::promote) runs it stays blocking: any permit wait currently
-/// queued in the read-ahead lane moves to the blocking lane, and any shared flight this
-/// demand joined via [`follow`](Self::follow) is promoted with it.
+/// queued in the read-ahead lane moves to the blocking lane, waiters in
+/// [`wait_blocking`](Self::wait_blocking) wake, and any shared flight this demand joined
+/// via [`follow`](Self::follow) is promoted with it.
 #[derive(Clone, Debug)]
 pub struct Demand(Arc<DemandInner>);
 
 #[derive(Debug)]
 struct DemandInner {
     blocking: AtomicBool,
+    promoted: Notify,
     state: Mutex<DemandState>,
 }
 
@@ -53,8 +58,9 @@ struct DemandInner {
 struct DemandState {
     /// Queue holding this fetch's read-ahead waiter, if it is currently waiting there.
     queued: Option<(Weak<Downloads>, u64)>,
-    /// Leader demand of a shared in-flight fetch that this fetch joined.
-    following: Option<Demand>,
+    /// Leader demand of a shared in-flight fetch that this fetch joined. Stored weak so
+    /// two demands can never form a reference cycle.
+    following: Option<Weak<DemandInner>>,
 }
 
 impl Demand {
@@ -63,6 +69,7 @@ impl Demand {
     pub fn read_ahead() -> Self {
         Self(Arc::new(DemandInner {
             blocking: AtomicBool::new(false),
+            promoted: Notify::new(),
             state: Mutex::default(),
         }))
     }
@@ -72,6 +79,7 @@ impl Demand {
     pub fn blocking() -> Self {
         Self(Arc::new(DemandInner {
             blocking: AtomicBool::new(true),
+            promoted: Notify::new(),
             state: Mutex::default(),
         }))
     }
@@ -80,6 +88,18 @@ impl Demand {
     #[must_use]
     pub fn is_blocking(&self) -> bool {
         self.0.blocking.load(Ordering::Acquire)
+    }
+
+    /// Completes once this fetch is blocking (immediately if already blocking).
+    pub(crate) async fn wait_blocking(&self) {
+        let notified = self.0.promoted.notified();
+        tokio::pin!(notified);
+        // Register before reading `blocking` so a concurrent `promote` cannot be missed.
+        notified.as_mut().enable();
+        if self.is_blocking() {
+            return;
+        }
+        notified.await;
     }
 
     /// Marks this fetch as blocking a reader. Moves any queued read-ahead permit wait to
@@ -97,18 +117,19 @@ impl Demand {
                 }
                 (state.queued.take(), state.following.take())
             };
+            demand.0.promoted.notify_waiters();
             if let Some((weak, id)) = queued
                 && let Some(downloads) = weak.upgrade()
             {
                 downloads.promote(id);
             }
-            current = following;
+            current = following.and_then(|weak| weak.upgrade()).map(Self);
         }
     }
 
     /// Links this fetch to `leader`, a shared flight it joined. If this fetch is already
     /// blocking, `leader` is promoted at once; otherwise promoting this fetch later also
-    /// promotes `leader`.
+    /// promotes `leader`. Call [`unfollow`](Self::unfollow) once the joined flight lands.
     pub fn follow(&self, leader: &Self) {
         if Arc::ptr_eq(&self.0, &leader.0) {
             return;
@@ -118,12 +139,19 @@ impl Demand {
             if self.is_blocking() {
                 true
             } else {
-                state.following = Some(leader.clone());
+                state.following = Some(Arc::downgrade(&leader.0));
                 false
             }
         };
         if promote_now {
             leader.promote();
+        }
+    }
+
+    /// Stops forwarding promotions to a shared flight this fetch is no longer waiting on.
+    pub fn unfollow(&self) {
+        if !self.is_blocking() {
+            self.lock().following = None;
         }
     }
 
@@ -151,7 +179,9 @@ struct Lanes {
 }
 
 impl Lanes {
-    fn prune_fronts(&mut self) {
+    /// Drops cancelled waiters at the front of each lane; returns whether any were removed.
+    fn prune_fronts(&mut self) -> bool {
+        let mut pruned = false;
         for lane in [
             &mut self.blocking,
             &mut self.readahead,
@@ -159,8 +189,10 @@ impl Lanes {
         ] {
             while lane.front().is_some_and(|w| w.tx.is_closed()) {
                 lane.pop_front();
+                pruned = true;
             }
         }
+        pruned
     }
 
     fn can_admit(&self, lane: Lane, weight: usize) -> bool {
@@ -256,9 +288,9 @@ impl Downloads {
         request: Request<'_>,
         weight: usize,
     ) -> Option<Permit> {
-        let rx = {
+        let (rx, pruned) = {
             let mut lanes = self.lock();
-            lanes.prune_fronts();
+            let pruned = lanes.prune_fronts();
             let weight = weight.clamp(1, lanes.total.max(1));
             let mut lane = match request {
                 Request::Blocking => Lane::Blocking,
@@ -297,8 +329,12 @@ impl Downloads {
             sweep(queue);
             queue.push_back(Waiter { id, weight, tx });
             drop(lanes);
-            rx
+            (rx, pruned)
         };
+        if pruned {
+            // Removing a cancelled heavy front waiter may unblock a lighter waiter behind it.
+            Arc::clone(self).release(0);
+        }
         rx.await.ok()
     }
 
@@ -310,11 +346,10 @@ impl Downloads {
             return;
         };
         let waiter = lanes.readahead.remove(idx).expect("index was just found");
-        if waiter.tx.is_closed() {
-            return;
+        if !waiter.tx.is_closed() {
+            sweep(&mut lanes.blocking);
+            lanes.blocking.push_back(waiter);
         }
-        sweep(&mut lanes.blocking);
-        lanes.blocking.push_back(waiter);
         drop(lanes);
         self.release(0);
     }
@@ -551,6 +586,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn demand_promoted_before_acquire_enters_blocking_lane() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
+
+        let ra_demand = Demand::read_ahead();
+        let ra = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = ra_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let promoted_demand = Demand::read_ahead();
+        promoted_demand.promote();
+        let promoted = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = promoted_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        drop(held);
+        let promoted = promoted.await.unwrap();
+        assert!(
+            promoted.is_some(),
+            "a read-ahead promoted before acquiring enters the blocking lane"
+        );
+        assert!(!ra.is_finished());
+
+        drop(promoted);
+        drop(ra.await.unwrap());
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn promoted_heavy_waiter_is_not_overtaken_by_lighter_blocking_waiters() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(Request::Background, 2).await;
+
+        let heavy_demand = Demand::read_ahead();
+        let heavy = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = heavy_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 4).await }
+        });
+        tokio::task::yield_now().await;
+
+        heavy_demand.promote();
+        assert!(
+            !downloads.can_acquire(Lane::Blocking, 1),
+            "promoted heavy waiter blocks lighter blocking requests"
+        );
+
+        let light = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !light.is_finished(),
+            "lighter blocking waiter waits behind promoted heavy waiter"
+        );
+
+        drop(held);
+        let heavy = heavy.await.unwrap();
+        assert!(heavy.is_some());
+        assert!(!light.is_finished());
+
+        drop(heavy);
+        drop(light.await.unwrap());
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
     async fn promoting_a_light_read_ahead_claims_free_slots_behind_a_heavy_read_ahead() {
         let downloads = Downloads::new(4);
         let held = downloads.acquire(Request::Background, 2).await;
@@ -599,6 +708,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn can_acquire_ignores_cancelled_front_waiters() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(Request::Background, 2).await;
+
+        let cancelled = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 4).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!downloads.can_acquire(Lane::Blocking, 1));
+
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert!(
+            downloads.can_acquire(Lane::Blocking, 1),
+            "a cancelled front waiter does not block admission"
+        );
+
+        drop(held);
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
     async fn cancelled_promoted_waiter_does_not_leak_slots() {
         let downloads = Downloads::new(1);
         let held = downloads.acquire(Request::Background, 1).await;
@@ -634,7 +766,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn following_demand_promotes_its_leader() {
+    async fn following_demand_promotes_its_leader_until_unfollowed_without_leaking_cycles() {
         let downloads = Downloads::new(1);
         let held = downloads.acquire(Request::Background, 1).await;
 
@@ -654,6 +786,13 @@ mod tests {
         });
         tokio::task::yield_now().await;
 
+        // An unfollowed demand no longer promotes the leader.
+        let unfollowed = Demand::read_ahead();
+        unfollowed.follow(&leader_demand);
+        unfollowed.unfollow();
+        unfollowed.promote();
+        assert!(!leader_demand.is_blocking());
+
         let follower = Demand::read_ahead();
         follower.follow(&leader_demand);
         follower.promote();
@@ -666,5 +805,16 @@ mod tests {
         drop(leader);
         drop(older.await.unwrap());
         assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+
+        // Mutual follow uses weak links so dropping both leaks nothing.
+        let a = Demand::read_ahead();
+        let b = Demand::read_ahead();
+        let weak_a = Arc::downgrade(&a.0);
+        let weak_b = Arc::downgrade(&b.0);
+        a.follow(&b);
+        b.follow(&a);
+        drop((a, b));
+        assert!(weak_a.upgrade().is_none(), "no Arc cycle on a");
+        assert!(weak_b.upgrade().is_none(), "no Arc cycle on b");
     }
 }
