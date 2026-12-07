@@ -680,6 +680,8 @@ impl CryptReader {
                 .saturating_sub(read_at);
             let want = want_min
                 .max(Self::MIN_READ)
+                // Cap first so rounding up to a whole block cannot overflow.
+                .min(usize::MAX / BLOCK * BLOCK)
                 .next_multiple_of(BLOCK)
                 .min(usize::try_from(left).unwrap_or(usize::MAX));
             if want == 0 {
