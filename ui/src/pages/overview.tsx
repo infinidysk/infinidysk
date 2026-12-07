@@ -87,11 +87,6 @@ export const series = [
   },
 ] as const;
 
-/**
- * With a noun, "1 trip" or "3 trips". ponytail: only `system.tsx` still calls this; its conversion replaces the calls
- * with plural messages and deletes it.
- */
-export const count = (n: number, one?: string, many = `${one}s`) => (one ? `${num(n)} ${n === 1 ? one : many}` : num(n));
 export const name = (path: string) => path.split("/").pop() || path;
 /** The file name, or its folder's when the file name does not contain the folder's start (obfuscated). */
 export const displayName = (path: string) => {
