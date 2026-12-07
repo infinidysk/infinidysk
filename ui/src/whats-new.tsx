@@ -2,6 +2,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ExternalLink, Info, TriangleAlert } from "lucide-react";
 import { Fragment, useState } from "react";
 import { useTranslation } from "react-i18next";
+import { toast } from "sonner";
 import { api, body, type Schemas } from "./api/client";
 import { date } from "./format";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
@@ -19,7 +20,7 @@ type ReleaseSection = Schemas["ReleaseSection"];
 
 /** Renders one release section (heading and bullet list), optionally capped. */
 export function ReleaseSectionBlock({ section, max }: { section: ReleaseSection; max?: number }) {
-  const { t } = useTranslation();
+  const { t, i18n } = useTranslation();
   const visible = max !== undefined ? section.changes.slice(0, max) : section.changes;
   const hidden = section.changes.length - visible.length;
   return (
@@ -50,7 +51,8 @@ export function ReleaseSectionBlock({ section, max }: { section: ReleaseSection;
         ))}
       </ul>
       {hidden > 0 && (
-        <p lang={undefined} className="text-muted-foreground mt-1.5 pl-5 text-xs">
+        // Translated text inside the notes, which are English.
+        <p lang={i18n.resolvedLanguage} className="text-muted-foreground mt-1.5 pl-5 text-xs">
           {t("whats_new.dialog.more_features", { count: hidden })}
         </p>
       )}
@@ -231,7 +233,7 @@ function WhatsNewDialog({
 }
 
 /** App-wide notice shown once per viewer after an upgrade that introduces new features. */
-export function WhatsNew({ hidden }: { hidden?: boolean }) {
+export function WhatsNew() {
   const { t } = useTranslation();
   const client = useQueryClient();
   const [open, setOpen] = useState(false);
@@ -245,6 +247,7 @@ export function WhatsNew({ hidden }: { hidden?: boolean }) {
   const markSeen = useMutation({
     mutationFn: (version: string) =>
       body(api.POST("/api/v1/whats-new/seen", { body: { version } })),
+    onError: (error) => toast.error(t("whats_new.notice.not_saved"), { description: error.message }),
     onSuccess: (_res, version) => {
       client.setQueryData<Schemas["WhatsNew"]>(["whats-new"], (old) =>
         old ? { ...old, since: version, releases: [] } : old,
@@ -273,7 +276,7 @@ export function WhatsNew({ hidden }: { hidden?: boolean }) {
     setAllNotes(true);
   };
 
-  const showBanner = !hidden && releases.length > 0 && data !== undefined;
+  const showBanner = releases.length > 0 && data !== undefined;
   const hasBreaking = releases.some((r) => r.sections.some((s) => s.kind === "breaking" && s.changes.length > 0));
 
   return (

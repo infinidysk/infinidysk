@@ -70,6 +70,7 @@
   globalThis.fetch = async (request) => {
     const { pathname } = new URL(request.url);
     if (request.method === "POST" && pathname === "/api/v1/whats-new/seen") {
+      if (server.failSeen) return Response.json({ error: "database is busy" }, { status: 503 });
       const sent = await request.json();
       server.posts.push(sent.version);
       server.whatsNew = { ...server.whatsNew, since: sent.version, releases: [] };
@@ -81,14 +82,14 @@
   };
 
   const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
-  const show = async (view, hidden = false) => {
+  const show = async (view) => {
     server.whatsNew = view;
     await act(async () => {
       client.setQueryData(["whats-new"], view);
       root.render(
         createElement(QueryClientProvider, { client },
           createElement(MemoryRouter, null,
-            createElement(WhatsNew, { hidden }))),
+            createElement(WhatsNew))),
       );
     });
     await settle();
@@ -125,9 +126,12 @@
     check(!notice(), "Done dismisses banner");
     check(server.posts.at(-1) === "2.1.0", "Done posts newest shown version");
 
-    // 3. Hidden while build is stale.
-    await show({ version: "2.1.0", since: "2.0.0", releases: [r21] }, true);
-    check(!notice(), "Banner is hidden while build is stale");
+    // 3. A failed save keeps the banner, so the user can try again.
+    server.failSeen = true;
+    await show({ version: "2.1.0", since: "2.0.0", releases: [r21] });
+    await click(button(notice(), "Dismiss"), "Dismiss button");
+    check(notice(), "Banner stays when saving fails");
+    server.failSeen = false;
 
     // 4. Multiple releases, breaking changes, and caps (4 releases, 10 features -> 3 releases & 8 features shown).
     const r24 = makeRelease("2.4.0", {

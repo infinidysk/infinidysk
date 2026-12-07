@@ -2865,6 +2865,7 @@
       "description": "See the new features in this release.",
       "description_breaking": "New features are available. Some changes need action.",
       "dismiss": "Dismiss",
+      "not_saved": "Could not hide the notice. Try again.",
       "open": "See what's new",
       "title_multiple": "infinidysk was updated to {{version}}",
       "title_single": "infinidysk {{version}} is installed"

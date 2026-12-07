@@ -119,8 +119,11 @@ function useNewBuild() {
   return { stale: true, stuck: sessionStorage.getItem(RELOADED_FOR) === served, served };
 }
 
-/** Moves the tab to a new UI build: at once while hidden, else on the next navigation. */
-export function NewBuild() {
+/**
+ * Moves the tab to a new UI build: at once while hidden, else on the next navigation.
+ * Shows `children` only while the tab runs the build the server serves.
+ */
+export function NewBuild({ children }: { children?: ReactNode }) {
   const { t } = useTranslation();
   const { stale, stuck, served } = useNewBuild();
   const location = useLocation();
@@ -139,7 +142,7 @@ export function NewBuild() {
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
   }, [auto, served, location.key]);
-  if (!stale) return null;
+  if (!stale) return children;
   return (
     <Alert className="mb-6">
       <CircleArrowUp />
@@ -438,7 +441,6 @@ export function Layout() {
   const [openAt, setOpenAt] = useState<string>();
   const open = openAt === location.key;
   const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
-  const { stale } = useNewBuild();
   useLiveUpdates();
 
   return (
@@ -488,8 +490,9 @@ export function Layout() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
-          <NewBuild />
-          <WhatsNew hidden={stale} />
+          <NewBuild>
+            <WhatsNew />
+          </NewBuild>
           <LibraryBanner />
           <PageBoundary key={location.pathname}>
             <Suspense fallback={<Loading />}>
