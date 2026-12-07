@@ -947,7 +947,7 @@ impl Connection {
         let progress_grace = self.progress_grace();
         let mut window_wait = Duration::ZERO;
         let mut window_bytes: u64 = 0;
-        let mut trailer_grace_used = false;
+        let mut trailer_pending = false;
         loop {
             if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
@@ -993,26 +993,23 @@ impl Connection {
                     // bytes remain, so completed small articles are never discarded and a
                     // fast initial burst cannot mask a later mid-body trickle. `None` also
                     // means the decode buffer filled up, so wait until the buffered input
-                    // is consumed: bytes already received are not a stall. When the full
-                    // announced payload has arrived and only the `=yend` trailer is pending
-                    // in the next read, defer once and let the read timeout / next window
-                    // bound it.
+                    // is consumed: bytes already received are not a stall. On the first
+                    // low-rate window, allow one extra read so a split `=yend` trailer
+                    // arriving next can still complete (even if headers overstated size).
                     if !progress_grace.is_zero()
                         && window_wait >= progress_grace
                         && self.stream.buffer().is_empty()
                     {
-                        if !trailer_grace_used && !wrong && len >= expected {
-                            trailer_grace_used = true;
-                            window_wait = Duration::ZERO;
-                            window_bytes = 0;
-                        } else {
-                            let wait_ms =
-                                u64::try_from(window_wait.as_millis()).unwrap_or(u64::MAX);
-                            if window_bytes.saturating_mul(1000)
-                                < wait_ms.saturating_mul(MIN_BODY_BPS)
-                            {
+                        let wait_ms = u64::try_from(window_wait.as_millis()).unwrap_or(u64::MAX);
+                        let slow = window_bytes.saturating_mul(1000)
+                            < wait_ms.saturating_mul(MIN_BODY_BPS);
+                        if slow {
+                            if trailer_pending || wrong {
                                 return Err(Error::Timeout);
                             }
+                            trailer_pending = true;
+                        } else {
+                            trailer_pending = false;
                             window_wait = Duration::ZERO;
                             window_bytes = 0;
                         }
@@ -1755,6 +1752,76 @@ mod tests {
             .body(&id)
             .await
             .expect("completed payload awaiting split trailer must not be discarded");
+        assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_article_with_overstated_header_and_split_trailer_is_not_discarded() {
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let corpus = Corpus::generate(1025, 1, 256);
+        let original = &corpus.articles[0].wire;
+        let ypart = original.windows(7).position(|w| w == b"=ypart ").unwrap();
+        let header_end = ypart + original[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+        // Overstate both `=ybegin size=` and `=ypart end=` to 1024 in the ASCII header
+        // while keeping the binary yEnc payload and valid `=yend` CRC intact.
+        let header = std::str::from_utf8(&original[..header_end])
+            .unwrap()
+            .replacen("size=256", "size=1024", 1)
+            .replacen("end=256", "end=1024", 1);
+        let mut wire = header.into_bytes();
+        wire.extend_from_slice(&original[header_end..]);
+        let id = corpus.articles[0].message_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                let yend = wire.windows(6).position(|w| w == b"=yend ").unwrap();
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 16]).await.unwrap();
+                write.flush().await.unwrap();
+                for piece in [data_start + 16, data_start + 32, yend].windows(2) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write.write_all(&wire[yend..]).await.unwrap();
+                write.flush().await.unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("overstated-header payload awaiting split trailer must not be discarded");
         assert_eq!(body.data.as_ref(), corpus.data.as_slice());
         server.await.unwrap();
     }
