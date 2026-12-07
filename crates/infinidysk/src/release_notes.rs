@@ -18,7 +18,8 @@ use crate::auth::Viewer;
 
 const CHANGELOG: &str = include_str!("../../../CHANGELOG.md");
 
-/// The version that last started on this database.
+/// The newest version that started on this database. A downgrade leaves it as is, so the
+/// older build shows nothing and the next upgrade still shows every unseen release.
 pub const VERSION_KEY: &str = "whats_new.version";
 /// Lower bound for viewers without a personal `whats_new.seen.*` entry.
 pub const SINCE_KEY: &str = "whats_new.since";
@@ -120,11 +121,8 @@ pub async fn get_whats_new(
     let running = crate::update::running();
     let config = admin.queue.db().config().await?;
     let key = viewer_key(&viewer);
-    let since = newer(
-        config_string(&config, &key),
-        config_string(&config, SINCE_KEY),
-    );
-    let releases = if crate::update::BUILD.is_some() {
+    let since = config_string(&config, &key).or_else(|| config_string(&config, SINCE_KEY));
+    let releases = if crate::update::BUILD.is_some() || downgraded(&config, running) {
         Vec::new()
     } else {
         releases_since(&RELEASES, running, since.as_deref())
@@ -186,7 +184,7 @@ async fn mark_seen_with(
 
 /// Records the running version on startup before secrets are written, so fresh installs
 /// show nothing and upgrades set `whats_new.since` to the previous version, unless it
-/// already holds an older one.
+/// already holds an older one. A downgrade changes nothing.
 pub async fn record_version(db: &Db) -> Result<(), infinidysk_db::Error> {
     record_version_with(db, crate::update::running(), &RELEASES).await
 }
@@ -203,13 +201,13 @@ async fn record_version_with(
     let stored = config_string(&config, VERSION_KEY);
     let stored_ver = stored.as_deref().and_then(|s| Version::parse(s).ok());
     let next_since = match (stored.as_deref(), stored_ver) {
-        (Some(_), Some(s)) if s == running_ver => return Ok(()),
+        // A downgrade keeps the baseline, so releases it hides show after the next upgrade.
+        (Some(_), Some(s)) if s >= running_ver => return Ok(()),
         // Keep an older baseline, so releases from an earlier upgrade stay unseen until
         // the viewer dismisses the notice.
-        (Some(raw), Some(s)) if s < running_ver => config_string(&config, SINCE_KEY)
+        (Some(raw), Some(s)) => config_string(&config, SINCE_KEY)
             .filter(|since| Version::parse(since).is_ok_and(|v| v < s))
             .unwrap_or_else(|| raw.to_owned()),
-        (Some(_), Some(_)) => running.to_owned(),
         _ => {
             if db.is_fresh().await? {
                 running.to_owned()
@@ -270,17 +268,13 @@ fn releases_since(releases: &[Release], running: &str, since: Option<&str>) -> V
         .collect()
 }
 
-/// The newer of the viewer's seen version and the global baseline. The baseline only
-/// passes a seen version after a downgrade, which must show nothing, so this suppresses
-/// downgrade notices without lowering the viewer's own seen state.
-fn newer(seen: Option<String>, baseline: Option<String>) -> Option<String> {
-    match (seen, baseline) {
-        (Some(seen), Some(baseline)) => match (Version::parse(&seen), Version::parse(&baseline)) {
-            (Ok(s), Ok(b)) if b > s => Some(baseline),
-            _ => Some(seen),
-        },
-        (seen, baseline) => seen.or(baseline),
-    }
+/// Whether `running` is older than the newest version that started on this database. A
+/// downgraded build shows nothing, also to viewers whose seen version is older.
+fn downgraded(config: &[(String, String)], running: &str) -> bool {
+    let newest = config_string(config, VERSION_KEY).and_then(|s| Version::parse(&s).ok());
+    newest
+        .zip(Version::parse(running).ok())
+        .is_some_and(|(newest, running)| newest > running)
 }
 
 pub(crate) fn viewer_key(viewer: &Viewer) -> String {
@@ -622,26 +616,53 @@ directory first.
         assert_eq!(versions("2.0.0", Some("")), Vec::<String>::new());
     }
 
-    #[test]
-    fn newer_suppresses_downgrades_without_lowering_seen() {
-        let s = |v: &str| Some(v.to_owned());
-        // Seen 2.0.0, upgraded to 2.3.0 without dismissing, then downgraded to 2.1.0:
-        // the baseline 2.1.0 wins, so the 2.1.0 features do not show again.
-        assert_eq!(newer(s("2.0.0"), s("2.1.0")), s("2.1.0"));
-        assert_eq!(
-            releases_since(
-                &sample_releases(),
-                "2.1.0",
-                newer(s("2.0.0"), s("2.1.0")).as_deref()
-            ),
-            []
-        );
-        // A normal upgrade keeps the viewer's own, newer seen version.
-        assert_eq!(newer(s("2.3.0"), s("2.1.0")), s("2.3.0"));
-        assert_eq!(newer(None, s("2.1.0")), s("2.1.0"));
-        assert_eq!(newer(s("2.1.0"), None), s("2.1.0"));
-        // An unparsable baseline never overrides a seen version.
-        assert_eq!(newer(s("2.1.0"), s("")), s("2.1.0"));
+    #[tokio::test]
+    async fn a_downgrade_hides_notes_until_the_next_upgrade_shows_them() {
+        let releases = sample_releases();
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-whats-new-downgrade-{}.sqlite",
+            infinidysk_core::ItemId::new()
+        ));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .unwrap();
+        // What a viewer without a seen version gets.
+        let shown = |cfg: &[(String, String)], running: &str| -> Vec<String> {
+            if downgraded(cfg, running) {
+                return Vec::new();
+            }
+            releases_since(&releases, running, config_string(cfg, SINCE_KEY).as_deref())
+                .into_iter()
+                .map(|r| r.version)
+                .collect()
+        };
+
+        record_version_with(&db, "2.0.0", &releases).await.unwrap();
+        record_version_with(&db, "2.3.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(shown(&cfg, "2.3.0"), ["2.3.0", "2.1.0", "2.1.0-beta.1"]);
+
+        // Downgrade to 2.1.0, twice: nothing shows and the baseline stays.
+        for _ in 0..2 {
+            record_version_with(&db, "2.1.0", &releases).await.unwrap();
+            let cfg = db.config().await.unwrap();
+            assert!(downgraded(&cfg, "2.1.0"));
+            assert_eq!(shown(&cfg, "2.1.0"), Vec::<String>::new());
+            assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.3.0"));
+            assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.0.0"));
+        }
+
+        // Upgrading again shows the releases the downgrade hid.
+        record_version_with(&db, "2.3.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(shown(&cfg, "2.3.0"), ["2.3.0", "2.1.0", "2.1.0-beta.1"]);
+
+        // So does an upgrade past the newest version that started.
+        record_version_with(&db, "2.1.0", &releases).await.unwrap();
+        record_version_with(&db, "2.4.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.4.0"));
+        assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.0.0"));
     }
 
     #[tokio::test]
@@ -683,7 +704,7 @@ directory first.
         assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.1.0"));
 
         // Mark seen at 2.3.0 for default viewer, then downgrade to 2.1.0:
-        // since becomes 2.1.0, but seen entry stays at 2.3.0.
+        // nothing changes, and the seen entry stays at 2.3.0.
         assert!(
             mark_seen_with(&db, &Viewer::Default, "2.3.0", "2.3.0", &releases)
                 .await
@@ -691,8 +712,9 @@ directory first.
         );
         record_version_with(&db, "2.1.0", &releases).await.unwrap();
         let cfg = db.config().await.unwrap();
-        assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.1.0"));
+        assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.4.0"));
         assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.1.0"));
+        assert!(downgraded(&cfg, "2.1.0"));
         assert_eq!(
             config_string(&cfg, &viewer_key(&Viewer::Default)).as_deref(),
             Some("2.3.0")
