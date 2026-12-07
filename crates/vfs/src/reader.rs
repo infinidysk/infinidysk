@@ -6,6 +6,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use infinidysk_core::crypt::{BLOCK, Cipher};
 use infinidysk_core::trace::Trace;
 use infinidysk_core::wait::Watch;
@@ -357,6 +358,37 @@ impl Reader {
             Self::Crypt(r) => r.set_end(end),
         }
     }
+
+    /// Reads up to `max` bytes as a [`Bytes`] chunk (zero-copy for segment and archive
+    /// reads). Returns `Ok(None)` at EOF.
+    pub fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        match self {
+            Self::Memory(cursor) => {
+                let pos = usize::try_from(cursor.position()).unwrap_or(usize::MAX);
+                let data = cursor.get_ref();
+                if pos >= data.len() || max == 0 {
+                    return Poll::Ready(Ok(None));
+                }
+                let n = max.min(data.len() - pos);
+                let bytes = Bytes::copy_from_slice(&data[pos..pos + n]);
+                cursor.set_position((pos + n) as u64);
+                Poll::Ready(Ok(Some(bytes)))
+            }
+            Self::Segments(r) => r.poll_chunk(cx, max),
+            Self::Parts(r) => r.poll_chunk(cx, max),
+            Self::Crypt(r) => r.poll_chunk(cx, max),
+            Self::Live(r) => r.poll_chunk(cx, max),
+        }
+    }
+
+    /// Async wrapper around [`poll_chunk`](Self::poll_chunk).
+    pub async fn read_chunk(&mut self, max: usize) -> io::Result<Option<Bytes>> {
+        std::future::poll_fn(|cx| self.poll_chunk(cx, max)).await
+    }
 }
 
 impl AsyncRead for Reader {
@@ -446,19 +478,42 @@ impl PartsReader {
         }
         let remaining = buf.remaining();
         let want = usize::try_from(end - self.pos).map_or(remaining, |left| left.min(remaining));
-        let mut part = ReadBuf::new(buf.initialize_unfilled_to(want));
-        ready!(Pin::new(&mut self.inner).poll_read(cx, &mut part))?;
-        let n = part.filled().len();
+        let before = buf.filled().len();
+        ready!(self.inner.poll_read_capped(cx, buf, want))?;
+        let n = buf.filled().len() - before;
         if n == 0 {
             return Poll::Ready(Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "segments end before the part they hold",
             )));
         }
-        buf.advance(n);
         self.pos += n as u64;
         self.inner_pos += n as u64;
         Poll::Ready(Ok(()))
+    }
+
+    fn poll_chunk(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        if self.pos >= self.len || max == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        let span = self.starts.partition_point(|&s| s <= self.pos) - 1;
+        let at = self.ats[span] + (self.pos - self.starts[span]);
+        let end = self.starts.get(span + 1).copied().unwrap_or(self.len);
+        if self.inner_pos != at {
+            Pin::new(&mut self.inner).start_seek(SeekFrom::Start(at))?;
+            self.inner_pos = ready!(Pin::new(&mut self.inner).poll_complete(cx))?;
+        }
+        let want = usize::try_from(end - self.pos).map_or(max, |left| left.min(max));
+        let Some(bytes) = ready!(self.inner.poll_chunk(cx, want))? else {
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "segments end before the part they hold",
+            )));
+        };
+        let n = bytes.len() as u64;
+        self.pos += n;
+        self.inner_pos += n;
+        Poll::Ready(Ok(Some(bytes)))
     }
 }
 
@@ -520,8 +575,9 @@ pub struct CryptReader {
     seed: bool,
     /// The ciphertext block before the next one to decrypt.
     iv: [u8; BLOCK],
-    /// Ciphertext read but not yet a whole block.
-    pending: Vec<u8>,
+    /// Ciphertext bytes carried across chunks (always `< BLOCK`).
+    tail: [u8; BLOCK],
+    tail_len: usize,
 }
 
 impl CryptReader {
@@ -559,7 +615,8 @@ impl CryptReader {
             chain_at: None,
             seed: false,
             iv: [0; BLOCK],
-            pending: Vec::new(),
+            tail: [0; BLOCK],
+            tail_len: 0,
         })
     }
 
@@ -580,12 +637,13 @@ impl CryptReader {
         self.inner.set_end(inner_end);
     }
 
-    fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+    fn fill_plain(
+        &mut self,
+        cx: &mut Context<'_>,
+        want_min: usize,
+    ) -> Poll<io::Result<(Chain, u64, usize)>> {
         let block_len = BLOCK as u64;
         loop {
-            if self.pos >= self.size || buf.remaining() == 0 {
-                return Poll::Ready(Ok(()));
-            }
             let index = self.chain_of(self.pos);
             let chain = self.chains[index];
             // The chain offset of `pos`.
@@ -595,11 +653,7 @@ impl CryptReader {
                 && let Ok(within) = usize::try_from(within)
                 && within < self.plain.len()
             {
-                let left = usize::try_from(chain.size - at).unwrap_or(usize::MAX);
-                let n = (self.plain.len() - within).min(buf.remaining()).min(left);
-                buf.put_slice(&self.plain[within..within + n]);
-                self.pos += n as u64;
-                return Poll::Ready(Ok(()));
+                return Poll::Ready(Ok((chain, at, within)));
             }
             let block = at - at % block_len;
             let next = self
@@ -608,7 +662,7 @@ impl CryptReader {
                 .map(|at| at + if self.seed { block_len } else { 0 });
             if next != Some(block) {
                 // Restart the chain: at 0 from its IV, else one block early to seed it.
-                self.pending.clear();
+                self.tail_len = 0;
                 self.seed = block > 0;
                 let from = block.saturating_sub(block_len);
                 if !self.seed {
@@ -618,16 +672,15 @@ impl CryptReader {
                 self.chain_at = Some(from);
                 Pin::new(&mut self.inner).start_seek(SeekFrom::Start(chain.at + from))?;
             }
-            let have = self.pending.len();
             // Never read into the next chain: its bytes are not this chain's ciphertext.
-            let read_at = self.chain_at.unwrap_or(0) + have as u64;
+            let read_at = self.chain_at.unwrap_or(0) + self.tail_len as u64;
             let left = chain
                 .size
                 .next_multiple_of(block_len)
                 .saturating_sub(read_at);
-            let want = buf
-                .remaining()
-                .max(Self::MIN_READ)
+            // Cap first so rounding up to a whole block cannot overflow.
+            let want = want_min
+                .clamp(Self::MIN_READ, usize::MAX / BLOCK * BLOCK)
                 .next_multiple_of(BLOCK)
                 .min(usize::try_from(left).unwrap_or(usize::MAX));
             if want == 0 {
@@ -636,41 +689,79 @@ impl CryptReader {
                     "ciphertext ends before the file",
                 )));
             }
-            self.pending.resize(have + want, 0);
-            let mut read = ReadBuf::new(&mut self.pending[have..]);
-            let polled = self.inner.read_into(cx, &mut read);
-            let n = read.filled().len();
-            self.pending.truncate(have + n);
-            ready!(polled)?;
-            if n == 0 {
+            let Some(chunk) = ready!(self.inner.poll_chunk(cx, want))? else {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
                     "ciphertext ends before the file",
                 )));
-            }
-            let mut at = self.chain_at.unwrap_or(0);
-            if self.seed && self.pending.len() >= BLOCK {
-                self.iv.copy_from_slice(&self.pending[..BLOCK]);
-                self.pending.drain(..BLOCK);
-                self.seed = false;
-                at += block_len;
-            }
-            let whole = if self.seed {
-                0
-            } else {
-                self.pending.len() - self.pending.len() % BLOCK
             };
-            if whole > 0 {
-                self.plain.clear();
-                self.plain.extend_from_slice(&self.pending[..whole]);
-                self.pending.drain(..whole);
-                self.ciphers[chain.cipher].decrypt(&mut self.iv, &mut self.plain);
-                self.plain_at = at;
-                self.plain_chain = index;
-                at += whole as u64;
+            let mut src: &[u8] = &chunk;
+            let mut chain_at = self.chain_at.unwrap_or(0);
+            if self.seed {
+                let need = BLOCK - self.tail_len;
+                let take = need.min(src.len());
+                self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&src[..take]);
+                self.tail_len += take;
+                src = &src[take..];
+                if self.tail_len == BLOCK {
+                    self.iv = self.tail;
+                    self.tail_len = 0;
+                    self.seed = false;
+                    chain_at += block_len;
+                }
             }
-            self.chain_at = Some(at);
+            if !self.seed {
+                let avail = self.tail_len + src.len();
+                let whole = avail - avail % BLOCK;
+                if whole > 0 {
+                    self.plain.clear();
+                    self.plain.reserve(whole);
+                    self.plain.extend_from_slice(&self.tail[..self.tail_len]);
+                    let from_src = whole - self.tail_len;
+                    self.plain.extend_from_slice(&src[..from_src]);
+                    src = &src[from_src..];
+                    self.tail_len = 0;
+                    self.ciphers[chain.cipher].decrypt(&mut self.iv, &mut self.plain);
+                    self.plain_at = chain_at;
+                    self.plain_chain = index;
+                    chain_at += whole as u64;
+                }
+                if !src.is_empty() {
+                    self.tail[self.tail_len..self.tail_len + src.len()].copy_from_slice(src);
+                    self.tail_len += src.len();
+                }
+            }
+            self.chain_at = Some(chain_at);
         }
+    }
+
+    fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
+        if self.pos >= self.size || buf.remaining() == 0 {
+            return Poll::Ready(Ok(()));
+        }
+        let (chain, at, within) = ready!(self.fill_plain(cx, buf.remaining()))?;
+        let left = usize::try_from(chain.size - at).unwrap_or(usize::MAX);
+        let n = (self.plain.len() - within).min(buf.remaining()).min(left);
+        buf.put_slice(&self.plain[within..within + n]);
+        self.pos += n as u64;
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_chunk(&mut self, cx: &mut Context<'_>, max: usize) -> Poll<io::Result<Option<Bytes>>> {
+        if self.pos >= self.size || max == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        let (chain, at, within) = ready!(self.fill_plain(cx, max))?;
+        let left = usize::try_from(chain.size - at).unwrap_or(usize::MAX);
+        let n = (self.plain.len() - within).min(max).min(left);
+        self.pos += n as u64;
+        let bytes = if within == 0 && n == self.plain.len() {
+            self.plain_chain = usize::MAX;
+            Bytes::from(std::mem::take(&mut self.plain))
+        } else {
+            Bytes::copy_from_slice(&self.plain[within..within + n])
+        };
+        Poll::Ready(Ok(Some(bytes)))
     }
 }
 
@@ -1249,5 +1340,20 @@ mod tests {
         assert_eq!(all, Vec::<u8>::new());
         reader.seek(SeekFrom::Start(5)).await.unwrap();
         assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crypt_read_chunk_with_usize_max_reads_full_plaintext() {
+        let fx = sliced_fixture();
+        let (_server, client) = loopback(fx.articles.clone()).await;
+        let budget = Budget::new(1 << 20);
+        let mut reader =
+            Reader::new(&fx.meta, None, &client, &budget, None, 0, None, None).unwrap();
+        let mut all = Vec::new();
+        while let Some(chunk) = reader.read_chunk(usize::MAX).await.unwrap() {
+            assert!(!chunk.is_empty());
+            all.extend_from_slice(&chunk);
+        }
+        assert_eq!(all, fx.expected);
     }
 }
