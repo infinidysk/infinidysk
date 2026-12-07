@@ -46,6 +46,7 @@ import { authKey, useAuth, Wordmark } from "./auth";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
+import { WhatsNew } from "./whats-new";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
 import { setTheme, type Theme, useTheme } from "./theme";
@@ -67,6 +68,9 @@ function useLiveUpdates() {
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
+    // Set by any stream error, so the next open may be a server on a new version, even
+    // when the first connection attempt failed.
+    let dropped = false;
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
@@ -77,9 +81,17 @@ function useLiveUpdates() {
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
+        // A new version may bring a What's new notice and new release notes. Reconnect
+        // marks cover lists only.
+        if (dropped) {
+          void client.invalidateQueries({ queryKey: ["whats-new"] });
+          void client.invalidateQueries({ queryKey: ["release-notes"] });
+        }
+        dropped = false;
         refresh.opened();
       };
       source.onerror = () => {
+        dropped = true;
         // The browser retries dropped streams itself, but gives up on HTTP errors.
         if (source.readyState !== EventSource.CLOSED) return;
         void client.invalidateQueries({ queryKey: authKey });
@@ -118,8 +130,11 @@ function useNewBuild() {
   return { stale: true, stuck: sessionStorage.getItem(RELOADED_FOR) === served, served };
 }
 
-/** Moves the tab to a new UI build: at once while hidden, else on the next navigation. */
-export function NewBuild() {
+/**
+ * Moves the tab to a new UI build: at once while hidden, else on the next navigation.
+ * Shows `children` only while the tab runs the build the server serves.
+ */
+export function NewBuild({ children }: { children?: ReactNode }) {
   const { t } = useTranslation();
   const { stale, stuck, served } = useNewBuild();
   const location = useLocation();
@@ -138,7 +153,7 @@ export function NewBuild() {
     document.addEventListener("visibilitychange", hide);
     return () => document.removeEventListener("visibilitychange", hide);
   }, [auto, served, location.key]);
-  if (!stale) return null;
+  if (!stale) return children;
   return (
     <Alert className="mb-6">
       <CircleArrowUp />
@@ -486,7 +501,9 @@ export function Layout() {
           )}
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
-          <NewBuild />
+          <NewBuild>
+            <WhatsNew />
+          </NewBuild>
           <LibraryBanner />
           <PageBoundary key={location.pathname}>
             <Suspense fallback={<Loading />}>

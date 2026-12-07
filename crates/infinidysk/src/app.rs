@@ -448,6 +448,9 @@ pub async fn serve_with(
         ControlFlow::Continue(opened) => opened,
         ControlFlow::Break(exit) => return Ok(exit),
     };
+    crate::release_notes::record_version(&db)
+        .await
+        .context("recording the running version")?;
     let (store, settings, tuning) = load_settings(&db, &overrides, &default_cache_dir).await?;
 
     let Providers {

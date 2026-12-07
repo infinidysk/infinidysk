@@ -165,6 +165,8 @@ pub struct Admin {
         events::get_events,
         status::get_status,
         release_notes::get_release_notes,
+        release_notes::get_whats_new,
+        release_notes::post_whats_new_seen,
         crate::update::api::get_update,
         crate::update::api::post_update,
         crate::update::api::post_install,
@@ -381,6 +383,11 @@ pub fn router(admin: Arc<Admin>, auth: Arc<Auth>) -> Router {
         .route(
             "/api/v1/release-notes",
             get(release_notes::get_release_notes),
+        )
+        .route("/api/v1/whats-new", get(release_notes::get_whats_new))
+        .route(
+            "/api/v1/whats-new/seen",
+            post(release_notes::post_whats_new_seen),
         )
         .route(
             "/api/v1/update",

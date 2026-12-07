@@ -2600,7 +2600,8 @@
       "built_after": "built after {{version}}",
       "import_report": "View import report",
       "name": "infinidysk {{version}}",
-      "release_notes": "View release notes"
+      "release_notes": "View release notes",
+      "whats_new": "What's new in {{version}}"
     }
   },
   "traces": {
@@ -2838,6 +2839,36 @@
       "ready": "Downloaded {{version}}",
       "restarting": "Installing {{version}}",
       "verifying": "Verifying {{version}}"
+    }
+  },
+  "whats_new": {
+    "dialog": {
+      "all_notes": "All release notes",
+      "also_fixes_and_perf": "Also in this release: {{fixes}} and {{perf}}.",
+      "also_single": "Also in this release: {{items}}.",
+      "description_since": "New features since version {{since}}.",
+      "description_version": "New features in version {{version}}.",
+      "done": "Done",
+      "fixes_one": "{{count, number}} fix",
+      "fixes_other": "{{count, number}} fixes",
+      "github_release": "Release notes on GitHub",
+      "more_features_one": "and {{count, number}} more feature in the full release notes",
+      "more_features_other": "and {{count, number}} more features in the full release notes",
+      "more_releases_one": "and {{count, number}} more release in the full release notes",
+      "more_releases_other": "and {{count, number}} more releases in the full release notes",
+      "no_features": "This release only includes fixes and maintenance changes.",
+      "performance_one": "{{count, number}} performance improvement",
+      "performance_other": "{{count, number}} performance improvements",
+      "title": "What's new"
+    },
+    "notice": {
+      "description": "See the new features in this release.",
+      "description_breaking": "New features are available. Some changes need action.",
+      "dismiss": "Dismiss",
+      "not_saved": "Could not hide the notice. Try again.",
+      "open": "See what's new",
+      "title_multiple": "infinidysk was updated to {{version}}",
+      "title_single": "infinidysk {{version}} is installed"
     }
   }
 }

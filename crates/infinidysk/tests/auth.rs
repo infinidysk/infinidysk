@@ -326,3 +326,106 @@ async fn login_throttles_each_client_on_its_own() {
         assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
     }
 }
+
+#[tokio::test]
+async fn require_inserts_viewer_for_all_auth_paths() {
+    use axum::{Extension, routing::get};
+    use infinidysk::auth::Viewer;
+
+    let path = std::env::temp_dir().join(format!("infinidysk-viewer-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let env = [
+        ("INFINIDYSK__AUTH__MODE".to_owned(), "local".to_owned()),
+        (
+            "INFINIDYSK__AUTH__API_KEY".to_owned(),
+            "secret-key".to_owned(),
+        ),
+    ];
+    let config = Arc::new(RwLock::new(
+        ConfigStore::load(db.clone(), env).await.unwrap(),
+    ));
+    config
+        .write()
+        .await
+        .generate_missing_secrets()
+        .await
+        .unwrap();
+    let auth = Arc::new(Auth::load(db, config).await.unwrap());
+    let app = Router::new()
+        .route(
+            "/whoami",
+            get(|Extension(viewer): Extension<Viewer>| async move {
+                match viewer {
+                    Viewer::Default => "default".to_owned(),
+                    Viewer::Sso(u) => format!("sso:{u}"),
+                }
+            }),
+        )
+        .route_layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&auth),
+            infinidysk::auth::require,
+        ))
+        .merge(router(auth));
+
+    let setup = r#"{"username":"admin","password":"password1"}"#;
+    let r = send(&app, "POST", "/api/v1/auth/setup", None, setup).await;
+    let cookie = r.cookie.expect("setup sets session cookie");
+
+    // Password cookie from remote peer -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .header(header::COOKIE, &cookie)
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // API key from remote peer -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .header("x-api-key", "secret-key")
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // Exempt local peer without cookie -> Viewer::Default.
+    let req = Request::builder()
+        .uri("/whoami")
+        .extension(ConnectInfo(SocketAddr::new(
+            "127.0.0.1".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(&body[..], b"default");
+
+    // Remote peer without credentials -> 401.
+    let req = Request::builder()
+        .uri("/whoami")
+        .extension(ConnectInfo(SocketAddr::new(
+            "203.0.113.9".parse().unwrap(),
+            1,
+        )))
+        .body(Body::empty())
+        .unwrap();
+    let res = app.oneshot(req).await.unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}

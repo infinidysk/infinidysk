@@ -1,10 +1,10 @@
 import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Archive, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, TriangleAlert, type LucideIcon } from "lucide-react";
+import { Archive, Cpu, Database, Download, ExternalLink, HardDrive, Info, Loader2, MemoryStick, Search, Tag, type LucideIcon } from "lucide-react";
 import { Fragment, useDeferredValue, useEffect, useState, type ReactNode } from "react";
 import { Trans, useTranslation } from "react-i18next";
 import { Link, useSearchParams } from "react-router";
 import { api, body, HttpError, type Schemas } from "../api/client";
-import { ago, buildChannel, bytes, date, fixed, stamp, time } from "../format";
+import { ago, buildChannel, bytes, fixed, stamp, time } from "../format";
 import type { MessageKey } from "../i18n";
 import { jobTitles } from "../maintenance";
 import { cn } from "@/lib/utils";
@@ -17,6 +17,7 @@ import { Textarea } from "@/components/ui/textarea";
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group";
 import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Toggle } from "../ui";
 import { UpdateMethod, UpdateNotice } from "../update";
+import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
 import { Tracing } from "./traces";
 
@@ -114,6 +115,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
   const report = useQuery({ queryKey: ["upgrade", "report"], queryFn: () => body(api.GET("/api/v1/upgrade/report")) }).data?.report;
   const [open, setOpen] = useState(false);
   const [notes, setNotes] = useState(false);
+  const [whatsNew, setWhatsNew] = useState(false);
   return (
     <Card icon={Tag}>
       <div className="flex flex-wrap items-baseline gap-x-3">
@@ -124,6 +126,22 @@ function Version({ status }: { status: Schemas["Status"] }) {
       </div>
       <div className="mt-0.5 flex flex-wrap items-center gap-x-4 gap-y-1.5">
         <UpdateMethod />
+        {!status.build && (
+          <>
+            <Button variant="link" size="sm" className="relative h-auto p-0 after:absolute after:-inset-x-2 after:-inset-y-1" onClick={() => setWhatsNew(true)}>
+              {t("system.version.whats_new", { version: status.version })}
+            </Button>
+            <WhatsNewReopenDialog
+              version={status.version}
+              open={whatsNew}
+              onOpenChange={setWhatsNew}
+              onAllNotes={() => {
+                setWhatsNew(false);
+                setNotes(true);
+              }}
+            />
+          </>
+        )}
         <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setNotes(true)}>
           {t("system.version.release_notes")}
         </Button>
@@ -138,86 +156,6 @@ function Version({ status }: { status: Schemas["Status"] }) {
         )}
       </div>
     </Card>
-  );
-}
-
-function ReleaseNotesDialog({ installed, open, onOpenChange }: { installed?: string; open: boolean; onOpenChange: (open: boolean) => void }) {
-  const { t } = useTranslation();
-  // The notes are built into the server, so they only change with a new version.
-  const notes = useQuery({
-    queryKey: ["release-notes"],
-    queryFn: () => body(api.GET("/api/v1/release-notes")),
-    enabled: open,
-    staleTime: Infinity,
-  });
-  return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="sm:max-w-2xl">
-        <DialogHeader>
-          <DialogTitle>{t("system.release_notes.title")}</DialogTitle>
-          <DialogDescription>{t("system.release_notes.description")}</DialogDescription>
-        </DialogHeader>
-        {notes.isPending ? (
-          <Loading />
-        ) : notes.isError ? (
-          <Failure error={notes.error} />
-        ) : (
-          <div className="space-y-6">
-            {notes.data.map((release) => (
-              <section key={release.version}>
-                <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-                  <h3 className="font-mono font-medium">
-                    {release.url ? (
-                      <a href={release.url} target="_blank" rel="noreferrer" className="underline-offset-4 hover:underline">
-                        {release.version}
-                      </a>
-                    ) : (
-                      release.version
-                    )}
-                  </h3>
-                  {release.version === installed && (
-                    <Badge variant="outline">{t("system.release_notes.installed")}</Badge>
-                  )}
-                  {release.date && <span className="text-muted-foreground text-xs">{date(Date.parse(release.date), true)}</span>}
-                </div>
-                {/* The notes come from the server in English. */}
-                <div lang="en">
-                  {release.sections.map((section) => (
-                    <div key={section.title} className="mt-3">
-                      <h4 className="text-muted-foreground flex items-center gap-1.5 text-xs font-medium tracking-wide uppercase">
-                        {section.breaking && <TriangleAlert className="text-warning-text size-3.5" aria-hidden />}
-                        {section.title}
-                      </h4>
-                      <ul className="marker:text-muted-foreground mt-1.5 list-disc space-y-1 pl-5">
-                        {section.changes.map((change, i) => (
-                          <li key={i} className="text-pretty">
-                            {change.scope && <span className="text-muted-foreground font-mono text-xs">{change.scope}: </span>}
-                            {change.text}
-                            {change.links.map((link) => (
-                              <Fragment key={link.url}>
-                                {" "}
-                                <a
-                                  href={link.url}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="text-muted-foreground hover:text-foreground font-mono text-xs underline-offset-4 hover:underline"
-                                >
-                                  {link.label}
-                                </a>
-                              </Fragment>
-                            ))}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ))}
-                </div>
-              </section>
-            ))}
-          </div>
-        )}
-      </DialogContent>
-    </Dialog>
   );
 }
 

@@ -70,6 +70,16 @@ async fn launch(
     api_docs: bool,
 ) -> (SocketAddr, CancellationToken, Server, String) {
     let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
+    launch_at(path, csharp_db, extra, api_docs).await
+}
+
+/// Like [`launch`], on the database at `path`, which may already exist.
+async fn launch_at(
+    path: std::path::PathBuf,
+    csharp_db: Option<&[u8]>,
+    extra: impl IntoIterator<Item = (&str, String)>,
+    api_docs: bool,
+) -> (SocketAddr, CancellationToken, Server, String) {
     if let Some(data) = csharp_db {
         std::fs::create_dir_all(path.with_extension("config")).unwrap();
         std::fs::write(path.with_extension("config").join("db.sqlite"), data).unwrap();
@@ -3017,6 +3027,73 @@ async fn acts_only_on_confirmed_files_that_still_need_action() {
     assert_eq!(code, "HTTP/1.1 400 Bad Request");
 
     db.close().await;
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}
+
+/// A fresh install shows no notice. After an upgrade the notice lists the new releases
+/// until the viewer marks them seen, and a seen version is never lowered.
+#[tokio::test]
+async fn whats_new_shows_once_after_an_upgrade() {
+    let get = || admin_request("GET", "/api/v1/whats-new", "");
+    let seen = |version: &str| {
+        admin_request(
+            "POST",
+            "/api/v1/whats-new/seen",
+            &json!({ "version": version }).to_string(),
+        )
+    };
+
+    let (addr, cancel, server, database_url) = start().await;
+    let (code, body) = send(addr, &get()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let fresh: Value = serde_json::from_str(&body).unwrap();
+    let running = fresh["version"].as_str().unwrap().to_owned();
+    assert_eq!(
+        fresh["releases"],
+        json!([]),
+        "a fresh install shows nothing"
+    );
+    assert_eq!(fresh["since"], running.as_str());
+    for bad in ["99.0.0", "not-a-version", "0.0.1"] {
+        assert_eq!(
+            send(addr, &seen(bad)).await.0,
+            "HTTP/1.1 400 Bad Request",
+            "{bad}"
+        );
+    }
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    // The database last ran an old version: the next start is an upgrade.
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    db.write_config(&[("whats_new.version", "\"0.0.1\"")], &[])
+        .await
+        .unwrap();
+    db.close().await;
+    let path = std::path::PathBuf::from(database_url.strip_prefix("sqlite:").unwrap());
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let upgraded: Value = serde_json::from_str(&send(addr, &get()).await.1).unwrap();
+    assert_eq!(upgraded["since"], "0.0.1");
+    let releases = upgraded["releases"].as_array().unwrap();
+    if option_env!("INFINIDYSK_BUILD").is_none_or(str::is_empty) {
+        assert!(!releases.is_empty(), "the upgrade shows the new releases");
+        let newest = releases[0]["version"].as_str().unwrap();
+        assert_eq!(send(addr, &seen(newest)).await.0, "HTTP/1.1 204 No Content");
+        let after: Value = serde_json::from_str(&send(addr, &get()).await.1).unwrap();
+        assert_eq!(after["releases"], json!([]));
+        assert_eq!(after["since"], newest);
+        // An older version is accepted but does not bring the notice back.
+        if let Some(older) = releases.last().and_then(|r| r["version"].as_str())
+            && older != newest
+        {
+            assert_eq!(send(addr, &seen(older)).await.0, "HTTP/1.1 204 No Content");
+            let again: Value = serde_json::from_str(&send(addr, &get()).await.1).unwrap();
+            assert_eq!(again["releases"], json!([]));
+        }
+    } else {
+        assert!(releases.is_empty(), "unreleased builds show nothing");
+    }
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
