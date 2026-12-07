@@ -8,13 +8,31 @@ use core::arch::aarch64::{
     vreinterpret_u64_u8, vreinterpretq_u8_u64, vreinterpretq_u64_u8, vst1q_u8, vsubq_u8, vtstq_u8,
 };
 
-use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, stuffed_dots};
+use crate::block::{BLOCK, Kernel, Lut, NEED, stuffed_dots};
 
 pub(crate) static NEON: Kernel = Kernel {
     blocks,
     tail,
     table: true,
 };
+
+/// Blocks per decision between the dense and sparse loops.
+const WINDOW: usize = 256;
+/// Blocks before the first decision of a call.
+const FIRST_WINDOW: usize = 64;
+/// Switch to the sparse loop while fewer than one input byte in this many is removed.
+const SPARSE_BELOW: usize = 37;
+
+/// State carried between the dense and sparse NEON block loops.
+struct Cursor {
+    pos: usize,
+    out: *mut u8,
+    esc: bool,
+    /// Bit 0 is set when the last byte of the previous block was CR or LF.
+    carry_break: u64,
+    /// Bit 0 is set when the last two bytes of the previous block were both CR or LF.
+    carry_pair: u64,
+}
 
 /// One bit per byte lane, to turn compare results into bit masks.
 const BITS: [u8; 16] = [1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128];
@@ -43,27 +61,38 @@ fn expand_mask(mask: u64) -> [uint8x16_t; 4] {
 #[inline]
 #[target_feature(enable = "neon")]
 unsafe fn compact_block(
-    mut dst: *mut u8,
+    dst: *mut u8,
     lut: Lut,
-    mut mask: u64,
+    mask: u64,
     deleted: u64,
     decoded: [uint8x16_t; 4],
 ) -> *mut u8 {
     // Bytes kept in each group of 16, in every second byte.
     let mut kept = 0x0808_0808_0808_0808u64 - deleted;
     kept += kept >> 8;
-    for group in decoded {
-        // SAFETY: the index is below 32768, and the caller guarantees the store. A byte
-        // the shuffle keeps past the new end is overwritten by the next group.
-        unsafe {
-            let shuffle = vld1q_u8(lut.add((mask & 0x7fff) as usize).cast());
-            vst1q_u8(dst, vqtbl1q_u8(group, shuffle));
-            dst = dst.add((kept & 0xff) as usize);
-        }
-        kept >>= 16;
-        mask >>= 16;
+    let k0 = (kept & 0xff) as usize;
+    let k1 = ((kept >> 16) & 0xff) as usize;
+    let k2 = ((kept >> 32) & 0xff) as usize;
+    let k3 = ((kept >> 48) & 0xff) as usize;
+    // SAFETY: each index is below 32768, and the caller guarantees every store.
+    unsafe {
+        let s0 = vld1q_u8(lut.add((mask & 0x7fff) as usize).cast());
+        let s1 = vld1q_u8(lut.add(((mask >> 16) & 0x7fff) as usize).cast());
+        let s2 = vld1q_u8(lut.add(((mask >> 32) & 0x7fff) as usize).cast());
+        let s3 = vld1q_u8(lut.add(((mask >> 48) & 0x7fff) as usize).cast());
+        let p0 = vqtbl1q_u8(decoded[0], s0);
+        let p1 = vqtbl1q_u8(decoded[1], s1);
+        let p2 = vqtbl1q_u8(decoded[2], s2);
+        let p3 = vqtbl1q_u8(decoded[3], s3);
+        let second = dst.add(k0);
+        let third = second.add(k1);
+        let fourth = third.add(k2);
+        vst1q_u8(dst, p0);
+        vst1q_u8(second, p1);
+        vst1q_u8(third, p2);
+        vst1q_u8(fourth, p3);
+        fourth.add(k3)
     }
-    dst
 }
 
 /// Decodes one block from its bit masks: `remove` marks the bytes to delete, `equals` the
@@ -113,111 +142,184 @@ unsafe fn block_from_masks(
     }
 }
 
-/// See [`Kernel::blocks`].
+/// See [`Kernel::blocks`]. Switches adaptively between [`blocks_dense`] (no all-plain
+/// branch, avoiding ~18% branch mispredictions on article data) and [`blocks_sparse`]
+/// (fast copy on blocks with no `=`, CR, or LF).
 #[target_feature(enable = "neon")]
 unsafe fn blocks(src: *const u8, len: usize, dst: *mut u8, lut: Lut) -> (usize, usize, bool) {
-    let bits = load16(&BITS);
-    let crlf = load16(&CRLF);
-    let (v42, v106, veq) = (vdupq_n_u8(42), vdupq_n_u8(106), vdupq_n_u8(b'='));
-    let mut carry_eq = vdupq_n_u8(0);
-    // Line-start candidates that fall on bytes 0 and 1 of the next block.
-    let mut carry_starts = 0u64;
-    let mut esc = false;
-    let mut pos = 0;
-    let mut out = dst;
-    macro_rules! bitmask {
-        ($a:expr, $b:expr, $c:expr, $d:expr) => {
-            vpaddq_u8(
-                vpaddq_u8(vandq_u8($a, bits), vandq_u8($b, bits)),
-                vpaddq_u8(vandq_u8($c, bits), vandq_u8($d, bits)),
-            )
+    let mut cur = Cursor {
+        pos: 0,
+        out: dst,
+        esc: false,
+        carry_break: 0,
+        carry_pair: 0,
+    };
+    let mut sparse = false;
+    let (mut seen, mut written, mut window) = (0, 0, FIRST_WINDOW);
+    while cur.pos + NEED <= len {
+        let (from, from_out) = (cur.pos, cur.out);
+        let limit = len.min(from + (window - seen / BLOCK) * BLOCK + 1);
+        // SAFETY: `limit <= len`, `cur.pos + NEED <= limit`, and output never exceeds input.
+        let stopped = unsafe {
+            if sparse {
+                blocks_sparse(src, limit, lut, &mut cur)
+            } else {
+                blocks_dense(src, limit, lut, &mut cur)
+            }
         };
-    }
-    'blocks: while pos + NEED <= len {
-        // SAFETY: the loop condition keeps the block and the byte after it inside `src`.
-        // The output is never longer than the input, so every store ends inside the first
-        // `pos + 64` bytes of `dst`. A line-start candidate has its two earlier bytes in
-        // this block, or in the block before it when it is carried over.
-        unsafe {
-            let block = src.add(pos);
-            let a = vld1q_u8(block);
-            let b = vld1q_u8(block.add(16));
-            let c = vld1q_u8(block.add(32));
-            let d = vld1q_u8(block.add(48));
-            let eq_a = vceqq_u8(a, veq);
-            let eq_b = vceqq_u8(b, veq);
-            let eq_c = vceqq_u8(c, veq);
-            let eq_d = vceqq_u8(d, veq);
-            // `=`, CR and LF.
-            let sp_a = vqtbx1q_u8(eq_a, crlf, a);
-            let sp_b = vqtbx1q_u8(eq_b, crlf, b);
-            let sp_c = vqtbx1q_u8(eq_c, crlf, c);
-            let sp_d = vqtbx1q_u8(eq_d, crlf, d);
-            // The vector test stays last in the condition: computed before the two
-            // scalar tests, the loop was about 7% slower.
-            if !esc
-                && carry_starts == 0
-                && vmaxvq_u8(vorrq_u8(vorrq_u8(sp_a, sp_b), vorrq_u8(sp_c, sp_d))) == 0
-            {
-                vst1q_u8(out, vsubq_u8(a, v42));
-                vst1q_u8(out.add(16), vsubq_u8(b, v42));
-                vst1q_u8(out.add(32), vsubq_u8(c, v42));
-                vst1q_u8(out.add(48), vsubq_u8(d, v42));
-                out = out.add(BLOCK);
-                pos += BLOCK;
-                continue;
-            }
-            let combined = vpaddq_u8(
-                bitmask!(sp_a, sp_b, sp_c, sp_d),
-                bitmask!(eq_a, eq_b, eq_c, eq_d),
-            );
-            let lanes = vreinterpretq_u64_u8(combined);
-            let mut mask = vgetq_lane_u64::<0>(lanes);
-            let mask_eq = vgetq_lane_u64::<1>(lanes);
-            // The byte two after a CR or LF may start a line.
-            let breaks = mask & !mask_eq;
-            let mut starts = (breaks << 2) | carry_starts;
-            let mut dots = 0u64;
-            while starts != 0 {
-                let at = starts.trailing_zeros() as usize;
-                let first = *block.add(at);
-                if first == b'.' || (first == b'=' && *block.add(at + 1) == b'y') {
-                    match stuffed_dots(block, starts, false) {
-                        Some(found) => dots = found,
-                        None => break 'blocks,
-                    }
-                    break;
-                }
-                starts &= starts - 1;
-            }
-            carry_starts = breaks >> 62;
-            let shifted = (mask_eq << 1) | u64::from(esc);
-            if mask & shifted != 0 {
-                (out, esc) = block_from_masks(block, out, lut, mask | dots, mask_eq, shifted);
-                carry_eq = vdupq_n_u8(u8::from(esc).wrapping_neg());
-                pos += BLOCK;
-                continue;
-            }
-            // Take 42 off every byte, and 106 off the byte after an `=`.
-            let out_a = vsubq_u8(a, vbslq_u8(vextq_u8::<15>(carry_eq, eq_a), v106, v42));
-            let out_b = vsubq_u8(b, vbslq_u8(vextq_u8::<15>(eq_a, eq_b), v106, v42));
-            let out_c = vsubq_u8(c, vbslq_u8(vextq_u8::<15>(eq_b, eq_c), v106, v42));
-            let out_d = vsubq_u8(d, vbslq_u8(vextq_u8::<15>(eq_c, eq_d), v106, v42));
-            carry_eq = eq_d;
-            esc = mask_eq >> 63 != 0;
-            let mut deleted =
-                vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vget_low_u8(combined))));
-            if dots != 0 {
-                mask |= dots;
-                deleted = byte_popcounts(mask);
-            }
-            out = compact_block(out, lut, mask, deleted, [out_a, out_b, out_c, out_d]);
-            pos += BLOCK;
+        if stopped {
+            break;
+        }
+        // SAFETY: `cur.out` only moved forward inside `dst`.
+        written += unsafe { cur.out.offset_from_unsigned(from_out) };
+        seen += cur.pos - from;
+        if seen >= window * BLOCK {
+            sparse = (seen - written) * SPARSE_BELOW < seen;
+            (seen, written, window) = (0, 0, WINDOW);
         }
     }
-    // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
-    (pos, unsafe { out.offset_from_unsigned(dst) }, esc)
+    (
+        cur.pos,
+        // SAFETY: `cur.out` started at `dst` and only moved forward inside the same buffer.
+        unsafe { cur.out.offset_from_unsigned(dst) },
+        cur.esc,
+    )
 }
+
+/// Generates the dense (`$check_plain = false`) and sparse (`$check_plain = true`) NEON
+/// block loops as separate `#[inline(never)]` functions.
+macro_rules! neon_loop {
+    ($name:ident, $check_plain:literal) => {
+        /// Decodes whole blocks from `cur.pos` while `pos + NEED <= len`. Returns `true` if
+        /// stopped early at a block that scalar code must decide.
+        ///
+        /// SAFETY: `src` is readable for `len` bytes, `cur.out` is writable for remaining
+        /// input, and `lut` is the compaction table.
+        #[inline(never)]
+        #[target_feature(enable = "neon")]
+        unsafe fn $name(src: *const u8, len: usize, lut: Lut, cur: &mut Cursor) -> bool {
+            let bits = load16(&BITS);
+            let crlf = load16(&CRLF);
+            let (v42, v106, veq) = (vdupq_n_u8(42), vdupq_n_u8(106), vdupq_n_u8(b'='));
+            let mut esc = cur.esc;
+            let mut carry_eq = vdupq_n_u8(u8::from(esc).wrapping_neg());
+            let mut carry_break = cur.carry_break;
+            let mut carry_pair = cur.carry_pair;
+            let mut pos = cur.pos;
+            let mut out = cur.out;
+            macro_rules! bitmask {
+                ($a:expr, $b:expr, $c:expr, $d:expr) => {
+                    vpaddq_u8(
+                        vpaddq_u8(vandq_u8($a, bits), vandq_u8($b, bits)),
+                        vpaddq_u8(vandq_u8($c, bits), vandq_u8($d, bits)),
+                    )
+                };
+            }
+            let mut stopped = false;
+            'blocks: while pos + NEED <= len {
+                // SAFETY: `pos + NEED <= len` guarantees the 64-byte block and its
+                // look-ahead byte; every line-start candidate has two readable bytes before
+                // it (`at >= 2` when `pos == 0` because `carry_break` and `carry_pair` are
+                // zero). Output never exceeds input, so stores stay inside `dst`.
+                unsafe {
+                    let block = src.add(pos);
+                    let a = vld1q_u8(block);
+                    let b = vld1q_u8(block.add(16));
+                    let c = vld1q_u8(block.add(32));
+                    let d = vld1q_u8(block.add(48));
+                    let eq_a = vceqq_u8(a, veq);
+                    let eq_b = vceqq_u8(b, veq);
+                    let eq_c = vceqq_u8(c, veq);
+                    let eq_d = vceqq_u8(d, veq);
+                    // `=`, CR and LF.
+                    let sp_a = vqtbx1q_u8(eq_a, crlf, a);
+                    let sp_b = vqtbx1q_u8(eq_b, crlf, b);
+                    let sp_c = vqtbx1q_u8(eq_c, crlf, c);
+                    let sp_d = vqtbx1q_u8(eq_d, crlf, d);
+                    if $check_plain
+                        && !esc
+                        && carry_pair == 0
+                        && vmaxvq_u8(vorrq_u8(vorrq_u8(sp_a, sp_b), vorrq_u8(sp_c, sp_d))) == 0
+                    {
+                        vst1q_u8(out, vsubq_u8(a, v42));
+                        vst1q_u8(out.add(16), vsubq_u8(b, v42));
+                        vst1q_u8(out.add(32), vsubq_u8(c, v42));
+                        vst1q_u8(out.add(48), vsubq_u8(d, v42));
+                        carry_break = 0;
+                        out = out.add(BLOCK);
+                        pos += BLOCK;
+                        continue;
+                    }
+                    let combined = vpaddq_u8(
+                        bitmask!(sp_a, sp_b, sp_c, sp_d),
+                        bitmask!(eq_a, eq_b, eq_c, eq_d),
+                    );
+                    let lanes = vreinterpretq_u64_u8(combined);
+                    let mut mask = vgetq_lane_u64::<0>(lanes);
+                    let mask_eq = vgetq_lane_u64::<1>(lanes);
+                    let breaks = mask & !mask_eq;
+                    let pairs = breaks & ((breaks << 1) | carry_break);
+                    let mut starts = (pairs << 1) | carry_pair;
+                    let mut dots = 0u64;
+                    while starts != 0 {
+                        let at = starts.trailing_zeros() as usize;
+                        let here = block.add(at);
+                        let first = *here;
+                        if first == b'.' {
+                            if *here.sub(2) == b'\r' && *here.sub(1) == b'\n' {
+                                if matches!(*here.add(1), b'\r' | b'=') {
+                                    stopped = true;
+                                    break 'blocks;
+                                }
+                                dots |= 1u64 << at;
+                            }
+                        } else if first == b'=' && *here.add(1) == b'y' {
+                            stopped = true;
+                            break 'blocks;
+                        }
+                        starts &= starts - 1;
+                    }
+                    carry_break = breaks >> 63;
+                    carry_pair = pairs >> 63;
+                    let shifted = (mask_eq << 1) | u64::from(esc);
+                    if mask & shifted != 0 {
+                        (out, esc) =
+                            block_from_masks(block, out, lut, mask | dots, mask_eq, shifted);
+                        carry_eq = vdupq_n_u8(u8::from(esc).wrapping_neg());
+                        pos += BLOCK;
+                        continue;
+                    }
+                    // Take 42 off every byte, and 106 off the byte after an `=`.
+                    let out_a = vsubq_u8(a, vbslq_u8(vextq_u8::<15>(carry_eq, eq_a), v106, v42));
+                    let out_b = vsubq_u8(b, vbslq_u8(vextq_u8::<15>(eq_a, eq_b), v106, v42));
+                    let out_c = vsubq_u8(c, vbslq_u8(vextq_u8::<15>(eq_b, eq_c), v106, v42));
+                    let out_d = vsubq_u8(d, vbslq_u8(vextq_u8::<15>(eq_c, eq_d), v106, v42));
+                    carry_eq = eq_d;
+                    esc = mask_eq >> 63 != 0;
+                    let mut deleted =
+                        vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(vget_low_u8(combined))));
+                    if dots != 0 {
+                        mask |= dots;
+                        deleted = vget_lane_u64::<0>(vreinterpret_u64_u8(vcnt_u8(
+                            vreinterpret_u8_u64(vdup_n_u64(mask)),
+                        )));
+                    }
+                    out = compact_block(out, lut, mask, deleted, [out_a, out_b, out_c, out_d]);
+                    pos += BLOCK;
+                }
+            }
+            cur.pos = pos;
+            cur.out = out;
+            cur.esc = esc;
+            cur.carry_break = carry_break;
+            cur.carry_pair = carry_pair;
+            stopped
+        }
+    };
+}
+
+neon_loop!(blocks_dense, false);
+neon_loop!(blocks_sparse, true);
 
 /// See [`Kernel::tail`].
 #[inline(never)]

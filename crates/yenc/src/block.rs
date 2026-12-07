@@ -57,6 +57,10 @@ pub(crate) struct Supported(&'static Kernel);
 
 /// The kernels this CPU supports with their names. The first is the one that the product
 /// uses; the others are in the order of their feature levels.
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(dead_code) // Called by parity tests on aarch64; `best` returns NEON directly.
+)]
 pub(crate) fn available() -> Vec<(&'static str, Supported)> {
     #[cfg(target_arch = "x86_64")]
     let found = {
@@ -122,10 +126,23 @@ pub(crate) fn available() -> Vec<(&'static str, Supported)> {
 }
 
 /// The kernel `decode_incremental` uses, or `None` for the scalar decoder.
+#[inline]
+#[cfg_attr(
+    target_arch = "aarch64",
+    allow(clippy::unnecessary_wraps) // Non-aarch64 targets return `None` when no SIMD kernel is available.
+)]
 pub(crate) fn best() -> Option<Supported> {
-    static BEST: LazyLock<Option<Supported>> =
-        LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
-    *BEST
+    #[cfg(target_arch = "aarch64")]
+    {
+        // NEON is part of the aarch64 base architecture, so no runtime dispatch is needed.
+        Some(Supported(&crate::neon::NEON))
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
+        static BEST: LazyLock<Option<Supported>> =
+            LazyLock::new(|| available().first().map(|&(_, kernel)| kernel));
+        *BEST
+    }
 }
 
 /// The table behind [`Lut`], built on first use.
@@ -144,6 +161,7 @@ static LUT: LazyLock<Box<[LutEntry]>> = LazyLock::new(|| {
 });
 
 /// The population count of each byte of `mask`, in place.
+#[cfg(target_arch = "x86_64")]
 pub(crate) const fn byte_popcounts(mask: u64) -> u64 {
     let pairs = mask - ((mask >> 1) & 0x5555_5555_5555_5555);
     let nibbles = (pairs & 0x3333_3333_3333_3333) + ((pairs >> 2) & 0x3333_3333_3333_3333);
@@ -219,6 +237,7 @@ fn exit_state(esc: bool, last: &[u8]) -> i32 {
 
 /// Decodes dot-stuffed yEnc from `src` into the spare capacity of `dst` with `kernel`, or
 /// with the scalar decoder when there is none.
+#[inline]
 pub(crate) fn decode_incremental(
     kernel: Option<Supported>,
     src: &[u8],
