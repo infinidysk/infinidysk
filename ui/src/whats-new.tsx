@@ -262,6 +262,12 @@ export function WhatsNew() {
     onSuccess: async (_res, version) => {
       // A notice fetch that started before the POST would otherwise bring the notice back.
       await client.cancelQueries({ queryKey: ["whats-new"] });
+      const current = client.getQueryData<Schemas["WhatsNew"]>(["whats-new"]);
+      if (current && current.releases[0]?.version !== version) {
+        // A newer notice loaded while the POST ran: the server only saw `version`, so ask it.
+        await client.invalidateQueries({ queryKey: ["whats-new"] });
+        return;
+      }
       client.setQueryData<Schemas["WhatsNew"]>(["whats-new"], (old) =>
         old ? { ...old, since: version, releases: [] } : old,
       );

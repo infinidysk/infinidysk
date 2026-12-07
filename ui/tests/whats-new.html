@@ -72,8 +72,11 @@
     if (request.method === "POST" && pathname === "/api/v1/whats-new/seen") {
       if (server.failSeen) return Response.json({ error: "database is busy" }, { status: 503 });
       const sent = await request.json();
+      if (server.holdSeen) await server.holdSeen;
       server.posts.push(sent.version);
-      server.whatsNew = { ...server.whatsNew, since: sent.version, releases: [] };
+      // Seen is per version: newer releases stay unseen.
+      const newer = server.whatsNew.releases.filter((r) => r.version !== sent.version && r.version > sent.version);
+      server.whatsNew = { ...server.whatsNew, since: sent.version, releases: newer };
       return new Response(null, { status: 204 });
     }
     if (pathname === "/api/v1/whats-new") return Response.json(server.whatsNew);
@@ -163,6 +166,20 @@
     await click(button(notice(), "Dismiss"), "Dismiss button");
     check(!notice(), "Dismiss hides banner");
     check(server.posts.at(-1) === "2.5.0", "Dismiss posts newest shown version");
+
+    // 6. A newer notice that loads while an older dismissal is saving stays.
+    let release;
+    server.holdSeen = new Promise((resolve) => (release = resolve));
+    await show({ version: "2.6.0", since: "2.5.0", releases: [makeRelease("2.6.0", { features: ["six"] })] });
+    await click(button(notice(), "Dismiss"), "Dismiss button");
+    const newer = { version: "2.7.0", since: "2.5.0", releases: [makeRelease("2.7.0", { features: ["seven"] }), makeRelease("2.6.0", { features: ["six"] })] };
+    server.whatsNew = newer;
+    await act(async () => client.setQueryData(["whats-new"], newer));
+    server.holdSeen = null;
+    await act(async () => release());
+    await settle();
+    check(server.posts.at(-1) === "2.6.0", "Dismiss posts the version it showed");
+    check(notice()?.textContent.includes("2.7.0"), "The newer notice stays after the older dismissal");
 
     document.getElementById("result").textContent = "PASS";
   } catch (error) {
