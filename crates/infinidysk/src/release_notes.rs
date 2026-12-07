@@ -201,7 +201,8 @@ async fn record_version_with(
             if db.is_fresh().await? {
                 running.to_owned()
             } else {
-                previous_release(releases, &running_ver).unwrap_or_default()
+                // Without an earlier release there is nothing to compare with.
+                previous_release(releases, &running_ver).unwrap_or_else(|| running.to_owned())
             }
         }
     };
@@ -215,11 +216,16 @@ async fn record_version_with(
     .await
 }
 
+/// The newest release before `running`. For a stable `running`, its own prereleases do
+/// not count: the stable entry lists only the changes since its last prerelease, so a
+/// stable user must also see what the prereleases added.
 fn previous_release(releases: &[Release], running: &Version) -> Option<String> {
+    let core = |v: &Version| (v.major, v.minor, v.patch);
     releases
         .iter()
         .filter_map(|r| Version::parse(&r.version).ok().map(|v| (v, &r.version)))
         .filter(|(v, _)| v < running)
+        .filter(|(v, _)| !(running.pre.is_empty() && core(v) == core(running)))
         .max_by(|(a, _), (b, _)| a.cmp(b))
         .map(|(_, s)| s.clone())
 }
@@ -231,13 +237,8 @@ fn releases_since(releases: &[Release], running: &str, since: Option<&str>) -> V
     let Some(since_raw) = since else {
         return Vec::new();
     };
-    let since_ver = if since_raw.is_empty() {
-        None
-    } else {
-        let Ok(v) = Version::parse(since_raw) else {
-            return Vec::new();
-        };
-        Some(v)
+    let Ok(since_ver) = Version::parse(since_raw) else {
+        return Vec::new();
     };
     releases
         .iter()
@@ -246,7 +247,7 @@ fn releases_since(releases: &[Release], running: &str, since: Option<&str>) -> V
                 return false;
             };
             v <= running_ver
-                && since_ver.as_ref().is_none_or(|s| v > *s)
+                && v > since_ver
                 && r.sections.iter().any(|s| {
                     matches!(s.kind, SectionKind::Breaking | SectionKind::Features)
                         && !s.changes.is_empty()
@@ -591,8 +592,8 @@ directory first.
         assert_eq!(versions("2.1.0", Some("2.1.0-beta.1")), ["2.1.0"]);
         // Downgrade or seen newer than running -> nothing.
         assert!(versions("2.1.0", Some("2.3.0")).is_empty());
-        // Empty since -> all releases up to running.
-        assert_eq!(versions("2.0.0", Some("")), ["2.0.0"]);
+        // Empty or unparsable since -> nothing, never the whole history.
+        assert!(versions("2.0.0", Some("")).is_empty());
     }
 
     #[tokio::test]
@@ -651,6 +652,39 @@ directory first.
         let cfg = db.config().await.unwrap();
         assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.3.0"));
         assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.2.0"));
+
+        // A stable release skips its own prereleases, so their features still show.
+        db.write_config(&[], &[VERSION_KEY, SINCE_KEY])
+            .await
+            .unwrap();
+        record_version_with(&db, "2.1.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.0.0"));
+        assert_eq!(
+            releases_since(&releases, "2.1.0", Some("2.0.0"))
+                .iter()
+                .map(|r| r.version.as_str())
+                .collect::<Vec<_>>(),
+            ["2.1.0", "2.1.0-beta.1"]
+        );
+
+        // A prerelease keeps the nearest earlier entry.
+        db.write_config(&[], &[VERSION_KEY, SINCE_KEY])
+            .await
+            .unwrap();
+        record_version_with(&db, "2.1.0-beta.1", &releases)
+            .await
+            .unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.0.0"));
+
+        // No earlier release -> since = running, so nothing shows.
+        db.write_config(&[], &[VERSION_KEY, SINCE_KEY])
+            .await
+            .unwrap();
+        record_version_with(&db, "2.0.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.0.0"));
     }
 
     #[tokio::test]
