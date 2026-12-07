@@ -199,24 +199,37 @@ impl Metered {
 
 impl Drop for Metered {
     fn drop(&mut self) {
-        self.decrypt_buffered_tls();
-        if let Either::Right(tls) = &mut self.inner {
-            // Account for any already-decrypted TLS plaintext (including complete records
-            // buffered below TLS before close) beyond what `poll_fill_buf` exposed.
-            let mut total = 0usize;
-            let mut sink = [0u8; 4096];
+        if !matches!(self.inner, Either::Right(_)) {
+            return;
+        }
+        // Account for any already-decrypted TLS plaintext (including complete records
+        // buffered below TLS before close) beyond what `poll_fill_buf` exposed. rustls
+        // stops taking ciphertext once its plaintext buffer is full, so decrypt and drain
+        // in turns until a round yields nothing.
+        let mut total = 0usize;
+        let mut sink = [0u8; 4096];
+        loop {
+            self.decrypt_buffered_tls();
+            let Either::Right(tls) = &mut self.inner else {
+                return;
+            };
+            let mut drained = 0usize;
             while let Ok(n) = io::Read::read(&mut tls.get_mut().1.reader(), &mut sink) {
                 if n == 0 {
                     break;
                 }
-                total += n;
+                drained += n;
             }
-            let extra = total.saturating_sub(self.accounted) as u64;
-            if extra > 0
-                && let Some(usage) = &self.usage
-            {
-                usage.add(extra);
+            if drained == 0 {
+                break;
             }
+            total += drained;
+        }
+        let extra = total.saturating_sub(self.accounted) as u64;
+        if extra > 0
+            && let Some(usage) = &self.usage
+        {
+            usage.add(extra);
         }
     }
 }
@@ -2005,6 +2018,52 @@ mod tests {
         assert!(
             usage.used() >= after_greeting + wire_len,
             "buffered TLS BODY record ({wire_len} B) must be accounted on close: got {} after_greeting={after_greeting} after_stat={after_stat}",
+            usage.used()
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_tls_charges_buffered_records_past_the_plaintext_limit() {
+        use infinidysk_testkit::Corpus;
+
+        // Far more than rustls's 16 KiB plaintext limit, but within one `BufReader` fill.
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len();
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        conn.send_stat(&id).unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        // Wait until both replies are in the socket, so reading the STAT reply pulls the
+        // whole BODY ciphertext into the `BufReader`.
+        let Either::Right(tls) = &conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let mut peek = vec![0u8; READ_BUFFER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap() < wire_len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("BODY reply reaches the socket");
+        conn.read_stat().await.unwrap();
+        drop(conn);
+        assert!(
+            usage.used() >= after_greeting + wire_len as u64,
+            "buffered TLS BODY ({wire_len} B) must be charged on close: got {} after_greeting={after_greeting}",
             usage.used()
         );
     }
