@@ -316,6 +316,11 @@ export function WhatsNew() {
                 {t("whats_new.notice.dismiss")}
               </Button>
             </div>
+            {markSeen.isError && (
+              <p role="alert" className="text-destructive mt-2">
+                {t("whats_new.notice.not_saved")} <span lang="en">{markSeen.error.message}</span>
+              </p>
+            )}
           </AlertDescription>
         </Alert>
       )}
