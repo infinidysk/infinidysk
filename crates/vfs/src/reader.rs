@@ -678,10 +678,9 @@ impl CryptReader {
                 .size
                 .next_multiple_of(block_len)
                 .saturating_sub(read_at);
+            // Cap first so rounding up to a whole block cannot overflow.
             let want = want_min
-                .max(Self::MIN_READ)
-                // Cap first so rounding up to a whole block cannot overflow.
-                .min(usize::MAX / BLOCK * BLOCK)
+                .clamp(Self::MIN_READ, usize::MAX / BLOCK * BLOCK)
                 .next_multiple_of(BLOCK)
                 .min(usize::try_from(left).unwrap_or(usize::MAX));
             if want == 0 {
@@ -1341,5 +1340,20 @@ mod tests {
         assert_eq!(all, Vec::<u8>::new());
         reader.seek(SeekFrom::Start(5)).await.unwrap();
         assert_eq!(reader.read(&mut [0; 4]).await.unwrap(), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn crypt_read_chunk_with_usize_max_reads_full_plaintext() {
+        let fx = sliced_fixture();
+        let (_server, client) = loopback(fx.articles.clone()).await;
+        let budget = Budget::new(1 << 20);
+        let mut reader =
+            Reader::new(&fx.meta, None, &client, &budget, None, 0, None, None).unwrap();
+        let mut all = Vec::new();
+        while let Some(chunk) = reader.read_chunk(usize::MAX).await.unwrap() {
+            assert!(!chunk.is_empty());
+            all.extend_from_slice(&chunk);
+        }
+        assert_eq!(all, fx.expected);
     }
 }

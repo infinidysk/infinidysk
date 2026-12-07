@@ -1817,7 +1817,7 @@ mod tests {
 
     #[tokio::test]
     async fn poll_chunk_is_zero_copy_and_releases_budget_when_reader_drops() {
-        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_nntp::{Body, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
         use infinidysk_testkit::{Corpus, LoopbackServer};
         use tokio::io::AsyncSeekExt;
 
@@ -1859,11 +1859,28 @@ mod tests {
                 })
                 .collect(),
         ));
-        let cache = Arc::new(Cache::new(true, SIZE as u64));
+        // Each of quick_cache's 4 shards gets weight_capacity / 4, so 8 * SIZE easily fits SIZE.
+        let cache = Arc::new(Cache::new(true, (8 * SIZE) as u64));
         let budget = Budget::new(4 * SIZE);
 
+        // Pre-insert a completed segment 0 so we know its exact backing buffer address.
+        let backing = Bytes::from(corpus.data[..SIZE].to_vec());
+        let base_ptr = backing.as_ptr();
+        cache.insert(
+            &corpus.articles[0].message_id,
+            &Body {
+                data: backing,
+                offset: 0,
+                file_size: (2 * SIZE) as u64,
+                part: Some(1),
+                total: Some(2),
+                announced: SIZE as u64,
+            },
+        );
+        assert_eq!(cache.stats().memory_items, 1);
+
         // Strict mode serves no partial bodies, so every chunk is a slice of a whole segment.
-        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
             .with_strict()
             .with_budget(budget.clone())
             .with_cache(Arc::clone(&cache));
@@ -1877,28 +1894,44 @@ mod tests {
             .unwrap();
         assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
         assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
-        // Contiguous slices inside the same backing segment buffer (zero copy).
+        // Both chunks must point directly into segment 0's backing buffer at their exact offsets.
         assert_eq!(
-            first.as_ptr().wrapping_add(first.len()),
-            second.as_ptr(),
-            "chunks from the same segment must share the backing allocation"
+            first.as_ptr(),
+            base_ptr,
+            "first chunk must slice segment 0's backing buffer without copying"
         );
-        // Seek to segment 1 and read it so the 1-segment cache evicts segment 0 while
-        // `first` and `second` are still held.
+        assert_eq!(
+            second.as_ptr(),
+            base_ptr.wrapping_add(16 * 1024),
+            "second chunk must slice segment 0's backing buffer at offset 16 KiB"
+        );
+        assert_eq!(
+            cache.stats().memory_hits,
+            1,
+            "segment 0 served from completed cache"
+        );
+        // Seek to segment 1, read a chunk, then drop the reader to verify Budget release.
         reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
         let third = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
             .await
             .unwrap()
             .unwrap();
         assert_eq!(third.as_ref(), &corpus.data[SIZE..SIZE + 16 * 1024]);
-        // Dropping the reader frees its Budget permits even while Bytes slices are still alive.
         drop(reader);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
         while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(budget.available(), 4 * SIZE);
-        assert!(cache.stats().memory_bytes <= SIZE as u64);
+        // Clearing the cache leaves in-flight Bytes slices valid and intact.
+        cache
+            .configure(&CacheConfig {
+                memory_enabled: false,
+                memory_bytes: 0,
+                disk: None,
+            })
+            .await;
+        assert_eq!(cache.stats().memory_items, 0);
         assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
         assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
     }
