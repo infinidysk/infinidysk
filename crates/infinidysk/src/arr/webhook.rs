@@ -265,11 +265,18 @@ impl Discovery {
                     release(db, arr, which(file.id, &file.path)).await?;
                 }
             }
+            Event::Reassigned(files) => {
+                for file in &files {
+                    if let Some(id) = file.id {
+                        db.clear_owner_file(arr.id, id).await?;
+                    }
+                }
+            }
             Event::FolderDeleted(folder) => release(db, arr, OwnedFile::Under(folder)).await?,
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
                 for (file, previous) in moves {
-                    db.rename_owner(arr.id, &which(file.id, &previous), &file.path)
+                    db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;
                 }
             }
@@ -354,7 +361,13 @@ async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
 }
 
 fn which(id: Option<i64>, path: &str) -> OwnedFile {
-    id.map_or_else(|| OwnedFile::Path(path.to_owned()), OwnedFile::Id)
+    match id {
+        Some(id) => OwnedFile::File {
+            id,
+            path: path.to_owned(),
+        },
+        None => OwnedFile::Path(path.to_owned()),
+    }
 }
 
 /// Where a SAB client reaches us.

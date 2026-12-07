@@ -67,15 +67,15 @@ fn missing(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
         .collect()
 }
 
-/// Owners whose file id is gone while their path holds a library file, with that file's
-/// id: an Arr rescan re-imports a returning or converted file under a new id.
+/// Owners whose file id is gone or cleared while their path holds a library file, with
+/// that file's id: an Arr rescan or in-place override assigns a new id to the same file.
 fn moved(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
         .enumerate()
-        .filter(|(_, o)| o.file_id.is_some_and(|id| !ids.contains(&id)))
+        .filter(|(_, o)| o.file_id.is_none_or(|id| !ids.contains(&id)))
         .filter_map(|(i, o)| Some((i, *paths.get(o.path.as_str())?)))
         .collect()
 }
@@ -602,10 +602,18 @@ mod tests {
 
     #[test]
     fn follows_a_reimported_file_to_its_new_id() {
-        let owners = [owner(1), owner(2)];
-        let library = [file(1), LibraryFile { id: 9, ..file(2) }];
+        let cleared = ArrOwner {
+            file_id: None,
+            ..owner(3)
+        };
+        let owners = [owner(1), owner(2), cleared];
+        let library = [
+            file(1),
+            LibraryFile { id: 9, ..file(2) },
+            LibraryFile { id: 10, ..file(3) },
+        ];
         assert_eq!(missing(&owners, &library), []);
-        assert_eq!(moved(&owners, &library), [(1, 9)]);
+        assert_eq!(moved(&owners, &library), [(1, 9), (2, 10)]);
     }
 
     #[test]

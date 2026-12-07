@@ -37,6 +37,9 @@ pub enum Event {
     },
     /// Library files were deleted.
     Deleted(Vec<File>),
+    /// Library files stayed on disk while the Arr replaced their file records in place
+    /// (`manualOverride`), giving them new file ids without sending an import webhook.
+    Reassigned(Vec<File>),
     /// A series/movie/artist/author folder was deleted with its files.
     FolderDeleted(String),
     /// Files were deleted without their paths (Lidarr's album delete); only a
@@ -95,22 +98,24 @@ pub fn parse(body: &[u8]) -> Result<Event, serde_json::Error> {
             replaced: files(&["deletedFiles"]),
             media: media(&v),
         },
-        // The file may be back after a mount outage; daily reconciliation catches real removals.
-        kind if kind.ends_with("FileDelete")
-            && v["deleteReason"]
-                .as_str()
-                .is_some_and(|r| r.eq_ignore_ascii_case("missingFromDisk")) =>
-        {
-            Event::Ignored
+        // Only `manual` and `upgrade` mean the Arr deleted the file from disk.
+        // `manualOverride` replaces the Arr's record at the same path without removing the
+        // file or sending a new import webhook; `missingFromDisk`, `noLinkedEpisodes` and
+        // absent reasons (Chaptarr, Sportarr) leave the file to daily reconciliation.
+        kind if kind.ends_with("FileDelete") => {
+            let delete_files = || files(&["episodeFile", "movieFile", "bookFile", "trackFile"]);
+            match v["deleteReason"].as_str() {
+                Some(r)
+                    if r.eq_ignore_ascii_case("manual") || r.eq_ignore_ascii_case("upgrade") =>
+                {
+                    Event::Deleted(delete_files())
+                }
+                Some(r) if r.eq_ignore_ascii_case("manualOverride") => {
+                    Event::Reassigned(delete_files())
+                }
+                _ => Event::Ignored,
+            }
         }
-        // Chaptarr sends no reason, so the file may only be missing from disk.
-        "BookFileDelete" if v["deleteReason"].is_null() => Event::Ignored,
-        kind if kind.ends_with("FileDelete") => Event::Deleted(files(&[
-            "episodeFile",
-            "movieFile",
-            "bookFile",
-            "trackFile",
-        ])),
         "SeriesDelete" | "MovieDelete" | "ArtistDelete" | "AuthorDelete"
             if v["deletedFiles"] == true =>
         {
@@ -294,14 +299,36 @@ mod tests {
             }
         );
         assert_eq!(
-            read(
-                json!({ "eventType": "MovieFileDelete", "movieFile": { "id": 3, "path": "/mv/a.mkv" } })
-            ),
+            read(json!({
+                "eventType": "MovieFileDelete", "deleteReason": "manual",
+                "movieFile": { "id": 3, "path": "/mv/a.mkv" },
+            })),
             Event::Deleted(vec![f(Some(3), "/mv/a.mkv", None)])
         );
         assert_eq!(
             read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "Upgrade",
+                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Deleted(vec![f(Some(3), "/tv/a.mkv", None)])
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
+                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Reassigned(vec![f(Some(3), "/tv/a.mkv", None)])
+        );
+        assert_eq!(
+            read(json!({
                 "eventType": "EpisodeFileDelete", "deleteReason": "MissingFromDisk",
+                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+            })),
+            Event::Ignored
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "EpisodeFileDelete", "deleteReason": "noLinkedEpisodes",
                 "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
             })),
             Event::Ignored
@@ -381,7 +408,7 @@ mod tests {
                 "eventType": "EpisodeFileDelete",
                 "deletedFiles": [{ "relativePath": "a.mkv", "path": "/sports/L/a.mkv" }],
             })),
-            Event::Deleted(vec![])
+            Event::Ignored
         );
         assert_eq!(
             read(json!({

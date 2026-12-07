@@ -2434,9 +2434,42 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         assert!(std::time::Instant::now() < deadline, "owner not recorded");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let deleted = json!({
-        "eventType": "EpisodeFileDelete",
+    // Reassigning an episode in place (manualOverride) keeps the item and clears the old
+    // file id; a rename under the new id updates both id and path before a manual delete.
+    let overridden = json!({
+        "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
         "episodeFile": { "id": 9, "path": "/lib/S/e.mkv" },
+    });
+    assert_eq!(
+        status(addr, &deliver(ok, overridden)).await,
+        "HTTP/1.1 200 OK"
+    );
+    let series_id = uuid::Uuid::parse_str(id).unwrap();
+    while db.owner_file(series_id, file.id).await.unwrap().is_some() {
+        assert!(std::time::Instant::now() < deadline, "file id not cleared");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        db.item(file.id).await.unwrap().is_some(),
+        "manualOverride must keep the item"
+    );
+    let renamed = json!({
+        "eventType": "Rename",
+        "renamedEpisodeFiles": [{
+            "id": 12, "path": "/lib/S/e1-e2.mkv", "previousPath": "/lib/S/e.mkv",
+        }],
+    });
+    assert_eq!(status(addr, &deliver(ok, renamed)).await, "HTTP/1.1 200 OK");
+    while db.owner_file(series_id, file.id).await.unwrap() != Some(12) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "rename did not rebind"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    let deleted = json!({
+        "eventType": "EpisodeFileDelete", "deleteReason": "manual",
+        "episodeFile": { "id": 12, "path": "/lib/S/e1-e2.mkv" },
     });
     assert_eq!(status(addr, &deliver(ok, deleted)).await, "HTTP/1.1 200 OK");
     while db.item(file.id).await.unwrap().is_some() {
