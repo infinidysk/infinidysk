@@ -82,14 +82,15 @@ pub(super) fn reassigned(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usi
     claim(owners, files, |o| o.file_id.is_none())
 }
 
-/// The `wanted` owners with the id of the library file at their path. An id another
-/// owner holds, or one an earlier owner here took, is never taken twice.
+/// The `wanted` owners with the id of the library file at their path, never an id
+/// another owner holds. Several owners may name the same id here; [`follow`] gives it
+/// to at most one, after the import history ruled out the others.
 fn claim(
     owners: &[ArrOwner],
     files: &[LibraryFile],
     wanted: impl Fn(&ArrOwner) -> bool,
 ) -> Vec<(usize, i64)> {
-    let mut held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
+    let held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
@@ -97,7 +98,7 @@ fn claim(
         .filter(|(_, o)| wanted(o))
         .filter_map(|(i, o)| {
             let id = *paths.get(o.path.as_str())?;
-            held.insert(id).then_some((i, id))
+            (!held.contains(&id)).then_some((i, id))
         })
         .collect()
 }
@@ -145,7 +146,9 @@ pub(super) async fn move_jobs(
 }
 
 /// The `moves` to follow, and how many were left because another download imported
-/// their new file; `jobs` holds the owners' recorded downloads.
+/// their new file; `jobs` holds the owners' recorded downloads. The history is checked
+/// first, so an owner it rules out never keeps an id from the next owner at that path;
+/// then each id goes to the first owner left that names it.
 pub(super) fn follow(
     mut moves: Vec<(usize, i64)>,
     owners: &[ArrOwner],
@@ -155,6 +158,8 @@ pub(super) fn follow(
     let found = moves.len();
     moves.retain(|&(i, id)| !imported_elsewhere(importers, id, jobs.get(&owners[i].item).copied()));
     let kept = found - moves.len();
+    let mut taken = HashSet::new();
+    moves.retain(|&(_, id)| taken.insert(id));
     (moves, kept)
 }
 
@@ -648,7 +653,41 @@ mod tests {
             file(2),
             LibraryFile { id: 10, ..file(3) },
         ];
-        assert_eq!(reassigned(&owners, &library), [(2, 10)]);
+        let moves = reassigned(&owners, &library);
+        assert_eq!(moves, [(2, 10), (3, 10)]);
+        assert_eq!(
+            follow(moves, &owners, &HashMap::new(), &HashMap::new()),
+            (vec![(2, 10)], 0)
+        );
+    }
+
+    #[test]
+    fn an_owner_the_history_rules_out_leaves_the_id_to_the_next() {
+        let job = JobId(Uuid::new_v4());
+        let cleared = || ArrOwner {
+            file_id: None,
+            ..owner(3)
+        };
+        // Both owners are at the path of file 10; the history says owner 1's download
+        // imported it, so owner 0 (no recorded download) must not block owner 1.
+        let owners = [cleared(), cleared()];
+        let library = [LibraryFile { id: 10, ..file(3) }];
+        let jobs = HashMap::from([(owners[1].item, job)]);
+        let history = [Import {
+            download_id: job.0.to_string(),
+            dropped: "/dl/a.mkv".to_owned(),
+            imported: "/lib/3.mkv".to_owned(),
+            file_id: Some(10),
+        }];
+        assert_eq!(
+            follow(
+                reassigned(&owners, &library),
+                &owners,
+                &jobs,
+                &importers(&history)
+            ),
+            (vec![(1, 10)], 1)
+        );
     }
 
     #[test]
@@ -667,9 +706,12 @@ mod tests {
             LibraryFile { id: 10, ..file(1) },
             LibraryFile { id: 11, ..file(3) },
         ];
+        let owners = [cleared, held, gone.clone(), gone];
+        let moves = moved(&owners, &library);
+        assert_eq!(moves, [(2, 11), (3, 11)]);
         assert_eq!(
-            moved(&[cleared, held, gone.clone(), gone], &library),
-            [(2, 11)]
+            follow(moves, &owners, &HashMap::new(), &HashMap::new()),
+            (vec![(2, 11)], 0)
         );
     }
 

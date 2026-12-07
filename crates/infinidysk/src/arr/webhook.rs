@@ -1,7 +1,7 @@
 //! Arr webhooks (import policy §10.4): registering ours on each Arr that downloads
 //! through us, accepting deliveries, and applying them to the items the Arrs own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -13,7 +13,7 @@ use axum::routing::post;
 use infinidysk_arr::inventory::LibraryFile;
 use infinidysk_arr::library as arr_library;
 use infinidysk_arr::webhook::{self, Event, File, Hook, Media};
-use infinidysk_arr::{self as arr, Arr, Import, SabClient};
+use infinidysk_arr::{self as arr, Arr, SabClient};
 use infinidysk_core::JobId;
 use infinidysk_db::{Db, OwnedFile, now_ms};
 use tokio::sync::watch;
@@ -264,15 +264,16 @@ impl Discovery {
     /// reconciliation. The lookups of one instance share one read of its import history.
     async fn rebind_due(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>) {
         let now = tokio::time::Instant::now();
-        let mut due: Vec<(Uuid, arr_library::Media)> = self
+        let mut due: BTreeMap<Uuid, Vec<arr_library::Media>> = BTreeMap::new();
+        for (instance, media) in self
             .rebinds
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .extract_if(|_, at| *at <= now)
             .map(|(key, _)| key)
-            .collect();
-        due.sort_unstable_by_key(|&(instance, _)| instance);
-        let mut imports: Option<(Uuid, Vec<Import>)> = None;
+        {
+            due.entry(instance).or_default().push(media);
+        }
         for (instance, media) in due {
             let arr = instances
                 .borrow()
@@ -280,10 +281,7 @@ impl Discovery {
                 .find(|a| a.id == instance)
                 .cloned();
             let Some(arr) = arr else { continue };
-            if imports.as_ref().is_some_and(|(id, _)| *id != instance) {
-                imports = None;
-            }
-            match self.rebind(db, &arr, media, &mut imports).await {
+            match self.rebind(db, &arr, &media).await {
                 Ok(0) => {}
                 Ok(files) => {
                     tracing::info!(arr = %arr.name, files, "followed reassigned files to their new ids");
@@ -297,41 +295,40 @@ impl Discovery {
         }
     }
 
-    /// `imports` holds the import history of `arr` once read, for the next lookup.
+    /// Lists the files of every series or movie in `media`, then reads the import history
+    /// once: read after every listing, it is never older than the ids it checks.
     async fn rebind(
         &self,
         db: &Db,
         arr: &Arr,
-        media: arr_library::Media,
-        imports: &mut Option<(Uuid, Vec<Import>)>,
+        media: &[arr_library::Media],
     ) -> Result<usize, String> {
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         if owners.iter().all(|o| o.file_id.is_some()) {
             return Ok(0);
         }
-        let files: Vec<LibraryFile> = arr_library::files_of(&self.http, arr, media)
-            .await
-            .map_err(|e| e.to_string())?
-            .into_iter()
-            .map(|f| LibraryFile {
-                id: f.id,
-                path: f.path,
-            })
-            .collect();
+        let mut files: Vec<LibraryFile> = Vec::new();
+        for &media in media {
+            files.extend(
+                arr_library::files_of(&self.http, arr, media)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|f| LibraryFile {
+                        id: f.id,
+                        path: f.path,
+                    }),
+            );
+        }
         let moves = super::reconcile::reassigned(&owners, &files);
         if moves.is_empty() {
             return Ok(0);
         }
         // As daily reconciliation does: a file another download imported is not ours.
-        let imports = if let Some((_, imports)) = imports {
-            imports
-        } else {
-            let read = infinidysk_arr::all_imports(&self.http, arr)
-                .await
-                .map_err(|e| e.to_string())?;
-            &imports.insert((arr.id, read)).1
-        };
-        let importers = super::reconcile::importers(imports);
+        let imports = infinidysk_arr::all_imports(&self.http, arr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let importers = super::reconcile::importers(&imports);
         let jobs = super::reconcile::move_jobs(db, arr.id, &owners, &moves)
             .await
             .map_err(|e| e.to_string())?;
