@@ -259,7 +259,9 @@ export function WhatsNew() {
     mutationFn: (version: string) =>
       body(api.POST("/api/v1/whats-new/seen", { body: { version } })),
     onError: (error) => toast.error(t("whats_new.notice.not_saved"), { description: error.message }),
-    onSuccess: (_res, version) => {
+    onSuccess: async (_res, version) => {
+      // A notice fetch that started before the POST would otherwise bring the notice back.
+      await client.cancelQueries({ queryKey: ["whats-new"] });
       client.setQueryData<Schemas["WhatsNew"]>(["whats-new"], (old) =>
         old ? { ...old, since: version, releases: [] } : old,
       );
