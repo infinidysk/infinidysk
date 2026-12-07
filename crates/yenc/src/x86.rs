@@ -6,10 +6,10 @@ use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_load_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8,
     _mm_or_si128, _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
-    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8, _mm256_alignr_epi8,
-    _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
-    _mm256_cmpeq_epi8, _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256,
-    _mm256_loadu_si256, _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm_testz_si128, _mm256_add_epi8,
+    _mm256_alignr_epi8, _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi128_si256,
+    _mm256_castsi256_si128, _mm256_cmpeq_epi8, _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256,
+    _mm256_inserti128_si256, _mm256_loadu_si256, _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8,
     _mm256_maskz_compress_epi8, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256,
     _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
     _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
@@ -241,44 +241,14 @@ unsafe fn compact_block(
     dst
 }
 
-/// [`compact_block`] with `popcnt`: one count per group instead of the chain of
-/// [`byte_popcounts`], which is about 27 instructions per block. On a Celeron J6412
-/// (Tremont) the SSSE3 kernel decodes article data at 86 to 92% of rapidyenc with the
-/// chain, and at 100 to 127% with `popcnt`.
+/// [`compact_block`] with `popcnt` and every table load and output position before the
+/// first store, so that no load of the block follows a store of the block.
 ///
-/// The AVX kernel uses it. Every CPU with AVX has `popcnt`. With the chain, the AVX kernel
-/// decoded article data at 97 to 99% of rapidyenc on an Ivy Bridge Xeon (E3-1270 v2), and
-/// the SSSE3 kernel with `popcnt` was 17% faster than it on that CPU. With `popcnt` the AVX
-/// kernel is 12 to 17% faster than with the chain on a Skylake Xeon and on a Zen 4 EPYC.
-///
-/// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
-#[inline]
-#[target_feature(enable = "ssse3,popcnt")]
-unsafe fn compact_block_popcnt(
-    mut dst: *mut u8,
-    lut: Lut,
-    mask: u64,
-    decoded: [__m128i; 4],
-) -> *mut u8 {
-    for (lane, group) in decoded.into_iter().enumerate() {
-        let bits = (mask >> (16 * lane)) & 0xffff;
-        // SAFETY: as in `compact_block`.
-        unsafe {
-            let shuffle = _mm_load_si128(lut.add((bits & 0x7fff) as usize).cast());
-            _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(group, shuffle));
-            dst = dst.add(16 - bits.count_ones() as usize);
-        }
-    }
-    dst
-}
-
-/// [`compact_block_popcnt`] with every table load and every output position of the block
-/// before its first store, so that no load of the block follows a store of the block.
-///
-/// The SSSE3 kernel with `popcnt` uses it. On a Celeron J4125 (Goldmont Plus) that kernel
-/// ran the 128 KiB article row at 99 to 108% of rapidyenc with this order, and at 95 to 98%
-/// with the order of [`compact_block_popcnt`]. On a Celeron J6412 (Tremont), a Skylake
-/// Xeon, an Alder Lake P-core and Zen 3, 4 and 5 the two orders measure the same.
+/// Used by the `SSSE3_POPCNT`, `SSSE3_POPCNT_AHEAD` and `AVX` kernels. On a Celeron J4125
+/// (Goldmont Plus) `SSSE3_POPCNT` ran the 128 KiB article row at 99 to 108% of rapidyenc
+/// with this order, and at 95 to 98% with interleaved stores. On a Celeron J6412
+/// (Tremont), a Skylake Xeon, an Alder Lake P-core and Zen 3, 4 and 5 the two orders
+/// measure the same.
 ///
 /// SAFETY: as [`compact_block`], and the CPU supports `popcnt`.
 #[inline]
@@ -302,6 +272,65 @@ unsafe fn compact_block_loads_first(
         _mm_storeu_si128(third.cast(), packed[2]);
         _mm_storeu_si128(fourth.cast(), packed[3]);
         fourth.add(16 - bits[3].count_ones() as usize)
+    }
+}
+
+/// 32-byte form of [`compact_block`] for the 32-byte SSSE3 dense and sparse loops.
+///
+/// SAFETY: `dst` is writable for 32 bytes.
+#[inline]
+#[target_feature(enable = "ssse3")]
+unsafe fn compact32_swar(
+    dst: *mut u8,
+    lut: Lut,
+    lo: u32,
+    hi: u32,
+    out_a: __m128i,
+    out_b: __m128i,
+) -> *mut u8 {
+    let mask = lo | (hi << 16);
+    let pairs = mask - ((mask >> 1) & 0x5555_5555);
+    let nibbles = (pairs & 0x3333_3333) + ((pairs >> 2) & 0x3333_3333);
+    let deleted = (nibbles + (nibbles >> 4)) & 0x0f0f_0f0f;
+    let mut kept = 0x0808_0808u32 - deleted;
+    kept += kept >> 8;
+    let k0 = (kept & 0xff) as usize;
+    let k1 = ((kept >> 16) & 0xff) as usize;
+    // SAFETY: indices are below 32768 and the caller guarantees 32 writable bytes.
+    unsafe {
+        let s0 = _mm_load_si128(lut.add((lo & 0x7fff) as usize).cast());
+        let s1 = _mm_load_si128(lut.add((hi & 0x7fff) as usize).cast());
+        _mm_storeu_si128(dst.cast(), _mm_shuffle_epi8(out_a, s0));
+        let second = dst.add(k0);
+        _mm_storeu_si128(second.cast(), _mm_shuffle_epi8(out_b, s1));
+        second.add(k1)
+    }
+}
+
+/// 32-byte form of [`compact_block_loads_first`]: both table loads and shuffles precede
+/// the first store.
+///
+/// SAFETY: `dst` is writable for 32 bytes, and the CPU supports `popcnt`.
+#[inline]
+#[target_feature(enable = "ssse3,popcnt")]
+unsafe fn compact32_loads_first(
+    dst: *mut u8,
+    lut: Lut,
+    lo: u32,
+    hi: u32,
+    out_a: __m128i,
+    out_b: __m128i,
+) -> *mut u8 {
+    // SAFETY: indices are below 32768 and the caller guarantees 32 writable bytes.
+    unsafe {
+        let s0 = _mm_load_si128(lut.add((lo & 0x7fff) as usize).cast());
+        let s1 = _mm_load_si128(lut.add((hi & 0x7fff) as usize).cast());
+        let p0 = _mm_shuffle_epi8(out_a, s0);
+        let p1 = _mm_shuffle_epi8(out_b, s1);
+        let second = dst.add(16 - lo.count_ones() as usize);
+        _mm_storeu_si128(dst.cast(), p0);
+        _mm_storeu_si128(second.cast(), p1);
+        second.add(16 - hi.count_ones() as usize)
     }
 }
 
@@ -348,122 +377,174 @@ unsafe fn block_from_masks(
 /// Defines the SSSE3 kernel under the given names for the given CPU features. The AVX
 /// copy is the same code in three-operand encoding, which saves register copies: about 6%
 /// on article data (Zen 3).
+///
+/// Each hot loop (`$dense`, `$sparse`, `$general`) is its own `#[inline(never)]` function
+/// so register allocation stays isolated, and `$dense` / `$sparse` step by 32 bytes (two
+/// 16-byte halves) so constants and outputs stay in XMM registers without spilling.
 macro_rules! ssse3_kernel {
-    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $tail:ident, $compact:ident, $ahead:literal) => {
-        /// The loop of the SSSE3 kernel that is right for every block, with a test for blocks that
-        /// hold no special byte. `esc` says that the byte before `src` is an unescaped `=`, and
-        /// `carry_starts` holds the line-start candidates on bytes 0 and 1. Returns as
-        /// [`Kernel::blocks`] does.
+    ($features:literal, $blocks:ident, $general:ident, $dense:ident, $sparse:ident, $tail:ident, $compact:ident, $compact32:ident, $ahead:literal, $is_rare:expr) => {
+        /// Decodes the first `take` bytes (1 to 64) of the block at `cur.pos`, whatever they
+        /// hold. When scalar code must decide a line in them, decodes the bytes before that line.
         ///
-        /// SAFETY: as [`Kernel::blocks`]; when `carry_starts` is not 0, the two bytes before `src`
-        /// are readable.
+        /// SAFETY: `src` is readable from `cur.pos` for 65 bytes, with two readable bytes before
+        /// it when `cur.carry_starts` is set. `cur.out` is writable for 64 bytes, and `lut` is
+        /// the compaction table.
+        #[inline(never)]
         #[target_feature(enable = $features)]
-        unsafe fn $general(
-            src: *const u8,
-            len: usize,
-            dst: *mut u8,
-            lut: Lut,
-            mut esc: bool,
-            mut carry_starts: u64,
-        ) -> (usize, usize, bool) {
+        unsafe fn $general(src: *const u8, lut: Lut, cur: &mut Cursor, take: usize) -> Step {
+            const EVEN: u64 = 0x5555_5555_5555_5555;
             let table = special_table();
             let fifteen = _mm_set1_epi8(15);
-            let (v42, v64, veq) = (
-                _mm_set1_epi8(42),
-                _mm_set1_epi8(64),
-                _mm_set1_epi8(b'='.cast_signed()),
-            );
-            let mut carry_eq = _mm_set1_epi8(-i8::from(esc));
-            let mut pos = 0;
-            let mut out = dst;
-            'blocks: while pos + NEED <= len {
-                // SAFETY: the loop condition keeps the block and the byte after it inside `src`.
-                // The output is never longer than the input, so every store ends inside the first
-                // `pos + 64` bytes of `dst`. A line-start candidate has its two earlier bytes in
-                // this block, or in the block before it when it is carried over.
-                unsafe {
-                    let block = src.add(pos);
-                    let a = _mm_loadu_si128(block.cast());
-                    let b = _mm_loadu_si128(block.add(16).cast());
-                    let c = _mm_loadu_si128(block.add(32).cast());
-                    let d = _mm_loadu_si128(block.add(48).cast());
-                    // `=`, CR and LF.
-                    let sp_a = _mm_cmpeq_epi8(a, _mm_shuffle_epi8(table, _mm_min_epu8(a, fifteen)));
-                    let sp_b = _mm_cmpeq_epi8(b, _mm_shuffle_epi8(table, _mm_min_epu8(b, fifteen)));
-                    let sp_c = _mm_cmpeq_epi8(c, _mm_shuffle_epi8(table, _mm_min_epu8(c, fifteen)));
-                    let sp_d = _mm_cmpeq_epi8(d, _mm_shuffle_epi8(table, _mm_min_epu8(d, fifteen)));
-                    // The vector test stays last in the condition: computed before the two
-                    // scalar tests, the loop was about 7% slower on aarch64.
-                    if !esc
-                        && carry_starts == 0
-                        && _mm_movemask_epi8(_mm_or_si128(
-                            _mm_or_si128(sp_a, sp_b),
-                            _mm_or_si128(sp_c, sp_d),
-                        )) == 0
-                    {
-                        _mm_storeu_si128(out.cast(), _mm_sub_epi8(a, v42));
-                        _mm_storeu_si128(out.add(16).cast(), _mm_sub_epi8(b, v42));
-                        _mm_storeu_si128(out.add(32).cast(), _mm_sub_epi8(c, v42));
-                        _mm_storeu_si128(out.add(48).cast(), _mm_sub_epi8(d, v42));
-                        out = out.add(BLOCK);
-                        pos += BLOCK;
-                        continue;
+            let veq = _mm_set1_epi8(b'='.cast_signed());
+            // SAFETY: the caller guarantees the block, the byte after it and the stores. A line
+            // start inside the first `take` bytes has its next byte inside those 65 bytes.
+            unsafe {
+                let block = src.add(cur.pos);
+                let input = [0, 16, 32, 48].map(|at| _mm_loadu_si128(block.add(at).cast()));
+                let special = input
+                    .map(|x| _mm_cmpeq_epi8(x, _mm_shuffle_epi8(table, _mm_min_epu8(x, fifteen))));
+                let eq = input.map(|x| _mm_cmpeq_epi8(x, veq));
+                let (whole, whole_eq) = (bitmask(special), bitmask(eq));
+                let whole_starts =
+                    (u128::from(whole & !whole_eq) << 2) | u128::from(cur.carry_starts);
+                let (mut take, mut stop) = (take, false);
+                let dots = loop {
+                    let inside = !0u64 >> (BLOCK - take);
+                    match line_starts(block, whole_starts as u64 & inside, false) {
+                        Ok(dots) => break dots,
+                        Err(0) => return Step::Stop,
+                        Err(at) => (take, stop) = (at, true),
                     }
-                    let eq_a = _mm_cmpeq_epi8(a, veq);
-                    let eq_b = _mm_cmpeq_epi8(b, veq);
-                    let eq_c = _mm_cmpeq_epi8(c, veq);
-                    let eq_d = _mm_cmpeq_epi8(d, veq);
-                    let mask = bitmask([sp_a, sp_b, sp_c, sp_d]);
-                    let mask_eq = bitmask([eq_a, eq_b, eq_c, eq_d]);
-                    // The byte two after a CR or LF may start a line.
-                    let breaks = mask & !mask_eq;
-                    let mut starts = (breaks << 2) | carry_starts;
-                    let mut dots = 0u64;
-                    while starts != 0 {
-                        let at = starts.trailing_zeros() as usize;
-                        let first = *block.add(at);
-                        if first == b'.' || (first == b'=' && *block.add(at + 1) == b'y') {
-                            match stuffed_dots(block, starts, false) {
-                                Some(found) => dots = found,
-                                None => break 'blocks,
-                            }
-                            break;
-                        }
-                        starts &= starts - 1;
-                    }
-                    carry_starts = breaks >> 62;
-                    let shifted = (mask_eq << 1) | u64::from(esc);
-                    if mask & shifted != 0 {
-                        (out, esc) =
-                            block_from_masks(block, out, lut, mask | dots, mask_eq, shifted, 0);
-                        carry_eq = _mm_set1_epi8(-i8::from(esc));
-                        pos += BLOCK;
-                        continue;
-                    }
-                    // Take 42 off every byte, and 64 more off the byte after an `=`.
-                    let after_a = _mm_alignr_epi8::<15>(eq_a, carry_eq);
-                    let after_b = _mm_alignr_epi8::<15>(eq_b, eq_a);
-                    let after_c = _mm_alignr_epi8::<15>(eq_c, eq_b);
-                    let after_d = _mm_alignr_epi8::<15>(eq_d, eq_c);
-                    let out_a = _mm_sub_epi8(a, _mm_add_epi8(v42, _mm_and_si128(after_a, v64)));
-                    let out_b = _mm_sub_epi8(b, _mm_add_epi8(v42, _mm_and_si128(after_b, v64)));
-                    let out_c = _mm_sub_epi8(c, _mm_add_epi8(v42, _mm_and_si128(after_c, v64)));
-                    let out_d = _mm_sub_epi8(d, _mm_add_epi8(v42, _mm_and_si128(after_d, v64)));
-                    carry_eq = eq_d;
-                    esc = mask_eq >> 63 != 0;
-                    out = $compact(out, lut, mask | dots, [out_a, out_b, out_c, out_d]);
-                    pos += BLOCK;
+                };
+                let inside = !0u64 >> (BLOCK - take);
+                let (mask, mask_eq) = (whole & inside, whole_eq & inside);
+                let remove = mask | dots | !inside;
+                let shifted = (mask_eq << 1) | cur.esc;
+                let escapes = if mask & shifted == 0 {
+                    let (v42, v64) = (_mm_set1_epi8(42), _mm_set1_epi8(64));
+                    let carry_eq = _mm_set1_epi8(-i8::from(cur.esc != 0));
+                    let after = [
+                        _mm_alignr_epi8::<15>(eq[0], carry_eq),
+                        _mm_alignr_epi8::<15>(eq[1], eq[0]),
+                        _mm_alignr_epi8::<15>(eq[2], eq[1]),
+                        _mm_alignr_epi8::<15>(eq[3], eq[2]),
+                    ];
+                    let decoded = [0, 1, 2, 3].map(|i| {
+                        _mm_sub_epi8(_mm_sub_epi8(input[i], v42), _mm_and_si128(after[i], v64))
+                    });
+                    cur.out = $compact(cur.out, lut, remove, decoded);
+                    mask_eq
+                } else {
+                    (cur.out, _) =
+                        block_from_masks(block, cur.out, lut, remove, mask_eq, shifted, !inside);
+                    (mask_eq.wrapping_add(mask_eq & !shifted & EVEN) ^ EVEN) & mask_eq
+                };
+                cur.esc = (escapes >> (take - 1)) & 1;
+                cur.carry_starts = (whole_starts >> take) as u64 & 3;
+                cur.pos += take;
+                if stop {
+                    Step::Stop
+                } else {
+                    Step::Decoded((cur.esc != 0) == (*block.add(take - 1) == b'='))
                 }
             }
-            // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
-            (pos, unsafe { out.offset_from_unsigned(dst) }, esc)
+        }
+
+        /// The sparse loop of the SSSE3/AVX kernel: 32 bytes per turn.
+        ///
+        /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before
+        /// `cur.pos` is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the
+        /// input still to come, and `lut` is the compaction table.
+        #[inline(never)]
+        #[target_feature(enable = $features)]
+        unsafe fn $sparse(src: *const u8, stop: usize, lut: Lut, cur: &mut Cursor) -> bool {
+            const STEP: usize = 32;
+            let (v42, v64) = (_mm_set1_epi8(42), _mm_set1_epi8(64));
+            let veq = _mm_set1_epi8(b'='.cast_signed());
+            let vdot = _mm_set1_epi8(b'.'.cast_signed());
+            let table = special_table();
+            let fifteen = _mm_set1_epi8(15);
+            let half_mask = |lane: __m128i| _mm_movemask_epi8(lane).cast_unsigned();
+            let mut out = cur.out;
+            let mut esc = cur.esc as u32;
+            let mut carry_break = (cur.carry_starts >> 1) as u32;
+            let mut carry_pair = (cur.carry_starts as u32) & carry_break;
+            // SAFETY: caller guarantees readability from `pos - 1` through `stop + 65` and
+            // writability of `out` for remaining input.
+            unsafe {
+                let mut block = src.add(cur.pos);
+                let end = src.add(stop);
+                let rare = 'blocks: loop {
+                    if block > end {
+                        break false;
+                    }
+                    let a = _mm_loadu_si128(block.cast());
+                    let b = _mm_loadu_si128(block.add(16).cast());
+                    let sp_a = _mm_cmpeq_epi8(a, _mm_shuffle_epi8(table, _mm_min_epu8(a, fifteen)));
+                    let sp_b = _mm_cmpeq_epi8(b, _mm_shuffle_epi8(table, _mm_min_epu8(b, fifteen)));
+                    let mask = half_mask(sp_a) | (half_mask(sp_b) << 16);
+                    if mask | carry_pair | esc == 0 {
+                        _mm_storeu_si128(out.cast(), _mm_sub_epi8(a, v42));
+                        _mm_storeu_si128(out.add(16).cast(), _mm_sub_epi8(b, v42));
+                        carry_break = 0;
+                        out = out.add(STEP);
+                        block = block.add(STEP);
+                        continue;
+                    }
+                    let mask_eq = half_mask(_mm_cmpeq_epi8(a, veq))
+                        | (half_mask(_mm_cmpeq_epi8(b, veq)) << 16);
+                    let breaks = mask & !mask_eq;
+                    let dot = half_mask(_mm_cmpeq_epi8(a, vdot))
+                        | (half_mask(_mm_cmpeq_epi8(b, vdot)) << 16);
+                    let pairs = breaks & ((breaks << 1) | carry_break);
+                    let starts = (pairs << 1) | carry_pair;
+                    let mut remove = mask;
+                    if starts & (dot | mask_eq) != 0 {
+                        let equals = starts & mask_eq;
+                        if equals != 0 {
+                            let at = equals.trailing_zeros() as usize;
+                            if equals & (equals - 1) != 0 || *block.add(at + 1) == b'y' {
+                                break true;
+                            }
+                        }
+                        let mut dots = starts & dot;
+                        while dots != 0 {
+                            let at = dots.trailing_zeros() as usize;
+                            let here = block.add(at);
+                            if *here.sub(2) == b'\r' && *here.sub(1) == b'\n' {
+                                if matches!(*here.add(1), b'\r' | b'=') {
+                                    break 'blocks true;
+                                }
+                                remove |= 1u32 << at;
+                            }
+                            dots &= dots - 1;
+                        }
+                    }
+                    if mask & ((mask_eq << 1) | esc) != 0 {
+                        break true;
+                    }
+                    let (mut out_a, mut out_b) = (_mm_sub_epi8(a, v42), _mm_sub_epi8(b, v42));
+                    if mask_eq | esc != 0 {
+                        let after_a = _mm_cmpeq_epi8(_mm_loadu_si128(block.sub(1).cast()), veq);
+                        let after_b = _mm_cmpeq_epi8(_mm_loadu_si128(block.add(15).cast()), veq);
+                        out_a = _mm_sub_epi8(out_a, _mm_and_si128(after_a, v64));
+                        out_b = _mm_sub_epi8(out_b, _mm_and_si128(after_b, v64));
+                    }
+                    carry_break = breaks >> 31;
+                    carry_pair = pairs >> 31;
+                    esc = mask_eq >> 31;
+                    out = $compact32(out, lut, remove & 0xffff, remove >> 16, out_a, out_b);
+                    block = block.add(STEP);
+                };
+                cur.pos = block.offset_from_unsigned(src);
+                cur.out = out;
+                cur.esc = u64::from(esc);
+                cur.carry_starts = u64::from((carry_break << 1) | carry_pair);
+                rare
+            }
         }
 
         /// See [`Kernel::blocks`]. The SSSE3 kernel, or the same code in AVX encoding.
-        ///
-        /// Article data runs in the dense loop, a loop without a test for blocks that hold no
-        /// special byte. The general loop takes the first block of a call and a block that the
-        /// dense loop leaves. Data with few special bytes runs in `blocks_sse2`.
         #[target_feature(enable = $features)]
         unsafe fn $blocks(
             src: *const u8,
@@ -471,113 +552,83 @@ macro_rules! ssse3_kernel {
             dst: *mut u8,
             lut: Lut,
         ) -> (usize, usize, bool) {
-            let is_break = |byte: u8| matches!(byte, b'\r' | b'\n');
-            let (mut pos, mut out, mut esc) = (0, dst, false);
-            // As in `drive`.
+            let mut cur = Cursor {
+                pos: 0,
+                out: dst,
+                esc: 0,
+                carry_starts: 0,
+            };
+            let mut ready = false;
             let mut sparse = false;
             let (mut seen, mut written, mut window) = (0, 0, FIRST_WINDOW);
-            let Some(last) = len.checked_sub(NEED) else {
-                return (0, 0, false);
-            };
-            while pos <= last {
-                let stop = last.min(pos + (window - seen / BLOCK - 1) * BLOCK);
-                let (from, from_out) = (pos, out);
-                // SAFETY: `pos + 65 <= len`, `pos` is 0 or at least 64, and the output is never
-                // longer than the input, so `out` stays inside `dst`.
-                unsafe {
-                    if !sparse && pos != 0 && esc == (*src.add(pos - 1) == b'=') {
-                        let dot_start = (is_break(*src.add(pos - 2)) && *src.add(pos) == b'.')
-                            || (is_break(*src.add(pos - 1)) && *src.add(pos + 1) == b'.');
-                        if !dot_start {
-                            let rare;
-                            (pos, out, rare) = $dense(src, pos, stop, out, lut);
-                            if pos != from {
-                                // A plain block has no escaped byte at its end.
-                                esc = *src.add(pos - 1) == b'=';
+            if let Some(last) = len.checked_sub(NEED) {
+                while cur.pos <= last {
+                    if ready {
+                        let (from, from_out) = (cur.pos, cur.out);
+                        let stop = last.min(from + (window - seen / BLOCK - 1) * BLOCK);
+                        // SAFETY: `cur.pos > 0`, `stop <= last`, and `ready` ensures the byte
+                        // before `cur.pos` matches `cur.esc`.
+                        let rare = unsafe {
+                            if sparse {
+                                $sparse(src, stop, lut, &mut cur)
+                            } else {
+                                $dense(src, stop, lut, &mut cur)
                             }
-                            if !rare {
-                                seen += pos - from;
-                                written += out.offset_from_unsigned(from_out);
-                                if seen >= window * BLOCK {
-                                    sparse = (seen - written) * SPARSE_BELOW < seen;
-                                    (seen, written, window) = (0, 0, WINDOW);
-                                }
-                                continue;
-                            }
+                        };
+                        // SAFETY: `cur.out` only moved forward inside the output buffer.
+                        written += unsafe { cur.out.offset_from_unsigned(from_out) };
+                        seen += cur.pos - from;
+                        if seen >= window * BLOCK {
+                            sparse = (seen - written) * SPARSE_BELOW < seen;
+                            (seen, written, window) = (0, 0, WINDOW);
+                        }
+                        if !rare {
+                            continue;
                         }
                     }
-                    // Line-start candidates that the block before left for bytes 0 and 1.
-                    let carried = if pos == 0 {
-                        0
+                    // Align block 1 onto a 16-byte boundary while keeping `cur.pos >= 49`.
+                    let take = if cur.pos == 0 {
+                        BLOCK - (src.addr() % 16)
                     } else {
-                        u64::from(is_break(*src.add(pos - 2)))
-                            | u64::from(is_break(*src.add(pos - 1))) << 1
+                        BLOCK
                     };
-                    // Sparse data up to `stop` goes to the loop of the SSE2 kernel, which copies
-                    // up to the next special byte: no byte shuffle is faster than that. It starts
-                    // without line state and stops wherever it likes.
-                    let mut consumed = 0;
-                    if sparse && !esc && carried == 0 {
-                        let stored;
-                        (consumed, stored, _) =
-                            blocks_sse2(src.add(pos), stop - pos + BLOCK, out, lut);
-                        (pos, out) = (pos + consumed, out.add(stored));
-                    }
-                    if consumed == 0 {
-                        // One block.
-                        let (stored, escape);
-                        (consumed, stored, escape) =
-                            $general(src.add(pos), BLOCK + 1, out, lut, esc, carried);
-                        (pos, out, esc) = (pos + consumed, out.add(stored), escape);
-                        if consumed != BLOCK {
-                            break;
-                        }
-                    }
-                    seen += pos - from;
-                    written += out.offset_from_unsigned(from_out);
-                    if seen >= window * BLOCK {
-                        sparse = (seen - written) * SPARSE_BELOW < seen;
-                        (seen, written, window) = (0, 0, WINDOW);
+                    // SAFETY: `cur.pos + 65 <= len`, and the caller guarantees the rest.
+                    match unsafe { $general(src, lut, &mut cur, take) } {
+                        Step::Decoded(exact) => ready = exact,
+                        Step::Stop => break,
                     }
                 }
             }
-            // SAFETY: `out` started at `dst` and only moved forward inside the same buffer.
-            (pos, unsafe { out.offset_from_unsigned(dst) }, esc)
+            (
+                cur.pos,
+                // SAFETY: `cur.out` started at `dst` and only moved forward inside the same buffer.
+                unsafe { cur.out.offset_from_unsigned(dst) },
+                cur.esc != 0,
+            )
         }
 
-        /// The dense loop of the SSSE3 kernel: [`plain_run_dense`] in 16-byte quarters. Decodes
-        /// plain blocks from `pos` up to the one at `stop` and returns the new position, the new
-        /// end of the output, and whether it stopped at a block that is not plain.
+        /// The dense loop of the SSSE3/AVX kernel: [`plain_run_dense`] in 32-byte blocks (two
+        /// 16-byte halves) so constants and outputs stay in XMM registers without spilling.
         ///
-        /// SAFETY: `src` is readable from `pos - 1` to `stop + 65`, the byte before `pos` is a `=`
-        /// exactly when it escapes the byte at `pos`, no line that starts at `pos` or `pos + 1`
-        /// starts with `.`, `out` is writable for the input still to come, and `lut` is the
-        /// compaction table.
-        #[inline]
+        /// SAFETY: `src` is readable from `cur.pos - 1` to `stop + 65`, the byte before
+        /// `cur.pos` is a `=` exactly when `cur.esc` is set, `cur.out` is writable for the
+        /// input still to come, and `lut` is the compaction table.
+        #[inline(never)]
         #[target_feature(enable = $features)]
-        unsafe fn $dense(
-            src: *const u8,
-            mut pos: usize,
-            stop: usize,
-            mut out: *mut u8,
-            lut: Lut,
-        ) -> (usize, *mut u8, bool) {
-            // As in `plain_run_dense`.
+        unsafe fn $dense(src: *const u8, stop: usize, lut: Lut, cur: &mut Cursor) -> bool {
+            const STEP: usize = 32;
             let consts = core::hint::black_box(&DENSE_CONSTS);
             let [breaks_table, veq, vdot, vy, v42, v64] = consts.0.each_ref().map(|row| {
                 // SAFETY: each row is 32 readable bytes.
                 unsafe { _mm_loadu_si128(row.as_ptr().cast()) }
             });
-            // What marks a quarter as not plain (a `.` after a CR or LF, `=y`, an escaped `=`, CR
-            // or LF), the bytes to remove, and the decoded bytes.
-            //
             // SAFETY: `at` is readable from one byte before it to 17 bytes after it.
-            let quarter = |at: *const u8| unsafe {
+            let half = |at: *const u8| unsafe {
                 let x = _mm_loadu_si128(at.cast());
                 let breaks = _mm_cmpeq_epi8(x, _mm_shuffle_epi8(breaks_table, x));
                 let eq = _mm_cmpeq_epi8(x, veq);
-                let special = _mm_or_si128(breaks, eq);
-                // The byte after an `=` is escaped.
+                // `breaks` and `eq` are disjoint 0x00/0xff masks; `add_epi8` avoids `psllw $7`.
+                let special = _mm_add_epi8(breaks, eq);
                 let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
                 let next = _mm_loadu_si128(at.add(1).cast());
                 let (dot, y) = (_mm_cmpeq_epi8(next, vdot), _mm_cmpeq_epi8(next, vy));
@@ -585,102 +636,74 @@ macro_rules! ssse3_kernel {
                     _mm_or_si128(_mm_and_si128(breaks, dot), _mm_and_si128(eq, y)),
                     _mm_and_si128(special, after),
                 );
-                // Take 42 off every byte, and 64 more off the byte after an `=`.
                 let decoded = _mm_sub_epi8(_mm_sub_epi8(x, v42), _mm_and_si128(after, v64));
-                let remove = u64::from(_mm_movemask_epi8(special).cast_unsigned());
+                let remove = _mm_movemask_epi8(special).cast_unsigned();
                 (rare, remove, decoded)
             };
-            if $ahead {
-                // One block ahead, as `plain_run_dense`: each turn tests the next block
-                // before it stores the current one, so no load of the next block waits
-                // for a store. Only the bit mask of a block goes to the next turn. The
-                // block is loaded again when it is stored: sixteen registers do not hold
-                // the decoded bytes of two blocks and the six constants.
-                //
-                // Whether the block at `at` is not plain, and its bytes to remove.
-                //
-                // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
-                let look = |at: *const u8| unsafe {
-                    let mut any = _mm_setzero_si128();
-                    let mut remove = 0;
-                    for lane in 0..4 {
-                        let at = at.add(16 * lane);
-                        let x = _mm_loadu_si128(at.cast());
-                        let breaks = _mm_cmpeq_epi8(x, _mm_shuffle_epi8(breaks_table, x));
-                        let eq = _mm_cmpeq_epi8(x, veq);
-                        let special = _mm_or_si128(breaks, eq);
-                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
-                        let next = _mm_loadu_si128(at.add(1).cast());
-                        let (dot, y) = (_mm_cmpeq_epi8(next, vdot), _mm_cmpeq_epi8(next, vy));
-                        let rare = _mm_or_si128(
-                            _mm_or_si128(_mm_and_si128(breaks, dot), _mm_and_si128(eq, y)),
-                            _mm_and_si128(special, after),
-                        );
-                        any = _mm_or_si128(any, rare);
-                        remove |=
-                            u64::from(_mm_movemask_epi8(special).cast_unsigned()) << (16 * lane);
-                    }
-                    (_mm_movemask_epi8(any) != 0, opaque(remove))
-                };
-                // The decoded bytes of the block at `at`.
-                //
-                // SAFETY: `at` is readable from one byte before it to 64 bytes after it.
-                let decode = |at: *const u8| unsafe {
-                    [0, 1, 2, 3].map(|lane| {
-                        let at = at.add(16 * lane);
-                        let x = _mm_loadu_si128(at.cast());
-                        let after = _mm_cmpeq_epi8(_mm_loadu_si128(at.sub(1).cast()), veq);
-                        _mm_sub_epi8(_mm_sub_epi8(x, v42), _mm_and_si128(after, v64))
-                    })
-                };
-                if pos > stop {
-                    return (pos, out, false);
+            // SAFETY: caller guarantees readability from `pos - 1` through `stop + 65` and
+            // writability of `out` for remaining input.
+            unsafe {
+                let first = src.add(cur.pos);
+                if dense_must_wait(cur, first) {
+                    return true;
                 }
-                // SAFETY: the caller guarantees the loads of every block up to the one at
-                // `stop`, and the stores as in the loop below.
-                unsafe {
-                    // The bytes to remove of the block at `pos`, which is plain.
-                    let (rare, mut remove) = look(src.add(pos));
-                    if rare {
-                        return (pos, out, true);
-                    }
+                let end = src.add(stop);
+                if first > end {
+                    return false;
+                }
+                let mut block = first;
+                let mut out = cur.out;
+                let rare = if $ahead {
+                    // SAFETY: `at` is readable from one byte before it to 33 bytes after it.
+                    let look_ahead = |at: *const u8| {
+                        let (rare_a, remove_a, out_a) = half(at);
+                        cluster_switch_after(u64::from(remove_a));
+                        let (rare_b, remove_b, out_b) = half(at.add(16));
+                        (
+                            _mm_add_epi8(rare_a, rare_b),
+                            opaque(u64::from(remove_a | (remove_b << 16))) as u32,
+                            out_a,
+                            out_b,
+                        )
+                    };
+                    let (mut rare, mut remove, mut out_a, mut out_b) = look_ahead(block);
                     loop {
-                        let next = pos + BLOCK;
-                        if next > stop {
-                            let decoded = decode(src.add(pos));
-                            return (next, $compact(out, lut, remove, decoded), false);
+                        if ($is_rare)(rare) {
+                            break true;
                         }
-                        let (rare, ahead) = look(src.add(next));
-                        out = $compact(out, lut, remove, decode(src.add(pos)));
-                        pos = next;
-                        if rare {
-                            return (pos, out, true);
+                        let next = block.add(STEP);
+                        if next > end {
+                            out = $compact32(out, lut, remove & 0xffff, remove >> 16, out_a, out_b);
+                            block = next;
+                            break false;
                         }
-                        remove = ahead;
+                        let ahead = look_ahead(next);
+                        cluster_switch();
+                        out = $compact32(out, lut, remove & 0xffff, remove >> 16, out_a, out_b);
+                        block = next;
+                        (rare, remove, out_a, out_b) = ahead;
                     }
-                }
-            }
-            while pos <= stop {
-                // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64`. The output
-                // is never longer than the input, so every store ends inside the first `pos + 64`
-                // bytes of the output.
-                unsafe {
-                    let block = src.add(pos);
-                    let (rare_a, remove_a, out_a) = quarter(block);
-                    let (rare_b, remove_b, out_b) = quarter(block.add(16));
-                    let (rare_c, remove_c, out_c) = quarter(block.add(32));
-                    let (rare_d, remove_d, out_d) = quarter(block.add(48));
-                    let rare =
-                        _mm_or_si128(_mm_or_si128(rare_a, rare_b), _mm_or_si128(rare_c, rare_d));
-                    if _mm_movemask_epi8(rare) != 0 {
-                        return (pos, out, true);
+                } else {
+                    loop {
+                        if block > end {
+                            break false;
+                        }
+                        let (rare_a, remove_a, out_a) = half(block);
+                        anchor(u64::from(remove_a));
+                        let (rare_b, remove_b, out_b) = half(block.add(16));
+                        let rare = _mm_add_epi8(rare_a, rare_b);
+                        if ($is_rare)(rare) {
+                            break true;
+                        }
+                        out = $compact32(out, lut, remove_a, remove_b, out_a, out_b);
+                        block = block.add(STEP);
                     }
-                    let remove = remove_a | remove_b << 16 | remove_c << 32 | remove_d << 48;
-                    out = $compact(out, lut, remove, [out_a, out_b, out_c, out_d]);
-                    pos += BLOCK;
+                };
+                if block != first {
+                    dense_leave(cur, src, block, out);
                 }
+                rare
             }
-            (pos, out, false)
         }
 
         /// See [`Kernel::tail`].
@@ -756,36 +779,48 @@ ssse3_kernel!(
     blocks_ssse3,
     blocks_ssse3_general,
     dense_ssse3,
+    sparse_ssse3,
     tail_ssse3,
     compact_block,
-    false
+    compact32_swar,
+    false,
+    |rare| _mm_movemask_epi8(rare) != 0
 );
 ssse3_kernel!(
     "ssse3,popcnt",
     blocks_ssse3_popcnt,
     blocks_ssse3_popcnt_general,
     dense_ssse3_popcnt,
+    sparse_ssse3_popcnt,
     tail_ssse3_popcnt,
     compact_block_loads_first,
-    false
+    compact32_loads_first,
+    false,
+    |rare| _mm_movemask_epi8(rare) != 0
 );
 ssse3_kernel!(
     "ssse3,popcnt",
     blocks_ssse3_popcnt_ahead,
     blocks_ssse3_popcnt_ahead_general,
     dense_ssse3_popcnt_ahead,
+    sparse_ssse3_popcnt_ahead,
     tail_ssse3_popcnt_ahead,
     compact_block_loads_first,
-    true
+    compact32_loads_first,
+    true,
+    |rare| _mm_movemask_epi8(rare) != 0
 );
 ssse3_kernel!(
     "avx,ssse3,popcnt",
     blocks_avx,
     blocks_avx_general,
     dense_avx,
+    sparse_avx,
     tail_avx,
-    compact_block_popcnt,
-    false
+    compact_block_loads_first,
+    compact32_loads_first,
+    false,
+    |rare| _mm_testz_si128(rare, rare) == 0
 );
 
 /// Where `blocks_avx2` is in its input and output, and what the last block left behind.
@@ -1067,6 +1102,16 @@ fn cluster_switch_after(value: u64) {
             options(nostack, preserves_flags),
         );
     }
+}
+
+#[expect(
+    clippy::inline_always,
+    reason = "zero-instruction barrier must sit directly between the two halves"
+)]
+#[inline(always)]
+fn anchor(value: u64) {
+    // SAFETY: the template holds no instruction and changes no register, flag, or memory.
+    unsafe { core::arch::asm!("/* {0} */", in(reg) value, options(nostack, preserves_flags)) }
 }
 
 /// `value`, with its origin hidden from the compiler.
