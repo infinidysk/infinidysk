@@ -103,7 +103,7 @@ fn claim(
 }
 
 /// The download ids of the imports that created each library file, by file id.
-fn importers(imports: &[Import]) -> HashMap<i64, Vec<&str>> {
+pub(super) fn importers(imports: &[Import]) -> HashMap<i64, Vec<&str>> {
     let mut by_file: HashMap<i64, Vec<&str>> = HashMap::new();
     for import in imports {
         if let Some(id) = import.file_id
@@ -126,9 +126,27 @@ fn imported_elsewhere(importers: &HashMap<i64, Vec<&str>>, file: i64, job: Optio
     })
 }
 
+/// The recorded download of Arr `instance` for each owner `moves` touches.
+pub(super) async fn move_jobs(
+    db: &Db,
+    instance: Uuid,
+    owners: &[ArrOwner],
+    moves: &[(usize, i64)],
+) -> Result<HashMap<ItemId, JobId>, infinidysk_db::Error> {
+    let mut jobs = HashMap::new();
+    for &(i, _) in moves {
+        let item = owners[i].item;
+        let job = db.owner_jobs(item).await?;
+        if let Some((_, job)) = job.into_iter().find(|(id, _)| *id == instance) {
+            jobs.insert(item, job);
+        }
+    }
+    Ok(jobs)
+}
+
 /// The `moves` to follow, and how many were left because another download imported
 /// their new file; `jobs` holds the owners' recorded downloads.
-fn follow(
+pub(super) fn follow(
     mut moves: Vec<(usize, i64)>,
     owners: &[ArrOwner],
     jobs: &HashMap<ItemId, JobId>,
@@ -261,14 +279,9 @@ impl Discovery {
             Vec::new()
         };
         let importers = importers(&imports);
-        let mut jobs = HashMap::new();
-        for &(i, _) in &moves {
-            let item = owners[i].item;
-            let job = db.owner_jobs(item).await.map_err(|e| e.to_string())?;
-            if let Some((_, job)) = job.into_iter().find(|(instance, _)| *instance == arr.id) {
-                jobs.insert(item, job);
-            }
-        }
+        let jobs = move_jobs(db, arr.id, &owners, &moves)
+            .await
+            .map_err(|e| e.to_string())?;
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
         for &(i, id) in &moves {
             db.refile_owner(arr.id, &owners[i], id)

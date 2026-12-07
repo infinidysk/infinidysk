@@ -307,6 +307,25 @@ impl Discovery {
             })
             .collect();
         let moves = super::reconcile::reassigned(&owners, &files);
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        // As daily reconciliation does: a file another download imported is not ours.
+        let imports = infinidysk_arr::all_imports(&self.http, arr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let importers = super::reconcile::importers(&imports);
+        let jobs = super::reconcile::move_jobs(db, arr.id, &owners, &moves)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (moves, kept) = super::reconcile::follow(moves, &owners, &jobs, &importers);
+        if kept > 0 {
+            tracing::info!(
+                arr = %arr.name,
+                files = kept,
+                "left reassigned files without an id; the Arr imported the file now at their path from another download"
+            );
+        }
         let _writing = db.write_permit().await;
         for &(i, id) in &moves {
             db.refile_owner(arr.id, &owners[i], id)
