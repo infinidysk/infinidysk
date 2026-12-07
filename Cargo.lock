@@ -1729,6 +1729,7 @@ dependencies = [
 name = "infinidysk-vfs"
 version = "0.0.0"
 dependencies = [
+ "bytes",
  "infinidysk-core",
  "infinidysk-db",
  "infinidysk-nntp",

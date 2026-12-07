@@ -28,7 +28,7 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_perc
 use quick_xml::escape::escape;
 use serde::Deserialize;
 use sha2::{Digest as _, Sha256};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
+use tokio::io::AsyncSeekExt;
 
 pub use ipnet::IpNet;
 
@@ -706,8 +706,8 @@ async fn get(
         Node::Item(item) | Node::IdFile(item) => vfs.coordinated_fence(item.id),
         _ => None,
     };
-    let mut reader = reader.take(end - start);
-    let first = match body::chunk(&mut reader, fence.as_ref()).await {
+    let mut remaining = end - start;
+    let first = match body::chunk(&mut reader, &mut remaining, fence.as_ref()).await {
         Ok(first) => first,
         Err(error) => {
             tracing::warn!(reason = %error, "webdav read failed before the response started");
@@ -720,13 +720,13 @@ async fn get(
     };
     let body = Body::from_stream(
         stream::try_unfold(
-            (reader, fence, first),
-            |(mut reader, fence, first)| async move {
+            (reader, remaining, fence, first),
+            |(mut reader, mut remaining, fence, first)| async move {
                 let next = match first {
                     Some(data) => Some(data),
-                    None => body::chunk(&mut reader, fence.as_ref()).await?,
+                    None => body::chunk(&mut reader, &mut remaining, fence.as_ref()).await?,
                 };
-                Ok::<_, std::io::Error>(next.map(|data| (data, (reader, fence, None))))
+                Ok::<_, std::io::Error>(next.map(|data| (data, (reader, remaining, fence, None))))
             },
         )
         .inspect_err(|error| {
