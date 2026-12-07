@@ -6,13 +6,13 @@ use core::arch::x86_64::{
     __cpuid, __m128i, __m256i, _mm_add_epi8, _mm_alignr_epi8, _mm_and_si128, _mm_cmpeq_epi8,
     _mm_cvtsi64_si128, _mm_load_si128, _mm_loadu_si128, _mm_min_epu8, _mm_movemask_epi8,
     _mm_or_si128, _mm_set_epi8, _mm_set_epi64x, _mm_set1_epi8, _mm_set1_epi64x, _mm_setzero_si128,
-    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_alignr_epi8, _mm256_and_si256,
-    _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128, _mm256_cmpeq_epi8,
-    _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256, _mm256_loadu_si256,
-    _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8, _mm256_maskz_compress_epi8, _mm256_min_epu8,
-    _mm256_movemask_epi8, _mm256_or_si256, _mm256_permute2x128_si256, _mm256_set1_epi8,
-    _mm256_setzero_si256, _mm256_shuffle_epi8, _mm256_storeu_si256, _mm256_sub_epi8,
-    _mm256_testz_si256,
+    _mm_shuffle_epi8, _mm_storeu_si128, _mm_sub_epi8, _mm256_add_epi8, _mm256_alignr_epi8,
+    _mm256_and_si256, _mm256_broadcastsi128_si256, _mm256_castsi128_si256, _mm256_castsi256_si128,
+    _mm256_cmpeq_epi8, _mm256_cmpeq_epi8_mask, _mm256_extracti128_si256, _mm256_inserti128_si256,
+    _mm256_loadu_si256, _mm256_mask_cmpeq_epi8_mask, _mm256_mask_sub_epi8,
+    _mm256_maskz_compress_epi8, _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256,
+    _mm256_permute2x128_si256, _mm256_set1_epi8, _mm256_setzero_si256, _mm256_shuffle_epi8,
+    _mm256_storeu_si256, _mm256_sub_epi8, _mm256_testz_si256,
 };
 
 use crate::block::{BLOCK, Kernel, Lut, NEED, byte_popcounts, line_starts, stuffed_dots};
@@ -939,14 +939,17 @@ unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mu
     let fifteen = _mm256_set1_epi8(15);
     let mut out = cur.out;
     let mut esc = cur.esc;
-    let mut carry_starts = cur.carry_starts;
+    // Bit 1 of `carry_starts` says byte `pos - 1` was CR/LF; both bits set says bytes
+    // `pos - 2` and `pos - 1` were both CR/LF, so byte `pos` may start a line.
+    let mut carry_break = cur.carry_starts >> 1;
+    let mut carry_pair = cur.carry_starts & carry_break;
     // SAFETY: the caller guarantees the loads from `pos - 1` to `pos + 64` of each block.
     // The output is never longer than the input, so every store ends inside the first
     // `pos + 64` bytes of the output.
     unsafe {
         let mut block = src.add(cur.pos);
         let end = src.add(stop);
-        let rare = loop {
+        let rare = 'blocks: loop {
             if block > end {
                 break false;
             }
@@ -958,23 +961,21 @@ unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mu
             let sp_b =
                 _mm256_cmpeq_epi8(b, _mm256_shuffle_epi8(table, _mm256_min_epu8(b, fifteen)));
             let mask = wide(sp_a) | wide(sp_b) << 32;
-            if mask | carry_starts | esc == 0 {
+            if mask | carry_pair | esc == 0 {
                 _mm256_storeu_si256(out.cast(), _mm256_sub_epi8(a, v42));
                 _mm256_storeu_si256(out.add(32).cast(), _mm256_sub_epi8(b, v42));
+                carry_break = 0;
                 out = out.add(BLOCK);
                 block = block.add(BLOCK);
                 continue;
             }
             let mask_eq = wide(_mm256_cmpeq_epi8(a, veq)) | wide(_mm256_cmpeq_epi8(b, veq)) << 32;
             let breaks = mask & !mask_eq;
-            // The byte two after a CR or LF may start a line.
             let dot = wide(_mm256_cmpeq_epi8(a, vdot)) | wide(_mm256_cmpeq_epi8(b, vdot)) << 32;
-            let starts = (breaks << 2) | carry_starts;
+            let pairs = breaks & ((breaks << 1) | carry_break);
+            let starts = (pairs << 1) | carry_pair;
             let mut remove = mask;
             if starts & (dot | mask_eq) != 0 {
-                let vcr = _mm256_set1_epi8(b'\r'.cast_signed());
-                // A line may start with `=` or `.`. Most `=` there are an escaped byte;
-                // `=y` is a control line, and more than one such line start is rare.
                 let equals = starts & mask_eq;
                 if equals != 0 {
                     let at = equals.trailing_zeros() as usize;
@@ -982,13 +983,17 @@ unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mu
                         break true;
                     }
                 }
-                if starts & dot != 0 {
-                    let cr =
-                        wide(_mm256_cmpeq_epi8(a, vcr)) | wide(_mm256_cmpeq_epi8(b, vcr)) << 32;
-                    match stuffed_line_starts_cold(carry_starts, breaks, mask_eq, dot, cr) {
-                        Some(stuffed) => remove |= stuffed,
-                        None => break true,
+                let mut dots = starts & dot;
+                while dots != 0 {
+                    let at = dots.trailing_zeros() as usize;
+                    let here = block.add(at);
+                    if *here.sub(2) == b'\r' && *here.sub(1) == b'\n' {
+                        if matches!(*here.add(1), b'\r' | b'=') {
+                            break 'blocks true;
+                        }
+                        remove |= 1u64 << at;
                     }
+                    dots &= dots - 1;
                 }
             }
             if mask & ((mask_eq << 1) | esc) != 0 {
@@ -1003,7 +1008,8 @@ unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mu
                 out_a = _mm256_sub_epi8(out_a, _mm256_and_si256(after_a, v64));
                 out_b = _mm256_sub_epi8(out_b, _mm256_and_si256(after_b, v64));
             }
-            carry_starts = breaks >> 62;
+            carry_break = breaks >> 63;
+            carry_pair = pairs >> 63;
             esc = mask_eq >> 63;
             out = compact_avx2(out, lut, remove, out_a, out_b);
             block = block.add(BLOCK);
@@ -1011,7 +1017,7 @@ unsafe fn plain_run_sparse(src: *const u8, stop: usize, lut: *const u8, cur: &mu
         cur.pos = block.offset_from_unsigned(src);
         cur.out = out;
         cur.esc = esc;
-        cur.carry_starts = carry_starts;
+        cur.carry_starts = (carry_break << 1) | carry_pair;
         rare
     }
 }
@@ -1047,6 +1053,20 @@ static DENSE_CONSTS: DenseConsts = DenseConsts([
 fn cluster_switch() {
     // SAFETY: the jump changes no register, no flag and no memory.
     unsafe { core::arch::asm!("jmp 2f", "2:", options(nostack, preserves_flags)) }
+}
+
+#[expect(clippy::inline_always, reason = "the jump must be in the loop itself")]
+#[inline(always)]
+fn cluster_switch_after(value: u64) {
+    // SAFETY: the jump reads `value` without modifying registers, flags, or memory.
+    unsafe {
+        core::arch::asm!(
+            "jmp 2f",
+            "2: /* {0} */",
+            in(reg) value,
+            options(nostack, preserves_flags),
+        );
+    }
 }
 
 /// `value`, with its origin hidden from the compiler.
@@ -1120,7 +1140,9 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
         let x = _mm256_loadu_si256(at.cast());
         let breaks = _mm256_cmpeq_epi8(x, _mm256_shuffle_epi8(breaks_table, x));
         let eq = _mm256_cmpeq_epi8(x, veq);
-        let special = _mm256_or_si256(breaks, eq);
+        // `breaks` and `eq` are disjoint 0x00/0xff masks, so `add_epi8` equals `or_si256`
+        // without lowering through `<32 x i1>` and emitting a redundant `vpsllw $7`.
+        let special = _mm256_add_epi8(breaks, eq);
         // The byte after an `=` is escaped.
         let after = _mm256_cmpeq_epi8(_mm256_loadu_si256(at.sub(1).cast()), veq);
         let next = _mm256_loadu_si256(at.add(1).cast());
@@ -1140,10 +1162,12 @@ unsafe fn plain_run_dense(src: *const u8, stop: usize, lut: *const u8, cur: &mut
     // SAFETY: `at` is readable from one byte before it to 65 bytes after it.
     let look = |at: *const u8| unsafe {
         let (rare_a, remove_a, out_a) = half(at);
-        cluster_switch();
+        cluster_switch_after(remove_a);
         let (rare_b, remove_b, out_b) = half(at.add(32));
+        // `rare_a` and `rare_b` are 0x00/0xff masks, so `add_epi8` is zero iff both are zero,
+        // and keeps `_mm256_testz_si256` as `vptest` instead of `vpsllw $7` + `vpmovmskb`.
         (
-            _mm256_or_si256(rare_a, rare_b),
+            _mm256_add_epi8(rare_a, rare_b),
             opaque(remove_a | remove_b << 32),
             out_a,
             out_b,
@@ -1348,20 +1372,6 @@ fn stuffed_line_starts(
         return None;
     }
     Some(stuffed)
-}
-
-/// [`stuffed_line_starts`] out of line, for the sparse loop of the AVX2 kernel: inside
-/// that loop this code made the common path 5% slower on Zen 3.
-#[cold]
-#[inline(never)]
-fn stuffed_line_starts_cold(
-    carry_starts: u64,
-    breaks: u64,
-    mask_eq: u64,
-    dot: u64,
-    cr: u64,
-) -> Option<u64> {
-    stuffed_line_starts(carry_starts, breaks, mask_eq, dot, cr)
 }
 
 /// The sparse loop of the VBMI2 kernel: [`plain_run_sparse`] with mask registers, a masked
