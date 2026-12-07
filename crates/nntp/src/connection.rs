@@ -279,14 +279,9 @@ impl Link {
     pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
         match self.phase() {
             Phase::Idle | Phase::Bandwidth => false,
-            Phase::Reply => {
-                let stamp = self
-                    .since
-                    .load(Ordering::Relaxed)
-                    .max(self.resumed.load(Ordering::Relaxed));
-                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
-            }
-            Phase::Transfer | Phase::Draining => {
+            // A status line arriving in fragments is activity too. `since` keeps bytes
+            // read before this phase from extending its silence window.
+            Phase::Reply | Phase::Transfer | Phase::Draining => {
                 let stamp = self
                     .since
                     .load(Ordering::Relaxed)
@@ -2065,9 +2060,17 @@ mod tests {
             "idle connections are never suspected stalled"
         );
 
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
         link.set(Phase::Reply);
         assert!(!link.is_suspected_stalled(threshold));
-        tokio::time::sleep(Duration::from_millis(130)).await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "status-line fragments keep a reply healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
         assert!(
             link.is_suspected_stalled(threshold),
             "silent reply past threshold is suspected stalled"
