@@ -1167,12 +1167,10 @@ impl Pool {
                             Failure::Connect(error)
                         })
                     } else {
-                        if stage.reached() {
-                            // Turned away after accepting: likely the provider's connection
-                            // limit, which the connections we hold do not exceed. A refused
-                            // login counts too: the open ones logged in with these
-                            // credentials. Its retries are paced, as they never succeed if
-                            // the credentials changed.
+                        if stage.reached() && is_refusal(&error) {
+                            // Explicitly turned away after accepting: likely the provider's
+                            // connection limit, or a refused login. Transient TLS EOF or
+                            // timeouts do not clamp the pool limit.
                             if matches!(error, Error::AuthRejected { .. }) {
                                 state.back_off(started, now);
                             }
@@ -1394,6 +1392,19 @@ impl Drop for Retrying<'_> {
         self.0.lock().retrying -= 1;
         self.0.changed.notify_waiters();
     }
+}
+
+/// Explicit provider refusal errors that warrant clamping the pool's connection limit.
+const fn is_refusal(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::ConnectionLimit { .. }
+            | Error::AuthRejected { .. }
+            | Error::Status {
+                code: 400 | 481 | 482 | 502,
+                ..
+            }
+    )
 }
 
 /// What ended an idle wait.
@@ -1998,5 +2009,200 @@ mod tests {
         }
         let backoff = state.backoff.map(|b| (b.delay, b.failures));
         assert_eq!(backoff, Some((MAX_CONNECT_BACKOFF, 7)));
+    }
+
+    #[tokio::test]
+    async fn transient_eof_after_accept_does_not_throttle_pool_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Connection 1 stays open and healthy.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            first.flush().await.unwrap();
+            // Connection 2 accepts TCP then closes immediately (EOF at Stage::Greeting).
+            let (second, _) = listener.accept().await.unwrap();
+            drop(second);
+            // Keep connection 1 alive until the test ends.
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
+        pool.prewarm(1).await;
+        assert_eq!(pool.live(), 1);
+
+        // Second connect hits transient EOF after accept: must back off, NOT clamp throttle.
+        let (reserved, probe) = {
+            let mut state = pool.lock();
+            let (r, p) = state.take_dials(1, Instant::now());
+            state.reserve(r);
+            drop(state);
+            (r, p)
+        };
+        assert_eq!(reserved, 1);
+        let opened = pool.open(pool.slot(probe), None).await;
+        assert!(matches!(opened, Ok(None)), "transient EOF returns Ok(None)");
+        {
+            let state = pool.lock();
+            assert!(
+                state.throttle.is_none(),
+                "transient EOF must not clamp pool limit: {:?}",
+                state.throttle
+            );
+            assert!(
+                state.backoff.is_some(),
+                "transient failure still paces retries"
+            );
+            assert_eq!(state.limit(config.max_connections), 4);
+        }
+
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_connection_limit_still_throttles_pool_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            first.flush().await.unwrap();
+            let (mut second, _) = listener.accept().await.unwrap();
+            second
+                .write_all(b"502 too many connections\r\n")
+                .await
+                .unwrap();
+            second.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
+        pool.prewarm(1).await;
+        assert_eq!(pool.live(), 1);
+
+        let (reserved, probe) = {
+            let mut state = pool.lock();
+            let (r, p) = state.take_dials(1, Instant::now());
+            state.reserve(r);
+            drop(state);
+            (r, p)
+        };
+        assert_eq!(reserved, 1);
+        let opened = pool.open(pool.slot(probe), None).await;
+        assert!(matches!(opened, Ok(None)), "transient EOF returns Ok(None)");
+        {
+            let state = pool.lock();
+            assert_eq!(
+                state.throttle.map(|(limit, _)| limit),
+                Some(1),
+                "502 connection limit must clamp throttle to live connections"
+            );
+            assert_eq!(state.limit(config.max_connections), 1);
+        }
+
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn greeting_timeout_and_non_refusal_status_do_not_throttle_pool_limit() {
+        use tokio::io::AsyncWriteExt;
+
+        // 1. Handshake timeout at Stage::Greeting: backs off, does not throttle, and
+        //    still surfaces Error::Timeout to the breaker.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            first.flush().await.unwrap();
+            // Connection 2 accepts TCP and never greets (Timeout at Stage::Greeting).
+            let (second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            drop((first, second));
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_millis(250),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
+        pool.prewarm(1).await;
+        let (reserved, probe) = {
+            let mut state = pool.lock();
+            let (r, p) = state.take_dials(1, Instant::now());
+            state.reserve(r);
+            drop(state);
+            (r, p)
+        };
+        assert_eq!(reserved, 1);
+        let opened = pool.open(pool.slot(probe), None).await;
+        assert!(matches!(opened, Err(Failure::Request(Error::Timeout))));
+        {
+            let state = pool.lock();
+            let (throttled, backed_off) = (state.throttle.is_some(), state.backoff.is_some());
+            drop(state);
+            assert!(!throttled);
+            assert!(backed_off);
+        }
+        pool.abort();
+        server.abort();
+
+        // 2. Pure unit check on `is_refusal`: 502 status throttles; 503 does not.
+        assert!(is_refusal(&Error::Status {
+            code: 502,
+            reply: "service unavailable".into(),
+        }));
+        assert!(!is_refusal(&Error::Status {
+            code: 503,
+            reply: "temporary error".into(),
+        }));
+        assert!(!is_refusal(&Error::Closed));
+        assert!(!is_refusal(&Error::Timeout));
     }
 }
