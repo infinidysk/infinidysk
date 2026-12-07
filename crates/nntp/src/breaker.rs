@@ -1,8 +1,10 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-/// Failures counted towards a trip must fall within this window.
-const WINDOW: Duration = Duration::from_secs(30);
+/// Failures counted towards a trip must fall within this window. Exceeds
+/// `(TRIP_FAILURES - 1) * (PROVIDER_TIMEOUT + margin)` so consecutive 30 s
+/// playback or reply-timeout waves accumulate and trip on the third wave.
+const WINDOW: Duration = Duration::from_secs(90);
 /// Failures closer together than this count once: a dying provider fails every
 /// in-flight request at the same moment.
 const COALESCE: Duration = Duration::from_secs(2);
@@ -229,5 +231,28 @@ mod tests {
         state.record(Outcome::Success, false, now);
         state.record(Outcome::Miss, false, now);
         assert_eq!(state.admit(false, now), None);
+    }
+
+    #[test]
+    fn repeated_30s_timeouts_trip_breaker() {
+        let t0 = Instant::now();
+        let mut state = State::closed(INITIAL_COOLDOWN);
+        assert!(!state.record(Outcome::Failure, false, t0 + Duration::from_secs(30)));
+        assert!(!state.record(Outcome::Failure, false, t0 + Duration::from_millis(60_100)));
+        assert!(state.record(Outcome::Failure, false, t0 + Duration::from_millis(90_200)));
+        assert_eq!(state.admit(false, t0 + Duration::from_millis(90_300)), None);
+    }
+
+    #[test]
+    fn interleaved_success_prevents_false_trip() {
+        let t0 = Instant::now();
+        let at = |secs| t0 + Duration::from_secs(secs);
+        let mut state = State::closed(INITIAL_COOLDOWN);
+        assert!(!state.record(Outcome::Failure, false, at(0)));
+        assert!(!state.record(Outcome::Failure, false, at(25)));
+        assert!(!state.record(Outcome::Success, false, at(30)));
+        assert!(!state.record(Outcome::Failure, false, at(50)));
+        assert!(!state.record(Outcome::Failure, false, at(80)));
+        assert_eq!(state.admit(false, at(81)), Some(false));
     }
 }
