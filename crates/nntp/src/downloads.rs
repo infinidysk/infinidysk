@@ -63,7 +63,7 @@ impl Drop for DemandInner {
             .unwrap_or_else(PoisonError::into_inner)
             .blocked_leader
             .take()
-            .and_then(|weak| weak.upgrade())
+            .and_then(|(_, weak)| weak.upgrade())
             .map(Demand)
         {
             leader.dec_blocker();
@@ -73,13 +73,18 @@ impl Drop for DemandInner {
 
 #[derive(Debug, Default)]
 struct DemandState {
+    /// Incremented each time `blockers` transitions `0 -> 1` so admission budgets start
+    /// a fresh deadline for each blocking interval after an intervening demotion.
+    epoch: u64,
+    /// Monotonic token distinguishing successive [`Demand::follow`] attachments.
+    follow_token: u64,
     /// Queue holding this fetch's waiter (in `readahead` or `blocking`), if queued.
     queued: Option<(Weak<Downloads>, u64)>,
     /// Leader demand of a shared in-flight fetch that this fetch joined (weak so two
     /// demands can never form a reference cycle).
-    following: Option<Weak<DemandInner>>,
+    following: Option<(u64, Weak<DemandInner>)>,
     /// Weak reference to the leader currently carrying +1 blocker from this demand.
-    blocked_leader: Option<Weak<DemandInner>>,
+    blocked_leader: Option<(u64, Weak<DemandInner>)>,
 }
 
 /// Active claim keeping a [`Demand`] in the blocking lane until dropped.
@@ -102,13 +107,14 @@ impl Drop for Blocker {
 
 /// Keeps a [`Demand`] forwarding its blocking state to a shared flight's leader until
 /// dropped (either when the joined flight lands or when the joiner is cancelled).
+/// Dropping a superseded guard leaves any newer follow intact.
 #[derive(Debug)]
-pub struct FollowGuard(Option<Demand>);
+pub struct FollowGuard(Option<(Demand, u64)>);
 
 impl Drop for FollowGuard {
     fn drop(&mut self) {
-        if let Some(demand) = self.0.take() {
-            demand.unfollow();
+        if let Some((demand, token)) = self.0.take() {
+            demand.unfollow_token(token);
         }
     }
 }
@@ -130,7 +136,10 @@ impl Demand {
         Self(Arc::new(DemandInner {
             blockers: AtomicUsize::new(1),
             promoted: Notify::new(),
-            state: Mutex::default(),
+            state: Mutex::new(DemandState {
+                epoch: 1,
+                ..DemandState::default()
+            }),
         }))
     }
 
@@ -138,6 +147,15 @@ impl Demand {
     #[must_use]
     pub fn is_blocking(&self) -> bool {
         self.0.blockers.load(Ordering::Acquire) > 0
+    }
+
+    /// The current blocking interval's identity if blocking, or `None` if read-ahead.
+    /// Changes only when a new blocking interval starts after a demotion (`0 -> 1`).
+    pub(crate) fn blocking_epoch(&self) -> Option<u64> {
+        let state = self.lock();
+        let epoch = self.is_blocking().then_some(state.epoch);
+        drop(state);
+        epoch
     }
 
     /// Completes once this fetch is blocking (immediately if already blocking).
@@ -158,13 +176,19 @@ impl Demand {
     #[must_use]
     pub fn block(&self) -> Blocker {
         let (promoted, queued, leader) = {
-            let state = self.lock();
+            let mut state = self.lock();
             let prev = self.0.blockers.fetch_add(1, Ordering::AcqRel);
             if prev == 0 {
+                state.epoch += 1;
                 let leader = state
                     .blocked_leader
                     .is_none()
-                    .then(|| state.following.as_ref().and_then(Weak::upgrade).map(Self))
+                    .then(|| {
+                        state
+                            .following
+                            .as_ref()
+                            .and_then(|(token, weak)| Some((*token, Self(weak.upgrade()?))))
+                    })
                     .flatten();
                 (true, state.queued.clone(), leader)
             } else {
@@ -178,8 +202,8 @@ impl Demand {
             {
                 downloads.sync_lane(id, self);
             }
-            if let Some(leader) = leader {
-                self.attach_leader_blocker(&leader);
+            if let Some((token, leader)) = leader {
+                self.attach_leader_blocker(&leader, token);
             }
         }
         Blocker(Some(self.clone()))
@@ -193,25 +217,27 @@ impl Demand {
         if Arc::ptr_eq(&self.0, &leader.0) {
             return FollowGuard(None);
         }
-        let (needs_block, old_leader) = {
+        let (token, needs_block, old_leader) = {
             let mut state = self.lock();
+            state.follow_token += 1;
+            let token = state.follow_token;
             let old = state
                 .blocked_leader
                 .take()
-                .and_then(|weak| weak.upgrade())
+                .and_then(|(_, weak)| weak.upgrade())
                 .map(Self);
-            state.following = Some(Arc::downgrade(&leader.0));
+            state.following = Some((token, Arc::downgrade(&leader.0)));
             let blocking = self.is_blocking();
             drop(state);
-            (blocking, old)
+            (token, blocking, old)
         };
         if let Some(old) = old_leader {
             old.dec_blocker();
         }
         if needs_block {
-            self.attach_leader_blocker(leader);
+            self.attach_leader_blocker(leader, token);
         }
-        FollowGuard(Some(self.clone()))
+        FollowGuard(Some((self.clone(), token)))
     }
 
     /// Stops forwarding blocking state to any followed leader and releases any active
@@ -223,8 +249,33 @@ impl Demand {
             state
                 .blocked_leader
                 .take()
-                .and_then(|weak| weak.upgrade())
+                .and_then(|(_, weak)| weak.upgrade())
                 .map(Self)
+        };
+        if let Some(old) = old_leader {
+            old.dec_blocker();
+        }
+    }
+
+    fn unfollow_token(&self, token: u64) {
+        let old_leader = {
+            let mut state = self.lock();
+            if state.following.as_ref().is_some_and(|(t, _)| *t == token) {
+                state.following = None;
+            }
+            if state
+                .blocked_leader
+                .as_ref()
+                .is_some_and(|(t, _)| *t == token)
+            {
+                state
+                    .blocked_leader
+                    .take()
+                    .and_then(|(_, weak)| weak.upgrade())
+                    .map(Self)
+            } else {
+                None
+            }
         };
         if let Some(old) = old_leader {
             old.dec_blocker();
@@ -233,7 +284,7 @@ impl Demand {
 
     /// Increments `leader` first, then stores a weak marker under `self.lock()` so a
     /// matching decrement can never run before the increment and no `Arc` cycle forms.
-    fn attach_leader_blocker(&self, leader: &Self) {
+    fn attach_leader_blocker(&self, leader: &Self, token: u64) {
         let mut leader_blocker = leader.block();
         let leader_weak = Arc::downgrade(&leader.0);
         let attached = {
@@ -243,9 +294,9 @@ impl Demand {
                 && state
                     .following
                     .as_ref()
-                    .is_some_and(|weak| weak.ptr_eq(&leader_weak));
+                    .is_some_and(|(t, weak)| *t == token && weak.ptr_eq(&leader_weak));
             if ok {
-                state.blocked_leader = Some(leader_weak);
+                state.blocked_leader = Some((token, leader_weak));
             }
             drop(state);
             ok
@@ -265,7 +316,7 @@ impl Demand {
                 let leader = state
                     .blocked_leader
                     .take()
-                    .and_then(|weak| weak.upgrade())
+                    .and_then(|(_, weak)| weak.upgrade())
                     .map(Self);
                 (true, state.queued.clone(), leader)
             } else {
@@ -1107,5 +1158,43 @@ mod tests {
         drop((ga, gb, a, b));
         assert!(weak_a.upgrade().is_none(), "no Arc cycle on a");
         assert!(weak_b.upgrade().is_none(), "no Arc cycle on b");
+    }
+
+    #[test]
+    fn superseded_follow_guard_does_not_release_newer_leader_and_epochs_advance_on_demotion() {
+        let follower = Demand::read_ahead();
+        let first_leader = Demand::read_ahead();
+        let second_leader = Demand::read_ahead();
+
+        let _blocker = follower.block();
+        let first_guard = follower.follow(&first_leader);
+        assert!(first_leader.is_blocking());
+
+        let second_guard = follower.follow(&second_leader);
+        assert!(!first_leader.is_blocking());
+        assert!(second_leader.is_blocking());
+
+        // Dropping the superseded guard must not release the newer follow's claim.
+        drop(first_guard);
+        assert!(second_leader.is_blocking());
+
+        // Dropping the newest guard releases the newer leader.
+        drop(second_guard);
+        assert!(!second_leader.is_blocking());
+
+        // Epoch stays unchanged across overlapping blockers and advances after demotion.
+        let demand = Demand::read_ahead();
+        assert_eq!(demand.blocking_epoch(), None);
+        let b1 = demand.block();
+        let e1 = demand.blocking_epoch().unwrap();
+        let b2 = demand.block();
+        assert_eq!(demand.blocking_epoch(), Some(e1));
+        drop(b1);
+        assert_eq!(demand.blocking_epoch(), Some(e1));
+        drop(b2);
+        assert_eq!(demand.blocking_epoch(), None);
+        let b3 = demand.block();
+        assert!(demand.blocking_epoch().unwrap() > e1);
+        drop(b3);
     }
 }

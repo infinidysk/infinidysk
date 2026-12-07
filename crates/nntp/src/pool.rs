@@ -478,13 +478,14 @@ enum FetchOutcome<'a> {
 
 /// Tracks a stream request's remaining admission wait budget across permit and worker
 /// waits. For speculative read-ahead (`demand` not yet blocking), the deadline does not
-/// start until `demand` becomes blocking.
+/// start until `demand` becomes blocking, and a new blocking interval after an
+/// intervening demotion starts a fresh deadline.
 struct AdmissionBudget<'a> {
     stream: bool,
     demand: Option<&'a Demand>,
     remaining: Duration,
-    /// When the current blocking admission wait started, if one is active.
-    started: Option<tokio::time::Instant>,
+    /// When the active blocking admission interval started, paired with its epoch.
+    started: Option<(tokio::time::Instant, u64)>,
 }
 
 impl<'a> AdmissionBudget<'a> {
@@ -498,16 +499,30 @@ impl<'a> AdmissionBudget<'a> {
     }
 
     /// Current deadline for a blocking stream wait, or `None` for background / unpromoted
-    /// read-ahead waits. Clears an active start if a shared demand demoted back to read-ahead.
+    /// read-ahead waits. Starts a fresh interval if `demand` was demoted and promoted
+    /// again, while preserving the existing deadline when readers join without demotion.
     fn sync(&mut self) -> Option<tokio::time::Instant> {
         if !self.stream {
             return None;
         }
-        if self.demand.is_some_and(|demand| !demand.is_blocking()) {
-            self.started = None;
-            return None;
-        }
-        let started = *self.started.get_or_insert_with(tokio::time::Instant::now);
+        let epoch = match self.demand {
+            Some(demand) => {
+                let Some(epoch) = demand.blocking_epoch() else {
+                    self.started = None;
+                    return None;
+                };
+                epoch
+            }
+            None => 0,
+        };
+        let started = match self.started {
+            Some((started, active)) if active == epoch => started,
+            _ => {
+                let now = tokio::time::Instant::now();
+                self.started = Some((now, epoch));
+                now
+            }
+        };
         Some(started + self.remaining)
     }
 
@@ -520,7 +535,7 @@ impl<'a> AdmissionBudget<'a> {
 
     /// Commits elapsed time from the current admission attempt before a transfer starts.
     fn finish_attempt(&mut self) {
-        if let Some(started) = self.started.take() {
+        if let Some((started, _)) = self.started.take() {
             self.remaining = self.remaining.saturating_sub(started.elapsed());
         }
     }
@@ -945,10 +960,17 @@ impl Pool {
         let stream = tag.workload == Workload::Stream;
         // Shared by retries; only blocking admission waits spend it, not transfers.
         let mut budget = AdmissionBudget::new(stream, tag.demand.as_ref(), self.stream_wait);
+        // Reserved once after the first permit and kept across transport retries.
+        let mut attempt = None;
         loop {
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            // A transport retry holding an active recovery probe runs in the blocking
+            // lane so it finishes promptly instead of holding the probe in read-ahead.
+            let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe);
             let permit_request = if !stream {
                 downloads::Request::Background
+            } else if probing_retry {
+                downloads::Request::Blocking
             } else if let Some(demand) = &tag.demand {
                 downloads::Request::Stream(demand)
             } else {
@@ -965,16 +987,40 @@ impl Pool {
             };
             tokio::pin!(acquire);
             let download = loop {
-                if let Some(deadline) = budget.sync() {
+                let deadline = if probing_retry {
+                    Some(tokio::time::Instant::now() + budget.remaining)
+                } else {
+                    budget.sync()
+                };
+                if let Some(deadline) = deadline {
                     match tokio::time::timeout_at(deadline, &mut acquire).await {
                         Ok(Some(permit)) => break permit,
                         Ok(None) => {
-                            return FetchOutcome::Unattempted(Failure::Request(Error::Closed));
+                            return match attempt {
+                                Some(attempt) => FetchOutcome::Finished(
+                                    Err(Failure::Request(Error::Closed)),
+                                    Some(attempt),
+                                ),
+                                None => FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
+                            };
                         }
-                        Err(_) if budget.sync().is_some() => {
-                            return FetchOutcome::Unattempted(Failure::Request(Error::Unavailable));
+                        Err(_)
+                            if probing_retry
+                                || budget.sync().is_some_and(|current| {
+                                    tokio::time::Instant::now() >= current
+                                }) =>
+                        {
+                            return match attempt {
+                                Some(attempt) => FetchOutcome::Finished(
+                                    Err(Failure::Request(Error::Unavailable)),
+                                    Some(attempt),
+                                ),
+                                None => {
+                                    FetchOutcome::Unattempted(Failure::Request(Error::Unavailable))
+                                }
+                            };
                         }
-                        // Demoted back to read-ahead before timing out; keep waiting.
+                        // Demoted, or re-promoted into a newer blocking interval with time left.
                         Err(_) => {}
                     }
                 } else if let Some(demand) = budget.watch() {
@@ -995,15 +1041,12 @@ impl Pool {
                     }
                 }
             };
-            let attempt = match breaker {
-                Some((breaker, force)) => {
-                    let Some(attempt) = breaker.attempt(force) else {
-                        return FetchOutcome::Skipped;
-                    };
-                    Some(attempt)
-                }
-                None => None,
-            };
+            if let (None, Some((breaker, force))) = (&attempt, breaker) {
+                let Some(reserved) = breaker.attempt(force) else {
+                    return FetchOutcome::Skipped;
+                };
+                attempt = Some(reserved);
+            }
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
             let (tx, load, ahead, connection) =

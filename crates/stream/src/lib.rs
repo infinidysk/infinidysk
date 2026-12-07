@@ -769,7 +769,7 @@ impl SegmentReader {
             } else if index == read_index {
                 let demand = Demand::read_ahead();
                 let blocker = demand.block();
-                (Mode::Stream(demand), None, Some(blocker))
+                (Mode::Stream(demand.clone()), Some(demand), Some(blocker))
             } else {
                 let demand = Demand::read_ahead();
                 (Mode::Stream(demand.clone()), Some(demand), None)
@@ -947,24 +947,27 @@ impl SegmentReader {
         };
         let demand = Demand::read_ahead();
         let blocker = demand.block();
-        let task = tokio::spawn(async move {
-            probe.step(Step::Bypassed);
-            let started = Instant::now();
-            let source = match &cache {
-                Some(cache) => Source::Shared(cache),
-                None => Source::Direct,
-            };
-            let (data, filled) = fetch(
-                &client,
-                source,
-                &layout.segments[index],
-                Some(&probe),
-                Some(progress),
-                &hole,
-                Mode::Stream(demand),
-            )
-            .await?;
-            Ok(((data, None, filled), started.elapsed()))
+        let task = tokio::spawn({
+            let demand = demand.clone();
+            async move {
+                probe.step(Step::Bypassed);
+                let started = Instant::now();
+                let source = match &cache {
+                    Some(cache) => Source::Shared(cache),
+                    None => Source::Direct,
+                };
+                let (data, filled) = fetch(
+                    &client,
+                    source,
+                    &layout.segments[index],
+                    Some(&probe),
+                    Some(progress),
+                    &hole,
+                    Mode::Stream(demand),
+                )
+                .await?;
+                Ok(((data, None, filled), started.elapsed()))
+            }
         });
         self.drop_hedge();
         self.recheck = None;
@@ -981,7 +984,7 @@ impl SegmentReader {
             waited: true,
             partial: Some(Partial::new(rx, wanted)),
             urgent: None,
-            demand: None,
+            demand: Some(demand),
             blocker: Some(blocker),
             wait,
         };
@@ -997,7 +1000,8 @@ impl SegmentReader {
         if let Some(urgent) = head.urgent.take() {
             urgent.notify_one();
         }
-        if let Some(demand) = head.demand.take()
+        if head.blocker.is_none()
+            && let Some(demand) = &head.demand
             && !head.task.is_finished()
         {
             head.blocker = Some(demand.block());
@@ -1360,6 +1364,14 @@ impl AsyncSeek for SegmentReader {
         self.pos = pos.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
+        // Release the head's blocking claim immediately if the seek leaves the head
+        // segment (including EOF), while keeping `head.demand` so seeking back re-promotes.
+        let in_head = self.pos < self.layout.len()
+            && self.head < self.layout.segments.len()
+            && self.layout.locate(self.pos) == self.head;
+        if !in_head && let Some(head) = self.pending.front_mut() {
+            head.blocker = None;
+        }
         Ok(())
     }
 

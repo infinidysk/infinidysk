@@ -1657,6 +1657,126 @@ mod tests {
         assert_eq!(body.data, corpus.data);
         prewarm.await.unwrap();
         assert_eq!(downloads.available_permits(), 2);
+
+        // Now hold the only connection in prewarm well beyond the post-promotion budget
+        // and verify `Pool::worker` actually wakes on promotion, times out as Unavailable
+        // before the handshake finishes, and returns its download permit.
+        let slow = LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            Impairment {
+                handshake_delay: Duration::from_millis(1200),
+                ..Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let downloads = Downloads::new(2);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            slow.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let mut p = provider(&slow, &downloads);
+        p.pool = Pool::new(endpoint, config, Arc::clone(&downloads))
+            .unwrap()
+            .with_stream_wait(Duration::from_millis(150));
+        let client = Arc::new(Client::new([p]));
+
+        let prewarm = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.prewarm(1).await }
+        });
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _blocker = demand.block();
+
+        let result = tokio::time::timeout(Duration::from_millis(500), fetch)
+            .await
+            .expect("promoted worker wait must time out before the 1200ms handshake finishes")
+            .unwrap();
+        assert!(matches!(result, Err(Error::Unavailable)));
+        assert!(
+            !prewarm.is_finished(),
+            "timeout happened before prewarm handshake finished"
+        );
+        assert_eq!(
+            downloads.available_permits(),
+            2,
+            "timed-out worker wait returned its download permit"
+        );
+        prewarm.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn demoted_then_repromoted_demand_gets_fresh_stream_wait_budget() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(1);
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let mut p = provider(&server, &downloads);
+        p.pool = p.pool.with_stream_wait(Duration::from_millis(250));
+        let client = Arc::new(Client::new([p]));
+
+        // Reader A promotes at t=0 (deadline t=250ms), cancels at t=140ms (demoted),
+        // then Reader B promotes at t=210ms (new blocking interval -> deadline t=460ms).
+        // When `held` drops at t=310ms (past A's old t=250ms deadline, well within B's),
+        // the fetch must still succeed rather than failing with Unavailable at t=250ms.
+        let demand = Demand::read_ahead();
+        let blocker_a = demand.block();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+
+        tokio::time::sleep(Duration::from_millis(140)).await;
+        drop(blocker_a);
+        tokio::time::sleep(Duration::from_millis(70)).await;
+        let _blocker_b = demand.block();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            !fetch.is_finished(),
+            "new blocking interval must not expire on the earlier demoted interval's deadline"
+        );
+
+        drop(held);
+        let body = tokio::time::timeout(Duration::from_secs(2), fetch)
+            .await
+            .expect("re-promoted fetch completes once a permit frees")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert_eq!(downloads.available_permits(), 1);
     }
 
     #[tokio::test]

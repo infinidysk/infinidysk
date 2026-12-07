@@ -100,6 +100,10 @@ pub(crate) struct Attempt<'a> {
 }
 
 impl Attempt<'_> {
+    pub(crate) const fn is_probe(&self) -> bool {
+        self.probe
+    }
+
     /// `true` when this outcome tripped the breaker.
     pub(crate) fn finish(mut self, outcome: Outcome) -> bool {
         let tripped = self
