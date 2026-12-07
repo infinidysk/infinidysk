@@ -1,0 +1,169 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>What's new notice regression</title>
+<div id="root"></div>
+<pre id="result">Running</pre>
+<script type="module">
+  // First: the checks read English text (see english.ts).
+  import "/tests/english.ts";
+  import { act, createElement } from "react";
+  import { createRoot } from "react-dom/client";
+  import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+  import { MemoryRouter } from "react-router";
+
+  globalThis.IS_REACT_ACT_ENVIRONMENT = true;
+  const originalFetch = globalThis.fetch;
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const root = createRoot(document.getElementById("root"));
+  const check = (condition, message) => {
+    if (!condition) throw new Error(message);
+  };
+
+  const makeRelease = (version, { breaking = [], features = [], fixes = 0, perf = 0 } = {}) => {
+    const sections = [];
+    if (breaking.length) {
+      sections.push({
+        title: "BREAKING CHANGES",
+        kind: "breaking",
+        breaking: true,
+        changes: breaking.map((text) => ({ scope: "db", text, links: [] })),
+      });
+    }
+    if (features.length) {
+      sections.push({
+        title: "Features",
+        kind: "features",
+        breaking: false,
+        changes: features.map((text, i) => ({
+          scope: "ui",
+          text,
+          links: [{ label: `#${100 + i}`, url: `https://example.test/pull/${100 + i}` }],
+        })),
+      });
+    }
+    if (fixes > 0) {
+      sections.push({
+        title: "Bug Fixes",
+        kind: "fixes",
+        breaking: false,
+        changes: Array.from({ length: fixes }, (_, i) => ({ scope: null, text: `fix ${i + 1}`, links: [] })),
+      });
+    }
+    if (perf > 0) {
+      sections.push({
+        title: "Performance Improvements",
+        kind: "performance",
+        breaking: false,
+        changes: Array.from({ length: perf }, (_, i) => ({ scope: null, text: `perf ${i + 1}`, links: [] })),
+      });
+    }
+    return { version, date: "2026-12-01", url: null, sections };
+  };
+
+  const server = {
+    whatsNew: { version: "2.1.0", since: "2.1.0", releases: [] },
+    allNotes: [],
+    posts: [],
+  };
+
+  globalThis.fetch = async (request) => {
+    const { pathname } = new URL(request.url);
+    if (request.method === "POST" && pathname === "/api/v1/whats-new/seen") {
+      const sent = await request.json();
+      server.posts.push(sent.version);
+      server.whatsNew = { ...server.whatsNew, since: sent.version, releases: [] };
+      return new Response(null, { status: 204 });
+    }
+    if (pathname === "/api/v1/whats-new") return Response.json(server.whatsNew);
+    if (pathname === "/api/v1/release-notes") return Response.json(server.allNotes);
+    throw new Error(`Unexpected request: ${request.method} ${pathname}`);
+  };
+
+  const settle = () => act(async () => new Promise((resolve) => setTimeout(resolve, 30)));
+  const show = async (view, hidden = false) => {
+    server.whatsNew = view;
+    await act(async () => {
+      client.setQueryData(["whats-new"], view);
+      root.render(
+        createElement(QueryClientProvider, { client },
+          createElement(MemoryRouter, null,
+            createElement(WhatsNew, { hidden }))),
+      );
+    });
+    await settle();
+  };
+  const notice = () => document.querySelector('#root [data-slot="alert"]');
+  const dialog = () => document.querySelector('[role="dialog"]');
+  const button = (scope, label) => [...(scope?.querySelectorAll("button") ?? [])].find((b) => b.textContent.trim() === label);
+  const click = async (node, what) => {
+    check(node, `${what} is missing`);
+    await act(async () => node.click());
+    await settle();
+  };
+
+  const { WhatsNew } = await import("/src/whats-new.tsx");
+
+  try {
+    // 1. Empty releases: no banner.
+    await show({ version: "2.1.0", since: "2.1.0", releases: [] });
+    check(!notice(), "No banner when releases is empty");
+
+    // 2. Single release with features + fixes: banner shows, dialog opens, Done posts seen.
+    const r21 = makeRelease("2.1.0", { features: ["faster search", "dark mode"], fixes: 3, perf: 1 });
+    await show({ version: "2.1.0", since: "2.0.0", releases: [r21] });
+    check(notice()?.textContent.includes("infinidysk 2.1.0 is installed"), "Single release title");
+    check(!notice()?.getAttribute("role"), "Notice Alert must not carry role=alert");
+
+    await click(button(notice(), "See what's new"), "See what's new button");
+    check(dialog()?.textContent.includes("faster search"), "Dialog lists features");
+    check(dialog()?.textContent.includes("3 fixes and 1 performance improvement"), "Dialog shows fix and perf counts");
+    check(dialog()?.querySelector('a[href="https://github.com/infinidysk/infinidysk/releases/tag/v2.1.0"]'), "Links to GitHub release");
+
+    await click(button(dialog(), "Done"), "Done button");
+    check(!dialog(), "Done closes dialog");
+    check(!notice(), "Done dismisses banner");
+    check(server.posts.at(-1) === "2.1.0", "Done posts newest shown version");
+
+    // 3. Hidden while build is stale.
+    await show({ version: "2.1.0", since: "2.0.0", releases: [r21] }, true);
+    check(!notice(), "Banner is hidden while build is stale");
+
+    // 4. Multiple releases, breaking changes, and caps (4 releases, 10 features -> 3 releases & 8 features shown).
+    const r24 = makeRelease("2.4.0", {
+      breaking: ["config format changed"],
+      features: Array.from({ length: 10 }, (_, i) => `feature ${i + 1}`),
+    });
+    const r23 = makeRelease("2.3.0", { features: ["middle feature"] });
+    const r22 = makeRelease("2.2.0", { features: ["older feature"] });
+    const r21b = makeRelease("2.1.0", { features: ["oldest feature"] });
+    await show({ version: "2.4.0", since: "2.0.0", releases: [r24, r23, r22, r21b] });
+    check(notice()?.textContent.includes("infinidysk was updated to 2.4.0"), "Multiple release title");
+    check(notice()?.textContent.includes("Some changes need action."), "Breaking notice copy");
+
+    await click(button(notice(), "See what's new"), "See what's new button");
+    check(dialog()?.textContent.includes("config format changed"), "Breaking change is shown");
+    check(dialog()?.textContent.includes("and 2 more features"), "Features capped at 8");
+    check(dialog()?.textContent.includes("and 1 more release"), "Releases capped at 3");
+    check(!dialog()?.textContent.includes("oldest feature"), "4th release is hidden");
+
+    // Clicking All release notes closes What's new and opens ReleaseNotesDialog without stacking.
+    server.allNotes = [r24, r23];
+    await click(button(dialog(), "All release notes"), "All release notes button");
+    check(dialog()?.textContent.includes("Release notes"), "Opens full release notes dialog");
+    check(server.posts.at(-1) === "2.4.0", "Marks seen when jumping to full release notes");
+
+    // 5. Dismiss button posts seen directly.
+    await show({ version: "2.5.0", since: "2.4.0", releases: [makeRelease("2.5.0", { features: ["something new"] })] });
+    await click(button(notice(), "Dismiss"), "Dismiss button");
+    check(!notice(), "Dismiss hides banner");
+    check(server.posts.at(-1) === "2.5.0", "Dismiss posts newest shown version");
+
+    document.getElementById("result").textContent = "PASS";
+  } catch (error) {
+    document.getElementById("result").textContent = `FAIL: ${error?.stack ?? error}`;
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+</script>
+</html>

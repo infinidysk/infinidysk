@@ -46,6 +46,7 @@ import { authKey, useAuth, Wordmark } from "./auth";
 import { buildChannel, num, rate } from "./format";
 import { browserLanguage, languages, type MessageKey, setLanguage, storedLanguage } from "./i18n";
 import { LibraryBanner } from "./library";
+import { WhatsNew } from "./whats-new";
 import { liveRefresh } from "./live";
 import { MaintenanceNow } from "./maintenance";
 import { setTheme, type Theme, useTheme } from "./theme";
@@ -437,6 +438,7 @@ export function Layout() {
   const [openAt, setOpenAt] = useState<string>();
   const open = openAt === location.key;
   const menuLabel = open ? t("layout.menu.close") : t("layout.menu.open");
+  const { stale } = useNewBuild();
   useLiveUpdates();
 
   return (
@@ -487,6 +489,7 @@ export function Layout() {
         </header>
         <main id="main" tabIndex={-1} className="mx-auto w-full max-w-6xl flex-1 px-4 py-6 outline-none lg:px-8 lg:py-8">
           <NewBuild />
+          <WhatsNew hidden={stale} />
           <LibraryBanner />
           <PageBoundary key={location.pathname}>
             <Suspense fallback={<Loading />}>
