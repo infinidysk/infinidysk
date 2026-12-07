@@ -51,7 +51,7 @@ async fn read_and_measure(
     reader: &mut SegmentReader,
     expected: &[u8],
     target_bps: f64,
-    initial_buffer_s: f64,
+    max_buffer_s: f64,
 ) -> io::Result<ReadMetrics> {
     let mut out = Vec::with_capacity(expected.len());
     let mut buf = vec![0u8; CHUNK_SIZE];
@@ -59,9 +59,10 @@ async fn read_and_measure(
     let started = Instant::now();
     let mut longest_stall = Duration::ZERO;
 
-    // Leaky-bucket player buffer model for rebuffer count and duration.
-    let mut buffer_bytes = target_bps * initial_buffer_s;
-    let max_buffer_bytes = target_bps * (initial_buffer_s * 4.0);
+    // Leaky-bucket player buffer model starting empty so initial stalls are measured
+    // honestly rather than masked by undownloaded startup buffer.
+    let mut buffer_bytes = 0.0_f64;
+    let max_buffer_bytes = target_bps * max_buffer_s;
     let mut last_tick = started;
     let mut rebuffer_count: u64 = 0;
     let mut rebuffer_ms = 0.0_f64;
@@ -408,7 +409,7 @@ async fn run_blackhole_body(timeout_ms: u64) -> BenchResult<serde_json::Value> {
     let mut reader = SegmentReader::new(Arc::clone(&client), layout_for(&corpus, ARTICLE_SIZE), 1)
         .with_prewarm(false)
         .with_trace(Arc::clone(&trace));
-    let metrics = read_and_measure(&mut reader, &corpus.data, 2_000_000.0, 2.0).await?;
+    let metrics = read_and_measure(&mut reader, &corpus.data, 2_000_000.0, 8.0).await?;
     let (hedges, hedge_wins, _, _) = trace_counts(&trace);
     let stats = client.stats();
     let primary_trips = stats.first().map_or(0, |s| s.trips);
@@ -481,8 +482,8 @@ async fn run_stalled_socket_2stream() -> BenchResult<serde_json::Value> {
             .with_trace(Arc::clone(&trace_b));
 
     let (res_a, res_b) = tokio::join!(
-        read_and_measure(&mut reader_a, &corpus_a.data, 12_000_000.0, 1.5),
-        read_and_measure(&mut reader_b, &corpus_b.data, 12_000_000.0, 1.5),
+        read_and_measure(&mut reader_a, &corpus_a.data, 12_000_000.0, 6.0),
+        read_and_measure(&mut reader_b, &corpus_b.data, 12_000_000.0, 6.0),
     );
     let m_a = res_a?;
     let m_b = res_b?;
@@ -544,7 +545,7 @@ async fn run_hanging_connect() -> BenchResult<serde_json::Value> {
     let mut reader = SegmentReader::new(Arc::clone(&client), layout_for(&corpus, ARTICLE_SIZE), 16)
         .with_prewarm(false)
         .with_trace(Arc::clone(&trace));
-    let metrics = read_and_measure(&mut reader, &corpus.data, 12_000_000.0, 0.5).await?;
+    let metrics = read_and_measure(&mut reader, &corpus.data, 12_000_000.0, 2.0).await?;
     let (hedges, hedge_wins, pipelined, _) = trace_counts(&trace);
 
     Ok(json!({
@@ -614,7 +615,7 @@ async fn run_healthy_5mbps_guardrail() -> BenchResult<serde_json::Value> {
         .with_prewarm(false)
         .with_cache(Arc::clone(&cache))
         .with_trace(Arc::clone(&trace));
-    let metrics = read_and_measure(&mut reader, &corpus.data, 4_000_000.0, 2.0).await?;
+    let metrics = read_and_measure(&mut reader, &corpus.data, 4_000_000.0, 8.0).await?;
     let (hedges, hedge_wins, _, _) = trace_counts(&trace);
     let bodies_after = server.body_commands() - bodies_before;
 
