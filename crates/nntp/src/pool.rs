@@ -1053,7 +1053,8 @@ impl Pool {
     /// connect (its own or a peer's) pipelines on a live connection instead. A `fresh`
     /// request prefers an idle non-avoided connection and falls back to the least-loaded
     /// healthy non-avoided socket once `fresh.fallback_at` elapses, never pipelining onto
-    /// a suspected-stalled socket or onto the sole busy socket when `avoid` is unknown.
+    /// a suspected-stalled socket or onto the sole busy socket when `avoid` is unknown;
+    /// with no such socket, it fails over once it tires of a connect.
     /// For limits of four or more, background work leaves one idle or unopened slot for
     /// playback and waits for pending connections before pipelining.
     /// Past the admission `deadline` it fails as [`Error::Unavailable`], except that a
@@ -1084,7 +1085,7 @@ impl Pool {
             let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (reserved, usable_live, rerun, held, peer_wake) = {
+            let (reserved, live, usable_live, rerun, held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
@@ -1219,19 +1220,24 @@ impl Pool {
                     && usable_live
                     && !hold_headroom;
                 drop(state);
-                (reserved, usable_live, rerun, held, peer_wake)
+                (reserved, live, usable_live, rerun, held, peer_wake)
             };
             if rerun {
                 continue;
             }
             if let Some(probe) = reserved {
                 let now = tokio::time::Instant::now();
+                // A fresh hedge whose live sockets are all avoided or stalled does not
+                // hold its place through a hung handshake of its own. A cold pool still
+                // waits, so a hung provider is blamed for it.
+                let rescue = is_fresh && live && !usable_live;
+                let patient = stream && (usable_live || rescue);
                 // A detached connect keeps only the endpoint's own deadline.
                 let until = deadline
-                    .filter(|_| !(stream && usable_live))
+                    .filter(|_| !patient)
                     .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
                 let mut open = Box::pin(self.open(self.slot(probe), until));
-                let opened = if stream && usable_live {
+                let opened = if patient {
                     let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                     if let Some(deadline) = deadline {
                         patience = patience.min(deadline);
@@ -1241,6 +1247,10 @@ impl Pool {
                     } else {
                         // Joins the pool idle if it ever connects.
                         tokio::spawn(open);
+                        if rescue {
+                            // Nothing healthy to pipeline on: the next provider.
+                            return Err(Failure::Request(Error::Unavailable));
+                        }
                         impatient = true;
                         continue;
                     }

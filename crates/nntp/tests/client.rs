@@ -1939,6 +1939,93 @@ async fn provider_hedge_with_bounds_wait_on_hanging_peer_handshake_and_cascades_
 }
 
 #[tokio::test]
+async fn provider_hedge_with_bounds_its_own_hanging_handshake_and_cascades_to_backup() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        // First connection greets and holds its request; the hedge's own dial then hangs
+        // before greeting.
+        let (mut first, _) = primary_listener.accept().await.unwrap();
+        first.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = first.read(&mut buf).await;
+        let (_second, _) = primary_listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(8);
+    // A 2 s timeout gives the hedge's own dial 1 s of patience and the dial itself 2 s.
+    let primary_endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let primary_pool = Pool::new(
+        primary_endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            ..provider(primary_port, 0, Some("primary"), &downloads)
+        },
+        provider(backup.addr().port(), 1, Some("backup"), &downloads),
+    ]));
+
+    let slow = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    let stalled_conn = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(conn) = client.stats()[0].connections.first()
+                && conn.requests == 1
+            {
+                return conn.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary request should be in flight");
+
+    // The only live socket is avoided, so the hedge dials the spare slot itself.
+    let started = std::time::Instant::now();
+    let body = client
+        .provider_hedge_with(&id, None, None, None, Some(stalled_conn))
+        .await
+        .expect("hedge should cascade to backup instead of waiting out its own handshake");
+    let elapsed = started.elapsed();
+    assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+    assert!(
+        elapsed < Duration::from_millis(1600),
+        "hedge waited {elapsed:?} on its own hanging handshake, expected bounded cascade"
+    );
+
+    slow.abort();
+    primary_task.abort();
+}
+
+#[tokio::test]
 async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() {
     use tokio::io::AsyncReadExt;
 
