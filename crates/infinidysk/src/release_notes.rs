@@ -581,13 +581,13 @@ directory first.
         };
 
         // Fresh install: since == running -> nothing.
-        assert!(versions("2.3.0", Some("2.3.0")).is_empty());
+        assert_eq!(versions("2.3.0", Some("2.3.0")), Vec::<String>::new());
         // Missing since -> nothing.
-        assert!(versions("2.3.0", None).is_empty());
+        assert_eq!(versions("2.3.0", None), Vec::<String>::new());
         // Upgrade from 2.0.0 -> 2.1.0 includes 2.1.0-beta.1 whose features are new to 2.0.0 users.
         assert_eq!(versions("2.1.0", Some("2.0.0")), ["2.1.0", "2.1.0-beta.1"]);
         // Fix-only release (2.2.0) shows nothing.
-        assert!(versions("2.2.0", Some("2.1.0")).is_empty());
+        assert_eq!(versions("2.2.0", Some("2.1.0")), Vec::<String>::new());
         // Skipped versions: 2.3.0 (breaking-only) and 2.1.0 (features), skipping fix-only 2.2.0.
         assert_eq!(
             versions("2.3.0", Some("2.0.0")),
@@ -596,9 +596,9 @@ directory first.
         // Prerelease ordering: beta.1 -> 2.1.0 shows 2.1.0.
         assert_eq!(versions("2.1.0", Some("2.1.0-beta.1")), ["2.1.0"]);
         // Downgrade or seen newer than running -> nothing.
-        assert!(versions("2.1.0", Some("2.3.0")).is_empty());
+        assert_eq!(versions("2.1.0", Some("2.3.0")), Vec::<String>::new());
         // Empty or unparsable since -> nothing, never the whole history.
-        assert!(versions("2.0.0", Some("")).is_empty());
+        assert_eq!(versions("2.0.0", Some("")), Vec::<String>::new());
     }
 
     #[tokio::test]
