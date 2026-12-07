@@ -17,7 +17,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use http_body_util::BodyExt;
-use infinidysk::auth::{Auth, require, router};
+use infinidysk::auth::{Auth, Viewer, require, router};
 use infinidysk::config::{ConfigStore, Secret, Settings};
 use infinidysk_core::ItemId;
 use infinidysk_db::Db;
@@ -211,6 +211,17 @@ async fn dysk(idp: Arc<Idp>, sso: bool, extra_env: &[(&str, &str)]) -> Dysk {
     let auth = Arc::new(Auth::load(db, Arc::clone(&config)).await.unwrap());
     let probe = Router::new()
         .route("/probe", get(|| async { "ok" }))
+        .route(
+            "/viewer",
+            get(
+                |axum::Extension(viewer): axum::Extension<Viewer>| async move {
+                    Json(match viewer {
+                        Viewer::Default => "default".to_owned(),
+                        Viewer::Sso(user) => format!("sso:{user}"),
+                    })
+                },
+            ),
+        )
         .route_layer(axum::middleware::from_fn_with_state(
             Arc::clone(&auth),
             require,
@@ -742,4 +753,27 @@ async fn password_sign_in_turns_off_only_while_sso_is_on() {
         .call("POST", "/api/v1/auth/login", None, None, SETUP)
         .await;
     assert_eq!(r.code, StatusCode::NO_CONTENT);
+}
+
+/// An SSO session is its own viewer, also from a client that may skip sign-in; that
+/// client without a session is the default viewer.
+#[tokio::test]
+async fn an_sso_session_is_its_own_viewer() {
+    let dysk = dysk(
+        idp(SECRET, None).await,
+        true,
+        &[("INFINIDYSK__AUTH__MODE", "local")],
+    )
+    .await;
+    let session = dysk.sign_in().await;
+    let (lan, remote) = (Some("192.168.1.5"), Some("203.0.113.9"));
+    for peer in [lan, remote] {
+        let r = dysk.call("GET", "/viewer", Some(&session), peer, "").await;
+        assert_eq!(r.code, StatusCode::OK);
+        assert_eq!(r.body, "sso:alice-sso", "{peer:?}");
+    }
+    let r = dysk.call("GET", "/viewer", None, lan, "").await;
+    assert_eq!(r.body, "default");
+    let r = dysk.call("GET", "/viewer", None, remote, "").await;
+    assert_eq!(r.code, StatusCode::UNAUTHORIZED);
 }
