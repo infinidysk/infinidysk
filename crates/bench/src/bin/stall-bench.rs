@@ -211,6 +211,7 @@ fn make_provider(
 struct CustomServer {
     addr: SocketAddr,
     bodies: Arc<AtomicUsize>,
+    stalls_injected: Arc<AtomicUsize>,
     cancel: CancellationToken,
     task: JoinHandle<()>,
 }
@@ -246,6 +247,8 @@ impl CustomServer {
         );
         let bodies = Arc::new(AtomicUsize::new(0));
         let bodies_clone = Arc::clone(&bodies);
+        let stalls_injected = Arc::new(AtomicUsize::new(0));
+        let stalls_clone = Arc::clone(&stalls_injected);
         let conn_seq = Arc::new(AtomicUsize::new(0));
         let cancel = CancellationToken::new();
         let accept_cancel = cancel.clone();
@@ -262,12 +265,13 @@ impl CustomServer {
                 let conn_idx = conn_seq.fetch_add(1, Ordering::SeqCst);
                 let map = Arc::clone(&map);
                 let bodies = Arc::clone(&bodies_clone);
+                let stalls_injected = Arc::clone(&stalls_clone);
                 let mode = mode.clone();
                 let conn_cancel = accept_cancel.clone();
                 tokio::spawn(async move {
                     tokio::select! {
                         () = conn_cancel.cancelled() => {},
-                        _ = serve_conn(stream, conn_idx, map, bodies, mode) => {},
+                        _ = serve_conn(stream, conn_idx, map, bodies, stalls_injected, mode) => {},
                     }
                 });
             }
@@ -275,6 +279,7 @@ impl CustomServer {
         Ok(Self {
             addr,
             bodies,
+            stalls_injected,
             cancel,
             task,
         })
@@ -286,6 +291,7 @@ async fn serve_conn(
     conn_idx: usize,
     articles: Arc<HashMap<String, Vec<u8>>>,
     bodies: Arc<AtomicUsize>,
+    stalls_injected: Arc<AtomicUsize>,
     mode: ServerMode,
 ) -> io::Result<()> {
     if let Some((from, delay)) = mode.hang_connect_from
@@ -337,6 +343,7 @@ async fn serve_conn(
                 && conn_idx == target_conn
                 && idx == target_body
             {
+                stalls_injected.fetch_add(1, Ordering::SeqCst);
                 sleep(delay).await;
             }
             if !mode.response_delay.is_zero() {
@@ -438,6 +445,7 @@ async fn run_blackhole_body(timeout_ms: u64) -> BenchResult<serde_json::Value> {
 async fn run_stalled_socket_2stream() -> BenchResult<serde_json::Value> {
     const SEGMENTS: usize = 40;
     const ARTICLE_SIZE: usize = 768 * 1024;
+    const CONNECTIONS: usize = 4;
     let corpus_a = Corpus::generate(SEED, SEGMENTS, ARTICLE_SIZE);
     let mut corpus_b = Corpus::generate(SEED + 1, SEGMENTS, ARTICLE_SIZE);
     for a in &mut corpus_b.articles {
@@ -463,12 +471,12 @@ async fn run_stalled_socket_2stream() -> BenchResult<serde_json::Value> {
         "p0",
         server.addr.port(),
         0,
-        4,
+        CONNECTIONS,
         4,
         Duration::from_secs(30),
         &downloads,
     )?]));
-    client.prewarm(4).await;
+    client.prewarm(CONNECTIONS).await;
 
     let trace_a = Arc::new(Trace::new(16_384));
     let trace_b = Arc::new(Trace::new(16_384));
@@ -487,13 +495,24 @@ async fn run_stalled_socket_2stream() -> BenchResult<serde_json::Value> {
     );
     let m_a = res_a?;
     let m_b = res_b?;
+    let stalls_injected = server.stalls_injected.load(Ordering::SeqCst);
+    if stalls_injected != 1 {
+        return Err(format!(
+            "expected exactly 1 injected socket stall, observed {stalls_injected}"
+        )
+        .into());
+    }
     let (h_a, hw_a, _, conns_a) = trace_counts(&trace_a);
     let (h_b, hw_b, _, conns_b) = trace_counts(&trace_b);
     let mut conn_totals: HashMap<u32, u64> = conns_a;
     for (k, v) in conns_b {
         *conn_totals.entry(k).or_default() += v;
     }
-    let min_conn_dispatches = conn_totals.values().copied().min().unwrap_or(0);
+    let min_conn_dispatches = if conn_totals.len() < CONNECTIONS {
+        0
+    } else {
+        conn_totals.values().copied().min().unwrap_or(0)
+    };
 
     Ok(json!({
         "scenario": "stalled-socket-2stream",
@@ -505,6 +524,7 @@ async fn run_stalled_socket_2stream() -> BenchResult<serde_json::Value> {
         "rebufferMs": m_a.rebuffer_ms + m_b.rebuffer_ms,
         "hedges": h_a + h_b,
         "hedgeWins": hw_a + hw_b,
+        "stallsInjected": stalls_injected,
         "minConnDispatches": min_conn_dispatches,
         "serverBodies": server.bodies.load(Ordering::SeqCst),
         "match": m_a.matched && m_b.matched,
