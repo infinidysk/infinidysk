@@ -68,7 +68,9 @@ function useLiveUpdates() {
   useEffect(() => {
     let source: EventSource;
     let retry: number | undefined;
-    let opened = false;
+    // Set by any stream error, so the next open may be a server on a new version, even
+    // when the first connection attempt failed.
+    let dropped = false;
     const refresh = liveRefresh(client);
     const connect = () => {
       source = new EventSource("/api/v1/events");
@@ -81,14 +83,15 @@ function useLiveUpdates() {
         void client.invalidateQueries({ queryKey: ["status"] });
         // A new version may bring a What's new notice and new release notes. Reconnect
         // marks cover lists only.
-        if (opened) {
+        if (dropped) {
           void client.invalidateQueries({ queryKey: ["whats-new"] });
           void client.invalidateQueries({ queryKey: ["release-notes"] });
         }
-        opened = true;
+        dropped = false;
         refresh.opened();
       };
       source.onerror = () => {
+        dropped = true;
         // The browser retries dropped streams itself, but gives up on HTTP errors.
         if (source.readyState !== EventSource.CLOSED) return;
         void client.invalidateQueries({ queryKey: authKey });
