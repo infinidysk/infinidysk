@@ -25,6 +25,8 @@ pub const SINCE_KEY: &str = "whats_new.since";
 const SEEN_PREFIX: &str = "whats_new.seen.";
 
 static RELEASES: LazyLock<Vec<Release>> = LazyLock::new(|| parse(CHANGELOG));
+/// Serializes the compare and write of a viewer's seen version.
+static MARK_SEEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, ToSchema)]
 pub struct Release {
@@ -165,6 +167,9 @@ async fn mark_seen_with(
         return Err(Fail::Bad("unknown version".to_owned()));
     }
     let key = viewer_key(viewer);
+    // `write_config` makes only the write atomic, so a concurrent older target could
+    // otherwise read the same value and overwrite a newer one.
+    let _guard = MARK_SEEN.lock().await;
     let config = db.config().await?;
     if let Some(existing) = config_string(&config, &key).and_then(|s| Version::parse(&s).ok())
         && existing >= target
