@@ -4,7 +4,7 @@
 use reqwest::Method;
 use serde_json::{Value, json};
 
-use crate::{Api, Arr, Error, Profile, Session, fetch, send};
+use crate::{Api, Arr, Error, Profile, Session, fetch, library, send};
 
 /// A library file an Arr reports.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,7 +39,11 @@ pub enum Event {
     Deleted(Vec<File>),
     /// Library files stayed on disk while the Arr replaced their file records in place
     /// (`manualOverride`), giving them new file ids without sending an import webhook.
-    Reassigned(Vec<File>),
+    Reassigned {
+        files: Vec<File>,
+        /// The series or movie whose files hold the new ids, where the delivery names one.
+        within: Option<library::Media>,
+    },
     /// A series/movie/artist/author folder was deleted with its files.
     FolderDeleted(String),
     /// Files were deleted without their paths (Lidarr's album delete); only a
@@ -110,9 +114,13 @@ pub fn parse(body: &[u8]) -> Result<Event, serde_json::Error> {
                 {
                     Event::Deleted(delete_files())
                 }
-                Some(r) if r.eq_ignore_ascii_case("manualOverride") => {
-                    Event::Reassigned(delete_files())
-                }
+                Some(r) if r.eq_ignore_ascii_case("manualOverride") => Event::Reassigned {
+                    files: delete_files(),
+                    within: v["series"]["id"]
+                        .as_i64()
+                        .map(library::Media::Series)
+                        .or_else(|| v["movie"]["id"].as_i64().map(library::Media::Movie)),
+                },
                 _ => Event::Ignored,
             }
         }
@@ -315,9 +323,22 @@ mod tests {
         assert_eq!(
             read(json!({
                 "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
-                "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
+                "series": { "id": 5 }, "episodeFile": { "id": 3, "path": "/tv/a.mkv" },
             })),
-            Event::Reassigned(vec![f(Some(3), "/tv/a.mkv", None)])
+            Event::Reassigned {
+                files: vec![f(Some(3), "/tv/a.mkv", None)],
+                within: Some(library::Media::Series(5)),
+            }
+        );
+        assert_eq!(
+            read(json!({
+                "eventType": "MovieFileDelete", "deleteReason": "manualOverride",
+                "movie": { "id": 6 }, "movieFile": { "id": 4, "path": "/mv/a.mkv" },
+            })),
+            Event::Reassigned {
+                files: vec![f(Some(4), "/mv/a.mkv", None)],
+                within: Some(library::Media::Movie(6)),
+            }
         );
         assert_eq!(
             read(json!({

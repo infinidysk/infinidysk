@@ -773,7 +773,11 @@ async fn exercise(db: &Db) {
     );
     // An in-place override clears the file id while keeping ownership; a rename or delete
     // under the new id still matches by path.
-    db.clear_owner_file(a, 7).await.expect("clear");
+    assert!(db.clear_owner_file(a, 7).await.expect("clear"));
+    assert!(
+        !db.clear_owner_file(a, 7).await.expect("clear"),
+        "nothing left to clear"
+    );
     assert_eq!(db.owner_file(a, ep.id).await.expect("query"), None);
     db.rename_owner(a, Some(12), "/tv/S/f.mkv", "/tv/S/g.mkv")
         .await
@@ -791,7 +795,7 @@ async fn exercise(db: &Db) {
         .await
         .expect("rename mismatch");
     assert_eq!(db.owners(a).await.expect("query")[0].path, "/tv/S/g.mkv");
-    db.clear_owner_file(a, 12).await.expect("clear");
+    assert!(db.clear_owner_file(a, 12).await.expect("clear"));
     assert_eq!(
         forget(
             a,

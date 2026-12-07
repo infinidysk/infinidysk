@@ -178,21 +178,23 @@ impl Db {
     }
 
     /// Clears the Arr file id on `file_id` while keeping its ownership and path, after an
-    /// in-place override replaced the id without removing the file on disk.
-    pub async fn clear_owner_file(&self, instance: Uuid, file_id: i64) -> Result<(), Error> {
+    /// in-place override replaced the id without removing the file on disk; returns whether
+    /// an owner held it.
+    pub async fn clear_owner_file(&self, instance: Uuid, file_id: i64) -> Result<bool, Error> {
         let sql = "UPDATE arr_owners SET file_id = NULL WHERE instance_id = $1 AND file_id = $2";
-        on!(self, pool => {
+        let cleared = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
                 .bind(file_id)
                 .execute(pool)
-                .await?;
+                .await?
+                .rows_affected()
         });
-        Ok(())
+        Ok(cleared > 0)
     }
 
-    /// Moves the file of Arr `instance` to `path`. When `file_id` is present, matches it
-    /// first and otherwise claims an owner at `previous` whose file id was cleared.
+    /// Moves the file of Arr `instance` from `previous` to `path`. A `file_id` matches its
+    /// owner, or else an owner at `previous` whose file id was cleared, which takes it.
     pub async fn rename_owner(
         &self,
         instance: Uuid,
@@ -200,39 +202,20 @@ impl Db {
         previous: &str,
         path: &str,
     ) -> Result<(), Error> {
+        // One statement, so the cleared owner is claimed only while no owner holds the id.
+        const BY_FILE: &str = "UPDATE arr_owners SET file_id = $2, path = $4 \
+                               WHERE instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
+                               AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
+                               WHERE o.instance_id = $1 AND o.file_id = $2)))";
+        const BY_PATH: &str =
+            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND path = $2";
         on!(self, pool => {
-            if let Some(id) = file_id {
-                let updated = sqlx::query(
-                    "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND file_id = $2",
-                )
-                .bind(instance)
-                .bind(id)
-                .bind(path)
-                .execute(pool)
-                .await?
-                .rows_affected();
-                if updated == 0 {
-                    sqlx::query(
-                        "UPDATE arr_owners SET file_id = $3, path = $4 \
-                         WHERE instance_id = $1 AND file_id IS NULL AND path = $2",
-                    )
-                    .bind(instance)
-                    .bind(previous)
-                    .bind(id)
-                    .bind(path)
-                    .execute(pool)
-                    .await?;
-                }
-            } else {
-                sqlx::query(
-                    "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND path = $2",
-                )
-                .bind(instance)
-                .bind(previous)
-                .bind(path)
-                .execute(pool)
-                .await?;
+            match file_id {
+                Some(id) => sqlx::query(BY_FILE).bind(instance).bind(id).bind(previous).bind(path),
+                None => sqlx::query(BY_PATH).bind(instance).bind(previous).bind(path),
             }
+            .execute(pool)
+            .await?;
         });
         Ok(())
     }

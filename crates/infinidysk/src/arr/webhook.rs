@@ -10,6 +10,8 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use infinidysk_arr::inventory::LibraryFile;
+use infinidysk_arr::library as arr_library;
 use infinidysk_arr::webhook::{self, Event, File, Hook, Media};
 use infinidysk_arr::{self as arr, Arr, SabClient};
 use infinidysk_core::JobId;
@@ -26,6 +28,10 @@ const USER: &str = "infinidysk";
 const INSTALL_KEY: &str = "install_id";
 /// Largest delivery accepted; a season-pack import lists every file.
 const MAX_BODY: usize = 4_000_000;
+/// How long after a reassignment its new file ids are looked up. The Arr sends the
+/// delete before it adds the new file records, and one reassignment often moves several
+/// files of the same series.
+const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
 
 pub fn router(discovery: Arc<Discovery>) -> Router {
     Router::new()
@@ -187,10 +193,19 @@ impl Discovery {
         let db = self.queue.db().clone();
         let mut retry = Duration::ZERO;
         loop {
+            self.rebind_due(&db, &instances).await;
             let next = match db.next_arr_event().await {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    self.wake.notified().await;
+                    match self.next_rebind() {
+                        Some(at) => {
+                            tokio::select! {
+                                () = self.wake.notified() => {}
+                                () = tokio::time::sleep_until(at) => {}
+                            }
+                        }
+                        None => self.wake.notified().await,
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -234,6 +249,73 @@ impl Discovery {
         }
     }
 
+    /// When the next reassignment lookup is due.
+    fn next_rebind(&self) -> Option<tokio::time::Instant> {
+        self.rebinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .min()
+            .copied()
+    }
+
+    /// Gives the owners whose file id a reassignment cleared the id of the Arr's file now
+    /// at their path, for each lookup that is due. A lookup that fails is left to daily
+    /// reconciliation.
+    async fn rebind_due(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>) {
+        let now = tokio::time::Instant::now();
+        let due: Vec<(Uuid, arr_library::Media)> = self
+            .rebinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_if(|_, at| *at <= now)
+            .map(|(key, _)| key)
+            .collect();
+        for (instance, media) in due {
+            let arr = instances
+                .borrow()
+                .iter()
+                .find(|a| a.id == instance)
+                .cloned();
+            let Some(arr) = arr else { continue };
+            match self.rebind(db, &arr, media).await {
+                Ok(0) => {}
+                Ok(files) => {
+                    tracing::info!(arr = %arr.name, files, "followed reassigned files to their new ids");
+                }
+                Err(reason) => tracing::warn!(
+                    arr = %arr.name,
+                    reason,
+                    "could not look up the new ids of reassigned files; daily reconciliation follows them"
+                ),
+            }
+        }
+    }
+
+    async fn rebind(&self, db: &Db, arr: &Arr, media: arr_library::Media) -> Result<usize, String> {
+        let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
+        if owners.iter().all(|o| o.file_id.is_some()) {
+            return Ok(0);
+        }
+        let files: Vec<LibraryFile> = arr_library::files_of(&self.http, arr, media)
+            .await
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|f| LibraryFile {
+                id: f.id,
+                path: f.path,
+            })
+            .collect();
+        let moves = super::reconcile::reassigned(&owners, &files);
+        let _writing = db.write_permit().await;
+        for &(i, id) in &moves {
+            db.refile_owner(arr.id, &owners[i], id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(moves.len())
+    }
+
     fn delivered(&self, instance: Uuid, error: Option<String>) {
         if let Some(k) = self.lock().get_mut(&instance) {
             k.delivery_at_ms = Some(now_ms());
@@ -265,11 +347,22 @@ impl Discovery {
                     release(db, arr, which(file.id, &file.path)).await?;
                 }
             }
-            Event::Reassigned(files) => {
+            Event::Reassigned { files, within } => {
+                let mut cleared = false;
                 for file in &files {
                     if let Some(id) = file.id {
-                        db.clear_owner_file(arr.id, id).await?;
+                        cleared |= db.clear_owner_file(arr.id, id).await?;
                     }
+                }
+                // Without a series or movie, daily reconciliation follows the new ids.
+                if let Some(media) = within.filter(|_| cleared) {
+                    self.rebinds
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            (arr.id, media),
+                            tokio::time::Instant::now() + REASSIGN_SETTLE,
+                        );
                 }
             }
             Event::FolderDeleted(folder) => release(db, arr, OwnedFile::Under(folder)).await?,

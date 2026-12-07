@@ -80,6 +80,22 @@ fn moved(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
         .collect()
 }
 
+/// Owners whose file id an in-place override cleared, with the id of the library file
+/// now at their path. An id another owner holds is never taken twice.
+pub(super) fn reassigned(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
+    let mut held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
+    let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
+    owners
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.file_id.is_none())
+        .filter_map(|(i, o)| {
+            let id = *paths.get(o.path.as_str())?;
+            held.insert(id).then_some((i, id))
+        })
+        .collect()
+}
+
 /// The download ids of the imports that created each library file, by file id.
 fn importers(imports: &[Import]) -> HashMap<i64, Vec<&str>> {
     let mut by_file: HashMap<i64, Vec<&str>> = HashMap::new();
@@ -598,6 +614,22 @@ mod tests {
             ..owner(5)
         };
         assert_eq!(missing(&[by_path], &present), [], "matched by path");
+    }
+
+    #[test]
+    fn a_reassigned_file_takes_the_id_now_at_its_path_once() {
+        let cleared = |n: i64| ArrOwner {
+            file_id: None,
+            ..owner(n)
+        };
+        // Owner 2 holds id 2; a second owner at owner 3's path must not take id 10 again.
+        let owners = [cleared(1), owner(2), cleared(3), cleared(3), cleared(4)];
+        let library = [
+            LibraryFile { id: 2, ..file(1) },
+            file(2),
+            LibraryFile { id: 10, ..file(3) },
+        ];
+        assert_eq!(reassigned(&owners, &library), [(2, 10)]);
     }
 
     #[test]
