@@ -1084,7 +1084,7 @@ impl Pool {
             let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (reserved, usable_live, held, peer_wake) = {
+            let (reserved, usable_live, rerun, held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
@@ -1211,9 +1211,19 @@ impl Pool {
                 } else {
                     None
                 };
+                // The scan saw a healthy fallback socket, but the pick crossed the stall
+                // threshold between the two checks: select again instead of waiting.
+                let rerun = reserved.is_none()
+                    && is_fresh
+                    && fallback_armed
+                    && usable_live
+                    && !hold_headroom;
                 drop(state);
-                (reserved, usable_live, held, peer_wake)
+                (reserved, usable_live, rerun, held, peer_wake)
             };
+            if rerun {
+                continue;
+            }
             if let Some(probe) = reserved {
                 let now = tokio::time::Instant::now();
                 // A detached connect keeps only the endpoint's own deadline.
