@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 hmac.workspace = true
 infinidysk-core.workspace = true
-infinidysk-yenc.workspace = true
+simd-yenc.workspace = true
 lzma-rs.workspace = true
 sha1.workspace = true
 sha2.workspace = true

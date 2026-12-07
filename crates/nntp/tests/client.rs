@@ -682,7 +682,7 @@ async fn raw_body_server(chunks: Vec<Vec<u8>>) -> u16 {
 
 /// `data` yEnc-encoded and the terminator, with no `=yend`.
 fn trailerless(head: &[u8], data: &[u8]) -> Vec<u8> {
-    [head, &infinidysk_yenc::encode(data, 128), b"\r\n.\r\n"].concat()
+    [head, &simd_yenc::encode(data, 128), b"\r\n.\r\n"].concat()
 }
 
 const REPLY: &[u8] = b"222 0 <a@test> body follows\r\n";
@@ -770,11 +770,11 @@ async fn fragmented_part_headers_preserve_identity_checks() {
     .concat();
     let part = format!("=ypart begin={} end={size}\r\n", begin + 1);
     let tail = [
-        &infinidysk_yenc::encode(data, 128)[..],
+        &simd_yenc::encode(data, 128)[..],
         format!(
             "\r\n=yend size={} part=2 pcrc32={:08x}\r\n.\r\n",
             data.len(),
-            infinidysk_yenc::crc32(0, data)
+            simd_yenc::crc32(0, data)
         )
         .as_bytes(),
     ]
@@ -796,12 +796,12 @@ async fn fragmented_part_headers_preserve_identity_checks() {
 
     // No `=ypart`: the offset is 0, checked at the first decoded byte.
     let data = b"abcdefgh";
-    let crc = infinidysk_yenc::crc32(0, data);
+    let crc = simd_yenc::crc32(0, data);
     let whole = vec![
         [
             REPLY,
             b"=ybegin line=128 size=8 name=x\r\n",
-            &infinidysk_yenc::encode(data, 128),
+            &simd_yenc::encode(data, 128),
             b"\r\n=ye",
         ]
         .concat(),
@@ -939,11 +939,11 @@ async fn a_misplaced_copy_is_reported_with_the_provider_that_sent_it() {
 async fn a_decoded_length_is_checked_only_against_a_layout() {
     // Announces 8 bytes and decodes 9 with a valid CRC: SABnzbd keeps such an article.
     let data = b"abcdefghi";
-    let crc = infinidysk_yenc::crc32(0, data);
+    let crc = simd_yenc::crc32(0, data);
     let article = [
         REPLY,
         b"=ybegin part=1 total=2 line=128 size=16 name=x\r\n=ypart begin=1 end=8\r\n",
-        &infinidysk_yenc::encode(data, 128),
+        &simd_yenc::encode(data, 128),
         format!("\r\n=yend size=9 part=1 pcrc32={crc:08x}\r\n.\r\n").as_bytes(),
     ]
     .concat();

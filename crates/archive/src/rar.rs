@@ -7,8 +7,8 @@
 
 use std::ops::Range;
 
-use infinidysk_yenc::crc32;
 use sha2::{Digest, Sha256};
+use simd_yenc::crc32;
 
 use crate::crypt::{BLOCK, Cipher, Derived, Encryption, Kdf, MAX_LG2};
 use crate::{Error, Format};

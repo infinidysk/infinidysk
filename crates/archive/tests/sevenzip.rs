@@ -4,7 +4,7 @@
 
 use infinidysk_archive::Error;
 use infinidysk_archive::sevenzip::{Entry, Reader, Step};
-use infinidysk_yenc::crc32;
+use simd_yenc::crc32;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(

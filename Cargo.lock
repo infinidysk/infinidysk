@@ -1470,10 +1470,10 @@ version = "0.0.0"
 dependencies = [
  "hmac 0.13.0",
  "infinidysk-core",
- "infinidysk-yenc",
  "lzma-rs",
  "sha1",
  "sha2 0.11.3",
+ "simd-yenc",
  "thiserror 2.0.21",
 ]
 
@@ -1643,10 +1643,10 @@ dependencies = [
  "bytes",
  "infinidysk-core",
  "infinidysk-testkit",
- "infinidysk-yenc",
  "nix",
  "rustls",
  "sha2 0.11.3",
+ "simd-yenc",
  "socket2",
  "thiserror 2.0.21",
  "tokio",
@@ -1662,8 +1662,8 @@ dependencies = [
 name = "infinidysk-par2"
 version = "0.0.0"
 dependencies = [
- "infinidysk-yenc",
  "md-5",
+ "simd-yenc",
  "thiserror 2.0.21",
 ]
 
@@ -1685,10 +1685,10 @@ dependencies = [
  "infinidysk-stream",
  "infinidysk-testkit",
  "infinidysk-vfs",
- "infinidysk-yenc",
  "quick-xml",
  "regex",
  "sha2 0.11.3",
+ "simd-yenc",
  "sqlx",
  "thiserror 2.0.21",
  "tokio",
@@ -1718,9 +1718,9 @@ dependencies = [
 name = "infinidysk-testkit"
 version = "0.0.0"
 dependencies = [
- "infinidysk-yenc",
  "rcgen",
  "rustls",
+ "simd-yenc",
  "tokio",
  "tokio-rustls",
 ]
@@ -1768,14 +1768,6 @@ dependencies = [
  "tower",
  "tracing",
  "tracing-subscriber",
-]
-
-[[package]]
-name = "infinidysk-yenc"
-version = "0.0.0"
-dependencies = [
- "crc32fast",
- "proptest",
 ]
 
 [[package]]
@@ -2593,22 +2585,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "proptest"
-version = "1.12.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0"
-dependencies = [
- "bitflags",
- "chacha20",
- "core_detect",
- "num-traits",
- "rand 0.10.3",
- "rand_xorshift",
- "regex-syntax",
- "unarray",
-]
-
-[[package]]
 name = "quick-xml"
 version = "0.42.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2751,15 +2727,6 @@ name = "rand_pcg"
 version = "0.10.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "caa0f4137e1c0a72f4c651489402276c8e8e1cf081f3b0ba156d2cbeef09e86a"
-dependencies = [
- "rand_core 0.10.1",
-]
-
-[[package]]
-name = "rand_xorshift"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf"
 dependencies = [
  "rand_core 0.10.1",
 ]
@@ -3382,6 +3349,15 @@ name = "simd-adler32"
 version = "0.3.10"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a219298ac11a56ea9a6d2120044824d6f01aeb034955e7af7bc16858527deea"
+
+[[package]]
+name = "simd-yenc"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d461847cadb6dbe0d83bbe4b7ef5fb1c1c0eceeeb13672db0137ce230e7724c5"
+dependencies = [
+ "crc32fast",
+]
 
 [[package]]
 name = "simd_cesu8"
@@ -4037,12 +4013,6 @@ name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
-
-[[package]]
-name = "unarray"
-version = "0.1.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94"
 
 [[package]]
 name = "unicase"
