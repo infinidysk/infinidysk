@@ -89,6 +89,15 @@ fn peer_ip(extensions: &Extensions) -> Option<IpAddr> {
         .map(|ConnectInfo(peer)| peer.ip())
 }
 
+/// Who is making an authenticated admin request.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Viewer {
+    /// The password admin, an exempt client without a session cookie, or an API key caller.
+    Default,
+    /// A signed-in SSO user, carrying their username claim.
+    Sso(String),
+}
+
 impl Auth {
     pub async fn load(db: Db, config: Arc<RwLock<ConfigStore>>) -> Result<Self, LoadError> {
         let admin = db
@@ -203,19 +212,27 @@ impl Auth {
         })
     }
 
-    /// A valid session cookie, or `X-Api-Key` / `Authorization: Bearer` equal to
-    /// `auth.api_key` (scrapers can only send the latter).
-    async fn allowed(&self, headers: &HeaderMap) -> bool {
+    /// Extracts `X-Api-Key` or `Authorization: Bearer` if present.
+    fn api_key_header(headers: &HeaderMap) -> Option<&[u8]> {
         let bearer = headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.as_bytes().strip_prefix(b"Bearer "));
-        if let Some(given) = headers
+        headers
             .get("x-api-key")
             .map(header::HeaderValue::as_bytes)
             .or(bearer)
-        {
-            let key = self.config.read().await.settings().auth.api_key.0.clone();
-            return !key.is_empty() && same(given, key.as_bytes());
+    }
+
+    async fn api_key_matches(&self, given: &[u8]) -> bool {
+        let key = self.config.read().await.settings().auth.api_key.0.clone();
+        !key.is_empty() && same(given, key.as_bytes())
+    }
+
+    /// A valid session cookie, or `X-Api-Key` / `Authorization: Bearer` equal to
+    /// `auth.api_key` (scrapers can only send the latter).
+    async fn allowed(&self, headers: &HeaderMap) -> bool {
+        if let Some(given) = Self::api_key_header(headers) {
+            return self.api_key_matches(given).await;
         }
         self.session(headers).await.is_some()
     }
@@ -321,15 +338,29 @@ fn verify_password(password: &str, hash: &str) -> bool {
     })
 }
 
-/// Gates admin routes on a session cookie or the admin API key.
-pub async fn require(State(auth): State<Arc<Auth>>, request: Request, next: Next) -> Response {
-    if auth.exempt(request.headers(), request.extensions()).await
-        || auth.allowed(request.headers()).await
-    {
-        next.run(request).await
+/// Gates admin routes on a session cookie or the admin API key, and inserts [`Viewer`]
+/// into the request extensions.
+pub async fn require(State(auth): State<Arc<Auth>>, mut request: Request, next: Next) -> Response {
+    let viewer = if let Some(given) = Auth::api_key_header(request.headers()) {
+        if auth.api_key_matches(given).await
+            || auth.exempt(request.headers(), request.extensions()).await
+        {
+            Viewer::Default
+        } else {
+            return Fail::Unauthorized.into_response();
+        }
+    } else if let Some(session) = auth.session(request.headers()).await {
+        match session.method {
+            Method::Password => Viewer::Default,
+            Method::Sso => Viewer::Sso(session.user),
+        }
+    } else if auth.exempt(request.headers(), request.extensions()).await {
+        Viewer::Default
     } else {
-        Fail::Unauthorized.into_response()
-    }
+        return Fail::Unauthorized.into_response();
+    };
+    request.extensions_mut().insert(viewer);
+    next.run(request).await
 }
 
 /// Like [`require`], for a page a browser opens: without a session it goes to the sign-in

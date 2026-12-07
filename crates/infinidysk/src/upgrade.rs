@@ -962,6 +962,7 @@ async fn import_with_progress(
     });
     let mut text = describe(&survey, &cs, &upgrade)?;
     text.push_str(&imported.to_string());
+    let running = serde_json::to_string(crate::update::running())?;
     let mut set = vec![
         (STATE_KEY, "\"done\"".to_owned()),
         (REPORT_KEY, serde_json::to_string(&text)?),
@@ -970,6 +971,8 @@ async fn import_with_progress(
             serde_json::to_string(&LegacyStrm::default())?,
         ),
         (HANDOFF_JOBS_KEY, "true".to_owned()),
+        (crate::release_notes::VERSION_KEY, running.clone()),
+        (crate::release_notes::SINCE_KEY, running),
     ];
     if let Some(legacy) = legacy {
         set.push((WEBDAV_KEY, serde_json::to_string(&legacy)?));

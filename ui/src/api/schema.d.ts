@@ -1815,6 +1815,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/whats-new": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        /** Releases with new features or breaking changes since the viewer last dismissed the notice. */
+        get: operations["get_whats_new"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/whats-new/seen": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Marks release notes up through `version` as seen for the current viewer. */
+        post: operations["post_whats_new_seen"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/metrics": {
         parameters: {
             query?: never;
@@ -3418,6 +3452,9 @@ export interface components {
             /** Format: int64 */
             bytes: number;
         };
+        MarkSeen: {
+            version: string;
+        };
         /** @description What ffprobe found in a file, as stored and served. */
         MediaInfo: {
             /**
@@ -4060,7 +4097,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a243bf-c591-7237-83e0-d084d7bc1b4f
+             * @default 01a24e05-f069-7559-8215-3e97ed9292c0
              */
             id: string;
             /**
@@ -4499,6 +4536,7 @@ export interface components {
             /** @description Changes that need action when upgrading. */
             breaking: boolean;
             changes: components["schemas"]["ReleaseChange"][];
+            kind: components["schemas"]["SectionKind"];
             /** @description Such as "Features" or "Bug Fixes". */
             title: string;
         };
@@ -4722,6 +4760,8 @@ export interface components {
         };
         /** @description A password or key. `Debug` never prints it. */
         Secret: string;
+        /** @enum {string} */
+        SectionKind: "breaking" | "features" | "fixes" | "performance" | "other";
         SegmentStats: {
             /** Format: int64 */
             corrupt: number;
@@ -5330,6 +5370,13 @@ export interface components {
             password: components["schemas"]["Secret"];
             /** @default admin */
             user: string;
+        };
+        WhatsNew: {
+            /** @description Unseen releases up to `version` that have features or breaking changes, newest first. */
+            releases: components["schemas"]["Release"][];
+            /** @description The newest version this viewer had already seen, if any. */
+            since?: string | null;
+            version: string;
         };
         /**
          * @description How far back the overview looks.
@@ -8652,6 +8699,52 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["UpgradeStatus"];
                 };
+            };
+        };
+    };
+    get_whats_new: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["WhatsNew"];
+                };
+            };
+        };
+    };
+    post_whats_new_seen: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["MarkSeen"];
+            };
+        };
+        responses: {
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
         };
     };
