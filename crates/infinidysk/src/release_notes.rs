@@ -177,7 +177,8 @@ async fn mark_seen_with(
 }
 
 /// Records the running version on startup before secrets are written, so fresh installs
-/// show nothing and upgrades set `whats_new.since` to the previous version.
+/// show nothing and upgrades set `whats_new.since` to the previous version, unless it
+/// already holds an older one.
 pub async fn record_version(db: &Db) -> Result<(), infinidysk_db::Error> {
     record_version_with(db, crate::update::running(), &RELEASES).await
 }
@@ -195,7 +196,11 @@ async fn record_version_with(
     let stored_ver = stored.as_deref().and_then(|s| Version::parse(s).ok());
     let next_since = match (stored.as_deref(), stored_ver) {
         (Some(_), Some(s)) if s == running_ver => return Ok(()),
-        (Some(raw), Some(s)) if s < running_ver => raw.to_owned(),
+        // Keep an older baseline, so releases from an earlier upgrade stay unseen until
+        // the viewer dismisses the notice.
+        (Some(raw), Some(s)) if s < running_ver => config_string(&config, SINCE_KEY)
+            .filter(|since| Version::parse(since).is_ok_and(|v| v < s))
+            .unwrap_or_else(|| raw.to_owned()),
         (Some(_), Some(_)) => running.to_owned(),
         _ => {
             if db.is_fresh().await? {
@@ -626,6 +631,12 @@ directory first.
         record_version_with(&db, "2.3.0", &releases).await.unwrap();
         let cfg = db.config().await.unwrap();
         assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.3.0"));
+        assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.1.0"));
+
+        // Upgrading again keeps the older baseline, so 2.3.0 stays unseen.
+        record_version_with(&db, "2.4.0", &releases).await.unwrap();
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, VERSION_KEY).as_deref(), Some("2.4.0"));
         assert_eq!(config_string(&cfg, SINCE_KEY).as_deref(), Some("2.1.0"));
 
         // Mark seen at 2.3.0 for default viewer, then downgrade to 2.1.0:
