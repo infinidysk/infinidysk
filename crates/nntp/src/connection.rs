@@ -233,9 +233,11 @@ impl Stage {
 pub(crate) struct Link {
     pub(crate) id: u32,
     phase: AtomicU8,
-    /// [`now_ns`] stamps: when `phase` began, and when the last byte arrived.
+    /// [`now_ns`] stamps: when `phase` began, when the last byte arrived, and when the
+    /// connection last resumed after local bandwidth pacing.
     since: AtomicU64,
     last_byte: AtomicU64,
+    resumed: AtomicU64,
 }
 
 impl Link {
@@ -246,17 +248,18 @@ impl Link {
             phase: AtomicU8::new(Phase::Idle as u8),
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
+            resumed: AtomicU64::new(0),
         }
     }
 
     pub(crate) fn set(&self, phase: Phase) {
         self.since.store(now_ns(), Ordering::Relaxed);
-        self.phase.store(phase as u8, Ordering::Relaxed);
+        self.phase.store(phase as u8, Ordering::Release);
     }
 
     fn phase(&self) -> Phase {
         Phase::ALL
-            .get(usize::from(self.phase.load(Ordering::Relaxed)))
+            .get(usize::from(self.phase.load(Ordering::Acquire)))
             .copied()
             .unwrap_or(Phase::Idle)
     }
@@ -268,6 +271,29 @@ impl Link {
             elapsed: age(self.since.load(Ordering::Relaxed)).unwrap_or_default(),
             since_byte: age(self.last_byte.load(Ordering::Relaxed)),
             requests,
+        }
+    }
+
+    /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
+    /// at least `threshold`. Excludes local bandwidth pacing.
+    pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
+        match self.phase() {
+            Phase::Idle | Phase::Bandwidth => false,
+            Phase::Reply => {
+                let stamp = self
+                    .since
+                    .load(Ordering::Relaxed)
+                    .max(self.resumed.load(Ordering::Relaxed));
+                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
+            }
+            Phase::Transfer | Phase::Draining => {
+                let stamp = self
+                    .since
+                    .load(Ordering::Relaxed)
+                    .max(self.last_byte.load(Ordering::Relaxed))
+                    .max(self.resumed.load(Ordering::Relaxed));
+                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
+            }
         }
     }
 }
@@ -1202,8 +1228,9 @@ impl Connection {
             let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
             link.set(Phase::Bandwidth);
             bandwidth.take(unpaid).await;
-            link.phase.store(phase as u8, Ordering::Relaxed);
             link.since.store(since, Ordering::Relaxed);
+            link.resumed.store(now_ns(), Ordering::Relaxed);
+            link.phase.store(phase as u8, Ordering::Release);
         }
     }
 
@@ -2025,5 +2052,71 @@ mod tests {
             started.elapsed()
         );
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn suspected_stalled_tracks_active_silence_and_excludes_bandwidth_pacing() {
+        let link = Link::new();
+        let threshold = Duration::from_millis(100);
+
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "idle connections are never suspected stalled"
+        );
+
+        link.set(Phase::Reply);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent reply past threshold is suspected stalled"
+        );
+
+        link.set(Phase::Transfer);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "recent bytes keep an active transfer healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent transfer past threshold is suspected stalled"
+        );
+
+        link.set(Phase::Draining);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent draining connection past threshold is suspected stalled"
+        );
+
+        // Simulate local bandwidth pacing pausing a transfer and then resuming it with
+        // the original phase start stamp intact.
+        link.set(Phase::Transfer);
+        let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
+        link.set(Phase::Bandwidth);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "bandwidth pacing is not a stall"
+        );
+        link.since.store(since, Ordering::Relaxed);
+        link.resumed.store(now_ns(), Ordering::Relaxed);
+        link.phase.store(phase as u8, Ordering::Release);
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "resuming from bandwidth pacing must not immediately look stalled"
+        );
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silence after resuming from bandwidth pacing is still detected"
+        );
     }
 }

@@ -1658,3 +1658,97 @@ async fn requests_during_the_connect_backoff_count_one_connect_failure() {
         "every caller still saw its failure"
     );
 }
+
+#[tokio::test]
+async fn provider_hedge_with_avoids_stalled_connection_and_cascades_to_backup() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+
+    // Primary accepts one connection, replies slowly enough that it stays busy during the hedge.
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        let (mut stream, _) = primary_listener.accept().await.unwrap();
+        stream.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = stream.read(&mut buf).await;
+        tokio::time::sleep(Duration::from_secs(5)).await;
+    });
+
+    // Backup serves the corpus immediately.
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(8);
+    let primary_endpoint = Endpoint::new(
+        "127.0.0.1",
+        primary_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let primary_pool = Pool::new(
+        primary_endpoint,
+        PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            ..provider(primary_port, 0, Some("primary"), &downloads)
+        },
+        provider(backup.addr().port(), 1, Some("backup"), &downloads),
+    ]));
+
+    // Start an attempt on primary's sole connection and wait until it is in flight.
+    let slow = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    let stalled_conn = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(conn) = client.stats()[0].connections.first()
+                && conn.requests > 0
+            {
+                return conn.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("primary request should be in flight");
+
+    // Hedge avoiding primary's sole stalled socket cascades cleanly to backup and streams progress.
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let progress = Progress {
+        tx,
+        wanted: Arc::new(AtomicBool::new(true)),
+    };
+    let body = client
+        .provider_hedge_with(&id, None, Some(&progress), None, Some(stalled_conn))
+        .await
+        .expect("hedge should rescue via backup provider");
+    assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+    assert!(
+        rx.try_recv().is_ok(),
+        "hedge with progress should publish streamed bytes"
+    );
+    assert_eq!(
+        client.stats()[0].trips,
+        0,
+        "avoiding primary's sole socket must not trip its circuit breaker"
+    );
+
+    slow.abort();
+    primary_task.abort();
+}

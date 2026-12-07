@@ -604,10 +604,27 @@ impl Client {
         probe: Option<&Probe>,
         expect: Option<Expect>,
     ) -> Result<Body, Error> {
+        self.provider_hedge_with(message_id, probe, None, expect, None)
+            .await
+    }
+
+    /// Like [`provider_hedge`](Self::provider_hedge), streaming decoded bytes to
+    /// `progress` when supplied and avoiding `avoid_connection` (the stalled socket being
+    /// raced).
+    pub async fn provider_hedge_with(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        avoid_connection: Option<u32>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
             probe: probe.cloned(),
+            progress: progress.cloned(),
             expect,
             fresh: true,
+            avoid_connection,
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
