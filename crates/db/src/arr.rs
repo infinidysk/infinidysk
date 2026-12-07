@@ -14,7 +14,12 @@ use crate::{
 /// Which of an Arr instance's library files.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OwnedFile {
-    Id(i64),
+    /// Matched by file id, falling back to `path` only when the owner's file id was
+    /// cleared (such as after an in-place `manualOverride`).
+    File {
+        id: i64,
+        path: String,
+    },
     Path(String),
     /// Every file under this folder.
     Under(String),
@@ -24,20 +29,9 @@ pub enum OwnedFile {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ArrOwner {
     pub item: ItemId,
-    /// Absent where the Arr sends none.
+    /// Absent where the Arr sends none or after an in-place file override.
     pub file_id: Option<i64>,
     pub path: String,
-}
-
-/// `$head <$2 matches the file> $tail`, as one static SQL string.
-macro_rules! by_file {
-    ($which:expr, $head:literal, $tail:literal) => {
-        match $which {
-            OwnedFile::Id(_) => concat!($head, "file_id = $2", $tail),
-            OwnedFile::Path(_) => concat!($head, "path = $2", $tail),
-            OwnedFile::Under(_) => concat!($head, "substr(path, 1, length($2)) = $2", $tail),
-        }
-    };
 }
 
 fn under(folder: &str) -> String {
@@ -140,21 +134,33 @@ impl Db {
         instance: Uuid,
         which: &OwnedFile,
     ) -> Result<Vec<ItemId>, Error> {
-        let sql = by_file!(
-            which,
-            "DELETE FROM arr_owners WHERE instance_id = $1 AND ",
-            " RETURNING item_id"
-        );
+        const BY_FILE: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
+                               AND (file_id = $2 OR (file_id IS NULL AND path = $3)) \
+                               RETURNING item_id";
+        const BY_PATH: &str = "DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 \
+                               RETURNING item_id";
+        const BY_UNDER: &str = "DELETE FROM arr_owners WHERE instance_id = $1 \
+                                AND substr(path, 1, length($2)) = $2 RETURNING item_id";
         let unowned = on!(self, pool => {
             let mut tx = pool.begin().await?;
-            let query = sqlx::query_scalar(sql).bind(instance);
             let items: Vec<Uuid> = match which {
-                OwnedFile::Id(id) => query.bind(*id),
-                OwnedFile::Path(p) => query.bind(p.as_str()),
-                OwnedFile::Under(p) => query.bind(under(p)),
-            }
-            .fetch_all(&mut *tx)
-            .await?;
+                OwnedFile::File { id, path } => sqlx::query_scalar(BY_FILE)
+                    .bind(instance)
+                    .bind(*id)
+                    .bind(path.as_str())
+                    .fetch_all(&mut *tx)
+                    .await?,
+                OwnedFile::Path(p) => sqlx::query_scalar(BY_PATH)
+                    .bind(instance)
+                    .bind(p.as_str())
+                    .fetch_all(&mut *tx)
+                    .await?,
+                OwnedFile::Under(p) => sqlx::query_scalar(BY_UNDER)
+                    .bind(instance)
+                    .bind(under(p))
+                    .fetch_all(&mut *tx)
+                    .await?,
+            };
             let mut unowned = Vec::new();
             for item in items {
                 let left: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM arr_owners WHERE item_id = $1")
@@ -171,26 +177,45 @@ impl Db {
         Ok(unowned)
     }
 
-    /// Moves the files of Arr `instance` matching `which` to `path`.
+    /// Clears the Arr file id on `file_id` while keeping its ownership and path, after an
+    /// in-place override replaced the id without removing the file on disk; returns whether
+    /// an owner held it.
+    pub async fn clear_owner_file(&self, instance: Uuid, file_id: i64) -> Result<bool, Error> {
+        let sql = "UPDATE arr_owners SET file_id = NULL WHERE instance_id = $1 AND file_id = $2";
+        let cleared = on!(self, pool => {
+            sqlx::query(sql)
+                .bind(instance)
+                .bind(file_id)
+                .execute(pool)
+                .await?
+                .rows_affected()
+        });
+        Ok(cleared > 0)
+    }
+
+    /// Moves the file of Arr `instance` from `previous` to `path`. A `file_id` matches its
+    /// owner, or else an owner at `previous` whose file id was cleared. That owner keeps no
+    /// file id: only a lookup that checks the Arr's import history may give it the new one,
+    /// since another download may have imported the file now at its path.
     pub async fn rename_owner(
         &self,
         instance: Uuid,
-        which: &OwnedFile,
+        file_id: Option<i64>,
+        previous: &str,
         path: &str,
     ) -> Result<(), Error> {
-        let sql = by_file!(
-            which,
-            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND ",
-            ""
-        );
+        // One statement, so the cleared owner moves only while no owner holds the id.
+        const BY_FILE: &str = "UPDATE arr_owners SET path = $4 \
+                               WHERE instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
+                               AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
+                               WHERE o.instance_id = $1 AND o.file_id = $2)))";
+        const BY_PATH: &str =
+            "UPDATE arr_owners SET path = $3 WHERE instance_id = $1 AND path = $2";
         on!(self, pool => {
-            let query = sqlx::query(sql).bind(instance);
-            match which {
-                OwnedFile::Id(id) => query.bind(*id),
-                OwnedFile::Path(p) => query.bind(p.as_str()),
-                OwnedFile::Under(p) => query.bind(under(p)),
+            match file_id {
+                Some(id) => sqlx::query(BY_FILE).bind(instance).bind(id).bind(previous).bind(path),
+                None => sqlx::query(BY_PATH).bind(instance).bind(previous).bind(path),
             }
-            .bind(path)
             .execute(pool)
             .await?;
         });

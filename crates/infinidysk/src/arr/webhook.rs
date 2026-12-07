@@ -1,7 +1,7 @@
 //! Arr webhooks (import policy §10.4): registering ours on each Arr that downloads
 //! through us, accepting deliveries, and applying them to the items the Arrs own.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -10,6 +10,8 @@ use axum::body::Bytes;
 use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
+use infinidysk_arr::inventory::LibraryFile;
+use infinidysk_arr::library as arr_library;
 use infinidysk_arr::webhook::{self, Event, File, Hook, Media};
 use infinidysk_arr::{self as arr, Arr, SabClient};
 use infinidysk_core::JobId;
@@ -26,6 +28,10 @@ const USER: &str = "infinidysk";
 const INSTALL_KEY: &str = "install_id";
 /// Largest delivery accepted; a season-pack import lists every file.
 const MAX_BODY: usize = 4_000_000;
+/// How long after a reassignment its new file ids are looked up. The Arr sends the
+/// delete before it adds the new file records, and one reassignment often moves several
+/// files of the same series.
+const REASSIGN_SETTLE: Duration = Duration::from_secs(30);
 
 pub fn router(discovery: Arc<Discovery>) -> Router {
     Router::new()
@@ -187,10 +193,19 @@ impl Discovery {
         let db = self.queue.db().clone();
         let mut retry = Duration::ZERO;
         loop {
+            self.rebind_due(&db, &instances).await;
             let next = match db.next_arr_event().await {
                 Ok(Some(next)) => next,
                 Ok(None) => {
-                    self.wake.notified().await;
+                    match self.next_rebind() {
+                        Some(at) => {
+                            tokio::select! {
+                                () = self.wake.notified() => {}
+                                () = tokio::time::sleep_until(at) => {}
+                            }
+                        }
+                        None => self.wake.notified().await,
+                    }
                     continue;
                 }
                 Err(error) => {
@@ -234,6 +249,106 @@ impl Discovery {
         }
     }
 
+    /// When the next reassignment lookup is due.
+    fn next_rebind(&self) -> Option<tokio::time::Instant> {
+        self.rebinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .values()
+            .min()
+            .copied()
+    }
+
+    /// Gives the owners whose file id a reassignment cleared the id of the Arr's file now
+    /// at their path, for each lookup that is due. A lookup that fails is left to daily
+    /// reconciliation. The lookups of one instance share one read of its import history.
+    async fn rebind_due(&self, db: &Db, instances: &watch::Receiver<Vec<Arr>>) {
+        let now = tokio::time::Instant::now();
+        let mut due: BTreeMap<Uuid, Vec<arr_library::Media>> = BTreeMap::new();
+        for (instance, media) in self
+            .rebinds
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .extract_if(|_, at| *at <= now)
+            .map(|(key, _)| key)
+        {
+            due.entry(instance).or_default().push(media);
+        }
+        for (instance, media) in due {
+            let arr = instances
+                .borrow()
+                .iter()
+                .find(|a| a.id == instance)
+                .cloned();
+            let Some(arr) = arr else { continue };
+            match self.rebind(db, &arr, &media).await {
+                Ok(0) => {}
+                Ok(files) => {
+                    tracing::info!(arr = %arr.name, files, "followed reassigned files to their new ids");
+                }
+                Err(reason) => tracing::warn!(
+                    arr = %arr.name,
+                    reason,
+                    "could not look up the new ids of reassigned files; daily reconciliation follows them"
+                ),
+            }
+        }
+    }
+
+    /// Lists the files of every series or movie in `media`, then reads the import history
+    /// once: read after every listing, it is never older than the ids it checks.
+    async fn rebind(
+        &self,
+        db: &Db,
+        arr: &Arr,
+        media: &[arr_library::Media],
+    ) -> Result<usize, String> {
+        let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
+        if owners.iter().all(|o| o.file_id.is_some()) {
+            return Ok(0);
+        }
+        let mut files: Vec<LibraryFile> = Vec::new();
+        for &media in media {
+            files.extend(
+                arr_library::files_of(&self.http, arr, media)
+                    .await
+                    .map_err(|e| e.to_string())?
+                    .into_iter()
+                    .map(|f| LibraryFile {
+                        id: f.id,
+                        path: f.path,
+                    }),
+            );
+        }
+        let moves = super::reconcile::reassigned(&owners, &files);
+        if moves.is_empty() {
+            return Ok(0);
+        }
+        // As daily reconciliation does: a file another download imported is not ours.
+        let imports = infinidysk_arr::all_imports(&self.http, arr)
+            .await
+            .map_err(|e| e.to_string())?;
+        let importers = super::reconcile::importers(&imports);
+        let jobs = super::reconcile::move_jobs(db, arr.id, &owners, &moves)
+            .await
+            .map_err(|e| e.to_string())?;
+        let (moves, kept) = super::reconcile::follow(moves, &owners, &jobs, &importers);
+        if kept > 0 {
+            tracing::info!(
+                arr = %arr.name,
+                files = kept,
+                "left reassigned files without an id; the Arr imported the file now at their path from another download"
+            );
+        }
+        let _writing = db.write_permit().await;
+        for &(i, id) in &moves {
+            db.refile_owner(arr.id, &owners[i], id)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        Ok(moves.len())
+    }
+
     fn delivered(&self, instance: Uuid, error: Option<String>) {
         if let Some(k) = self.lock().get_mut(&instance) {
             k.delivery_at_ms = Some(now_ms());
@@ -265,11 +380,31 @@ impl Discovery {
                     release(db, arr, which(file.id, &file.path)).await?;
                 }
             }
+            Event::Reassigned { files, within } => {
+                let mut cleared = false;
+                for file in &files {
+                    if let Some(id) = file.id {
+                        cleared |= db.clear_owner_file(arr.id, id).await?;
+                    }
+                }
+                // Without a series or movie, daily reconciliation follows the new ids.
+                if let Some(media) = within.filter(|_| cleared) {
+                    self.rebinds
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(
+                            (arr.id, media),
+                            tokio::time::Instant::now() + REASSIGN_SETTLE,
+                        );
+                }
+            }
             Event::FolderDeleted(folder) => release(db, arr, OwnedFile::Under(folder)).await?,
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
+                // An owner whose id a reassignment cleared moves without taking the id;
+                // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
-                    db.rename_owner(arr.id, &which(file.id, &previous), &file.path)
+                    db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;
                 }
             }
@@ -354,7 +489,13 @@ async fn release(db: &Db, arr: &Arr, which: OwnedFile) -> Result<(), Failure> {
 }
 
 fn which(id: Option<i64>, path: &str) -> OwnedFile {
-    id.map_or_else(|| OwnedFile::Path(path.to_owned()), OwnedFile::Id)
+    match id {
+        Some(id) => OwnedFile::File {
+            id,
+            path: path.to_owned(),
+        },
+        None => OwnedFile::Path(path.to_owned()),
+    }
 }
 
 /// Where a SAB client reaches us.

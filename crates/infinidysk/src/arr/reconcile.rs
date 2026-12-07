@@ -67,21 +67,44 @@ fn missing(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<ArrOwner> {
         .collect()
 }
 
-/// Owners whose file id is gone while their path holds a library file, with that file's
-/// id: an Arr rescan re-imports a returning or converted file under a new id.
+/// Owners whose file id is gone or cleared while their path holds a library file, with
+/// that file's id: an Arr rescan or in-place override assigns a new id to the same file.
 fn moved(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
     let ids: HashSet<i64> = files.iter().map(|f| f.id).collect();
+    claim(owners, files, |o| {
+        o.file_id.is_none_or(|id| !ids.contains(&id))
+    })
+}
+
+/// Owners whose file id an in-place override cleared, with the id of the library file
+/// now at their path.
+pub(super) fn reassigned(owners: &[ArrOwner], files: &[LibraryFile]) -> Vec<(usize, i64)> {
+    claim(owners, files, |o| o.file_id.is_none())
+}
+
+/// The `wanted` owners with the id of the library file at their path, never an id
+/// another owner holds. Several owners may name the same id here; [`follow`] gives it
+/// to at most one, after the import history ruled out the others.
+fn claim(
+    owners: &[ArrOwner],
+    files: &[LibraryFile],
+    wanted: impl Fn(&ArrOwner) -> bool,
+) -> Vec<(usize, i64)> {
+    let held: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
     let paths: HashMap<&str, i64> = files.iter().map(|f| (f.path.as_str(), f.id)).collect();
     owners
         .iter()
         .enumerate()
-        .filter(|(_, o)| o.file_id.is_some_and(|id| !ids.contains(&id)))
-        .filter_map(|(i, o)| Some((i, *paths.get(o.path.as_str())?)))
+        .filter(|(_, o)| wanted(o))
+        .filter_map(|(i, o)| {
+            let id = *paths.get(o.path.as_str())?;
+            (!held.contains(&id)).then_some((i, id))
+        })
         .collect()
 }
 
 /// The download ids of the imports that created each library file, by file id.
-fn importers(imports: &[Import]) -> HashMap<i64, Vec<&str>> {
+pub(super) fn importers(imports: &[Import]) -> HashMap<i64, Vec<&str>> {
     let mut by_file: HashMap<i64, Vec<&str>> = HashMap::new();
     for import in imports {
         if let Some(id) = import.file_id
@@ -104,9 +127,29 @@ fn imported_elsewhere(importers: &HashMap<i64, Vec<&str>>, file: i64, job: Optio
     })
 }
 
+/// The recorded download of Arr `instance` for each owner `moves` touches.
+pub(super) async fn move_jobs(
+    db: &Db,
+    instance: Uuid,
+    owners: &[ArrOwner],
+    moves: &[(usize, i64)],
+) -> Result<HashMap<ItemId, JobId>, infinidysk_db::Error> {
+    let mut jobs = HashMap::new();
+    for &(i, _) in moves {
+        let item = owners[i].item;
+        let job = db.owner_jobs(item).await?;
+        if let Some((_, job)) = job.into_iter().find(|(id, _)| *id == instance) {
+            jobs.insert(item, job);
+        }
+    }
+    Ok(jobs)
+}
+
 /// The `moves` to follow, and how many were left because another download imported
-/// their new file; `jobs` holds the owners' recorded downloads.
-fn follow(
+/// their new file; `jobs` holds the owners' recorded downloads. The history is checked
+/// first, so an owner it rules out never keeps an id from the next owner at that path;
+/// then each id goes to the first owner left that names it.
+pub(super) fn follow(
     mut moves: Vec<(usize, i64)>,
     owners: &[ArrOwner],
     jobs: &HashMap<ItemId, JobId>,
@@ -115,6 +158,8 @@ fn follow(
     let found = moves.len();
     moves.retain(|&(i, id)| !imported_elsewhere(importers, id, jobs.get(&owners[i].item).copied()));
     let kept = found - moves.len();
+    let mut taken = HashSet::new();
+    moves.retain(|&(_, id)| taken.insert(id));
     (moves, kept)
 }
 
@@ -239,14 +284,9 @@ impl Discovery {
             Vec::new()
         };
         let importers = importers(&imports);
-        let mut jobs = HashMap::new();
-        for &(i, _) in &moves {
-            let item = owners[i].item;
-            let job = db.owner_jobs(item).await.map_err(|e| e.to_string())?;
-            if let Some((_, job)) = job.into_iter().find(|(instance, _)| *instance == arr.id) {
-                jobs.insert(item, job);
-            }
-        }
+        let jobs = move_jobs(db, arr.id, &owners, &moves)
+            .await
+            .map_err(|e| e.to_string())?;
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
         for &(i, id) in &moves {
             db.refile_owner(arr.id, &owners[i], id)
@@ -601,11 +641,94 @@ mod tests {
     }
 
     #[test]
+    fn a_reassigned_file_takes_the_id_now_at_its_path_once() {
+        let cleared = |n: i64| ArrOwner {
+            file_id: None,
+            ..owner(n)
+        };
+        // Owner 2 holds id 2; a second owner at owner 3's path must not take id 10 again.
+        let owners = [cleared(1), owner(2), cleared(3), cleared(3), cleared(4)];
+        let library = [
+            LibraryFile { id: 2, ..file(1) },
+            file(2),
+            LibraryFile { id: 10, ..file(3) },
+        ];
+        let moves = reassigned(&owners, &library);
+        assert_eq!(moves, [(2, 10), (3, 10)]);
+        assert_eq!(
+            follow(moves, &owners, &HashMap::new(), &HashMap::new()),
+            (vec![(2, 10)], 0)
+        );
+    }
+
+    #[test]
+    fn an_owner_the_history_rules_out_leaves_the_id_to_the_next() {
+        let job = JobId(Uuid::new_v4());
+        let cleared = || ArrOwner {
+            file_id: None,
+            ..owner(3)
+        };
+        // Both owners are at the path of file 10; the history says owner 1's download
+        // imported it, so owner 0 (no recorded download) must not block owner 1.
+        let owners = [cleared(), cleared()];
+        let library = [LibraryFile { id: 10, ..file(3) }];
+        let jobs = HashMap::from([(owners[1].item, job)]);
+        let history = [Import {
+            download_id: job.0.to_string(),
+            dropped: "/dl/a.mkv".to_owned(),
+            imported: "/lib/3.mkv".to_owned(),
+            file_id: Some(10),
+        }];
+        assert_eq!(
+            follow(
+                reassigned(&owners, &library),
+                &owners,
+                &jobs,
+                &importers(&history)
+            ),
+            (vec![(1, 10)], 1)
+        );
+    }
+
+    #[test]
+    fn a_moved_file_never_takes_an_id_another_owner_holds() {
+        let cleared = ArrOwner {
+            file_id: None,
+            ..owner(1)
+        };
+        // Owner 2 still holds id 10, now at owner 1's path after a missed rename.
+        let held = ArrOwner {
+            file_id: Some(10),
+            ..owner(2)
+        };
+        let gone = owner(3);
+        let library = [
+            LibraryFile { id: 10, ..file(1) },
+            LibraryFile { id: 11, ..file(3) },
+        ];
+        let owners = [cleared, held, gone.clone(), gone];
+        let moves = moved(&owners, &library);
+        assert_eq!(moves, [(2, 11), (3, 11)]);
+        assert_eq!(
+            follow(moves, &owners, &HashMap::new(), &HashMap::new()),
+            (vec![(2, 11)], 0)
+        );
+    }
+
+    #[test]
     fn follows_a_reimported_file_to_its_new_id() {
-        let owners = [owner(1), owner(2)];
-        let library = [file(1), LibraryFile { id: 9, ..file(2) }];
+        let cleared = ArrOwner {
+            file_id: None,
+            ..owner(3)
+        };
+        let owners = [owner(1), owner(2), cleared];
+        let library = [
+            file(1),
+            LibraryFile { id: 9, ..file(2) },
+            LibraryFile { id: 10, ..file(3) },
+        ];
         assert_eq!(missing(&owners, &library), []);
-        assert_eq!(moved(&owners, &library), [(1, 9)]);
+        assert_eq!(moved(&owners, &library), [(1, 9), (2, 10)]);
     }
 
     #[test]

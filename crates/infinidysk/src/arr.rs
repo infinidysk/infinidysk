@@ -221,6 +221,9 @@ pub struct Discovery {
     /// Instances a webhook asked the cleanup task to reconcile.
     reconcile_requests: Mutex<BTreeSet<Uuid>>,
     reconcile_wake: Notify,
+    /// Series and movies of an instance whose reassigned files the webhook worker looks
+    /// up, and when.
+    rebinds: Mutex<HashMap<(Uuid, arr::library::Media), tokio::time::Instant>>,
     /// Library paths Arrs imported from us since the library converter last looked, as
     /// the Arrs see them.
     pub imported: Mutex<Vec<String>>,
@@ -270,6 +273,7 @@ impl Discovery {
             discovered: watch::channel(false).0,
             reconcile_requests: Mutex::default(),
             reconcile_wake: Notify::new(),
+            rebinds: Mutex::default(),
             imported: Mutex::default(),
         })
     }

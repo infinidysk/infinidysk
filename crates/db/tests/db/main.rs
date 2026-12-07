@@ -751,7 +751,7 @@ async fn exercise(db: &Db) {
     db.record_owner(b, ep.id, None, "/tv2/S/e.mkv", None)
         .await
         .expect("record");
-    db.rename_owner(a, &OwnedFile::Id(7), "/tv/S/f.mkv")
+    db.rename_owner(a, Some(7), "/tv/S/e.mkv", "/tv/S/f.mkv")
         .await
         .expect("rename");
     let forget = |arr, which| async move { db.forget_owners(arr, &which).await.expect("forget") };
@@ -759,11 +759,60 @@ async fn exercise(db: &Db) {
     let mut owners = db.owner_instances(ep.id).await.expect("query");
     owners.sort_unstable();
     assert_eq!(owners, [a.min(b), a.max(b)], "renamed, not forgotten");
+    // A delayed upgrade delete at the same path does not touch an owner with another file id.
     assert_eq!(
-        forget(a, OwnedFile::Under("/tv/S".into())).await,
+        forget(
+            a,
+            OwnedFile::File {
+                id: 99,
+                path: "/tv/S/f.mkv".into()
+            }
+        )
+        .await,
+        []
+    );
+    // An in-place override clears the file id while keeping ownership; a rename or delete
+    // under the new id still matches by path.
+    assert!(db.clear_owner_file(a, 7).await.expect("clear"));
+    assert!(
+        !db.clear_owner_file(a, 7).await.expect("clear"),
+        "nothing left to clear"
+    );
+    assert_eq!(db.owner_file(a, ep.id).await.expect("query"), None);
+    db.rename_owner(a, Some(12), "/tv/S/f.mkv", "/tv/S/g.mkv")
+        .await
+        .expect("rename after override");
+    // The rename moves the path but gives no id: another download may have imported the
+    // file, and only a lookup that checks the import history may give it.
+    let cleared = ArrOwner {
+        item: ep.id,
+        file_id: None,
+        path: "/tv/S/g.mkv".into(),
+    };
+    assert_eq!(
+        db.owners(a).await.expect("query"),
+        std::slice::from_ref(&cleared)
+    );
+    db.refile_owner(a, &cleared, 12).await.expect("refile");
+    // A rename for an unknown id never hijacks an owner that still holds its own id.
+    db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
+        .await
+        .expect("rename mismatch");
+    assert_eq!(db.owners(a).await.expect("query")[0].path, "/tv/S/g.mkv");
+    assert!(db.clear_owner_file(a, 12).await.expect("clear"));
+    assert_eq!(
+        forget(
+            a,
+            OwnedFile::File {
+                id: 14,
+                path: "/tv/S/g.mkv".into()
+            }
+        )
+        .await,
         [],
         "b still owns it"
     );
+    assert_eq!(db.owners(a).await.expect("query"), []);
     assert_eq!(forget(b, OwnedFile::Under("/tv".into())).await, []);
     assert_eq!(forget(b, OwnedFile::Under("/tv2/".into())).await, [ep.id]);
     db.record_owner(a, ep.id, Some(9), "/tv/x.mkv", None)
