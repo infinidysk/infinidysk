@@ -1862,7 +1862,9 @@ mod tests {
         let cache = Arc::new(Cache::new(true, SIZE as u64));
         let budget = Budget::new(4 * SIZE);
 
+        // Strict mode serves no partial bodies, so every chunk is a slice of a whole segment.
         let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+            .with_strict()
             .with_budget(budget.clone())
             .with_cache(Arc::clone(&cache));
         let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
