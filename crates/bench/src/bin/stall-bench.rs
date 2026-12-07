@@ -65,7 +65,6 @@ async fn read_and_measure(
     let mut last_tick = started;
     let mut rebuffer_count: u64 = 0;
     let mut rebuffer_ms = 0.0_f64;
-    let mut in_rebuffer = false;
 
     loop {
         let before = Instant::now();
@@ -80,14 +79,12 @@ async fn read_and_measure(
         let consumed = target_bps * dt;
         if buffer_bytes >= consumed {
             buffer_bytes -= consumed;
-            in_rebuffer = false;
         } else {
+            // Every read before this one added bytes, so playback ran and then stopped:
+            // each deficit is its own interruption.
             let deficit_s = (consumed - buffer_bytes) / target_bps;
             buffer_bytes = 0.0;
-            if !in_rebuffer {
-                rebuffer_count += 1;
-                in_rebuffer = true;
-            }
+            rebuffer_count += 1;
             rebuffer_ms += deficit_s * 1000.0;
         }
         if n == 0 {
