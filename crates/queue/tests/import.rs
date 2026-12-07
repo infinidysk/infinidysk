@@ -14,7 +14,7 @@ use infinidysk_queue::import::{self, Inspection};
 use infinidysk_queue::{HandoffJob, HandoffWriter, Queue, Submission, Written};
 use infinidysk_stream::Fault;
 use infinidysk_testkit::{Article, LoopbackServer, placed, post};
-use infinidysk_yenc::crc32;
+use simd_yenc::crc32;
 
 fn fixture(path: &str) -> Vec<u8> {
     std::fs::read(format!("{}/../{path}", env!("CARGO_MANIFEST_DIR"))).expect("fixture exists")

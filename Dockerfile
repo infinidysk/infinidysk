@@ -9,7 +9,7 @@ RUN npm run build
 # Native glibc build on the runtime's Ubuntu release.
 FROM ubuntu:26.04 AS rust
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends build-essential ca-certificates cmake curl \
+    && apt-get install -y --no-install-recommends build-essential ca-certificates curl \
     && rm -rf /var/lib/apt/lists/*
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src

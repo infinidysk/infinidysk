@@ -94,7 +94,7 @@ impl<'a> Verifier<'a> {
             self.bytes += n as u64;
             if !self.slices.is_empty() {
                 self.slice_hash.update(chunk);
-                self.crc = infinidysk_yenc::crc32(self.crc, chunk);
+                self.crc = simd_yenc::crc32(self.crc, chunk);
                 self.in_slice += n as u64;
                 if self.in_slice == self.slice_size || self.bytes == self.length {
                     self.finish_slice(&cancelled)?;
@@ -115,7 +115,7 @@ impl<'a> Verifier<'a> {
             }
             let n = usize::try_from(padding.min(4096)).expect("padding chunk is bounded by 4096");
             self.slice_hash.update(&ZEROS[..n]);
-            self.crc = infinidysk_yenc::crc32(self.crc, &ZEROS[..n]);
+            self.crc = simd_yenc::crc32(self.crc, &ZEROS[..n]);
             padding -= n as u64;
         }
         let expected = self.slices[self.checked];

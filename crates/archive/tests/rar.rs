@@ -1,6 +1,6 @@
 use infinidysk_archive::Error;
 use infinidysk_archive::rar::{Entry, Scanner, Step, Volume};
-use infinidysk_yenc::crc32;
+use simd_yenc::crc32;
 
 fn fixture(name: &str) -> Vec<u8> {
     std::fs::read(format!(

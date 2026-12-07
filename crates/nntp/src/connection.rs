@@ -8,8 +8,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use infinidysk_core::wait::{age, now_ns};
-use infinidysk_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use rustls::pki_types::ServerName;
+use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,

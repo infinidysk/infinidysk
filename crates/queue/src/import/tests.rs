@@ -112,12 +112,12 @@ fn rar5_member_renamed(data: &[u8], name: &str) -> Vec<u8> {
             let r = covered(&data, at);
             r.end > at_name
                 && r.end <= data.len()
-                && infinidysk_yenc::crc32(0, &data[r])
+                && simd_yenc::crc32(0, &data[r])
                     == u32::from_le_bytes(data[at..at + 4].try_into().unwrap())
         })
         .unwrap();
     data[at_name..at_name + OLD.len()].copy_from_slice(name.as_bytes());
-    let crc = infinidysk_yenc::crc32(0, &data[covered(&data, at)]);
+    let crc = simd_yenc::crc32(0, &data[covered(&data, at)]);
     data[at..at + 4].copy_from_slice(&crc.to_le_bytes());
     data
 }
@@ -145,7 +145,7 @@ fn rar4_clear_flags(data: &mut [u8], at: usize, clear: u16) {
     let flags = u16::from_le_bytes([data[at + 3], data[at + 4]]) & !clear;
     data[at + 3..at + 5].copy_from_slice(&flags.to_le_bytes());
     let size = usize::from(u16::from_le_bytes([data[at + 5], data[at + 6]]));
-    let crc = (infinidysk_yenc::crc32(0, &data[at + 2..at + size]) & 0xffff) as u16;
+    let crc = (simd_yenc::crc32(0, &data[at + 2..at + size]) & 0xffff) as u16;
     data[at..at + 2].copy_from_slice(&crc.to_le_bytes());
 }
 

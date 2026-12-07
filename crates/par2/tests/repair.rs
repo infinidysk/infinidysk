@@ -38,7 +38,7 @@ fn chunked_checksums_preserve_padded_hashes_and_cancel_data_hashing() {
     padded.resize(139_264, 0);
     let expected = Slice {
         md5: Md5::digest(&padded).into(),
-        crc32: infinidysk_yenc::crc32(0, &padded),
+        crc32: simd_yenc::crc32(0, &padded),
     };
     assert_eq!(Slice::checksum(padded.len() as u64, &data), Some(expected));
     let inputs = [Input {
@@ -291,7 +291,7 @@ fn a_reconstructed_short_slice_must_have_zero_padding() {
     // Checksums that cover the padding bytes cannot hide them.
     let unpadded = Slice {
         md5: Md5::digest(b"abcd").into(),
-        crc32: infinidysk_yenc::crc32(0, b"abcd"),
+        crc32: simd_yenc::crc32(0, b"abcd"),
     };
     assert!(matches!(
         finish(&row(b"abcd"), unpadded),

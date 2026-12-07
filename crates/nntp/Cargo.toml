@@ -11,7 +11,7 @@ publish.workspace = true
 [dependencies]
 bytes.workspace = true
 infinidysk-core.workspace = true
-infinidysk-yenc.workspace = true
+simd-yenc.workspace = true
 nix = { workspace = true, features = ["dir", "fs"] }
 sha2.workspace = true
 rustls.workspace = true

@@ -106,7 +106,7 @@ impl Slice {
                 return Err(Error::Cancelled);
             }
             md5.update(chunk);
-            crc = infinidysk_yenc::crc32(crc, chunk);
+            crc = simd_yenc::crc32(crc, chunk);
         }
         while pad > 0 {
             if cancelled() {
@@ -114,7 +114,7 @@ impl Slice {
             }
             let n = usize::try_from(pad).map_or(ZEROS.len(), |p| p.min(ZEROS.len()));
             md5.update(&ZEROS[..n]);
-            crc = infinidysk_yenc::crc32(crc, &ZEROS[..n]);
+            crc = simd_yenc::crc32(crc, &ZEROS[..n]);
             pad -= n as u64;
         }
         Ok(Some(Self {

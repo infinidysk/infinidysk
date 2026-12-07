@@ -1,4 +1,4 @@
-use infinidysk_yenc::{crc32, encode};
+use simd_yenc::{crc32, encode};
 
 /// One logical file split into yEnc articles, as a provider would serve it.
 #[derive(Debug, Clone)]

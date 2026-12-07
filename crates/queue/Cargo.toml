@@ -32,7 +32,7 @@ aes.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
 infinidysk-vfs.workspace = true
-infinidysk-yenc.workspace = true
+simd-yenc.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
 tracing-subscriber.workspace = true

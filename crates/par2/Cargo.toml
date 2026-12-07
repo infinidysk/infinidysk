@@ -9,7 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
-infinidysk-yenc.workspace = true
+simd-yenc.workspace = true
 md-5.workspace = true
 thiserror.workspace = true
 
