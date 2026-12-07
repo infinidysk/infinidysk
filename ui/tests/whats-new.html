@@ -140,7 +140,7 @@
     });
     const r23 = makeRelease("2.3.0", { features: ["middle feature"] });
     const r22 = makeRelease("2.2.0", { features: ["older feature"] });
-    const r21b = makeRelease("2.1.0", { features: ["oldest feature"] });
+    const r21b = makeRelease("2.1.0", { breaking: ["old api removed"], features: ["oldest feature"] });
     await show({ version: "2.4.0", since: "2.0.0", releases: [r24, r23, r22, r21b] });
     check(notice()?.textContent.includes("infinidysk was updated to 2.4.0"), "Multiple release title");
     check(notice()?.textContent.includes("Some changes need action."), "Breaking notice copy");
@@ -149,7 +149,8 @@
     check(dialog()?.textContent.includes("config format changed"), "Breaking change is shown");
     check(dialog()?.textContent.includes("and 2 more features"), "Features capped at 8");
     check(dialog()?.textContent.includes("and 1 more release"), "Releases capped at 3");
-    check(!dialog()?.textContent.includes("oldest feature"), "4th release is hidden");
+    check(!dialog()?.textContent.includes("oldest feature"), "4th release features are hidden");
+    check(dialog()?.textContent.includes("old api removed"), "4th release breaking changes still show");
 
     // Clicking All release notes closes What's new and opens ReleaseNotesDialog without stacking.
     server.allNotes = [r24, r23];

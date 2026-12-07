@@ -121,10 +121,15 @@ export function ReleaseNotesDialog({
   );
 }
 
-function ReleaseHighlights({ release }: { release: Release }) {
+function breakingSections(release: Release) {
+  return release.sections.filter((s) => s.kind === "breaking" && s.changes.length > 0);
+}
+
+/** One release in the What's new dialog; `breakingOnly` leaves out features and the fix summary. */
+function ReleaseHighlights({ release, breakingOnly = false }: { release: Release; breakingOnly?: boolean }) {
   const { t } = useTranslation();
-  const breaking = release.sections.filter((s) => s.kind === "breaking" && s.changes.length > 0);
-  const features = release.sections.filter((s) => s.kind === "features" && s.changes.length > 0);
+  const breaking = breakingSections(release);
+  const features = breakingOnly ? [] : release.sections.filter((s) => s.kind === "features" && s.changes.length > 0);
   const fixes = release.sections
     .filter((s) => s.kind === "fixes")
     .reduce((sum, s) => sum + s.changes.length, 0);
@@ -132,8 +137,9 @@ function ReleaseHighlights({ release }: { release: Release }) {
     .filter((s) => s.kind === "performance")
     .reduce((sum, s) => sum + s.changes.length, 0);
 
-  const summary =
-    fixes > 0 && perf > 0
+  const summary = breakingOnly
+    ? null
+    : fixes > 0 && perf > 0
       ? t("whats_new.dialog.also_fixes_and_perf", {
           fixes: t("whats_new.dialog.fixes", { count: fixes }),
           perf: t("whats_new.dialog.performance", { count: perf }),
@@ -202,8 +208,10 @@ function WhatsNewDialog({
   onAllNotes: () => void;
 }) {
   const { t } = useTranslation();
+  // The cap is for features only: breaking changes of every release still show.
   const visible = releases.slice(0, MAX_RELEASES);
-  const hiddenReleases = releases.length - visible.length;
+  const hidden = releases.slice(MAX_RELEASES);
+  const hiddenBreaking = hidden.filter((release) => breakingSections(release).length > 0);
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
       <DialogContent className="sm:max-w-2xl">
@@ -215,9 +223,12 @@ function WhatsNewDialog({
           {visible.map((release) => (
             <ReleaseHighlights key={release.version} release={release} />
           ))}
-          {hiddenReleases > 0 && (
+          {hiddenBreaking.map((release) => (
+            <ReleaseHighlights key={release.version} release={release} breakingOnly />
+          ))}
+          {hidden.length > 0 && (
             <p className="text-muted-foreground text-xs">
-              {t("whats_new.dialog.more_releases", { count: hiddenReleases })}
+              {t("whats_new.dialog.more_releases", { count: hidden.length })}
             </p>
           )}
         </div>
