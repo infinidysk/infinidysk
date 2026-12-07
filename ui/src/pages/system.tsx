@@ -128,7 +128,7 @@ function Version({ status }: { status: Schemas["Status"] }) {
         <UpdateMethod />
         {!status.build && (
           <>
-            <Button variant="link" size="sm" className="h-auto p-0" onClick={() => setWhatsNew(true)}>
+            <Button variant="link" size="sm" className="relative h-auto p-0 after:absolute after:-inset-x-2 after:-inset-y-1" onClick={() => setWhatsNew(true)}>
               {t("system.version.whats_new", { version: status.version })}
             </Button>
             <WhatsNewReopenDialog
