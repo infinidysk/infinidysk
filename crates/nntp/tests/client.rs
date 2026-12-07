@@ -2112,17 +2112,21 @@ async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() 
     .expect("both primary connections should become suspected stalled");
 
     // Excluding the first socket while the second is also suspected stalled must cascade
-    // to backup instead of pipelining onto the second stalled socket.
-    let body = client
-        .provider_hedge_with(&id0, None, None, None, Some(first_id))
-        .await
-        .expect("hedge should cascade to backup when every alternative is stalled");
+    // to backup instead of pipelining onto the second stalled socket. The bound is below
+    // the primary's 4 s reply timeout, so a hedge that queued behind a stalled socket and
+    // reached the backup only after the primary gave up fails here.
+    let body = tokio::time::timeout(
+        Duration::from_secs(2),
+        client.provider_hedge_with(&id0, None, None, None, Some(first_id)),
+    )
+    .await
+    .expect("hedge should fail over promptly, not after the stalled sockets time out")
+    .expect("hedge should cascade to backup when every alternative is stalled");
     assert_eq!(body.data.as_ref(), &corpus.data[..ARTICLE_SIZE]);
+    let conns = &client.stats()[0].connections;
+    assert_eq!(conns.len(), 2, "both stalled primary sockets stay open");
     assert!(
-        client.stats()[0]
-            .connections
-            .iter()
-            .all(|c| c.requests == 1),
+        conns.iter().all(|c| c.requests == 1),
         "stalled alternative socket must not receive the hedge request"
     );
     assert_eq!(client.stats()[0].trips, 0);
