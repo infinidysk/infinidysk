@@ -789,7 +789,10 @@ async fn exercise(db: &Db) {
         file_id: None,
         path: "/tv/S/g.mkv".into(),
     };
-    assert_eq!(db.owners(a).await.expect("query"), [cleared.clone()]);
+    assert_eq!(
+        db.owners(a).await.expect("query"),
+        std::slice::from_ref(&cleared)
+    );
     db.refile_owner(a, &cleared, 12).await.expect("refile");
     // A rename for an unknown id never hijacks an owner that still holds its own id.
     db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")

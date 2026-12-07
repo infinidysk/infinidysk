@@ -323,14 +323,13 @@ impl Discovery {
             return Ok(0);
         }
         // As daily reconciliation does: a file another download imported is not ours.
-        let imports = match imports {
-            Some((_, imports)) => imports,
-            None => {
-                let read = infinidysk_arr::all_imports(&self.http, arr)
-                    .await
-                    .map_err(|e| e.to_string())?;
-                &imports.insert((arr.id, read)).1
-            }
+        let imports = if let Some((_, imports)) = imports {
+            imports
+        } else {
+            let read = infinidysk_arr::all_imports(&self.http, arr)
+                .await
+                .map_err(|e| e.to_string())?;
+            &imports.insert((arr.id, read)).1
         };
         let importers = super::reconcile::importers(imports);
         let jobs = super::reconcile::move_jobs(db, arr.id, &owners, &moves)
