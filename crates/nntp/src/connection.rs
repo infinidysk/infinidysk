@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -117,25 +117,67 @@ struct Metered {
     inner: Stream,
     usage: Option<Arc<Usage>>,
     unpaid: u64,
+    /// Unconsumed bytes currently in `inner`'s exposed buffer that are already accounted
+    /// for in `usage` and `unpaid`.
+    accounted: usize,
     link: Arc<Link>,
+}
+
+impl Metered {
+    fn account(&mut self, bytes: u64) {
+        if bytes > 0 {
+            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            if let Some(usage) = &self.usage {
+                usage.add(bytes);
+            }
+            self.unpaid += bytes;
+        }
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        if let Either::Right(tls) = &mut self.inner {
+            // Account for any already-decrypted TLS plaintext queued behind the slice
+            // `poll_fill_buf` exposed so closing with buffered replies never undercounts.
+            let mut total = 0usize;
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = io::Read::read(&mut tls.get_mut().1.reader(), &mut sink) {
+                if n == 0 {
+                    break;
+                }
+                total += n;
+            }
+            let extra = total.saturating_sub(self.accounted) as u64;
+            if extra > 0
+                && let Some(usage) = &self.usage
+            {
+                usage.add(extra);
+            }
+        }
+    }
 }
 
 impl AsyncBufRead for Metered {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
-        // Safety/pinning: `Metered` is `Unpin`, so `get_mut()` is safe.
-        Pin::new(&mut self.get_mut().inner).poll_fill_buf(cx)
+        // `Metered` is `Unpin`, so `get_mut()` is safe.
+        let this = self.get_mut();
+        let buf = ready!(Pin::new(&mut this.inner).poll_fill_buf(cx))?;
+        if buf.len() > this.accounted {
+            let fresh = (buf.len() - this.accounted) as u64;
+            this.accounted = buf.len();
+            this.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            if let Some(usage) = &this.usage {
+                usage.add(fresh);
+            }
+            this.unpaid += fresh;
+        }
+        Poll::Ready(Ok(buf))
     }
 
     fn consume(mut self: Pin<&mut Self>, amt: usize) {
         Pin::new(&mut self.inner).consume(amt);
-        if amt > 0 {
-            let read = amt as u64;
-            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
-            if let Some(usage) = &self.usage {
-                usage.add(read);
-            }
-            self.unpaid += read;
-        }
+        self.accounted = self.accounted.saturating_sub(amt);
     }
 }
 
@@ -147,14 +189,10 @@ impl AsyncRead for Metered {
     ) -> Poll<io::Result<()>> {
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        let read = (buf.filled().len() - before) as u64;
-        if read > 0 {
-            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
-        }
-        if let Some(usage) = &self.usage {
-            usage.add(read);
-        }
-        self.unpaid += read;
+        let read = buf.filled().len() - before;
+        let already = read.min(self.accounted);
+        self.accounted -= already;
+        self.account((read - already) as u64);
         poll
     }
 }
@@ -656,6 +694,7 @@ impl Connection {
                 inner: stream,
                 usage: endpoint.usage.clone(),
                 unpaid: 0,
+                accounted: 0,
                 link: Arc::new(Link::new()),
             },
             line: Vec::with_capacity(1024),
@@ -944,7 +983,12 @@ impl Connection {
             // A reader of a shared buffer waits for this decode, never for the socket.
             let (used, end) = sink.with(|data| {
                 if data.capacity() == data.len() {
-                    data.reserve(READ_BUFFER_LEN);
+                    let extra = if !checked && part.is_some() {
+                        DECODE_SLACK
+                    } else {
+                        READ_BUFFER_LEN
+                    };
+                    data.reserve(extra);
                 }
                 let decoded = data.len();
                 let (used, end) = decode_incremental(buf, data, &mut state);
@@ -1006,9 +1050,7 @@ impl Connection {
                                 (offset, expected) = (begin, len);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
                                 sink.with(|data| {
-                                    if data.is_empty()
-                                        && (data.capacity() == 0 || data.capacity() > fits)
-                                    {
+                                    if data.is_empty() && data.capacity() != fits {
                                         *data = Vec::with_capacity(fits);
                                     }
                                 });
@@ -1493,11 +1535,13 @@ mod tests {
 
     #[tokio::test]
     async fn split_ypart_across_reads_decodes_without_oversized_preallocation() {
+        const PART_LEN: usize = 786_432;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
-        let payload = b"hello split ypart";
-        let encoded: Vec<u8> = payload.iter().map(|&b| b.wrapping_add(42)).collect();
-        let crc = crc32(0, payload);
+        // Plain ASCII byte whose +42 shift never collides with yEnc control/escape bytes.
+        let payload = vec![b'A'; PART_LEN];
+        let encoded = vec![b'A'.wrapping_add(42); PART_LEN];
+        let crc = crc32(0, &payload);
         let server = tokio::spawn(async move {
             let (mut sock, _) = listener.accept().await.unwrap();
             sock.write_all(b"200 ready\r\n").await.unwrap();
@@ -1511,14 +1555,13 @@ mod tests {
             .unwrap();
             sock.flush().await.unwrap();
             tokio::time::sleep(Duration::from_millis(20)).await;
-            let mut rest = format!("art begin=1 end={}\r\n", payload.len()).into_bytes();
-            rest.extend_from_slice(&encoded);
+            let mut rest = format!("art begin=1 end={PART_LEN}\r\n").into_bytes();
+            for line in encoded.chunks(128) {
+                rest.extend_from_slice(line);
+                rest.extend_from_slice(b"\r\n");
+            }
             rest.extend_from_slice(
-                format!(
-                    "\r\n=yend size={} part=1 pcrc32={crc:08x}\r\n.\r\n",
-                    payload.len()
-                )
-                .as_bytes(),
+                format!("=yend size={PART_LEN} part=1 pcrc32={crc:08x}\r\n.\r\n").as_bytes(),
             );
             sock.write_all(&rest).await.unwrap();
             sock.flush().await.unwrap();
@@ -1533,14 +1576,17 @@ mod tests {
         .unwrap();
         let mut conn = Connection::connect(&endpoint).await.unwrap();
         let body = conn.body("split@test").await.unwrap();
-        assert_eq!(body.data.as_ref(), payload);
+        assert_eq!(body.data.as_ref(), payload.as_slice());
         assert_eq!(body.offset, 0);
-        assert_eq!(body.announced, payload.len() as u64);
+        assert_eq!(body.announced, PART_LEN as u64);
+        // The buffer must be sized to the part (+ slack), neither 32 MiB nor geometrically grown.
+        let cap = body.data.try_into_mut().unwrap().capacity();
+        assert_eq!(cap, PART_LEN + DECODE_SLACK);
         server.await.unwrap();
     }
 
     #[tokio::test]
-    async fn hung_up_does_not_consume_or_meter_buffered_bytes() {
+    async fn hung_up_does_not_consume_buffered_bytes_and_accounts_once() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let notice = b"400 idle timeout\r\n";
@@ -1567,16 +1613,67 @@ mod tests {
         let after_greeting = usage.used();
         assert_eq!(conn.stream.unpaid, after_greeting);
 
-        // `hung_up()` wakes on the unasked notice without consuming or metering it.
+        // `hung_up()` wakes on the unasked notice and accounts for it on receipt without
+        // consuming the buffered bytes.
         conn.hung_up().await;
-        assert_eq!(usage.used(), after_greeting);
-        assert_eq!(conn.stream.unpaid, after_greeting);
+        assert_eq!(usage.used(), after_greeting + notice.len() as u64);
+        assert_eq!(conn.stream.unpaid, after_greeting + notice.len() as u64);
 
-        // Reading the notice consumes those exact buffered bytes and meters them once.
+        // Reading the notice consumes those exact buffered bytes without double-counting.
         let reason = conn.hang_up_reason().await;
         assert!(matches!(reason, Error::Status { code: 400, .. }));
         assert_eq!(usage.used(), after_greeting + notice.len() as u64);
         assert_eq!(conn.stream.unpaid, after_greeting + notice.len() as u64);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_with_buffered_pipelined_reply_charges_all_received_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let greeting = b"200 ready\r\n";
+        let reply1 = b"223 0 <a@test> ok\r\n";
+        let reply2 = b"223 0 <b@test> ok\r\n";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(greeting).await.unwrap();
+            sock.flush().await.unwrap();
+            let mut req = [0u8; 128];
+            let mut got = 0;
+            while got < b"STAT <a@test>\r\nSTAT <b@test>\r\n".len() {
+                let n = sock.read(&mut req[got..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            // Send both pipelined replies in one write so the second sits in the read buffer.
+            let mut both = Vec::with_capacity(reply1.len() + reply2.len());
+            both.extend_from_slice(reply1);
+            both.extend_from_slice(reply2);
+            sock.write_all(&both).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_stat("a@test").unwrap();
+        conn.send_stat("b@test").unwrap();
+        conn.flush().await.unwrap();
+        conn.read_stat().await.unwrap();
+        // Close with the second STAT reply still buffered unread.
+        drop(conn);
+        let expected = (greeting.len() + reply1.len() + reply2.len()) as u64;
+        assert_eq!(usage.used(), expected);
         server.await.unwrap();
     }
 }
