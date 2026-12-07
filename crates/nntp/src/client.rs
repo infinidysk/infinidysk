@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
-use crate::downloads::Downloads;
+use crate::downloads::{Demand, Downloads};
 use crate::missing::Missing;
 use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -553,6 +553,27 @@ impl Client {
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
+            ..Tag::UNTRACKED
+        };
+        self.provider_body_tagged(message_id, tag).await
+    }
+
+    /// Provider-only playback BODY whose permit priority follows `demand` (read-ahead
+    /// until promoted to blocking).
+    pub async fn provider_stream_body(
+        &self,
+        message_id: &str,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        demand: &Demand,
+    ) -> Result<Body, Error> {
+        let tag = Tag {
+            workload: Workload::Stream,
+            probe: probe.cloned(),
+            progress: progress.cloned(),
+            expect,
+            demand: Some(demand.clone()),
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -1260,7 +1281,9 @@ mod tests {
             .await
             .unwrap();
         let downloads = Downloads::new(1);
-        let held = downloads.acquire(false, 1).await;
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
         let mut provider = provider(&server, &downloads);
         provider.pool = provider.pool.with_stream_wait(Duration::from_millis(100));
         let client = Client::new([provider]);
@@ -1288,7 +1311,7 @@ mod tests {
             .unwrap();
         // The old route's only slot stays held for the whole test.
         let old = Downloads::new(1);
-        let held = old.acquire(false, 1).await;
+        let held = old.acquire(crate::downloads::Request::Background, 1).await;
         let client = Arc::new(Client::new([provider(&server, &old)]));
         let waiting = tokio::spawn({
             let client = Arc::clone(&client);
@@ -1375,7 +1398,9 @@ mod tests {
         .await
         .unwrap();
         let downloads = Downloads::new(1);
-        let held = downloads.acquire(false, 1).await;
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
         let client = Client::new([timed(
             &slow,
             &downloads,

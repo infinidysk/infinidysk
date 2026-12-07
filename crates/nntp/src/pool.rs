@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
-use crate::downloads::{Downloads, Permit};
+use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, Usage};
 
@@ -307,6 +307,9 @@ pub(crate) struct Tag {
     pub(crate) fresh: bool,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
+    /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
+    /// stream request as blocking.
+    pub(crate) demand: Option<Demand>,
 }
 
 impl Tag {
@@ -320,6 +323,7 @@ impl Tag {
         sink: None,
         fresh: false,
         remember: true,
+        demand: None,
     };
 
     fn step(&self, step: Step) {
@@ -727,7 +731,10 @@ impl Pool {
     /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
     /// connection right now. A snapshot, not a reservation.
     pub(crate) fn can_hedge(&self, size: u32) -> bool {
-        if !self.downloads.can_acquire(true, self.weight(Some(size))) {
+        if !self
+            .downloads
+            .can_acquire(Lane::Blocking, self.weight(Some(size)))
+        {
             return false;
         }
         let state = self.lock();
@@ -834,13 +841,20 @@ impl Pool {
             let admitted = tokio::time::Instant::now();
             let deadline = stream.then(|| admitted + budget);
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            let permit_request = if !stream {
+                downloads::Request::Background
+            } else if let Some(demand) = &tag.demand {
+                downloads::Request::Stream(demand)
+            } else {
+                downloads::Request::Blocking
+            };
             // A route change retires this pool while the request waits for a slot in its
             // old queue; it leaves at once so the client moves it to the new pools.
             let acquire = async {
                 tokio::select! {
                     biased;
                     () = self.retired.cancelled() => None,
-                    permit = self.downloads.acquire(stream, weight) => permit,
+                    permit = self.downloads.acquire(permit_request, weight) => permit,
                 }
             };
             let download = match deadline {

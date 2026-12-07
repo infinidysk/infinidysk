@@ -17,12 +17,15 @@ use bytes::Bytes;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload};
+use infinidysk_nntp::{
+    Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
+};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use cache::Priority;
 pub use cache::{Cache, CacheConfig, CacheStats, DiskConfig};
 pub use disk::{DiskStats, free_space};
 pub use gaps::Gaps;
@@ -337,6 +340,8 @@ struct Fetch {
     partial: Option<Partial>,
     /// Its lease's [`Lease::urgent`], until fired.
     urgent: Option<Arc<Notify>>,
+    /// Promotes this fetch from read-ahead to blocking when the reader reaches it.
+    demand: Option<Demand>,
     /// What it waits on, for pre-response hedging and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
 }
@@ -773,7 +778,7 @@ impl SegmentReader {
                             None,
                             None,
                             &hole,
-                            false,
+                            Mode::Stream(Demand::read_ahead()),
                         )
                         .await?;
                         Ok(((data, None, filled), Duration::ZERO))
@@ -782,12 +787,21 @@ impl SegmentReader {
                     waited: false,
                     partial: None,
                     urgent: None,
+                    demand: None,
                     wait: None,
                 });
                 self.next += 1;
                 continue;
             }
             let urgent = self.budget.as_ref().map(|_| Arc::new(Notify::new()));
+            let (mode, demand) = if strict {
+                (Mode::Strict, None)
+            } else if index == read_index {
+                (Mode::Stream(Demand::blocking()), None)
+            } else {
+                let demand = Demand::read_ahead();
+                (Mode::Stream(demand.clone()), Some(demand))
+            };
             let lease = self
                 .budget
                 .as_ref()
@@ -849,7 +863,7 @@ impl SegmentReader {
                         Some(&probe),
                         progress,
                         &hole,
-                        strict,
+                        mode,
                     )
                     .await?;
                     Ok(((data, permit, filled), started.elapsed()))
@@ -858,6 +872,7 @@ impl SegmentReader {
                 waited: false,
                 partial,
                 urgent,
+                demand,
                 wait,
             });
             self.next += 1;
@@ -938,7 +953,7 @@ impl SegmentReader {
                 Some(&probe),
                 Some(progress),
                 &hole,
-                false,
+                Mode::Stream(Demand::blocking()),
             )
             .await?;
             Ok(((data, None, filled), started.elapsed()))
@@ -958,6 +973,7 @@ impl SegmentReader {
             waited: true,
             partial: Some(Partial::new(rx, wanted)),
             urgent: None,
+            demand: None,
             wait,
         };
     }
@@ -971,6 +987,11 @@ impl SegmentReader {
             .expect("index is below the segment count, so schedule queued it");
         if let Some(urgent) = head.urgent.take() {
             urgent.notify_one();
+        }
+        if let Some(demand) = head.demand.take()
+            && !head.task.is_finished()
+        {
+            demand.promote();
         }
         let first = !head.waited;
         if first && let Some(watch) = &self.watch {
@@ -1064,7 +1085,7 @@ impl SegmentReader {
                     Some(&probe),
                     None,
                     &hole,
-                    false,
+                    Mode::Stream(Demand::blocking()),
                 )
                 .await
             }));
@@ -1398,9 +1419,15 @@ struct Hole {
     item: Option<Arc<str>>,
 }
 
+/// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
+enum Mode {
+    Stream(Demand),
+    Strict,
+}
+
 /// Body sized exactly to the segment. Articles unusable on every provider are filled
 /// so playback continues and later offsets stay right, and reported with their layout
-/// index; `strict` fails instead.
+/// index; `Mode::Strict` fails instead.
 async fn fetch(
     client: &Arc<Client>,
     source: Source<'_>,
@@ -1408,8 +1435,13 @@ async fn fetch(
     probe: Option<&Probe>,
     progress: Option<Progress>,
     hole: &Hole,
-    strict: bool,
+    mode: Mode,
 ) -> io::Result<(Bytes, bool)> {
+    let strict = matches!(mode, Mode::Strict);
+    let priority = match mode {
+        Mode::Strict => Priority::Background(Workload::Health),
+        Mode::Stream(demand) => Priority::Stream(demand),
+    };
     if let Some(access) = &hole.access {
         access(&segment.message_id).await?;
     }
@@ -1461,23 +1493,18 @@ async fn fetch(
     if local.is_none() && !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index)) {
         return Ok((hole.filler.fill(hole.at, size).into(), true));
     }
-    let workload = if strict {
-        Workload::Health
-    } else {
-        Workload::Stream
-    };
     let cached = matches!(source, Source::Shared(_) | Source::Hedge(Some(_)));
     let body = if id.is_empty() {
         Err(Arc::new(Error::NotFound))
     } else {
         let resend = progress.clone();
-        let body = request(client, source, id, workload, expect, probe, progress).await;
+        let body = request(client, source, id, &priority, expect, probe, progress).await;
         match body {
             // No provider has a copy that fits an untrusted guess: play one as posted.
             Err(error) if !segment.trusted => match &*error {
                 Error::Placement(placement) => {
                     unresolved(segment, hole, expect, placement);
-                    request(client, source, id, workload, None, probe, resend)
+                    request(client, source, id, &priority, None, probe, resend)
                         .await
                         .map(|data| (data, true))
                 }
@@ -1493,15 +1520,15 @@ async fn fetch(
         let body = match body {
             Ok((data, explained)) if cached && data.len() != size => {
                 let expect = expect.filter(|_| !explained);
-                match client
-                    .provider_body_with(id, workload, probe, None, expect)
+                match priority
+                    .provider_body(client, id, probe, None, expect)
                     .await
                 {
                     // As above: no copy fits an untrusted guess, so play one as posted.
                     Err(Error::Placement(placement)) if !segment.trusted => {
                         unresolved(segment, hole, expect, &placement);
-                        client
-                            .provider_body_with(id, workload, probe, None, None)
+                        priority
+                            .provider_body(client, id, probe, None, None)
                             .await
                             .map(|body| (body.data, true))
                             .map_err(Arc::new)
@@ -1590,20 +1617,20 @@ async fn request(
     client: &Arc<Client>,
     source: Source<'_>,
     id: &str,
-    workload: Workload,
+    priority: &Priority,
     expect: Option<Expect>,
     probe: Option<&Probe>,
     progress: Option<Progress>,
 ) -> Result<Bytes, Arc<Error>> {
     match source {
-        Source::Direct => client
-            .provider_body_with(id, workload, probe, progress.as_ref(), expect)
+        Source::Direct => priority
+            .provider_body(client, id, probe, progress.as_ref(), expect)
             .await
             .map(|body| body.data)
             .map_err(Arc::new),
         Source::Shared(cache) => {
             cache
-                .body(client, id, workload, expect, probe, progress)
+                .body(client, id, priority, expect, probe, progress)
                 .await
         }
         Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, probe).await,
