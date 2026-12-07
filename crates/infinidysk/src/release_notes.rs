@@ -172,7 +172,10 @@ async fn mark_seen_with(
     // otherwise read the same value and overwrite a newer one.
     let _guard = MARK_SEEN.lock().await;
     let config = db.config().await?;
-    if let Some(existing) = config_string(&config, &key).and_then(|s| Version::parse(&s).ok())
+    // Compare with the boundary `get_whats_new` uses, so an older target never writes a
+    // personal row below the shared `since` value and brings back hidden releases.
+    let boundary = config_string(&config, &key).or_else(|| config_string(&config, SINCE_KEY));
+    if let Some(existing) = boundary.and_then(|s| Version::parse(&s).ok())
         && existing >= target
     {
         return Ok(());
@@ -816,10 +819,34 @@ directory first.
             Some("2.1.0")
         );
         assert_eq!(config_string(&cfg, &viewer_key(&Viewer::Default)), None);
+
+        // Without a personal row, a target at or below the shared `since` is a no-op,
+        // and a newer target advances it.
+        let carol = Viewer::Sso("carol@example.com".to_owned());
+        db.write_config(&[(SINCE_KEY, "\"2.2.0\"")], &[])
+            .await
+            .unwrap();
+        assert!(
+            mark_seen_with(&db, &carol, "2.1.0", "2.3.0", &releases)
+                .await
+                .is_ok()
+        );
+        let cfg = db.config().await.unwrap();
+        assert_eq!(config_string(&cfg, &viewer_key(&carol)), None);
+        assert!(
+            mark_seen_with(&db, &carol, "2.3.0", "2.3.0", &releases)
+                .await
+                .is_ok()
+        );
+        let cfg = db.config().await.unwrap();
+        assert_eq!(
+            config_string(&cfg, &viewer_key(&carol)).as_deref(),
+            Some("2.3.0")
+        );
         // Raw SSO username / email must never appear in any config key.
         assert!(
             cfg.iter()
-                .all(|(k, _)| !k.contains("alice") && !k.contains("bob"))
+                .all(|(k, _)| !k.contains("alice") && !k.contains("bob") && !k.contains("carol"))
         );
     }
 }
