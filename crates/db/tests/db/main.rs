@@ -782,14 +782,15 @@ async fn exercise(db: &Db) {
     db.rename_owner(a, Some(12), "/tv/S/f.mkv", "/tv/S/g.mkv")
         .await
         .expect("rename after override");
-    assert_eq!(
-        db.owners(a).await.expect("query"),
-        [ArrOwner {
-            item: ep.id,
-            file_id: Some(12),
-            path: "/tv/S/g.mkv".into(),
-        }]
-    );
+    // The rename moves the path but gives no id: another download may have imported the
+    // file, and only a lookup that checks the import history may give it.
+    let cleared = ArrOwner {
+        item: ep.id,
+        file_id: None,
+        path: "/tv/S/g.mkv".into(),
+    };
+    assert_eq!(db.owners(a).await.expect("query"), [cleared.clone()]);
+    db.refile_owner(a, &cleared, 12).await.expect("refile");
     // A rename for an unknown id never hijacks an owner that still holds its own id.
     db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
         .await

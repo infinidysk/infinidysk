@@ -194,7 +194,9 @@ impl Db {
     }
 
     /// Moves the file of Arr `instance` from `previous` to `path`. A `file_id` matches its
-    /// owner, or else an owner at `previous` whose file id was cleared, which takes it.
+    /// owner, or else an owner at `previous` whose file id was cleared. That owner keeps no
+    /// file id: only a lookup that checks the Arr's import history may give it the new one,
+    /// since another download may have imported the file now at its path.
     pub async fn rename_owner(
         &self,
         instance: Uuid,
@@ -202,8 +204,8 @@ impl Db {
         previous: &str,
         path: &str,
     ) -> Result<(), Error> {
-        // One statement, so the cleared owner is claimed only while no owner holds the id.
-        const BY_FILE: &str = "UPDATE arr_owners SET file_id = $2, path = $4 \
+        // One statement, so the cleared owner moves only while no owner holds the id.
+        const BY_FILE: &str = "UPDATE arr_owners SET path = $4 \
                                WHERE instance_id = $1 AND (file_id = $2 OR (file_id IS NULL \
                                AND path = $3 AND NOT EXISTS (SELECT 1 FROM arr_owners o \
                                WHERE o.instance_id = $1 AND o.file_id = $2)))";

@@ -405,6 +405,8 @@ impl Discovery {
             Event::FolderDeleted(folder) => release(db, arr, OwnedFile::Under(folder)).await?,
             Event::Reconcile => self.request_reconcile(arr.id),
             Event::Renamed(moves) => {
+                // An owner whose id a reassignment cleared moves without taking the id;
+                // the rebind lookup or daily reconciliation checks the import history first.
                 for (file, previous) in moves {
                     db.rename_owner(arr.id, file.id, &previous, &file.path)
                         .await?;

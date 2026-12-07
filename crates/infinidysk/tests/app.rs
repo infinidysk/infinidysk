@@ -2435,7 +2435,8 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
     // Reassigning an episode in place (manualOverride) keeps the item and clears the old
-    // file id; a rename under the new id updates both id and path before a manual delete.
+    // file id; a rename under the new id moves the path, and a manual delete under that
+    // id matches by path.
     let overridden = json!({
         "eventType": "EpisodeFileDelete", "deleteReason": "manualOverride",
         "episodeFile": { "id": 9, "path": "/lib/S/e.mkv" },
@@ -2460,13 +2461,15 @@ async fn webhooks(addr: SocketAddr, found: &Value, database_url: &str) {
         }],
     });
     assert_eq!(status(addr, &deliver(ok, renamed)).await, "HTTP/1.1 200 OK");
-    while db.owner_file(series_id, file.id).await.unwrap() != Some(12) {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "rename did not rebind"
-        );
+    while db.owners(series_id).await.unwrap()[0].path != "/lib/S/e1-e2.mkv" {
+        assert!(std::time::Instant::now() < deadline, "rename did not move");
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
+    assert_eq!(
+        db.owner_file(series_id, file.id).await.unwrap(),
+        None,
+        "a rename gives a cleared owner no id without checking the import history"
+    );
     let deleted = json!({
         "eventType": "EpisodeFileDelete", "deleteReason": "manual",
         "episodeFile": { "id": 12, "path": "/lib/S/e1-e2.mkv" },
