@@ -79,8 +79,12 @@ function useLiveUpdates() {
       source.onopen = () => {
         // Reconnecting usually means the server restarted, perhaps on a new version.
         void client.invalidateQueries({ queryKey: ["status"] });
-        // A new version may bring a What's new notice. Reconnect marks cover lists only.
-        if (opened) void client.invalidateQueries({ queryKey: ["whats-new"] });
+        // A new version may bring a What's new notice and new release notes. Reconnect
+        // marks cover lists only.
+        if (opened) {
+          void client.invalidateQueries({ queryKey: ["whats-new"] });
+          void client.invalidateQueries({ queryKey: ["release-notes"] });
+        }
         opened = true;
         refresh.opened();
       };
