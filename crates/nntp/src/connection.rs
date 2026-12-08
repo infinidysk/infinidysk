@@ -7,7 +7,7 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use infinidysk_core::wait::{age, now_ns};
+use infinidysk_core::wait::{Wait, age, now_ns};
 use rustls::pki_types::ServerName;
 use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
@@ -15,6 +15,7 @@ use tokio::io::{
     AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
 };
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -41,6 +42,10 @@ const ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// Longest goodbye: QUIT, its reply and the close. A provider that is slow to answer
 /// only loses the reply.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// Longest wait for a byte of a reply nobody waits for any more. Draining keeps a
+/// connection in step for its next request; a provider that went silent is not worth
+/// holding a connection and its download permit for the whole read timeout.
+const DRAIN_STALL: Duration = Duration::from_secs(2);
 
 type Stream = Either<TcpStream, TlsStream<TcpStream>>;
 
@@ -117,6 +122,8 @@ struct Metered {
     usage: Option<Arc<Usage>>,
     unpaid: u64,
     link: Arc<Link>,
+    /// The wait of the request being read, told each time bytes arrive.
+    wait: Option<Arc<Wait>>,
 }
 
 impl AsyncRead for Metered {
@@ -129,7 +136,11 @@ impl AsyncRead for Metered {
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         let read = (buf.filled().len() - before) as u64;
         if read > 0 {
-            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            let now = now_ns();
+            self.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &self.wait {
+                wait.progressed(now);
+            }
         }
         if let Some(usage) = &self.usage {
             usage.add(read);
@@ -217,6 +228,10 @@ pub(crate) struct Link {
     /// [`now_ns`] stamps: when `phase` began, and when the last byte arrived.
     since: AtomicU64,
     last_byte: AtomicU64,
+    /// The caller of the reply being read has left; see [`DRAIN_STALL`].
+    left: AtomicBool,
+    /// Wakes a read waiting on the socket when `left` is set.
+    leaving: Notify,
 }
 
 impl Link {
@@ -227,7 +242,17 @@ impl Link {
             phase: AtomicU8::new(Phase::Idle as u8),
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
+            left: AtomicBool::new(false),
+            leaving: Notify::new(),
         }
+    }
+
+    /// The caller of the reply being read has left: the rest of it is drained, and a
+    /// silent provider is given up on after [`DRAIN_STALL`].
+    pub(crate) fn leave(&self) {
+        self.left.store(true, Ordering::Relaxed);
+        self.set(Phase::Draining);
+        self.leaving.notify_waiters();
     }
 
     pub(crate) fn set(&self, phase: Phase) {
@@ -566,6 +591,19 @@ impl Connection {
         &self.stream.get_ref().link
     }
 
+    /// Starts reading the reply to the oldest request: `wait` hears of its progress,
+    /// and `left` says its caller already left. Until [`served`](Self::served).
+    pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool) {
+        let metered = self.stream.get_mut();
+        metered.wait = wait;
+        metered.link.left.store(left, Ordering::Relaxed);
+    }
+
+    /// Ends what [`serve`](Self::serve) started.
+    pub(crate) fn served(&mut self) {
+        self.serve(None, false);
+    }
+
     /// Connects, reads the greeting and authenticates.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, Error> {
         Self::connect_staged(endpoint)
@@ -638,6 +676,7 @@ impl Connection {
                     usage: endpoint.usage.clone(),
                     unpaid: 0,
                     link: Arc::new(Link::new()),
+                    wait: None,
                 },
             ),
             line: Vec::with_capacity(1024),
@@ -1061,9 +1100,8 @@ impl Connection {
         if self.stream.buffer().is_empty() {
             self.pay().await;
         }
-        let buf = timeout(self.timeout, self.stream.fill_buf())
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let link = Arc::clone(self.link());
+        let buf = bounded(&link, self.timeout, self.stream.fill_buf()).await?;
         if buf.is_empty() {
             return Err(Error::Closed);
         }
@@ -1074,10 +1112,14 @@ impl Connection {
     async fn read_line(&mut self) -> Result<(), Error> {
         self.pay().await;
         self.line.clear();
+        let link = Arc::clone(self.link());
         let mut limited = (&mut self.stream).take(MAX_LINE_LEN);
-        let n = timeout(self.timeout, limited.read_until(b'\n', &mut self.line))
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let n = bounded(
+            &link,
+            self.timeout,
+            limited.read_until(b'\n', &mut self.line),
+        )
+        .await?;
         if n == 0 {
             return Err(Error::Closed);
         }
@@ -1098,7 +1140,14 @@ impl Connection {
             let link = &self.stream.get_ref().link;
             let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
             link.set(Phase::Bandwidth);
+            let wait = self.stream.get_ref().wait.clone();
+            if let Some(wait) = &wait {
+                wait.pacing();
+            }
             bandwidth.take(unpaid).await;
+            if let Some(wait) = &wait {
+                wait.progressed(now_ns());
+            }
             link.phase.store(phase as u8, Ordering::Relaxed);
             link.since.store(since, Ordering::Relaxed);
         }
@@ -1163,6 +1212,40 @@ impl Connection {
         self.line.clear();
         self.drain().await?;
         Err(error)
+    }
+}
+
+/// Waits for one socket read: [`Error::Timeout`] after `limit`, or [`DRAIN_STALL`]
+/// after the caller of the reply being read left, whichever comes first.
+async fn bounded<T>(
+    link: &Link,
+    limit: Duration,
+    read: impl Future<Output = io::Result<T>>,
+) -> Result<T, Error> {
+    let mut read = std::pin::pin!(read);
+    // Buffered bytes need no timer.
+    if let Poll::Ready(result) =
+        std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await
+    {
+        return Ok(result?);
+    }
+    let mut deadline = tokio::time::Instant::now() + limit;
+    let mut capped = false;
+    loop {
+        let leaving = link.leaving.notified();
+        let mut leaving = std::pin::pin!(leaving);
+        // Registered before `left` is checked, so a leave in between still wakes it.
+        leaving.as_mut().enable();
+        if !capped && link.left.load(Ordering::Relaxed) {
+            capped = true;
+            deadline = deadline.min(tokio::time::Instant::now() + DRAIN_STALL);
+        }
+        tokio::select! {
+            biased;
+            result = &mut read => return Ok(result?),
+            () = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
+            () = leaving, if !capped => {}
+        }
     }
 }
 

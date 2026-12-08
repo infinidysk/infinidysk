@@ -66,6 +66,12 @@ impl Breaker {
         *self.lock() = State::closed(INITIAL_COOLDOWN);
     }
 
+    /// Records a non-probe failure whose caller left before it finished, such as an
+    /// abandoned drain that timed out. `true` when this trips the breaker.
+    pub(crate) fn record_failure(&self) -> bool {
+        self.lock().record(Outcome::Failure, false, Instant::now())
+    }
+
     fn lock(&self) -> MutexGuard<'_, State> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }

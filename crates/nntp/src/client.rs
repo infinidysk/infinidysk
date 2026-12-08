@@ -100,7 +100,7 @@ struct Known {
 
 struct Entry {
     provider: Provider,
-    breaker: Breaker,
+    breaker: Arc<Breaker>,
     id: u16,
     stats: Arc<Stats>,
 }
@@ -176,7 +176,7 @@ impl Client {
                         stats: Arc::clone(&known[index].stats),
                         id: u16::try_from(index).unwrap_or(u16::MAX),
                         provider,
-                        breaker: Breaker::new(),
+                        breaker: Arc::new(Breaker::new()),
                     }
                 })
                 .collect::<Arc<[Entry]>>()
@@ -812,6 +812,7 @@ impl Client {
                 let tag = Tag {
                     provider: entry.id,
                     stats: Some(Arc::clone(&entry.stats)),
+                    breaker: Some(Arc::clone(&entry.breaker)),
                     sink: Some(Arc::clone(&self.sink)),
                     ..base.clone()
                 };
