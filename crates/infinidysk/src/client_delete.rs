@@ -43,6 +43,14 @@ async fn remove(
     else {
         return Ok(Removal::NotReady);
     };
+    // SAB replaces `*` or an omitted category with `sab.manual_category` on submission, so
+    // renaming `manual_category` later leaves older Arr downloads in a folder whose name no
+    // longer matches `protected_folders`. Refuse conservatively while any Arr uses `*` or none.
+    if used.iter().any(|c| c == "*" || c.trim().is_empty()) {
+        return Ok(Removal::Refused(
+            "an Arr uses the default category; set a category on its download client",
+        ));
+    }
     let protected = crate::arr::protected_folders(&used, &settings.sab.manual_category);
     // `/content/<category>/<job>/…`; `Vfs::remove` already refused anything shallower.
     let parts_of: Vec<&str> = item.path.split('/').filter(|p| !p.is_empty()).collect();
@@ -51,8 +59,8 @@ async fn remove(
     };
     let job_dir = format!("/content/{category}/{job_name}");
     let job = parts.db.job_at(&job_dir).await?.map(|(id, _)| id);
-    // Like remove unread downloads: the folder, and the category the download came with,
-    // which differs when an Arr sent `*` or none and the manual category was renamed since.
+    // Like remove unread downloads: check both the folder name and the history row's category
+    // (which can differ after name sanitization or a 1.x import).
     let history_category = match job {
         Some(id) => parts.db.history_entry(id).await?.map(|h| h.category),
         None => None,
@@ -63,23 +71,17 @@ async fn remove(
         return Ok(Removal::Refused("an Arr uses this category"));
     }
     let stats = parts.db.subtree_stats(item.id).await?;
-    match parts.db.delete_unowned_exact(item.id).await? {
+    // A job whose download folder is gone reports as failed; the client meant it gone.
+    // Deleting files in the folder keeps the history row.
+    let forget_history = (item.path == job_dir).then_some(job).flatten();
+    match parts
+        .db
+        .delete_unowned_exact(item.id, forget_history)
+        .await?
+    {
         UnownedDelete::Removed => {}
         UnownedDelete::NotFound => return Ok(Removal::NotFound),
         UnownedDelete::Owned => return Ok(Removal::Refused("an Arr imported this download")),
-    }
-    // A job whose download folder is gone reports as failed; the client meant it gone.
-    // Deleting files in the folder keeps the row.
-    if item.path == job_dir
-        && let Some(job) = job
-        && let Err(e) = parts.db.delete_history(&[job]).await
-    {
-        tracing::warn!(
-            reason = %e,
-            path = %item.path,
-            "deleted a download over WebDAV but could not forget its history row; \
-             it shows as failed"
-        );
     }
     tracing::info!(
         path = %item.path,

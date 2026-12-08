@@ -60,8 +60,11 @@ async fn save_arrs(addr: SocketAddr, instances: Value) {
     assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
 }
 
-/// A Radarr whose SAB client is this installation, downloading into `movies`.
-async fn fake_radarr(State(app): State<SocketAddr>, req: Request) -> Json<Value> {
+/// A Radarr whose SAB client is this installation, downloading into `category`.
+async fn fake_radarr(
+    State((app, category)): State<(SocketAddr, &'static str)>,
+    req: Request,
+) -> Json<Value> {
     Json(match req.uri().path() {
         "/api/v3/system/status" => json!({ "appName": "Radarr", "version": "5.0.0" }),
         "/api/v3/downloadclient" => json!([{
@@ -72,7 +75,7 @@ async fn fake_radarr(State(app): State<SocketAddr>, req: Request) -> Json<Value>
                 { "name": "useSsl", "value": false },
                 { "name": "urlBase", "value": "" },
                 { "name": "apiKey", "value": "sabkey" },
-                { "name": "movieCategory", "value": "movies" },
+                { "name": "movieCategory", "value": category },
             ],
         }]),
         _ if req.method() == axum::http::Method::GET => json!([]),
@@ -195,6 +198,8 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
     let (_, arr_dir, _) = download(&db, "movies", "arr", &["a.mkv"]).await;
     // Sent with the Arr's category but stored under another folder.
     let (_, moved_dir, _) = download_as(&db, "renamed", "movies", "moved", &["a.mkv"]).await;
+    // Submitted while `manual_category` was `old_manual`, before it was renamed.
+    let (_, wildcard_dir, _) = download(&db, "old_manual", "wildcard", &["a.mkv"]).await;
 
     let (addr, server, cancel) = start(&root).await;
 
@@ -219,7 +224,9 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
 
     let radarr_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let radarr = radarr_listener.local_addr().unwrap();
-    let fake = axum::Router::new().fallback(fake_radarr).with_state(addr);
+    let fake = axum::Router::new()
+        .fallback(fake_radarr)
+        .with_state((addr, "movies"));
     tokio::spawn(async move { axum::serve(radarr_listener, fake).await });
     let instance = ItemId::new().0;
     save_arrs(
@@ -277,6 +284,38 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
     assert_eq!(code, "HTTP/1.1 204 No Content");
     assert!(!exists(&several).await);
     assert!(!in_history(several_job).await);
+
+    // An Arr using `*` (default category) blocks client deletes even after `manual_category`
+    // is renamed, because older submissions keep the old folder and history category.
+    let wild_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let wild_addr = wild_listener.local_addr().unwrap();
+    let wild_fake = axum::Router::new()
+        .fallback(fake_radarr)
+        .with_state((addr, "*"));
+    tokio::spawn(async move { axum::serve(wild_listener, wild_fake).await });
+    let (_, view) = admin(addr, "GET", "/api/v1/settings", "").await;
+    let mut settings = view["settings"].clone();
+    settings["sab"]["manual_category"] = json!("new_manual");
+    settings["arr_instances"] = json!([{
+        "id": ItemId::new().0, "name": "wild", "profile": "radarr",
+        "url": format!("http://{wild_addr}"), "api_key": "k",
+    }]);
+    let (code, saved) = admin(addr, "PUT", "/api/v1/settings", &settings.to_string()).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{saved}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (code, head) = delete(addr, "/content/old_manual/wildcard").await;
+        if code != "HTTP/1.1 503 Service Unavailable" {
+            assert_eq!(code, "HTTP/1.1 403 Forbidden", "{head}");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the wildcard Radarr was never checked"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(exists(&wildcard_dir).await);
 
     db.close().await;
     cancel.cancel();
