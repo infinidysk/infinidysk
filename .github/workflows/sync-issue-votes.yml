@@ -17,9 +17,14 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: sync-issue-votes
+  cancel-in-progress: false
+
 jobs:
   sync-votes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Sync thumbs-up counts to Votes
         env:

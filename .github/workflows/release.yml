@@ -20,6 +20,7 @@ env:
 jobs:
   release-please:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     outputs:
       release_created: ${{ steps.release.outputs.release_created }}
       tag_name: ${{ steps.release.outputs.tag_name }}
@@ -58,6 +59,7 @@ jobs:
             platform: linux/arm64
             arch: arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       ARCH: ${{ matrix.arch }}
       ARCHIVE: infinidysk-${{ needs.release-please.outputs.tag_name }}-linux-${{ matrix.arch }}
@@ -173,6 +175,7 @@ jobs:
   image-manifest:
     needs: [release-please, image, archives]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -213,6 +216,7 @@ jobs:
   edge:
     needs: [release-please, image-manifest]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: edge-tag
       cancel-in-progress: false
@@ -250,6 +254,8 @@ jobs:
   archives:
     needs: [release-please, image]
     runs-on: ubuntu-latest
+    # Covers the 60-minute offline signing poll window plus verification and upload.
+    timeout-minutes: 75
     # Holds the signing key. Only `main` may use this environment.
     environment: release-signing
     permissions:
@@ -341,6 +347,7 @@ jobs:
     needs: [release-please, image-manifest]
     if: needs.release-please.outputs.release_created == 'true'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -376,6 +383,7 @@ jobs:
   announce:
     needs: [release-please, image-manifest, archives]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:

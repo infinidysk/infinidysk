@@ -13,6 +13,7 @@ permissions: {}
 jobs:
   wrong-branch:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
       - run: |
           echo "::error::v1 releases run from the v1 branch. Pick v1 under 'Use workflow from', or run: gh workflow run v1-release.yml --ref v1 -f version=<version>"
