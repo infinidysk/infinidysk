@@ -746,6 +746,21 @@ impl Downloads {
         self.lock().background_cap()
     }
 
+    /// Whether any permit from this budget is currently held.
+    pub(crate) fn has_held(&self) -> bool {
+        self.lock().held > 0
+    }
+
+    /// `(background_free, can_admit_background_1, background_total)` read under one lock.
+    pub(crate) fn background_snapshot(&self) -> (usize, bool, usize) {
+        let lanes = self.lock();
+        let cap = lanes.background_cap();
+        let free = lanes.background_free();
+        let admits = cap > 0 && !lanes.has_live_ahead(Lane::Background) && free >= 1;
+        drop(lanes);
+        (free, admits, cap)
+    }
+
     /// Whether [`Self::acquire`] would admit a request in `lane` right now. A read-only
     /// snapshot, not a reservation.
     pub(crate) fn can_acquire(&self, lane: Lane, weight: usize) -> bool {
@@ -1564,11 +1579,42 @@ mod tests {
         assert_eq!(downloads.available_permits(), 2, "headroom stays reserved");
         assert!(!extra_bg.is_finished(), "headroom stays reserved");
         bg.pop();
-        let extra = extra_bg.await.unwrap();
+        let extra = tokio::time::timeout(std::time::Duration::from_millis(200), extra_bg)
+            .await
+            .expect("background waiter wakes once a background permit returns")
+            .unwrap();
         assert!(extra.is_some());
         drop(extra);
         drop(bg);
         assert_eq!(downloads.available_permits(), 8, "no slot leaked");
         assert_eq!(downloads.background_available_permits(), 6);
+    }
+
+    #[tokio::test]
+    async fn background_snapshot_reports_blocked_behind_heavy_playback_waiter() {
+        let downloads = Downloads::with_reserve(8, 0);
+        let held = downloads.acquire(Request::Blocking, 6).await.unwrap();
+        assert_eq!(downloads.background_snapshot(), (2, true, 8));
+
+        let heavy_stream = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 4).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !heavy_stream.is_finished(),
+            "weight-4 playback waits while only 2 slots are free"
+        );
+        // Two slots are free, but background cannot overtake the queued blocking waiter.
+        assert_eq!(downloads.background_snapshot(), (2, false, 8));
+
+        drop(held);
+        let stream = tokio::time::timeout(std::time::Duration::from_millis(200), heavy_stream)
+            .await
+            .expect("heavy playback waiter acquires once held slots return")
+            .unwrap()
+            .unwrap();
+        assert_eq!(downloads.background_snapshot(), (4, true, 8));
+        drop(stream);
     }
 }

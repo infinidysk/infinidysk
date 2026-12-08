@@ -2693,7 +2693,10 @@ async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
         let (client, id) = (Arc::clone(&client), id.clone());
         async move { body(&client, &id).await.map(drop) }
     });
-    p0_arrived.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), p0_arrived)
+        .await
+        .expect("old P0 received the request")
+        .unwrap();
 
     // Replace providers while the in-flight request is still on old P0 (old P1 is idle).
     client.replace([make(replacement.addr().port(), 0, "p2")]);
@@ -2705,7 +2708,10 @@ async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
 
     // Old P0 misses and the request cascades to old P1.
     p0_release.send(()).unwrap();
-    p1_arrived.await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2), p1_arrived)
+        .await
+        .expect("old P1 received the cascaded request")
+        .unwrap();
     assert_eq!(
         client.total_permits(),
         None,
@@ -2713,7 +2719,11 @@ async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
     );
 
     p1_release.send(()).unwrap();
-    fetch.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .expect("cascaded request finished")
+        .unwrap()
+        .unwrap();
     tokio::time::timeout(Duration::from_secs(2), async {
         while client.total_permits() != Some(4) {
             tokio::time::sleep(Duration::from_millis(5)).await;

@@ -104,12 +104,16 @@ struct Known {
 pub struct ProviderBudget {
     /// Background slots free right now on this provider's own admission budget.
     pub pool_free: usize,
+    /// Whether a weight-1 background request would be admitted on this provider's own
+    /// admission budget right now (`false` when full or queued behind higher-priority
+    /// waiters).
+    pub pool_admits: bool,
     /// Total background slots on this provider's own admission budget (`None` while a
     /// replaced budget still holds slots).
     pub pool_total: Option<usize>,
     /// When this provider also draws from a separate shared [`Downloads`] budget:
-    /// `(shared_free, shared_total, provider_ids_sharing_it)`.
-    pub shared: Option<(usize, Option<usize>, Vec<u16>)>,
+    /// `(shared_admits, shared_total, provider_ids_sharing_it)`.
+    pub shared: Option<(bool, Option<usize>, Vec<u16>)>,
 }
 
 struct Entry {
@@ -372,7 +376,7 @@ impl Client {
         let mut in_flight = false;
         retired.retain(|r| match r.upgrade() {
             Some(d) => {
-                if d.available_permits() < d.total_permits() {
+                if d.has_held() {
                     in_flight = true;
                 }
                 true
@@ -493,25 +497,23 @@ impl Client {
         let providers = self.snapshot();
         let entry = providers.iter().find(|e| e.id == provider)?;
         let pool = &entry.provider.pool;
-        let pool_free = pool.own_background_free_permits();
-        let pool_total = (!retired).then(|| pool.own_background_total_permits());
+        let (pool_free, pool_admits, own_total) = pool.own_background_snapshot();
+        let pool_total = (!retired).then_some(own_total);
         let shared = if Arc::ptr_eq(pool.admission(), pool.downloads()) {
             None
         } else {
             let downloads = pool.downloads();
+            let (_, shared_admits, shared_total) = downloads.background_snapshot();
             let peers = providers
                 .iter()
                 .filter(|e| Arc::ptr_eq(e.provider.pool.downloads(), downloads))
                 .map(|e| e.id)
                 .collect();
-            Some((
-                downloads.background_available_permits(),
-                (!retired).then(|| downloads.background_total_permits()),
-                peers,
-            ))
+            Some((shared_admits, (!retired).then_some(shared_total), peers))
         };
         Some(ProviderBudget {
             pool_free,
+            pool_admits,
             pool_total,
             shared,
         })

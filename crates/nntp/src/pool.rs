@@ -1065,16 +1065,11 @@ impl Pool {
         &self.downloads
     }
 
-    /// Slots free for background work on this pool's own admission budget.
-    pub(crate) fn own_background_free_permits(&self) -> usize {
+    /// `(background_free, can_admit_background_1, background_total)` on this pool's own
+    /// admission budget, after syncing any elapsed throttle regrowth.
+    pub(crate) fn own_background_snapshot(&self) -> (usize, bool, usize) {
         self.sync_admission();
-        self.admission.background_available_permits()
-    }
-
-    /// Total slots usable by background work on this pool's own admission budget.
-    pub(crate) fn own_background_total_permits(&self) -> usize {
-        self.sync_admission();
-        self.admission.background_total_permits()
+        self.admission.background_snapshot()
     }
 
     /// Slots free for background work on this pool (bounded by both per-pool reserve and
@@ -2227,17 +2222,19 @@ impl Slot {
             task: task.abort_handle(),
             link,
         });
-        // A throttle set while these connects were pending must not hold below them.
+        // A throttle set while these connects were pending must not hold below them, and
+        // any elapsed regrowth step widens admission for already-parked waiters.
         let mut grew = false;
-        let open = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
-        if state.throttle.is_some() && open > state.limit(config.max_connections) {
-            let limit = open.min(config.max_connections);
+        if state.throttle.is_some() {
+            let regrown = state.limit(config.max_connections);
+            let open = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
+            let limit = open.max(regrown).min(config.max_connections);
             let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
             grew = admission.update_limits(cap, reserve);
             if limit >= config.max_connections {
                 state.throttle = None;
                 throttled.store(false, Ordering::Release);
-            } else {
+            } else if open > regrown {
                 state.throttle = Some((limit, Instant::now()));
             }
         }
@@ -4125,8 +4122,21 @@ mod tests {
         assert_eq!(pool.background_total_permits(), 2);
         assert!(pool.throttled.load(Ordering::Acquire));
 
+        // Fill the throttled budget and park a waiter to prove regrowth wakes it.
+        let held = pool
+            .admission
+            .acquire(downloads::Request::Background, 2)
+            .await
+            .unwrap();
+        let waiter = tokio::spawn({
+            let admission = Arc::clone(&pool.admission);
+            async move { admission.acquire(downloads::Request::Background, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "waiter stays parked while throttled");
+
         // After enough throttle steps to reach max_connections, sync_admission regrows
-        // both admission limits and clears throttle state atomically.
+        // both admission limits, wakes parked waiters, and clears throttle state.
         {
             let mut state = pool.lock();
             let past = Instant::now()
@@ -4138,5 +4148,91 @@ mod tests {
         assert_eq!(pool.background_total_permits(), 6);
         assert!(!pool.throttled.load(Ordering::Acquire));
         assert!(pool.lock().throttle.is_none());
+        let woke = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("sync_admission regrowth wakes parked waiters")
+            .unwrap();
+        assert!(woke.is_some());
+        drop(woke);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn slot_start_syncs_elapsed_throttle_regrowth_and_wakes_waiters() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::with_own_downloads(endpoint, config).unwrap();
+
+        // Open one connection, then simulate a throttle clamped at 1 connection whose
+        // first THROTTLE_STEP has elapsed (regrown limit = 2) before sync_admission ran.
+        pool.lock().reserve(1);
+        assert!(
+            pool.open(pool.slot(None), None)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        );
+
+        let past = Instant::now()
+            .checked_sub(THROTTLE_STEP)
+            .expect("monotonic clock elapsed past 1 throttle step");
+        {
+            let mut state = pool.lock();
+            pool.throttled.store(true, Ordering::Release);
+            let (cap, reserve) = effective_admission(1, config.pipeline_depth);
+            pool.admission.update_limits(cap, reserve);
+            state.throttle = Some((1, past));
+        }
+        let held = pool
+            .admission
+            .acquire(downloads::Request::Background, 2)
+            .await
+            .unwrap();
+        let waiter = tokio::spawn({
+            let admission = Arc::clone(&pool.admission);
+            async move { admission.acquire(downloads::Request::Background, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !waiter.is_finished(),
+            "waiter stays parked at throttled cap"
+        );
+
+        // Opening the second connection brings `open == regrown` (2 == 2): Slot::start
+        // must still widen admission to 4, wake the waiter, and keep the throttle clock.
+        pool.lock().reserve(1);
+        assert!(
+            pool.open(pool.slot(None), None)
+                .await
+                .ok()
+                .flatten()
+                .is_some()
+        );
+
+        assert_eq!(pool.admission.total_permits(), 4);
+        assert_eq!(pool.lock().throttle, Some((1, past)));
+        let woke = tokio::time::timeout(Duration::from_millis(200), waiter)
+            .await
+            .expect("Slot::start wakes waiters when throttle has regrown")
+            .unwrap();
+        assert!(woke.is_some());
+        drop(woke);
+        drop(held);
     }
 }

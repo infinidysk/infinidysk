@@ -1133,21 +1133,21 @@ impl Queue {
             let Some(budget) = self.client.provider_background_budget(provider) else {
                 return false;
             };
-            let pool_saturated = budget.pool_free == 0;
-            let pool_held_up = pool_saturated
-                && self.budget_held_up(window, &[provider], budget.pool_total, false);
-            let (shared_saturated, shared_held_up) = match &budget.shared {
-                Some((free, total, peers)) => {
-                    let saturated = *free == 0;
-                    let held_up = saturated && self.budget_held_up(window, peers, *total, true);
-                    (saturated, held_up)
+            let pool_blocked = !budget.pool_admits;
+            let pool_held_up =
+                pool_blocked && self.budget_held_up(window, &[provider], budget.pool_total, false);
+            let (shared_blocked, shared_held_up) = match &budget.shared {
+                Some((admits, total, peers)) => {
+                    let blocked = !*admits;
+                    let held_up = blocked && self.budget_held_up(window, peers, *total, true);
+                    (blocked, held_up)
                 }
                 None => (false, false),
             };
             if pool_held_up || shared_held_up {
                 return false;
             }
-            pool_saturated || shared_saturated
+            pool_blocked || shared_blocked
         })
     }
 
