@@ -24,7 +24,9 @@ use crate::disk::{Disk, DiskStats, Posted};
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
 
-type Served = Result<Bytes, Arc<Error>>;
+/// Body bytes and whether this call fetched them directly from a provider (not memory,
+/// disk or a joined flight).
+type Served = Result<(Bytes, bool), Arc<Error>>;
 type Fetched = Result<Entry, Arc<Error>>;
 /// A body, and whether it came from the disk tier.
 type Landed = Result<(Entry, bool), Arc<Error>>;
@@ -397,7 +399,7 @@ impl Cache {
         if let Some(entry) = cached {
             if entry.fits(expect) {
                 self.served(&self.memory_hits, &entry.data, Tier::Memory, probe);
-                return Ok(entry.data);
+                return Ok((entry.data, false));
             }
             self.bypass(message_id, &entry, expect, Tier::Memory);
         }
@@ -419,17 +421,18 @@ impl Cache {
             if from_disk {
                 self.served(&self.disk_hits, &entry.data, Tier::Disk, probe);
             }
-            return Ok(entry.data);
+            return Ok((entry.data, !from_disk));
         };
         drop(follow);
         // Another reader's fetch checked its own layout, not this one.
         match landed {
             Ok((entry, _)) if entry.fits(expect) => {
                 self.served(&self.joined, &entry.data, Tier::Shared, probe);
-                Ok(entry.data)
+                Ok((entry.data, false))
             }
             Ok((entry, _)) => {
                 self.bypass(message_id, &entry, expect, Tier::Shared);
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
@@ -440,12 +443,13 @@ impl Cache {
                         progress.as_ref(),
                     )
                     .await;
-                fetched.map(|entry| entry.data)
+                fetched.map(|entry| (entry.data, true))
             }
             // A fetch with another expectation may have rejected a copy that fits this
             // one, as misplaced or behind a provider that failed after it. Only a miss
             // everywhere holds for every expectation.
             Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
@@ -456,7 +460,7 @@ impl Cache {
                         progress.as_ref(),
                     )
                     .await;
-                fetched.map(|entry| entry.data)
+                fetched.map(|entry| (entry.data, true))
             }
             Err(error) => Err(error),
         }
@@ -487,13 +491,16 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         probe: Option<&Probe>,
+        avoid_connection: Option<u32>,
     ) -> Served {
         let fetched = self
             .provided(message_id, expect, false, async {
-                client.provider_hedge(message_id, probe, expect).await
+                client
+                    .provider_hedge_with(message_id, probe, None, expect, avoid_connection)
+                    .await
             })
             .await;
-        fetched.map(|entry| entry.data)
+        fetched.map(|entry| (entry.data, true))
     }
 
     /// The body `request` gets from providers, kept for later readers.
@@ -641,6 +648,14 @@ impl Cache {
 struct Joined {
     expect: Option<Expect>,
     follow: Option<FollowGuard>,
+}
+
+/// A reader that joined a flight and now fetches on its own waits on its own fetch, so
+/// its hedging sees that fetch's stage instead of the finished leader's.
+fn leave(probe: Option<&Probe>) {
+    if let Some(wait) = probe.and_then(|probe| probe.wait.as_ref()) {
+        wait.leave();
+    }
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader

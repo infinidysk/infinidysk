@@ -1471,6 +1471,751 @@ async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
 }
 
 #[tokio::test]
+async fn playback_hedge_avoids_stalled_connection_for_cached_and_uncached_reads() {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 32 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+
+    for cached in [false, true] {
+        // Primary accepts a single connection, greets, and stalls the first BODY reply.
+        let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let primary_port = primary_listener.local_addr().unwrap().port();
+        let primary_task = tokio::spawn(async move {
+            let (mut stream, _) = primary_listener.accept().await.unwrap();
+            stream.write_all(b"200 ready\r\n").await.unwrap();
+            let mut buf = [0u8; 256];
+            let _ = stream.read(&mut buf).await;
+            tokio::time::sleep(Duration::from_secs(5)).await;
+        });
+
+        let backup = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(8);
+        let primary_pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                primary_port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 1,
+                pipeline_depth: 2,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Arc::clone(&downloads),
+        )
+        .unwrap();
+        let backup_pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                backup.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 2,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Arc::clone(&downloads),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([
+            Provider {
+                pool: primary_pool,
+                key: "primary".into(),
+                name: String::new(),
+                priority: 0,
+                backbone: None,
+            },
+            Provider {
+                pool: backup_pool,
+                key: "backup".into(),
+                name: String::new(),
+                priority: 1,
+                backbone: None,
+            },
+        ]));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        let trace = Arc::new(Trace::new(1024));
+        let mut reader = SegmentReader::new(Arc::clone(&client), layout, 1)
+            .with_prewarm(false)
+            .with_trace(Arc::clone(&trace));
+        if cached {
+            reader = reader.with_cache(Arc::new(Cache::new(true, 1024 * 1024)));
+        }
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
+            .await
+            .expect("hedge should rescue playback before primary times out")
+            .unwrap();
+        assert_eq!(out, corpus.data, "cached={cached}");
+        assert!(
+            trace.summary().hedges >= 1,
+            "expected hedge for cached={cached}"
+        );
+        assert_eq!(
+            backup.body_commands(),
+            1,
+            "backup should serve the hedge for cached={cached}"
+        );
+        assert!(
+            client.stats()[0]
+                .connections
+                .iter()
+                .all(|c| c.requests <= 1),
+            "primary's stalled socket must not receive the hedge (cached={cached})"
+        );
+
+        primary_task.abort();
+    }
+}
+
+#[tokio::test]
+async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 4, SIZE);
+    let articles = corpus.articles.clone();
+
+    // Primary sends 222 + first half of every body promptly, then stalls 4 s mid-body,
+    // so later segments never finish ahead of segment 0 (`later == false`).
+    let primary_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let primary_port = primary_listener.local_addr().unwrap().port();
+    let primary_task = tokio::spawn(async move {
+        let mut tasks = Vec::new();
+        while let Ok((stream, _)) = primary_listener.accept().await {
+            let articles = articles.clone();
+            tasks.push(tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if let Some(article) = articles.iter().find(|a| line.contains(&a.message_id)) {
+                        let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                        let _ = write.write_all(head.as_bytes()).await;
+                        let half = article.wire.len() / 2;
+                        let _ = write.write_all(&article.wire[..half]).await;
+                        let _ = write.flush().await;
+                        tokio::time::sleep(Duration::from_secs(4)).await;
+                        let _ = write.write_all(&article.wire[half..]).await;
+                        let _ = write.flush().await;
+                    }
+                }
+            }));
+        }
+        drop(tasks);
+    });
+
+    // Same-priority prewarmed peer is idle and healthy, so `can_hedge` is true.
+    let fast = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(16);
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 2,
+        idle_timeout: Duration::from_secs(60),
+        min_connections: 0,
+    };
+    let primary_pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            primary_port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        config,
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let fast_pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            fast.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        config,
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    fast_pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([
+        Provider {
+            pool: primary_pool,
+            key: "slow".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+        Provider {
+            pool: fast_pool,
+            key: "fast".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        },
+    ]));
+    let (_, layout) = setup(&corpus, &fast);
+    let trace = Arc::new(Trace::new(2048));
+    // Gate later prefetches behind an explicit Notify so `fast` stays idle and `later`
+    // stays false until segment 0 is rescued via spare-capacity hedging.
+    let seg0_id = corpus.articles[0].message_id.clone();
+    let release_later = Arc::new(tokio::sync::Notify::new());
+    let mut reader = SegmentReader::new(client, layout, 4)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace))
+        .with_access(Arc::new({
+            let release_later = Arc::clone(&release_later);
+            move |id| {
+                let blocked = id != seg0_id;
+                let release_later = Arc::clone(&release_later);
+                Box::pin(async move {
+                    if blocked {
+                        release_later.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+        }));
+
+    // Read the first byte from the active partial transfer, proving we are in Transfer.
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_millis(500), reader.read_exact(&mut out[..1]))
+        .await
+        .expect("first partial bytes should arrive promptly")
+        .unwrap();
+    assert_eq!(
+        fast.body_commands(),
+        0,
+        "later prefetches are gated so fast stays idle and later == false"
+    );
+
+    // The rest of segment 0 stalls mid-body; hedging must rescue it before the 4 s stall.
+    tokio::time::timeout(
+        Duration::from_millis(2000),
+        reader.read_exact(&mut out[1..]),
+    )
+    .await
+    .expect("mid-body stall should be hedged before the 4 s stall finishes")
+    .unwrap();
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert!(trace.summary().hedges >= 1);
+    assert!(fast.body_commands() >= 1);
+
+    release_later.notify_waiters();
+    primary_task.abort();
+}
+
+#[tokio::test]
+async fn head_failure_does_not_abort_active_rescue_hedge() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 32 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let article = corpus.articles[0].clone();
+    let head_timed_out = Arc::new(tokio::sync::Notify::new());
+    let release_hedge = Arc::clone(&head_timed_out);
+
+    // Single provider with 2 connections and a 1.5 s timeout (1 s margin past the 500 ms
+    // hedge delay):
+    // - Connection 1 (head) stalls silently until head.task fails with Timeout.
+    // - Connection 2 (hedge) answers only after `trace` confirms head timed out.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn(async move {
+        let (mut first, _) = listener.accept().await.unwrap();
+        first.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = first.read(&mut buf).await;
+
+        let (second, _) = listener.accept().await.unwrap();
+        let rescue = tokio::spawn(async move {
+            let (read, mut write) = second.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            if let Ok(Some(_)) = lines.next_line().await {
+                release_hedge.notified().await;
+                let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                let _ = write.write_all(head.as_bytes()).await;
+                let _ = write.write_all(&article.wire).await;
+                let _ = write.flush().await;
+            }
+        });
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        drop((first, rescue));
+    });
+
+    let downloads = Downloads::new(8);
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(1500),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: corpus.articles[0].message_id.clone(),
+        size: SIZE as u64,
+        expect: None,
+        trusted: false,
+    }]));
+    let trace = Arc::new(Trace::new(1024));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    // Release the hedge reply only after the head fetch has actually timed out.
+    let watcher = tokio::spawn({
+        let trace = Arc::clone(&trace);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < deadline {
+                let done = trace.records().0.iter().any(|record| {
+                    matches!(
+                        record.event,
+                        Event::Segment {
+                            hedge: false,
+                            step: Step::Done {
+                                outcome: infinidysk_core::trace::Outcome::NotRetrieved(_),
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                });
+                if done {
+                    head_timed_out.notify_one();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .expect("active hedge should complete after head fails with Timeout")
+        .unwrap();
+    assert_eq!(out, corpus.data);
+    assert!(trace.summary().hedges >= 1);
+    assert!(trace.summary().hedges_won >= 1);
+
+    watcher.abort();
+    server_task.abort();
+}
+
+/// `wire` with one payload byte changed, so its CRC no longer matches.
+fn corrupted(wire: &[u8]) -> Vec<u8> {
+    let mut wire = wire.to_vec();
+    let mid = wire.len() / 2;
+    let at = (mid..wire.len())
+        .find(|&i| wire[i].is_ascii_alphanumeric())
+        .expect("a yEnc payload holds plain characters");
+    wire[at] = if wire[at] == b'A' { b'B' } else { b'A' };
+    wire
+}
+
+#[tokio::test]
+async fn a_hedge_that_finds_only_a_corrupt_copy_does_not_replace_a_live_head() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let articles = corpus.articles.clone();
+
+    // One provider. Its first connection sends half the body, stalls 1.5 s mid-body,
+    // then completes it intact. Later connections (the hedge's) send a copy whose CRC
+    // fails, so the hedge's only copy is corrupt.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((stream, _)) = listener.accept().await {
+            let articles = articles.clone();
+            let stalls = std::mem::replace(&mut first, false);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Some(article) = articles.iter().find(|a| line.contains(&a.message_id))
+                    else {
+                        continue;
+                    };
+                    let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                    let _ = write.write_all(head.as_bytes()).await;
+                    if stalls {
+                        let half = article.wire.len() / 2;
+                        let _ = write.write_all(&article.wire[..half]).await;
+                        let _ = write.flush().await;
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        let _ = write.write_all(&article.wire[half..]).await;
+                    } else {
+                        let _ = write.write_all(&corrupted(&article.wire)).await;
+                    }
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(16),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: corpus.articles[0].message_id.clone(),
+        size: SIZE as u64,
+        expect: None,
+        trusted: false,
+    }]));
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .expect("the live head should finish after its mid-body stall")
+        .unwrap();
+    assert!(
+        out == corpus.data,
+        "the head's intact copy is served, not filler"
+    );
+    let summary = trace.summary();
+    assert!(summary.hedges >= 1, "the mid-body stall is hedged");
+    assert_eq!(summary.hedges_won, 0, "a corrupt copy never wins");
+
+    server.abort();
+}
+
+/// What a [`scripted`] provider does for one request.
+enum Act {
+    Send(Vec<u8>),
+    Sleep(Duration),
+    Wait(Arc<tokio::sync::Notify>),
+}
+
+/// A one-provider client whose loopback server answers each request on connection `n`
+/// (counted from 0, in accept order) with `script(n, article)`.
+fn scripted(
+    articles: Vec<infinidysk_testkit::Article>,
+    script: impl Fn(usize, &infinidysk_testkit::Article) -> Vec<Act> + Send + Sync + 'static,
+) -> (Arc<Client>, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let script = Arc::new(script);
+    let server = tokio::spawn(async move {
+        let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+        let mut n = 0;
+        while let Ok((stream, _)) = listener.accept().await {
+            let (articles, script, conn) = (articles.clone(), Arc::clone(&script), n);
+            n += 1;
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Some(article) = articles.iter().find(|a| line.contains(&a.message_id))
+                    else {
+                        continue;
+                    };
+                    for act in script(conn, article) {
+                        match act {
+                            Act::Send(bytes) => {
+                                let _ = write.write_all(&bytes).await;
+                                let _ = write.flush().await;
+                            }
+                            Act::Sleep(delay) => tokio::time::sleep(delay).await,
+                            Act::Wait(notify) => notify.notified().await,
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(16),
+    )
+    .unwrap();
+    let client = Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]);
+    (Arc::new(client), server)
+}
+
+fn body_follows(article: &infinidysk_testkit::Article) -> Act {
+    Act::Send(format!("222 0 <{}> body follows\r\n", article.message_id).into_bytes())
+}
+
+fn one_segment(corpus: &Corpus, expect: Option<Expect>) -> Arc<Layout> {
+    Arc::new(Layout::new(vec![Segment {
+        message_id: corpus.articles[0].message_id.clone(),
+        size: (corpus.data.len() / corpus.articles.len()) as u64,
+        expect,
+        trusted: false,
+    }]))
+}
+
+#[tokio::test]
+async fn a_hedge_never_plays_a_copy_posted_somewhere_else() {
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    let wrong = corpus.articles[1].wire.clone();
+    // The head's connection answers late with the right copy. The hedge's connection has
+    // only a copy posted at the second segment's offset.
+    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+        if conn == 0 {
+            vec![
+                Act::Sleep(Duration::from_millis(1200)),
+                body_follows(article),
+                Act::Send(article.wire.clone()),
+            ]
+        } else {
+            vec![body_follows(article), Act::Send(wrong.clone())]
+        }
+    });
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, one_segment(&corpus, Some(Expect::at(0))), 1)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out == corpus.data[..SIZE], "the head's copy is served");
+    assert!(trace.summary().hedges >= 1, "the late reply is hedged");
+    assert_eq!(trace.summary().hedges_won, 0, "a misplaced copy never wins");
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_missing_head_waits_for_the_in_flight_hedge() {
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let hedge_started = Arc::new(tokio::sync::Notify::new());
+    let head_done = Arc::new(tokio::sync::Notify::new());
+    let trigger_head = Arc::clone(&hedge_started);
+    let release_hedge = Arc::clone(&head_done);
+    // The head answers 430 once the hedge is in flight; the hedge finishes only after
+    // `trace` confirms the head returned NotFound.
+    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+        if conn == 0 {
+            vec![
+                Act::Wait(Arc::clone(&trigger_head)),
+                Act::Send(b"430 no such article\r\n".to_vec()),
+            ]
+        } else {
+            let half = article.wire.len() / 2;
+            trigger_head.notify_one();
+            vec![
+                body_follows(article),
+                Act::Send(article.wire[..half].to_vec()),
+                Act::Wait(Arc::clone(&release_hedge)),
+                Act::Send(article.wire[half..].to_vec()),
+            ]
+        }
+    });
+    let trace = Arc::new(Trace::new(1024));
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report: Report = Arc::new(move |index, fault| {
+        let _ = tx.send((index, fault));
+    });
+    let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace))
+        .with_report(report);
+
+    let watcher = tokio::spawn({
+        let trace = Arc::clone(&trace);
+        async move {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
+            while tokio::time::Instant::now() < deadline {
+                let done = trace.records().0.iter().any(|record| {
+                    matches!(
+                        record.event,
+                        Event::Segment {
+                            hedge: false,
+                            step: Step::Done {
+                                outcome: infinidysk_core::trace::Outcome::NotFound,
+                                ..
+                            },
+                            ..
+                        }
+                    )
+                });
+                if done {
+                    head_done.notify_one();
+                    return;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+    });
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out == corpus.data, "the hedge's copy is served, not filler");
+    drop(reader);
+    let reported = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+    assert!(
+        !matches!(reported, Ok(Some(_))),
+        "nothing is reported: {reported:?}"
+    );
+    watcher.abort();
+    server.abort();
+}
+
+#[tokio::test]
+async fn a_reader_joining_a_stalled_transfer_hedges_it() {
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    // The first connection sends part of the body and then stalls well past the test.
+    let (client, server) = scripted(corpus.articles.clone(), |conn, article| {
+        if conn == 0 {
+            vec![
+                body_follows(article),
+                Act::Send(article.wire[..article.wire.len() / 4].to_vec()),
+                Act::Sleep(Duration::from_secs(30)),
+                Act::Send(article.wire[article.wire.len() / 4..].to_vec()),
+            ]
+        } else {
+            vec![body_follows(article), Act::Send(article.wire.clone())]
+        }
+    });
+    let cache = Arc::new(Cache::new(true, 1_000_000));
+    let layout = one_segment(&corpus, None);
+    // The first reader takes one byte and then stops reading, so it never hedges.
+    let mut leader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache));
+    let mut byte = [0; 1];
+    leader.read_exact(&mut byte).await.unwrap();
+
+    let trace = Arc::new(Trace::new(1024));
+    let mut follower = SegmentReader::new(client, layout, 1)
+        .with_prewarm(false)
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace));
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(3), follower.read_to_end(&mut out))
+        .await
+        .expect("the joined reader hedges the stalled transfer")
+        .unwrap();
+    assert!(out == corpus.data);
+    assert!(
+        trace.records().0.iter().any(|record| matches!(
+            record.event,
+            Event::Segment {
+                step: Step::Joined { .. },
+                ..
+            }
+        )),
+        "follower must have joined the stalled leader's flight"
+    );
+    assert!(
+        trace.summary().hedges_won >= 1,
+        "follower must rescue the stalled flight with a hedge"
+    );
+    drop(leader);
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
     let corpus = Corpus::generate(1025, 24, ARTICLE_SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())
