@@ -2026,6 +2026,133 @@ async fn provider_hedge_with_bounds_its_own_hanging_handshake_and_cascades_to_ba
 }
 
 #[tokio::test]
+async fn provider_hedge_with_takes_socket_that_recovers_during_its_own_handshake() {
+    use tokio::io::AsyncReadExt;
+
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let id0 = corpus.articles[0].message_id.clone();
+    let id1 = corpus.articles[1].message_id.clone();
+    let articles = corpus.articles.clone();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        // The first socket holds its request. The second stalls 1 s on its first
+        // request, then answers every request. The hedge's own dial hangs before greeting.
+        let (mut first, _) = listener.accept().await.unwrap();
+        first.write_all(b"200 ready\r\n").await.unwrap();
+        let mut buf = [0u8; 256];
+        let _ = first.read(&mut buf).await;
+        let (second, _) = listener.accept().await.unwrap();
+        let recovering = tokio::spawn(async move {
+            let (read, mut write) = second.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read).lines();
+            let mut stalled = false;
+            while let Some(line) = lines.next_line().await.unwrap() {
+                if !std::mem::replace(&mut stalled, true) {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                }
+                let article = articles
+                    .iter()
+                    .find(|a| line.contains(&a.message_id))
+                    .expect("request names a corpus article");
+                let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                write.write_all(head.as_bytes()).await.unwrap();
+                write.write_all(&article.wire).await.unwrap();
+            }
+        });
+        let (_third, _) = listener.accept().await.unwrap();
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        drop((first, recovering));
+    });
+
+    let downloads = Downloads::new(8);
+    // A 4 s timeout gives the hedge's own dial 2 s of patience.
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(4),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 3,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Arc::clone(&downloads),
+    )
+    .unwrap();
+    // No backup provider: failing over would fail the hedge.
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        ..provider(port, 0, Some("primary"), &downloads)
+    }]));
+
+    let held = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id0.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    let first_id = tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            if let Some(conn) = client.stats()[0].connections.first()
+                && conn.requests == 1
+            {
+                return conn.id;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("first request should be in flight");
+    let recovering = tokio::spawn({
+        let client = Arc::clone(&client);
+        let id = id1.clone();
+        async move { client.body(&id, Workload::Stream, None).await }
+    });
+    // Wait until both sockets are suspected stalled (STALL_SUSPECT_AGE is 500 ms).
+    tokio::time::timeout(Duration::from_secs(1), async {
+        loop {
+            let conns = &client.stats()[0].connections;
+            if conns.len() == 2
+                && conns.iter().all(|c| {
+                    c.requests == 1
+                        && c.phase == Phase::Reply
+                        && c.elapsed >= Duration::from_millis(550)
+                })
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both connections should become suspected stalled");
+
+    // The hedge dials the spare slot itself. The second socket recovers during that
+    // wait, so the hedge takes it instead of failing over to a missing backup.
+    let body = tokio::time::timeout(
+        Duration::from_secs(3),
+        client.provider_hedge_with(&id0, None, None, None, Some(first_id)),
+    )
+    .await
+    .expect("hedge should finish once its own dial times out")
+    .expect("hedge should take the recovered socket");
+    assert_eq!(body.data.as_ref(), &corpus.data[..ARTICLE_SIZE]);
+    let recovered = recovering.await.unwrap().unwrap();
+    assert_eq!(recovered.data.as_ref(), &corpus.data[ARTICLE_SIZE..]);
+
+    held.abort();
+    server.abort();
+}
+
+#[tokio::test]
 async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() {
     use tokio::io::AsyncReadExt;
 

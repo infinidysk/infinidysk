@@ -1247,8 +1247,9 @@ impl Pool {
                     } else {
                         // Joins the pool idle if it ever connects.
                         tokio::spawn(open);
-                        if rescue {
-                            // Nothing healthy to pipeline on: the next provider.
+                        // A rescue fails over unless a live socket recovered during the
+                        // wait; then it selects again and takes that socket.
+                        if rescue && !self.has_fresh_fallback(avoid_connection, stall_age) {
                             return Err(Failure::Request(Error::Unavailable));
                         }
                         impatient = true;
@@ -1285,6 +1286,17 @@ impl Pool {
                 None => changed.await,
             }
         }
+    }
+
+    /// Whether a live socket could take a fresh hedge that avoids `avoid`.
+    fn has_fresh_fallback(&self, avoid: Option<u32>, stall_age: Duration) -> bool {
+        let mut state = self.lock();
+        state.workers.retain(|w| !w.tx.is_closed());
+        let n = state.workers.len();
+        state
+            .workers
+            .iter()
+            .any(|w| fresh_fallback_candidate(w, n, avoid, stall_age))
     }
 
     fn limit(&self, state: &State) -> usize {
