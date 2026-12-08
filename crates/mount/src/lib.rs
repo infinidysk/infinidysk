@@ -30,7 +30,8 @@ use infinidysk_fuse::raw::MountHandle;
 use infinidysk_fuse::raw::prelude::*;
 use infinidysk_fuse::{Errno, Inode, MountOptions, Result};
 use infinidysk_vfs::{
-    Delivery, Handle as File, Kernel, Kind, Node, Origin, ReadFence, ReadLease, ReadStage, Vfs,
+    Delivery, Handle as File, Kernel, Kind, Node, Origin, ReadFence, ReadLease, ReadStage, Removal,
+    Vfs,
 };
 use nix::libc;
 use nix::mount::{MntFlags, MsFlags, umount2};
@@ -1169,12 +1170,64 @@ impl Fs {
         caller_label(process, tid, req.uid, req.gid)
     }
 
-    async fn delete(&self, parent: Inode, name: &OsStr) -> Result<()> {
+    async fn delete(&self, req: &Request, parent: Inode, name: &OsStr, is_dir: bool) -> Result<()> {
         let path = child_path(&self.path(parent)?, name)?;
-        if self.vfs.delete_link(&self.node(&path).await?).await {
-            Ok(())
-        } else {
-            Err(libc::EROFS.into())
+        let node = self.node(&path).await?;
+        if !matches!(node, Node::Item(_)) {
+            return if self.vfs.delete_link(&node).await {
+                Ok(())
+            } else {
+                Err(libc::EROFS.into())
+            };
+        }
+        if !self.vfs.can_remove() {
+            return Err(libc::EROFS.into());
+        }
+        match (is_dir, node.kind() == Kind::Dir) {
+            (false, true) => return Err(libc::EISDIR.into()),
+            (true, false) => return Err(libc::ENOTDIR.into()),
+            _ => {}
+        }
+        let client = self.caller(req).await;
+        match self.vfs.remove(&node, false, Delivery::Fuse, &client).await {
+            Ok(Removal::Removed) => Ok(()),
+            Ok(Removal::NotFound) => Err(libc::ENOENT.into()),
+            Ok(Removal::ReadOnly) => Err(libc::EROFS.into()),
+            Ok(Removal::Refused(reason)) => {
+                debug!(%path, %client, reason, "refused a FUSE delete");
+                Err(libc::EACCES.into())
+            }
+            Ok(Removal::NotEmpty) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "folder is not empty",
+                    "refused a FUSE delete"
+                );
+                Err(libc::ENOTEMPTY.into())
+            }
+            Ok(Removal::NotReady) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "which categories the Arrs use is not known yet",
+                    "refused a FUSE delete"
+                );
+                Err(libc::EAGAIN.into())
+            }
+            Ok(Removal::Busy) => {
+                debug!(
+                    %path,
+                    %client,
+                    reason = "the file is being read",
+                    "refused a FUSE delete"
+                );
+                Err(libc::EBUSY.into())
+            }
+            Err(error) => {
+                warn!(%path, %client, reason = %error, "FUSE delete failed");
+                Err(libc::EIO.into())
+            }
         }
     }
 
@@ -1191,6 +1244,15 @@ impl Fs {
         let (kind, perm, nlink) = match node.kind() {
             // Owner- and group-writable so the kernel lets apps delete links in it.
             Kind::Dir if matches!(node, Node::Links(Some(_))) => (FileType::Directory, 0o775, 2),
+            // With `client-delete` on, categories and download folders under `/content` are
+            // writable so the kernel forwards `unlink` and `rmdir`; `/content` stays `0o555`
+            // so categories cannot be removed.
+            Kind::Dir
+                if self.vfs.can_remove()
+                    && matches!(node, Node::Item(item) if item.path.starts_with("/content/")) =>
+            {
+                (FileType::Directory, 0o775, 2)
+            }
             Kind::Dir => (FileType::Directory, 0o555, 2),
             // Writable mode so .NET apps (Arr) never see ReadOnly and chmod before a move.
             Kind::File => (FileType::RegularFile, 0o644, 1),
@@ -1332,13 +1394,13 @@ impl Filesystem for Fs {
 
     async fn unlink(&self, req: Request, parent: Inode, name: &OsStr) -> Result<()> {
         let started = Instant::now();
-        let result = guarded("unlink", self.delete(parent, name)).await;
+        let result = guarded("unlink", self.delete(&req, parent, name, false)).await;
         self.traced(&req, "unlink", parent, None, Some(name), started, result)
     }
 
     async fn rmdir(&self, req: Request, parent: Inode, name: &OsStr) -> Result<()> {
         let started = Instant::now();
-        let result = guarded("rmdir", self.delete(parent, name)).await;
+        let result = guarded("rmdir", self.delete(&req, parent, name, true)).await;
         self.traced(&req, "rmdir", parent, None, Some(name), started, result)
     }
 
@@ -2190,5 +2252,175 @@ mod tests {
         })
         .await;
         assert_eq!(result.err().map(libc::c_int::from), Some(-libc::EIO));
+    }
+
+    #[tokio::test]
+    async fn fuse_client_delete_maps_modes_and_outcomes() {
+        use infinidysk_core::ItemKind;
+        use infinidysk_db::{Item, UnownedDelete};
+
+        let fs = test_fs().await;
+        let db = fs.vfs.db().clone();
+        let content = db.item_by_path("/content").await.unwrap().unwrap();
+        let cat = Item::child(&content, "backlog", ItemKind::Directory).unwrap();
+        let job = Item::child(&cat, "my-job", ItemKind::Directory).unwrap();
+        let file = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+        let refused = Item::child(&cat, "refused", ItemKind::Directory).unwrap();
+        let not_ready = Item::child(&cat, "not-ready", ItemKind::Directory).unwrap();
+        let busy = Item::child(&cat, "busy", ItemKind::Directory).unwrap();
+        let gone = Item::child(&cat, "gone", ItemKind::Directory).unwrap();
+        let job_id = job.id;
+        let file_id = file.id;
+        db.insert(
+            &[
+                cat.clone(),
+                job.clone(),
+                file,
+                refused,
+                not_ready,
+                busy,
+                gone,
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let (content_ino, cat_ino, job_ino) = {
+            let mut table = lock(&fs.inodes);
+            (
+                table.remember("/content"),
+                table.remember("/content/backlog"),
+                table.remember("/content/backlog/my-job"),
+            )
+        };
+        let errno = |r: Result<()>| r.err().map(libc::c_int::from);
+
+        // Without the experiment: every directory under `/content` stays `0o555`, and deletes answer `EROFS`.
+        assert_eq!(
+            fs.attr(content_ino, &Node::Item(content.clone())).perm,
+            0o555
+        );
+        assert_eq!(fs.attr(cat_ino, &Node::Item(cat.clone())).perm, 0o555);
+        assert_eq!(fs.attr(job_ino, &Node::Item(job.clone())).perm, 0o555);
+        assert_eq!(
+            errno(
+                fs.unlink(Request::default(), job_ino, OsStr::new("a.mkv"))
+                    .await
+            ),
+            Some(-libc::EROFS)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::EROFS)
+        );
+
+        // Install a remover backed by `delete_unowned_exact` (plus sentinel folders for each error mapping).
+        let remover_db = db.clone();
+        fs.vfs
+            .set_remover(Box::new(move |item, recursive, delivery, _| {
+                assert!(!recursive, "FUSE deletes are never recursive");
+                assert_eq!(delivery, Delivery::Fuse);
+                let db = remover_db.clone();
+                Box::pin(async move {
+                    match item.name.as_str() {
+                        "refused" => Ok(Removal::Refused("an Arr uses this category")),
+                        "not-ready" => Ok(Removal::NotReady),
+                        "busy" => Ok(Removal::Busy),
+                        "gone" => Ok(Removal::NotFound),
+                        _ => Ok(
+                            match db.delete_unowned_exact(item.id, recursive, None).await? {
+                                UnownedDelete::Removed => Removal::Removed,
+                                UnownedDelete::NotFound => Removal::NotFound,
+                                UnownedDelete::NotEmpty => Removal::NotEmpty,
+                                UnownedDelete::Owned => {
+                                    Removal::Refused("an Arr imported this download")
+                                }
+                            },
+                        ),
+                    }
+                })
+            }));
+
+        // With the experiment on: `/content` stays `0o555`; categories and folders below become `0o775`.
+        assert_eq!(fs.attr(content_ino, &Node::Item(content)).perm, 0o555);
+        assert_eq!(fs.attr(cat_ino, &Node::Item(cat)).perm, 0o775);
+        assert_eq!(fs.attr(job_ino, &Node::Item(job)).perm, 0o775);
+
+        // POSIX file/dir checks and depth guard.
+        assert_eq!(
+            errno(
+                fs.unlink(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::EISDIR)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), job_ino, OsStr::new("a.mkv"))
+                    .await
+            ),
+            Some(-libc::ENOTDIR)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), content_ino, OsStr::new("backlog"))
+                    .await
+            ),
+            Some(-libc::EACCES)
+        );
+
+        // Outcome errno mappings.
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("refused"))
+                    .await
+            ),
+            Some(-libc::EACCES)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("not-ready"))
+                    .await
+            ),
+            Some(-libc::EAGAIN)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("busy"))
+                    .await
+            ),
+            Some(-libc::EBUSY)
+        );
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("gone"))
+                    .await
+            ),
+            Some(-libc::ENOENT)
+        );
+
+        // `rmdir` on a non-empty folder answers `ENOTEMPTY`; unlinking its file leaves the folder so `rmdir` succeeds.
+        assert_eq!(
+            errno(
+                fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+                    .await
+            ),
+            Some(-libc::ENOTEMPTY)
+        );
+        assert!(db.item(file_id).await.unwrap().is_some());
+        fs.unlink(Request::default(), job_ino, OsStr::new("a.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(db.item(file_id).await.unwrap(), None);
+        assert!(db.item(job_id).await.unwrap().is_some());
+        fs.rmdir(Request::default(), cat_ino, OsStr::new("my-job"))
+            .await
+            .unwrap();
+        assert_eq!(db.item(job_id).await.unwrap(), None);
+        db.close().await;
     }
 }

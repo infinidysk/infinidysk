@@ -1,11 +1,11 @@
-//! Deletes downloads a client asks to delete over `WebDAV`, while the `client-delete`
+//! Deletes downloads a client asks to delete over `WebDAV` or FUSE, while the `client-delete`
 //! experiment is on: only in categories no Arr uses, and never what an Arr imported.
 //! [`infinidysk_vfs::Vfs::remove`] checks the path and open readers first.
 
 use std::sync::Arc;
 
 use infinidysk_db::{Db, Item, UnownedDelete};
-use infinidysk_vfs::{Removal, Remover};
+use infinidysk_vfs::{Delivery, Removal, Remover};
 use tokio::sync::RwLock;
 
 use crate::arr::Discovery;
@@ -22,15 +22,17 @@ pub struct Parts {
 /// The remover to install with [`infinidysk_vfs::Vfs::set_remover`].
 pub fn remover(parts: Parts) -> Remover {
     let parts = Arc::new(parts);
-    Box::new(move |item, client| {
+    Box::new(move |item, recursive, delivery, client| {
         let parts = Arc::clone(&parts);
-        Box::pin(async move { remove(&parts, item, client).await })
+        Box::pin(async move { remove(&parts, item, recursive, delivery, client).await })
     })
 }
 
 async fn remove(
     parts: &Parts,
     item: Item,
+    recursive: bool,
+    delivery: Delivery,
     client: String,
 ) -> Result<Removal, infinidysk_vfs::Error> {
     // The folders "remove unread downloads" protects: categories an Arr downloads into,
@@ -76,19 +78,21 @@ async fn remove(
     let forget_history = (item.path == job_dir).then_some(job).flatten();
     match parts
         .db
-        .delete_unowned_exact(item.id, forget_history)
+        .delete_unowned_exact(item.id, recursive, forget_history)
         .await?
     {
         UnownedDelete::Removed => {}
         UnownedDelete::NotFound => return Ok(Removal::NotFound),
+        UnownedDelete::NotEmpty => return Ok(Removal::NotEmpty),
         UnownedDelete::Owned => return Ok(Removal::Refused("an Arr imported this download")),
     }
     tracing::info!(
         path = %item.path,
+        delivery = delivery.label(),
         client,
         files = stats.files,
         bytes = stats.bytes,
-        "deleted over WebDAV"
+        "deleted by a client"
     );
     Ok(Removal::Removed)
 }
