@@ -334,12 +334,14 @@ async fn containment_sidecar_caps_and_single_counting_hold() {
     symlink(&outside, &nzbs).unwrap();
     assert!(paths(&dir).local("/config/.nzbs/1-1.nzbz").is_none());
 
-    // A v3 file whose store cannot be read counts once in files(), not twice.
+    // A v3 file whose store cannot be read counts once in files(), not twice,
+    // and its valid sidecar UUID does not count as carried over.
     let s = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
         .await
         .unwrap();
     assert_eq!(s.v1 + s.v3, 14);
     assert_eq!(s.files(), 14);
+    assert_eq!(s.ids, 0);
     assert!(!s.failures.is_empty());
 
     // Oversized .meta.id sidecar marks bad_id instead of loading unbounded bytes.

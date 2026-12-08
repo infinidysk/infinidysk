@@ -229,11 +229,10 @@ impl Walk {
                 Ok(bytes) => Some(String::from_utf8(bytes).unwrap_or_default()),
                 Err(_) => Some(String::new()),
             },
-            Ok(_) => Some(String::new()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 (!meta.nzbdav_id.is_empty()).then(|| meta.nzbdav_id.clone())
             }
-            Err(_) => Some(String::new()),
+            Ok(_) | Err(_) => Some(String::new()),
         };
         let id = recorded
             .as_deref()

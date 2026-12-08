@@ -83,7 +83,9 @@ impl Survey {
             Some(super::Format::V3) => self.v3 += 1,
             None => self.unreadable += 1,
         }
-        if let Some(id) = file.id {
+        if matches!(file.outcome, Outcome::File(_) | Outcome::Probe)
+            && let Some(id) = file.id
+        {
             if seen.insert(id) {
                 self.ids += 1;
             } else {
@@ -307,16 +309,68 @@ fn top_level_collisions(root: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Reads the database counts the report shows.
+/// Reads the database counts the report shows without writing to the source folder.
+///
+/// When no `-wal` sidecar exists, opens with `immutable=true` so SQLite does not try to
+/// create `-wal`/`-shm` files on a read-only mount or mutate a writable folder. When a
+/// `-wal` sidecar exists, copies the database and its sidecars to a temporary folder so
+/// committed WAL transactions are still read without touching the source.
 async fn database(s: &mut Survey, path: &Path) -> Result<(), Error> {
     if !path.is_file() {
         return Err(Error::NoDatabase(path.to_owned()));
     }
-    let mut db = SqliteConnectOptions::new()
-        .filename(path)
-        .read_only(true)
-        .connect()
-        .await?;
+    let wal_path = {
+        let mut os = path.as_os_str().to_owned();
+        os.push("-wal");
+        PathBuf::from(os)
+    };
+    let snapshot_dir = if wal_path.is_file() {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-altmount-db-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).map_err(|_| Error::NoDatabase(path.to_owned()))?;
+        let name = path
+            .file_name()
+            .ok_or_else(|| Error::NoDatabase(path.to_owned()))?;
+        let copy_if_present = |suffix: &str| -> std::io::Result<()> {
+            let mut src = path.as_os_str().to_owned();
+            src.push(suffix);
+            let src = PathBuf::from(src);
+            if src.is_file() {
+                let mut dst = name.to_owned();
+                dst.push(suffix);
+                std::fs::copy(&src, dir.join(dst))?;
+            }
+            Ok(())
+        };
+        if std::fs::copy(path, dir.join(name)).is_err()
+            || copy_if_present("-wal").is_err()
+            || copy_if_present("-shm").is_err()
+        {
+            let _ = std::fs::remove_dir_all(&dir);
+            return Err(Error::NoDatabase(path.to_owned()));
+        }
+        Some((dir, name.to_owned()))
+    } else {
+        None
+    };
+    let options = match &snapshot_dir {
+        Some((dir, name)) => SqliteConnectOptions::new()
+            .filename(dir.join(name))
+            .read_only(true),
+        None => SqliteConnectOptions::new()
+            .filename(path)
+            .read_only(true)
+            .immutable(true),
+    };
+    let res = read_database_counts(s, options).await;
+    if let Some((dir, _)) = snapshot_dir {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    res
+}
+
+async fn read_database_counts(s: &mut Survey, options: SqliteConnectOptions) -> Result<(), Error> {
+    let mut db = options.connect().await?;
     let count = |n: i64| u64::try_from(n).unwrap_or_default();
     s.migration =
         sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")

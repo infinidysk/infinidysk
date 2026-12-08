@@ -26,6 +26,48 @@ const PLACEHOLDER: &str = "altmount-gap-";
 const MAX_STORE: usize = 512 << 20;
 /// Maximum segments allowed in a single file after expanding runs.
 const MAX_SEGMENTS: usize = 1_000_000;
+/// Maximum protobuf fields decoded per message tree before rejecting as oversized.
+const MAX_PROTO_FIELDS: usize = MAX_SEGMENTS + 4096;
+/// Maximum aggregate Message-ID bytes cloned while expanding a single file.
+const MAX_ID_BYTES: usize = 64 << 20;
+
+/// Counts fields in a protobuf wire buffer (and optionally one nested level of a given
+/// length-delimited tag) without allocating, rejecting inputs past `MAX_PROTO_FIELDS`.
+fn check_proto_budget(mut buf: &[u8], nested_tag: Option<u32>) -> Result<(), &'static str> {
+    let mut fields = 0usize;
+    let ctx = prost::encoding::DecodeContext::default();
+    while !buf.is_empty() {
+        let (tag, wire_type) =
+            prost::encoding::decode_key(&mut buf).map_err(|_| "unreadable metadata")?;
+        fields += 1;
+        if fields > MAX_PROTO_FIELDS {
+            return Err("the file has too many segments");
+        }
+        if nested_tag == Some(tag) && wire_type == prost::encoding::WireType::LengthDelimited {
+            let len = prost::encoding::decode_varint(&mut buf)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= buf.len())
+                .ok_or("unreadable metadata")?;
+            let (mut inner, rest) = buf.split_at(len);
+            buf = rest;
+            while !inner.is_empty() {
+                let (inner_tag, inner_wt) =
+                    prost::encoding::decode_key(&mut inner).map_err(|_| "unreadable metadata")?;
+                fields += 1;
+                if fields > MAX_PROTO_FIELDS {
+                    return Err("the file has too many segments");
+                }
+                prost::encoding::skip_field(inner_wt, inner_tag, &mut inner, ctx.clone())
+                    .map_err(|_| "unreadable metadata")?;
+            }
+        } else {
+            prost::encoding::skip_field(wire_type, tag, &mut buf, ctx.clone())
+                .map_err(|_| "unreadable metadata")?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -134,11 +176,16 @@ impl Flat {
         Ok(Self { segments, entries })
     }
 
-    fn get(&self, index: i64, decoded: i64) -> Result<Seg, &'static str> {
+    fn get(&self, index: i64, decoded: i64, id_bytes: &mut usize) -> Result<Seg, &'static str> {
         let (id, bytes, entry, i) = usize::try_from(index)
             .ok()
             .and_then(|i| self.segments.get(i))
             .ok_or("a segment points outside its shared store")?;
+        let next_bytes = id_bytes
+            .checked_add(id.len())
+            .filter(|&n| n <= MAX_ID_BYTES)
+            .ok_or("the file has too many segments")?;
+        *id_bytes = next_bytes;
         let size = if decoded == 0 { *bytes } else { decoded };
         let end = size
             .checked_sub(1)
@@ -157,8 +204,8 @@ impl Flat {
             .unwrap_or(0)
     }
 
-    fn by_ref(&self, r: &SegmentRef) -> Result<Seg, &'static str> {
-        let whole = self.get(r.store_index, r.decoded_bytes)?;
+    fn by_ref(&self, r: &SegmentRef, id_bytes: &mut usize) -> Result<Seg, &'static str> {
+        let whole = self.get(r.store_index, r.decoded_bytes, id_bytes)?;
         let mut seg = Seg::new(
             whole.id,
             i64::from(whole.size),
@@ -170,7 +217,12 @@ impl Flat {
         Ok(seg)
     }
 
-    fn by_run(&self, run: &SegmentRun, out: &mut Vec<(i64, Seg)>) -> Result<(), &'static str> {
+    fn by_run(
+        &self,
+        run: &SegmentRun,
+        out: &mut Vec<(i64, Seg)>,
+        id_bytes: &mut usize,
+    ) -> Result<(), &'static str> {
         let count = usize::try_from(run.count)
             .ok()
             .filter(|_| run.base_store_index >= 0)
@@ -188,7 +240,7 @@ impl Flat {
             return Err("the file has too many segments");
         }
         for index in run.base_store_index..end {
-            out.push((index, self.get(index, run.decoded_bytes)?));
+            out.push((index, self.get(index, run.decoded_bytes, id_bytes)?));
         }
         Ok(())
     }
@@ -212,6 +264,7 @@ impl Stores {
         }
         let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
         let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
+        check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
         let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
         let flat = Arc::new(Flat::new(store)?);
         self.last = Some((path.to_owned(), Arc::clone(&flat)));
@@ -238,6 +291,7 @@ pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
         Some(body) => (Format::V3, body),
         None => (Format::V1, bytes.as_slice()),
     };
+    check_proto_budget(body, None)?;
     let meta = FileMetadata::decode(body).map_err(|_| BAD)?;
     Ok((format, meta))
 }
@@ -271,9 +325,16 @@ fn inline(segments: &[SegmentData]) -> Result<Vec<Seg>, &'static str> {
     if segments.len() > MAX_SEGMENTS {
         return Err("the file has too many segments");
     }
+    let mut id_bytes = 0usize;
     segments
         .iter()
-        .map(|s| Seg::new(s.id.clone(), s.segment_size, s.start_offset, s.end_offset))
+        .map(|s| {
+            id_bytes = id_bytes
+                .checked_add(s.id.len())
+                .filter(|&n| n <= MAX_ID_BYTES)
+                .ok_or("the file has too many segments")?;
+            Seg::new(s.id.clone(), s.segment_size, s.start_offset, s.end_offset)
+        })
         .collect()
 }
 
@@ -291,13 +352,14 @@ fn resolve(
         .local(&meta.store_ref)
         .ok_or("its shared store is outside the altmount folder")?;
     let flat = stores.get(&path)?;
+    let mut id_bytes = 0usize;
     let mut indexed = Vec::with_capacity(meta.segment_refs.len());
     for r in &meta.segment_refs {
-        indexed.push((r.store_index, flat.by_ref(r)?));
+        indexed.push((r.store_index, flat.by_ref(r, &mut id_bytes)?));
     }
     if !meta.segment_runs.is_empty() {
         for run in &meta.segment_runs {
-            flat.by_run(run, &mut indexed)?;
+            flat.by_run(run, &mut indexed, &mut id_bytes)?;
         }
         if !meta.segment_refs.is_empty() {
             indexed.sort_by_key(|(index, _)| *index);
@@ -334,7 +396,8 @@ fn missing(meta: &FileMetadata, segs: &[Seg]) -> Result<Vec<u32>, &'static str> 
     is_missing
         .into_iter()
         .enumerate()
-        .filter_map(|(i, m)| m.then(|| u32::try_from(i).map_err(|_| HOLE)))
+        .filter(|&(_, m)| m)
+        .map(|(i, _)| u32::try_from(i).map_err(|_| HOLE))
         .collect()
 }
 
@@ -437,6 +500,7 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
     }
     let count = runs.len();
     let mut parts = Vec::with_capacity(count);
+    let mut missing_cursor = 0usize;
     for (n, run) in runs.into_iter().enumerate() {
         let (first_index, first) = run[0];
         let at = first.at.map_or(0, |a| a.1);
@@ -447,18 +511,28 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
         };
         let span: u64 = run.iter().map(|(_, s)| u64::from(s.size)).sum();
         let tail = run.last().map_or(0, |(_, s)| u64::from(s.size) - s.end - 1);
-        let local = |i: u32| {
-            usize::try_from(i)
-                .ok()
-                .and_then(|i| i.checked_sub(first_index))
-                .filter(|&i| i < run.len())
-                .and_then(|i| u32::try_from(i).ok())
-        };
+        let run_end = first_index + run.len();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < first_index)
+        {
+            missing_cursor += 1;
+        }
+        let mut run_missing = Vec::new();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < run_end)
+        {
+            if let Ok(idx) = usize::try_from(missing[missing_cursor])
+                && let Ok(local) = u32::try_from(idx - first_index)
+            {
+                run_missing.push(local);
+            }
+            missing_cursor += 1;
+        }
         parts.push(FilePart {
             segments: Segments {
                 items: run.iter().map(|(_, s)| segment(s)).collect(),
                 sizes_trusted: true,
-                missing: missing.iter().filter_map(|&i| local(i)).collect(),
+                missing: run_missing,
                 corrupt: Vec::new(),
             },
             offset,
@@ -784,6 +858,49 @@ mod tests {
             panic!()
         };
         assert_eq!(file.segments.missing, [0, 1, 2]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn proto_object_budget_and_expanded_id_bytes_are_bounded() {
+        // Repeated empty SegmentData (tag 9, length 0) past MAX_PROTO_FIELDS fails before decode.
+        let mut wire = Vec::with_capacity((MAX_PROTO_FIELDS + 1) * 2);
+        for _ in 0..=MAX_PROTO_FIELDS {
+            wire.extend_from_slice(&[0x4a, 0x00]);
+        }
+        assert_eq!(
+            check_proto_budget(&wire, None),
+            Err("the file has too many segments")
+        );
+
+        // One 1 MiB ID referenced 65 times exceeds MAX_ID_BYTES (64 MiB) before cloning.
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: vec![NzbSeg {
+                    id: "x".repeat(1 << 20),
+                    number: 1,
+                    bytes: 100,
+                }],
+                ..NzbFileEntry::default()
+            }],
+        };
+        let raw = store.encode_to_vec();
+        let compressed = zstd::bulk::compress(&raw, 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let refs = vec![
+            SegmentRef {
+                store_index: 0,
+                start_offset: 0,
+                end_offset: 9,
+                decoded_bytes: 10,
+            };
+            65
+        ];
+        assert_eq!(
+            failed(Format::V3, &v3(refs, Vec::new(), 650), &dir),
+            "the file has too many segments"
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
