@@ -504,6 +504,8 @@ enum FetchOutcome<'a> {
 struct AdmissionBudget<'a> {
     stream: bool,
     demand: Option<&'a Demand>,
+    /// A transport retry holding a recovery probe: blocking whatever `demand` says.
+    probing: bool,
     remaining: Duration,
     /// When the active blocking admission interval started, paired with its epoch.
     started: Option<(tokio::time::Instant, u64)>,
@@ -514,6 +516,7 @@ impl<'a> AdmissionBudget<'a> {
         Self {
             stream,
             demand,
+            probing: false,
             remaining,
             started: None,
         }
@@ -526,24 +529,27 @@ impl<'a> AdmissionBudget<'a> {
         if !self.stream {
             return None;
         }
-        let epoch = match self.demand {
+        // Demand epochs start at 1, so 0 marks an interval that is always blocking.
+        let (epoch, since) = match self.demand.filter(|_| !self.probing) {
             Some(demand) => {
-                let Some(epoch) = demand.blocking_epoch() else {
+                let Some((epoch, since)) = demand.blocking_since() else {
                     self.started = None;
                     return None;
                 };
-                epoch
+                (epoch, Some(since))
             }
-            None => 0,
+            None => (0, None),
         };
         let started = match self.started {
             Some((started, active)) if active == epoch => started,
-            _ => {
-                let now = tokio::time::Instant::now();
-                self.started = Some((now, epoch));
-                now
+            // A newer blocking interval began while this attempt waited on the old
+            // deadline: its deadline runs from the promotion, not from this check.
+            Some((previous, _)) => {
+                since.map_or_else(tokio::time::Instant::now, |since| since.max(previous))
             }
+            None => tokio::time::Instant::now(),
         };
+        self.started = Some((started, epoch));
         Some(started + self.remaining)
     }
 
@@ -988,6 +994,9 @@ impl Pool {
             // A transport retry holding an active recovery probe runs in the blocking
             // lane so it finishes promptly instead of holding the probe in read-ahead.
             let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe);
+            // Its playback deadline covers the permit and worker waits as one interval;
+            // a background probe keeps waiting in its own lane.
+            budget.probing = probing_retry;
             let fresh = tag.fresh.then(|| {
                 let wait_limit = if tag.avoid_connection.is_some() {
                     FRESH_FALLBACK_WAIT
@@ -1034,12 +1043,7 @@ impl Pool {
             };
             tokio::pin!(acquire);
             let download = loop {
-                let deadline = if probing_retry {
-                    Some(tokio::time::Instant::now() + budget.remaining)
-                } else {
-                    budget.sync()
-                };
-                if let Some(deadline) = deadline {
+                if let Some(deadline) = budget.sync() {
                     match tokio::time::timeout_at(deadline, &mut acquire).await {
                         Ok(Some(permit)) => break permit,
                         Ok(None) => {
@@ -1052,10 +1056,9 @@ impl Pool {
                             };
                         }
                         Err(_)
-                            if probing_retry
-                                || budget.sync().is_some_and(|current| {
-                                    tokio::time::Instant::now() >= current
-                                }) =>
+                            if budget
+                                .sync()
+                                .is_some_and(|current| tokio::time::Instant::now() >= current) =>
                         {
                             return match attempt {
                                 Some(attempt) => FetchOutcome::Finished(
@@ -1275,6 +1278,7 @@ impl Pool {
                 AdmissionBudget {
                     stream: true,
                     demand: None,
+                    probing: false,
                     remaining: deadline.saturating_duration_since(now),
                     started: Some((now, 0)),
                 }
@@ -2138,6 +2142,52 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_deadline_runs_from_the_promotion_a_wait_notices_late() {
+        let wait = Duration::from_secs(10);
+        let demand = Demand::read_ahead();
+        let mut budget = AdmissionBudget::new(true, Some(&demand), wait);
+        let reader_a = demand.block();
+        assert!(budget.sync().is_some());
+        drop(reader_a);
+        let promoted = tokio::time::Instant::now();
+        let _reader_b = demand.block();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let deadline = budget.sync().unwrap();
+        assert!(
+            deadline >= promoted + wait,
+            "never before the new interval's budget"
+        );
+        assert!(
+            deadline + Duration::from_millis(20) <= tokio::time::Instant::now() + wait,
+            "the new interval started at the promotion, not when the wait noticed it"
+        );
+    }
+
+    #[tokio::test]
+    async fn probing_retry_spends_one_playback_interval_and_never_times_out_background() {
+        let wait = Duration::from_secs(10);
+        let demand = Demand::read_ahead();
+        let mut background = AdmissionBudget::new(false, Some(&demand), wait);
+        background.probing = true;
+        assert_eq!(
+            background.sync(),
+            None,
+            "background probe waits in its lane"
+        );
+
+        let mut playback = AdmissionBudget::new(true, Some(&demand), wait);
+        playback.probing = true;
+        let permit_wait = playback.sync().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            playback.sync(),
+            Some(permit_wait),
+            "worker selection shares the permit wait's deadline"
+        );
+        assert!(playback.watch().is_none());
+    }
 
     #[tokio::test]
     async fn expired_admission_reuses_an_idle_connection_but_never_opens_one() {

@@ -76,6 +76,9 @@ struct DemandState {
     /// Incremented each time `blockers` transitions `0 -> 1` so admission budgets start
     /// a fresh deadline for each blocking interval after an intervening demotion.
     epoch: u64,
+    /// When the current `epoch` started, so a wait that notices a newer blocking
+    /// interval late still charges its deadline from the promotion.
+    since: Option<tokio::time::Instant>,
     /// Monotonic token distinguishing successive [`Demand::follow`] attachments.
     follow_token: u64,
     /// Queue holding this fetch's waiter (in `readahead` or `blocking`), if queued.
@@ -143,6 +146,7 @@ impl Demand {
             promoted: Notify::new(),
             state: Mutex::new(DemandState {
                 epoch: 1,
+                since: Some(tokio::time::Instant::now()),
                 ..DemandState::default()
             }),
         }))
@@ -156,11 +160,20 @@ impl Demand {
 
     /// The current blocking interval's identity if blocking, or `None` if read-ahead.
     /// Changes only when a new blocking interval starts after a demotion (`0 -> 1`).
+    #[cfg(test)]
     pub(crate) fn blocking_epoch(&self) -> Option<u64> {
+        self.blocking_since().map(|(epoch, _)| epoch)
+    }
+
+    /// The current blocking interval's identity and start, or `None` if read-ahead.
+    pub(crate) fn blocking_since(&self) -> Option<(u64, tokio::time::Instant)> {
         let state = self.lock();
-        let epoch = self.is_blocking().then_some(state.epoch);
+        let now = tokio::time::Instant::now();
+        let since = self
+            .is_blocking()
+            .then(|| (state.epoch, state.since.map_or(now, |since| since.min(now))));
         drop(state);
-        epoch
+        since
     }
 
     /// Completes once this fetch is blocking (immediately if already blocking).
@@ -185,6 +198,7 @@ impl Demand {
             let prev = self.0.blockers.fetch_add(1, Ordering::AcqRel);
             if prev == 0 {
                 state.epoch += 1;
+                state.since = Some(tokio::time::Instant::now());
                 let leader = state
                     .blocked_leader
                     .is_none()
