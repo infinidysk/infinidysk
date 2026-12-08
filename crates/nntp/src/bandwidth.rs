@@ -39,6 +39,11 @@ impl Bandwidth {
         }
     }
 
+    /// Whether a download rate limit is currently active.
+    pub(crate) fn is_limited(&self) -> bool {
+        self.rate.load(Ordering::Relaxed) != 0
+    }
+
     /// Waits until `bytes` already read fit under the limit. Callers queue in order.
     pub(crate) async fn take(&self, bytes: u64) {
         loop {
