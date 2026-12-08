@@ -22,6 +22,7 @@ use infinidysk_nntp::{
     Blocker, Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
 };
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
+use tokio::runtime::Handle;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep, sleep_until};
@@ -523,6 +524,9 @@ pub struct SegmentReader {
     /// The head segment whose whole body differs from streamed bytes the reader
     /// already took; the read fails once and the next is served from the whole body.
     diverged: Option<usize>,
+    /// Runtime the fetches run on, so a CRC observer started from `Drop` outside it
+    /// can still be spawned.
+    runtime: Option<Handle>,
 }
 
 impl SegmentReader {
@@ -570,6 +574,7 @@ impl SegmentReader {
             waiting: None,
             sampled: None,
             diverged: None,
+            runtime: None,
         }
     }
 
@@ -798,7 +803,11 @@ impl SegmentReader {
             }
             return;
         }
-        tokio::spawn(async move {
+        // The reader may be dropped outside the runtime its fetches run on.
+        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
+            return;
+        };
+        runtime.spawn(async move {
             if let Ok(Err(error)) = task.await
                 && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
             {
@@ -845,6 +854,9 @@ impl SegmentReader {
     }
 
     fn schedule(&mut self, read_index: usize) {
+        if self.runtime.is_none() {
+            self.runtime = Handle::try_current().ok();
+        }
         let ahead = self.ahead();
         // The segment being read is always fetched, even past the range end.
         let end = self.end.max(read_index + 1).min(self.layout.segments.len());
