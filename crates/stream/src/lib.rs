@@ -405,17 +405,33 @@ impl Partial {
     /// Bytes received so far that may be served.
     fn poll(&mut self, cx: &mut Context<'_>) -> usize {
         while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
-            self.latest = Some(Arc::clone(&streamed));
-            match &self.body {
-                Some(body) if Arc::ptr_eq(body, &streamed) => {}
-                // A retry, on this provider or another. Its bytes may differ from the
-                // response that failed, which stays for the comparison.
-                Some(_) if !self.served.is_empty() => self.stopped = true,
-                _ => self.body = Some(streamed),
-            }
+            self.take(streamed);
         }
         self.polled = self.body.as_ref().map_or(0, |body| body.len());
         self.received()
+    }
+
+    fn take(&mut self, streamed: Arc<Streamed>) {
+        self.latest = Some(Arc::clone(&streamed));
+        match &self.body {
+            Some(body) if Arc::ptr_eq(body, &streamed) => {}
+            // A retry, on this provider or another. Its bytes may differ from the
+            // response that failed, which stays for the comparison.
+            Some(_) if !self.served.is_empty() => self.stopped = true,
+            _ => self.body = Some(streamed),
+        }
+    }
+
+    /// Bytes the current response has published by now, including updates not yet
+    /// polled; `0` once a retry stopped streaming.
+    fn published(&mut self) -> usize {
+        while let Ok(streamed) = self.rx.try_recv() {
+            self.take(streamed);
+        }
+        if self.stopped {
+            return 0;
+        }
+        self.body.as_ref().map_or(0, |body| body.len())
     }
 
     /// Bytes received so far that may be served, as last polled.
@@ -941,9 +957,11 @@ impl SegmentReader {
     /// already streamed all of segment `index` (so a CRC fault is still reported in the
     /// background).
     fn cancel_hedge(&mut self, index: usize) -> Option<Partial> {
-        let partial = self.hedge.take().and_then(|hedge| {
+        let partial = self.hedge.take().and_then(|mut hedge| {
             let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-            if hedge.partial.as_ref().is_none_or(|p| p.received() < size) {
+            // Counts bytes published since the last poll, so a hedge that streamed its
+            // whole body just now still finishes its CRC check.
+            if hedge.partial.as_mut().is_none_or(|p| p.published() < size) {
                 hedge.task.abort();
             }
             hedge.partial
