@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::PoisonError;
 use std::task::{Context, Poll, ready};
 
+use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 
 use infinidysk_core::{BlobId, FileMeta, blob, media, trace::Trace, wait::Watch};
@@ -338,6 +339,28 @@ impl LiveReader {
         }
         ready!(self.reader()?.poll_complete(cx))?;
         Poll::Ready(Ok(()))
+    }
+    pub(crate) fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        ready!(self.poll_ready(cx))?;
+        let result = self.reader()?.get_mut().poll_chunk(cx, max);
+        if result.is_ready() && self.version.blocked() {
+            self.inner = None;
+            return Poll::Ready(Err(io::Error::other(
+                "repair publication needs reconciliation",
+            )));
+        }
+        if result.is_ready() && !self.version.is_current() {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        }
+        if let Poll::Ready(Ok(Some(ref bytes))) = result {
+            self.pos += bytes.len() as u64;
+        }
+        result
     }
 }
 

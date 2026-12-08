@@ -3,7 +3,7 @@ use std::io;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::task::{Context, Poll};
+use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -12,7 +12,8 @@ use rustls::pki_types::ServerName;
 use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
-    AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, ReadBuf,
+    AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
+    ReadBuf,
 };
 use tokio::net::TcpStream;
 use tokio::sync::Notify;
@@ -46,8 +47,27 @@ const QUIT_WAIT: Duration = Duration::from_secs(2);
 /// connection in step for its next request; a provider that went silent is not worth
 /// holding a connection and its download permit for the whole read timeout.
 const DRAIN_STALL: Duration = Duration::from_secs(2);
+/// Floor for the status-line timeout once a request is at the head of its connection
+/// (`Phase::Reply`), scaled as `timeout / 3` and capped at the endpoint timeout.
+const MIN_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
+/// Floor for active socket wait before checking whether a body transfer is trickling,
+/// scaled as `timeout / 6` and capped at the endpoint timeout.
+const MIN_PROGRESS_GRACE: Duration = Duration::from_secs(5);
+/// Minimum body receive rate (decimal bytes/s) over each `progress_grace` window of
+/// active socket wait (excluding configured bandwidth pacing) before declaring the
+/// connection stalled. Catches zombie tricklers while tolerating 50 connections sharing
+/// a 0.25 MB/s link with uneven TCP sharing.
+const MIN_BODY_BPS: u64 = 500;
 
-type Stream = Either<TcpStream, TlsStream<TcpStream>>;
+fn reply_timeout_for(timeout: Duration) -> Duration {
+    (timeout / 3).max(MIN_REPLY_TIMEOUT).min(timeout)
+}
+
+fn progress_grace_for(timeout: Duration) -> Duration {
+    (timeout / 6).max(MIN_PROGRESS_GRACE).min(timeout)
+}
+
+type Stream = Either<BufReader<TcpStream>, TlsStream<BufReader<TcpStream>>>;
 
 /// Tries `addrs` in order, one at a time, until one connects by `deadline`. The last
 /// address gets all the time left.
@@ -121,9 +141,167 @@ struct Metered {
     inner: Stream,
     usage: Option<Arc<Usage>>,
     unpaid: u64,
+    /// Unconsumed bytes currently in `inner`'s exposed buffer that are already accounted
+    /// for in `usage` and `unpaid`.
+    accounted: usize,
+    /// Sticky TLS error surfaced by `is_buffer_empty`'s `decrypt_buffered_tls()`, returned
+    /// on the next live read without waiting on the socket.
+    tls_error: Option<io::Error>,
     link: Arc<Link>,
     /// The wait of the request being read, told each time bytes arrive.
     wait: Option<Arc<Wait>>,
+}
+
+impl Metered {
+    /// Whether the next `fill_buf` must wait on the network socket (no exposed bytes,
+    /// no queued decrypted TLS plaintext, no pending TLS error, and no buffered ciphertext).
+    ///
+    /// Buffered TLS ciphertext is decrypted first: a record can start in rustls and end
+    /// in the `BufReader`, so its bytes cannot be judged by reading a record header.
+    fn is_buffer_empty(&mut self) -> bool {
+        if self.accounted > 0 || self.tls_error.is_some() {
+            return false;
+        }
+        if let Either::Right(tls) = &mut self.inner
+            && matches!(
+                io::BufRead::fill_buf(&mut tls.get_mut().1.reader()),
+                Ok(b) if !b.is_empty()
+            )
+        {
+            return false;
+        }
+        if let Err(err) = self.decrypt_buffered_tls() {
+            self.tls_error = Some(err);
+            return false;
+        }
+        match &mut self.inner {
+            Either::Left(buf_tcp) => buf_tcp.buffer().is_empty(),
+            Either::Right(tls) => {
+                let (buf_tcp, conn) = tls.get_mut();
+                if matches!(io::BufRead::fill_buf(&mut conn.reader()), Ok(b) if !b.is_empty()) {
+                    return false;
+                }
+                buf_tcp.buffer().is_empty()
+            }
+        }
+    }
+
+    /// Feeds any already-buffered TLS ciphertext from `BufReader<TcpStream>` into rustls
+    /// without reading from the TCP socket.
+    fn decrypt_buffered_tls(&mut self) -> io::Result<()> {
+        let Either::Right(tls) = &mut self.inner else {
+            return Ok(());
+        };
+        let (buf_tcp, conn) = tls.get_mut();
+        while !buf_tcp.buffer().is_empty() {
+            let mut slice = buf_tcp.buffer();
+            match conn.read_tls(&mut slice) {
+                // `slice` is an in-memory buffer, so `Err` here is rustls backpressure
+                // ("received plaintext buffer full"), not a TLS protocol error.
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    Pin::new(&mut *buf_tcp).consume(n);
+                    conn.process_new_packets()
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn has_queued_tls_plaintext(&mut self) -> bool {
+        let Either::Right(tls) = &mut self.inner else {
+            return false;
+        };
+        matches!(
+            io::BufRead::fill_buf(&mut tls.get_mut().1.reader()),
+            Ok(b) if !b.is_empty()
+        )
+    }
+
+    fn account(&mut self, bytes: u64) {
+        if bytes > 0 {
+            let now = now_ns();
+            self.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &self.wait {
+                wait.progressed(now);
+            }
+            if let Some(usage) = &self.usage {
+                usage.add(bytes);
+            }
+            self.unpaid += bytes;
+        }
+    }
+}
+
+impl Drop for Metered {
+    fn drop(&mut self) {
+        if !matches!(self.inner, Either::Right(_)) {
+            return;
+        }
+        // Account for any already-decrypted TLS plaintext (including complete records
+        // buffered below TLS before close) beyond what `poll_fill_buf` exposed. rustls
+        // stops taking ciphertext once its plaintext buffer is full, so decrypt and drain
+        // in turns until a round yields nothing.
+        let mut total = 0usize;
+        let mut sink = [0u8; 4096];
+        loop {
+            let _ = self.decrypt_buffered_tls();
+            let Either::Right(tls) = &mut self.inner else {
+                return;
+            };
+            let mut drained = 0usize;
+            while let Ok(n) = io::Read::read(&mut tls.get_mut().1.reader(), &mut sink) {
+                if n == 0 {
+                    break;
+                }
+                drained += n;
+            }
+            if drained == 0 {
+                break;
+            }
+            total += drained;
+        }
+        let extra = total.saturating_sub(self.accounted) as u64;
+        if extra > 0
+            && let Some(usage) = &self.usage
+        {
+            usage.add(extra);
+        }
+    }
+}
+
+impl AsyncBufRead for Metered {
+    fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
+        // `Metered` is `Unpin`, so `get_mut()` is safe.
+        let this = self.get_mut();
+        if this.accounted == 0
+            && !this.has_queued_tls_plaintext()
+            && let Some(err) = this.tls_error.take()
+        {
+            return Poll::Ready(Err(err));
+        }
+        let buf = ready!(Pin::new(&mut this.inner).poll_fill_buf(cx))?;
+        if buf.len() > this.accounted {
+            let fresh = (buf.len() - this.accounted) as u64;
+            this.accounted = buf.len();
+            let now = now_ns();
+            this.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &this.wait {
+                wait.progressed(now);
+            }
+            if let Some(usage) = &this.usage {
+                usage.add(fresh);
+            }
+            this.unpaid += fresh;
+        }
+        Poll::Ready(Ok(buf))
+    }
+
+    fn consume(mut self: Pin<&mut Self>, amt: usize) {
+        Pin::new(&mut self.inner).consume(amt);
+        self.accounted = self.accounted.saturating_sub(amt);
+    }
 }
 
 impl AsyncRead for Metered {
@@ -132,20 +310,18 @@ impl AsyncRead for Metered {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.accounted == 0
+            && !self.has_queued_tls_plaintext()
+            && let Some(err) = self.tls_error.take()
+        {
+            return Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
-        let read = (buf.filled().len() - before) as u64;
-        if read > 0 {
-            let now = now_ns();
-            self.link.last_byte.store(now, Ordering::Relaxed);
-            if let Some(wait) = &self.wait {
-                wait.progressed(now);
-            }
-        }
-        if let Some(usage) = &self.usage {
-            usage.add(read);
-        }
-        self.unpaid += read;
+        let read = buf.filled().len() - before;
+        let already = read.min(self.accounted);
+        self.accounted -= already;
+        self.account((read - already) as u64);
         poll
     }
 }
@@ -225,9 +401,11 @@ impl Stage {
 pub(crate) struct Link {
     pub(crate) id: u32,
     phase: AtomicU8,
-    /// [`now_ns`] stamps: when `phase` began, and when the last byte arrived.
+    /// [`now_ns`] stamps: when `phase` began, when the last byte arrived, and when the
+    /// connection last resumed after local bandwidth pacing.
     since: AtomicU64,
     last_byte: AtomicU64,
+    resumed: AtomicU64,
     /// The caller of the reply being read has left; see [`DRAIN_STALL`].
     left: AtomicBool,
     /// Wakes a read waiting on the socket when `left` is set.
@@ -242,6 +420,7 @@ impl Link {
             phase: AtomicU8::new(Phase::Idle as u8),
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
+            resumed: AtomicU64::new(0),
             left: AtomicBool::new(false),
             leaving: Notify::new(),
         }
@@ -251,18 +430,28 @@ impl Link {
     /// silent provider is given up on after [`DRAIN_STALL`].
     pub(crate) fn leave(&self) {
         self.left.store(true, Ordering::Relaxed);
-        self.set(Phase::Draining);
+        // Keep `since` intact so a socket already suspected stalled stays suspected,
+        // and leave `Phase::Bandwidth` to restore `Phase::Draining` when pacing ends.
+        let _ = self
+            .phase
+            .try_update(Ordering::Release, Ordering::Relaxed, |current| {
+                matches!(
+                    Phase::ALL.get(usize::from(current)),
+                    Some(Phase::Reply | Phase::Transfer)
+                )
+                .then_some(Phase::Draining as u8)
+            });
         self.leaving.notify_waiters();
     }
 
     pub(crate) fn set(&self, phase: Phase) {
         self.since.store(now_ns(), Ordering::Relaxed);
-        self.phase.store(phase as u8, Ordering::Relaxed);
+        self.phase.store(phase as u8, Ordering::Release);
     }
 
     fn phase(&self) -> Phase {
         Phase::ALL
-            .get(usize::from(self.phase.load(Ordering::Relaxed)))
+            .get(usize::from(self.phase.load(Ordering::Acquire)))
             .copied()
             .unwrap_or(Phase::Idle)
     }
@@ -274,6 +463,24 @@ impl Link {
             elapsed: age(self.since.load(Ordering::Relaxed)).unwrap_or_default(),
             since_byte: age(self.last_byte.load(Ordering::Relaxed)),
             requests,
+        }
+    }
+
+    /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
+    /// at least `threshold`. Excludes local bandwidth pacing.
+    pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
+        match self.phase() {
+            Phase::Idle | Phase::Bandwidth => false,
+            // A status line arriving in fragments is activity too. `since` keeps bytes
+            // read before this phase from extending its silence window.
+            Phase::Reply | Phase::Transfer | Phase::Draining => {
+                let stamp = self
+                    .since
+                    .load(Ordering::Relaxed)
+                    .max(self.last_byte.load(Ordering::Relaxed))
+                    .max(self.resumed.load(Ordering::Relaxed));
+                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
+            }
         }
     }
 }
@@ -563,7 +770,7 @@ impl Endpoint {
 /// names another article than the one its request asked for fails as
 /// [`Error::WrongArticle`].
 pub struct Connection {
-    stream: BufReader<Metered>,
+    stream: Metered,
     line: Vec<u8>,
     write_buf: Vec<u8>,
     /// Message-ids of the requests sent or queued and not yet answered, oldest first.
@@ -588,15 +795,14 @@ impl Connection {
     }
 
     pub(crate) fn link(&self) -> &Arc<Link> {
-        &self.stream.get_ref().link
+        &self.stream.link
     }
 
     /// Starts reading the reply to the oldest request: `wait` hears of its progress,
     /// and `left` says its caller already left. Until [`served`](Self::served).
     pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool) {
-        let metered = self.stream.get_mut();
-        metered.wait = wait;
-        metered.link.left.store(left, Ordering::Relaxed);
+        self.stream.wait = wait;
+        self.stream.link.left.store(left, Ordering::Relaxed);
     }
 
     /// Ends what [`serve`](Self::serve) started.
@@ -652,6 +858,7 @@ impl Connection {
         };
         let tunneled = Instant::now();
         *stage = Stage::Tls;
+        let tcp = BufReader::with_capacity(READ_BUFFER_LEN, tcp);
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
             Some((connector, name)) => Either::Right(
@@ -669,16 +876,15 @@ impl Connection {
         let secured = Instant::now();
 
         let mut conn = Self {
-            stream: BufReader::with_capacity(
-                READ_BUFFER_LEN,
-                Metered {
-                    inner: stream,
-                    usage: endpoint.usage.clone(),
-                    unpaid: 0,
-                    link: Arc::new(Link::new()),
-                    wait: None,
-                },
-            ),
+            stream: Metered {
+                inner: stream,
+                usage: endpoint.usage.clone(),
+                unpaid: 0,
+                accounted: 0,
+                tls_error: None,
+                link: Arc::new(Link::new()),
+                wait: None,
+            },
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
             pending: VecDeque::new(),
@@ -791,11 +997,20 @@ impl Connection {
     /// Reads the reply to the oldest pending STAT request: `Ok` when the article exists.
     pub async fn read_stat(&mut self) -> Result<(), Error> {
         let requested = self.take_pending()?;
-        match self.read_status().await? {
+        let reply_limit = self.reply_timeout();
+        match self.read_status_timeout(reply_limit).await? {
             223 => check_reply_id(&self.line, &requested),
             423 | 430 | 451 => Err(Error::NotFound),
             code => Err(self.unexpected(code)),
         }
+    }
+
+    fn reply_timeout(&self) -> Duration {
+        reply_timeout_for(self.timeout)
+    }
+
+    fn progress_grace(&self) -> Duration {
+        progress_grace_for(self.timeout)
     }
 
     fn take_pending(&mut self) -> Result<String, Error> {
@@ -833,7 +1048,7 @@ impl Connection {
         let _ = timeout(QUIT_WAIT, async {
             self.flush().await?;
             self.read_status().await?;
-            self.stream.get_mut().shutdown().await?;
+            self.stream.shutdown().await?;
             Ok::<(), Error>(())
         })
         .await;
@@ -844,7 +1059,7 @@ impl Connection {
         if self.write_buf.is_empty() {
             return Ok(());
         }
-        let stream = self.stream.get_mut();
+        let stream = &mut self.stream;
         timeout(self.timeout, async {
             stream.write_all(&self.write_buf).await?;
             stream.flush().await
@@ -874,7 +1089,8 @@ impl Connection {
     ) -> Result<Body, Error> {
         let requested = self.take_pending()?;
         self.timing = Timing::default();
-        let code = self.read_status().await?;
+        let reply_limit = self.reply_timeout();
+        let code = self.read_status_timeout(reply_limit).await?;
         replied();
         let link = self.link();
         if link.phase() == Phase::Reply {
@@ -889,8 +1105,9 @@ impl Connection {
             code => return Err(self.unexpected(code)),
         }
 
+        let mut preamble_remaining = reply_limit;
         let (file_size, part, total) = loop {
-            self.read_line().await?;
+            self.read_line_budget(&mut preamble_remaining).await?;
             if is_terminator(&self.line) {
                 return Err(Error::Yenc("missing =ybegin"));
             }
@@ -928,8 +1145,12 @@ impl Connection {
         // Whether the placement was checked against `expect`; a `=ypart` line split across
         // reads is only seen by the decoder, so the check waits for it or the first byte.
         let mut checked = false;
-        if self.fill().await?.starts_with(b"=ypart ") {
-            self.read_line().await?;
+        if self
+            .fill_timeout(reply_limit)
+            .await?
+            .starts_with(b"=ypart ")
+        {
+            self.read_line_timeout(reply_limit).await?;
             match parse_ypart(&self.line) {
                 Some((begin, len)) => (offset, expected) = (begin, len),
                 None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
@@ -940,9 +1161,15 @@ impl Connection {
             checked = true;
         }
 
-        let mut sink = Sink::Owned(Vec::with_capacity(
-            expected.min(MAX_DECODED_LEN) + DECODE_SLACK,
-        ));
+        // Avoid pre-allocating `file_size` (up to 32 MiB) when a multipart `=ypart ` line
+        // was split across read boundaries; the control-line handler allocates `fits` once
+        // `=ypart` is parsed.
+        let initial_cap = if checked || part.is_none() {
+            expected.min(MAX_DECODED_LEN) + DECODE_SLACK
+        } else {
+            0
+        };
+        let mut sink = Sink::Owned(Vec::with_capacity(initial_cap));
         // Decoded bytes kept, and of those, published to `progress`.
         let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
@@ -950,16 +1177,26 @@ impl Connection {
         // A misplaced article found mid-data: decoded to its end and discarded, so the
         // connection stays in step without draining from inside an encoded line.
         let mut wrong = false;
+        let progress_grace = self.progress_grace();
+        let trailer_allowance = progress_grace / 2;
+        let mut window_wait = Duration::ZERO;
+        let mut window_bytes: u64 = 0;
+        let mut trailer_until: Option<Duration> = None;
         loop {
             if len > MAX_DECODED_LEN {
                 return Err(Error::TooLarge);
             }
-            let buf = self.fill().await?;
+            let buf = self.fill_timed(&mut window_wait).await?;
             let started = Instant::now();
             // A reader of a shared buffer waits for this decode, never for the socket.
             let (used, end) = sink.with(|data| {
                 if data.capacity() == data.len() {
-                    data.reserve(READ_BUFFER_LEN);
+                    let extra = if !checked && part.is_some() {
+                        DECODE_SLACK
+                    } else {
+                        READ_BUFFER_LEN
+                    };
+                    data.reserve(extra);
                 }
                 let decoded = data.len();
                 let (used, end) = decode_incremental(buf, data, &mut state);
@@ -978,6 +1215,7 @@ impl Connection {
             });
             self.timing.decode += started.elapsed();
             self.stream.consume(used);
+            window_bytes = window_bytes.saturating_add(used as u64);
             if !wrong
                 && !misplaced(offset, expected)
                 && let Some(progress) = progress
@@ -989,7 +1227,38 @@ impl Connection {
                 sent = len;
             }
             match end {
-                DecodeEnd::None => {}
+                DecodeEnd::None => {
+                    // Check and reset per `progress_grace` window only while more body
+                    // bytes remain, so completed small articles are never discarded and a
+                    // fast initial burst cannot mask a later mid-body trickle. `None` also
+                    // means the decode buffer filled up, so wait until the buffered input
+                    // is consumed: bytes already received are not a stall. On a low-rate
+                    // window, allow a bounded extra active-wait allowance (`trailer_allowance`)
+                    // so a fragmented `=yend` trailer (e.g. `=` then `yend`) still completes
+                    // even when headers overstated payload length.
+                    if !progress_grace.is_zero()
+                        && window_wait >= progress_grace
+                        && self.stream.is_buffer_empty()
+                    {
+                        let wait_ms = u64::try_from(window_wait.as_millis()).unwrap_or(u64::MAX);
+                        let slow = window_bytes.saturating_mul(1000)
+                            < wait_ms.saturating_mul(MIN_BODY_BPS);
+                        if slow {
+                            if wrong {
+                                return Err(Error::Timeout);
+                            }
+                            let limit = *trailer_until
+                                .get_or_insert_with(|| window_wait + trailer_allowance);
+                            if window_wait > limit {
+                                return Err(Error::Timeout);
+                            }
+                        } else {
+                            trailer_until = None;
+                            window_wait = Duration::ZERO;
+                            window_bytes = 0;
+                        }
+                    }
+                }
                 DecodeEnd::Article => {
                     if wrong || (!checked && wrong_offset(offset)) {
                         return Err(placement(offset, expected, None));
@@ -1005,7 +1274,7 @@ impl Connection {
                 }
                 DecodeEnd::Control => {
                     // Rest of a `=y…` line; data resumes at a line start.
-                    self.read_line().await?;
+                    self.read_line_timeout(reply_limit).await?;
                     state = DecoderState::default();
                     if wrong {
                         if self.line.starts_with(b"end") {
@@ -1021,7 +1290,7 @@ impl Connection {
                                 (offset, expected) = (begin, len);
                                 let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
                                 sink.with(|data| {
-                                    if data.is_empty() && data.capacity() > fits {
+                                    if data.is_empty() && data.capacity() != fits {
                                         *data = Vec::with_capacity(fits);
                                     }
                                 });
@@ -1096,30 +1365,58 @@ impl Connection {
     }
 
     /// Buffered bytes, reading more from the socket if none are buffered.
-    async fn fill(&mut self) -> Result<&[u8], Error> {
-        if self.stream.buffer().is_empty() {
+    async fn fill_timeout(&mut self, limit: Duration) -> Result<&[u8], Error> {
+        if self.stream.is_buffer_empty() {
             self.pay().await;
         }
         let link = Arc::clone(self.link());
-        let buf = bounded(&link, self.timeout, self.stream.fill_buf()).await?;
+        let buf = bounded(&link, limit, self.stream.fill_buf()).await?;
         if buf.is_empty() {
             return Err(Error::Closed);
         }
         Ok(buf)
     }
 
-    /// Reads one full line, including its `\n`, into `self.line`.
-    async fn read_line(&mut self) -> Result<(), Error> {
+    /// [`fill_timeout`](Self::fill_timeout) using the endpoint timeout, accumulating
+    /// active socket wait time (strictly excluding user-configured bandwidth pacing in
+    /// [`pay`](Self::pay)) into `wait_acc`.
+    async fn fill_timed(&mut self, wait_acc: &mut Duration) -> Result<&[u8], Error> {
+        let empty = self.stream.is_buffer_empty();
+        if empty {
+            self.pay().await;
+        }
+        let started = empty.then(Instant::now);
+        let link = Arc::clone(self.link());
+        let buf = bounded(&link, self.timeout, self.stream.fill_buf()).await?;
+        if let Some(started) = started {
+            *wait_acc += started.elapsed();
+        }
+        if buf.is_empty() {
+            return Err(Error::Closed);
+        }
+        Ok(buf)
+    }
+
+    /// Reads one full line, including its `\n`, into `self.line`, timing out after `limit`.
+    async fn read_line_timeout(&mut self, limit: Duration) -> Result<(), Error> {
+        let mut remaining = limit;
+        self.read_line_budget(&mut remaining).await
+    }
+
+    /// Reads one full line while debiting active socket wait from `remaining` (strictly
+    /// excluding local bandwidth pacing in [`pay`](Self::pay)).
+    async fn read_line_budget(&mut self, remaining: &mut Duration) -> Result<(), Error> {
         self.pay().await;
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
+        }
+        let started = Instant::now();
         self.line.clear();
         let link = Arc::clone(self.link());
         let mut limited = (&mut self.stream).take(MAX_LINE_LEN);
-        let n = bounded(
-            &link,
-            self.timeout,
-            limited.read_until(b'\n', &mut self.line),
-        )
-        .await?;
+        let res = bounded(&link, *remaining, limited.read_until(b'\n', &mut self.line)).await;
+        *remaining = remaining.saturating_sub(started.elapsed());
+        let n = res?;
         if n == 0 {
             return Err(Error::Closed);
         }
@@ -1134,27 +1431,41 @@ impl Connection {
     /// so a slow limit never fails a healthy connection.
     async fn pay(&mut self) {
         if let Some(bandwidth) = &self.bandwidth
-            && self.stream.get_ref().unpaid > 0
+            && self.stream.unpaid > 0
         {
-            let unpaid = std::mem::take(&mut self.stream.get_mut().unpaid);
-            let link = &self.stream.get_ref().link;
+            let unpaid = std::mem::take(&mut self.stream.unpaid);
+            if !bandwidth.is_limited() {
+                return;
+            }
+            let link = &self.stream.link;
             let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
             link.set(Phase::Bandwidth);
-            let wait = self.stream.get_ref().wait.clone();
+            let wait = self.stream.wait.clone();
             if let Some(wait) = &wait {
                 wait.pacing();
             }
             bandwidth.take(unpaid).await;
+            let now = now_ns();
             if let Some(wait) = &wait {
-                wait.progressed(now_ns());
+                wait.progressed(now);
             }
-            link.phase.store(phase as u8, Ordering::Relaxed);
+            let next = if link.left.load(Ordering::Relaxed) {
+                Phase::Draining
+            } else {
+                phase
+            };
             link.since.store(since, Ordering::Relaxed);
+            link.resumed.store(now, Ordering::Relaxed);
+            link.phase.store(next as u8, Ordering::Release);
         }
     }
 
     async fn read_status(&mut self) -> Result<u16, Error> {
-        self.read_line().await?;
+        self.read_status_timeout(self.timeout).await
+    }
+
+    async fn read_status_timeout(&mut self, limit: Duration) -> Result<u16, Error> {
+        self.read_line_timeout(limit).await?;
         self.line
             .get(..3)
             .filter(|digits| digits.iter().all(u8::is_ascii_digit))
@@ -1201,8 +1512,9 @@ impl Connection {
 
     /// Skips lines through the article terminator.
     async fn drain(&mut self) -> Result<(), Error> {
+        let limit = self.reply_timeout();
         while !is_terminator(&self.line) {
-            self.read_line().await?;
+            self.read_line_timeout(limit).await?;
         }
         Ok(())
     }
@@ -1499,7 +1811,7 @@ mod tests {
         let mut conn = Connection::connect(&endpoint).await.unwrap();
         let debt = usage.used();
         assert!(debt > 0);
-        assert_eq!(conn.stream.get_ref().unpaid, debt);
+        assert_eq!(conn.stream.unpaid, debt);
 
         let mut payment = Box::pin(conn.pay());
         std::future::poll_fn(|context| {
@@ -1509,7 +1821,7 @@ mod tests {
         .await;
         bandwidth.set_limit(None);
         payment.await;
-        assert_eq!(conn.stream.get_ref().unpaid, 0);
+        assert_eq!(conn.stream.unpaid, 0);
         assert_eq!(usage.used(), debt);
     }
 
@@ -1545,5 +1857,964 @@ mod tests {
         ] {
             assert!(matches!(check(line), Err(Error::Protocol)), "{line:?}");
         }
+    }
+
+    #[tokio::test]
+    async fn split_ypart_across_reads_decodes_without_oversized_preallocation() {
+        const PART_LEN: usize = 786_432;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        // Plain ASCII byte whose +42 shift never collides with yEnc control/escape bytes.
+        let payload = vec![b'A'; PART_LEN];
+        let encoded = vec![b'A'.wrapping_add(42); PART_LEN];
+        let crc = crc32(0, &payload);
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"200 ready\r\n").await.unwrap();
+            let mut req = [0u8; 128];
+            let _ = sock.read(&mut req).await.unwrap();
+            // Split right inside `=ypart `.
+            sock.write_all(
+                b"222 0 <split@test>\r\n=ybegin part=1 total=100 line=128 size=500000000 name=a.bin\r\n=yp",
+            )
+            .await
+            .unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut rest = format!("art begin=1 end={PART_LEN}\r\n").into_bytes();
+            for line in encoded.chunks(128) {
+                rest.extend_from_slice(line);
+                rest.extend_from_slice(b"\r\n");
+            }
+            rest.extend_from_slice(
+                format!("=yend size={PART_LEN} part=1 pcrc32={crc:08x}\r\n.\r\n").as_bytes(),
+            );
+            sock.write_all(&rest).await.unwrap();
+            sock.flush().await.unwrap();
+        });
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn.body("split@test").await.unwrap();
+        assert_eq!(body.data.as_ref(), payload.as_slice());
+        assert_eq!(body.offset, 0);
+        assert_eq!(body.announced, PART_LEN as u64);
+        // The buffer must be sized to the part (+ slack), neither 32 MiB nor geometrically grown.
+        let cap = body.data.try_into_mut().unwrap().capacity();
+        assert_eq!(cap, PART_LEN + DECODE_SLACK);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn hung_up_does_not_consume_buffered_bytes_and_accounts_once() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let notice = b"400 idle timeout\r\n";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(b"200 ready\r\n").await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            sock.write_all(notice).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        assert_eq!(conn.stream.unpaid, after_greeting);
+
+        // `hung_up()` wakes on the unasked notice and accounts for it on receipt without
+        // consuming the buffered bytes.
+        conn.hung_up().await;
+        assert_eq!(usage.used(), after_greeting + notice.len() as u64);
+        assert_eq!(conn.stream.unpaid, after_greeting + notice.len() as u64);
+
+        // Reading the notice consumes those exact buffered bytes without double-counting.
+        let reason = conn.hang_up_reason().await;
+        assert!(matches!(reason, Error::Status { code: 400, .. }));
+        assert_eq!(usage.used(), after_greeting + notice.len() as u64);
+        assert_eq!(conn.stream.unpaid, after_greeting + notice.len() as u64);
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn reply_and_progress_timeouts_scale_with_endpoint_timeout() {
+        assert_eq!(
+            (
+                reply_timeout_for(Duration::from_secs(1)),
+                progress_grace_for(Duration::from_secs(1)),
+            ),
+            (Duration::from_secs(1), Duration::from_secs(1))
+        );
+        assert_eq!(
+            (
+                reply_timeout_for(Duration::from_secs(30)),
+                progress_grace_for(Duration::from_secs(30)),
+            ),
+            (Duration::from_secs(10), Duration::from_secs(5))
+        );
+        assert_eq!(
+            (
+                reply_timeout_for(Duration::from_secs(60)),
+                progress_grace_for(Duration::from_secs(60)),
+            ),
+            (Duration::from_secs(20), Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn zombie_trickler_times_out_after_fast_initial_burst() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            // Send a fast 32 KB initial burst, then trickle 32 bytes every 150 ms
+            // (~213 B/s << MIN_BODY_BPS). The resetting window must still catch it.
+            write
+                .write_all(b"222 0 <trickle@test>\r\n=ybegin line=128 size=200000 name=t.bin\r\n")
+                .await
+                .unwrap();
+            let burst = vec![b'a'; 32 * 1024];
+            write.write_all(&burst).await.unwrap();
+            write.flush().await.unwrap();
+            let chunk = [b'a'; 32];
+            for _ in 0..40 {
+                tokio::time::sleep(Duration::from_millis(150)).await;
+                if write.write_all(&chunk).await.is_err() || write.flush().await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(600),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let started = Instant::now();
+        let result = conn.body("trickle@test").await;
+        assert!(
+            matches!(result, Err(Error::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "mid-body trickler should time out soon after progress grace: {:?}",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn small_article_arriving_after_progress_grace_is_not_discarded() {
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let corpus = Corpus::generate(1025, 1, 256);
+        let wire = corpus.articles[0].wire.clone();
+        let id = corpus.articles[0].message_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 16]).await.unwrap();
+                write.flush().await.unwrap();
+                // Two tracked waits, each under the 500 ms timeout and the progress
+                // grace, add up past the 500 ms grace; the last piece ends the article.
+                let cuts = [data_start + 16, data_start + 32, wire.len()];
+                for piece in cuts.windows(2) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("completed small article must not be discarded");
+        assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_with_buffered_pipelined_reply_charges_all_received_bytes() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let greeting = b"200 ready\r\n";
+        let reply1 = b"223 0 <a@test> ok\r\n";
+        let reply2 = b"223 0 <b@test> ok\r\n";
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            sock.write_all(greeting).await.unwrap();
+            sock.flush().await.unwrap();
+            let mut req = [0u8; 128];
+            let mut got = 0;
+            while got < b"STAT <a@test>\r\nSTAT <b@test>\r\n".len() {
+                let n = sock.read(&mut req[got..]).await.unwrap();
+                if n == 0 {
+                    break;
+                }
+                got += n;
+            }
+            // Send both pipelined replies in one write so the second sits in the read buffer.
+            let mut both = Vec::with_capacity(reply1.len() + reply2.len());
+            both.extend_from_slice(reply1);
+            both.extend_from_slice(reply2);
+            sock.write_all(&both).await.unwrap();
+            sock.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            addr.port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_stat("a@test").unwrap();
+        conn.send_stat("b@test").unwrap();
+        conn.flush().await.unwrap();
+        conn.read_stat().await.unwrap();
+        // Close with the second STAT reply still buffered unread.
+        drop(conn);
+        let expected = (greeting.len() + reply1.len() + reply2.len()) as u64;
+        assert_eq!(usage.used(), expected);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn closing_tls_with_large_buffered_pipelined_reply_charges_all_received_bytes() {
+        use infinidysk_testkit::Corpus;
+
+        let corpus = Corpus::generate(1025, 1, 12 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len() as u64;
+        assert!(wire_len > 8 * 1024);
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        conn.send_stat(&id).unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        // Let both the STAT reply and the >12 KiB TLS BODY record arrive in the socket
+        // buffer so the 128 KiB ciphertext BufReader pulls both in before STAT is parsed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        conn.read_stat().await.unwrap();
+        let after_stat = usage.used();
+        assert!(after_stat > after_greeting);
+        drop(conn);
+        assert!(
+            usage.used() >= after_greeting + wire_len,
+            "buffered TLS BODY record ({wire_len} B) must be accounted on close: got {} after_greeting={after_greeting} after_stat={after_stat}",
+            usage.used()
+        );
+    }
+
+    #[tokio::test]
+    async fn closing_tls_charges_buffered_records_past_the_plaintext_limit() {
+        use infinidysk_testkit::Corpus;
+
+        // Far more than rustls's 16 KiB plaintext limit, but within one `BufReader` fill.
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len();
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let usage = Arc::new(Usage::default());
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let after_greeting = usage.used();
+        conn.send_stat(&id).unwrap();
+        conn.send_body(&id).unwrap();
+        // Follow with a second STAT so complete TLS records past the whole BODY are
+        // unambiguous in the socket peek buffer.
+        conn.send_stat(&id).unwrap();
+        conn.flush().await.unwrap();
+        let stat_len = format!("223 0 <{id}>\r\n").len();
+        let body_status_len = format!("222 0 <{id}>\r\n").len();
+        let expected_plain = stat_len + body_status_len + wire_len + stat_len;
+        // Wait until complete TLS records covering STAT + full BODY + trailing STAT are
+        // in the socket, so reading the first STAT pulls the entire BODY ciphertext into
+        // the `BufReader`.
+        let Either::Right(tls) = &conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let complete_tls_plaintext = |buf: &[u8]| -> usize {
+            let mut off = 0;
+            let mut plain = 0;
+            while buf.len() - off >= 5 {
+                let len = usize::from(u16::from_be_bytes([buf[off + 3], buf[off + 4]]));
+                if buf.len() - off < 5 + len {
+                    break;
+                }
+                // TLS 1.3 record payload = plaintext + 1-byte content type + 16-byte AEAD tag.
+                plain += len.saturating_sub(17);
+                off += 5 + len;
+            }
+            plain
+        };
+        let mut peek = vec![0u8; READ_BUFFER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let n = tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap();
+                if complete_tls_plaintext(&peek[..n]) >= expected_plain {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("complete STAT and BODY TLS records reach the socket");
+        conn.read_stat().await.unwrap();
+        drop(conn);
+        assert!(
+            usage.used() >= after_greeting + (stat_len + body_status_len + wire_len) as u64,
+            "buffered TLS BODY ({wire_len} B) must be charged on close: got {} after_greeting={after_greeting}",
+            usage.used()
+        );
+    }
+
+    #[tokio::test]
+    async fn malformed_buffered_tls_record_fails_next_read_immediately() {
+        let server = LoopbackServer::start_tls(Vec::new()).await.unwrap();
+        let backend_addr = server.addr();
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let (inject_tx, inject_rx) = tokio::sync::oneshot::channel::<()>();
+        let relay = tokio::spawn(async move {
+            let (client_sock, _) = relay_listener.accept().await.unwrap();
+            let backend_sock = TcpStream::connect(backend_addr).await.unwrap();
+            let (mut c_read, mut c_write) = client_sock.into_split();
+            let (mut b_read, mut b_write) = backend_sock.into_split();
+            let c2b = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut c_read, &mut b_write).await;
+            });
+            let mut buf = [0u8; 4096];
+            let mut inject = inject_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut inject => break,
+                    res = b_read.read(&mut buf) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if c_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Write a syntactically framed TLS record with corrupted ciphertext and hold
+            // the socket open silently so any socket wait would time out.
+            let mut bad = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            bad.extend_from_slice(&[0xde; 32]);
+            let _ = c_write.write_all(&bad).await;
+            let _ = c_write.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            c2b.abort();
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            relay_addr.port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let _ = inject_tx.send(());
+
+        // Pull the malformed TLS record into the ciphertext `BufReader` below TLS.
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let mut peek = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap() < 37 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("malformed TLS record arrives at socket");
+        let n = tls.get_mut().0.fill_buf().await.unwrap().len();
+        assert!(n >= 37);
+
+        // `is_buffer_empty()` consumes the malformed record and retains the TLS error.
+        assert!(!conn.stream.is_buffer_empty());
+        assert!(conn.stream.tls_error.is_some());
+
+        // The next live read must surface the TLS error immediately without waiting on
+        // the silent socket.
+        let result = tokio::time::timeout(Duration::from_millis(200), conn.stream.fill_buf())
+            .await
+            .expect("retained TLS error must surface without waiting for socket timeout");
+        let err = result.expect_err("malformed TLS record must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        relay.abort();
+        let _ = relay.await;
+    }
+
+    /// Connects over TLS, asks for one 32 KiB BODY and pulls its ciphertext into the
+    /// `BufReader` without letting rustls see any of it. Returns the connection and the
+    /// length of the first TLS record at the front of the `BufReader`.
+    async fn tls_body_in_tcp_buffer() -> (LoopbackServer, Connection, usize) {
+        use infinidysk_testkit::Corpus;
+
+        let corpus = Corpus::generate(1025, 1, 32 * 1024);
+        let id = corpus.articles[0].message_id.clone();
+        let wire_len = corpus.articles[0].wire.len();
+        let server = LoopbackServer::start_tls(corpus.articles).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        conn.send_body(&id).unwrap();
+        conn.flush().await.unwrap();
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        assert_eq!(buf_tcp.buffer().len(), 0);
+        assert!(io::BufRead::fill_buf(&mut rustls_conn.reader()).is_err());
+        // Wait until the socket holds at least the reply's plaintext length in
+        // ciphertext, so one `BufReader` fill takes several whole TLS records.
+        let mut peek = vec![0u8; READ_BUFFER_LEN];
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while buf_tcp.get_ref().peek(&mut peek).await.unwrap() < wire_len {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("BODY reply reaches the socket");
+        let buffered = buf_tcp.fill_buf().await.unwrap();
+        assert!(buffered.len() >= wire_len);
+        let first = 5 + usize::from(u16::from_be_bytes([buffered[3], buffered[4]]));
+        assert!(buffered.len() > first);
+        (server, conn, first)
+    }
+
+    #[tokio::test]
+    async fn tls_queued_plaintext_is_not_treated_as_empty_buffer() {
+        let (_server, mut conn, first) = tls_body_in_tcp_buffer().await;
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            unreachable!();
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        // Decrypt the first record and leave its plaintext queued in rustls; drop the
+        // rest of the ciphertext so only the queued plaintext is left.
+        let mut record = &buf_tcp.buffer()[..first];
+        assert_eq!(rustls_conn.read_tls(&mut record).unwrap(), first);
+        rustls_conn.process_new_packets().unwrap();
+        let rest = buf_tcp.buffer().len();
+        Pin::new(&mut *buf_tcp).consume(rest);
+        assert_ne!(
+            io::BufRead::fill_buf(&mut rustls_conn.reader())
+                .unwrap()
+                .len(),
+            0
+        );
+        assert_eq!(conn.stream.accounted, 0);
+        assert!(!conn.stream.is_buffer_empty());
+    }
+
+    #[tokio::test]
+    async fn tls_record_split_between_rustls_and_tcp_buffer_is_not_treated_as_empty() {
+        let (_server, mut conn, first) = tls_body_in_tcp_buffer().await;
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            unreachable!();
+        };
+        let (buf_tcp, rustls_conn) = tls.get_mut();
+        // Hand rustls only the start of the first record; its continuation stays in the
+        // `BufReader`, where it does not begin with a record header. Split where the
+        // continuation, read as a header, announces more bytes than are buffered, so a
+        // header check would call the buffer empty.
+        let buffered = buf_tcp.buffer();
+        let split = (1..first - 5)
+            .find(|&at| {
+                let rest = &buffered[at..];
+                5 + usize::from(u16::from_be_bytes([rest[3], rest[4]])) > rest.len()
+            })
+            .expect("some split point misreads as an incomplete record");
+        let mut head = &buf_tcp.buffer()[..split];
+        assert_eq!(rustls_conn.read_tls(&mut head).unwrap(), split);
+        Pin::new(&mut *buf_tcp).consume(split);
+        rustls_conn.process_new_packets().unwrap();
+        assert!(io::BufRead::fill_buf(&mut rustls_conn.reader()).is_err());
+        assert_eq!(conn.stream.accounted, 0);
+        assert!(!conn.stream.is_buffer_empty());
+    }
+
+    #[tokio::test]
+    async fn small_article_with_split_trailer_is_not_discarded() {
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let corpus = Corpus::generate(1025, 1, 256);
+        let wire = corpus.articles[0].wire.clone();
+        let id = corpus.articles[0].message_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                let yend = wire.windows(6).position(|w| w == b"=yend ").unwrap();
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 16]).await.unwrap();
+                write.flush().await.unwrap();
+                // Two tracked waits under the 500 ms timeout add up past the 500 ms grace,
+                // ending right after the full announced payload while `=yend` arrives next.
+                for piece in [data_start + 16, data_start + 32, yend].windows(2) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write.write_all(&wire[yend..]).await.unwrap();
+                write.flush().await.unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("completed payload awaiting split trailer must not be discarded");
+        assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn small_article_with_overstated_header_and_split_trailer_is_not_discarded() {
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let corpus = Corpus::generate(1025, 1, 256);
+        let original = &corpus.articles[0].wire;
+        let ypart = original.windows(7).position(|w| w == b"=ypart ").unwrap();
+        let header_end = ypart + original[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+        // Overstate both `=ybegin size=` and `=ypart end=` to 1024 in the ASCII header
+        // while keeping the binary yEnc payload and valid `=yend` CRC intact.
+        let header = std::str::from_utf8(&original[..header_end])
+            .unwrap()
+            .replacen("size=256", "size=1024", 1)
+            .replacen("end=256", "end=1024", 1);
+        let mut wire = header.into_bytes();
+        wire.extend_from_slice(&original[header_end..]);
+        let id = corpus.articles[0].message_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                let yend = wire.windows(6).position(|w| w == b"=yend ").unwrap();
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 16]).await.unwrap();
+                write.flush().await.unwrap();
+                for piece in [data_start + 16, data_start + 32, yend].windows(2) {
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    write.write_all(&wire[piece[0]..piece[1]]).await.unwrap();
+                    write.flush().await.unwrap();
+                }
+                // Fragment `=yend` between `=` and `y`: the first read returns `None`
+                // with an empty buffer; the bounded trailer allowance lets `yend` arrive.
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write.write_all(&wire[yend..=yend]).await.unwrap();
+                write.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                write.write_all(&wire[yend + 1..]).await.unwrap();
+                write.flush().await.unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("overstated-header payload awaiting fragmented trailer must not be discarded");
+        assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn endless_preamble_before_ybegin_times_out_within_reply_budget() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await.unwrap();
+            let _ = stream.set_nodelay(true);
+            let (read, mut write) = stream.into_split();
+            write.write_all(b"200 ready\r\n").await.unwrap();
+            let mut lines = BufReader::new(read);
+            let mut line = String::new();
+            lines.read_line(&mut line).await.unwrap();
+            write.write_all(b"222 0 <preamble@test>\r\n").await.unwrap();
+            write.flush().await.unwrap();
+            // Send complete preamble lines every 120 ms (each well under the 400 ms
+            // endpoint timeout) without ever sending `=ybegin`.
+            for _ in 0..20 {
+                tokio::time::sleep(Duration::from_millis(120)).await;
+                if write.write_all(b"preamble line\r\n").await.is_err()
+                    || write.flush().await.is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(400),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let started = Instant::now();
+        let result = conn.body("preamble@test").await;
+        assert!(
+            matches!(result, Err(Error::Timeout)),
+            "expected Timeout, got {result:?}"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "preamble loop must time out within shared reply budget: {:?}",
+            started.elapsed()
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn buffered_escaped_article_is_not_a_stall() {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // Every byte of 214 encodes as an escape pair, so the wire is about twice the
+        // announced size and one decode fills the buffer before the input runs out.
+        let data = vec![214u8; 1024];
+        let article = infinidysk_testkit::post("escaped", "e.bin", &data, data.len()).remove(0);
+        let wire = article.wire;
+        let id = article.message_id;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                let ypart = wire.windows(7).position(|w| w == b"=ypart ").unwrap();
+                let data_start =
+                    ypart + wire[ypart..].iter().position(|&b| b == b'\n').unwrap() + 1;
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                write.write_all(&wire[..data_start + 128]).await.unwrap();
+                write.flush().await.unwrap();
+                // Two waits under the 1 s timeout add up past the 1 s progress grace;
+                // the last piece is the rest of the article in one read.
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                write
+                    .write_all(&wire[data_start + 128..data_start + 192])
+                    .await
+                    .unwrap();
+                write.flush().await.unwrap();
+                tokio::time::sleep(Duration::from_millis(650)).await;
+                write.write_all(&wire[data_start + 192..]).await.unwrap();
+                write.flush().await.unwrap();
+            }
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("an article already received must not be a stall");
+        assert_eq!(body.data.as_ref(), data.as_slice());
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn bandwidth_paced_connection_survives_progress_guard() {
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        // 1 KB article delivered in 256 B pieces spaced 25 ms apart (~10 KB/s server rate,
+        // well above MIN_BODY_BPS = 500 B/s) so `fill_timed` loops with an empty buffer and
+        // sleeps inside `pay()` under a 300 B/s Bandwidth cap (below MIN_BODY_BPS).
+        let corpus = Corpus::generate(1025, 1, 1000);
+        let wire = corpus.articles[0].wire.clone();
+        let id = corpus.articles[0].message_id.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn({
+            let id = id.clone();
+            async move {
+                let (stream, _) = listener.accept().await.unwrap();
+                let _ = stream.set_nodelay(true);
+                let (read, mut write) = stream.into_split();
+                write.write_all(b"200 ready\r\n").await.unwrap();
+                let mut lines = BufReader::new(read);
+                let mut line = String::new();
+                lines.read_line(&mut line).await.unwrap();
+                write
+                    .write_all(format!("222 0 <{id}>\r\n").as_bytes())
+                    .await
+                    .unwrap();
+                for piece in wire.chunks(256) {
+                    write.write_all(piece).await.unwrap();
+                    write.flush().await.unwrap();
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                }
+            }
+        });
+
+        let bandwidth = Arc::new(Bandwidth::new(Some(300)));
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_millis(500),
+        )
+        .unwrap()
+        .with_bandwidth(bandwidth);
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let started = Instant::now();
+        let body = conn
+            .body(&id)
+            .await
+            .expect("bandwidth pacing must not trip progress guard");
+        assert_eq!(body.data.as_ref(), corpus.data.as_slice());
+        assert!(
+            started.elapsed() >= Duration::from_secs(2),
+            "transfer should actually be paced by Bandwidth: {:?}",
+            started.elapsed()
+        );
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn suspected_stalled_tracks_active_silence_and_excludes_bandwidth_pacing() {
+        let link = Link::new();
+        let threshold = Duration::from_millis(100);
+
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "idle connections are never suspected stalled"
+        );
+
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
+        link.set(Phase::Reply);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "status-line fragments keep a reply healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent reply past threshold is suspected stalled"
+        );
+
+        link.set(Phase::Transfer);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        link.last_byte.store(now_ns(), Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "recent bytes keep an active transfer healthy"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent transfer past threshold is suspected stalled"
+        );
+
+        link.set(Phase::Draining);
+        assert!(!link.is_suspected_stalled(threshold));
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silent draining connection past threshold is suspected stalled"
+        );
+
+        // Simulate local bandwidth pacing pausing a transfer and then resuming it with
+        // the original phase start stamp intact.
+        link.set(Phase::Transfer);
+        let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
+        link.set(Phase::Bandwidth);
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "bandwidth pacing is not a stall"
+        );
+        link.since.store(since, Ordering::Relaxed);
+        link.resumed.store(now_ns(), Ordering::Relaxed);
+        link.phase.store(phase as u8, Ordering::Release);
+        assert!(
+            !link.is_suspected_stalled(threshold),
+            "resuming from bandwidth pacing must not immediately look stalled"
+        );
+        tokio::time::sleep(Duration::from_millis(130)).await;
+        assert!(
+            link.is_suspected_stalled(threshold),
+            "silence after resuming from bandwidth pacing is still detected"
+        );
     }
 }

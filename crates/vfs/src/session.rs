@@ -675,6 +675,82 @@ impl Handle {
     pub fn set_end(&mut self, end: u64) {
         self.reader.set_end(end);
     }
+
+    /// Reads up to `max` bytes as a [`bytes::Bytes`] chunk (zero-copy for segment and
+    /// archive reads), updating session accounting identically to [`AsyncRead::poll_read`].
+    pub fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<bytes::Bytes>>> {
+        let result = self.reader.poll_chunk(cx, max);
+        let outcome = match &result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(Some(bytes))) => Poll::Ready(Ok(bytes.len() as u64)),
+            Poll::Ready(Ok(None)) => Poll::Ready(Ok(0)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
+        };
+        self.account(outcome);
+        result
+    }
+
+    /// Async wrapper around [`poll_chunk`](Self::poll_chunk).
+    pub async fn read_chunk(&mut self, max: usize) -> io::Result<Option<bytes::Bytes>> {
+        std::future::poll_fn(|cx| self.poll_chunk(cx, max)).await
+    }
+
+    fn account(&mut self, outcome: Poll<Result<u64, ()>>) {
+        let Some(guard) = &self.session else {
+            return;
+        };
+        let session = &guard.session;
+        let now = Instant::now();
+        if let (Some(trace), Some(returned)) = (&session.trace, self.returned.take()) {
+            let idle = now.saturating_duration_since(returned);
+            if idle >= MIN_IDLE {
+                trace.record(Event::Idle {
+                    ns: u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX),
+                });
+            }
+        }
+        match outcome {
+            Poll::Pending => {
+                if self.waiting.is_none() {
+                    session.waiting_since.store(now_ns(), Ordering::Relaxed);
+                }
+                self.waiting.get_or_insert(now);
+            }
+            Poll::Ready(Ok(n)) => {
+                session.waiting_since.store(0, Ordering::Relaxed);
+                session.last_read.store(now_ns(), Ordering::Relaxed);
+                session.served.fetch_add(n, Ordering::Relaxed);
+                session.pos.fetch_add(n, Ordering::Relaxed);
+                guard.sessions.served[session.delivery as usize].fetch_add(n, Ordering::Relaxed);
+                let waited = self
+                    .waiting
+                    .take()
+                    .map(|at| now.saturating_duration_since(at));
+                if n > 0 && session.first_byte_ns.load(Ordering::Relaxed) == u64::MAX {
+                    let ns = waited.unwrap_or_default().as_nanos();
+                    session
+                        .first_byte_ns
+                        .store(u64::try_from(ns).unwrap_or(u64::MAX - 1), Ordering::Relaxed);
+                } else if let Some(waited) = waited.filter(|w| *w >= MIN_STALL && !self.seeked) {
+                    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
+                    session.stall_ns.fetch_add(ns, Ordering::Relaxed);
+                    session.stalls.fetch_add(1, Ordering::Relaxed);
+                }
+                if n > 0 {
+                    self.seeked = false;
+                }
+                self.returned = Some(now);
+            }
+            Poll::Ready(Err(())) => {
+                session.waiting_since.store(0, Ordering::Relaxed);
+                self.waiting = None;
+            }
+        }
+    }
 }
 
 #[allow(clippy::significant_drop_tightening)] // False positive: `this` borrows, it drops nothing.
@@ -687,57 +763,12 @@ impl AsyncRead for Handle {
         let this = self.get_mut();
         let before = buf.filled().len();
         let result = Pin::new(&mut this.reader).poll_read(cx, buf);
-        let Some(guard) = &this.session else {
-            return result;
+        let outcome = match &result {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Ok(())) => Poll::Ready(Ok((buf.filled().len() - before) as u64)),
+            Poll::Ready(Err(_)) => Poll::Ready(Err(())),
         };
-        let session = &guard.session;
-        let now = Instant::now();
-        if let (Some(trace), Some(returned)) = (&session.trace, this.returned.take()) {
-            let idle = now.saturating_duration_since(returned);
-            if idle >= MIN_IDLE {
-                trace.record(Event::Idle {
-                    ns: u64::try_from(idle.as_nanos()).unwrap_or(u64::MAX),
-                });
-            }
-        }
-        match &result {
-            Poll::Pending => {
-                if this.waiting.is_none() {
-                    session.waiting_since.store(now_ns(), Ordering::Relaxed);
-                }
-                this.waiting.get_or_insert(now);
-            }
-            Poll::Ready(Ok(())) => {
-                session.waiting_since.store(0, Ordering::Relaxed);
-                session.last_read.store(now_ns(), Ordering::Relaxed);
-                let n = (buf.filled().len() - before) as u64;
-                session.served.fetch_add(n, Ordering::Relaxed);
-                session.pos.fetch_add(n, Ordering::Relaxed);
-                guard.sessions.served[session.delivery as usize].fetch_add(n, Ordering::Relaxed);
-                let waited = this
-                    .waiting
-                    .take()
-                    .map(|at| now.saturating_duration_since(at));
-                if n > 0 && session.first_byte_ns.load(Ordering::Relaxed) == u64::MAX {
-                    let ns = waited.unwrap_or_default().as_nanos();
-                    session
-                        .first_byte_ns
-                        .store(u64::try_from(ns).unwrap_or(u64::MAX - 1), Ordering::Relaxed);
-                } else if let Some(waited) = waited.filter(|w| *w >= MIN_STALL && !this.seeked) {
-                    let ns = u64::try_from(waited.as_nanos()).unwrap_or(u64::MAX);
-                    session.stall_ns.fetch_add(ns, Ordering::Relaxed);
-                    session.stalls.fetch_add(1, Ordering::Relaxed);
-                }
-                if n > 0 {
-                    this.seeked = false;
-                }
-                this.returned = Some(now);
-            }
-            Poll::Ready(Err(_)) => {
-                session.waiting_since.store(0, Ordering::Relaxed);
-                this.waiting = None;
-            }
-        }
+        this.account(outcome);
         result
     }
 }

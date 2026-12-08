@@ -1097,112 +1097,188 @@ impl AsyncRead for SegmentReader {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.get_mut().read_into(cx, buf)
+        let cap = buf.remaining();
+        self.get_mut().poll_read_capped(cx, buf, cap)
     }
 }
 
 impl SegmentReader {
-    fn read_into(&mut self, cx: &mut Context<'_>, buf: &mut ReadBuf<'_>) -> Poll<io::Result<()>> {
-        if self.pos >= self.layout.len() || buf.remaining() == 0 {
+    /// Ensures the segment holding `index` is loaded in `self.current` or `self.previous`.
+    /// Returns `Poll::Pending` if the head fetch is still in flight.
+    fn poll_segment(&mut self, cx: &mut Context<'_>, index: usize) -> Poll<io::Result<()>> {
+        if matches!(&self.current, Some((held, _)) if *held == index)
+            || matches!(&self.previous, Some((held, _)) if *held == index)
+        {
+            return Poll::Ready(Ok(()));
+        }
+        if let Some((held, (data, _, _))) = self.current.take() {
+            // Its budget must not block the segment replacing it.
+            self.previous = Some((held, data));
+        }
+        self.align(index);
+        self.schedule(index);
+        let Poll::Ready(result) = self.poll_head(cx) else {
+            return Poll::Pending;
+        };
+        self.head += 1;
+        self.consumed = self.consumed.saturating_add(1);
+        // A failed segment is fetched again by the next read at this position.
+        let data = result?;
+        if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
+            if data.2 {
+                let layout = &self.layout;
+                let sizes = || layout.segments.iter().map(|s| s.size).collect();
+                let client = &self.client;
+                let may_repair = |i: usize| {
+                    layout.segments.get(i).is_some_and(|segment| {
+                        client.may_repair(match layout.omitted.get(&i) {
+                            Some(key) => RepairKey::Omitted(key),
+                            None => RepairKey::Article(&segment.message_id),
+                        })
+                    })
+                };
+                if let Err(error) = gaps.filled(index, sizes, may_repair) {
+                    if let Some(suppressed) = gaps.log() {
+                        tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
+                    }
+                    return Poll::Ready(Err(error));
+                }
+            } else {
+                gaps.good();
+            }
+        }
+        let segment = segment_id(index);
+        if let Some((at, since)) = self.waiting.take()
+            && at == index
+        {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.note(Event::Stall { segment, ns });
+        }
+        self.note(Event::Served { segment });
+        self.current = Some((index, data));
+        self.schedule(index);
+        if self.diverged.take().is_some() {
+            tracing::warn!(
+                segment = index,
+                reason = "a provider's copy differs from bytes already read",
+                "failing a read that would mix two copies of a segment"
+            );
+            return Poll::Ready(Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "segment bytes already read differ from the article",
+            )));
+        }
+        Poll::Ready(Ok(()))
+    }
+
+    fn held_segment(&self, index: usize) -> &Bytes {
+        match (&self.current, &self.previous) {
+            (Some((held, (data, _, _))), _) | (_, Some((held, data))) if *held == index => data,
+            _ => unreachable!("poll_segment returned Ready(Ok(())) for this index"),
+        }
+    }
+
+    fn record_stall(&mut self, index: usize) {
+        if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
+            // Sampled first so the summary finds it at or before the stall.
+            self.sampled = None;
+            self.sample();
+            self.waiting = Some((index, Instant::now()));
+        }
+    }
+
+    fn end_partial_stall(&mut self, index: usize) {
+        // Bytes reached the reader: the wait ends here, not when the body does.
+        if let Some((at, since)) = self.waiting.take()
+            && at == index
+        {
+            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.note(Event::Stall {
+                segment: segment_id(index),
+                ns,
+            });
+        }
+    }
+
+    /// Like [`AsyncRead::poll_read`], but copies at most `max` bytes into `buf` without
+    /// requiring the caller to shrink or zero-initialize `buf`.
+    pub fn poll_read_capped(
+        &mut self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+        max: usize,
+    ) -> Poll<io::Result<()>> {
+        let cap = buf.remaining().min(max);
+        if self.pos >= self.layout.len() || cap == 0 {
             return Poll::Ready(Ok(()));
         }
         self.sample();
         let index = self.layout.locate(self.pos);
-        let data = match (&self.current, &self.previous) {
-            (Some((held, (data, _, _))), _) | (_, Some((held, data))) if *held == index => data,
-            _ => {
-                if let Some((held, (data, _, _))) = self.current.take() {
-                    // Its budget must not block the segment replacing it.
-                    self.previous = Some((held, data));
+        match self.poll_segment(cx, index) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if self.read_partial(cx, index, buf, cap) {
+                    self.end_partial_stall(index);
+                    return Poll::Ready(Ok(()));
                 }
-                self.align(index);
-                self.schedule(index);
-                let Poll::Ready(result) = self.poll_head(cx) else {
-                    if self.read_partial(cx, index, buf) {
-                        // Bytes reached the reader: the wait ends here, not when the body does.
-                        if let Some((at, since)) = self.waiting.take()
-                            && at == index
-                        {
-                            let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                            self.note(Event::Stall {
-                                segment: segment_id(index),
-                                ns,
-                            });
-                        }
-                        return Poll::Ready(Ok(()));
-                    }
-                    if self.trace.is_some() && self.waiting.is_none_or(|(at, _)| at != index) {
-                        // Sampled first so the summary finds it at or before the stall.
-                        self.sampled = None;
-                        self.sample();
-                        self.waiting = Some((index, Instant::now()));
-                    }
-                    return Poll::Pending;
-                };
-                self.head += 1;
-                self.consumed = self.consumed.saturating_add(1);
-                // A failed segment is fetched again by the next read at this position.
-                let data = result?;
-                if let Some(gaps) = self.gaps.as_ref().filter(|_| !self.strict) {
-                    if data.2 {
-                        let layout = &self.layout;
-                        let sizes = || layout.segments.iter().map(|s| s.size).collect();
-                        let client = &self.client;
-                        let may_repair = |i: usize| {
-                            layout.segments.get(i).is_some_and(|segment| {
-                                client.may_repair(match layout.omitted.get(&i) {
-                                    Some(key) => RepairKey::Omitted(key),
-                                    None => RepairKey::Article(&segment.message_id),
-                                })
-                            })
-                        };
-                        if let Err(error) = gaps.filled(index, sizes, may_repair) {
-                            if let Some(suppressed) = gaps.log() {
-                                tracing::warn!(reason = %error, suppressed, "stopping a read over too much damage");
-                            }
-                            return Poll::Ready(Err(error));
-                        }
-                    } else {
-                        gaps.good();
-                    }
-                }
-                let segment = segment_id(index);
-                if let Some((at, since)) = self.waiting.take()
-                    && at == index
-                {
-                    let ns = u64::try_from(since.elapsed().as_nanos()).unwrap_or(u64::MAX);
-                    self.note(Event::Stall { segment, ns });
-                }
-                self.note(Event::Served { segment });
-                self.current = Some((index, data));
-                self.schedule(index);
-                if self.diverged.take().is_some() {
-                    tracing::warn!(
-                        segment = index,
-                        reason = "a provider's copy differs from bytes already read",
-                        "failing a read that would mix two copies of a segment"
-                    );
-                    return Poll::Ready(Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "segment bytes already read differ from the article",
-                    )));
-                }
-                &self.current.as_ref().expect("held segment set above").1.0
+                self.record_stall(index);
+                return Poll::Pending;
             }
-        };
+        }
+        let data = self.held_segment(index);
         let offset = usize::try_from(self.pos - self.layout.start(index))
             .expect("offset lies within a segment held in memory");
-        let n = buf.remaining().min(data.len() - offset);
+        let n = cap.min(data.len() - offset);
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
         Poll::Ready(Ok(()))
+    }
+
+    /// Reads up to `max` bytes as a zero-copy [`Bytes`] slice directly from the held
+    /// segment (or a copied slice for in-flight partial reads). Returns `Ok(None)` at EOF.
+    pub fn poll_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        max: usize,
+    ) -> Poll<io::Result<Option<Bytes>>> {
+        if self.pos >= self.layout.len() || max == 0 {
+            return Poll::Ready(Ok(None));
+        }
+        self.sample();
+        let index = self.layout.locate(self.pos);
+        match self.poll_segment(cx, index) {
+            Poll::Ready(Ok(())) => {}
+            Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+            Poll::Pending => {
+                if let Some(chunk) = self.read_partial_chunk(cx, index, max) {
+                    self.end_partial_stall(index);
+                    return Poll::Ready(Ok(Some(chunk)));
+                }
+                self.record_stall(index);
+                return Poll::Pending;
+            }
+        }
+        let data = self.held_segment(index);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        let n = max.min(data.len() - offset);
+        let slice = data.slice(offset..offset + n);
+        self.pos += n as u64;
+        Poll::Ready(Ok(Some(slice)))
     }
 
     /// Serves the head segment's bytes already received; `false` when none are new.
     /// Streamed bytes are served before the article's CRC is checked; a copy that fails
     /// later stops the stream, and the whole body must start with what was served.
     // ponytail: bytes the kernel cached from a read that later fails stay cached.
-    fn read_partial(&mut self, cx: &mut Context<'_>, index: usize, buf: &mut ReadBuf<'_>) -> bool {
+    fn read_partial(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        buf: &mut ReadBuf<'_>,
+        cap: usize,
+    ) -> bool {
         let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
             return false;
         };
@@ -1216,7 +1292,7 @@ impl SegmentReader {
         let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
             return false;
         };
-        let n = buf.remaining().min(available - offset);
+        let n = cap.min(available - offset);
         // Published bytes only grow, so the range polled above is still there.
         let copied = body.with(|data| {
             data.get(offset..offset + n)
@@ -1229,6 +1305,26 @@ impl SegmentReader {
         self.pos += n as u64;
         partial.serve(offset..offset + n);
         true
+    }
+
+    fn read_partial_chunk(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+        cap: usize,
+    ) -> Option<Bytes> {
+        let partial = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
+        let received = partial.poll(cx);
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        let available = received.min(size.saturating_sub(1));
+        let body = partial.body.as_ref().filter(|_| available > offset)?;
+        let n = cap.min(available - offset);
+        let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
+        self.pos += n as u64;
+        partial.serve(offset..offset + n);
+        Some(chunk)
     }
 }
 
@@ -1725,5 +1821,126 @@ mod tests {
             4 * SIZE,
             "the abandoned fetch still holds memory"
         );
+    }
+
+    #[tokio::test]
+    async fn poll_chunk_is_zero_copy_and_releases_budget_when_reader_drops() {
+        use infinidysk_nntp::{Body, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncSeekExt;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(77, 2, SIZE);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Arc::new(Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: true,
+                })
+                .collect(),
+        ));
+        // Each of quick_cache's 4 shards gets weight_capacity / 4, so 8 * SIZE easily fits SIZE.
+        let cache = Arc::new(Cache::new(true, (8 * SIZE) as u64));
+        let budget = Budget::new(4 * SIZE);
+
+        // Pre-insert a completed segment 0 so we know its exact backing buffer address.
+        let backing = Bytes::from(corpus.data[..SIZE].to_vec());
+        let base_ptr = backing.as_ptr();
+        cache.insert(
+            &corpus.articles[0].message_id,
+            &Body {
+                data: backing,
+                offset: 0,
+                file_size: (2 * SIZE) as u64,
+                part: Some(1),
+                total: Some(2),
+                announced: SIZE as u64,
+            },
+        );
+        assert_eq!(cache.stats().memory_items, 1);
+
+        // Strict mode serves no partial bodies, so every chunk is a slice of a whole segment.
+        let mut reader = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+            .with_strict()
+            .with_budget(budget.clone())
+            .with_cache(Arc::clone(&cache));
+        let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        let second = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
+        assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
+        // Both chunks must point directly into segment 0's backing buffer at their exact offsets.
+        assert_eq!(
+            first.as_ptr(),
+            base_ptr,
+            "first chunk must slice segment 0's backing buffer without copying"
+        );
+        assert_eq!(
+            second.as_ptr(),
+            base_ptr.wrapping_add(16 * 1024),
+            "second chunk must slice segment 0's backing buffer at offset 16 KiB"
+        );
+        assert_eq!(
+            cache.stats().memory_hits,
+            1,
+            "segment 0 served from completed cache"
+        );
+        // Seek to segment 1, read a chunk, then drop the reader to verify Budget release.
+        reader.seek(SeekFrom::Start(SIZE as u64)).await.unwrap();
+        let third = std::future::poll_fn(|cx| reader.poll_chunk(cx, 16 * 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(third.as_ref(), &corpus.data[SIZE..SIZE + 16 * 1024]);
+        drop(reader);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while budget.available() < 4 * SIZE && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(budget.available(), 4 * SIZE);
+        // Clearing the cache leaves in-flight Bytes slices valid and intact.
+        cache
+            .configure(&CacheConfig {
+                memory_enabled: false,
+                memory_bytes: 0,
+                disk: None,
+            })
+            .await;
+        assert_eq!(cache.stats().memory_items, 0);
+        assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
+        assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
     }
 }
