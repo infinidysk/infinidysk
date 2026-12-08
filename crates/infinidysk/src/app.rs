@@ -19,8 +19,8 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider,
-    ProviderRoute, Proxy, TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
+    Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -1651,12 +1651,6 @@ pub(crate) fn providers(
             "imports and playback stay unavailable until a provider is added"
         );
     }
-    let downloads = Downloads::new(
-        enabled
-            .iter()
-            .map(|p| usize::from(p.max_connections) * pipeline_depth(p))
-            .sum(),
-    );
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -1672,12 +1666,11 @@ pub(crate) fn providers(
                 },
             };
             Ok(Provider {
-                pool: Pool::new(
+                pool: Pool::with_own_downloads(
                     endpoint(p, proxy)?
                         .with_usage(quotas.usage(p.id))
                         .with_bandwidth(Arc::clone(bandwidth)),
                     config,
-                    Arc::clone(&downloads),
                 )?
                 .with_weight_large(weight_large),
                 key: p.id.to_string(),

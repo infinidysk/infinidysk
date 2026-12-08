@@ -4,7 +4,6 @@
 //! and a copy of a fixed-size value; analysis ([`Trace::summary`]) runs only on demand.
 
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::sync::atomic::AtomicUsize;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
@@ -396,6 +395,112 @@ pub fn unix_ns(at: SystemTime) -> u64 {
         .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
 }
 
+/// Download slots held and admission waits in flight, tracked per provider id.
+///
+/// Shared by every [`Probe`] of one import attempt so the queue watchdog can match
+/// held and waiting requests against the provider pool they actually use.
+#[derive(Debug, Default)]
+pub struct SlotTracker {
+    state: Mutex<SlotState>,
+}
+
+#[derive(Debug, Default)]
+struct SlotState {
+    /// `(provider, pool_slots, shared_slots)` currently held on each provider.
+    held: Vec<(u16, usize, usize)>,
+    /// `(provider, waiters)` currently waiting for admission on each provider.
+    waiting: Vec<(u16, usize)>,
+}
+
+impl SlotTracker {
+    fn lock(&self) -> MutexGuard<'_, SlotState> {
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Marks one request as waiting for admission on `provider`.
+    pub fn enter_wait(&self, provider: u16) {
+        let mut state = self.lock();
+        if let Some((_, count)) = state.waiting.iter_mut().find(|(p, _)| *p == provider) {
+            *count += 1;
+        } else {
+            state.waiting.push((provider, 1));
+        }
+    }
+
+    /// Ends one admission wait on `provider`.
+    pub fn leave_wait(&self, provider: u16) {
+        let mut state = self.lock();
+        if let Some(pos) = state.waiting.iter().position(|(p, _)| *p == provider) {
+            state.waiting[pos].1 = state.waiting[pos].1.saturating_sub(1);
+            if state.waiting[pos].1 == 0 {
+                state.waiting.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Records `pool_slots` held on `provider`'s admission budget and `shared_slots`
+    /// held on its shared budget (equal when the pool owns its own budget).
+    pub fn add_held(&self, provider: u16, pool_slots: usize, shared_slots: usize) {
+        let mut state = self.lock();
+        if let Some((_, pool, shared)) = state.held.iter_mut().find(|(p, _, _)| *p == provider) {
+            *pool += pool_slots;
+            *shared += shared_slots;
+        } else {
+            state.held.push((provider, pool_slots, shared_slots));
+        }
+    }
+
+    /// Releases previously recorded slots held on `provider`.
+    pub fn sub_held(&self, provider: u16, pool_slots: usize, shared_slots: usize) {
+        let mut state = self.lock();
+        if let Some(pos) = state.held.iter().position(|(p, _, _)| *p == provider) {
+            state.held[pos].1 = state.held[pos].1.saturating_sub(pool_slots);
+            state.held[pos].2 = state.held[pos].2.saturating_sub(shared_slots);
+            if state.held[pos].1 == 0 && state.held[pos].2 == 0 {
+                state.held.swap_remove(pos);
+            }
+        }
+    }
+
+    /// Total pool slots held across every provider.
+    #[must_use]
+    pub fn total_held(&self) -> usize {
+        self.lock().held.iter().map(|(_, pool, _)| *pool).sum()
+    }
+
+    /// Slots held across `providers` on either their per-pool admission (`shared == false`)
+    /// or their shared download budget (`shared == true`).
+    #[must_use]
+    pub fn held_on(&self, providers: &[u16], shared: bool) -> usize {
+        self.lock()
+            .held
+            .iter()
+            .filter(|(p, _, _)| providers.contains(p))
+            .map(|(_, pool, shared_slots)| if shared { *shared_slots } else { *pool })
+            .sum()
+    }
+
+    /// Deduplicated provider ids with at least one request waiting for admission or
+    /// holding a slot.
+    #[must_use]
+    pub fn active_providers(&self) -> Vec<u16> {
+        let state = self.lock();
+        let mut providers = Vec::with_capacity(state.waiting.len() + state.held.len());
+        for &(p, _) in &state.waiting {
+            if !providers.contains(&p) {
+                providers.push(p);
+            }
+        }
+        for &(p, _, _) in &state.held {
+            if !providers.contains(&p) {
+                providers.push(p);
+            }
+        }
+        drop(state);
+        providers
+    }
+}
+
 /// A playback segment fetch's size, trace and live wait, passed down to the provider client.
 #[derive(Clone)]
 pub struct Probe {
@@ -407,10 +512,10 @@ pub struct Probe {
     pub hedge: bool,
     /// Expected decoded bytes, `0` when unknown.
     pub size: u32,
-    /// Counts the download slots this probe's requests hold, from the permit's grant to
-    /// its release, so the owner can tell its own hung requests from a wait for a slot.
+    /// Tracks download slots held and admission waits per provider, so the owner can
+    /// tell its own hung requests from a wait for a slot on that provider.
     /// `None` for playback, which has no use for it.
-    pub held: Option<Arc<AtomicUsize>>,
+    pub held: Option<Arc<SlotTracker>>,
 }
 
 impl Probe {
