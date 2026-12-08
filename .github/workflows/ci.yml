@@ -63,10 +63,10 @@ jobs:
           trap 'rm -f "$paths"' EXIT
           git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths"
 
-          re_rust='^(crates/|vendor/|providers/|release-keys/|version\.txt$|CHANGELOG\.md$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)'
-          re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.github/workflows/ci\.yml$)'
+          re_rust='^(crates/|vendor/|providers/|release-keys/|\.cargo/|version\.txt$|CHANGELOG\.md$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)'
+          re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.cargo/|\.github/workflows/ci\.yml$)'
           re_ui='^(ui/|\.github/workflows/ci\.yml$)'
-          re_charts='^(charts/|crates/infinidysk/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
+          re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
 
@@ -282,7 +282,7 @@ jobs:
 
   release-check:
     needs: changes
-    if: needs.changes.outputs.rust == 'true'
+    if: needs.changes.outputs.rust == 'true' || needs.changes.outputs.ui == 'true'
     # Native glibc build on the same Ubuntu release as the runtime image; Nightly and Release
     # build full fat-LTO `release` for both amd64 and arm64.
     runs-on: ubuntu-26.04
@@ -299,7 +299,11 @@ jobs:
           cache: npm
           cache-dependency-path: ui/package-lock.json
       - if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
-        run: npm ci && npm run build
+        run: |
+          set -euo pipefail
+          npm ci && npm run build
+          # Guard against build.rs silently falling back to its placeholder page.
+          test -s dist/index.html && grep -q 'src="' dist/index.html
         working-directory: ui
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3

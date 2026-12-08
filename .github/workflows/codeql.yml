@@ -17,66 +17,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  changes:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    outputs:
-      languages: ${{ steps.filter.outputs.languages }}
-    steps:
-      - if: github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-          fetch-depth: 2
-      - id: filter
-        run: |
-          set -euo pipefail
-          all='["rust","javascript-typescript","actions"]'
-          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
-            echo "languages=$all" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-          if ! git rev-parse --verify -q HEAD^2 > /dev/null; then
-            echo "::warning::HEAD is not a merge commit; running all CodeQL languages"
-            echo "languages=$all" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          paths=$(mktemp)
-          trap 'rm -f "$paths"' EXIT
-          git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths"
-
-          re_rust='^(crates/|vendor/|providers/|release-keys/|version\.txt$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'
-          re_js='^(ui/|crates/infinidysk/assets/.*\.js$)'
-          re_actions='^\.github/(workflows|actions)/'
-
-          rust=false
-          js=false
-          actions=false
-
-          while IFS= read -r -d '' path; do
-            if [[ "$path" =~ $re_rust ]]; then rust=true; fi
-            if [[ "$path" =~ $re_js ]]; then js=true; fi
-            if [[ "$path" =~ $re_actions ]]; then actions=true; fi
-          done < "$paths"
-
-          langs=()
-          if [[ "$rust" == "true" ]]; then langs+=("rust"); fi
-          if [[ "$js" == "true" ]]; then langs+=("javascript-typescript"); fi
-          if [[ "$actions" == "true" ]]; then langs+=("actions"); fi
-
-          if (( ${#langs[@]} == 0 )); then
-            json='[]'
-          else
-            json=$(printf '%s\n' "${langs[@]}" | jq -R . | jq -cs .)
-          fi
-          echo "languages=$json" >> "$GITHUB_OUTPUT"
-          echo "codeql languages: $json"
-
   analyze:
     name: Analyze (${{ matrix.language }})
-    needs: changes
-    if: needs.changes.outputs.languages != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -86,7 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: ${{ fromJson(needs.changes.outputs.languages) }}
+        language: [rust, javascript-typescript, actions]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
