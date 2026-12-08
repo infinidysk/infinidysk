@@ -340,9 +340,6 @@ struct Fetch {
     task: JoinHandle<io::Result<(Fetched, Duration, bool)>>,
     /// Error from `task` when it failed while an active rescue hedge was still running.
     failed: Option<io::Error>,
-    /// Whether `failed` came from a response that already streamed and served the whole
-    /// segment, so abandoning this fetch still reports a gap error.
-    report_failed: bool,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
     expect: Arc<Mutex<Option<Expect>>>,
@@ -393,32 +390,16 @@ impl Partial {
     /// Bytes received so far that may be served.
     fn poll(&mut self, cx: &mut Context<'_>) -> usize {
         while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
-            self.take(streamed);
+            match &self.body {
+                Some(body) if Arc::ptr_eq(body, &streamed) => {}
+                // A retry, on this provider or another. Its bytes may differ from the
+                // response that failed, which stays for the comparison.
+                Some(_) if !self.served.is_empty() => self.stopped = true,
+                _ => self.body = Some(streamed),
+            }
         }
         self.polled = self.body.as_ref().map_or(0, |body| body.len());
         self.received()
-    }
-
-    fn take(&mut self, streamed: Arc<Streamed>) {
-        match &self.body {
-            Some(body) if Arc::ptr_eq(body, &streamed) => {}
-            // A retry, on this provider or another. Its bytes may differ from the
-            // response that failed, which stays for the comparison.
-            Some(_) if !self.served.is_empty() => self.stopped = true,
-            _ => self.body = Some(streamed),
-        }
-    }
-
-    /// Bytes the current response has published by now, including updates not yet
-    /// polled; `0` once a retry stopped streaming.
-    fn published(&mut self) -> usize {
-        while let Ok(streamed) = self.rx.try_recv() {
-            self.take(streamed);
-        }
-        if self.stopped {
-            return 0;
-        }
-        self.body.as_ref().map_or(0, |body| body.len())
     }
 
     /// Bytes received so far that may be served, as last polled.
@@ -747,15 +728,23 @@ impl SegmentReader {
         }
     }
 
-    /// Aborts the fetch of segment `index`, unless the reader already streamed all of it:
-    /// that one finishes in the background so a CRC failure is still reported, whether the
-    /// task already completed or completes after cancellation.
-    fn cancel(&self, fetch: Fetch, index: usize) {
+    /// Aborts the fetch of segment `index`, unless it already finished with a gap error
+    /// (which is still reported) or the reader already streamed all of it (that one
+    /// finishes in the background so a CRC failure is still reported).
+    fn cancel(&self, mut fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
         if let Some(error) = fetch.failed {
             if !self.strict
-                && fetch.report_failed
+                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+            {
+                let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
+            }
+            return;
+        }
+        if let Some(result) = (&mut fetch.task).now_or_never() {
+            if !self.strict
+                && let Ok(Err(error)) = result
                 && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
             {
                 let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
@@ -769,23 +758,15 @@ impl SegmentReader {
         }
     }
 
-    /// Reports a gap error from a fully published fetch whose bytes the reader already
-    /// took, whether the task finished before cancellation or finishes afterward.
-    fn detach_for_crc<T: Send + 'static>(&self, mut task: JoinHandle<io::Result<T>>, index: usize) {
+    /// Observes a still-running fetch whose bytes were fully streamed so a late CRC
+    /// failure is still reported after cancellation.
+    fn detach_for_crc<T: Send + 'static>(&self, task: JoinHandle<io::Result<T>>, index: usize) {
         if self.strict {
             return;
         }
         let layout = Arc::clone(&self.layout);
         let hole = self.hole(index);
         let size = usize::try_from(layout.segments[index].size).unwrap_or(usize::MAX);
-        if let Some(result) = (&mut task).now_or_never() {
-            if let Ok(Err(error)) = result
-                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
-            {
-                let _ = gap(&layout.segments[index], &hole, size, error);
-            }
-            return;
-        }
         // The reader may be dropped outside the runtime its fetches run on.
         let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
             return;
@@ -811,11 +792,7 @@ impl SegmentReader {
             return;
         }
         let client = Arc::clone(&self.client);
-        // The reader may be dropped outside the runtime its fetches run on.
-        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
-            return;
-        };
-        runtime.spawn(async move { client.prewarm(target).await });
+        tokio::spawn(async move { client.prewarm(target).await });
     }
 
     /// Segments to keep in flight ahead of the reader. Large articles grow the window by
@@ -894,7 +871,6 @@ impl SegmentReader {
                         Ok(((data, None, filled), started.elapsed(), from_provider))
                     }),
                     failed: None,
-                    report_failed: false,
                     started: Instant::now(),
                     expect,
                     waited: false,
@@ -980,7 +956,6 @@ impl SegmentReader {
                     Ok(((data, permit, filled), started.elapsed(), from_provider))
                 }),
                 failed: None,
-                report_failed: false,
                 started: Instant::now(),
                 expect,
                 waited: false,
@@ -1125,7 +1100,6 @@ impl SegmentReader {
         *head = Fetch {
             task,
             failed: None,
-            report_failed: false,
             started: Instant::now(),
             expect,
             waited: true,
@@ -1231,15 +1205,9 @@ impl SegmentReader {
                     if self.hedge.is_some() {
                         // Keep the active rescue hedge running instead of failing now. The
                         // failed copy serves no more bytes; what it served stays for the
-                        // hedge's comparison, and a fully published copy still reports if
-                        // this fetch is abandoned before the hedge resolves.
-                        let size = usize::try_from(self.layout.segments[self.head].size)
-                            .unwrap_or(usize::MAX);
+                        // hedge's comparison, and abandoning this fetch still reports a gap.
                         let head = self.pending.front_mut().expect("head checked above");
                         if let Some(partial) = head.partial.as_mut() {
-                            head.report_failed = !partial.stopped
-                                && !partial.served.is_empty()
-                                && partial.published() >= size;
                             partial.stopped = true;
                         }
                         head.failed = Some(error);
@@ -2415,5 +2383,297 @@ mod tests {
             demand.is_blocking(),
             "blocking on Pending after a partial read must restore and retain head.blocker"
         );
+    }
+
+    #[tokio::test]
+    async fn seeking_away_and_back_after_head_fails_under_hedge_does_not_hang() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fail_head = Arc::new(Notify::new());
+        let trigger = Arc::clone(&fail_head);
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let head_task = tokio::spawn(async move {
+                let (read, mut write) = first.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    trigger.notified().await;
+                    let _ = write.write_all(b"430 no such article\r\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+            let (second, _) = listener.accept().await.unwrap();
+            let hedge_task = tokio::spawn(async move {
+                let (read, mut write) = second.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    fail_head.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            let _ = tokio::join!(head_task, hedge_task);
+        });
+
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(6),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Downloads::new(8),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 1)
+            .with_prewarm(false)
+            .with_report(report);
+
+        // Drive `poll_read` directly until `poll_head` has observed the head's 430 and
+        // deferred it into `head.failed` while the hedge is still active.
+        let mut scratch = [0u8; 64];
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut scratch);
+                match Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(res) => panic!("read completed before seek: {res:?}"),
+                    Poll::Pending => {
+                        if reader.hedge.is_some()
+                            && reader.pending.front().is_some_and(|f| f.failed.is_some())
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("head should fail and defer error while hedge is active");
+
+        // Seeking away drops the active hedge; seeking back must settle `head.failed`.
+        reader.seek(SeekFrom::End(0)).await.unwrap();
+        assert!(reader.hedge.is_none());
+        assert!(reader.pending.front().is_some_and(|f| f.failed.is_some()));
+        reader.seek(SeekFrom::Start(0)).await.unwrap();
+
+        let mut out = Vec::new();
+        tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
+            .await
+            .expect("seek-back after head failed under hedge must not hang")
+            .unwrap();
+        assert_eq!(out, vec![0u8; SIZE]);
+        let reported = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+        assert_eq!(reported.unwrap(), Some((0, Fault::Missing)));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_missing_read_ahead_segment_is_reported_when_the_reader_drops() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use tokio::io::AsyncReadExt;
+
+        const SIZE: usize = 16 * 1024;
+        let corpus = Corpus::generate(1025, 4, SIZE);
+        let mut served = corpus.articles.clone();
+        served.remove(1);
+        let server = LoopbackServer::start(served).await.unwrap();
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                server.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 4,
+                pipeline_depth: 4,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            },
+            Downloads::new(32),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(
+            corpus
+                .articles
+                .iter()
+                .map(|a| Segment {
+                    message_id: a.message_id.clone(),
+                    size: SIZE as u64,
+                    expect: None,
+                    trusted: false,
+                })
+                .collect(),
+        ));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 8).with_report(report);
+
+        // Read segment 0; read-ahead fetches segment 1, which is missing.
+        let mut first = vec![0; SIZE];
+        reader.read_exact(&mut first).await.unwrap();
+        assert_eq!(first, corpus.data[..SIZE]);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !reader.pending.front().is_some_and(|f| f.task.is_finished()) {
+            assert!(Instant::now() < deadline, "read-ahead task did not finish");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        // Dropping before playback reaches segment 1 must still report the missing article.
+        drop(reader);
+        assert_eq!(rx.try_recv(), Ok((1, Fault::Missing)));
+    }
+
+    #[tokio::test]
+    async fn a_failed_head_under_a_hedge_is_reported_when_abandoned() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::Corpus;
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        use tokio::net::TcpListener;
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let fail_head = Arc::new(Notify::new());
+        let trigger = Arc::clone(&fail_head);
+        let server = tokio::spawn(async move {
+            let (first, _) = listener.accept().await.unwrap();
+            let head_task = tokio::spawn(async move {
+                let (read, mut write) = first.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    trigger.notified().await;
+                    let _ = write.write_all(b"430 no such article\r\n").await;
+                    let _ = write.flush().await;
+                }
+            });
+            let (second, _) = listener.accept().await.unwrap();
+            let hedge_task = tokio::spawn(async move {
+                let (read, mut write) = second.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                if let Ok(Some(_)) = lines.next_line().await {
+                    fail_head.notify_one();
+                    tokio::time::sleep(Duration::from_secs(30)).await;
+                }
+            });
+            let _ = tokio::join!(head_task, hedge_task);
+        });
+
+        let pool = Pool::new(
+            Endpoint::new(
+                "127.0.0.1",
+                port,
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(6),
+            )
+            .unwrap(),
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(60),
+                min_connections: 0,
+            },
+            Downloads::new(8),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+        let layout = Arc::new(Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]));
+        let (tx, mut rx) = mpsc::unbounded_channel();
+        let report: Report = Arc::new(move |index, fault| {
+            let _ = tx.send((index, fault));
+        });
+        let mut reader = SegmentReader::new(client, layout, 1)
+            .with_prewarm(false)
+            .with_report(report);
+
+        let mut scratch = [0u8; 64];
+        tokio::time::timeout(
+            Duration::from_secs(4),
+            std::future::poll_fn(|cx| {
+                let mut read_buf = ReadBuf::new(&mut scratch);
+                match Pin::new(&mut reader).poll_read(cx, &mut read_buf) {
+                    Poll::Ready(res) => panic!("read completed before drop: {res:?}"),
+                    Poll::Pending => {
+                        if reader.hedge.is_some()
+                            && reader.pending.front().is_some_and(|f| f.failed.is_some())
+                        {
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    }
+                }
+            }),
+        )
+        .await
+        .expect("head should fail and defer error while hedge is active");
+
+        // Abandoning the reader while the hedge is still pending must report the head's 430.
+        drop(reader);
+        assert_eq!(rx.try_recv(), Ok((0, Fault::Missing)));
+        server.abort();
     }
 }
