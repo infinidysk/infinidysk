@@ -1265,8 +1265,22 @@ impl SegmentReader {
                         self.recheck_at = None;
                         self.hedge_after = None;
                         let settled = self.settle(head_err);
+                        // Neither copy succeeded and the head's error filled nothing, so
+                        // the hedge copy the reader took still reports its gap error.
+                        if settled.is_err()
+                            && hedge_served_full
+                            && !self.strict
+                            && let Ok(Err(err)) = &hedge_err
+                            && let Some(err) = provider_error(err).filter(|e| is_gap(e))
+                        {
+                            let _ = gap(
+                                &self.layout.segments[self.head],
+                                &self.hole(self.head),
+                                size,
+                                err,
+                            );
+                        }
                         self.clear_head();
-                        let _ = hedge_err;
                         return Poll::Ready(settled);
                     }
                     if hedge_served_full
@@ -1282,6 +1296,18 @@ impl SegmentReader {
             }
         }
 
+        // A seek dropped the rescue hedge this failed head waited on, so no copy is
+        // coming: settle the head's saved error instead of waiting.
+        if self.hedge.is_none()
+            && let Some(error) = self.pending.front_mut().and_then(|head| head.failed.take())
+        {
+            self.pending.pop_front();
+            self.recheck_at = None;
+            self.hedge_after = None;
+            let settled = self.settle(error);
+            self.clear_head();
+            return Poll::Ready(settled);
+        }
         let head_failed = self
             .pending
             .front()
