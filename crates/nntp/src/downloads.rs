@@ -1504,6 +1504,7 @@ mod tests {
         assert_eq!(downloads.available_permits(), 0);
 
         drop(stream);
+        assert_eq!(downloads.available_permits(), 2, "headroom stays reserved");
         assert!(!extra_bg.is_finished(), "headroom stays reserved");
         bg.pop();
         let extra = extra_bg.await.unwrap();

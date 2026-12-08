@@ -369,17 +369,23 @@ impl Client {
 
     fn has_retired_in_flight(&self) -> bool {
         let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
-        retired.retain(|r| {
-            r.upgrade()
-                .is_some_and(|d| d.available_permits() < d.total_permits())
+        let mut in_flight = false;
+        retired.retain(|r| match r.upgrade() {
+            Some(d) => {
+                if d.available_permits() < d.total_permits() {
+                    in_flight = true;
+                }
+                true
+            }
+            None => false,
         });
-        !retired.is_empty()
+        in_flight
     }
 
     /// Sums permits across eligible providers on the lowest priority level that has at
-    /// least one eligible provider, bounding the per-pool sum by the deduplicated shared
-    /// budget(s). Returns `None` without providers, or `Some(0)` when every provider is
-    /// unavailable (open circuit, exhausted quota, or paused).
+    /// least one eligible provider, bounding each shared-budget group by its own budget.
+    /// Returns `None` without providers, or `Some(0)` when every provider is unavailable
+    /// (open circuit, exhausted quota, or paused).
     fn sum_active_permits(
         providers: &[Entry],
         shared: impl Fn(&Downloads) -> usize,
@@ -388,30 +394,47 @@ impl Client {
         if providers.is_empty() {
             return None;
         }
-        let Some(level) = providers
-            .iter()
-            .filter(|e| e.eligible())
-            .map(|e| e.provider.priority)
-            .min()
-        else {
-            return Some(0);
-        };
-        let mut seen = Vec::with_capacity(providers.len());
-        let mut shared_cap = 0;
-        let mut pool_sum = 0;
-        for entry in providers
-            .iter()
-            .filter(|e| e.eligible() && e.provider.priority == level)
-        {
-            let downloads = entry.provider.pool.downloads();
-            let ptr = Arc::as_ptr(downloads);
-            if !seen.contains(&ptr) {
-                seen.push(ptr);
-                shared_cap += shared(downloads);
+        // Snapshot eligibility once so a mid-call state change cannot pick a level
+        // and then drop every provider on it.
+        let mut active: Vec<&Entry> = Vec::with_capacity(providers.len());
+        let mut level = u32::MAX;
+        for entry in providers {
+            if !entry.eligible() {
+                continue;
             }
-            pool_sum += pool(&entry.provider.pool);
+            if entry.provider.priority < level {
+                level = entry.provider.priority;
+                active.clear();
+                active.push(entry);
+            } else if entry.provider.priority == level {
+                active.push(entry);
+            }
         }
-        Some(pool_sum.min(shared_cap))
+        if active.is_empty() {
+            return Some(0);
+        }
+        let mut total = 0;
+        let mut shared_groups: Vec<(*const Downloads, usize, usize)> = Vec::new();
+        for entry in active {
+            let entry_pool = &entry.provider.pool;
+            let local = pool(entry_pool);
+            if Arc::ptr_eq(entry_pool.admission(), entry_pool.downloads()) {
+                // Own-budget pool: `pool()` already synced admission; read it once.
+                total += local;
+                continue;
+            }
+            let downloads = entry_pool.downloads();
+            let ptr = Arc::as_ptr(downloads);
+            if let Some((_, _, group_sum)) = shared_groups.iter_mut().find(|(p, _, _)| *p == ptr) {
+                *group_sum += local;
+            } else {
+                shared_groups.push((ptr, shared(downloads), local));
+            }
+        }
+        for (_, cap, group_sum) in shared_groups {
+            total += group_sum.min(cap);
+        }
+        Some(total)
     }
 
     /// Download permits not in use on the active priority level; `None` without providers.

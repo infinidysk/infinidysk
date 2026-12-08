@@ -2605,3 +2605,120 @@ async fn shared_budget_permit_counts_are_bounded_by_active_pool_admission() {
     assert_eq!(client.background_total_permits(), Some(12));
     assert_eq!(client.background_free_permits(), Some(12));
 }
+
+#[tokio::test]
+async fn shared_budget_caps_apply_per_budget_group_on_active_level() {
+    let s1 = LoopbackServer::start([]).await.unwrap();
+    let s2 = LoopbackServer::start([]).await.unwrap();
+    let s3 = LoopbackServer::start([]).await.unwrap();
+    let tight = Downloads::new(4);
+    let wide = Downloads::new(32);
+    let make = |port, key: &str, downloads: &Arc<Downloads>| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(downloads)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(s1.addr().port(), "p0a", &tight),
+        make(s2.addr().port(), "p0b", &tight),
+        make(s3.addr().port(), "p0c", &wide),
+    ]);
+
+    // p0a + p0b share a 4-slot cap (min(8, 4) = 4), plus p0c's 4-slot pool = 8, not 12.
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(8));
+    assert_eq!(client.background_free_permits(), Some(8));
+}
+
+#[tokio::test]
+async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+    // Old primary lacks the article; old backup has it.
+    let old_primary = LoopbackServer::start([]).await.unwrap();
+    let old_backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let replacement = LoopbackServer::start([]).await.unwrap();
+    let (p0_arrived, p0_release) = old_primary.hold_article(&id);
+    let (p1_arrived, p1_release) = old_backup.hold_article(&id);
+
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(old_primary.addr().port(), 0, "p0"),
+        make(old_backup.addr().port(), 1, "p1"),
+    ]));
+    let fetch = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    p0_arrived.await.unwrap();
+
+    // Replace providers while the in-flight request is still on old P0 (old P1 is idle).
+    client.replace([make(replacement.addr().port(), 0, "p2")]);
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "old P0 still holds a slot; checking must not evict live idle old P1"
+    );
+
+    // Old P0 misses and the request cascades to old P1.
+    p0_release.send(()).unwrap();
+    p1_arrived.await.unwrap();
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "old P1 now holds the cascaded slot, so totals remain unknown until it finishes"
+    );
+
+    p1_release.send(()).unwrap();
+    fetch.await.unwrap().unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.total_permits() != Some(4) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("new totals appear once the cascaded request finishes");
+}
