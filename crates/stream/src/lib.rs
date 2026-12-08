@@ -42,6 +42,9 @@ const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// or sooner while it still waits for a response and the preferred provider has room.
 const HEDGE_FACTOR: u32 = 2;
 const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Shortest silence that makes a body transfer hedgeable. A live provider sends a
+/// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
+const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
 /// Fetch times kept for the median.
 const LATENCY_SAMPLES: usize = 32;
 /// How often a late head checks again for a later arrival or spare capacity.
@@ -341,7 +344,7 @@ struct Fetch {
     partial: Option<Partial>,
     /// Its lease's [`Lease::urgent`], until fired.
     urgent: Option<Arc<Notify>>,
-    /// What it waits on, for pre-response hedging and the reader's [`Watch`].
+    /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
     /// Its [`Hole::fills`].
     fills: Arc<AtomicBool>,
@@ -360,13 +363,8 @@ struct Partial {
     rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
     /// Carries [`Progress::wanted`].
     wanted: Arc<AtomicBool>,
-    /// When [`Progress::wanted`] was first armed on this fetch.
-    wanted_since: Option<Instant>,
     /// The response the reader takes bytes from: its decode buffer, not a copy.
     body: Option<Arc<Streamed>>,
-    /// Most recent response received on `rx`, kept updated even when `stopped` so stall
-    /// detection keeps tracking retries.
-    latest: Option<Arc<Streamed>>,
     /// Bytes of `body` published when last polled. The decoder publishes more
     /// meanwhile; a cancel goes by what the reader saw arrive.
     polled: usize,
@@ -380,31 +378,14 @@ struct Partial {
 
 impl Partial {
     fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
-        let wanted_since = wanted.load(Ordering::Relaxed).then(Instant::now);
         Self {
             rx,
             wanted,
-            wanted_since,
             body: None,
-            latest: None,
             polled: 0,
             served: Vec::new(),
             stopped: false,
         }
-    }
-
-    /// Arms streaming publication for this fetch once.
-    fn arm(&mut self) {
-        if self.wanted_since.is_none() {
-            self.wanted.store(true, Ordering::Relaxed);
-            self.wanted_since = Some(Instant::now());
-        }
-    }
-
-    /// Time since the active response last published decoded bytes; `None` before the
-    /// first publication.
-    fn since_progress(&self) -> Option<Duration> {
-        self.latest.as_ref()?.since_published()
     }
 
     /// Bytes received so far that may be served.
@@ -417,7 +398,6 @@ impl Partial {
     }
 
     fn take(&mut self, streamed: Arc<Streamed>) {
-        self.latest = Some(Arc::clone(&streamed));
         match &self.body {
             Some(body) if Arc::ptr_eq(body, &streamed) => {}
             // A retry, on this provider or another. Its bytes may differ from the
@@ -950,7 +930,7 @@ impl SegmentReader {
             .take(STREAMED_FETCHES)
             .filter_map(|fetch| fetch.partial.as_mut())
         {
-            partial.arm();
+            partial.wanted.store(true, Ordering::Relaxed);
         }
     }
 
@@ -1251,35 +1231,9 @@ impl SegmentReader {
         } else if let Some(v) = view
             && v.stage == Stage::Transfer
         {
-            if v.joined {
-                // The fetch it joined streams to another reader; that fetch's connection
-                // shows whether it stalled.
-                v.connection
-                    .and_then(|id| self.client.connection_silence(id))
-                    .unwrap_or(Duration::ZERO)
-            } else if let Some(partial) = self
-                .pending
-                .front_mut()
-                .and_then(|head| head.partial.as_mut())
-            {
-                // Drain pending Streamed updates before reading the silence duration so
-                // an active transfer never looks stalled on stale state.
-                let _ = partial.poll(cx);
-                if let Some(since) = partial.since_progress() {
-                    since
-                } else {
-                    let waited = partial.wanted_since.map_or(Duration::ZERO, |since| {
-                        v.elapsed.min(now.saturating_duration_since(since))
-                    });
-                    // Before the first publication, the connection's own silence leaves
-                    // out local bandwidth pacing on the preamble.
-                    v.connection
-                        .and_then(|id| self.client.connection_silence(id))
-                        .map_or(waited, |silence| waited.min(silence))
-                }
-            } else {
-                Duration::ZERO
-            }
+            // A body that stopped arriving. Quiet leaves out the download limit, and a
+            // joined fetch is as quiet as the fetch it follows.
+            v.quiet
         } else {
             view.map_or(Duration::ZERO, |v| v.elapsed)
         };
@@ -1287,7 +1241,13 @@ impl SegmentReader {
         // deterministic regardless of host wall time.
         let stalled_for = raw_stalled_for.min(now.saturating_duration_since(started));
         let cooling = self.hedge_after.is_some_and(|after| now < after);
-        let is_due = !ineligible && !cooling && stalled_for >= delay;
+        // A live provider sends a body in small, steady reads, so a body needs a longer
+        // silence than a reply before it is hedged.
+        let threshold = match view.map(|v| v.stage) {
+            Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
+            _ => delay,
+        };
+        let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
         // With nothing behind the head (end of file) there is no later arrival to wait for.

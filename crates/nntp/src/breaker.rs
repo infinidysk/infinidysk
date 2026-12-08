@@ -1,4 +1,5 @@
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Failures counted towards a trip must fall within this window. Exceeds
@@ -26,11 +27,17 @@ pub(crate) enum Outcome {
 /// Per-provider circuit breaker. Open providers are skipped until their cooldown
 /// ends; then one probe request decides whether they close or reopen with a doubled
 /// cooldown.
-pub(crate) struct Breaker(Mutex<State>);
+pub(crate) struct Breaker {
+    state: Mutex<State>,
+    next_probe: AtomicU64,
+}
 
 impl Breaker {
     pub(crate) fn new() -> Self {
-        Self(Mutex::new(State::closed(INITIAL_COOLDOWN)))
+        Self {
+            state: Mutex::new(State::closed(INITIAL_COOLDOWN)),
+            next_probe: AtomicU64::new(1),
+        }
     }
 
     pub(crate) fn is_open(&self) -> bool {
@@ -54,12 +61,20 @@ impl Breaker {
     }
 
     /// `None` while open and not probing. `force` admits regardless.
-    pub(crate) fn attempt(&self, force: bool) -> Option<Attempt<'_>> {
-        let probe = self.lock().admit(force, Instant::now())?;
-        Some(Attempt {
-            breaker: self,
+    pub(crate) fn attempt(self: &Arc<Self>, force: bool) -> Option<Attempt> {
+        let mut state = self.lock();
+        let is_probe = state.admit(force, Instant::now())?;
+        let probe = is_probe.then(|| {
+            let token = self.next_probe.fetch_add(1, Ordering::Relaxed);
+            state.probe_token = token;
+            token
+        });
+        drop(state);
+        Some(Attempt(Arc::new(AttemptInner {
+            breaker: Arc::clone(self),
             probe,
-        })
+            done: AtomicBool::new(false),
+        })))
     }
 
     /// Closes the circuit and restarts the cooldown ladder: a connection to the
@@ -69,7 +84,7 @@ impl Breaker {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// Ends the cooldown now.
@@ -81,28 +96,43 @@ impl Breaker {
     }
 }
 
-/// One admitted request. Dropping it unfinished (cancelled) frees the probe slot.
-pub(crate) struct Attempt<'a> {
-    breaker: &'a Breaker,
-    probe: bool,
+/// One admitted request. Clones share one probe slot and one completion: the first
+/// [`finish`](Self::finish) records the outcome, and dropping the last clone unfinished
+/// frees the probe slot.
+#[derive(Clone)]
+pub(crate) struct Attempt(Arc<AttemptInner>);
+
+struct AttemptInner {
+    breaker: Arc<Breaker>,
+    probe: Option<u64>,
+    done: AtomicBool,
 }
 
-impl Attempt<'_> {
+impl Attempt {
+    /// Records `outcome` once across all clones of this attempt.
     /// `true` when this outcome tripped the breaker.
-    pub(crate) fn finish(mut self, outcome: Outcome) -> bool {
-        let tripped = self
-            .breaker
-            .lock()
-            .record(outcome, self.probe, Instant::now());
-        self.probe = false;
-        tripped
+    pub(crate) fn finish(&self, outcome: Outcome) -> bool {
+        if self.0.done.swap(true, Ordering::AcqRel) {
+            return false;
+        }
+        let mut state = self.0.breaker.lock();
+        let is_probe = self
+            .0
+            .probe
+            .is_some_and(|token| state.probing && state.probe_token == token);
+        state.record(outcome, is_probe, Instant::now())
     }
 }
 
-impl Drop for Attempt<'_> {
+impl Drop for AttemptInner {
     fn drop(&mut self) {
-        if self.probe {
-            self.breaker.lock().probing = false;
+        if let Some(token) = self.probe
+            && !self.done.load(Ordering::Acquire)
+        {
+            let mut state = self.breaker.lock();
+            if state.probing && state.probe_token == token {
+                state.probing = false;
+            }
         }
     }
 }
@@ -114,6 +144,7 @@ struct State {
     last_failure: Option<Instant>,
     open_until: Option<Instant>,
     probing: bool,
+    probe_token: u64,
     next_cooldown: Duration,
 }
 
@@ -125,6 +156,7 @@ impl State {
             last_failure: None,
             open_until: None,
             probing: false,
+            probe_token: 0,
             next_cooldown,
         }
     }

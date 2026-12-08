@@ -100,11 +100,16 @@ impl Stage {
 
 const NONE16: u16 = u16::MAX;
 const NONE32: u32 = u32::MAX;
+/// A stamp in the future, so a fetch the download limit holds is never quiet.
+const PACING: u64 = u64::MAX;
 
 /// What one segment fetch waits on now. Hedges keep none, so they never hide it.
 pub struct Wait {
     stage: AtomicU8,
     since: AtomicU64,
+    /// When its connection last made progress in this stage: a byte arrived, or the
+    /// download limit let it go on. [`PACING`] while the limit holds it; 0 for never.
+    progress: AtomicU64,
     provider: AtomicU16,
     connection: AtomicU32,
     /// The shared fetch this one started or joined; 0 for none.
@@ -120,6 +125,7 @@ impl Default for Wait {
         Self {
             stage: AtomicU8::new(Stage::Budget as u8),
             since: AtomicU64::new(now_ns()),
+            progress: AtomicU64::new(0),
             provider: AtomicU16::new(NONE16),
             connection: AtomicU32::new(NONE32),
             flight: AtomicU64::new(0),
@@ -150,9 +156,23 @@ impl Wait {
             Step::Joined { flight } => self.flight.store(flight, Ordering::Relaxed),
             Step::Queued | Step::Budgeted | Step::Bypassed | Step::DiskRead => {}
         }
+        // Progress counts within a stage only; a new stage starts quiet at `since`.
+        self.progress.store(0, Ordering::Relaxed);
         self.since.store(now_ns(), Ordering::Relaxed);
         self.stage
             .store(Stage::after(step) as u8, Ordering::Relaxed);
+    }
+
+    /// Its connection received bytes, or the download limit let it go on, at `now`, a
+    /// [`now_ns`] stamp.
+    pub fn progressed(&self, now: u64) {
+        self.progress.store(now, Ordering::Relaxed);
+    }
+
+    /// The download limit holds its connection: waiting on ourselves, not the provider.
+    /// Ends with the next [`progressed`](Self::progressed) or step.
+    pub fn pacing(&self) {
+        self.progress.store(PACING, Ordering::Relaxed);
     }
 
     /// This fetch started the shared fetch `flight`.
@@ -188,6 +208,11 @@ impl Wait {
         WaitView {
             stage,
             elapsed: age(from.since.load(Ordering::Relaxed)).unwrap_or_default(),
+            quiet: age(from
+                .since
+                .load(Ordering::Relaxed)
+                .max(from.progress.load(Ordering::Relaxed)))
+            .unwrap_or_default(),
             provider: Some(from.provider.load(Ordering::Relaxed)).filter(|p| *p != NONE16),
             connection: Some(from.connection.load(Ordering::Relaxed)).filter(|c| *c != NONE32),
             flight: (flight != 0).then_some(flight),
@@ -201,6 +226,9 @@ pub struct WaitView {
     pub stage: Stage,
     /// How long it has been in `stage`.
     pub elapsed: Duration,
+    /// How long it has been in `stage` without progress: no byte from its connection,
+    /// and not held by the download limit.
+    pub quiet: Duration,
     pub provider: Option<u16>,
     pub connection: Option<u32>,
     pub flight: Option<u64>,
@@ -314,5 +342,40 @@ mod tests {
         );
         assert_eq!(own.provider, Some(2));
         assert_eq!(own.connection, Some(7));
+    }
+
+    const GAP: Duration = Duration::from_millis(30);
+
+    #[test]
+    fn quiet_counts_from_the_stage_start_or_the_last_progress() {
+        let wait = Wait::default();
+        wait.step(Step::Receiving { provider: 0 });
+        std::thread::sleep(GAP);
+        assert!(wait.view().quiet >= GAP);
+
+        wait.progressed(now_ns());
+        assert!(wait.view().quiet < GAP);
+
+        // Held by the download limit: never quiet, however long it lasts.
+        wait.pacing();
+        std::thread::sleep(GAP);
+        assert_eq!(wait.view().quiet, Duration::ZERO);
+
+        // A new stage starts quiet at its own start, pacing or not.
+        wait.step(Step::Receiving { provider: 1 });
+        std::thread::sleep(GAP);
+        assert!(wait.view().quiet >= GAP);
+    }
+
+    #[test]
+    fn a_joined_fetch_is_as_quiet_as_the_one_it_follows() {
+        let leader = Arc::new(Wait::default());
+        leader.step(Step::Receiving { provider: 0 });
+        let joined = Wait::default();
+        joined.follow(Arc::clone(&leader));
+        std::thread::sleep(GAP);
+        assert!(joined.view().quiet >= GAP);
+        leader.progressed(now_ns());
+        assert!(joined.view().quiet < GAP);
     }
 }
