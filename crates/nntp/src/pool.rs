@@ -1350,9 +1350,6 @@ impl Pool {
                 Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
             };
             drop(fresh_guard);
-            if let Some(demand) = &tag.demand {
-                demand.mark_connected();
-            }
             budget.finish_attempt();
             tag.step(Step::Connected {
                 provider,
@@ -1655,6 +1652,10 @@ impl Pool {
                             w.link.id,
                         );
                         state.next_pick = index.wrapping_add(1);
+                        drop(state);
+                        if let Some(demand) = budget.demand {
+                            demand.mark_connected();
+                        }
                         return Ok(Some(chosen));
                     }
                     _ if deadline.is_some_and(|deadline| now >= deadline) => {
@@ -1717,6 +1718,9 @@ impl Pool {
                 continue;
             }
             if let Some(probe) = reserved {
+                if let Some(demand) = budget.demand {
+                    demand.mark_connected();
+                }
                 let now = tokio::time::Instant::now();
                 // A fresh hedge whose live sockets are all avoided or stalled does not
                 // hold its place through a hung handshake of its own. A cold pool still
