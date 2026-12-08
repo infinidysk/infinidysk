@@ -427,6 +427,16 @@ impl Link {
         }
     }
 
+    /// Whether this connection is currently paused on local bandwidth pacing.
+    fn is_bandwidth_paused(&self) -> bool {
+        self.phase() == Phase::Bandwidth
+    }
+
+    /// Timestamp when the connection last resumed from local bandwidth pacing (0 if never).
+    fn resumed_at(&self) -> u64 {
+        self.resumed.load(Ordering::Relaxed)
+    }
+
     /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
     /// at least `threshold`. Excludes local bandwidth pacing.
     pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
@@ -495,7 +505,11 @@ pub struct Progress {
 /// copies streamed bytes straight from it. Only published bytes are visible: bytes of a
 /// misplaced article are never published.
 #[derive(Default)]
-pub struct Streamed(Mutex<Shared>);
+pub struct Streamed {
+    shared: Mutex<Shared>,
+    last_published: AtomicU64,
+    link: Option<Arc<Link>>,
+}
 
 #[derive(Default)]
 struct Shared {
@@ -517,6 +531,23 @@ impl Streamed {
         self.len() == 0
     }
 
+    /// Time since decoded bytes were last published into this buffer, excluding local
+    /// bandwidth pacing; `None` before the first publication.
+    #[must_use]
+    pub fn since_published(&self) -> Option<Duration> {
+        let published = self.last_published.load(Ordering::Relaxed);
+        if published == 0 {
+            return None;
+        }
+        if let Some(link) = &self.link {
+            if link.is_bandwidth_paused() {
+                return Some(Duration::ZERO);
+            }
+            return age(published.max(link.resumed_at()));
+        }
+        age(published)
+    }
+
     /// Calls `f` with the bytes published so far. The decoder waits meanwhile, so `f`
     /// must be short.
     pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
@@ -526,7 +557,7 @@ impl Streamed {
     }
 
     fn lock(&self) -> MutexGuard<'_, Shared> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+        self.shared.lock().unwrap_or_else(PoisonError::into_inner)
     }
 }
 
@@ -554,20 +585,25 @@ impl Sink {
     }
 
     /// Publishes the first `len` bytes and returns the shared body to send.
-    fn publish(&mut self, len: usize) -> Arc<Streamed> {
+    fn publish(&mut self, len: usize, link: Option<Arc<Link>>) -> Arc<Streamed> {
         let streamed = match self {
             Self::Shared(streamed) => Arc::clone(streamed),
             Self::Owned(data) => {
-                let streamed = Arc::new(Streamed(Mutex::new(Shared {
-                    filling: std::mem::take(data),
-                    done: None,
-                    published: 0,
-                })));
+                let streamed = Arc::new(Streamed {
+                    shared: Mutex::new(Shared {
+                        filling: std::mem::take(data),
+                        done: None,
+                        published: 0,
+                    }),
+                    last_published: AtomicU64::new(0),
+                    link,
+                });
                 *self = Self::Shared(Arc::clone(&streamed));
                 streamed
             }
         };
         streamed.lock().published = len;
+        streamed.last_published.store(now_ns(), Ordering::Relaxed);
         streamed
     }
 
@@ -1171,7 +1207,9 @@ impl Connection {
                 && progress.wanted.load(Ordering::Relaxed)
                 && !progress.tx.is_closed()
             {
-                let _ = progress.tx.send(sink.publish(len));
+                let _ = progress
+                    .tx
+                    .send(sink.publish(len, Some(Arc::clone(self.link()))));
                 sent = len;
             }
             match end {
@@ -2717,6 +2755,59 @@ mod tests {
         assert!(
             link.is_suspected_stalled(threshold),
             "silence after resuming from bandwidth pacing is still detected"
+        );
+    }
+
+    #[tokio::test]
+    async fn streamed_since_published_updates_on_each_publication() {
+        let empty = Streamed::default();
+        assert!(
+            empty.since_published().is_none(),
+            "no bytes published yet returns None"
+        );
+
+        let link = Arc::new(Link::new());
+        link.set(Phase::Transfer);
+        let mut sink = Sink::Owned(b"hello world".to_vec());
+        let streamed = sink.publish(5, Some(Arc::clone(&link)));
+        assert!(
+            streamed
+                .since_published()
+                .is_some_and(|d| d < Duration::from_millis(50)),
+            "first publication stamps now"
+        );
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            streamed
+                .since_published()
+                .is_some_and(|d| d >= Duration::from_millis(60)),
+            "silence accumulates between publications"
+        );
+
+        // Local bandwidth pacing suspends and resets the silence timer on resume.
+        let since = link.since.load(Ordering::Relaxed);
+        link.set(Phase::Bandwidth);
+        assert_eq!(
+            streamed.since_published(),
+            Some(Duration::ZERO),
+            "bandwidth pacing must not look stalled"
+        );
+        link.since.store(since, Ordering::Relaxed);
+        link.resumed.store(now_ns(), Ordering::Relaxed);
+        link.phase.store(Phase::Transfer as u8, Ordering::Release);
+        assert!(
+            streamed
+                .since_published()
+                .is_some_and(|d| d < Duration::from_millis(50)),
+            "resuming from bandwidth pacing resets the silence window"
+        );
+
+        let _ = sink.publish(11, Some(Arc::clone(&link)));
+        assert!(
+            streamed
+                .since_published()
+                .is_some_and(|d| d < Duration::from_millis(50)),
+            "later publication resets the silence timer"
         );
     }
 }

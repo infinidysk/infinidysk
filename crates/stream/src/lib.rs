@@ -327,8 +327,11 @@ impl Lease {
 type Fetched = (Bytes, Option<Held>, bool);
 
 struct Fetch {
-    /// Also yields how long the request itself took, for the hedge threshold.
-    task: JoinHandle<io::Result<(Fetched, Duration)>>,
+    /// Also yields how long the request itself took and whether it hit a provider, for
+    /// the hedge threshold.
+    task: JoinHandle<io::Result<(Fetched, Duration, bool)>>,
+    /// Error from `task` when it failed while an active rescue hedge was still running.
+    failed: Option<io::Error>,
     started: Instant,
     /// The reader has needed this fetch as its head.
     waited: bool,
@@ -341,16 +344,27 @@ struct Fetch {
     wait: Option<Arc<Wait>>,
 }
 
+/// Duplicate request racing a slow head fetch, with its own isolated partial-streaming
+/// channel so a failed hedge never contaminates the head fetch's partial state.
+struct Hedge {
+    task: JoinHandle<io::Result<(Bytes, bool, bool)>>,
+    partial: Option<Partial>,
+}
+
 struct Partial {
     rx: mpsc::UnboundedReceiver<Arc<Streamed>>,
+    /// Carries [`Progress::wanted`].
+    wanted: Arc<AtomicBool>,
+    /// When [`Progress::wanted`] was first armed on this fetch.
+    wanted_since: Option<Instant>,
     /// The response the reader takes bytes from: its decode buffer, not a copy.
     body: Option<Arc<Streamed>>,
+    /// Most recent response received on `rx`, kept updated even when `stopped` so stall
+    /// detection keeps tracking retries.
+    latest: Option<Arc<Streamed>>,
     /// Bytes of `body` published when last polled. The decoder publishes more
     /// meanwhile; a cancel goes by what the reader saw arrive.
     polled: usize,
-    /// The fetch's [`Progress::wanted`], set once it is among the first
-    /// [`STREAMED_FETCHES`] of the window.
-    wanted: Arc<AtomicBool>,
     /// Ranges of `body` the reader has taken, sorted and merged; a seek can start one
     /// anywhere in the segment.
     served: Vec<std::ops::Range<usize>>,
@@ -361,19 +375,37 @@ struct Partial {
 
 impl Partial {
     fn new(rx: mpsc::UnboundedReceiver<Arc<Streamed>>, wanted: Arc<AtomicBool>) -> Self {
+        let wanted_since = wanted.load(Ordering::Relaxed).then(Instant::now);
         Self {
             rx,
-            body: None,
-            polled: 0,
             wanted,
+            wanted_since,
+            body: None,
+            latest: None,
+            polled: 0,
             served: Vec::new(),
             stopped: false,
         }
     }
 
+    /// Arms streaming publication for this fetch once.
+    fn arm(&mut self) {
+        if self.wanted_since.is_none() {
+            self.wanted.store(true, Ordering::Relaxed);
+            self.wanted_since = Some(Instant::now());
+        }
+    }
+
+    /// Time since the active response last published decoded bytes; `None` before the
+    /// first publication.
+    fn since_progress(&self) -> Option<Duration> {
+        self.latest.as_ref()?.since_published()
+    }
+
     /// Bytes received so far that may be served.
     fn poll(&mut self, cx: &mut Context<'_>) -> usize {
         while let Poll::Ready(Some(streamed)) = self.rx.poll_recv(cx) {
+            self.latest = Some(Arc::clone(&streamed));
             match &self.body {
                 Some(body) if Arc::ptr_eq(body, &streamed) => {}
                 // A retry, on this provider or another. Its bytes may differ from the
@@ -456,9 +488,14 @@ pub struct SegmentReader {
     /// slightly out of order (kernel readahead) do not reset the window.
     previous: Option<(usize, Bytes)>,
     latencies: VecDeque<Duration>,
+    /// Cached median-based hedge threshold, recomputed on provider completions only.
+    cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
-    hedge: Option<JoinHandle<io::Result<(Bytes, bool)>>>,
+    hedge: Option<Hedge>,
     recheck: Option<Pin<Box<Sleep>>>,
+    recheck_at: Option<Instant>,
+    /// Earliest time another hedge may start after one failed on this head.
+    hedge_after: Option<Instant>,
     trace: Option<Arc<Trace>>,
     watch: Option<Arc<Watch>>,
     report: Option<Report>,
@@ -506,8 +543,11 @@ impl SegmentReader {
             current: None,
             previous: None,
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
+            cached_hedge_delay: MIN_HEDGE_DELAY,
             hedge: None,
             recheck: None,
+            recheck_at: None,
+            hedge_after: None,
             trace: None,
             watch: None,
             report: None,
@@ -693,7 +733,7 @@ impl SegmentReader {
             if let Some(fetch) = self.pending.pop_front() {
                 self.cancel(fetch, self.head);
             }
-            self.drop_hedge();
+            self.cancel_hedge(self.head);
             self.head += 1;
         }
     }
@@ -766,7 +806,8 @@ impl SegmentReader {
             {
                 self.pending.push_back(Fetch {
                     task: tokio::spawn(async move {
-                        let (data, filled) = fetch(
+                        let started = Instant::now();
+                        let (data, filled, from_provider) = fetch(
                             &client,
                             Source::Direct,
                             &layout.segments[index],
@@ -776,8 +817,9 @@ impl SegmentReader {
                             false,
                         )
                         .await?;
-                        Ok(((data, None, filled), Duration::ZERO))
+                        Ok(((data, None, filled), started.elapsed(), from_provider))
                     }),
+                    failed: None,
                     started: Instant::now(),
                     waited: false,
                     partial: None,
@@ -842,7 +884,7 @@ impl SegmentReader {
                         Some(cache) => Source::Shared(cache),
                         None => Source::Direct,
                     };
-                    let (data, filled) = fetch(
+                    let (data, filled, from_provider) = fetch(
                         &client,
                         source,
                         &layout.segments[index],
@@ -852,8 +894,9 @@ impl SegmentReader {
                         strict,
                     )
                     .await?;
-                    Ok(((data, permit, filled), started.elapsed()))
+                    Ok(((data, permit, filled), started.elapsed(), from_provider))
                 }),
+                failed: None,
                 started: Instant::now(),
                 waited: false,
                 partial,
@@ -872,11 +915,11 @@ impl SegmentReader {
         // streaming them would hold a second copy of each body until it is read.
         for partial in self
             .pending
-            .iter()
+            .iter_mut()
             .take(STREAMED_FETCHES)
-            .filter_map(|fetch| fetch.partial.as_ref())
+            .filter_map(|fetch| fetch.partial.as_mut())
         {
-            partial.wanted.store(true, Ordering::Relaxed);
+            partial.arm();
         }
     }
 
@@ -884,25 +927,57 @@ impl SegmentReader {
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
         }
-        self.drop_hedge();
+        if self.head < self.layout.segments.len() {
+            self.cancel_hedge(self.head);
+        } else {
+            self.drop_hedge();
+        }
         self.acquired = None;
         self.clear_head();
     }
 
-    fn drop_hedge(&mut self) {
+    /// Drops the active hedge, aborting it unless it already streamed all of segment
+    /// `index` (so a CRC fault is still reported in the background).
+    fn cancel_hedge(&mut self, index: usize) {
         if let Some(hedge) = self.hedge.take() {
-            hedge.abort();
+            let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+            if hedge.partial.is_none_or(|p| p.received() < size) {
+                hedge.task.abort();
+            }
         }
+        self.recheck_at = None;
+        self.hedge_after = None;
     }
 
-    fn hedge_delay(&self) -> Duration {
-        let mut sorted: Vec<Duration> = self.latencies.iter().copied().collect();
-        sorted.sort_unstable();
-        sorted
-            .get(sorted.len() / 2)
-            .map_or(MIN_HEDGE_DELAY, |median| {
-                (*median * HEDGE_FACTOR).max(MIN_HEDGE_DELAY)
-            })
+    fn drop_hedge(&mut self) -> Option<Partial> {
+        let partial = self.hedge.take().and_then(|hedge| {
+            hedge.task.abort();
+            hedge.partial
+        });
+        self.recheck_at = None;
+        self.hedge_after = None;
+        partial
+    }
+
+    fn record_latency(&mut self, took: Duration) {
+        if self.latencies.len() == LATENCY_SAMPLES {
+            self.latencies.pop_front();
+        }
+        self.latencies.push_back(took);
+        let mut sorted = [Duration::ZERO; LATENCY_SAMPLES];
+        let len = self.latencies.len();
+        for (slot, &sample) in sorted.iter_mut().zip(self.latencies.iter()) {
+            *slot = sample;
+        }
+        let slice = &mut sorted[..len];
+        slice.sort_unstable();
+        self.cached_hedge_delay = slice.get(len / 2).map_or(MIN_HEDGE_DELAY, |median| {
+            (*median * HEDGE_FACTOR).max(MIN_HEDGE_DELAY)
+        });
+    }
+
+    const fn hedge_delay(&self) -> Duration {
+        self.cached_hedge_delay
     }
 
     /// Replaces the head fetch with a new one that streams in and skips the budget, as a
@@ -924,6 +999,7 @@ impl SegmentReader {
             tx,
             wanted: Arc::clone(&wanted),
         };
+        let partial = Partial::new(rx, wanted);
         let task = tokio::spawn(async move {
             probe.step(Step::Bypassed);
             let started = Instant::now();
@@ -931,7 +1007,7 @@ impl SegmentReader {
                 Some(cache) => Source::Shared(cache),
                 None => Source::Direct,
             };
-            let (data, filled) = fetch(
+            let (data, filled, from_provider) = fetch(
                 &client,
                 source,
                 &layout.segments[index],
@@ -941,7 +1017,7 @@ impl SegmentReader {
                 false,
             )
             .await?;
-            Ok(((data, None, filled), started.elapsed()))
+            Ok(((data, None, filled), started.elapsed(), from_provider))
         });
         self.drop_hedge();
         self.recheck = None;
@@ -954,9 +1030,10 @@ impl SegmentReader {
             .expect("called with the failed head fetch still queued");
         *head = Fetch {
             task,
+            failed: None,
             started: Instant::now(),
             waited: true,
-            partial: Some(Partial::new(rx, wanted)),
+            partial: Some(partial),
             urgent: None,
             wait,
         };
@@ -978,67 +1055,163 @@ impl SegmentReader {
         }
         head.waited = true;
         let started = head.started;
-        let waiting_for_response = head
-            .wait
-            .as_ref()
-            .is_some_and(|wait| matches!(wait.view().stage, Stage::Pipeline | Stage::Reply));
-        if let Poll::Ready(result) = Pin::new(&mut head.task).poll(cx) {
-            // Read-ahead that failed while nobody waited gets one fetch on demand.
-            if first
-                && !self.strict
-                && let Ok(Err(error)) = &result
-                && is_transient(error)
-            {
-                self.refetch_head();
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
-            }
-            let partial = self.pending.pop_front().and_then(|head| head.partial);
-            self.drop_hedge();
-            self.clear_head();
-            let (fetched, took) = result.map_err(io::Error::other)??;
-            self.diverged = diverged(partial.as_ref(), &fetched).then_some(self.head);
-            if !fetched.2 {
-                if self.latencies.len() == LATENCY_SAMPLES {
-                    self.latencies.pop_front();
-                }
-                self.latencies.push_back(took);
-            }
-            return Poll::Ready(Ok(fetched));
-        }
-        if self.strict {
-            return Poll::Pending;
-        }
+        let view = head.wait.as_ref().map(|wait| wait.view());
+        let avoid_connection = view.and_then(|v| v.connection);
+
+        // Poll an active hedge first so a winning hedge is never aborted by a concurrent
+        // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
-            match Pin::new(hedge).poll(cx) {
-                Poll::Ready(Ok(Ok((data, filled)))) => {
-                    self.hedge = None;
-                    let mut partial = None;
+            match Pin::new(&mut hedge.task).poll(cx) {
+                Poll::Ready(Ok(Ok((data, filled, _)))) => {
+                    let hedge_partial = self.hedge.take().and_then(|h| h.partial);
+                    self.recheck_at = None;
+                    self.hedge_after = None;
+                    let mut head_partial = None;
                     if let Some(head) = self.pending.pop_front() {
                         head.task.abort();
-                        partial = head.partial;
+                        head_partial = head.partial;
                     }
-                    self.diverged = diverged(partial.as_ref(), &(data.clone(), None, filled))
-                        .then_some(self.head);
+                    let served = hedge_partial
+                        .as_ref()
+                        .filter(|p| !p.served.is_empty())
+                        .or(head_partial.as_ref());
+                    self.diverged =
+                        diverged(served, &(data.clone(), None, filled)).then_some(self.head);
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
                     });
                     return Poll::Ready(Ok((data, None, filled)));
                 }
-                // A failed hedge leaves the head fetch to finish on its own.
-                Poll::Ready(_) => self.hedge = None,
+                // A failed hedge leaves the head fetch to finish on its own (or surfaces
+                // the head's deferred error if the head already failed).
+                Poll::Ready(hedge_err) => {
+                    let hedge_partial = self.hedge.take().and_then(|h| h.partial);
+                    if let Some(hp) = hedge_partial.filter(|p| !p.served.is_empty())
+                        && let Some(head_partial) = self
+                            .pending
+                            .front_mut()
+                            .and_then(|head| head.partial.as_mut())
+                    {
+                        // Preserve bytes already served from the failed hedge so head's
+                        // completion still verifies them via `diverged()`.
+                        head_partial.body = hp.body;
+                        head_partial.served = hp.served;
+                        head_partial.polled = 0;
+                        head_partial.stopped = true;
+                    }
+                    if let Some(head_err) =
+                        self.pending.front_mut().and_then(|head| head.failed.take())
+                    {
+                        self.pending.pop_front();
+                        self.recheck_at = None;
+                        self.hedge_after = None;
+                        self.clear_head();
+                        let _ = hedge_err;
+                        return Poll::Ready(Err(head_err));
+                    }
+                    self.hedge_after = Some(now + self.hedge_delay());
+                }
                 Poll::Pending => {}
             }
+        }
+
+        let head_failed = self
+            .pending
+            .front()
+            .expect("head checked above")
+            .failed
+            .is_some();
+        if !head_failed
+            && let Poll::Ready(result) =
+                Pin::new(&mut self.pending.front_mut().expect("head checked above").task).poll(cx)
+        {
+            match result.map_err(io::Error::other).and_then(|r| r) {
+                Ok((fetched, took, from_provider)) => {
+                    let head_partial = self.pending.pop_front().and_then(|head| head.partial);
+                    let hedge_partial = self.drop_hedge();
+                    self.clear_head();
+                    let served = hedge_partial
+                        .as_ref()
+                        .filter(|p| !p.served.is_empty())
+                        .or(head_partial.as_ref());
+                    self.diverged = diverged(served, &fetched).then_some(self.head);
+                    if !fetched.2 && from_provider {
+                        self.record_latency(took);
+                    }
+                    return Poll::Ready(Ok(fetched));
+                }
+                Err(error) => {
+                    if self.hedge.is_some() {
+                        // Keep the active rescue hedge running instead of failing now.
+                        self.pending.front_mut().expect("head checked above").failed = Some(error);
+                        return Poll::Pending;
+                    }
+                    // Read-ahead that failed while nobody waited gets one fetch on demand.
+                    if first && !self.strict && is_transient(&error) {
+                        self.refetch_head();
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    self.pending.pop_front();
+                    self.drop_hedge();
+                    self.clear_head();
+                    return Poll::Ready(Err(error));
+                }
+            }
+        }
+        if self.strict || self.hedge.is_some() {
             return Poll::Pending;
         }
-        let due = started + self.hedge_delay();
+        // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
+        let ineligible = view.is_none_or(|v| {
+            matches!(
+                v.stage,
+                Stage::Budget | Stage::Permit | Stage::Disk | Stage::Shared | Stage::Done
+            )
+        });
+        let delay = self.hedge_delay();
+        let raw_stalled_for = if ineligible {
+            Duration::ZERO
+        } else if let Some(v) = view
+            && v.stage == Stage::Transfer
+        {
+            if v.joined {
+                Duration::ZERO
+            } else if let Some(partial) = self
+                .pending
+                .front_mut()
+                .and_then(|head| head.partial.as_mut())
+            {
+                // Drain pending Streamed updates before reading the silence duration so
+                // an active transfer never looks stalled on stale state.
+                let _ = partial.poll(cx);
+                if let Some(since) = partial.since_progress() {
+                    since
+                } else {
+                    partial.wanted_since.map_or(Duration::ZERO, |since| {
+                        v.elapsed.min(now.saturating_duration_since(since))
+                    })
+                }
+            } else {
+                Duration::ZERO
+            }
+        } else {
+            view.map_or(Duration::ZERO, |v| v.elapsed)
+        };
+        // Bound by tokio clock elapsed since fetch creation so paused-clock tests stay
+        // deterministic regardless of host wall time.
+        let stalled_for = raw_stalled_for.min(now.saturating_duration_since(started));
+        let cooling = self.hedge_after.is_some_and(|after| now < after);
+        let is_due = !ineligible && !cooling && stalled_for >= delay;
+        let can_use_spare = view
+            .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
         // With nothing behind the head (end of file) there is no later arrival to wait for.
         let later =
             self.pending.len() == 1 || self.pending.iter().skip(1).any(|f| f.task.is_finished());
-        if now >= due
+        if is_due
             && (later
-                || (waiting_for_response
+                || (can_use_spare
                     && self.client.can_hedge(
                         u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
                     )))
@@ -1050,33 +1223,71 @@ impl SegmentReader {
                 self.hole(self.head),
                 self.head,
             );
+            let stream_hedge = self
+                .pending
+                .front()
+                .and_then(|f| f.partial.as_ref())
+                .is_some_and(|p| p.served.is_empty() && !p.stopped);
+            let (hedge_progress, hedge_partial) = if stream_hedge {
+                let wanted = Arc::new(AtomicBool::new(true));
+                let (tx, rx) = mpsc::unbounded_channel();
+                (
+                    Some(Progress {
+                        tx,
+                        wanted: Arc::clone(&wanted),
+                    }),
+                    Some(Partial::new(rx, wanted)),
+                )
+            } else {
+                (None, None)
+            };
             tracing::debug!(segment = index, "hedging slow segment");
             self.note(Event::Hedge {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
-            self.hedge = Some(tokio::spawn(async move {
-                let source = Source::Hedge(cache.as_ref());
+            let task = tokio::spawn(async move {
+                let source = Source::Hedge {
+                    cache: cache.as_ref(),
+                    avoid_connection,
+                };
                 fetch(
                     &client,
                     source,
                     &layout.segments[index],
                     Some(&probe),
-                    None,
+                    hedge_progress,
                     &hole,
                     false,
                 )
                 .await
-            }));
+            });
+            self.hedge = Some(Hedge {
+                task,
+                partial: hedge_partial,
+            });
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
-        let at = if now >= due { now + HEDGE_RECHECK } else { due };
+        let at = if let Some(after) = self.hedge_after.filter(|&after| now < after) {
+            after
+        } else if ineligible || is_due {
+            now + HEDGE_RECHECK
+        } else {
+            now + delay.saturating_sub(stalled_for)
+        };
         let recheck = self
             .recheck
             .get_or_insert_with(|| Box::pin(sleep_until(at)));
-        recheck.as_mut().reset(at);
+        let should_reset = self
+            .recheck_at
+            .is_none_or(|prev| recheck.is_elapsed() || at + Duration::from_millis(5) < prev);
+        if should_reset {
+            recheck.as_mut().reset(at);
+            self.recheck_at = Some(at);
+        }
         if recheck.as_mut().poll(cx).is_ready() {
+            self.recheck_at = None;
             cx.waker().wake_by_ref();
         }
         Poll::Pending
@@ -1260,6 +1471,64 @@ impl SegmentReader {
         Poll::Ready(Ok(Some(slice)))
     }
 
+    /// Picks which in-flight partial buffer (head or active hedge) may serve bytes at
+    /// `self.pos`. Once either has served bytes, only that one may continue serving.
+    fn pick_partial(
+        &mut self,
+        cx: &mut Context<'_>,
+        index: usize,
+    ) -> Option<(&mut Partial, usize, usize)> {
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        // The last byte waits for the whole article, so the reader cannot finish a
+        // segment whose copy may still fail and be replaced.
+        let limit = size.saturating_sub(1);
+        let head_served = self
+            .pending
+            .front()
+            .and_then(|f| f.partial.as_ref())
+            .is_some_and(|p| !p.served.is_empty());
+        let hedge_served = self
+            .hedge
+            .as_ref()
+            .and_then(|h| h.partial.as_ref())
+            .is_some_and(|p| !p.served.is_empty());
+        if head_served {
+            let p = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
+            let available = p.poll(cx).min(limit);
+            return (available > offset).then_some((p, offset, available));
+        }
+        if hedge_served {
+            let p = self.hedge.as_mut().and_then(|h| h.partial.as_mut())?;
+            let available = p.poll(cx).min(limit);
+            return (available > offset).then_some((p, offset, available));
+        }
+        let head_live = self.pending.front().is_some_and(|f| f.failed.is_none());
+        let head_available = if head_live {
+            self.pending
+                .front_mut()
+                .and_then(|f| f.partial.as_mut())
+                .map_or(0, |p| p.poll(cx).min(limit))
+        } else {
+            0
+        };
+        if head_available > offset {
+            let p = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
+            return Some((p, offset, head_available));
+        }
+        let hedge_available = self
+            .hedge
+            .as_mut()
+            .and_then(|h| h.partial.as_mut())
+            .map_or(0, |p| p.poll(cx).min(limit));
+        if hedge_available > offset {
+            let p = self.hedge.as_mut().and_then(|h| h.partial.as_mut())?;
+            return Some((p, offset, hedge_available));
+        }
+        None
+    }
+
     /// Serves the head segment's bytes already received; `false` when none are new.
     /// Streamed bytes are served before the article's CRC is checked; a copy that fails
     /// later stops the stream, and the whole body must start with what was served.
@@ -1271,17 +1540,10 @@ impl SegmentReader {
         buf: &mut ReadBuf<'_>,
         cap: usize,
     ) -> bool {
-        let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
+        let Some((partial, offset, available)) = self.pick_partial(cx, index) else {
             return false;
         };
-        let received = partial.poll(cx);
-        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let offset = usize::try_from(self.pos - self.layout.start(index))
-            .expect("offset lies within a segment held in memory");
-        // The last byte waits for the whole article, so the reader cannot finish a
-        // segment whose copy may still fail and be replaced.
-        let available = received.min(size.saturating_sub(1));
-        let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
+        let Some(body) = partial.body.as_ref() else {
             return false;
         };
         let n = cap.min(available - offset);
@@ -1294,8 +1556,8 @@ impl SegmentReader {
         if !copied {
             return false;
         }
-        self.pos += n as u64;
         partial.serve(offset..offset + n);
+        self.pos += n as u64;
         true
     }
 
@@ -1305,17 +1567,12 @@ impl SegmentReader {
         index: usize,
         cap: usize,
     ) -> Option<Bytes> {
-        let partial = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
-        let received = partial.poll(cx);
-        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let offset = usize::try_from(self.pos - self.layout.start(index))
-            .expect("offset lies within a segment held in memory");
-        let available = received.min(size.saturating_sub(1));
-        let body = partial.body.as_ref().filter(|_| available > offset)?;
+        let (partial, offset, available) = self.pick_partial(cx, index)?;
+        let body = partial.body.as_ref()?;
         let n = cap.min(available - offset);
         let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
-        self.pos += n as u64;
         partial.serve(offset..offset + n);
+        self.pos += n as u64;
         Some(chunk)
     }
 }
@@ -1382,7 +1639,10 @@ enum Source<'a> {
     /// Through the cache, joining a fetch already in flight.
     Shared(&'a Arc<Cache>),
     /// From providers even when a fetch is in flight, keeping the result when cached.
-    Hedge(Option<&'a Arc<Cache>>),
+    Hedge {
+        cache: Option<&'a Arc<Cache>>,
+        avoid_connection: Option<u32>,
+    },
 }
 
 /// Where a segment sits, should it need filling.
@@ -1398,8 +1658,9 @@ struct Hole {
     item: Option<Arc<str>>,
 }
 
-/// Body sized exactly to the segment. Articles unusable on every provider are filled
-/// so playback continues and later offsets stay right, and reported with their layout
+/// Body sized exactly to the segment, whether it was zero-filled, and whether it was
+/// fetched directly from a provider. Articles unusable on every provider are filled so
+/// playback continues and later offsets stay right, and reported with their layout
 /// index; `strict` fails instead.
 async fn fetch(
     client: &Arc<Client>,
@@ -1409,7 +1670,7 @@ async fn fetch(
     progress: Option<Progress>,
     hole: &Hole,
     strict: bool,
-) -> io::Result<(Bytes, bool)> {
+) -> io::Result<(Bytes, bool, bool)> {
     if let Some(access) = &hole.access {
         access(&segment.message_id).await?;
     }
@@ -1448,7 +1709,7 @@ async fn fetch(
             if let Some(gaps) = &hole.gaps {
                 gaps.repaired(hole.index);
             }
-            return Ok((body.data, false));
+            return Ok((body.data, false, false));
         }
         if !segment.trusted && !strict {
             as_posted = Some(body.data);
@@ -1459,14 +1720,17 @@ async fn fetch(
         ));
     }
     if local.is_none() && !strict && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index)) {
-        return Ok((hole.filler.fill(hole.at, size).into(), true));
+        return Ok((hole.filler.fill(hole.at, size).into(), true, false));
     }
     let workload = if strict {
         Workload::Health
     } else {
         Workload::Stream
     };
-    let cached = matches!(source, Source::Shared(_) | Source::Hedge(Some(_)));
+    let cached = matches!(
+        source,
+        Source::Shared(_) | Source::Hedge { cache: Some(_), .. }
+    );
     let body = if id.is_empty() {
         Err(Arc::new(Error::NotFound))
     } else {
@@ -1479,11 +1743,11 @@ async fn fetch(
                     unresolved(segment, hole, expect, placement);
                     request(client, source, id, workload, None, probe, resend)
                         .await
-                        .map(|data| (data, true))
+                        .map(|(data, from_provider)| (data, true, from_provider))
                 }
                 _ => Err(error),
             },
-            body => body.map(|data| (data, false)),
+            body => body.map(|(data, from_provider)| (data, false, from_provider)),
         }
     };
     if let Some(local) = local {
@@ -1491,7 +1755,7 @@ async fn fetch(
         // It is asked again as the copy was found: a copy that fit nowhere, without
         // the layout's guess.
         let body = match body {
-            Ok((data, explained)) if cached && data.len() != size => {
+            Ok((data, explained, _)) if cached && data.len() != size => {
                 let expect = expect.filter(|_| !explained);
                 match client
                     .provider_body_with(id, workload, probe, None, expect)
@@ -1503,15 +1767,17 @@ async fn fetch(
                         client
                             .provider_body_with(id, workload, probe, None, None)
                             .await
-                            .map(|body| (body.data, true))
+                            .map(|body| (body.data, true, true))
                             .map_err(Arc::new)
                     }
-                    body => body.map(|body| (body.data, explained)).map_err(Arc::new),
+                    body => body
+                        .map(|body| (body.data, explained, true))
+                        .map_err(Arc::new),
                 }
             }
             body => body,
         };
-        let (data, explained) = match body.map_err(io::Error::other) {
+        let (data, explained, from_provider) = match body.map_err(io::Error::other) {
             Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
             Err(error) if is_transient(&error) => return Err(error),
@@ -1521,7 +1787,8 @@ async fn fetch(
                         gaps.repaired(hole.index);
                     }
                     // Warns, throttled, that the repair is aligned to the layout.
-                    return sized(&data, segment, size, hole, strict);
+                    return sized(&data, segment, size, hole, strict)
+                        .map(|(bytes, filled)| (bytes, filled, false));
                 }
                 None => return Err(local),
             },
@@ -1531,24 +1798,26 @@ async fn fetch(
             if let Some(gaps) = &hole.gaps {
                 gaps.served(hole.index);
             }
-            return Ok((data, false));
+            return Ok((data, false, from_provider));
         }
         if !strict && (explained || expect.is_some()) {
             if let Some(gaps) = &hole.gaps {
                 gaps.served(hole.index);
             }
-            return Ok((resized(&data, size), false));
+            return Ok((resized(&data, size), false, from_provider));
         }
-        return sized(&data, segment, size, hole, strict);
+        return sized(&data, segment, size, hole, strict)
+            .map(|(bytes, filled)| (bytes, filled, from_provider));
     }
     match body {
-        Ok((data, _)) if data.len() == size => Ok((data, false)),
+        Ok((data, _, from_provider)) if data.len() == size => Ok((data, false, from_provider)),
         // The copy fits the layout's guess (the end of untrusted data needs only the bytes
         // a reader uses), or it was named above as fitting nowhere.
-        Ok((data, explained)) if !strict && (explained || expect.is_some()) => {
-            Ok((resized(&data, size), false))
+        Ok((data, explained, from_provider)) if !strict && (explained || expect.is_some()) => {
+            Ok((resized(&data, size), false, from_provider))
         }
-        Ok((data, _)) => sized(&data, segment, size, hole, strict),
+        Ok((data, _, from_provider)) => sized(&data, segment, size, hole, strict)
+            .map(|(bytes, filled)| (bytes, filled, from_provider)),
         Err(error)
             if !strict
                 && matches!(
@@ -1579,13 +1848,14 @@ async fn fetch(
                 };
                 report(hole.index, fault);
             }
-            Ok((hole.filler.fill(hole.at, size).into(), true))
+            Ok((hole.filler.fill(hole.at, size).into(), true, false))
         }
         Err(error) => Err(io::Error::other(error)),
     }
 }
 
-/// A body from `source`; `expect` as in [`Client::body_with`].
+/// A body from `source` and whether it came directly from a provider; `expect` as in
+/// [`Client::body_with`].
 async fn request(
     client: &Arc<Client>,
     source: Source<'_>,
@@ -1594,23 +1864,40 @@ async fn request(
     expect: Option<Expect>,
     probe: Option<&Probe>,
     progress: Option<Progress>,
-) -> Result<Bytes, Arc<Error>> {
+) -> Result<(Bytes, bool), Arc<Error>> {
     match source {
         Source::Direct => client
             .provider_body_with(id, workload, probe, progress.as_ref(), expect)
             .await
-            .map(|body| body.data)
+            .map(|body| (body.data, true))
             .map_err(Arc::new),
         Source::Shared(cache) => {
             cache
                 .body(client, id, workload, expect, probe, progress)
                 .await
         }
-        Source::Hedge(Some(cache)) => cache.hedge(client, id, expect, probe).await,
-        Source::Hedge(None) => client
-            .provider_hedge(id, probe, expect)
+        Source::Hedge {
+            cache: Some(cache),
+            avoid_connection,
+        } => {
+            cache
+                .hedge(
+                    client,
+                    id,
+                    expect,
+                    probe,
+                    progress.as_ref(),
+                    avoid_connection,
+                )
+                .await
+        }
+        Source::Hedge {
+            cache: None,
+            avoid_connection,
+        } => client
+            .provider_hedge_with(id, probe, progress.as_ref(), expect, avoid_connection)
             .await
-            .map(|body| body.data)
+            .map(|body| (body.data, true))
             .map_err(Arc::new),
     }
 }
