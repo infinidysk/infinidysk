@@ -1288,15 +1288,16 @@ impl Pool {
         }
     }
 
-    /// Whether a live socket could take a fresh hedge that avoids `avoid`.
+    /// Whether a live socket could take a fresh hedge that avoids `avoid`: any
+    /// non-avoided idle socket, or a healthy busy fallback socket.
     fn has_fresh_fallback(&self, avoid: Option<u32>, stall_age: Duration) -> bool {
         let mut state = self.lock();
         state.workers.retain(|w| !w.tx.is_closed());
         let n = state.workers.len();
-        state
-            .workers
-            .iter()
-            .any(|w| fresh_fallback_candidate(w, n, avoid, stall_age))
+        state.workers.iter().any(|w| {
+            (w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
+                || fresh_fallback_candidate(w, n, avoid, stall_age)
+        })
     }
 
     fn limit(&self, state: &State) -> usize {
@@ -3327,6 +3328,52 @@ mod tests {
 
         drop(regular_load);
         drop(busy_load);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn has_fresh_fallback_accepts_sole_idle_socket_but_rejects_sole_busy_socket() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+
+        let Ok((_, load, _, id)) = pool.worker(true, None, None).await else {
+            panic!("sole worker should open");
+        };
+        assert!(
+            !pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
+            "sole busy socket must be rejected when avoided id is unknown"
+        );
+        assert!(
+            !pool.has_fresh_fallback(Some(id), STALL_SUSPECT_AGE),
+            "avoided busy socket must be rejected"
+        );
+
+        drop(load);
+        assert!(
+            pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
+            "sole recovered idle socket must be accepted when avoided id is unknown"
+        );
+        assert!(
+            !pool.has_fresh_fallback(Some(id), STALL_SUSPECT_AGE),
+            "avoided socket must still be rejected even when idle"
+        );
+
         pool.abort();
     }
 }
