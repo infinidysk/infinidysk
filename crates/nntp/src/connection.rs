@@ -7,7 +7,7 @@ use std::task::{Context, Poll, ready};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use infinidysk_core::wait::{age, now_ns};
+use infinidysk_core::wait::{Wait, age, now_ns};
 use rustls::pki_types::ServerName;
 use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
@@ -16,6 +16,7 @@ use tokio::io::{
     ReadBuf,
 };
 use tokio::net::TcpStream;
+use tokio::sync::Notify;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
 use tokio_rustls::client::TlsStream;
@@ -42,6 +43,10 @@ const ADDRESS_WAIT: Duration = Duration::from_secs(5);
 /// Longest goodbye: QUIT, its reply and the close. A provider that is slow to answer
 /// only loses the reply.
 const QUIT_WAIT: Duration = Duration::from_secs(2);
+/// Longest wait for a byte of a reply nobody waits for any more. Draining keeps a
+/// connection in step for its next request; a provider that went silent is not worth
+/// holding a connection and its download permit for the whole read timeout.
+const DRAIN_STALL: Duration = Duration::from_secs(2);
 /// Floor for the status-line timeout once a request is at the head of its connection
 /// (`Phase::Reply`), scaled as `timeout / 3` and capped at the endpoint timeout.
 const MIN_REPLY_TIMEOUT: Duration = Duration::from_secs(10);
@@ -62,7 +67,60 @@ fn progress_grace_for(timeout: Duration) -> Duration {
     (timeout / 6).max(MIN_PROGRESS_GRACE).min(timeout)
 }
 
-type Stream = Either<BufReader<TcpStream>, TlsStream<BufReader<TcpStream>>>;
+type Stream = Either<BufReader<TrackedTcp>, TlsStream<BufReader<TrackedTcp>>>;
+
+/// Wraps `TcpStream` below TLS so incoming ciphertext refreshes socket activity before
+/// rustls assembles a complete record. Decrypted byte billing stays above TLS in [`Metered`].
+struct TrackedTcp {
+    inner: TcpStream,
+    link: Arc<Link>,
+    /// The wait of the request being read, told each time socket bytes arrive.
+    wait: Option<Arc<Wait>>,
+}
+
+impl TrackedTcp {
+    #[cfg(test)]
+    async fn peek(&self, buf: &mut [u8]) -> io::Result<usize> {
+        self.inner.peek(buf).await
+    }
+}
+
+impl AsyncRead for TrackedTcp {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let before = buf.filled().len();
+        let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
+        if buf.filled().len() > before {
+            let now = now_ns();
+            self.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &self.wait {
+                wait.progressed(now);
+            }
+        }
+        poll
+    }
+}
+
+impl AsyncWrite for TrackedTcp {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Pin::new(&mut self.inner).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
 
 /// Tries `addrs` in order, one at a time, until one connects by `deadline`. The last
 /// address gets all the time left.
@@ -143,6 +201,8 @@ struct Metered {
     /// on the next live read without waiting on the socket.
     tls_error: Option<io::Error>,
     link: Arc<Link>,
+    /// The wait of the request being read, told each time bytes arrive.
+    wait: Option<Arc<Wait>>,
 }
 
 impl Metered {
@@ -214,7 +274,11 @@ impl Metered {
 
     fn account(&mut self, bytes: u64) {
         if bytes > 0 {
-            self.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            let now = now_ns();
+            self.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &self.wait {
+                wait.progressed(now);
+            }
             if let Some(usage) = &self.usage {
                 usage.add(bytes);
             }
@@ -274,7 +338,11 @@ impl AsyncBufRead for Metered {
         if buf.len() > this.accounted {
             let fresh = (buf.len() - this.accounted) as u64;
             this.accounted = buf.len();
-            this.link.last_byte.store(now_ns(), Ordering::Relaxed);
+            let now = now_ns();
+            this.link.last_byte.store(now, Ordering::Relaxed);
+            if let Some(wait) = &this.wait {
+                wait.progressed(now);
+            }
             if let Some(usage) = &this.usage {
                 usage.add(fresh);
             }
@@ -391,6 +459,13 @@ pub(crate) struct Link {
     since: AtomicU64,
     last_byte: AtomicU64,
     resumed: AtomicU64,
+    /// The caller of the reply being read has left; see [`DRAIN_STALL`].
+    left: AtomicBool,
+    /// The last read ended because the local [`DRAIN_STALL`] cutoff expired before the
+    /// read's own budget.
+    drain_cut: AtomicBool,
+    /// Wakes a read waiting on the socket when `left` is set.
+    leaving: Notify,
 }
 
 impl Link {
@@ -402,7 +477,28 @@ impl Link {
             since: AtomicU64::new(now_ns()),
             last_byte: AtomicU64::new(0),
             resumed: AtomicU64::new(0),
+            left: AtomicBool::new(false),
+            drain_cut: AtomicBool::new(false),
+            leaving: Notify::new(),
         }
+    }
+
+    /// The caller of the reply being read has left: the rest of it is drained, and a
+    /// silent provider is given up on after [`DRAIN_STALL`].
+    pub(crate) fn leave(&self) {
+        self.left.store(true, Ordering::Relaxed);
+        // Keep `since` intact so a socket already suspected stalled stays suspected,
+        // and leave `Phase::Bandwidth` to restore `Phase::Draining` when pacing ends.
+        let _ = self
+            .phase
+            .try_update(Ordering::Release, Ordering::Relaxed, |current| {
+                matches!(
+                    Phase::ALL.get(usize::from(current)),
+                    Some(Phase::Reply | Phase::Transfer)
+                )
+                .then_some(Phase::Draining as u8)
+            });
+        self.leaving.notify_waiters();
     }
 
     pub(crate) fn set(&self, phase: Phase) {
@@ -759,6 +855,27 @@ impl Connection {
         &self.stream.link
     }
 
+    /// Starts reading the reply to the oldest request: `wait` hears of its progress,
+    /// and `left` says its caller already left. Until [`served`](Self::served).
+    pub(crate) fn serve(&mut self, wait: Option<Arc<Wait>>, left: bool) {
+        let tcp = match &mut self.stream.inner {
+            Either::Left(buf_tcp) => buf_tcp.get_mut(),
+            Either::Right(tls) => tls.get_mut().0.get_mut(),
+        };
+        tcp.wait.clone_from(&wait);
+        self.stream.wait = wait;
+        self.stream.link.left.store(left, Ordering::Relaxed);
+        self.stream.link.drain_cut.store(false, Ordering::Relaxed);
+    }
+
+    /// Ends what [`serve`](Self::serve) started; returns whether a read timed out on the
+    /// local [`DRAIN_STALL`] cutoff before its own budget expired.
+    pub(crate) fn served(&mut self) -> bool {
+        let drain_cut = self.stream.link.drain_cut.load(Ordering::Relaxed);
+        self.serve(None, false);
+        drain_cut
+    }
+
     /// Connects, reads the greeting and authenticates.
     pub async fn connect(endpoint: &Endpoint) -> Result<Self, Error> {
         Self::connect_staged(endpoint)
@@ -807,7 +924,15 @@ impl Connection {
         };
         let tunneled = Instant::now();
         *stage = Stage::Tls;
-        let tcp = BufReader::with_capacity(READ_BUFFER_LEN, tcp);
+        let link = Arc::new(Link::new());
+        let tcp = BufReader::with_capacity(
+            READ_BUFFER_LEN,
+            TrackedTcp {
+                inner: tcp,
+                link: Arc::clone(&link),
+                wait: None,
+            },
+        );
         let stream = match &endpoint.tls {
             None => Either::Left(tcp),
             Some((connector, name)) => Either::Right(
@@ -831,7 +956,8 @@ impl Connection {
                 unpaid: 0,
                 accounted: 0,
                 tls_error: None,
-                link: Arc::new(Link::new()),
+                link,
+                wait: None,
             },
             line: Vec::with_capacity(1024),
             write_buf: Vec::with_capacity(4096),
@@ -1317,9 +1443,8 @@ impl Connection {
         if self.stream.is_buffer_empty() {
             self.pay().await;
         }
-        let buf = timeout(limit, self.stream.fill_buf())
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let link = Arc::clone(self.link());
+        let buf = bounded(&link, limit, self.stream.fill_buf()).await?;
         if buf.is_empty() {
             return Err(Error::Closed);
         }
@@ -1335,9 +1460,8 @@ impl Connection {
             self.pay().await;
         }
         let started = empty.then(Instant::now);
-        let buf = timeout(self.timeout, self.stream.fill_buf())
-            .await
-            .map_err(|_| Error::Timeout)??;
+        let link = Arc::clone(self.link());
+        let buf = bounded(&link, self.timeout, self.stream.fill_buf()).await?;
         if let Some(started) = started {
             *wait_acc += started.elapsed();
         }
@@ -1362,10 +1486,11 @@ impl Connection {
         }
         let started = Instant::now();
         self.line.clear();
+        let link = Arc::clone(self.link());
         let mut limited = (&mut self.stream).take(MAX_LINE_LEN);
-        let res = timeout(*remaining, limited.read_until(b'\n', &mut self.line)).await;
+        let res = bounded(&link, *remaining, limited.read_until(b'\n', &mut self.line)).await;
         *remaining = remaining.saturating_sub(started.elapsed());
-        let n = res.map_err(|_| Error::Timeout)??;
+        let n = res?;
         if n == 0 {
             return Err(Error::Closed);
         }
@@ -1389,10 +1514,23 @@ impl Connection {
             let link = &self.stream.link;
             let (phase, since) = (link.phase(), link.since.load(Ordering::Relaxed));
             link.set(Phase::Bandwidth);
+            let wait = self.stream.wait.clone();
+            if let Some(wait) = &wait {
+                wait.pacing();
+            }
             bandwidth.take(unpaid).await;
+            let now = now_ns();
+            if let Some(wait) = &wait {
+                wait.progressed(now);
+            }
+            let next = if link.left.load(Ordering::Relaxed) {
+                Phase::Draining
+            } else {
+                phase
+            };
             link.since.store(since, Ordering::Relaxed);
-            link.resumed.store(now_ns(), Ordering::Relaxed);
-            link.phase.store(phase as u8, Ordering::Release);
+            link.resumed.store(now, Ordering::Relaxed);
+            link.phase.store(next as u8, Ordering::Release);
         }
     }
 
@@ -1460,6 +1598,55 @@ impl Connection {
         self.line.clear();
         self.drain().await?;
         Err(error)
+    }
+}
+
+/// Waits for one socket read: [`Error::Timeout`] after `limit`, or after
+/// [`DRAIN_STALL`] without a byte once the caller of the reply being read left,
+/// whichever comes first. A line still trickling in keeps its read.
+async fn bounded<T>(
+    link: &Link,
+    limit: Duration,
+    read: impl Future<Output = io::Result<T>>,
+) -> Result<T, Error> {
+    let mut read = std::pin::pin!(read);
+    // Buffered bytes need no timer.
+    if let Poll::Ready(result) =
+        std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await
+    {
+        return Ok(result?);
+    }
+    let budget = tokio::time::Instant::now() + limit;
+    let mut deadline = budget;
+    let mut capped = false;
+    loop {
+        let leaving = link.leaving.notified();
+        let mut leaving = std::pin::pin!(leaving);
+        // Registered before `left` is checked, so a leave in between still wakes it.
+        leaving.as_mut().enable();
+        if !capped && link.left.load(Ordering::Relaxed) {
+            capped = true;
+            deadline = deadline.min(tokio::time::Instant::now() + DRAIN_STALL);
+        }
+        tokio::select! {
+            biased;
+            result = &mut read => return Ok(result?),
+            () = tokio::time::sleep_until(deadline) => {
+                // Silence counts from the last byte, not from the start of the read.
+                let quiet = age(link.last_byte.load(Ordering::Relaxed))
+                    .unwrap_or(DRAIN_STALL);
+                let now = tokio::time::Instant::now();
+                let next = budget.min(now + DRAIN_STALL.saturating_sub(quiet));
+                if !capped || quiet >= DRAIN_STALL || next <= deadline {
+                    if capped && deadline < budget && now < budget {
+                        link.drain_cut.store(true, Ordering::Relaxed);
+                    }
+                    return Err(Error::Timeout);
+                }
+                deadline = next;
+            }
+            () = leaving, if !capped => {}
+        }
     }
 }
 
@@ -1625,6 +1812,58 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn a_drained_line_that_keeps_trickling_in_is_not_given_up_on() {
+        let link = Arc::new(Link::new());
+        link.leave();
+        // A byte every 500 ms for twice the drain limit, then the end of the line.
+        let trickle = {
+            let link = Arc::clone(&link);
+            async move {
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    link.last_byte.store(now_ns(), Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        };
+        let started = Instant::now();
+        bounded(&link, Duration::from_secs(10), trickle)
+            .await
+            .unwrap();
+        assert!(started.elapsed() > DRAIN_STALL, "{:?}", started.elapsed());
+
+        // A drained read that stays silent still gives up after the drain limit.
+        let started = Instant::now();
+        let silent = std::future::pending::<io::Result<()>>();
+        let res = bounded(&link, Duration::from_secs(10), silent).await;
+        assert!(matches!(res, Err(Error::Timeout)), "{res:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_STALL && waited < 2 * DRAIN_STALL,
+            "{waited:?}"
+        );
+
+        // The read budget still caps a line that keeps trickling in.
+        let started = Instant::now();
+        let endless = {
+            let link = Arc::clone(&link);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    link.last_byte.store(now_ns(), Ordering::Relaxed);
+                }
+            }
+        };
+        let res: Result<(), Error> = bounded(&link, Duration::from_secs(3), endless).await;
+        assert!(matches!(res, Err(Error::Timeout)), "{res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
