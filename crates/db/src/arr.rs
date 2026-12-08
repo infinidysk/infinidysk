@@ -17,14 +17,17 @@ pub enum UnownedDelete {
     Removed,
     /// An Arr owns the item or something below it; nothing went.
     Owned,
+    /// A non-recursive delete (`rmdir`) targeted a folder that still holds entries.
+    NotEmpty,
     NotFound,
 }
 
 impl UnownedDelete {
-    const fn from_owned(owned: Option<i32>) -> Self {
-        match owned {
+    const fn from_code(code: Option<i32>) -> Self {
+        match code {
             None => Self::NotFound,
             Some(0) => Self::Removed,
+            Some(2) => Self::NotEmpty,
             Some(_) => Self::Owned,
         }
     }
@@ -61,57 +64,76 @@ impl Db {
     /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it or anything
     /// below it, checked in the same transaction. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
-        Ok(self.unowned_delete(id, true, None).await? == UnownedDelete::Removed)
+        Ok(self.unowned_delete(id, true, true, None).await? == UnownedDelete::Removed)
     }
 
-    /// Deletes `id` and its subtree like [`Db::delete_unowned`], but never the folders
-    /// above it, even when it leaves them empty: a client deleting a folder file by file
-    /// still finds the folder for its last call. When `forget_history` is set, removes that
-    /// history row in the same transaction so the folder and its history go together.
+    /// Deletes `id` (and its subtree when `recursive` is true) like [`Db::delete_unowned`],
+    /// but never the folders above it, even when it leaves them empty: a client deleting a
+    /// folder file by file still finds the folder for its last call. With `recursive = false`,
+    /// a folder that still holds entries answers [`UnownedDelete::NotEmpty`] and nothing goes.
+    /// When `forget_history` is set, removes that history row in the same transaction so the
+    /// folder and its history go together.
     pub async fn delete_unowned_exact(
         &self,
         id: ItemId,
+        recursive: bool,
         forget_history: Option<JobId>,
     ) -> Result<UnownedDelete, Error> {
-        self.unowned_delete(id, false, forget_history).await
+        self.unowned_delete(id, false, recursive, forget_history)
+            .await
     }
 
     async fn unowned_delete(
         &self,
         id: ItemId,
         climb: bool,
+        recursive: bool,
         forget_history: Option<JobId>,
     ) -> Result<UnownedDelete, Error> {
-        // READ COMMITTED lets the check below see an owner committed while the lock waited.
+        // READ COMMITTED lets the check below see an owner or child committed while the lock waited.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
         // `1` when an Arr owns `$1` or anything below it, `0` when none does; no row when
         // `$1` does not exist.
-        const OWNED: &str = "WITH RECURSIVE sub (id) AS ( \
+        const CHECK_RECURSIVE: &str = "WITH RECURSIVE sub (id) AS ( \
                 SELECT id FROM items WHERE id = $1 \
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
             SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
                 THEN 1 ELSE 0 END FROM items WHERE id = $1";
+        // Same as `CHECK_RECURSIVE`, plus `2` when `$1` still has a direct child (`rmdir`).
+        const CHECK_EXACT: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CASE \
+                WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) THEN 1 \
+                WHEN EXISTS (SELECT 1 FROM items WHERE parent_id = $1) THEN 2 \
+                ELSE 0 \
+            END FROM items WHERE id = $1";
+        let check = if recursive {
+            CHECK_RECURSIVE
+        } else {
+            CHECK_EXACT
+        };
         let postgres = matches!(self.pool, Pool::Postgres(_));
         let (outcome, forgot_history) = on!(self, pool => {
-            let owned: Option<i32> = sqlx::query_scalar(OWNED)
+            let code: Option<i32> = sqlx::query_scalar(check)
                 .bind(id.0)
                 .fetch_optional(pool)
                 .await?;
-            if owned != Some(0) {
-                return Ok(UnownedDelete::from_owned(owned));
+            if code != Some(0) {
+                return Ok(UnownedDelete::from_code(code));
             }
-            // SQLite has one writer; on PostgreSQL the subtree lock holds owner inserts out.
+            // SQLite has one writer; on PostgreSQL the subtree lock holds owner and child inserts out.
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if postgres {
                 sqlx::query(ISOLATION).execute(&mut *tx).await?;
                 sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
             }
-            let owned: Option<i32> = sqlx::query_scalar(OWNED)
+            let code: Option<i32> = sqlx::query_scalar(check)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
             let mut forgot_history = false;
-            if owned == Some(0) {
+            if code == Some(0) {
                 delete_subtree!(self, tx, id.0, climb = climb);
                 if let Some(job) = forget_history {
                     let blob: Option<Option<Uuid>> = sqlx::query_scalar(
@@ -129,7 +151,7 @@ impl Db {
                 }
                 tx.commit().await?;
             }
-            (UnownedDelete::from_owned(owned), forgot_history)
+            (UnownedDelete::from_code(code), forgot_history)
         });
         if outcome == UnownedDelete::Removed {
             self.listing_changed(|| ListingChange::Tree);

@@ -513,6 +513,25 @@ pub async fn serve_with(
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
         .await
         .context("loading read recording")?;
+    let config = Arc::new(RwLock::new(store));
+    let sab =
+        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
+    let discovery = Arc::new(
+        Discovery::new(
+            Arc::clone(&config),
+            Arc::clone(&sab.probes),
+            Arc::clone(&queue),
+        )
+        .context("building the Arr client")?,
+    );
+    // Installed before FUSE mounts so the first lookup and delete see the experiment.
+    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
+        vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
+            db: db.clone(),
+            config: Arc::clone(&config),
+            discovery: Arc::clone(&discovery),
+        }));
+    }
     let fuse = fuse_enabled(settings.mount.fuse);
     // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
     // below. A start that stops earlier read nothing, so its recording marker must not
@@ -608,25 +627,7 @@ pub async fn serve_with(
         rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
-    let config = Arc::new(RwLock::new(store));
     let auth = Auth::start(&db, &config, initial_admin).await?;
-    let sab =
-        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
-    let discovery = Arc::new(
-        Discovery::new(
-            Arc::clone(&config),
-            Arc::clone(&sab.probes),
-            Arc::clone(&queue),
-        )
-        .context("building the Arr client")?,
-    );
-    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
-        vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
-            db: db.clone(),
-            config: Arc::clone(&config),
-            discovery: Arc::clone(&discovery),
-        }));
-    }
     let cleanup_task = tokio::spawn(crate::cleanup::run(
         db.clone(),
         Arc::clone(&live.cleanup),

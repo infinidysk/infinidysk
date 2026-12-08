@@ -580,7 +580,9 @@ async fn deleted_completed_links_go_while_content_stays() {
 async fn a_download_being_read_is_locked_against_deletes() {
     let data = vec![7; ARTICLE + 5];
     let (_server, app, file, _, vfs) = setup(&data).await;
-    vfs.set_remover(Box::new(|_, _| Box::pin(async { Ok(Removal::Removed) })));
+    vfs.set_remover(Box::new(|_, _, _, _| {
+        Box::pin(async { Ok(Removal::Removed) })
+    }));
     let auth = [("authorization", BASIC)];
     let origin = Origin {
         delivery: Delivery::WebDav,

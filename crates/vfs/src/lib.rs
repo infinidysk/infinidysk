@@ -220,9 +220,15 @@ pub struct Vfs {
 }
 
 /// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
-/// item and the client (user agent and address).
+/// item, whether a folder delete is recursive (`WebDAV`: true, FUSE `rmdir`: false), the
+/// delivery path, and the client (user agent/address or process/ids).
 pub type Remover = Box<
-    dyn Fn(Item, String) -> Pin<Box<dyn Future<Output = Result<Removal, Error>> + Send>>
+    dyn Fn(
+            Item,
+            bool,
+            Delivery,
+            String,
+        ) -> Pin<Box<dyn Future<Output = Result<Removal, Error>> + Send>>
         + Send
         + Sync,
 >;
@@ -236,6 +242,8 @@ pub enum Removal {
     ReadOnly,
     /// Deleting this item is not allowed; the reason is for the log.
     Refused(&'static str),
+    /// A non-recursive delete (`rmdir`) targeted a folder that still holds entries.
+    NotEmpty,
     /// Which categories the Arrs use is not known yet; try again later.
     NotReady,
     /// A reader has the item, or a file below it, open.
@@ -312,9 +320,22 @@ impl Vfs {
         let _ = self.remover.set(remover);
     }
 
-    /// Deletes `node` for a client (a `WebDAV` `DELETE`): a download's folder or a file in it,
-    /// with everything below it, while nobody reads it. The remover decides the rest.
-    pub async fn remove(&self, node: &Node, client: &str) -> Result<Removal, Error> {
+    /// Whether a remover is installed (`client-delete` experiment is on).
+    pub fn can_remove(&self) -> bool {
+        self.remover.get().is_some()
+    }
+
+    /// Deletes `node` for a client (`WebDAV` `DELETE` or FUSE `unlink`/`rmdir`): a download's
+    /// folder or a file in it while nobody reads it. With `recursive = true`, a folder delete
+    /// takes everything below it; with `recursive = false`, a non-empty folder answers
+    /// [`Removal::NotEmpty`]. The remover decides the rest.
+    pub async fn remove(
+        &self,
+        node: &Node,
+        recursive: bool,
+        delivery: Delivery,
+        client: &str,
+    ) -> Result<Removal, Error> {
         let Some(remover) = self.remover.get() else {
             return Ok(Removal::ReadOnly);
         };
@@ -335,7 +356,7 @@ impl Vfs {
         {
             return Ok(Removal::Busy);
         }
-        remover(item.clone(), client.to_owned()).await
+        remover(item.clone(), recursive, delivery, client.to_owned()).await
     }
 
     /// Lets [`Self::begin_publication`] replace bytes under open readers.

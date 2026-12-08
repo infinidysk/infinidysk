@@ -37,7 +37,7 @@ pub const EXPERIMENTS: [Experiment; 5] = [
     Experiment {
         name: crate::client_delete::EXPERIMENT,
         title: "Delete downloads from file managers",
-        description: "Lets WebDAV clients delete folders and files of downloads in categories no Arr uses. Deletes are permanent. Downloads an Arr imported, Arr categories and files being played cannot be deleted.",
+        description: "Lets WebDAV and FUSE mount clients delete folders and files of downloads in categories no Arr uses. Deletes are permanent. Downloads an Arr imported, Arr categories and files being played cannot be deleted.",
     },
 ];
 

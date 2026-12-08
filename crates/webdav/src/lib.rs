@@ -805,7 +805,7 @@ async fn delete(dav: &WebDav, path: &str, client: &str) -> Result<Response, infi
     let removal = if matches!(dav.access().auth, Auth::Disabled) {
         Removal::Refused("WebDAV has no login")
     } else {
-        vfs.remove(&node, client).await?
+        vfs.remove(&node, true, Delivery::WebDav, client).await?
     };
     Ok(match removal {
         Removal::Removed => StatusCode::NO_CONTENT.into_response(),
@@ -814,6 +814,15 @@ async fn delete(dav: &WebDav, path: &str, client: &str) -> Result<Response, infi
         Removal::Refused(reason) => {
             tracing::debug!(path, client, reason, "refused a WebDAV delete");
             StatusCode::FORBIDDEN.into_response()
+        }
+        Removal::NotEmpty => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "folder is not empty",
+                "refused a WebDAV delete"
+            );
+            StatusCode::CONFLICT.into_response()
         }
         Removal::NotReady => {
             tracing::debug!(
