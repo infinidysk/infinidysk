@@ -59,21 +59,32 @@ jobs:
             exit 0
           fi
 
-          files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
-          match() {
-            if printf '%s\n' "$files" | grep -Eq "$1"; then
-              echo "true"
-            else
-              echo "false"
-            fi
-          }
+          paths=$(mktemp)
+          trap 'rm -f "$paths"' EXIT
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths"
 
-          rust=$(match '^(crates/|vendor/|providers/|release-keys/|version\.txt$|CHANGELOG\.md$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)')
-          deps=$(match '^(Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.github/workflows/ci\.yml$)')
-          ui=$(match '^(ui/|\.github/workflows/ci\.yml$)')
-          charts=$(match '^(charts/|crates/infinidysk/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)')
-          scripts=$(match '^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)')
-          docker=$(match '^(Dockerfile$|\.dockerignore$)')
+          re_rust='^(crates/|vendor/|providers/|release-keys/|version\.txt$|CHANGELOG\.md$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)'
+          re_deps='^((.*/)?Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.github/workflows/ci\.yml$)'
+          re_ui='^(ui/|\.github/workflows/ci\.yml$)'
+          re_charts='^(charts/|crates/infinidysk/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
+          re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
+          re_docker='^(Dockerfile$|\.dockerignore$)'
+
+          rust=false
+          deps=false
+          ui=false
+          charts=false
+          scripts=false
+          docker=false
+
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ $re_rust ]]; then rust=true; fi
+            if [[ "$path" =~ $re_deps ]]; then deps=true; fi
+            if [[ "$path" =~ $re_ui ]]; then ui=true; fi
+            if [[ "$path" =~ $re_charts ]]; then charts=true; fi
+            if [[ "$path" =~ $re_scripts ]]; then scripts=true; fi
+            if [[ "$path" =~ $re_docker ]]; then docker=true; fi
+          done < "$paths"
 
           {
             echo "rust=$rust"

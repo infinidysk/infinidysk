@@ -42,17 +42,28 @@ jobs:
             exit 0
           fi
 
-          files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
+          paths=$(mktemp)
+          trap 'rm -f "$paths"' EXIT
+          git diff --no-renames --name-only -z HEAD^1 HEAD > "$paths"
+
+          re_rust='^(crates/|vendor/|providers/|release-keys/|version\.txt$|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'
+          re_js='^(ui/|crates/infinidysk/assets/.*\.js$)'
+          re_actions='^\.github/(workflows|actions)/'
+
+          rust=false
+          js=false
+          actions=false
+
+          while IFS= read -r -d '' path; do
+            if [[ "$path" =~ $re_rust ]]; then rust=true; fi
+            if [[ "$path" =~ $re_js ]]; then js=true; fi
+            if [[ "$path" =~ $re_actions ]]; then actions=true; fi
+          done < "$paths"
+
           langs=()
-          if printf '%s\n' "$files" | grep -Eq '^(crates/|vendor/|providers/|release-keys/|version\.txt$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
-            langs+=("rust")
-          fi
-          if printf '%s\n' "$files" | grep -Eq '^(ui/|crates/infinidysk/assets/.*\.js$)'; then
-            langs+=("javascript-typescript")
-          fi
-          if printf '%s\n' "$files" | grep -Eq '^\.github/(workflows|actions)/'; then
-            langs+=("actions")
-          fi
+          if [[ "$rust" == "true" ]]; then langs+=("rust"); fi
+          if [[ "$js" == "true" ]]; then langs+=("javascript-typescript"); fi
+          if [[ "$actions" == "true" ]]; then langs+=("actions"); fi
 
           if (( ${#langs[@]} == 0 )); then
             json='[]'
