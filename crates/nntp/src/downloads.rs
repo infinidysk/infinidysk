@@ -17,6 +17,10 @@ struct UrgencyInner {
     connected: AtomicBool,
     connected_notify: Notify,
     waiter: Mutex<Option<(Weak<Downloads>, u64)>>,
+    /// Leaders of flights this request joined; promoting it promotes them.
+    leaders: Mutex<Vec<Weak<Self>>>,
+    /// Requests that joined this one's flight; claiming a connection releases them too.
+    followers: Mutex<Vec<Weak<Self>>>,
 }
 
 impl Urgency {
@@ -27,6 +31,8 @@ impl Urgency {
             connected: AtomicBool::new(false),
             connected_notify: Notify::new(),
             waiter: Mutex::new(None),
+            leaders: Mutex::new(Vec::new()),
+            followers: Mutex::new(Vec::new()),
         }))
     }
 
@@ -37,6 +43,8 @@ impl Urgency {
             connected: AtomicBool::new(false),
             connected_notify: Notify::new(),
             waiter: Mutex::new(None),
+            leaders: Mutex::new(Vec::new()),
+            followers: Mutex::new(Vec::new()),
         }))
     }
 
@@ -47,6 +55,7 @@ impl Urgency {
 
     /// Promotes this request from urgent (prefetch) to priority (blocking head). If it is
     /// currently queued in [`Downloads`], moves it to the priority lane immediately.
+    /// Also promotes the leaders of flights it joined (see [`Self::follow`]).
     pub fn promote(&self) {
         if self.0.priority.swap(true, Ordering::AcqRel) {
             return;
@@ -58,13 +67,49 @@ impl Urgency {
         if let Some((downloads, id)) = target {
             downloads.promote(id);
         }
+        let leaders = std::mem::take(&mut *lock(&self.0.leaders));
+        for leader in leaders.iter().filter_map(Weak::upgrade) {
+            Self(leader).promote();
+        }
     }
 
     /// Signals that this request has claimed a connection (or finished without needing
     /// one), unblocking initial prefetch waiting for the window head to go first.
+    /// Also releases requests that joined its flight (see [`Self::follow`]).
     pub fn mark_connected(&self) {
         if !self.0.connected.swap(true, Ordering::AcqRel) {
             self.0.connected_notify.notify_waiters();
+            let followers = std::mem::take(&mut *lock(&self.0.followers));
+            for follower in followers.iter().filter_map(Weak::upgrade) {
+                Self(follower).mark_connected();
+            }
+        }
+    }
+
+    /// Links this request to the `leader` of a flight it joined: the leader's connection
+    /// claim, earlier or later, releases this request's gate, and promoting this request,
+    /// now or later, promotes the leader whose handle the provider waiter holds.
+    pub fn follow(&self, leader: &Self) {
+        if Arc::ptr_eq(&self.0, &leader.0) {
+            return;
+        }
+        {
+            // Checked under the lock `mark_connected` drains, so a claim racing this join
+            // either sees this follower or is seen here.
+            let mut followers = lock(&leader.0.followers);
+            if leader.0.connected.load(Ordering::Acquire) {
+                drop(followers);
+                self.mark_connected();
+            } else {
+                followers.push(Arc::downgrade(&self.0));
+            }
+        }
+        let mut leaders = lock(&self.0.leaders);
+        if self.is_priority() {
+            drop(leaders);
+            leader.promote();
+        } else {
+            leaders.push(Arc::downgrade(&leader.0));
         }
     }
 
@@ -86,6 +131,20 @@ impl Urgency {
         let mut guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
         if guard.as_ref().is_some_and(|(_, current)| *current == id) {
             *guard = None;
+        }
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
+
+impl Drop for ClearWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some((urgency, id)) = self.0 {
+            urgency.clear_waiter(id);
         }
     }
 }
@@ -357,14 +416,6 @@ impl Downloads {
             drop(lanes);
             (id, rx)
         };
-        struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
-        impl Drop for ClearWaiter<'_> {
-            fn drop(&mut self) {
-                if let Some((urgency, id)) = self.0 {
-                    urgency.clear_waiter(id);
-                }
-            }
-        }
         let _clear = if kind == Lane::Urgent
             && let Some(urgency) = urgency
         {
@@ -657,5 +708,75 @@ mod tests {
         drop(bg);
         assert_eq!(downloads.available_permits(), 8, "no slot leaked");
         assert_eq!(downloads.background_available_permits(), 6);
+    }
+
+    #[tokio::test]
+    async fn a_joiner_is_released_by_the_leaders_connection_claim() {
+        let early = Urgency::urgent();
+        early.mark_connected();
+        let joiner = Urgency::priority();
+        joiner.follow(&early);
+        tokio::time::timeout(
+            std::time::Duration::from_millis(200),
+            joiner.wait_connected(),
+        )
+        .await
+        .expect("a claim before the join releases the joiner");
+
+        let leader = Urgency::urgent();
+        let joiner = Urgency::priority();
+        joiner.follow(&leader);
+        let waiting = tokio::spawn({
+            let joiner = joiner.clone();
+            async move { joiner.wait_connected().await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!waiting.is_finished(), "promotion alone does not release");
+        leader.mark_connected();
+        tokio::time::timeout(std::time::Duration::from_millis(200), waiting)
+            .await
+            .expect("a claim after the join releases the joiner")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn promoting_a_joiner_promotes_the_flight_leader() {
+        let leader = Urgency::urgent();
+        Urgency::priority().follow(&leader);
+        assert!(leader.is_priority(), "a priority joiner promotes at once");
+
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(true, 3).await;
+        let heavy = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(true, 4).await }
+        });
+        tokio::task::yield_now().await;
+        let leader = Urgency::urgent();
+        let queued = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let u = leader.clone();
+            async move { d.acquire_urgent(1, Some(&u)).await }
+        });
+        tokio::task::yield_now().await;
+        let joiner = Urgency::urgent();
+        joiner.follow(&leader);
+        assert!(
+            !leader.is_priority(),
+            "a speculative joiner does not promote"
+        );
+        assert!(!queued.is_finished());
+
+        joiner.promote();
+        let queued = tokio::time::timeout(std::time::Duration::from_millis(200), queued)
+            .await
+            .expect("the leader's waiter moves to priority when the joiner is promoted")
+            .unwrap();
+        assert!(queued.is_some());
+
+        drop(queued);
+        drop(held);
+        drop(heavy.await.unwrap());
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
     }
 }

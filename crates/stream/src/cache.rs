@@ -100,7 +100,7 @@ struct Inflight {
 }
 
 /// A flight's generation, future, leader wait, starting workload, expectation, and
-/// stream urgency handle (for promotion when a priority reader joins a prefetch).
+/// stream urgency handle (which readers that join it follow).
 type WeakFlight = (
     u64,
     WeakShared<BoxFuture<'static, Landed>>,
@@ -511,10 +511,10 @@ impl Cache {
             })
         {
             drop(inflight);
-            if urgency.is_some_and(Urgency::is_priority)
-                && let Some(leader_urgency) = leader_urgency
-            {
-                leader_urgency.promote();
+            // The provider waiter holds the leader's handle: relay its connection claim to
+            // this reader's gate and this reader's promotion, now or later, to the leader.
+            if let (Some(urgency), Some(leader_urgency)) = (urgency, leader_urgency) {
+                urgency.follow(&leader_urgency);
             }
             if let Some(probe) = probe {
                 probe.step(Step::Joined { flight: generation });

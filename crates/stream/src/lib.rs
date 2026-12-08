@@ -331,6 +331,18 @@ impl Lease {
 /// A segment's bytes, their budget lease, and whether they are filler.
 type Fetched = (Bytes, Option<Held>, bool);
 
+/// Releases the window head's gate when the head's task ends, including when the task
+/// is aborted before its first poll, so initial prefetch never waits out the timeout.
+struct ReleaseGate(Option<Urgency>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        if let Some(urgency) = &self.0 {
+            urgency.mark_connected();
+        }
+    }
+}
+
 struct Fetch {
     /// Also yields how long the request itself took, for the hedge threshold.
     task: JoinHandle<io::Result<(Fetched, Duration)>>,
@@ -848,18 +860,10 @@ impl SegmentReader {
                 .then(|| self.head_gate.clone())
                 .flatten();
             let task_urgency = urgency.clone();
+            let release_gate = ReleaseGate(is_head.then(|| task_urgency.clone()).flatten());
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
-                    struct ReleaseGate(Option<Urgency>);
-                    impl Drop for ReleaseGate {
-                        fn drop(&mut self) {
-                            if let Some(u) = &self.0 {
-                                u.mark_connected();
-                            }
-                        }
-                    }
-                    let _release_gate =
-                        ReleaseGate(is_head.then(|| task_urgency.clone()).flatten());
+                    let _release_gate = release_gate;
                     if let Some(gate) = gate {
                         let _ =
                             tokio::time::timeout(HEAD_GATE_TIMEOUT, gate.wait_connected()).await;
