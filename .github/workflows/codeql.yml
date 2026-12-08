@@ -42,7 +42,7 @@ jobs:
             exit 0
           fi
 
-          files=$(git diff --name-only HEAD^1 HEAD)
+          files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
           langs=()
           if printf '%s\n' "$files" | grep -Eq '^(crates/|vendor/|providers/|release-keys/|version\.txt$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
             langs+=("rust")

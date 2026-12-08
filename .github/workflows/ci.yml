@@ -59,7 +59,7 @@ jobs:
             exit 0
           fi
 
-          files=$(git diff --name-only HEAD^1 HEAD)
+          files=$(git -c core.quotepath=false diff --name-only HEAD^1 HEAD)
           match() {
             if printf '%s\n' "$files" | grep -Eq "$1"; then
               echo "true"
@@ -142,10 +142,10 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: cargo test --workspace --locked
 
-  test-macos:
+  test-linux-arm64:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    runs-on: macos-latest
+    runs-on: ubuntu-26.04-arm
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -156,6 +156,40 @@ jobs:
         with:
           env-vars: CARGO_PROFILE_DEV_DEBUG
           save-if: ${{ github.ref == 'refs/heads/main' }}
+      # The test of the release signature in `update/stage` skips where minisign is missing.
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
+      - run: cargo test --workspace --locked
+
+  macos-check:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - run: cargo check --workspace --all-targets --locked
+
+  test-macos:
+    needs: changes
+    if: github.event_name == 'push' && needs.changes.outputs.rust == 'true'
+    runs-on: macos-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: true
       - run: cargo test --workspace --locked
 
   deny:
@@ -235,16 +269,13 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: bash .github/scripts/test-sign-archives.sh
 
-  release-build:
+  release-check:
     needs: changes
     if: needs.changes.outputs.rust == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        # Native glibc builds on the same Ubuntu release as the runtime image.
-        runner: [ubuntu-26.04, ubuntu-26.04-arm]
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+    # Native glibc build on the same Ubuntu release as the runtime image; Nightly and Release
+    # build full fat-LTO `release` for both amd64 and arm64.
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -263,7 +294,32 @@ jobs:
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-      - run: cargo build --release --locked -p infinidysk
+      - run: cargo build --profile ci-release --locked -p infinidysk
+      - name: Check the glibc floor
+        run: |
+          set -euo pipefail
+          # ponytail: holds while ubuntu:26.04 links nothing newer than GLIBC_2.39; matches release.yml.
+          floor=2.39
+          newest=$(objdump -T target/ci-release/infinidysk | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sed 's/^GLIBC_//' | sort -uV | tail -n 1 || true)
+          if [[ -z "$newest" ]]; then
+            echo "::error::linux-x64: objdump found no GLIBC symbol versions in the binary"
+            exit 1
+          fi
+          if [[ "$(printf '%s\n%s\n' "$floor" "$newest" | sort -V | tail -n 1)" != "$floor" ]]; then
+            echo "::error::linux-x64: the binary needs GLIBC_$newest; the floor is GLIBC_$floor"
+            exit 1
+          fi
+          echo "linux-x64: the binary needs at most GLIBC_$newest (floor GLIBC_$floor)"
+      - name: Check that the binary holds no test hook
+        run: |
+          set -euo pipefail
+          # The in-app update has test hooks (crates/infinidysk/src/update/hooks.rs). They
+          # exist in debug builds only; a release binary must not hold their names.
+          if grep -a -q 'INFINIDYSK_TEST_' target/ci-release/infinidysk; then
+            echo "::error::linux-x64: the release binary holds a test hook (INFINIDYSK_TEST_)"
+            exit 1
+          fi
+          echo "linux-x64: no test hook in the binary"
 
   docker:
     needs: changes
@@ -285,7 +341,7 @@ jobs:
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, test-linux, test-macos, deny, ui, helm, scripts, release-build, docker]
+    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, deny, ui, helm, scripts, release-check, docker]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

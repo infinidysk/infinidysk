@@ -139,6 +139,13 @@ codegen-units = 1
 inherits = "release"
 debug = "line-tables-only"
 
+# Fast release profile for CI checks (GLIBC floor, no test hooks, release cfg);
+# Nightly and Release build full fat-LTO `release`.
+[profile.ci-release]
+inherits = "release"
+lto = "off"
+codegen-units = 16
+
 # yEnc decoding and CRC-32 are the playback hot path: optimized even in dev and test builds.
 [profile.dev.package.simd-yenc]
 opt-level = 3
