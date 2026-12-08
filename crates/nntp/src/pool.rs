@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use infinidysk_core::trace::{Outcome, Probe, Reason, Step};
+use infinidysk_core::trace::{Outcome, Probe, Reason, SlotTracker, Step};
 use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
@@ -449,22 +449,57 @@ struct Ticket {
     _busy: Load,
 }
 
+/// An admission wait counted in its requester's [`Probe::held`] until a permit is
+/// granted or the wait ends, so the queue watchdog can match waits to the provider pool.
+struct Waiting(Arc<SlotTracker>, u16);
+
+impl Waiting {
+    fn enter(probe: Option<&Probe>, provider: u16) -> Option<Self> {
+        let tracker = probe?.held.as_ref()?;
+        tracker.enter_wait(provider);
+        Some(Self(Arc::clone(tracker), provider))
+    }
+}
+
+impl Drop for Waiting {
+    fn drop(&mut self) {
+        self.0.leave_wait(self.1);
+    }
+}
+
 /// A permit's slots counted in its requester's [`Probe::held`] for as long as it holds
 /// them, so the count cannot drift from the permits.
-struct Held(Arc<AtomicUsize>, usize);
+struct Held {
+    tracker: Arc<SlotTracker>,
+    provider: u16,
+    pool_slots: usize,
+    shared_slots: usize,
+}
 
 impl Held {
-    fn count(probe: Option<&Probe>, download: &Permit) -> Option<Self> {
-        let held = probe?.held.as_ref()?;
-        let slots = download.slots();
-        held.fetch_add(slots, Ordering::Relaxed);
-        Some(Self(Arc::clone(held), slots))
+    fn count(
+        probe: Option<&Probe>,
+        provider: u16,
+        download: &Permit,
+        shared_download: Option<&Permit>,
+    ) -> Option<Self> {
+        let tracker = probe?.held.as_ref()?;
+        let pool_slots = download.slots();
+        let shared_slots = shared_download.map_or(pool_slots, Permit::slots);
+        tracker.add_held(provider, pool_slots, shared_slots);
+        Some(Self {
+            tracker: Arc::clone(tracker),
+            provider,
+            pool_slots,
+            shared_slots,
+        })
     }
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.0.fetch_sub(self.1, Ordering::Relaxed);
+        self.tracker
+            .sub_held(self.provider, self.pool_slots, self.shared_slots);
     }
 }
 
@@ -548,15 +583,24 @@ impl Pool {
         })
     }
 
+    #[allow(clippy::significant_drop_tightening)] // Hold `state` across `update_limits` and `throttled` to serialize with concurrent refusals.
     fn sync_admission(&self) {
         if !self.throttled.load(Ordering::Acquire) {
             return;
         }
-        let limit = self.limit(&self.lock());
-        let (cap, reserve) = effective_admission(limit, self.config.pipeline_depth);
-        self.admission.set_limits(cap, reserve);
-        if limit >= self.config.max_connections {
-            self.throttled.store(false, Ordering::Release);
+        let grew = {
+            let mut state = self.lock();
+            let limit = self.limit(&state);
+            let (cap, reserve) = effective_admission(limit, self.config.pipeline_depth);
+            let grew = self.admission.update_limits(cap, reserve);
+            if limit >= self.config.max_connections {
+                state.throttle = None;
+                self.throttled.store(false, Ordering::Release);
+            }
+            grew
+        };
+        if grew {
+            self.admission.wake_waiters();
         }
     }
 
@@ -842,21 +886,52 @@ impl Pool {
         idle || spare
     }
 
-    /// Download permits not in use, across every pool sharing them.
-    #[cfg(test)]
+    /// Download permits not in use on this pool (bounded by both per-pool admission and
+    /// shared budget).
     pub(crate) fn free_permits(&self) -> usize {
-        self.downloads.available_permits()
+        self.sync_admission();
+        if Arc::ptr_eq(&self.admission, &self.downloads) {
+            self.admission.available_permits()
+        } else {
+            self.admission
+                .available_permits()
+                .min(self.downloads.available_permits())
+        }
     }
 
-    /// Download permits in all, across every pool sharing them.
-    #[cfg(test)]
+    /// Download permits in all on this pool (bounded by both per-pool admission and
+    /// shared budget).
     pub(crate) fn total_permits(&self) -> usize {
-        self.downloads.total_permits()
+        self.sync_admission();
+        if Arc::ptr_eq(&self.admission, &self.downloads) {
+            self.admission.total_permits()
+        } else {
+            self.admission
+                .total_permits()
+                .min(self.downloads.total_permits())
+        }
+    }
+
+    /// Per-pool admission budget.
+    pub(crate) const fn admission(&self) -> &Arc<Downloads> {
+        &self.admission
     }
 
     /// The budget this pool shares with the others.
     pub(crate) const fn downloads(&self) -> &Arc<Downloads> {
         &self.downloads
+    }
+
+    /// Slots free for background work on this pool's own admission budget.
+    pub(crate) fn own_background_free_permits(&self) -> usize {
+        self.sync_admission();
+        self.admission.background_available_permits()
+    }
+
+    /// Total slots usable by background work on this pool's own admission budget.
+    pub(crate) fn own_background_total_permits(&self) -> usize {
+        self.sync_admission();
+        self.admission.background_total_permits()
     }
 
     /// Slots free for background work on this pool (bounded by both per-pool reserve and
@@ -1006,6 +1081,7 @@ impl Pool {
                     } => permits,
                 }
             };
+            let waiting = Waiting::enter(tag.probe.as_ref(), provider);
             let (download, shared_download) = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                     .await
@@ -1013,7 +1089,13 @@ impl Pool {
                 None => acquire.await,
             }
             .ok_or(Failure::Request(Error::Closed))?;
-            let held = Held::count(tag.probe.as_ref(), &download);
+            let held = Held::count(
+                tag.probe.as_ref(),
+                provider,
+                &download,
+                shared_download.as_ref(),
+            );
+            drop(waiting);
             tag.step(Step::Permitted { provider });
             let (tx, load, ahead, connection) = self
                 .worker_with_urgency(stream, fresh, deadline, tag.urgency.as_ref())
@@ -1543,6 +1625,7 @@ impl Pool {
                         drop(state);
                         return Err(Failure::Paused(error));
                     }
+                    let mut grew = false;
                     let result = if others == 0 {
                         // The first provider failure after a proxy outage starts its own.
                         let first = state.failed_at.replace(now).is_none() || state.route_failed;
@@ -1598,7 +1681,7 @@ impl Pool {
                             let limit = live.max(1);
                             let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
                             slot.throttled.store(true, Ordering::Release);
-                            slot.admission.set_limits(cap, reserve);
+                            grew = slot.admission.update_limits(cap, reserve);
                             if state
                                 .throttle
                                 .replace((limit, now))
@@ -1649,12 +1732,16 @@ impl Pool {
                         }
                     };
                     drop(state);
+                    if grew {
+                        slot.admission.wake_waiters();
+                    }
                     return result;
                 }
             };
             {
                 let shared = Arc::clone(&slot.state);
                 let changed = Arc::clone(&slot.changed);
+                let admission = Arc::clone(&slot.admission);
                 let mut state = shared.lock().unwrap_or_else(PoisonError::into_inner);
                 if !state.closing && !retired.is_cancelled() {
                     state.route_failed = false;
@@ -1673,9 +1760,12 @@ impl Pool {
                             "provider accepts new connections again"
                         );
                     }
-                    let worker =
+                    let (worker, grew) =
                         slot.start(&mut state, conn, config, usage, endpoint.host().to_owned());
                     drop(state);
+                    if grew {
+                        admission.wake_waiters();
+                    }
                     changed.notify_waiters();
                     return Ok(Some(worker));
                 }
@@ -1756,7 +1846,7 @@ impl Slot {
         config: PoolConfig,
         usage: Option<Arc<Usage>>,
         host: String,
-    ) -> (mpsc::Sender<Request>, Load, u32) {
+    ) -> ((mpsc::Sender<Request>, Load, u32), bool) {
         state.connecting -= 1;
         self.connecting = false;
         if let Some(id) = self.probe.take() {
@@ -1768,6 +1858,7 @@ impl Slot {
         let link = Arc::clone(conn.link());
         let id = link.id;
         let admission = Arc::clone(&self.admission);
+        let throttled = Arc::clone(&self.throttled);
         let task = tokio::spawn(run(self, conn, rx, config, usage, host));
         state.failed_at = None;
         state.connect_error = None;
@@ -1779,13 +1870,20 @@ impl Slot {
             link,
         });
         // A throttle set while these connects were pending must not hold below them.
+        let mut grew = false;
         let open = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
         if state.throttle.is_some() && open > state.limit(config.max_connections) {
-            state.throttle = Some((open, Instant::now()));
-            let (cap, reserve) = effective_admission(open, config.pipeline_depth);
-            admission.set_limits(cap, reserve);
+            let limit = open.min(config.max_connections);
+            let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
+            grew = admission.update_limits(cap, reserve);
+            if limit >= config.max_connections {
+                state.throttle = None;
+                throttled.store(false, Ordering::Release);
+            } else {
+                state.throttle = Some((limit, Instant::now()));
+            }
         }
-        (tx, acquired, id)
+        ((tx, acquired, id), grew)
     }
 
     fn retire(&self, rx: &mut mpsc::Receiver<Request>, floor: usize) -> bool {
@@ -2307,7 +2405,7 @@ mod tests {
                 segment,
                 hedge: false,
                 size: 0,
-                held: Some(Arc::new(AtomicUsize::new(0))),
+                held: Some(Arc::new(SlotTracker::default())),
             }),
             ..Tag::UNTRACKED
         }
@@ -2347,7 +2445,7 @@ mod tests {
         .expect("every permit is released");
         for tag in tags {
             let held = tag.probe.as_ref().and_then(|p| p.held.as_ref()).unwrap();
-            assert_eq!(held.load(Ordering::Relaxed), 0);
+            assert_eq!(held.total_held(), 0);
         }
     }
 
@@ -3522,5 +3620,55 @@ mod tests {
         );
 
         pool.abort();
+    }
+
+    #[tokio::test]
+    async fn sync_admission_clamps_and_regrows_under_state_lock() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::with_own_downloads(endpoint, config).unwrap();
+        assert_eq!(pool.total_permits(), 8);
+        assert_eq!(pool.background_total_permits(), 6);
+
+        // Simulate a throttle down to 1 connection (cap 2, reserve 0).
+        {
+            let mut state = pool.lock();
+            pool.throttled.store(true, Ordering::Release);
+            let (cap, reserve) = effective_admission(1, config.pipeline_depth);
+            pool.admission.update_limits(cap, reserve);
+            state.throttle = Some((1, Instant::now()));
+        }
+        assert_eq!(pool.total_permits(), 2);
+        assert_eq!(pool.background_total_permits(), 2);
+        assert!(pool.throttled.load(Ordering::Acquire));
+
+        // After enough throttle steps to reach max_connections, sync_admission regrows
+        // both admission limits and clears throttle state atomically.
+        {
+            let mut state = pool.lock();
+            let past = Instant::now()
+                .checked_sub(THROTTLE_STEP * 4)
+                .expect("monotonic clock elapsed past 4 throttle steps");
+            state.throttle = Some((1, past));
+        }
+        assert_eq!(pool.total_permits(), 8);
+        assert_eq!(pool.background_total_permits(), 6);
+        assert!(!pool.throttled.load(Ordering::Acquire));
+        assert!(pool.lock().throttle.is_none());
     }
 }

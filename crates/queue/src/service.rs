@@ -262,15 +262,28 @@ struct Inner {
     total_bytes: u64,
 }
 
-/// Download slots held by imports in `now` that got no answer since `before`.
-fn held_still(before: &[(Arc<Progress>, u64)], now: &[(Arc<Progress>, u64)]) -> usize {
+/// Snapshot of active imports across one watchdog tick for one job.
+struct StallWindow<'a> {
+    id: JobId,
+    progress: &'a Progress,
+    before: &'a [(Arc<Progress>, u64)],
+    now: &'a [(Arc<Progress>, u64)],
+}
+
+/// Download slots held on `providers` by imports in `now` that got no answer since `before`.
+fn held_still_on(
+    before: &[(Arc<Progress>, u64)],
+    now: &[(Arc<Progress>, u64)],
+    providers: &[u16],
+    shared: bool,
+) -> usize {
     now.iter()
         .filter(|(p, answered)| {
             before
                 .iter()
                 .any(|(b, a)| Arc::ptr_eq(b, p) && a == answered)
         })
-        .map(|(p, _)| p.held())
+        .map(|(p, _)| p.held_on(providers, shared))
         .sum()
 }
 
@@ -1074,11 +1087,12 @@ impl Queue {
         Ok(Outcome::Failed(NESTED_TOO_DEEP.to_owned()))
     }
 
-    /// Returns once `progress` stood still for the stall timeout. Time with a download slot
-    /// free counts. Time with every slot taken counts only while hung requests hold every
-    /// slot and some of them are job `id`'s own, from this attempt or an earlier one.
-    /// Waiting behind playback, health checks, another job's hung requests or an import
-    /// that still gets answers is not a stall.
+    /// Returns once `progress` stood still for the stall timeout. Time with a free
+    /// download slot on any provider this job is waiting on or holding counts. Time with
+    /// every slot taken on a provider counts only while hung requests hold every slot on
+    /// that same pool/budget and some of them are job `id`'s own, from this attempt or
+    /// an earlier one. Waiting behind playback, health checks, another job's hung
+    /// requests or an import that still gets answers is not a stall.
     async fn stalled(&self, id: JobId, progress: &Progress) {
         let tick = (self.stall / 10).min(Duration::from_secs(5));
         let mut last = progress.answered();
@@ -1088,46 +1102,80 @@ impl Queue {
             tokio::time::sleep(tick).await;
             let now = progress.answered();
             let before = std::mem::replace(&mut seen, self.answers());
-            if now != last {
+            if now == last {
+                let window = StallWindow {
+                    id,
+                    progress,
+                    before: &before,
+                    now: &seen,
+                };
+                if !self.admission_blocked(&window) {
+                    idle += tick;
+                    if idle >= self.stall {
+                        return;
+                    }
+                }
+            } else {
                 last = now;
                 idle = Duration::ZERO;
-            } else if self.client.background_free_permits() != Some(0)
-                || self.held_up(id, progress, &before, &seen)
-            {
-                idle += tick;
-                if idle >= self.stall {
-                    return;
-                }
             }
         }
     }
 
-    /// Whether hung requests hold every download slot while job `id` waits: requests of
-    /// ended attempts, and of imports that got no answer since `before`. It counts only
-    /// while some are the job's own (`progress` holds a slot, or an earlier attempt of the
-    /// job left requests behind), so a job that only waits behind another job's hang never
-    /// counts that hang as its own.
-    fn held_up(
-        &self,
-        id: JobId,
-        progress: &Progress,
-        before: &[(Arc<Progress>, u64)],
-        now: &[(Arc<Progress>, u64)],
-    ) -> bool {
-        let Some(total) = self.client.background_total_permits() else {
+    /// Whether every provider this attempt is currently waiting on or holding permits on
+    /// is blocked on admission by work other than hung requests including job `id`'s own.
+    fn admission_blocked(&self, window: &StallWindow<'_>) -> bool {
+        let providers = window.progress.active_providers();
+        if providers.is_empty() {
             return false;
-        };
-        let (abandoned, own) = self.abandoned(id);
-        (progress.held() > 0 || own > 0) && abandoned + held_still(before, now) >= total
+        }
+        providers.into_iter().all(|provider| {
+            let Some(budget) = self.client.provider_background_budget(provider) else {
+                return false;
+            };
+            let pool_saturated = budget.pool_free == 0;
+            let pool_held_up = pool_saturated
+                && self.budget_held_up(window, &[provider], budget.pool_total, false);
+            let (shared_saturated, shared_held_up) = match &budget.shared {
+                Some((free, total, peers)) => {
+                    let saturated = *free == 0;
+                    let held_up = saturated && self.budget_held_up(window, peers, *total, true);
+                    (saturated, held_up)
+                }
+                None => (false, false),
+            };
+            if pool_held_up || shared_held_up {
+                return false;
+            }
+            pool_saturated || shared_saturated
+        })
     }
 
-    /// Download slots held by the requests ended attempts left behind: by every job, and
-    /// by job `id`'s earlier attempts.
-    fn abandoned(&self, id: JobId) -> (usize, usize) {
+    /// Whether hung requests hold every background slot of one pool/budget (`providers`)
+    /// while job `id` waits, and some of those slots are job `id`'s own (from this
+    /// attempt or an earlier ended attempt).
+    fn budget_held_up(
+        &self,
+        window: &StallWindow<'_>,
+        providers: &[u16],
+        total: Option<usize>,
+        shared: bool,
+    ) -> bool {
+        let Some(total) = total else {
+            return false;
+        };
+        let (abandoned, own) = self.abandoned_on(window.id, providers, shared);
+        (window.progress.held_on(providers, shared) > 0 || own > 0)
+            && abandoned + held_still_on(window.before, window.now, providers, shared) >= total
+    }
+
+    /// Download slots held on `providers` by the requests ended attempts left behind: by
+    /// every job, and by job `id`'s earlier attempts.
+    fn abandoned_on(&self, id: JobId, providers: &[u16], shared: bool) -> (usize, usize) {
         let mut draining = self.lock_draining();
         draining.retain(|(_, p)| p.held() > 0);
         draining.iter().fold((0, 0), |(all, own), (job, p)| {
-            let held = p.held();
+            let held = p.held_on(providers, shared);
             (all + held, if *job == id { own + held } else { own })
         })
     }

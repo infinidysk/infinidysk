@@ -2227,6 +2227,158 @@ async fn a_job_waiting_behind_playback_for_every_slot_is_not_stuck() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_job_waiting_on_a_backup_provider_behind_playback_is_not_stuck() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let x = post("x", "other.bin", &[9; 1000], 1000);
+    // Primary lacks every article; backup has both the import and playback's stalled article.
+    let primary = LoopbackServer::start([]).await.unwrap();
+    let backup = LoopbackServer::start([c.clone(), x.clone()].concat())
+        .await
+        .unwrap();
+    backup.stall_article(&x[0].message_id, 1, Duration::from_millis(1500));
+
+    let make = |port, priority, key: &str, max_connections, pipeline_depth| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: String::new(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0", 4, 2),
+        make(backup.addr().port(), 1, "p1", 1, 1),
+    ]));
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let queue = Queue::new(db, Arc::clone(&client)).with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+
+    // Playback falls through to backup and holds backup's only slot while primary stays free.
+    let playback = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), x[0].message_id.clone());
+        async move {
+            client
+                .body(&id, infinidysk_nntp::Workload::Stream, None)
+                .await
+                .map(drop)
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.provider_background_budget(1).map(|b| b.pool_free) != Some(0) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("playback took backup's only slot");
+    assert_eq!(
+        client.background_free_permits(),
+        Some(6),
+        "primary still has free background slots"
+    );
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() >= Duration::from_secs(1),
+        "the job waited for backup's slot"
+    );
+    let done = queue.db().history_entry(id).await.unwrap();
+    let done = done.expect("finished, not requeued");
+    assert_eq!(done.status, JobStatus::Completed, "{:?}", done.fail_message);
+    playback.await.unwrap().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_job_hung_on_a_backup_provider_is_requeued() {
+    let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
+    let primary = LoopbackServer::start([]).await.unwrap();
+    let backup = LoopbackServer::start(c.clone()).await.unwrap();
+    backup.stall_article(&c[0].message_id, 1, Duration::from_secs(3));
+
+    let make = |port, priority, key: &str, max_connections, pipeline_depth| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: String::new(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0", 4, 2),
+        make(backup.addr().port(), 1, "p1", 1, 1),
+    ]));
+    let path = std::env::temp_dir().join(format!("infinidysk-queue-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let queue = Queue::new(db, client).with_stall_timeout(Duration::from_millis(300));
+    let job = Submission {
+        file_name: "job.nzb",
+        category: "tv",
+        priority: 0,
+        post_processing: 0,
+    };
+    let id = queue
+        .enqueue(&job, &nzb(&[("Clip.mkv", &c, 4000, 1000)]))
+        .await
+        .unwrap();
+
+    let started = std::time::Instant::now();
+    assert!(queue.process_next().await);
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "caught before the hung backup reply came: {:?}",
+        started.elapsed()
+    );
+    let queued = queue.db().queue().await.unwrap();
+    assert_eq!(queued.len(), 1, "requeued, not failed");
+    assert_eq!(queued[0].stuck_count, 1);
+    assert_eq!(queued[0].id, id);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn removing_an_importing_job_cancels_its_import() {
     let c = post("c", "Clip.mkv", &mkv(4000, 1), 1000);
     let (server, queue) = setup(c.clone()).await;

@@ -289,21 +289,22 @@ impl Downloads {
     }
 
     /// Updates effective capacity and playback headroom reserve (for example when a pool
-    /// throttles or regrows), waking newly eligible waiters if room increased.
-    pub(crate) fn set_limits(self: &Arc<Self>, capacity: usize, reserve: usize) {
-        let grew = {
-            let mut lanes = self.lock();
-            if lanes.capacity == capacity && lanes.reserve == reserve {
-                return;
-            }
-            let grew = capacity > lanes.capacity || reserve < lanes.reserve;
-            lanes.capacity = capacity;
-            lanes.reserve = reserve;
-            grew
-        };
-        if grew {
-            self.grant_loop(0);
+    /// throttles or regrows) without waking waiters. Returns `true` if room increased;
+    /// callers must call [`wake_waiters`](Self::wake_waiters) after releasing any outer lock.
+    pub(crate) fn update_limits(&self, capacity: usize, reserve: usize) -> bool {
+        let mut lanes = self.lock();
+        if lanes.capacity == capacity && lanes.reserve == reserve {
+            return false;
         }
+        let grew = capacity > lanes.capacity || reserve < lanes.reserve;
+        lanes.capacity = capacity;
+        lanes.reserve = reserve;
+        grew
+    }
+
+    /// Wakes waiters that may now fit after [`update_limits`](Self::update_limits) grew room.
+    pub(crate) fn wake_waiters(self: &Arc<Self>) {
+        self.grant_loop(0);
     }
 
     /// Slots nobody holds.

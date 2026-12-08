@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use infinidysk_core::trace::Probe;
+use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
     Client, Downloads, Endpoint, Error, Expect, Phase, Pool, PoolConfig, Progress, Provider,
     TlsMode, Usage, Workload,
@@ -1316,7 +1316,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         .await
         .unwrap();
     let downloads = Downloads::new(16);
-    let held = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(SlotTracker::default());
     let plain = provider(server.addr().port(), 0, None, &downloads);
     let client = Arc::new(Client::new([Provider {
         pool: single_connection(server.addr().port(), 8, &downloads).with_weight_large(true),
@@ -1346,14 +1346,10 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         8,
         "not ceil(size / 1 MB) = 3"
     );
-    assert_eq!(
-        held.load(Ordering::Relaxed),
-        8,
-        "the probe counts the slots it holds"
-    );
+    assert_eq!(held.total_held(), 8, "the probe counts the slots it holds");
     fetch.await.unwrap().unwrap();
     assert_eq!(downloads.available_permits(), 16);
-    assert_eq!(held.load(Ordering::Relaxed), 0);
+    assert_eq!(held.total_held(), 0);
 }
 
 #[tokio::test]
@@ -2332,7 +2328,7 @@ async fn backup_provider_does_not_inflate_primary_large_article_load() {
                 watch: None,
                 segment: 0,
                 hedge: false,
-                size: article_size as u32,
+                size: u32::try_from(article_size).unwrap(),
                 held: None,
             };
             client
@@ -2515,4 +2511,97 @@ async fn active_level_permits_ignore_idle_backup_and_separate_headroom() {
     .unwrap();
     assert_eq!(client.free_permits(), Some(8));
     assert_eq!(client.background_free_permits(), Some(6));
+}
+
+#[tokio::test]
+async fn unusable_equal_priority_peer_is_excluded_from_active_permit_counts() {
+    let primary_a = LoopbackServer::start([]).await.unwrap();
+    let primary_b = LoopbackServer::start([]).await.unwrap();
+    let usage_a = Arc::new(Usage::default());
+    let usage_b = Arc::new(Usage::default());
+    usage_b.set_cap(Some(1));
+    usage_b.set_used(1);
+
+    let make = |port, key: &str, usage: Arc<Usage>| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(usage);
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(primary_a.addr().port(), "p0a", Arc::clone(&usage_a)),
+        make(primary_b.addr().port(), "p0b", usage_b),
+    ]);
+
+    // Only p0a is usable (4c * 2d = 8 total, 6 background); exhausted p0b is excluded.
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(6));
+    assert_eq!(client.background_free_permits(), Some(6));
+
+    // When every provider on the level is exhausted, usable permits drop to 0.
+    usage_a.set_cap(Some(1));
+    usage_a.set_used(1);
+    assert_eq!(client.total_permits(), Some(0));
+    assert_eq!(client.free_permits(), Some(0));
+    assert_eq!(client.background_total_permits(), Some(0));
+    assert_eq!(client.background_free_permits(), Some(0));
+}
+
+#[tokio::test]
+async fn shared_budget_permit_counts_are_bounded_by_active_pool_admission() {
+    let primary = LoopbackServer::start([]).await.unwrap();
+    let backup = LoopbackServer::start([]).await.unwrap();
+    let shared = Downloads::new(32);
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&shared)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]);
+
+    // Primary P0's own admission is 4c * 4d = 16 (12 background), not the 32 shared cap.
+    assert_eq!(client.total_permits(), Some(16));
+    assert_eq!(client.free_permits(), Some(16));
+    assert_eq!(client.background_total_permits(), Some(12));
+    assert_eq!(client.background_free_permits(), Some(12));
 }
