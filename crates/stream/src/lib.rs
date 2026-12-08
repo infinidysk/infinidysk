@@ -1366,11 +1366,17 @@ impl AsyncSeek for SegmentReader {
         })?;
         // Release the head's blocking claim immediately if the seek leaves the head
         // segment (including EOF), while keeping `head.demand` so seeking back re-promotes.
+        // Its hedge always waits in the blocking lane, so it stops too; seeking back
+        // starts a new one if the head is still slow.
         let in_head = self.pos < self.layout.len()
             && self.head < self.layout.segments.len()
             && self.layout.locate(self.pos) == self.head;
-        if !in_head && let Some(head) = self.pending.front_mut() {
-            head.blocker = None;
+        if !in_head {
+            if let Some(head) = self.pending.front_mut() {
+                head.blocker = None;
+            }
+            self.drop_hedge();
+            self.recheck = None;
         }
         Ok(())
     }
