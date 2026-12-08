@@ -2262,3 +2262,257 @@ async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() 
     slow1.abort();
     primary_task.abort();
 }
+
+#[tokio::test]
+async fn backup_provider_does_not_inflate_primary_large_article_load() {
+    let max_connections = 4;
+    let pipeline_depth = 4;
+    let article_size = 4_000_000;
+    let large = Corpus::generate(1025, 1, article_size);
+    let ids: Vec<_> = (0..12)
+        .map(|index| format!("large-{index}@loopback"))
+        .collect();
+    let articles: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let mut article = large.articles[0].clone();
+            article.message_id.clone_from(id);
+            article
+        })
+        .collect();
+    let impairment = Impairment {
+        bandwidth: Some(4_000_000),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(articles.clone(), impairment)
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+
+    // Even with a summed shared Downloads, P0 must stay capped at its own weighted
+    // capacity (4 * 4 = 16 -> 4 articles of weight 4 = max_connections).
+    let downloads = Downloads::new(2 * max_connections * pipeline_depth);
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in &ids {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        tasks.spawn(async move {
+            let probe = Probe {
+                trace: None,
+                wait: None,
+                watch: None,
+                segment: 0,
+                hedge: false,
+                size: article_size as u32,
+                held: None,
+            };
+            client
+                .body(&id, Workload::Stream, Some(&probe))
+                .await
+                .map(drop)
+        });
+    }
+
+    let mut peak_busy = 0;
+    for _ in 0..40 {
+        let busy = client.stats()[0].busy;
+        peak_busy = peak_busy.max(busy);
+        assert!(
+            busy <= max_connections,
+            "primary P0 over-admitted {busy} > {max_connections} large articles"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(peak_busy >= 1, "requests ran on primary P0");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn saturated_background_imports_keep_headroom_for_playback() {
+    let max_connections = 4;
+    let pipeline_depth = 2;
+    let large = Corpus::generate(1025, 1, 4_000_000);
+    let small = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let ids: Vec<_> = (0..max_connections * pipeline_depth)
+        .map(|index| format!("sat-bg-{index}@loopback"))
+        .collect();
+    let mut articles = vec![small.articles[0].clone()];
+    for id in &ids {
+        let mut article = large.articles[0].clone();
+        article.message_id.clone_from(id);
+        articles.push(article);
+    }
+    let impairment = Impairment {
+        bandwidth: Some(2_000_000),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+    let port = server.addr().port();
+    let downloads = Downloads::new(max_connections * pipeline_depth);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections,
+        pipeline_depth,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        ..provider(port, 0, None, &downloads)
+    }]));
+
+    let mut busy = tokio::task::JoinSet::new();
+    for id in &ids {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        busy.spawn(async move { client.body(&id, Workload::Queue, None).await.map(drop) });
+    }
+    let expected_bg = (max_connections - 1) * pipeline_depth;
+    tokio::time::timeout(Duration::from_millis(600), async {
+        while client.stats()[0].busy < expected_bg {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.stats()[0].busy, expected_bg);
+    assert_eq!(client.stats()[0].connections.len(), max_connections - 1);
+
+    let started = std::time::Instant::now();
+    let received = body(&client, &small.articles[0].message_id).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "playback blocked behind saturated background imports: {elapsed:?}"
+    );
+    assert_eq!(received.data, small.data);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = busy.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn active_level_permits_ignore_idle_backup_and_separate_headroom() {
+    let corpus = Corpus::generate(1025, 6, 4_000_000);
+    let impairment = Impairment {
+        bandwidth: Some(4_000_000),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]));
+
+    // Active priority level is P0 (4c * 2d = 8 total, 6 background), not P0 + P1 (16).
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(6));
+    assert_eq!(client.background_free_permits(), Some(6));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for article in &corpus.articles {
+        let (client, id) = (Arc::clone(&client), article.message_id.clone());
+        tasks.spawn(async move { client.body(&id, Workload::Queue, None).await.map(drop) });
+    }
+    tokio::time::timeout(Duration::from_millis(600), async {
+        while client.background_free_permits() != Some(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.free_permits(), Some(2), "2 headroom slots stay free");
+    assert_eq!(
+        client.background_free_permits(),
+        Some(0),
+        "background sees 0 free slots while saturated"
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_free_permits(), Some(6));
+}

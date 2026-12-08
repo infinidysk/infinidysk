@@ -108,12 +108,78 @@ struct Waiter {
 
 #[derive(Debug)]
 struct Lanes {
-    total: usize,
-    free: usize,
+    capacity: usize,
+    reserve: usize,
+    held: usize,
     next_id: u64,
     priority: VecDeque<Waiter>,
     urgent: VecDeque<Waiter>,
     background: VecDeque<Waiter>,
+}
+
+impl Lanes {
+    const fn free(&self) -> usize {
+        self.capacity.saturating_sub(self.held)
+    }
+
+    const fn background_cap(&self) -> usize {
+        self.capacity.saturating_sub(self.reserve)
+    }
+
+    const fn background_free(&self) -> usize {
+        self.background_cap().saturating_sub(self.held)
+    }
+
+    fn clamp_weight(&self, lane: Lane, weight: usize) -> usize {
+        let cap = match lane {
+            Lane::Priority | Lane::Urgent => self.capacity.max(1),
+            Lane::Background => self.background_cap().max(1),
+        };
+        weight.clamp(1, cap)
+    }
+
+    fn sweep_closed_fronts(&mut self) {
+        for lane in [&mut self.priority, &mut self.urgent, &mut self.background] {
+            while lane.front().is_some_and(|w| w.tx.is_closed()) {
+                lane.pop_front();
+            }
+        }
+    }
+
+    fn pop_next(&mut self) -> Option<(usize, oneshot::Sender<Permit>)> {
+        self.sweep_closed_fronts();
+        if let Some(front) = self.priority.front() {
+            let need = front.weight.clamp(1, self.capacity.max(1));
+            if need <= self.free() {
+                let waiter = self.priority.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+            return None;
+        }
+        if let Some(front) = self.urgent.front() {
+            let need = front.weight.clamp(1, self.capacity.max(1));
+            if need <= self.free() {
+                let waiter = self.urgent.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+            return None;
+        }
+        if let Some(front) = self.background.front() {
+            let bg_cap = self.background_cap();
+            if bg_cap == 0 {
+                return None;
+            }
+            let need = front.weight.clamp(1, bg_cap);
+            if need <= self.background_free() {
+                let waiter = self.background.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+        }
+        None
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -145,10 +211,16 @@ impl Drop for Permit {
 impl Downloads {
     #[must_use]
     pub fn new(permits: usize) -> Arc<Self> {
+        Self::with_reserve(permits, 0)
+    }
+
+    #[must_use]
+    pub(crate) fn with_reserve(permits: usize, reserve: usize) -> Arc<Self> {
         Arc::new(Self {
             lanes: Mutex::new(Lanes {
-                total: permits,
-                free: permits,
+                capacity: permits,
+                reserve,
+                held: 0,
                 next_id: 0,
                 priority: VecDeque::new(),
                 urgent: VecDeque::new(),
@@ -157,27 +229,55 @@ impl Downloads {
         })
     }
 
+    /// Updates effective capacity and playback headroom reserve (for example when a pool
+    /// throttles or regrows), waking newly eligible waiters if room increased.
+    pub(crate) fn set_limits(self: &Arc<Self>, capacity: usize, reserve: usize) {
+        let grew = {
+            let mut lanes = self.lock();
+            if lanes.capacity == capacity && lanes.reserve == reserve {
+                return;
+            }
+            let grew = capacity > lanes.capacity || reserve < lanes.reserve;
+            lanes.capacity = capacity;
+            lanes.reserve = reserve;
+            grew
+        };
+        if grew {
+            self.grant_loop(0);
+        }
+    }
+
     /// Slots nobody holds.
     #[must_use]
     pub fn available_permits(&self) -> usize {
-        self.lock().free
+        self.lock().free()
     }
 
     /// Every slot, held or not.
     #[must_use]
     pub fn total_permits(&self) -> usize {
-        self.lock().total
+        self.lock().capacity
+    }
+
+    /// Slots available to background requests (excludes reserved playback headroom).
+    #[must_use]
+    pub fn background_available_permits(&self) -> usize {
+        self.lock().background_free()
+    }
+
+    /// Total slots usable by background requests (`total - reserve`).
+    #[must_use]
+    pub fn background_total_permits(&self) -> usize {
+        self.lock().background_cap()
     }
 
     /// Whether [`Self::acquire_priority`] would admit this request right now. A snapshot,
     /// not a reservation.
     pub(crate) fn can_acquire_priority(&self, weight: usize) -> bool {
         let mut lanes = self.lock();
-        while lanes.priority.front().is_some_and(|w| w.tx.is_closed()) {
-            lanes.priority.pop_front();
-        }
-        let weight = weight.clamp(1, lanes.total.max(1));
-        lanes.priority.is_empty() && lanes.free >= weight
+        lanes.sweep_closed_fronts();
+        let weight = lanes.clamp_weight(Lane::Priority, weight);
+        lanes.priority.is_empty() && lanes.free() >= weight
     }
 
     /// Waits for `weight` slots (capped at the total); `urgent` waiters are served
@@ -221,46 +321,40 @@ impl Downloads {
         urgency: Option<&Urgency>,
     ) -> Option<Permit> {
         let (id, rx) = {
-            let mut guard = self.lock();
-            let Lanes {
-                total,
-                free,
-                next_id,
-                priority,
-                urgent,
-                background,
-            } = &mut *guard;
-            for lane in [&mut *priority, &mut *urgent, &mut *background] {
-                while lane.front().is_some_and(|w| w.tx.is_closed()) {
-                    lane.pop_front();
+            let mut lanes = self.lock();
+            lanes.sweep_closed_fronts();
+            let weight = lanes.clamp_weight(kind, weight);
+            let admit = match kind {
+                Lane::Priority => lanes.priority.is_empty() && lanes.free() >= weight,
+                Lane::Urgent => {
+                    lanes.priority.is_empty() && lanes.urgent.is_empty() && lanes.free() >= weight
                 }
-            }
-            let weight = weight.clamp(1, (*total).max(1));
-            let queued = match kind {
-                Lane::Priority => !priority.is_empty(),
-                Lane::Urgent => !priority.is_empty() || !urgent.is_empty(),
                 Lane::Background => {
-                    !priority.is_empty() || !urgent.is_empty() || !background.is_empty()
+                    lanes.background_cap() > 0
+                        && lanes.priority.is_empty()
+                        && lanes.urgent.is_empty()
+                        && lanes.background.is_empty()
+                        && lanes.background_free() >= weight
                 }
             };
-            if !queued && *free >= weight {
-                *free -= weight;
+            if admit {
+                lanes.held += weight;
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
             let (tx, rx) = oneshot::channel();
-            *next_id += 1;
-            let id = *next_id;
+            lanes.next_id += 1;
+            let id = lanes.next_id;
             let lane = match kind {
-                Lane::Priority => priority,
-                Lane::Urgent => urgent,
-                Lane::Background => background,
+                Lane::Priority => &mut lanes.priority,
+                Lane::Urgent => &mut lanes.urgent,
+                Lane::Background => &mut lanes.background,
             };
             // Amortised sweep of waiters that gave up.
             if lane.len() >= 64 && lane.len().is_power_of_two() {
                 lane.retain(|w| !w.tx.is_closed());
             }
             lane.push_back(Waiter { id, weight, tx });
-            drop(guard);
+            drop(lanes);
             (id, rx)
         };
         struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
@@ -311,35 +405,15 @@ impl Downloads {
 
     fn grant_loop(self: &Arc<Self>, mut returned: usize) {
         loop {
-            let mut guard = self.lock();
-            let Lanes {
-                free,
-                priority,
-                urgent,
-                background,
-                ..
-            } = &mut *guard;
-            *free += returned;
-            for lane in [&mut *priority, &mut *urgent, &mut *background] {
-                while lane.front().is_some_and(|w| w.tx.is_closed()) {
-                    lane.pop_front();
-                }
-            }
-            let lane = if !priority.is_empty() {
-                priority
-            } else if !urgent.is_empty() {
-                urgent
-            } else {
-                background
+            let next = {
+                let mut lanes = self.lock();
+                lanes.held = lanes.held.saturating_sub(returned);
+                lanes.pop_next()
             };
-            match lane.front() {
-                Some(front) if front.weight <= *free => *free -= front.weight,
-                _ => return,
-            }
-            let waiter = lane.pop_front().expect("front was just checked");
-            let next = waiter.weight;
-            drop(guard);
-            returned = match waiter.tx.send(Permit(Some(Arc::clone(self)), next)) {
+            let Some((next, waiter)) = next else {
+                return;
+            };
+            returned = match waiter.send(Permit(Some(Arc::clone(self)), next)) {
                 Ok(()) => 0,
                 // That waiter left; disarm so its slots are handed on here, not recursively.
                 Err(mut permit) => {
@@ -547,5 +621,41 @@ mod tests {
         drop(held);
         drop(heavy.await.unwrap());
         assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn headroom_reserve_keeps_permits_for_playback() {
+        let downloads = Downloads::with_reserve(8, 2);
+        let mut bg = Vec::new();
+        for _ in 0..6 {
+            bg.push(downloads.acquire(false, 1).await.unwrap());
+        }
+        assert_eq!(downloads.available_permits(), 2);
+        assert_eq!(downloads.background_available_permits(), 0);
+        assert!(downloads.can_acquire_priority(2));
+
+        let extra_bg = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(false, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !extra_bg.is_finished(),
+            "background cannot consume reserved headroom permits"
+        );
+
+        let stream = downloads.acquire_priority(2).await;
+        assert!(stream.is_some(), "playback uses reserved permits");
+        assert_eq!(downloads.available_permits(), 0);
+
+        drop(stream);
+        assert!(!extra_bg.is_finished(), "headroom stays reserved");
+        bg.pop();
+        let extra = extra_bg.await.unwrap();
+        assert!(extra.is_some());
+        drop(extra);
+        drop(bg);
+        assert_eq!(downloads.available_permits(), 8, "no slot leaked");
+        assert_eq!(downloads.background_available_permits(), 6);
     }
 }

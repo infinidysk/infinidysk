@@ -343,17 +343,41 @@ impl Client {
             .collect()
     }
 
-    /// Global download permits not in use; `None` without providers.
-    #[must_use]
-    pub fn free_permits(&self) -> Option<usize> {
-        self.snapshot()
-            .first()
-            .map(|e| e.provider.pool.free_permits())
+    /// Active priority level: lowest priority with a healthy, unblocked, unexhausted
+    /// provider, falling back to the lowest configured priority.
+    fn active_level(providers: &[Entry]) -> Option<u32> {
+        providers
+            .iter()
+            .filter(|e| {
+                !e.breaker.is_open() && !e.provider.pool.exhausted() && !e.provider.pool.blocked()
+            })
+            .map(|e| e.provider.priority)
+            .min()
+            .or_else(|| providers.iter().map(|e| e.provider.priority).min())
     }
 
-    /// Global download permits in all. `None` without providers, and while requests
-    /// admitted before a [`Client::replace`] still hold slots of the replaced budget:
-    /// those slots count against neither budget, so held and total do not compare.
+    /// Download permits not in use on the active priority level; `None` without providers.
+    #[must_use]
+    pub fn free_permits(&self) -> Option<usize> {
+        let providers = self.snapshot();
+        let level = Self::active_level(&providers)?;
+        let mut seen = Vec::with_capacity(providers.len());
+        let mut total = 0;
+        for entry in providers.iter().filter(|e| e.provider.priority == level) {
+            let downloads = entry.provider.pool.downloads();
+            let ptr = Arc::as_ptr(downloads);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total += downloads.available_permits();
+            }
+        }
+        Some(total)
+    }
+
+    /// Download permits in all on the active priority level. `None` without providers,
+    /// and while requests admitted before a [`Client::replace`] still hold slots of the
+    /// replaced budget: those slots count against neither budget, so held and total do
+    /// not compare.
     #[must_use]
     pub fn total_permits(&self) -> Option<usize> {
         let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
@@ -365,9 +389,71 @@ impl Client {
             return None;
         }
         drop(retired);
-        self.snapshot()
-            .first()
-            .map(|e| e.provider.pool.total_permits())
+        let providers = self.snapshot();
+        let level = Self::active_level(&providers)?;
+        let mut seen = Vec::with_capacity(providers.len());
+        let mut total = 0;
+        for entry in providers.iter().filter(|e| e.provider.priority == level) {
+            let downloads = entry.provider.pool.downloads();
+            let ptr = Arc::as_ptr(downloads);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                total += downloads.total_permits();
+            }
+        }
+        Some(total)
+    }
+
+    /// Download permits available to background work on the active priority level
+    /// (excluding reserved playback headroom); `None` without providers.
+    #[must_use]
+    pub fn background_free_permits(&self) -> Option<usize> {
+        let providers = self.snapshot();
+        let level = Self::active_level(&providers)?;
+        let mut seen = Vec::with_capacity(providers.len());
+        let mut shared_cap = 0;
+        let mut pool_sum = 0;
+        for entry in providers.iter().filter(|e| e.provider.priority == level) {
+            let downloads = entry.provider.pool.downloads();
+            let ptr = Arc::as_ptr(downloads);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                shared_cap += downloads.background_available_permits();
+            }
+            pool_sum += entry.provider.pool.background_free_permits();
+        }
+        Some(pool_sum.min(shared_cap))
+    }
+
+    /// Total download permits usable by background work on the active priority level
+    /// (excluding reserved playback headroom). Returns `None` without providers or while
+    /// a replaced budget still holds slots.
+    #[must_use]
+    pub fn background_total_permits(&self) -> Option<usize> {
+        let mut retired = self.retired.lock().unwrap_or_else(PoisonError::into_inner);
+        retired.retain(|r| {
+            r.upgrade()
+                .is_some_and(|d| d.available_permits() < d.total_permits())
+        });
+        if !retired.is_empty() {
+            return None;
+        }
+        drop(retired);
+        let providers = self.snapshot();
+        let level = Self::active_level(&providers)?;
+        let mut seen = Vec::with_capacity(providers.len());
+        let mut shared_cap = 0;
+        let mut pool_sum = 0;
+        for entry in providers.iter().filter(|e| e.provider.priority == level) {
+            let downloads = entry.provider.pool.downloads();
+            let ptr = Arc::as_ptr(downloads);
+            if !seen.contains(&ptr) {
+                seen.push(ptr);
+                shared_cap += downloads.background_total_permits();
+            }
+            pool_sum += entry.provider.pool.background_total_permits();
+        }
+        Some(pool_sum.min(shared_cap))
     }
 
     /// Open connections across providers, and how many have no request on them.

@@ -1091,7 +1091,7 @@ impl Queue {
             if now != last {
                 last = now;
                 idle = Duration::ZERO;
-            } else if self.client.free_permits() != Some(0)
+            } else if self.client.background_free_permits() != Some(0)
                 || self.held_up(id, progress, &before, &seen)
             {
                 idle += tick;
@@ -1114,7 +1114,7 @@ impl Queue {
         before: &[(Arc<Progress>, u64)],
         now: &[(Arc<Progress>, u64)],
     ) -> bool {
-        let Some(total) = self.client.total_permits() else {
+        let Some(total) = self.client.background_total_permits() else {
             return false;
         };
         let (abandoned, own) = self.abandoned(id);

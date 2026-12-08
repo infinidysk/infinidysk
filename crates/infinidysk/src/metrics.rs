@@ -1795,7 +1795,7 @@ impl Metrics {
                 &mut out,
                 "download_permits_free",
                 "gauge",
-                "Global download permits not in use.",
+                "Download permits not in use on the active priority level.",
             );
             let _ = writeln!(out, "infinidysk_download_permits_free {free}");
         }

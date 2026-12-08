@@ -1,7 +1,7 @@
 use std::collections::VecDeque;
 use std::future::{Future, poll_fn};
 use std::pin::{Pin, pin};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::task::Poll;
 use std::time::{Duration, Instant};
@@ -80,7 +80,12 @@ pub struct PoolConfig {
 pub struct Pool {
     endpoint: Endpoint,
     config: PoolConfig,
+    /// Per-pool weighted admission (capped by `limit * pipeline_depth`, with headroom reserve).
+    admission: Arc<Downloads>,
+    /// Caller-supplied budget (may be shared across pools, or the same `Arc` as `admission`).
     downloads: Arc<Downloads>,
+    /// Set when `state.throttle` is active so admission limits sync as throttle regrows.
+    throttled: Arc<AtomicBool>,
     /// Requests holding a ticket.
     busy: Arc<AtomicUsize>,
     state: Arc<Mutex<State>>,
@@ -93,6 +98,17 @@ pub struct Pool {
     stream_wait: Duration,
     /// `weight-large` experiment: articles of [`LARGE_ARTICLE`] or more weigh a full depth.
     weight_large: bool,
+}
+
+const fn effective_admission(limit: usize, pipeline_depth: usize) -> (usize, usize) {
+    let connections = if limit == 0 { 1 } else { limit };
+    let cap = connections.saturating_mul(pipeline_depth);
+    let reserve = if limit >= STREAM_HEADROOM_MIN_CONNECTIONS {
+        pipeline_depth
+    } else {
+        0
+    };
+    (cap, reserve)
 }
 
 /// Articles this large are never pipelined under `weight-large`.
@@ -427,6 +443,7 @@ impl Drop for Request {
 struct Ticket {
     // Before `_download`, so the count drops before the slots go to the next waiter.
     _held: Option<Held>,
+    _shared_download: Option<Permit>,
     _download: Permit,
     _load: Load,
     _busy: Load,
@@ -476,7 +493,8 @@ impl Drop for Load {
 }
 
 impl Pool {
-    /// `downloads` caps in-flight requests across every provider sharing it.
+    /// `downloads` caps in-flight requests across every provider sharing it, while this
+    /// pool also enforces its own weighted capacity and playback headroom reserve.
     pub fn new(
         endpoint: Endpoint,
         config: PoolConfig,
@@ -485,11 +503,15 @@ impl Pool {
         if config.max_connections == 0 || config.pipeline_depth == 0 {
             return Err(Error::InvalidArgument("pool config"));
         }
+        let (cap, reserve) = effective_admission(config.max_connections, config.pipeline_depth);
+        let admission = Downloads::with_reserve(cap, reserve);
         let retired = endpoint.route.retired.child_token();
         Ok(Self {
             endpoint,
             config,
+            admission,
             downloads,
+            throttled: Arc::new(AtomicBool::new(false)),
             busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
@@ -498,6 +520,44 @@ impl Pool {
             stream_wait: STREAM_WAIT,
             weight_large: false,
         })
+    }
+
+    /// Creates a pool whose download budget is scoped exclusively to this pool's
+    /// weighted capacity (`max_connections * pipeline_depth`) and playback headroom reserve.
+    pub fn with_own_downloads(endpoint: Endpoint, config: PoolConfig) -> Result<Self, Error> {
+        if config.max_connections == 0 || config.pipeline_depth == 0 {
+            return Err(Error::InvalidArgument("pool config"));
+        }
+        let (cap, reserve) = effective_admission(config.max_connections, config.pipeline_depth);
+        let admission = Downloads::with_reserve(cap, reserve);
+        let downloads = Arc::clone(&admission);
+        let retired = endpoint.route.retired.child_token();
+        Ok(Self {
+            endpoint,
+            config,
+            admission,
+            downloads,
+            throttled: Arc::new(AtomicBool::new(false)),
+            busy: Arc::default(),
+            state: Arc::default(),
+            changed: Arc::default(),
+            retired,
+            stats: Arc::default(),
+            stream_wait: STREAM_WAIT,
+            weight_large: false,
+        })
+    }
+
+    fn sync_admission(&self) {
+        if !self.throttled.load(Ordering::Acquire) {
+            return;
+        }
+        let limit = self.limit(&self.lock());
+        let (cap, reserve) = effective_admission(limit, self.config.pipeline_depth);
+        self.admission.set_limits(cap, reserve);
+        if limit >= self.config.max_connections {
+            self.throttled.store(false, Ordering::Release);
+        }
     }
 
     pub(crate) fn set_stats(&mut self, stats: Arc<Stats>) {
@@ -751,7 +811,14 @@ impl Pool {
     /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
     /// connection right now. A snapshot, not a reservation.
     pub(crate) fn can_hedge(&self, size: u32) -> bool {
-        if !self.downloads.can_acquire_priority(self.weight(Some(size))) {
+        self.sync_admission();
+        let weight = self.weight(Some(size));
+        if !self.admission.can_acquire_priority(weight) {
+            return false;
+        }
+        if !Arc::ptr_eq(&self.admission, &self.downloads)
+            && !self.downloads.can_acquire_priority(weight)
+        {
             return false;
         }
         let state = self.lock();
@@ -776,11 +843,13 @@ impl Pool {
     }
 
     /// Download permits not in use, across every pool sharing them.
+    #[cfg(test)]
     pub(crate) fn free_permits(&self) -> usize {
         self.downloads.available_permits()
     }
 
     /// Download permits in all, across every pool sharing them.
+    #[cfg(test)]
     pub(crate) fn total_permits(&self) -> usize {
         self.downloads.total_permits()
     }
@@ -788,6 +857,31 @@ impl Pool {
     /// The budget this pool shares with the others.
     pub(crate) const fn downloads(&self) -> &Arc<Downloads> {
         &self.downloads
+    }
+
+    /// Slots free for background work on this pool (bounded by both per-pool reserve and
+    /// shared budget).
+    pub(crate) fn background_free_permits(&self) -> usize {
+        self.sync_admission();
+        if Arc::ptr_eq(&self.admission, &self.downloads) {
+            self.admission.background_available_permits()
+        } else {
+            self.admission
+                .background_available_permits()
+                .min(self.downloads.background_available_permits())
+        }
+    }
+
+    /// Total slots usable by background work on this pool.
+    pub(crate) fn background_total_permits(&self) -> usize {
+        self.sync_admission();
+        if Arc::ptr_eq(&self.admission, &self.downloads) {
+            self.admission.background_total_permits()
+        } else {
+            self.admission
+                .background_total_permits()
+                .min(self.downloads.background_total_permits())
+        }
     }
 
     /// In-flight requests per mille of capacity.
@@ -855,6 +949,7 @@ impl Pool {
         // Shared by retries; only admission waits spend it, not transfers.
         let mut budget = self.stream_wait;
         loop {
+            self.sync_admission();
             let admitted = tokio::time::Instant::now();
             let deadline = stream.then(|| admitted + budget);
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
@@ -881,26 +976,37 @@ impl Pool {
             }
             // A route change retires this pool while the request waits for a slot in its
             // old queue; it leaves at once so the client moves it to the new pools.
+            let acquire_from = |budget: &Arc<Downloads>| {
+                let budget = Arc::clone(budget);
+                let urgency = tag.urgency.clone();
+                let is_priority = fresh.is_some()
+                    || (stream && urgency.as_ref().is_none_or(Urgency::is_priority));
+                async move {
+                    if is_priority {
+                        budget.acquire_priority(weight).await
+                    } else if stream {
+                        budget.acquire_urgent(weight, urgency.as_ref()).await
+                    } else {
+                        budget.acquire(false, weight).await
+                    }
+                }
+            };
             let acquire = async {
                 tokio::select! {
                     biased;
                     () = self.retired.cancelled() => None,
-                    permit = async {
-                        if fresh.is_some()
-                            || (stream && tag.urgency.as_ref().is_none_or(Urgency::is_priority))
-                        {
-                            self.downloads.acquire_priority(weight).await
-                        } else if stream {
-                            self.downloads
-                                .acquire_urgent(weight, tag.urgency.as_ref())
-                                .await
+                    permits = async {
+                        let pool_permit = acquire_from(&self.admission).await?;
+                        let shared_permit = if Arc::ptr_eq(&self.admission, &self.downloads) {
+                            None
                         } else {
-                            self.downloads.acquire(false, weight).await
-                        }
-                    } => permit,
+                            Some(acquire_from(&self.downloads).await?)
+                        };
+                        Some((pool_permit, shared_permit))
+                    } => permits,
                 }
             };
-            let download = match deadline {
+            let (download, shared_download) = match deadline {
                 Some(deadline) => tokio::time::timeout_at(deadline, acquire)
                     .await
                     .map_err(|_| Failure::Request(Error::Unavailable))?,
@@ -921,6 +1027,7 @@ impl Pool {
             });
             let ticket = Ticket {
                 _held: held,
+                _shared_download: shared_download,
                 _download: download,
                 _load: load,
                 _busy: Load::acquire(&self.busy),
@@ -1489,6 +1596,9 @@ impl Pool {
                                 state.back_off(started, now, true);
                             }
                             let limit = live.max(1);
+                            let (cap, reserve) = effective_admission(limit, config.pipeline_depth);
+                            slot.throttled.store(true, Ordering::Release);
+                            slot.admission.set_limits(cap, reserve);
                             if state
                                 .throttle
                                 .replace((limit, now))
@@ -1582,6 +1692,8 @@ impl Pool {
         Slot {
             state: Arc::clone(&self.state),
             changed: Arc::clone(&self.changed),
+            admission: Arc::clone(&self.admission),
+            throttled: Arc::clone(&self.throttled),
             connecting: true,
             probe,
         }
@@ -1625,6 +1737,8 @@ async fn dispatch(tx: &mpsc::Sender<Request>, mut request: Request) -> Option<Re
 struct Slot {
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
+    admission: Arc<Downloads>,
+    throttled: Arc<AtomicBool>,
     connecting: bool,
     /// The one connect after a pause, by id; ending it in any way lets the next one go.
     probe: Option<u64>,
@@ -1653,6 +1767,7 @@ impl Slot {
         let acquired = Load::watched(&load, &self.changed);
         let link = Arc::clone(conn.link());
         let id = link.id;
+        let admission = Arc::clone(&self.admission);
         let task = tokio::spawn(run(self, conn, rx, config, usage, host));
         state.failed_at = None;
         state.connect_error = None;
@@ -1667,6 +1782,8 @@ impl Slot {
         let open = state.workers.iter().filter(|w| !w.tx.is_closed()).count();
         if state.throttle.is_some() && open > state.limit(config.max_connections) {
             state.throttle = Some((open, Instant::now()));
+            let (cap, reserve) = effective_admission(open, config.pipeline_depth);
+            admission.set_limits(cap, reserve);
         }
         (tx, acquired, id)
     }
