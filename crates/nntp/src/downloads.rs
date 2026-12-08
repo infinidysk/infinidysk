@@ -1,28 +1,122 @@
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
-use tokio::sync::oneshot;
+use tokio::sync::{Notify, oneshot};
+
+/// Priority handle for a stream request. Starts at priority (blocking window head) or
+/// urgent (speculative prefetch); an urgent handle can be promoted to priority while
+/// waiting in [`Downloads`], and carries a connection-claimed gate so initial prefetch
+/// lets the head claim an idle socket first.
+#[derive(Debug, Clone)]
+pub struct Urgency(Arc<UrgencyInner>);
+
+#[derive(Debug)]
+struct UrgencyInner {
+    priority: AtomicBool,
+    connected: AtomicBool,
+    connected_notify: Notify,
+    waiter: Mutex<Option<(Weak<Downloads>, u64)>>,
+}
+
+impl Urgency {
+    #[must_use]
+    pub fn priority() -> Self {
+        Self(Arc::new(UrgencyInner {
+            priority: AtomicBool::new(true),
+            connected: AtomicBool::new(false),
+            connected_notify: Notify::new(),
+            waiter: Mutex::new(None),
+        }))
+    }
+
+    #[must_use]
+    pub fn urgent() -> Self {
+        Self(Arc::new(UrgencyInner {
+            priority: AtomicBool::new(false),
+            connected: AtomicBool::new(false),
+            connected_notify: Notify::new(),
+            waiter: Mutex::new(None),
+        }))
+    }
+
+    #[must_use]
+    pub fn is_priority(&self) -> bool {
+        self.0.priority.load(Ordering::Acquire)
+    }
+
+    /// Promotes this request from urgent (prefetch) to priority (blocking head). If it is
+    /// currently queued in [`Downloads`], moves it to the priority lane immediately.
+    pub fn promote(&self) {
+        if self.0.priority.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let target = {
+            let guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+            guard.as_ref().and_then(|(w, id)| Some((w.upgrade()?, *id)))
+        };
+        if let Some((downloads, id)) = target {
+            downloads.promote(id);
+        }
+    }
+
+    /// Signals that this request has claimed a connection (or finished without needing
+    /// one), unblocking initial prefetch waiting for the window head to go first.
+    pub fn mark_connected(&self) {
+        if !self.0.connected.swap(true, Ordering::AcqRel) {
+            self.0.connected_notify.notify_waiters();
+        }
+    }
+
+    /// Waits until [`Self::mark_connected`] has fired.
+    pub async fn wait_connected(&self) {
+        let notified = self.0.connected_notify.notified();
+        if self.0.connected.load(Ordering::Acquire) {
+            return;
+        }
+        notified.await;
+    }
+
+    fn set_waiter(&self, downloads: &Arc<Downloads>, id: u64) {
+        let mut guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some((Arc::downgrade(downloads), id));
+    }
+
+    fn clear_waiter(&self, id: u64) {
+        let mut guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
+        if guard.as_ref().is_some_and(|(_, current)| *current == id) {
+            *guard = None;
+        }
+    }
+}
 
 /// Request slots shared by every provider pool. A freed slot goes to the oldest waiting
-/// playback request before any background (import, health) request, so imports never
-/// make a stream wait behind them; requests already admitted run to completion.
+/// priority request (blocking head or hedge) before urgent (prefetch) before background
+/// (import, health), each lane strictly in order; requests already admitted run to
+/// completion.
 #[derive(Debug)]
 pub struct Downloads {
     lanes: Mutex<Lanes>,
 }
 
-type Waiter = (usize, oneshot::Sender<Permit>);
+#[derive(Debug)]
+struct Waiter {
+    id: u64,
+    weight: usize,
+    tx: oneshot::Sender<Permit>,
+}
 
 #[derive(Debug)]
 struct Lanes {
     total: usize,
     free: usize,
+    next_id: u64,
     priority: VecDeque<Waiter>,
     urgent: VecDeque<Waiter>,
     background: VecDeque<Waiter>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Lane {
     Priority,
     Urgent,
@@ -55,6 +149,7 @@ impl Downloads {
             lanes: Mutex::new(Lanes {
                 total: permits,
                 free: permits,
+                next_id: 0,
                 priority: VecDeque::new(),
                 urgent: VecDeque::new(),
                 background: VecDeque::new(),
@@ -77,7 +172,10 @@ impl Downloads {
     /// Whether [`Self::acquire_priority`] would admit this request right now. A snapshot,
     /// not a reservation.
     pub(crate) fn can_acquire_priority(&self, weight: usize) -> bool {
-        let lanes = self.lock();
+        let mut lanes = self.lock();
+        while lanes.priority.front().is_some_and(|w| w.tx.is_closed()) {
+            lanes.priority.pop_front();
+        }
         let weight = weight.clamp(1, lanes.total.max(1));
         lanes.priority.is_empty() && lanes.free >= weight
     }
@@ -91,52 +189,127 @@ impl Downloads {
         } else {
             Lane::Background
         };
-        self.acquire_lane(lane, weight).await
+        self.acquire_lane(lane, weight, None).await
     }
 
-    /// Like [`acquire`](Self::acquire) for a playback hedge: served ahead of the urgent
-    /// and background lanes so a rescue for a stalled head does not queue behind prefetch.
-    /// Priority waiters are still served in arrival order among themselves.
+    /// Like [`acquire`](Self::acquire) for a playback head or hedge: served ahead of the
+    /// urgent and background lanes so blocking reads and rescues do not queue behind
+    /// prefetch. Priority waiters are still served in arrival order among themselves.
     pub(crate) async fn acquire_priority(self: &Arc<Self>, weight: usize) -> Option<Permit> {
-        self.acquire_lane(Lane::Priority, weight).await
+        self.acquire_lane(Lane::Priority, weight, None).await
     }
 
-    async fn acquire_lane(self: &Arc<Self>, kind: Lane, weight: usize) -> Option<Permit> {
-        let rx = {
-            let mut lanes = self.lock();
-            let weight = weight.clamp(1, lanes.total.max(1));
+    /// Like [`acquire`](Self::acquire) for speculative stream prefetch with a promotable
+    /// [`Urgency`] handle.
+    pub(crate) async fn acquire_urgent(
+        self: &Arc<Self>,
+        weight: usize,
+        urgency: Option<&Urgency>,
+    ) -> Option<Permit> {
+        let lane = if urgency.is_some_and(Urgency::is_priority) {
+            Lane::Priority
+        } else {
+            Lane::Urgent
+        };
+        self.acquire_lane(lane, weight, urgency).await
+    }
+
+    async fn acquire_lane(
+        self: &Arc<Self>,
+        kind: Lane,
+        weight: usize,
+        urgency: Option<&Urgency>,
+    ) -> Option<Permit> {
+        let (id, rx) = {
+            let mut guard = self.lock();
+            let Lanes {
+                total,
+                free,
+                next_id,
+                priority,
+                urgent,
+                background,
+            } = &mut *guard;
+            for lane in [&mut *priority, &mut *urgent, &mut *background] {
+                while lane.front().is_some_and(|w| w.tx.is_closed()) {
+                    lane.pop_front();
+                }
+            }
+            let weight = weight.clamp(1, (*total).max(1));
             let queued = match kind {
-                Lane::Priority => !lanes.priority.is_empty(),
-                Lane::Urgent => !lanes.priority.is_empty() || !lanes.urgent.is_empty(),
+                Lane::Priority => !priority.is_empty(),
+                Lane::Urgent => !priority.is_empty() || !urgent.is_empty(),
                 Lane::Background => {
-                    !lanes.priority.is_empty()
-                        || !lanes.urgent.is_empty()
-                        || !lanes.background.is_empty()
+                    !priority.is_empty() || !urgent.is_empty() || !background.is_empty()
                 }
             };
-            if !queued && lanes.free >= weight {
-                lanes.free -= weight;
+            if !queued && *free >= weight {
+                *free -= weight;
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
             let (tx, rx) = oneshot::channel();
+            *next_id += 1;
+            let id = *next_id;
             let lane = match kind {
-                Lane::Priority => &mut lanes.priority,
-                Lane::Urgent => &mut lanes.urgent,
-                Lane::Background => &mut lanes.background,
+                Lane::Priority => priority,
+                Lane::Urgent => urgent,
+                Lane::Background => background,
             };
             // Amortised sweep of waiters that gave up.
             if lane.len() >= 64 && lane.len().is_power_of_two() {
-                lane.retain(|(_, w)| !w.is_closed());
+                lane.retain(|w| !w.tx.is_closed());
             }
-            lane.push_back((weight, tx));
-            drop(lanes);
-            rx
+            lane.push_back(Waiter { id, weight, tx });
+            drop(guard);
+            (id, rx)
+        };
+        struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
+        impl Drop for ClearWaiter<'_> {
+            fn drop(&mut self) {
+                if let Some((urgency, id)) = self.0 {
+                    urgency.clear_waiter(id);
+                }
+            }
+        }
+        let _clear = if kind == Lane::Urgent
+            && let Some(urgency) = urgency
+        {
+            urgency.set_waiter(self, id);
+            if urgency.is_priority() {
+                self.promote(id);
+            }
+            ClearWaiter(Some((urgency, id)))
+        } else {
+            ClearWaiter(None)
         };
         rx.await.ok()
     }
 
+    fn promote(self: &Arc<Self>, id: u64) {
+        let moved = {
+            let mut lanes = self.lock();
+            if let Some(pos) = lanes.urgent.iter().position(|w| w.id == id) {
+                let waiter = lanes.urgent.remove(pos).expect("position was just found");
+                if waiter.tx.is_closed() {
+                    false
+                } else {
+                    lanes.priority.push_back(waiter);
+                    true
+                }
+            } else {
+                false
+            }
+        };
+        if moved {
+            self.grant_loop(0);
+        }
+    }
+
     fn release(self: Arc<Self>, weight: usize) {
-        let mut returned = weight;
+        self.grant_loop(weight);
+    }
+
+    fn grant_loop(self: &Arc<Self>, mut returned: usize) {
         loop {
             let mut guard = self.lock();
             let Lanes {
@@ -148,7 +321,7 @@ impl Downloads {
             } = &mut *guard;
             *free += returned;
             for lane in [&mut *priority, &mut *urgent, &mut *background] {
-                while lane.front().is_some_and(|(_, w)| w.is_closed()) {
+                while lane.front().is_some_and(|w| w.tx.is_closed()) {
                     lane.pop_front();
                 }
             }
@@ -160,12 +333,13 @@ impl Downloads {
                 background
             };
             match lane.front() {
-                Some(&(next, _)) if next <= *free => *free -= next,
+                Some(front) if front.weight <= *free => *free -= front.weight,
                 _ => return,
             }
-            let (next, waiter) = lane.pop_front().expect("front was just checked");
+            let waiter = lane.pop_front().expect("front was just checked");
+            let next = waiter.weight;
             drop(guard);
-            returned = match waiter.send(Permit(Some(Arc::clone(&self)), next)) {
+            returned = match waiter.tx.send(Permit(Some(Arc::clone(self)), next)) {
                 Ok(()) => 0,
                 // That waiter left; disarm so its slots are handed on here, not recursively.
                 Err(mut permit) => {
@@ -336,6 +510,42 @@ mod tests {
         assert!(heavy.is_some());
         drop(heavy);
         drop(regular.await.unwrap());
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn promoting_a_queued_urgent_waiter_moves_it_to_priority() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(true, 3).await;
+        let heavy = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(true, 4).await }
+        });
+        tokio::task::yield_now().await;
+
+        let urgency = Urgency::urgent();
+        let promoted = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let u = urgency.clone();
+            async move { d.acquire_urgent(1, Some(&u)).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !promoted.is_finished(),
+            "waiting behind older heavy urgent waiter"
+        );
+
+        urgency.promote();
+        let promoted = tokio::time::timeout(std::time::Duration::from_millis(200), promoted)
+            .await
+            .expect("promoted waiter admitted immediately into free slot")
+            .unwrap();
+        assert!(promoted.is_some());
+        assert!(!heavy.is_finished());
+
+        drop(promoted);
+        drop(held);
+        drop(heavy.await.unwrap());
         assert_eq!(downloads.available_permits(), 4, "no slot leaked");
     }
 }

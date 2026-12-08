@@ -13,7 +13,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
-use crate::downloads::{Downloads, Permit};
+use crate::downloads::{Downloads, Permit, Urgency};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, Usage};
 
@@ -327,6 +327,8 @@ pub(crate) struct Tag {
     pub(crate) avoid_connection: Option<u32>,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
+    /// Priority handle for stream requests (blocking head vs promotable prefetch).
+    pub(crate) urgency: Option<Urgency>,
 }
 
 impl Tag {
@@ -341,6 +343,7 @@ impl Tag {
         fresh: false,
         avoid_connection: None,
         remember: true,
+        urgency: None,
     };
 
     fn step(&self, step: Step) {
@@ -883,10 +886,16 @@ impl Pool {
                     biased;
                     () = self.retired.cancelled() => None,
                     permit = async {
-                        if fresh.is_some() {
+                        if fresh.is_some()
+                            || (stream && tag.urgency.as_ref().is_none_or(Urgency::is_priority))
+                        {
                             self.downloads.acquire_priority(weight).await
+                        } else if stream {
+                            self.downloads
+                                .acquire_urgent(weight, tag.urgency.as_ref())
+                                .await
                         } else {
-                            self.downloads.acquire(stream, weight).await
+                            self.downloads.acquire(false, weight).await
                         }
                     } => permit,
                 }
@@ -900,7 +909,9 @@ impl Pool {
             .ok_or(Failure::Request(Error::Closed))?;
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
-            let (tx, load, ahead, connection) = self.worker(stream, fresh, deadline).await?;
+            let (tx, load, ahead, connection) = self
+                .worker_with_urgency(stream, fresh, deadline, tag.urgency.as_ref())
+                .await?;
             drop(fresh_guard);
             budget = budget.saturating_sub(admitted.elapsed());
             tag.step(Step::Connected {
@@ -1059,11 +1070,23 @@ impl Pool {
     /// playback and waits for pending connections before pipelining.
     /// Past the admission `deadline` it fails as [`Error::Unavailable`], except that a
     /// cold connect it started itself runs on, so a hung provider is blamed for it.
+    #[cfg(test)]
     async fn worker(
         &self,
         stream: bool,
         fresh: Option<Fresh>,
         deadline: Option<tokio::time::Instant>,
+    ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
+        self.worker_with_urgency(stream, fresh, deadline, None)
+            .await
+    }
+
+    async fn worker_with_urgency(
+        &self,
+        stream: bool,
+        fresh: Option<Fresh>,
+        deadline: Option<tokio::time::Instant>,
+        urgency: Option<&Urgency>,
     ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
@@ -1164,6 +1187,10 @@ impl Pool {
                             w.link.id,
                         );
                         state.next_pick = index.wrapping_add(1);
+                        drop(state);
+                        if let Some(urgency) = urgency {
+                            urgency.mark_connected();
+                        }
                         return Ok(chosen);
                     }
                     _ if deadline.is_some_and(|deadline| now >= deadline) => {
@@ -1226,6 +1253,9 @@ impl Pool {
                 continue;
             }
             if let Some(probe) = reserved {
+                if let Some(urgency) = urgency {
+                    urgency.mark_connected();
+                }
                 let now = tokio::time::Instant::now();
                 // A fresh hedge whose live sockets are all avoided or stalled does not
                 // hold its place through a hung handshake of its own. A cold pool still

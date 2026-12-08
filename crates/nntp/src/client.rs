@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
-use crate::downloads::Downloads;
+use crate::downloads::{Downloads, Urgency};
 use crate::missing::Missing;
 use crate::pool::{Command, Failure, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -548,11 +548,27 @@ impl Client {
         progress: Option<&Progress>,
         expect: Option<Expect>,
     ) -> Result<Body, Error> {
+        self.provider_body_with_urgency(message_id, workload, probe, progress, expect, None)
+            .await
+    }
+
+    /// Provider-only BODY with an optional stream [`Urgency`] handle for lane selection,
+    /// promotion, and head connection gating.
+    pub async fn provider_body_with_urgency(
+        &self,
+        message_id: &str,
+        workload: Workload,
+        probe: Option<&Probe>,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        urgency: Option<&Urgency>,
+    ) -> Result<Body, Error> {
         let tag = Tag {
             workload,
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
+            urgency: urgency.cloned(),
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
