@@ -53,6 +53,8 @@ struct DemandInner {
     blockers: AtomicUsize,
     promoted: Notify,
     connected: AtomicBool,
+    /// This fetch's own task ended without a claim: its gate opens, but nothing is relayed.
+    gate_released: AtomicBool,
     connected_notify: Notify,
     state: Mutex<DemandState>,
 }
@@ -133,6 +135,7 @@ impl Demand {
             blockers: AtomicUsize::new(0),
             promoted: Notify::new(),
             connected: AtomicBool::new(false),
+            gate_released: AtomicBool::new(false),
             connected_notify: Notify::new(),
             state: Mutex::default(),
         }))
@@ -145,6 +148,7 @@ impl Demand {
             blockers: AtomicUsize::new(1),
             promoted: Notify::new(),
             connected: AtomicBool::new(false),
+            gate_released: AtomicBool::new(false),
             connected_notify: Notify::new(),
             state: Mutex::new(DemandState {
                 epoch: 1,
@@ -171,12 +175,22 @@ impl Demand {
         }
     }
 
-    /// Waits until [`mark_connected`](Self::mark_connected) has been called.
+    /// Opens this fetch's own gate when its task ends, without claiming a connection.
+    /// A shared flight this fetch leads may outlive the task and still wait for a
+    /// permit, so joiners are not told and keep waiting for the flight's real claim.
+    pub fn release_gate(&self) {
+        self.0.gate_released.store(true, Ordering::Release);
+        self.0.connected_notify.notify_waiters();
+    }
+
+    /// Waits until [`mark_connected`](Self::mark_connected) or
+    /// [`release_gate`](Self::release_gate) has been called.
     pub async fn wait_connected(&self) {
         let notified = self.0.connected_notify.notified();
         tokio::pin!(notified);
         notified.as_mut().enable();
-        if self.0.connected.load(Ordering::Acquire) {
+        if self.0.connected.load(Ordering::Acquire) || self.0.gate_released.load(Ordering::Acquire)
+        {
             return;
         }
         notified.await;
@@ -1386,6 +1400,49 @@ mod tests {
         tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
             .await
             .expect("leader's claim unblocks joiners")
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn released_gate_opens_own_waiters_but_is_not_relayed_to_joiners() {
+        let leader = Demand::read_ahead();
+        let joiner = Demand::read_ahead();
+        let _guard = joiner.follow(&leader);
+        let joiner_waiter = tokio::spawn({
+            let joiner = joiner.clone();
+            async move { joiner.wait_connected().await }
+        });
+
+        // The leader's task ends while its shared flight still waits for a permit.
+        leader.release_gate();
+        tokio::time::timeout(
+            std::time::Duration::from_millis(50),
+            leader.wait_connected(),
+        )
+        .await
+        .expect("the ended task's own gate opens");
+        tokio::task::yield_now().await;
+        assert!(
+            !joiner_waiter.is_finished(),
+            "a released gate is not a connection claim for joiners"
+        );
+        let late_joiner = Demand::read_ahead();
+        let _late_guard = late_joiner.follow(&leader);
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(20),
+                late_joiner.wait_connected()
+            )
+            .await
+            .is_err(),
+            "a later joiner does not take a released gate as a claim"
+        );
+
+        // The surviving flight then claims a connection.
+        leader.mark_connected();
+        tokio::time::timeout(std::time::Duration::from_millis(50), joiner_waiter)
+            .await
+            .expect("the flight's claim unblocks joiners")
             .unwrap();
     }
 }
