@@ -334,8 +334,14 @@ jobs:
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/archives"
-          LC_ALL=C sha256sum infinidysk-*.tar.gz > SHA256SUMS
-          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz infinidysk-*.tar.gz.minisig SHA256SUMS \
+          # Name every expected architecture explicitly so a missing artifact stops before upload or publish.
+          archives=(
+            "infinidysk-${RELEASE_TAG}-linux-arm64.tar.gz"
+            "infinidysk-${RELEASE_TAG}-linux-x64.tar.gz"
+          )
+          sigs=("${archives[@]/%/.minisig}")
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release upload "$RELEASE_TAG" "${archives[@]}" "${sigs[@]}" SHA256SUMS \
             --clobber --repo "$GITHUB_REPOSITORY"
           gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
