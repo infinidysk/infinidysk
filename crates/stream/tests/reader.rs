@@ -2056,9 +2056,11 @@ async fn seeking_to_eof_releases_head_blocking_claim_and_seeking_back_re_promote
 
     // Occupy the only slot with an in-flight read on segment 0 (held at the server).
     let (arrived0, release0) = server.hold_article(&corpus.articles[0].message_id);
-    // Keep segment 1 held so if it stays ahead of Reader B's seek after Reader A seeks
-    // to EOF, Reader B will time out waiting for the single permit.
-    let (_arrived1, release1) = server.hold_article(&corpus.articles[1].message_id);
+    // Hold segments 1 and 2 (Reader A's head and its older read-ahead) and 10 (Reader
+    // B's head), so each arrival at the server shows which fetch took the single permit.
+    let (mut arrived1, release1) = server.hold_article(&corpus.articles[1].message_id);
+    let (mut arrived2, release2) = server.hold_article(&corpus.articles[2].message_id);
+    let (arrived10, release10) = server.hold_article(&corpus.articles[10].message_id);
     let mut holder =
         SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1).with_prewarm(false);
     let hold_task = tokio::spawn(async move {
@@ -2140,26 +2142,51 @@ async fn seeking_to_eof_releases_head_blocking_claim_and_seeking_back_re_promote
         tokio::task::yield_now().await;
     }
 
-    // Free segment 0: Reader B must get the single permit ahead of Reader A's demoted segment 1.
+    // Free segment 0: Reader B must get the single permit ahead of Reader A's demoted
+    // segment 1 and its read-ahead segment 2. Segment 10 then keeps that permit.
     let _ = release0.send(());
-    let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)
+    tokio::time::timeout(Duration::from_secs(2), arrived10)
         .await
         .expect("live seek must beat an EOF-seeked reader's old head")
         .unwrap();
-    assert_eq!(byte_b, corpus.data[10 * ARTICLE_SIZE]);
+    assert!(arrived1.try_recv().is_err() && arrived2.try_recv().is_err());
 
-    // Seeking Reader A back into segment 1 re-promotes its head fetch cleanly.
-    let _ = release1.send(());
+    // Seeking Reader A back into segment 1 re-promotes its head fetch: once segment 10
+    // frees the permit, segment 1 takes it ahead of the older read-ahead segment 2.
     reader_a
         .seek(SeekFrom::Start(ARTICLE_SIZE as u64))
         .await
         .unwrap();
     let mut back = [0_u8; 1];
-    tokio::time::timeout(Duration::from_secs(2), reader_a.read_exact(&mut back))
+    let read_back = reader_a.read_exact(&mut back);
+    tokio::pin!(read_back);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut read_back)
+            .await
+            .is_err(),
+        "segment 10 still holds the permit"
+    );
+    let _ = release10.send(());
+    tokio::time::timeout(Duration::from_secs(2), &mut arrived1)
+        .await
+        .expect("the re-promoted head takes the freed permit")
+        .unwrap();
+    assert!(
+        arrived2.try_recv().is_err(),
+        "the older read-ahead stays queued behind the re-promoted head"
+    );
+    let _ = release1.send(());
+    tokio::time::timeout(Duration::from_secs(2), &mut read_back)
         .await
         .expect("seeking back into segment 1 completes")
         .unwrap();
     assert_eq!(back[0], corpus.data[ARTICLE_SIZE]);
+    let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)
+        .await
+        .expect("Reader B's segment 10 completes")
+        .unwrap();
+    assert_eq!(byte_b, corpus.data[10 * ARTICLE_SIZE]);
+    let _ = release2.send(());
 
     drop((reader_a, reader_b, hold_task.await.unwrap()));
     let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
