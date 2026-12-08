@@ -230,6 +230,8 @@ jobs:
   # check reads the registry, so what it offers can be downloaded.
   image-manifest:
     needs: [release-please, image, publish-release]
+    # Explicit status checks prevent an optional `summarize` job failure from skipping distribution.
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image.result == 'success' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -270,6 +272,7 @@ jobs:
   # Check and move in one job under the group the edge workflow's `promote` job shares.
   edge:
     needs: [release-please, image-manifest]
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image-manifest.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -407,7 +410,7 @@ jobs:
   # after signed archives are uploaded and before `image-manifest` pushes the GHCR version tag.
   publish-release:
     needs: [release-please, archives, summarize]
-    if: always() && needs.release-please.outputs.release_created == 'true' && needs.archives.result == 'success'
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true' && needs.archives.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -457,7 +460,7 @@ jobs:
   # After image-manifest, so the image a chart installs already exists.
   chart:
     needs: [release-please, image-manifest]
-    if: needs.release-please.outputs.release_created == 'true'
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true' && needs.image-manifest.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -494,6 +497,7 @@ jobs:
 
   announce:
     needs: [release-please, image-manifest, publish-release, chart]
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image-manifest.result == 'success' && needs.publish-release.result == 'success' && needs.chart.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
