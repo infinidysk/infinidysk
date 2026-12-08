@@ -44,6 +44,19 @@ const STREAM_WAIT: Duration = Duration::from_secs(30);
 /// Playback waits at most this long (or half the endpoint timeout) for a new connection
 /// while another is live, then pipelines on that one.
 const STREAM_CONNECT_WAIT: Duration = Duration::from_secs(3);
+/// Playback waits at most this long (or half the endpoint timeout) for another task's
+/// in-flight connect when live connections exist, then pipelines on live sockets.
+const PEER_CONNECT_PATIENCE: Duration = Duration::from_millis(200);
+/// Silence duration in `Reply`, `Transfer` or `Draining` before a connection is
+/// deprioritized in worker selection.
+const STALL_SUSPECT_AGE: Duration = Duration::from_millis(500);
+/// How long a hedge avoiding a known stalled connection waits (without holding a
+/// download permit) for an idle or spare socket before falling back to the least-loaded
+/// healthy socket.
+const FRESH_FALLBACK_WAIT: Duration = Duration::from_millis(80);
+/// How long a direct hedge without a specific avoided connection waits for an idle or
+/// spare socket before falling back to pipelining.
+const FRESH_IDLE_WAIT: Duration = Duration::from_millis(250);
 /// From this effective limit up, background work leaves one connection slot for playback.
 const STREAM_HEADROOM_MIN_CONNECTIONS: usize = 4;
 
@@ -110,6 +123,10 @@ struct State {
     probes: u64,
     /// [`Pool::retry`] logins in flight; another retry waits for them.
     retrying: usize,
+    /// Rotating tie-breaker for equal-load worker selection.
+    next_pick: usize,
+    /// Fresh hedges waiting for an idle socket, each with the connection it avoids.
+    fresh_waiters: Vec<Option<u32>>,
 }
 
 struct Pause {
@@ -305,6 +322,9 @@ pub(crate) struct Tag {
     /// Waits for a connection with nothing in flight rather than pipeline behind
     /// another request: a hedge queued behind a slow article is as slow as it.
     pub(crate) fresh: bool,
+    /// Connection id of the stalled attempt this hedge is racing, avoided when choosing
+    /// a worker.
+    pub(crate) avoid_connection: Option<u32>,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
 }
@@ -319,6 +339,7 @@ impl Tag {
         expect: None,
         sink: None,
         fresh: false,
+        avoid_connection: None,
         remember: true,
     };
 
@@ -727,7 +748,7 @@ impl Pool {
     /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
     /// connection right now. A snapshot, not a reservation.
     pub(crate) fn can_hedge(&self, size: u32) -> bool {
-        if !self.downloads.can_acquire(true, self.weight(Some(size))) {
+        if !self.downloads.can_acquire_priority(self.weight(Some(size))) {
             return false;
         }
         let state = self.lock();
@@ -834,13 +855,40 @@ impl Pool {
             let admitted = tokio::time::Instant::now();
             let deadline = stream.then(|| admitted + budget);
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            let fresh = tag.fresh.then(|| {
+                let wait_limit = if tag.avoid_connection.is_some() {
+                    FRESH_FALLBACK_WAIT
+                } else {
+                    FRESH_IDLE_WAIT
+                }
+                .min(self.endpoint.timeout() / 2);
+                Fresh {
+                    avoid: tag.avoid_connection,
+                    fallback_at: admitted + wait_limit,
+                }
+            });
+            // Keep the reservation alive across pre-wait, permit acquisition and worker
+            // selection so regular requests yield the last idle socket to this hedge.
+            let fresh_guard = fresh.map(|fresh| FreshWaiter::enter(self, fresh.avoid));
+            // Fresh hedges wait for an idle/spare socket (or their short fallback
+            // window) before taking a global download permit, so they never starve
+            // active streams while waiting.
+            if let Some(fresh) = fresh {
+                self.wait_fresh_ready(fresh, deadline).await?;
+            }
             // A route change retires this pool while the request waits for a slot in its
             // old queue; it leaves at once so the client moves it to the new pools.
             let acquire = async {
                 tokio::select! {
                     biased;
                     () = self.retired.cancelled() => None,
-                    permit = self.downloads.acquire(stream, weight) => permit,
+                    permit = async {
+                        if fresh.is_some() {
+                            self.downloads.acquire_priority(weight).await
+                        } else {
+                            self.downloads.acquire(stream, weight).await
+                        }
+                    } => permit,
                 }
             };
             let download = match deadline {
@@ -852,7 +900,8 @@ impl Pool {
             .ok_or(Failure::Request(Error::Closed))?;
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
-            let (tx, load, ahead, connection) = self.worker(stream, tag.fresh, deadline).await?;
+            let (tx, load, ahead, connection) = self.worker(stream, fresh, deadline).await?;
+            drop(fresh_guard);
             budget = budget.saturating_sub(admitted.elapsed());
             tag.step(Step::Connected {
                 provider,
@@ -897,31 +946,27 @@ impl Pool {
         }
     }
 
-    /// An idle connection, else a new one while the limit allows, else the least loaded;
-    /// with the requests already on it and its id. A `stream` request that tires of a
-    /// connect leaves it running in its own task and pipelines on a live connection
-    /// instead. A `fresh` request never pipelines: it waits for an idle connection instead.
-    /// For limits of four or more, background work leaves one idle or unopened slot for
-    /// playback and waits for pending connections before pipelining.
-    /// Past the admission `deadline` it fails as [`Error::Unavailable`], except that a
-    /// cold connect it started itself runs on, so a hung provider is blamed for it.
-    async fn worker(
+    /// Waits (without holding a download permit) until an idle or spare non-avoided
+    /// socket is available for a `fresh` hedge, or until `fresh.fallback_at` elapses so
+    /// the hedge can pipeline on a healthy fallback socket. If no healthy fallback exists
+    /// (including when a peer handshake hangs past `PEER_CONNECT_PATIENCE`), fails as
+    /// [`Error::Unavailable`] so the client can try the next provider.
+    async fn wait_fresh_ready(
         &self,
-        stream: bool,
-        fresh: bool,
+        fresh: Fresh,
         deadline: Option<tokio::time::Instant>,
-    ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
-        let (mut impatient, mut first) = (false, true);
+    ) -> Result<(), Failure> {
+        let mut peer_wait_since: Option<tokio::time::Instant> = None;
+        let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
+        let stall_age = STALL_SUSPECT_AGE
+            .min(self.endpoint.timeout() / 2)
+            .max(Duration::from_millis(1));
         loop {
-            // A spent budget still takes a connection that is free right away.
-            if !std::mem::take(&mut first)
-                && deadline.is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
-            {
-                return Err(Failure::Request(Error::Unavailable));
-            }
             let mut changed = pin!(self.changed.notified());
             changed.as_mut().enable();
-            let (reserved, live, held) = {
+            let now = tokio::time::Instant::now();
+            let peer_expired = peer_wait_since.is_some_and(|since| now >= since + peer_patience);
+            let (held, peer_wake) = {
                 let mut state = self.lock();
                 if state.closing || self.retired.is_cancelled() {
                     return Err(Failure::Request(Error::Closed));
@@ -931,39 +976,197 @@ impl Pool {
                 let limit = self.limit(&state);
                 let held = state.held(open);
                 let dial = state.may_dial(Instant::now());
-                let hold_headroom = !stream && limit >= STREAM_HEADROOM_MIN_CONNECTIONS && {
-                    let idle = state
-                        .workers
-                        .iter()
-                        .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
-                        .count();
-                    idle + limit.saturating_sub(open) <= 1
+                let spare = open < limit && held.is_none() && dial;
+                let idle = state
+                    .workers
+                    .iter()
+                    .any(|w| w.load.load(Ordering::Relaxed) == 0 && fresh.avoid != Some(w.link.id));
+                if idle || spare {
+                    return Ok(());
+                }
+                if deadline.is_some_and(|d| now >= d) {
+                    return Err(Failure::Request(Error::Unavailable));
+                }
+                if !dial && state.workers.is_empty() {
+                    return Err(Failure::Paused(Error::Unavailable));
+                }
+                if open == 0
+                    && state
+                        .failed_at
+                        .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF)
+                {
+                    return Err(if state.route_failed {
+                        Failure::Route(Error::Unavailable)
+                    } else {
+                        Failure::Connect(Error::Unavailable)
+                    });
+                }
+                let n = state.workers.len();
+                let has_fallback = state
+                    .workers
+                    .iter()
+                    .any(|w| fresh_fallback_candidate(w, n, fresh.avoid, stall_age));
+                if now >= fresh.fallback_at && has_fallback {
+                    return Ok(());
+                }
+                // Tired of a hanging peer connect with no healthy socket to fall back
+                // on: fail over now, even before the fallback timer.
+                if !has_fallback
+                    && (peer_expired || (now >= fresh.fallback_at && state.connecting == 0))
+                {
+                    return Err(Failure::Request(Error::Unavailable));
+                }
+                let peer_wake = if state.connecting > 0 && !peer_expired {
+                    let since = *peer_wait_since.get_or_insert(now);
+                    Some(since + peer_patience)
+                } else {
+                    None
                 };
+                drop(state);
+                (held, peer_wake)
+            };
+            let wake = [
+                (now < fresh.fallback_at).then_some(fresh.fallback_at),
+                peer_wake,
+                held.map(tokio::time::Instant::from),
+                deadline,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            let changed = async {
+                tokio::select! {
+                    () = changed => {},
+                    () = self.retired.cancelled() => {},
+                }
+            };
+            if let Some(until) = wake {
+                let _ = tokio::time::timeout_at(until, changed).await;
+            } else {
+                changed.await;
+            }
+        }
+    }
+
+    /// An idle connection, else a new one while the limit allows, else the least loaded;
+    /// with the requests already on it and its id. A `stream` request that tires of a
+    /// connect (its own or a peer's) pipelines on a live connection instead. A `fresh`
+    /// request prefers an idle non-avoided connection and falls back to the least-loaded
+    /// healthy non-avoided socket once `fresh.fallback_at` elapses, never pipelining onto
+    /// a suspected-stalled socket or onto the sole busy socket when `avoid` is unknown;
+    /// with no such socket, it fails over once it tires of a connect.
+    /// For limits of four or more, background work leaves one idle or unopened slot for
+    /// playback and waits for pending connections before pipelining.
+    /// Past the admission `deadline` it fails as [`Error::Unavailable`], except that a
+    /// cold connect it started itself runs on, so a hung provider is blamed for it.
+    async fn worker(
+        &self,
+        stream: bool,
+        fresh: Option<Fresh>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
+        let (mut impatient, mut first) = (false, true);
+        let mut peer_wait_since: Option<tokio::time::Instant> = None;
+        let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
+        let stall_age = STALL_SUSPECT_AGE
+            .min(self.endpoint.timeout() / 2)
+            .max(Duration::from_millis(1));
+        let is_fresh = fresh.is_some();
+        let avoid_connection = fresh.and_then(|f| f.avoid);
+        loop {
+            let now = tokio::time::Instant::now();
+            // A spent budget still takes a connection that is free right away.
+            if !std::mem::take(&mut first) && deadline.is_some_and(|deadline| now >= deadline) {
+                return Err(Failure::Request(Error::Unavailable));
+            }
+            if peer_wait_since.is_some_and(|since| now >= since + peer_patience) {
+                impatient = true;
+            }
+            let fallback_armed = fresh.is_some_and(|f| now >= f.fallback_at);
+            let mut changed = pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let (reserved, live, usable_live, rerun, held, peer_wake) = {
+                let mut state = self.lock();
+                if state.closing || self.retired.is_cancelled() {
+                    return Err(Failure::Request(Error::Closed));
+                }
+                state.workers.retain(|w| !w.tx.is_closed());
+                let open = state.slots;
+                let limit = self.limit(&state);
+                let held = state.held(open);
+                let dial = state.may_dial(Instant::now());
+                let idle_count = state
+                    .workers
+                    .iter()
+                    .filter(|worker| worker.load.load(Ordering::Relaxed) == 0)
+                    .count();
+                let hold_headroom = !stream
+                    && limit >= STREAM_HEADROOM_MIN_CONNECTIONS
+                    && idle_count + limit.saturating_sub(open) <= 1;
                 let spare = open < limit && !hold_headroom && held.is_none() && dial;
                 let live = !state.workers.is_empty();
+                let n = state.workers.len();
+                let usable_live = if is_fresh {
+                    state
+                        .workers
+                        .iter()
+                        .any(|w| fresh_fallback_candidate(w, n, avoid_connection, stall_age))
+                } else {
+                    live
+                };
+                // Only for a waiting hedge that can use the last idle socket: one that
+                // avoids it leaves it to ordinary requests.
+                let reserve_for_fresh = !is_fresh
+                    && idle_count == 1
+                    && state.workers.len() > 1
+                    && state
+                        .workers
+                        .iter()
+                        .find(|w| w.load.load(Ordering::Relaxed) == 0)
+                        .is_some_and(|idle| {
+                            state
+                                .fresh_waiters
+                                .iter()
+                                .any(|&avoid| avoid != Some(idle.link.id))
+                        });
+                let start = state.next_pick;
                 let best = state
                     .workers
                     .iter()
-                    .filter(|worker| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
-                    .min_by_key(|w| w.load.load(Ordering::Relaxed));
+                    .enumerate()
+                    .filter(|(_, worker)| !hold_headroom || worker.load.load(Ordering::Relaxed) > 0)
+                    .min_by_key(|&(i, w)| {
+                        let load = w.load.load(Ordering::Relaxed);
+                        let avoided = avoid_connection == Some(w.link.id);
+                        let stalled = w.link.is_suspected_stalled(stall_age);
+                        let yield_idle = reserve_for_fresh && load == 0;
+                        let tie = (i + n - (start % n)) % n;
+                        (avoided, stalled, yield_idle, load, tie)
+                    });
                 let reserved = match best {
                     // Spread before pipelining: providers cap bandwidth per connection,
                     // and a slot still connecting is idle soon (a cold start's prewarm).
-                    Some(w)
-                        if (!hold_headroom && w.load.load(Ordering::Relaxed) == 0)
-                            || (!fresh && (impatient || (!spare && state.connecting == 0))) =>
+                    Some((index, w))
+                        if (!hold_headroom
+                            && w.load.load(Ordering::Relaxed) == 0
+                            && avoid_connection != Some(w.link.id))
+                            || (!is_fresh && (impatient || (!spare && state.connecting == 0)))
+                            || (is_fresh
+                                && fallback_armed
+                                && fresh_fallback_candidate(w, n, avoid_connection, stall_age)
+                                && (impatient || !spare)) =>
                     {
                         let ahead = w.load.load(Ordering::Relaxed);
-                        return Ok((
+                        let chosen = (
                             w.tx.clone(),
                             Load::watched(&w.load, &self.changed),
                             ahead,
                             w.link.id,
-                        ));
+                        );
+                        state.next_pick = index.wrapping_add(1);
+                        return Ok(chosen);
                     }
-                    _ if deadline
-                        .is_some_and(|deadline| tokio::time::Instant::now() >= deadline) =>
-                    {
+                    _ if deadline.is_some_and(|deadline| now >= deadline) => {
                         return Err(Failure::Request(Error::Unavailable));
                     }
                     // Paused with nothing open: the next provider, not a wait.
@@ -984,20 +1187,57 @@ impl Pool {
                         state.reserve(reserved);
                         Some(probe)
                     }
-                    // Every slot is still connecting.
+                    // A fresh hedge with no healthy fallback socket fails over to the
+                    // next provider instead of holding a permit here: once its fallback
+                    // is armed with nothing connecting, or as soon as it tires of a
+                    // hanging peer connect, even before the fallback timer.
+                    _ if is_fresh
+                        && !usable_live
+                        && (impatient || (fallback_armed && state.connecting == 0)) =>
+                    {
+                        return Err(Failure::Request(Error::Unavailable));
+                    }
+                    // Every slot is still connecting, or a fresh hedge is waiting.
                     _ => None,
                 };
+                let peer_wake = if reserved.is_none()
+                    && stream
+                    && !spare
+                    && state.connecting > 0
+                    && !impatient
+                    && ((!is_fresh && live) || (is_fresh && !usable_live))
+                {
+                    let since = *peer_wait_since.get_or_insert(now);
+                    Some(since + peer_patience)
+                } else {
+                    None
+                };
+                // The scan saw a healthy fallback socket, but the pick crossed the stall
+                // threshold between the two checks: select again instead of waiting.
+                let rerun = reserved.is_none()
+                    && is_fresh
+                    && fallback_armed
+                    && usable_live
+                    && !hold_headroom;
                 drop(state);
-                (reserved, live, held)
+                (reserved, live, usable_live, rerun, held, peer_wake)
             };
+            if rerun {
+                continue;
+            }
             if let Some(probe) = reserved {
                 let now = tokio::time::Instant::now();
+                // A fresh hedge whose live sockets are all avoided or stalled does not
+                // hold its place through a hung handshake of its own. A cold pool still
+                // waits, so a hung provider is blamed for it.
+                let rescue = is_fresh && live && !usable_live;
+                let patient = stream && (usable_live || rescue);
                 // A detached connect keeps only the endpoint's own deadline.
                 let until = deadline
-                    .filter(|_| !(stream && live))
+                    .filter(|_| !patient)
                     .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
                 let mut open = Box::pin(self.open(self.slot(probe), until));
-                let opened = if stream && live {
+                let opened = if patient {
                     let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                     if let Some(deadline) = deadline {
                         patience = patience.min(deadline);
@@ -1007,6 +1247,11 @@ impl Pool {
                     } else {
                         // Joins the pool idle if it ever connects.
                         tokio::spawn(open);
+                        // A rescue fails over unless a live socket recovered during the
+                        // wait; then it selects again and takes that socket.
+                        if rescue && !self.has_fresh_fallback(avoid_connection, stall_age) {
+                            return Err(Failure::Request(Error::Unavailable));
+                        }
                         impatient = true;
                         continue;
                     }
@@ -1018,10 +1263,16 @@ impl Pool {
                 }
                 continue;
             }
-            let wake = match (held.map(tokio::time::Instant::from), deadline) {
-                (Some(held), Some(deadline)) => Some(held.min(deadline)),
-                (held, deadline) => held.or(deadline),
-            };
+            let fallback_wake = fresh.map(|f| f.fallback_at).filter(|&at| now < at);
+            let wake = [
+                held.map(tokio::time::Instant::from),
+                deadline,
+                peer_wake,
+                fallback_wake,
+            ]
+            .into_iter()
+            .flatten()
+            .min();
             let changed = async {
                 tokio::select! {
                     () = changed => {},
@@ -1035,6 +1286,18 @@ impl Pool {
                 None => changed.await,
             }
         }
+    }
+
+    /// Whether a live socket could take a fresh hedge that avoids `avoid`: any
+    /// non-avoided idle socket, or a healthy busy fallback socket.
+    fn has_fresh_fallback(&self, avoid: Option<u32>, stall_age: Duration) -> bool {
+        let mut state = self.lock();
+        state.workers.retain(|w| !w.tx.is_closed());
+        let n = state.workers.len();
+        state.workers.iter().any(|w| {
+            (w.load.load(Ordering::Relaxed) == 0 && avoid != Some(w.link.id))
+                || fresh_fallback_candidate(w, n, avoid, stall_age)
+        })
     }
 
     fn limit(&self, state: &State) -> usize {
@@ -1415,6 +1678,54 @@ impl Drop for Retrying<'_> {
     }
 }
 
+/// Whether `worker` is a valid pipelining fallback for a `fresh` hedge once
+/// `fallback_at` elapses: never the avoided socket, never a socket already suspected
+/// stalled, and never the sole live socket when the caller did not identify which socket
+/// it is racing.
+fn fresh_fallback_candidate(
+    worker: &Worker,
+    workers_len: usize,
+    avoid: Option<u32>,
+    stall_age: Duration,
+) -> bool {
+    avoid != Some(worker.link.id)
+        && !worker.link.is_suspected_stalled(stall_age)
+        && (avoid.is_some() || workers_len > 1)
+}
+
+/// Parameters for a `fresh` hedge request: an optional connection to avoid and the
+/// instant after which pipelining onto a healthy non-avoided socket is allowed.
+#[derive(Clone, Copy)]
+struct Fresh {
+    avoid: Option<u32>,
+    fallback_at: tokio::time::Instant,
+}
+
+/// Registers a `fresh` hedge, with the connection it avoids, as waiting for an idle
+/// socket; dropping removes it and wakes.
+struct FreshWaiter<'a> {
+    pool: &'a Pool,
+    avoid: Option<u32>,
+}
+
+impl<'a> FreshWaiter<'a> {
+    fn enter(pool: &'a Pool, avoid: Option<u32>) -> Self {
+        pool.lock().fresh_waiters.push(avoid);
+        Self { pool, avoid }
+    }
+}
+
+impl Drop for FreshWaiter<'_> {
+    fn drop(&mut self) {
+        let mut state = self.pool.lock();
+        if let Some(index) = state.fresh_waiters.iter().position(|&a| a == self.avoid) {
+            state.fresh_waiters.swap_remove(index);
+        }
+        drop(state);
+        self.pool.changed.notify_waiters();
+    }
+}
+
 /// Explicit provider refusal errors that immediately clamp the pool's connection limit.
 const fn is_refusal(error: &Error) -> bool {
     matches!(
@@ -1598,17 +1909,17 @@ mod tests {
         let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
         let deadline = Some(tokio::time::Instant::now());
         assert!(matches!(
-            pool.worker(true, false, deadline).await,
+            pool.worker(true, None, deadline).await,
             Err(Failure::Request(Error::Unavailable))
         ));
         assert_eq!(server.peak_connections(), 0);
         assert_eq!(pool.lock().connecting, 0);
 
-        let Ok((_, load, _, connection)) = pool.worker(true, false, None).await else {
+        let Ok((_, load, _, connection)) = pool.worker(true, None, None).await else {
             panic!("a connection opens before admission expires");
         };
         drop(load);
-        let Ok((_, load, _, reused)) = pool.worker(true, false, deadline).await else {
+        let Ok((_, load, _, reused)) = pool.worker(true, None, deadline).await else {
             panic!("an idle connection is reusable after admission expires");
         };
         assert_eq!(reused, connection);
@@ -2482,5 +2793,587 @@ mod tests {
 
         pool.abort();
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn equal_load_worker_selection_rotates_across_connections() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 3,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(6)).unwrap();
+        pool.prewarm(3).await;
+
+        let mut picked = Vec::new();
+        for _ in 0..6 {
+            let Ok((_, load, _, id)) = pool.worker(true, None, None).await else {
+                panic!("worker should be selected");
+            };
+            picked.push(id);
+            drop(load);
+        }
+        assert_ne!(picked[0], picked[1]);
+        assert_ne!(picked[1], picked[2]);
+        assert_ne!(picked[0], picked[2]);
+        assert_eq!(&picked[..3], &picked[3..]);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn worker_selection_deprioritizes_stalled_connection() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // Accept two connections and stall any command sent to either so the real
+            // worker task enters and remains in Phase::Reply.
+            let mut tasks = Vec::new();
+            for _ in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                tasks.push(tokio::spawn(async move {
+                    stream.write_all(b"200 ready\r\n").await.unwrap();
+                    let mut buf = [0u8; 256];
+                    let _ = stream.read(&mut buf).await;
+                    tokio::time::sleep(Duration::from_secs(5)).await;
+                }));
+            }
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(tasks);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(3),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::new(endpoint, config, Downloads::new(8)).unwrap());
+        pool.prewarm(2).await;
+
+        // Dispatch a real STAT so one worker enters Phase::Reply and stalls past
+        // STALL_SUSPECT_AGE (500 ms) while still inside reply_timeout (3 s).
+        let stalled_req = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move {
+                pool.fetch(Command::Stat, "stall@test", &Tag::UNTRACKED)
+                    .await
+            }
+        });
+        let stalled_id = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                let found = {
+                    let state = pool.lock();
+                    state
+                        .workers
+                        .iter()
+                        .find(|w| w.link.is_suspected_stalled(STALL_SUSPECT_AGE))
+                        .map(|w| w.link.id)
+                };
+                if let Some(id) = found {
+                    return id;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("one worker should become suspected stalled in Reply");
+
+        // Hold one load on the healthy worker so both workers have equal load == 1.
+        let Ok((_, healthy_load, _, healthy_id)) = pool.worker(true, None, None).await else {
+            panic!("healthy worker should be chosen");
+        };
+        assert_ne!(healthy_id, stalled_id);
+
+        // Even with equal load, new requests pipeline onto the healthy socket.
+        for _ in 0..3 {
+            let Ok((_, load, _, picked)) = pool.worker(true, None, None).await else {
+                panic!("healthy worker should be chosen");
+            };
+            assert_eq!(
+                picked, healthy_id,
+                "healthy socket must beat suspected-stalled one"
+            );
+            drop(load);
+        }
+
+        drop(healthy_load);
+        stalled_req.abort();
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn stream_pipelines_on_live_connection_after_peer_connect_patience() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // First connection greets right away; second hangs before greeting.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            let (_second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::new(endpoint, config, Downloads::new(8)).unwrap());
+
+        // Open and hold the first connection busy.
+        let Ok((_, load1, _, id1)) = pool.worker(true, None, None).await else {
+            panic!("first worker should open");
+        };
+
+        // Start a peer task that claims the second slot and hangs during handshake.
+        let peer = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.worker(false, None, None).await }
+        });
+        // Wait until the peer connect is in flight.
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.lock().connecting == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("peer connect should start");
+
+        // Another stream request waits roughly PEER_CONNECT_PATIENCE (200 ms) rather
+        // than the full 2 s connect timeout, then pipelines onto id1.
+        let started = Instant::now();
+        let Ok((_, load2, ahead, picked)) = pool.worker(true, None, None).await else {
+            panic!("stream should pipeline on live worker");
+        };
+        let waited = started.elapsed();
+        assert_eq!(picked, id1);
+        assert_eq!(ahead, 1);
+        assert!(
+            waited >= Duration::from_millis(150) && waited < Duration::from_millis(900),
+            "stream waited {waited:?}, expected near PEER_CONNECT_PATIENCE"
+        );
+
+        drop(load2);
+        drop(load1);
+        peer.abort();
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_hedge_fails_over_on_peer_connect_patience_before_fallback_timer() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = tokio::spawn(async move {
+            // First connection greets right away; second hangs before greeting.
+            let (mut first, _) = listener.accept().await.unwrap();
+            first.write_all(b"200 ready\r\n").await.unwrap();
+            let (_second, _) = listener.accept().await.unwrap();
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            drop(first);
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Arc::new(Pool::new(endpoint, config, Downloads::new(8)).unwrap());
+
+        // Hold the sole live connection busy; an unidentified hedge cannot pipeline on it.
+        let Ok((_, load1, _, _)) = pool.worker(true, None, None).await else {
+            panic!("first worker should open");
+        };
+        let peer = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.worker(false, None, None).await }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while pool.lock().connecting == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("peer connect should start");
+
+        // The fallback timer is far away, so only peer patience can end these waits.
+        let fresh = Fresh {
+            avoid: None,
+            fallback_at: tokio::time::Instant::now() + Duration::from_secs(5),
+        };
+        let started = Instant::now();
+        assert!(
+            matches!(
+                pool.wait_fresh_ready(fresh, None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "pre-wait fails over once peer patience expires with no fallback socket"
+        );
+        assert!(
+            matches!(
+                pool.worker(true, Some(fresh), None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "worker() also fails over once peer patience expires with no fallback socket"
+        );
+        let waited = started.elapsed();
+        assert!(
+            waited < Duration::from_secs(1),
+            "hedge waited {waited:?}, expected about two peer connect patience windows"
+        );
+
+        drop(load1);
+        peer.abort();
+        pool.abort();
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_hedge_waits_without_permit_and_falls_back_to_non_avoided_socket() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let downloads = Downloads::new(4);
+        let pool = Arc::new(Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap());
+        pool.prewarm(2).await;
+
+        let Ok((_, load1, _, id1)) = pool.worker(true, None, None).await else {
+            panic!("first worker should open");
+        };
+        let Ok((_, load2, _, id2)) = pool.worker(true, None, None).await else {
+            panic!("second worker should open");
+        };
+        assert_ne!(id1, id2);
+
+        // Fresh hedge avoiding id1 waits until fallback_at without holding a download
+        // permit, then falls back onto id2. Use a 200 ms window for generous CI margin.
+        let fallback_at = tokio::time::Instant::now() + Duration::from_millis(200);
+        let fresh = Fresh {
+            avoid: Some(id1),
+            fallback_at,
+        };
+        let wait_task = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.wait_fresh_ready(fresh, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(25)).await;
+        assert!(
+            !wait_task.is_finished(),
+            "hedge should still be waiting for an idle socket"
+        );
+        assert_eq!(
+            downloads.available_permits(),
+            4,
+            "pre-wait must not hold a download permit"
+        );
+        assert!(
+            wait_task.await.unwrap().is_ok(),
+            "fallback arms once fallback_at elapses"
+        );
+
+        let Ok((_, hedge_load, _, picked)) = pool.worker(true, Some(fresh), None).await else {
+            panic!("hedge should fall back to id2");
+        };
+        assert_eq!(picked, id2, "hedge must avoid id1 and pipeline onto id2");
+
+        // Waking early when a non-avoided worker becomes idle before fallback_at.
+        let long_fresh = Fresh {
+            avoid: Some(id1),
+            fallback_at: tokio::time::Instant::now() + Duration::from_secs(5),
+        };
+        let early_wait = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            async move { pool.wait_fresh_ready(long_fresh, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!early_wait.is_finished());
+        drop(hedge_load);
+        drop(load2);
+        let woken = tokio::time::timeout(Duration::from_millis(500), early_wait)
+            .await
+            .expect("pre-wait should wake as soon as id2 becomes idle")
+            .unwrap();
+        assert!(
+            woken.is_ok(),
+            "idle non-avoided socket satisfies wait_fresh_ready"
+        );
+
+        drop(load1);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_hedge_returns_unavailable_when_only_avoided_socket_exists() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+        let Ok((_, load1, _, id1)) = pool.worker(true, None, None).await else {
+            panic!("sole worker should open");
+        };
+
+        let fresh = Fresh {
+            avoid: Some(id1),
+            fallback_at: tokio::time::Instant::now() + FRESH_FALLBACK_WAIT,
+        };
+        assert!(
+            matches!(
+                pool.wait_fresh_ready(fresh, None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "a single-socket pool whose only worker is avoided cannot rescue it"
+        );
+        assert!(
+            matches!(
+                pool.worker(true, Some(fresh), None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "worker() also rejects pipelining onto the sole avoided socket"
+        );
+
+        drop(load1);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn fresh_hedge_fails_fast_during_connect_backoff_when_only_avoided_socket_is_live() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+        let Ok((_, load1, _, id1)) = pool.worker(true, None, None).await else {
+            panic!("first worker should open");
+        };
+
+        // Hold spare dials in a long connect backoff while only the avoided socket is live.
+        {
+            let mut state = pool.lock();
+            let now = Instant::now();
+            state.back_off(now, now, false);
+            state.backoff.as_mut().expect("backoff set").until = now + Duration::from_secs(10);
+        }
+
+        let fresh = Fresh {
+            avoid: Some(id1),
+            fallback_at: tokio::time::Instant::now() + Duration::from_millis(50),
+        };
+        let started = Instant::now();
+        assert!(
+            matches!(
+                pool.wait_fresh_ready(fresh, None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "pre-wait must fail fast at fallback_at instead of sitting through connect backoff"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait_fresh_ready waited {:?}",
+            started.elapsed()
+        );
+        assert!(
+            matches!(
+                pool.worker(true, Some(fresh), None).await,
+                Err(Failure::Request(Error::Unavailable))
+            ),
+            "worker() must also fail fast instead of holding a permit across connect backoff"
+        );
+
+        drop(load1);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn non_fresh_request_yields_last_idle_connection_to_waiting_fresh_hedge() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(8)).unwrap();
+        pool.prewarm(2).await;
+
+        // Hold one worker busy; leave the other idle.
+        let Ok((_, busy_load, _, busy_id)) = pool.worker(true, None, None).await else {
+            panic!("first worker should be chosen");
+        };
+        let waiting_hedge = FreshWaiter::enter(&pool, None);
+
+        // Regular stream request should pipeline onto the busy healthy socket instead of
+        // taking the last idle socket reserved for the waiting hedge.
+        let Ok((_, regular_load, ahead, picked)) = pool.worker(true, None, None).await else {
+            panic!("regular stream should pipeline onto busy worker");
+        };
+        assert_eq!(picked, busy_id);
+        assert_eq!(ahead, 1);
+        drop(regular_load);
+        drop(waiting_hedge);
+
+        // A hedge that avoids the last idle socket cannot use it, so it is not reserved.
+        let idle_id = pool
+            .lock()
+            .workers
+            .iter()
+            .find(|w| w.load.load(Ordering::Relaxed) == 0)
+            .map(|w| w.link.id)
+            .expect("one worker should be idle");
+        let _avoiding_hedge = FreshWaiter::enter(&pool, Some(idle_id));
+        let Ok((_, regular_load, ahead, picked)) = pool.worker(true, None, None).await else {
+            panic!("regular stream should take the idle worker");
+        };
+        assert_eq!(picked, idle_id);
+        assert_eq!(ahead, 0);
+
+        drop(regular_load);
+        drop(busy_load);
+        pool.abort();
+    }
+
+    #[tokio::test]
+    async fn has_fresh_fallback_accepts_sole_idle_socket_but_rejects_sole_busy_socket() {
+        let server = infinidysk_testkit::LoopbackServer::start(Vec::new())
+            .await
+            .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+
+        let Ok((_, load, _, id)) = pool.worker(true, None, None).await else {
+            panic!("sole worker should open");
+        };
+        assert!(
+            !pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
+            "sole busy socket must be rejected when avoided id is unknown"
+        );
+        assert!(
+            !pool.has_fresh_fallback(Some(id), STALL_SUSPECT_AGE),
+            "avoided busy socket must be rejected"
+        );
+
+        drop(load);
+        assert!(
+            pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
+            "sole recovered idle socket must be accepted when avoided id is unknown"
+        );
+        assert!(
+            !pool.has_fresh_fallback(Some(id), STALL_SUSPECT_AGE),
+            "avoided socket must still be rejected even when idle"
+        );
+
+        pool.abort();
     }
 }
