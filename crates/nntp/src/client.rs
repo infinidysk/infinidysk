@@ -1797,6 +1797,113 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn reader_handoff_during_cold_connect_does_not_trip_healthy_provider() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        // Greeting arrives at 3.9s, inside the 4.5s endpoint timeout but past the 3.0s
+        // minimum cold-connect floor of Reader A's 2.0s stream_wait.
+        let server = LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            Impairment {
+                handshake_delay: Duration::from_millis(3900),
+                ..Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let downloads = Downloads::new(1);
+        let client = Arc::new(Client::new([timed(
+            &server,
+            &downloads,
+            Duration::from_millis(4500),
+            Duration::from_secs(2),
+        )]));
+
+        let demand = Demand::read_ahead();
+        let blocker_a = demand.block();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+
+        // Hand off from Reader A to Reader B at 2.2s so Reader B's 2.0s deadline (4.2s)
+        // covers the 3.9s greeting.
+        tokio::time::sleep(Duration::from_millis(2200)).await;
+        drop(blocker_a);
+        let _blocker_b = demand.block();
+
+        let body = tokio::time::timeout(Duration::from_secs(3), fetch)
+            .await
+            .expect("cold connect completes for Reader B without expiring on Reader A's deadline")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert!(
+            !client.snapshot()[0].breaker.is_open(),
+            "a healthy provider's circuit breaker must stay closed across reader handoff"
+        );
+        assert_eq!(client.stats()[0].connect_failures, 0);
+        assert_eq!(downloads.available_permits(), 1);
+    }
+
+    #[tokio::test]
+    async fn first_promotion_uses_recorded_time_while_new_provider_attempt_gets_fresh_budget() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(1);
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let mut p = provider(&server, &downloads);
+        p.pool = p.pool.with_stream_wait(Duration::from_millis(200));
+        let client = Arc::new(Client::new([p]));
+
+        let demand = Demand::read_ahead();
+        let id = corpus.articles[0].message_id.clone();
+        {
+            let fetch = client.provider_stream_body(&id, None, None, None, &demand);
+            tokio::pin!(fetch);
+            // Poll long enough to queue as read-ahead in `Downloads`.
+            assert!(
+                tokio::time::timeout(Duration::from_millis(20), &mut fetch)
+                    .await
+                    .is_err()
+            );
+
+            // Promote while queued, then leave the future unpolled past the 200ms budget.
+            let _blocker = demand.block();
+            tokio::time::sleep(Duration::from_millis(250)).await;
+
+            // On the next poll, the budget must already be expired rather than waiting
+            // another 200ms from this poll.
+            let result = tokio::time::timeout(Duration::from_millis(50), &mut fetch)
+                .await
+                .expect("already-queued fetch must expire using its recorded promotion time");
+            assert!(matches!(result, Err(Error::Unavailable)));
+
+            // A genuinely new provider attempt on the same already-promoted `demand`
+            // (promoted > 250ms ago) must still get a fresh 200ms budget.
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(80)).await;
+                drop(held);
+            });
+            let body = client
+                .provider_stream_body(&id, None, None, None, &demand)
+                .await
+                .expect("new provider attempt gets a fresh budget despite older promotion");
+            assert_eq!(body.data, corpus.data);
+        }
+        assert_eq!(downloads.available_permits(), 1);
+    }
+
+    #[tokio::test]
     async fn promoted_demand_stays_blocking_when_failing_over_to_second_provider() {
         let corpus = Corpus::generate(1025, 3, 1024);
         // Primary holds a corrupt copy of article 0 so the fetch fails over to fallback.

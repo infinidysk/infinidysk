@@ -507,19 +507,30 @@ struct AdmissionBudget<'a> {
     /// A transport retry holding a recovery probe: blocking whatever `demand` says.
     probing: bool,
     remaining: Duration,
+    /// Earliest instant the current provider/retry attempt may be billed from, so a
+    /// promotion that happened while this attempt was already waiting uses its recorded
+    /// promotion time while a genuinely new provider attempt or retry starts fresh.
+    floor: tokio::time::Instant,
     /// When the active blocking admission interval started, paired with its epoch.
     started: Option<(tokio::time::Instant, u64)>,
 }
 
 impl<'a> AdmissionBudget<'a> {
-    const fn new(stream: bool, demand: Option<&'a Demand>, remaining: Duration) -> Self {
+    fn new(stream: bool, demand: Option<&'a Demand>, remaining: Duration) -> Self {
         Self {
             stream,
             demand,
             probing: false,
             remaining,
+            floor: tokio::time::Instant::now(),
             started: None,
         }
+    }
+
+    /// Marks the start of a new admission attempt (initial or post-transfer retry) so
+    /// time spent before this attempt began is never billed against its budget.
+    fn start_attempt(&mut self) {
+        self.floor = tokio::time::Instant::now();
     }
 
     /// Current deadline for a blocking stream wait, or `None` for background / unpromoted
@@ -547,7 +558,10 @@ impl<'a> AdmissionBudget<'a> {
             Some((previous, _)) => {
                 since.map_or_else(tokio::time::Instant::now, |since| since.max(previous))
             }
-            None => tokio::time::Instant::now(),
+            // If promoted while this attempt was already waiting, start from the recorded
+            // promotion instant; if already blocking before this attempt began, start at
+            // `self.floor` so a new provider or post-transfer retry gets a fresh budget.
+            None => since.map_or_else(tokio::time::Instant::now, |since| since.max(self.floor)),
         };
         self.started = Some((started, epoch));
         Some(started + self.remaining)
@@ -990,6 +1004,7 @@ impl Pool {
         // Reserved once after the first permit and kept across transport retries.
         let mut attempt = None;
         loop {
+            budget.start_attempt();
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
             // A transport retry holding an active recovery probe runs in the blocking
             // lane so it finishes promptly instead of holding the probe in read-ahead.
@@ -1280,6 +1295,7 @@ impl Pool {
                     demand: None,
                     probing: false,
                     remaining: deadline.saturating_duration_since(now),
+                    floor: now,
                     started: Some((now, 0)),
                 }
             }
@@ -1462,11 +1478,10 @@ impl Pool {
                 // waits, so a hung provider is blamed for it.
                 let rescue = is_fresh && live && !usable_live;
                 let patient = stream && (usable_live || rescue);
-                // A detached connect keeps only the endpoint's own deadline.
-                let until = deadline
-                    .filter(|_| !patient)
-                    .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
-                let mut open = Box::pin(self.open(self.slot(probe), until));
+                // Always keep the endpoint's own timeout on the handshake itself so a
+                // superseded reader deadline can never expire a healthy cold connect and
+                // trip the provider's circuit breaker.
+                let mut open = Box::pin(self.open(self.slot(probe), None));
                 let opened = if patient {
                     let patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
                     // Each timer re-reads the deadline of the current blocking interval,
@@ -1506,6 +1521,35 @@ impl Pool {
                         }
                         impatient = true;
                         continue;
+                    }
+                } else if stream {
+                    let min_connect = now + STREAM_CONNECT_WAIT;
+                    loop {
+                        if let Some(deadline) = budget.sync() {
+                            let until = deadline.max(min_connect);
+                            if let Ok(opened) = tokio::time::timeout_at(until, &mut open).await {
+                                break opened;
+                            }
+                            let now = tokio::time::Instant::now();
+                            if budget
+                                .sync()
+                                .is_some_and(|deadline| now >= deadline.max(min_connect))
+                            {
+                                // The current reader's deadline expired before the endpoint
+                                // timeout: detach the handshake so a healthy slow provider
+                                // is not falsely tripped, and let the reader fail over.
+                                tokio::spawn(open);
+                                return Err(Failure::Request(Error::Unavailable));
+                            }
+                        } else if let Some(demand) = budget.watch() {
+                            tokio::select! {
+                                biased;
+                                opened = &mut open => break opened,
+                                () = demand.wait_blocking() => {}
+                            }
+                        } else {
+                            break open.await;
+                        }
                     }
                 } else {
                     open.await
