@@ -11,10 +11,10 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect};
-use crate::breaker::{Attempt, Outcome as BreakerOutcome};
+use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
-use crate::downloads::{Downloads, Permit, Urgency};
+use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
 use crate::{Connection, Endpoint, Error, Progress, Usage};
 
@@ -330,8 +330,9 @@ pub(crate) struct Tag {
     pub(crate) avoid_connection: Option<u32>,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
-    /// Priority handle for stream requests (blocking head vs promotable prefetch).
-    pub(crate) urgency: Option<Urgency>,
+    /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
+    /// stream request as blocking.
+    pub(crate) demand: Option<Demand>,
 }
 
 impl Tag {
@@ -347,7 +348,7 @@ impl Tag {
         fresh: false,
         avoid_connection: None,
         remember: true,
-        urgency: None,
+        demand: None,
     };
 
     fn step(&self, step: Step) {
@@ -504,6 +505,115 @@ impl Drop for Load {
         self.0.fetch_sub(1, Ordering::Relaxed);
         if let Some(changed) = &self.1 {
             changed.notify_waiters();
+        }
+    }
+}
+
+/// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`].
+pub(crate) enum Guarded {
+    /// The breaker rejected the request after a download permit arrived (another probe
+    /// started or the circuit tripped while waiting); the permit was released at once.
+    Skipped,
+    /// Failed before acquiring a permit (admission timeout or retired pool).
+    Unattempted(Failure),
+    /// Acquired a breaker attempt and ran against the pool.
+    Finished {
+        result: Result<Option<Body>, Failure>,
+        attempt: Attempt,
+    },
+}
+
+enum FetchOutcome {
+    Skipped,
+    Unattempted(Failure),
+    Finished(Result<Option<Body>, Failure>, Option<Attempt>),
+}
+
+/// Tracks a stream request's remaining admission wait budget across permit and worker
+/// waits. For speculative read-ahead (`demand` not yet blocking), the deadline does not
+/// start until `demand` becomes blocking, and a new blocking interval after an
+/// intervening demotion starts a fresh deadline.
+struct AdmissionBudget<'a> {
+    stream: bool,
+    demand: Option<&'a Demand>,
+    /// A transport retry holding a recovery probe: blocking whatever `demand` says.
+    probing: bool,
+    remaining: Duration,
+    /// Earliest instant the current provider/retry attempt may be billed from, so a
+    /// promotion that happened while this attempt was already waiting uses its recorded
+    /// promotion time while a genuinely new provider attempt or retry starts fresh.
+    floor: tokio::time::Instant,
+    /// When the active blocking admission interval started, paired with its epoch.
+    started: Option<(tokio::time::Instant, u64)>,
+}
+
+impl<'a> AdmissionBudget<'a> {
+    fn new(stream: bool, demand: Option<&'a Demand>, remaining: Duration) -> Self {
+        Self {
+            stream,
+            demand,
+            probing: false,
+            remaining,
+            floor: tokio::time::Instant::now(),
+            started: None,
+        }
+    }
+
+    /// Marks the start of a new admission attempt (initial or post-transfer retry) so
+    /// time spent before this attempt began is never billed against its budget.
+    fn start_attempt(&mut self) {
+        self.floor = tokio::time::Instant::now();
+    }
+
+    /// Current deadline for a blocking stream wait, or `None` for background / unpromoted
+    /// read-ahead waits. Starts a fresh interval if `demand` was demoted and promoted
+    /// again, while preserving the existing deadline when readers join without demotion.
+    fn sync(&mut self) -> Option<tokio::time::Instant> {
+        if !self.stream {
+            return None;
+        }
+        // Demand epochs start at 1, so 0 marks an interval that is always blocking.
+        let (epoch, since) = match self.demand.filter(|_| !self.probing) {
+            Some(demand) => {
+                let Some((epoch, since)) = demand.blocking_since() else {
+                    self.started = None;
+                    return None;
+                };
+                (epoch, Some(since))
+            }
+            None => (0, None),
+        };
+        let started = match self.started {
+            Some((started, active)) if active == epoch => started,
+            // A newer blocking interval began while this attempt waited on the old
+            // deadline: its deadline runs from the promotion, not from this check.
+            Some((previous, _)) => {
+                since.map_or_else(tokio::time::Instant::now, |since| since.max(previous))
+            }
+            // If promoted while this attempt was already waiting, start from the recorded
+            // promotion instant; if already blocking before this attempt began, start at
+            // `self.floor` so a new provider or post-transfer retry gets a fresh budget.
+            None => since.map_or_else(tokio::time::Instant::now, |since| since.max(self.floor)),
+        };
+        self.started = Some((started, epoch));
+        Some(started + self.remaining)
+    }
+
+    /// The demand to watch for promotion when no deadline is active yet.
+    fn watch(&self) -> Option<&'a Demand> {
+        (self.stream && self.started.is_none())
+            .then_some(self.demand)
+            .flatten()
+    }
+
+    /// Commits elapsed time from the current admission attempt before a transfer starts.
+    fn finish_attempt(&mut self) {
+        // Refresh against the demand's current blocking interval before charging:
+        // if demoted to read-ahead, charge nothing; if a new reader took over,
+        // charge only the new blocking interval's elapsed time.
+        let _ = self.sync();
+        if let Some((started, _)) = self.started.take() {
+            self.remaining = self.remaining.saturating_sub(started.elapsed());
         }
     }
 }
@@ -784,7 +894,10 @@ impl Pool {
     /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
     /// connection right now. A snapshot, not a reservation.
     pub(crate) fn can_hedge(&self, size: u32) -> bool {
-        if !self.downloads.can_acquire_priority(self.weight(Some(size))) {
+        if !self
+            .downloads
+            .can_acquire(Lane::Blocking, self.weight(Some(size)))
+        {
             return false;
         }
         let state = self.lock();
@@ -875,22 +988,66 @@ impl Pool {
     }
 
     /// [`body`](Self::body) or [`stat`](Self::stat) for a validated message-id.
-    #[allow(clippy::significant_drop_tightening)] // False positive: the permit moves into the ticket.
     pub(crate) async fn fetch(
         &self,
         command: Command,
         message_id: &str,
         tag: &Tag,
     ) -> Result<Option<Body>, Failure> {
+        match self.fetch_inner(command, message_id, tag, None).await {
+            FetchOutcome::Unattempted(failure) => Err(failure),
+            FetchOutcome::Skipped => Err(Failure::Request(Error::Unavailable)),
+            FetchOutcome::Finished(result, _) => result,
+        }
+    }
+
+    /// Like [`fetch`](Self::fetch), reserving the circuit-breaker [`Attempt`] only after
+    /// a download permit is acquired so queued read-ahead never holds a recovery probe.
+    pub(crate) async fn fetch_guarded(
+        &self,
+        command: Command,
+        message_id: &str,
+        tag: &Tag,
+        breaker: &Arc<Breaker>,
+        force: bool,
+    ) -> Guarded {
+        match self
+            .fetch_inner(command, message_id, tag, Some((breaker, force)))
+            .await
+        {
+            FetchOutcome::Skipped => Guarded::Skipped,
+            FetchOutcome::Unattempted(failure) => Guarded::Unattempted(failure),
+            FetchOutcome::Finished(result, attempt) => Guarded::Finished {
+                result,
+                attempt: attempt.expect("breaker was passed so attempt was reserved"),
+            },
+        }
+    }
+
+    #[allow(clippy::significant_drop_tightening)] // False positive: the permit moves into the ticket.
+    async fn fetch_inner(
+        &self,
+        command: Command,
+        message_id: &str,
+        tag: &Tag,
+        breaker: Option<(&Arc<Breaker>, bool)>,
+    ) -> FetchOutcome {
         let (mut failed, mut unanswered) = (0, 0);
         let provider = tag.provider;
         let stream = tag.workload == Workload::Stream;
-        // Shared by retries; only admission waits spend it, not transfers.
-        let mut budget = self.stream_wait;
+        // Shared by retries; only blocking admission waits spend it, not transfers.
+        let mut budget = AdmissionBudget::new(stream, tag.demand.as_ref(), self.stream_wait);
+        // Reserved once after the first permit and kept across transport retries.
+        let mut attempt = None;
         loop {
-            let admitted = tokio::time::Instant::now();
-            let deadline = stream.then(|| admitted + budget);
+            budget.start_attempt();
             let weight = self.weight(tag.probe.as_ref().map(|probe| probe.size));
+            // A transport retry holding an active recovery probe runs in the blocking
+            // lane so it finishes promptly instead of holding the probe in read-ahead.
+            let probing_retry = attempt.as_ref().is_some_and(Attempt::is_probe);
+            // Its playback deadline covers the permit and worker waits as one interval;
+            // a background probe keeps waiting in its own lane.
+            budget.probing = probing_retry;
             let fresh = tag.fresh.then(|| {
                 let wait_limit = if tag.avoid_connection.is_some() {
                     FRESH_FALLBACK_WAIT
@@ -900,17 +1057,31 @@ impl Pool {
                 .min(self.endpoint.timeout() / 2);
                 Fresh {
                     avoid: tag.avoid_connection,
-                    fallback_at: admitted + wait_limit,
+                    fallback_at: tokio::time::Instant::now() + wait_limit,
                 }
             });
+            let permit_request = if !stream {
+                downloads::Request::Background
+            } else if fresh.is_some() || probing_retry {
+                downloads::Request::Blocking
+            } else if let Some(demand) = &tag.demand {
+                downloads::Request::Stream(demand)
+            } else {
+                downloads::Request::Blocking
+            };
             // Keep the reservation alive across pre-wait, permit acquisition and worker
             // selection so regular requests yield the last idle socket to this hedge.
             let fresh_guard = fresh.map(|fresh| FreshWaiter::enter(self, fresh.avoid));
             // Fresh hedges wait for an idle/spare socket (or their short fallback
             // window) before taking a global download permit, so they never starve
             // active streams while waiting.
-            if let Some(fresh) = fresh {
-                self.wait_fresh_ready(fresh, deadline).await?;
+            if let Some(fresh) = fresh
+                && let Err(failure) = self.wait_fresh_ready(fresh, budget.sync()).await
+            {
+                return match attempt {
+                    Some(attempt) => FetchOutcome::Finished(Err(failure), Some(attempt)),
+                    None => FetchOutcome::Unattempted(failure),
+                };
             }
             // A route change retires this pool while the request waits for a slot in its
             // old queue; it leaves at once so the client moves it to the new pools.
@@ -918,35 +1089,89 @@ impl Pool {
                 tokio::select! {
                     biased;
                     () = self.retired.cancelled() => None,
-                    permit = async {
-                        if fresh.is_some()
-                            || (stream && tag.urgency.as_ref().is_none_or(Urgency::is_priority))
-                        {
-                            self.downloads.acquire_priority(weight).await
-                        } else if stream {
-                            self.downloads
-                                .acquire_urgent(weight, tag.urgency.as_ref())
-                                .await
-                        } else {
-                            self.downloads.acquire(false, weight).await
-                        }
-                    } => permit,
+                    permit = self.downloads.acquire(permit_request, weight) => permit,
                 }
             };
-            let download = match deadline {
-                Some(deadline) => tokio::time::timeout_at(deadline, acquire)
-                    .await
-                    .map_err(|_| Failure::Request(Error::Unavailable))?,
-                None => acquire.await,
+            tokio::pin!(acquire);
+            let download = loop {
+                if let Some(deadline) = budget.sync() {
+                    match tokio::time::timeout_at(deadline, &mut acquire).await {
+                        Ok(Some(permit)) => break permit,
+                        Ok(None) => {
+                            return match attempt {
+                                Some(attempt) => FetchOutcome::Finished(
+                                    Err(Failure::Request(Error::Closed)),
+                                    Some(attempt),
+                                ),
+                                None => FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
+                            };
+                        }
+                        Err(_)
+                            if budget
+                                .sync()
+                                .is_some_and(|current| tokio::time::Instant::now() >= current) =>
+                        {
+                            return match attempt {
+                                Some(attempt) => FetchOutcome::Finished(
+                                    Err(Failure::Request(Error::Unavailable)),
+                                    Some(attempt),
+                                ),
+                                None => {
+                                    FetchOutcome::Unattempted(Failure::Request(Error::Unavailable))
+                                }
+                            };
+                        }
+                        // Demoted, or re-promoted into a newer blocking interval with time left.
+                        Err(_) => {}
+                    }
+                } else if let Some(demand) = budget.watch() {
+                    tokio::select! {
+                        biased;
+                        permit = &mut acquire => match permit {
+                            Some(permit) => break permit,
+                            None => {
+                                return FetchOutcome::Unattempted(Failure::Request(Error::Closed));
+                            }
+                        },
+                        () = demand.wait_blocking() => {}
+                    }
+                } else {
+                    match acquire.await {
+                        Some(permit) => break permit,
+                        None => return FetchOutcome::Unattempted(Failure::Request(Error::Closed)),
+                    }
+                }
+            };
+            if self.exhausted() {
+                return FetchOutcome::Skipped;
             }
-            .ok_or(Failure::Request(Error::Closed))?;
+            if let (None, Some((breaker, force))) = (&attempt, breaker) {
+                let Some(reserved) = breaker.attempt(force) else {
+                    return FetchOutcome::Skipped;
+                };
+                attempt = Some(reserved);
+            }
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
-            let (tx, load, ahead, connection) = self
-                .worker_with_urgency(stream, fresh, deadline, tag.urgency.as_ref())
-                .await?;
+            let (tx, load, ahead, connection) = match self
+                .worker_with_budget(
+                    stream,
+                    fresh,
+                    &mut budget,
+                    attempt.as_ref(),
+                    tag.stats.as_ref(),
+                )
+                .await
+            {
+                Ok(Some(worker)) => worker,
+                Ok(None) => return FetchOutcome::Skipped,
+                Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
+            };
             drop(fresh_guard);
-            budget = budget.saturating_sub(admitted.elapsed());
+            if let Some(demand) = &tag.demand {
+                demand.mark_connected();
+            }
+            budget.finish_attempt();
             tag.step(Step::Connected {
                 provider,
                 ahead: u16::try_from(ahead).unwrap_or(u16::MAX),
@@ -962,16 +1187,17 @@ impl Pool {
                 command,
                 message_id: message_id.to_owned(),
                 reply: None,
-                tag: tag.clone(),
+                tag: Tag {
+                    attempt: attempt.clone().or_else(|| tag.attempt.clone()),
+                    ..tag.clone()
+                },
                 started: Instant::now(),
                 recorded: false,
                 _ticket: ticket,
             };
-            match dispatch(&tx, request).await {
+            let final_result = match dispatch(&tx, request).await {
                 // Playback fails over to the next provider rather than wait out another stall.
-                Some(Err(Error::Timeout)) if stream => {
-                    return Err(Failure::Request(Error::Timeout));
-                }
+                Some(Err(Error::Timeout)) if stream => Err(Failure::Request(Error::Timeout)),
                 // A 400 ends the session (RFC 3977 §3.2.1); the server closes after it. A
                 // wrong article retires a connection out of step; another one answers.
                 Some(Err(
@@ -982,11 +1208,16 @@ impl Pool {
                     | Error::Status { code: 400, .. },
                 )) if failed < MAX_RETRIES => {
                     failed += 1;
+                    continue;
                 }
-                Some(result) => return result.map_err(Failure::Request),
-                None if unanswered < MAX_UNANSWERED => unanswered += 1,
-                None => return Err(Failure::Request(Error::Closed)),
-            }
+                Some(result) => result.map_err(Failure::Request),
+                None if unanswered < MAX_UNANSWERED => {
+                    unanswered += 1;
+                    continue;
+                }
+                None => Err(Failure::Request(Error::Closed)),
+            };
+            return FetchOutcome::Finished(final_result, attempt);
         }
     }
 
@@ -1110,17 +1341,34 @@ impl Pool {
         fresh: Option<Fresh>,
         deadline: Option<tokio::time::Instant>,
     ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
-        self.worker_with_urgency(stream, fresh, deadline, None)
-            .await
+        let mut budget = match deadline {
+            Some(deadline) => {
+                let now = tokio::time::Instant::now();
+                AdmissionBudget {
+                    stream: true,
+                    demand: None,
+                    probing: false,
+                    remaining: deadline.saturating_duration_since(now),
+                    floor: now,
+                    started: Some((now, 0)),
+                }
+            }
+            None => AdmissionBudget::new(false, None, Duration::ZERO),
+        };
+        self.worker_with_budget(stream, fresh, &mut budget, None, None)
+            .await?
+            .ok_or(Failure::Request(Error::Unavailable))
     }
 
-    async fn worker_with_urgency(
+    /// Returns `Ok(None)` when the provider's quota ran out before a worker was claimed.
+    async fn worker_with_budget(
         &self,
         stream: bool,
         fresh: Option<Fresh>,
-        deadline: Option<tokio::time::Instant>,
-        urgency: Option<&Urgency>,
-    ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
+        budget: &mut AdmissionBudget<'_>,
+        attempt: Option<&Attempt>,
+        stats: Option<&Arc<Stats>>,
+    ) -> Result<Option<(mpsc::Sender<Request>, Load, usize, u32)>, Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
         let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
@@ -1130,6 +1378,10 @@ impl Pool {
         let is_fresh = fresh.is_some();
         let avoid_connection = fresh.and_then(|f| f.avoid);
         loop {
+            if self.exhausted() {
+                return Ok(None);
+            }
+            let deadline = budget.sync();
             let now = tokio::time::Instant::now();
             // A spent budget still takes a connection that is free right away.
             if !std::mem::take(&mut first) && deadline.is_some_and(|deadline| now >= deadline) {
@@ -1220,11 +1472,7 @@ impl Pool {
                             w.link.id,
                         );
                         state.next_pick = index.wrapping_add(1);
-                        drop(state);
-                        if let Some(urgency) = urgency {
-                            urgency.mark_connected();
-                        }
-                        return Ok(chosen);
+                        return Ok(Some(chosen));
                     }
                     _ if deadline.is_some_and(|deadline| now >= deadline) => {
                         return Err(Failure::Request(Error::Unavailable));
@@ -1286,26 +1534,44 @@ impl Pool {
                 continue;
             }
             if let Some(probe) = reserved {
-                if let Some(urgency) = urgency {
-                    urgency.mark_connected();
-                }
                 let now = tokio::time::Instant::now();
                 // A fresh hedge whose live sockets are all avoided or stalled does not
                 // hold its place through a hung handshake of its own. A cold pool still
                 // waits, so a hung provider is blamed for it.
                 let rescue = is_fresh && live && !usable_live;
                 let patient = stream && (usable_live || rescue);
-                // A detached connect keeps only the endpoint's own deadline.
-                let until = deadline
-                    .filter(|_| !patient)
-                    .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
-                let mut open = Box::pin(self.open(self.slot(probe), until));
+                // Always keep the endpoint's own timeout on the handshake itself so a
+                // superseded reader deadline can never expire a healthy cold connect and
+                // trip the provider's circuit breaker.
+                let mut open = Box::pin(self.open(self.slot(probe), None));
                 let opened = if patient {
-                    let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
-                    if let Some(deadline) = deadline {
-                        patience = patience.min(deadline);
-                    }
-                    if let Ok(opened) = tokio::time::timeout_at(patience, &mut open).await {
+                    let patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
+                    // Each timer re-reads the deadline of the current blocking interval,
+                    // so a demotion and re-promotion during the handshake does not end
+                    // it at a superseded deadline.
+                    let result = loop {
+                        let until = budget
+                            .sync()
+                            .map_or(patience, |deadline| patience.min(deadline));
+                        let timed = if let Some(demand) = budget.watch() {
+                            tokio::select! {
+                                biased;
+                                opened = tokio::time::timeout_at(until, &mut open) => opened,
+                                () = demand.wait_blocking() => continue,
+                            }
+                        } else {
+                            tokio::time::timeout_at(until, &mut open).await
+                        };
+                        if let Ok(opened) = timed {
+                            break Some(opened);
+                        }
+                        let now = tokio::time::Instant::now();
+                        if now >= patience || budget.sync().is_some_and(|deadline| now >= deadline)
+                        {
+                            break None;
+                        }
+                    };
+                    if let Some(opened) = result {
                         opened
                     } else {
                         // Joins the pool idle if it ever connects.
@@ -1318,11 +1584,60 @@ impl Pool {
                         impatient = true;
                         continue;
                     }
+                } else if stream {
+                    let min_connect = now + STREAM_CONNECT_WAIT;
+                    loop {
+                        if let Some(deadline) = budget.sync() {
+                            let until = deadline.max(min_connect);
+                            if let Ok(opened) = tokio::time::timeout_at(until, &mut open).await {
+                                break opened;
+                            }
+                            let now = tokio::time::Instant::now();
+                            if budget
+                                .sync()
+                                .is_some_and(|deadline| now >= deadline.max(min_connect))
+                            {
+                                // The current reader's deadline expired before the endpoint
+                                // timeout: detach the handshake so the reader fails over
+                                // now without blaming a healthy slow provider, while still
+                                // reporting a real connect failure or post-accept timeout
+                                // to the breaker if the handshake later fails at
+                                // `endpoint.timeout()`.
+                                let detached_attempt = attempt.cloned();
+                                let detached_stats = stats.cloned();
+                                tokio::spawn(async move {
+                                    let outcome = match open.await {
+                                        Err(Failure::Connect(_)) => Some(BreakerOutcome::Fatal),
+                                        Err(Failure::Request(Error::Timeout)) => {
+                                            Some(BreakerOutcome::Failure)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(outcome) = outcome
+                                        && let Some(attempt) = detached_attempt
+                                        && attempt.finish(outcome)
+                                        && let Some(stats) = detached_stats
+                                    {
+                                        stats.tripped();
+                                    }
+                                });
+                                return Err(Failure::Request(Error::Unavailable));
+                            }
+                        } else if let Some(demand) = budget.watch() {
+                            tokio::select! {
+                                biased;
+                                opened = &mut open => break opened,
+                                () = demand.wait_blocking() => {}
+                            }
+                        } else {
+                            break open.await;
+                        }
+                    }
                 } else {
                     open.await
                 };
                 if let Some((tx, load, id)) = opened? {
-                    return Ok((tx, load, 0, id));
+                    return Ok(Some((tx, load, 0, id)));
                 }
                 continue;
             }
@@ -1336,10 +1651,22 @@ impl Pool {
             .into_iter()
             .flatten()
             .min();
+            let watch = budget.watch();
             let changed = async {
-                tokio::select! {
-                    () = changed => {},
-                    () = self.retired.cancelled() => {},
+                match watch {
+                    Some(demand) => {
+                        tokio::select! {
+                            () = changed => {},
+                            () = self.retired.cancelled() => {},
+                            () = demand.wait_blocking() => {},
+                        }
+                    }
+                    None => {
+                        tokio::select! {
+                            () = changed => {},
+                            () = self.retired.cancelled() => {},
+                        }
+                    }
                 }
             };
             match wake {
@@ -1973,6 +2300,52 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn admission_deadline_runs_from_the_promotion_a_wait_notices_late() {
+        let wait = Duration::from_secs(10);
+        let demand = Demand::read_ahead();
+        let mut budget = AdmissionBudget::new(true, Some(&demand), wait);
+        let reader_a = demand.block();
+        assert!(budget.sync().is_some());
+        drop(reader_a);
+        let promoted = tokio::time::Instant::now();
+        let _reader_b = demand.block();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let deadline = budget.sync().unwrap();
+        assert!(
+            deadline >= promoted + wait,
+            "never before the new interval's budget"
+        );
+        assert!(
+            deadline + Duration::from_millis(20) <= tokio::time::Instant::now() + wait,
+            "the new interval started at the promotion, not when the wait noticed it"
+        );
+    }
+
+    #[tokio::test]
+    async fn probing_retry_spends_one_playback_interval_and_never_times_out_background() {
+        let wait = Duration::from_secs(10);
+        let demand = Demand::read_ahead();
+        let mut background = AdmissionBudget::new(false, Some(&demand), wait);
+        background.probing = true;
+        assert_eq!(
+            background.sync(),
+            None,
+            "background probe waits in its lane"
+        );
+
+        let mut playback = AdmissionBudget::new(true, Some(&demand), wait);
+        playback.probing = true;
+        let permit_wait = playback.sync().unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(
+            playback.sync(),
+            Some(permit_wait),
+            "worker selection shares the permit wait's deadline"
+        );
+        assert!(playback.watch().is_none());
+    }
 
     #[tokio::test]
     async fn expired_admission_reuses_an_idle_connection_but_never_opens_one() {
@@ -3462,5 +3835,45 @@ mod tests {
         );
 
         pool.abort();
+    }
+
+    #[tokio::test]
+    async fn finish_attempt_charges_only_current_blocking_interval_and_nothing_when_demoted() {
+        let demand = Demand::read_ahead();
+
+        // Scenario 1: promoted, then demoted to read-ahead and waited past the full budget
+        // before `finish_attempt` runs. Nothing is charged because the wait is speculative.
+        let mut budget = AdmissionBudget::new(true, Some(&demand), Duration::from_millis(120));
+        budget.start_attempt();
+        let blocker_a = demand.block();
+        assert!(budget.sync().is_some());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(blocker_a);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        budget.finish_attempt();
+        assert_eq!(
+            budget.remaining,
+            Duration::from_millis(120),
+            "demoted read-ahead time must not exhaust the admission budget"
+        );
+
+        // Scenario 2: promoted (epoch 1), demoted while waiting, then re-promoted by a new
+        // reader (epoch 2). `finish_attempt` must charge only epoch 2's elapsed time.
+        let mut budget = AdmissionBudget::new(true, Some(&demand), Duration::from_millis(200));
+        budget.start_attempt();
+        let blocker_1 = demand.block();
+        assert!(budget.sync().is_some());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(blocker_1);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let _blocker_2 = demand.block();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        budget.finish_attempt();
+        assert!(
+            budget.remaining >= Duration::from_millis(100)
+                && budget.remaining < Duration::from_millis(200),
+            "only the active blocking interval (~20 ms) should be charged on reader handoff, remaining = {:?}",
+            budget.remaining
+        );
     }
 }

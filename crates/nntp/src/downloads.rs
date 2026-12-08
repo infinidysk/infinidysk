@@ -1,165 +1,491 @@
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 
 use tokio::sync::{Notify, oneshot};
 
-/// Priority handle for a stream request. Starts at priority (blocking window head) or
-/// urgent (speculative prefetch); an urgent handle can be promoted to priority while
-/// waiting in [`Downloads`], and carries a connection-claimed gate so initial prefetch
-/// lets the head claim an idle socket first.
-#[derive(Debug, Clone)]
-pub struct Urgency(Arc<UrgencyInner>);
-
+/// Request slots shared by every provider pool. A freed slot goes to the oldest stream
+/// request that a reader is blocked on, then to the oldest stream read-ahead request,
+/// and only then to background (import, health) requests. Requests already admitted run
+/// to completion.
 #[derive(Debug)]
-struct UrgencyInner {
-    priority: AtomicBool,
-    connected: AtomicBool,
-    connected_notify: Notify,
-    waiter: Mutex<Option<(Weak<Downloads>, u64)>>,
-    /// Leaders of flights this request joined; promoting it promotes them.
-    leaders: Mutex<Vec<Weak<Self>>>,
-    /// Requests that joined this one's flight; claiming a connection releases them too.
-    followers: Mutex<Vec<Weak<Self>>>,
+pub struct Downloads {
+    lanes: Mutex<Lanes>,
+    /// Mirror of `lanes.free` so a cancelled waiter can skip locking when no slot is free.
+    free_hint: AtomicUsize,
 }
 
-impl Urgency {
-    #[must_use]
-    pub fn priority() -> Self {
-        Self(Arc::new(UrgencyInner {
-            priority: AtomicBool::new(true),
-            connected: AtomicBool::new(false),
-            connected_notify: Notify::new(),
-            waiter: Mutex::new(None),
-            leaders: Mutex::new(Vec::new()),
-            followers: Mutex::new(Vec::new()),
-        }))
-    }
+/// Priority lane in [`Downloads`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Lane {
+    /// A stream fetch a reader is blocked on right now, or a hedge.
+    Blocking,
+    /// A speculative stream read-ahead fetch not yet blocking a reader.
+    ReadAhead,
+    /// Import, health, or strict analysis work.
+    Background,
+}
 
-    #[must_use]
-    pub fn urgent() -> Self {
-        Self(Arc::new(UrgencyInner {
-            priority: AtomicBool::new(false),
-            connected: AtomicBool::new(false),
-            connected_notify: Notify::new(),
-            waiter: Mutex::new(None),
-            leaders: Mutex::new(Vec::new()),
-            followers: Mutex::new(Vec::new()),
-        }))
-    }
+/// How a permit request enters [`Downloads`].
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Request<'a> {
+    /// A stream fetch with a reader already blocked on it, or a hedge.
+    Blocking,
+    /// A stream fetch that may start as read-ahead and promote/demote while waiting.
+    Stream(&'a Demand),
+    /// Import, health, or strict analysis work.
+    Background,
+}
 
-    #[must_use]
-    pub fn is_priority(&self) -> bool {
-        self.0.priority.load(Ordering::Acquire)
-    }
+/// Tracks whether one stream fetch currently has any reader blocked on it or is
+/// speculative read-ahead.
+///
+/// One `Demand` belongs to one sequential fetch (its retries and provider failover run
+/// one at a time, never two concurrent `Downloads::acquire` calls on the same `Demand`).
+/// Holding a [`Blocker`] returned by [`block`](Self::block) keeps the fetch in the
+/// blocking lane; dropping the last [`Blocker`] demotes any still-queued permit wait
+/// back to read-ahead (already-admitted transfers finish normally).
+#[derive(Clone, Debug)]
+pub struct Demand(Arc<DemandInner>);
 
-    /// Promotes this request from urgent (prefetch) to priority (blocking head). If it is
-    /// currently queued in [`Downloads`], moves it to the priority lane immediately.
-    /// Also promotes the leaders of flights it joined (see [`Self::follow`]).
-    pub fn promote(&self) {
-        if self.0.priority.swap(true, Ordering::AcqRel) {
-            return;
-        }
-        let target = {
-            let guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
-            guard.as_ref().and_then(|(w, id)| Some((w.upgrade()?, *id)))
-        };
-        if let Some((downloads, id)) = target {
-            downloads.promote(id);
-        }
-        let leaders = std::mem::take(&mut *lock(&self.0.leaders));
-        for leader in leaders.iter().filter_map(Weak::upgrade) {
-            Self(leader).promote();
-        }
-    }
+#[derive(Debug)]
+struct DemandInner {
+    blockers: AtomicUsize,
+    promoted: Notify,
+    connected: AtomicBool,
+    connected_notify: Notify,
+    state: Mutex<DemandState>,
+}
 
-    /// Signals that this request has claimed a connection (or finished without needing
-    /// one), unblocking initial prefetch waiting for the window head to go first.
-    /// Also releases requests that joined its flight (see [`Self::follow`]).
-    pub fn mark_connected(&self) {
-        if !self.0.connected.swap(true, Ordering::AcqRel) {
-            self.0.connected_notify.notify_waiters();
-            let followers = std::mem::take(&mut *lock(&self.0.followers));
-            for follower in followers.iter().filter_map(Weak::upgrade) {
-                Self(follower).mark_connected();
-            }
-        }
-    }
-
-    /// Links this request to the `leader` of a flight it joined: the leader's connection
-    /// claim, earlier or later, releases this request's gate, and promoting this request,
-    /// now or later, promotes the leader whose handle the provider waiter holds.
-    pub fn follow(&self, leader: &Self) {
-        if Arc::ptr_eq(&self.0, &leader.0) {
-            return;
-        }
+impl Drop for DemandInner {
+    fn drop(&mut self) {
+        if let Some(leader) = self
+            .state
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner)
+            .blocked_leader
+            .take()
+            .and_then(|(_, weak)| weak.upgrade())
+            .map(Demand)
         {
-            // Checked under the lock `mark_connected` drains, so a claim racing this join
-            // either sees this follower or is seen here.
-            let mut followers = lock(&leader.0.followers);
-            if leader.0.connected.load(Ordering::Acquire) {
-                drop(followers);
-                self.mark_connected();
-            } else {
-                followers.push(Arc::downgrade(&self.0));
-            }
+            leader.dec_blocker();
         }
-        let mut leaders = lock(&self.0.leaders);
-        if self.is_priority() {
-            drop(leaders);
-            leader.promote();
-        } else {
-            leaders.push(Arc::downgrade(&leader.0));
+    }
+}
+
+#[derive(Debug, Default)]
+struct DemandState {
+    /// Incremented each time `blockers` transitions `0 -> 1` so admission budgets start
+    /// a fresh deadline for each blocking interval after an intervening demotion.
+    epoch: u64,
+    /// When the current `epoch` started, so a wait that notices a newer blocking
+    /// interval late still charges its deadline from the promotion.
+    since: Option<tokio::time::Instant>,
+    /// Monotonic token distinguishing successive [`Demand::follow`] attachments.
+    follow_token: u64,
+    /// Queue holding this fetch's waiter (in `readahead` or `blocking`), if queued.
+    queued: Option<(Weak<Downloads>, u64)>,
+    /// Leader demand of a shared in-flight fetch that this fetch joined (weak so two
+    /// demands can never form a reference cycle).
+    following: Option<(u64, Weak<DemandInner>)>,
+    /// Weak reference to the leader currently carrying +1 blocker from this demand.
+    blocked_leader: Option<(u64, Weak<DemandInner>)>,
+    /// Joiners waiting for this fetch's connection claim (drained when `connected` fires).
+    connected_followers: Vec<Weak<DemandInner>>,
+}
+
+/// Serializes [`Demand::follow`] cycle checks with linking, so two concurrent joins
+/// cannot each pass the check and close a cycle together. Unlinking never creates a
+/// cycle, so `unfollow` does not take it.
+static FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+
+/// Active claim keeping a [`Demand`] in the blocking lane until dropped.
+#[derive(Debug)]
+pub struct Blocker(Option<Demand>);
+
+impl Drop for Blocker {
+    fn drop(&mut self) {
+        if let Some(demand) = self.0.take() {
+            demand.dec_blocker();
+        }
+    }
+}
+
+/// Keeps a [`Demand`] forwarding its blocking state to a shared flight's leader until
+/// dropped (either when the joined flight lands or when the joiner is cancelled).
+/// Dropping a superseded guard leaves any newer follow intact.
+#[derive(Debug)]
+pub struct FollowGuard(Option<(Demand, u64)>);
+
+impl Drop for FollowGuard {
+    fn drop(&mut self) {
+        if let Some((demand, token)) = self.0.take() {
+            demand.unfollow_token(token);
+        }
+    }
+}
+
+impl Demand {
+    /// A speculative stream read-ahead fetch; promotes while any [`Blocker`] is held.
+    #[must_use]
+    pub fn read_ahead() -> Self {
+        Self(Arc::new(DemandInner {
+            blockers: AtomicUsize::new(0),
+            promoted: Notify::new(),
+            connected: AtomicBool::new(false),
+            connected_notify: Notify::new(),
+            state: Mutex::default(),
+        }))
+    }
+
+    /// A stream fetch permanently marked as blocking.
+    #[must_use]
+    pub fn blocking() -> Self {
+        Self(Arc::new(DemandInner {
+            blockers: AtomicUsize::new(1),
+            promoted: Notify::new(),
+            connected: AtomicBool::new(false),
+            connected_notify: Notify::new(),
+            state: Mutex::new(DemandState {
+                epoch: 1,
+                since: Some(tokio::time::Instant::now()),
+                ..DemandState::default()
+            }),
+        }))
+    }
+
+    /// Signals that this fetch has claimed a connection (or ended without needing one),
+    /// unblocking initial read-ahead waiting for the window head to go first, and relays
+    /// the claim to any joiners following this fetch.
+    pub fn mark_connected(&self) {
+        let followers = {
+            let mut state = self.lock();
+            if self.0.connected.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            std::mem::take(&mut state.connected_followers)
+        };
+        self.0.connected_notify.notify_waiters();
+        for follower in followers.into_iter().filter_map(|weak| weak.upgrade()) {
+            Self(follower).mark_connected();
         }
     }
 
-    /// Waits until [`Self::mark_connected`] has fired.
+    /// Waits until [`mark_connected`](Self::mark_connected) has been called.
     pub async fn wait_connected(&self) {
         let notified = self.0.connected_notify.notified();
+        tokio::pin!(notified);
+        notified.as_mut().enable();
         if self.0.connected.load(Ordering::Acquire) {
             return;
         }
         notified.await;
     }
 
-    fn set_waiter(&self, downloads: &Arc<Downloads>, id: u64) {
-        let mut guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
-        *guard = Some((Arc::downgrade(downloads), id));
+    /// Whether at least one reader is currently blocked on this fetch.
+    #[must_use]
+    pub fn is_blocking(&self) -> bool {
+        self.0.blockers.load(Ordering::Acquire) > 0
     }
 
-    fn clear_waiter(&self, id: u64) {
-        let mut guard = self.0.waiter.lock().unwrap_or_else(PoisonError::into_inner);
-        if guard.as_ref().is_some_and(|(_, current)| *current == id) {
-            *guard = None;
+    /// The current blocking interval's identity if blocking, or `None` if read-ahead.
+    /// Changes only when a new blocking interval starts after a demotion (`0 -> 1`).
+    #[cfg(test)]
+    pub(crate) fn blocking_epoch(&self) -> Option<u64> {
+        self.blocking_since().map(|(epoch, _)| epoch)
+    }
+
+    /// The current blocking interval's identity and start, or `None` if read-ahead.
+    pub(crate) fn blocking_since(&self) -> Option<(u64, tokio::time::Instant)> {
+        let state = self.lock();
+        let now = tokio::time::Instant::now();
+        let since = self
+            .is_blocking()
+            .then(|| (state.epoch, state.since.map_or(now, |since| since.min(now))));
+        drop(state);
+        since
+    }
+
+    /// Completes once this fetch is blocking (immediately if already blocking).
+    pub(crate) async fn wait_blocking(&self) {
+        let notified = self.0.promoted.notified();
+        tokio::pin!(notified);
+        // Register before reading `blockers` so a concurrent `block` cannot be missed.
+        notified.as_mut().enable();
+        if self.is_blocking() {
+            return;
+        }
+        notified.await;
+    }
+
+    /// Marks this fetch as blocking while the returned [`Blocker`] is alive. Moves any
+    /// queued read-ahead permit wait to the blocking lane and blocks any shared flight
+    /// this fetch is following.
+    #[must_use]
+    pub fn block(&self) -> Blocker {
+        let (promoted, queued, leader) = {
+            let mut state = self.lock();
+            let prev = self.0.blockers.fetch_add(1, Ordering::AcqRel);
+            if prev == 0 {
+                state.epoch += 1;
+                state.since = Some(tokio::time::Instant::now());
+                let leader = state
+                    .blocked_leader
+                    .is_none()
+                    .then(|| {
+                        state
+                            .following
+                            .as_ref()
+                            .and_then(|(token, weak)| Some((*token, Self(weak.upgrade()?))))
+                    })
+                    .flatten();
+                (true, state.queued.clone(), leader)
+            } else {
+                (false, None, None)
+            }
+        };
+        if promoted {
+            self.0.promoted.notify_waiters();
+            if let Some((weak, id)) = queued
+                && let Some(downloads) = weak.upgrade()
+            {
+                downloads.sync_lane(id, self);
+            }
+            if let Some((token, leader)) = leader {
+                self.attach_leader_blocker(&leader, token);
+            }
+        }
+        Blocker(Some(self.clone()))
+    }
+
+    /// Links this fetch to `leader`, a shared flight it joined. While the returned
+    /// [`FollowGuard`] is alive, blocking this fetch also blocks `leader`; dropping the
+    /// guard (or cancelling this fetch's [`Blocker`]) releases the claim on `leader`.
+    ///
+    /// A link that would close a follow cycle (`leader` already follows this fetch,
+    /// directly or through other flights) is refused, so a claim can never feed back
+    /// into itself and outlive the reader that made it.
+    #[must_use]
+    pub fn follow(&self, leader: &Self) -> FollowGuard {
+        if Arc::ptr_eq(&self.0, &leader.0) {
+            return FollowGuard(None);
+        }
+        let linking = FOLLOW_LINKING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if leader.follows(self) {
+            return FollowGuard(None);
+        }
+        let (token, needs_block, old_leader) = {
+            let mut state = self.lock();
+            state.follow_token += 1;
+            let token = state.follow_token;
+            let old = state
+                .blocked_leader
+                .take()
+                .and_then(|(_, weak)| weak.upgrade())
+                .map(Self);
+            state.following = Some((token, Arc::downgrade(&leader.0)));
+            let blocking = self.is_blocking();
+            drop(state);
+            (token, blocking, old)
+        };
+        drop(linking);
+        // Checked under the lock `mark_connected` drains, so a claim racing this join
+        // either sees this follower or is seen here.
+        let leader_connected = {
+            let mut leader_state = leader.lock();
+            if leader.0.connected.load(Ordering::Acquire) {
+                true
+            } else {
+                leader_state
+                    .connected_followers
+                    .push(Arc::downgrade(&self.0));
+                false
+            }
+        };
+        if leader_connected {
+            self.mark_connected();
+        }
+        if let Some(old) = old_leader {
+            old.dec_blocker();
+        }
+        if needs_block {
+            self.attach_leader_blocker(leader, token);
+        }
+        FollowGuard(Some((self.clone(), token)))
+    }
+
+    /// Whether this fetch reaches `target` through its chain of followed leaders.
+    /// Callers hold the follow linking lock, under which the chain stays acyclic.
+    fn follows(&self, target: &Self) -> bool {
+        let mut next = self
+            .lock()
+            .following
+            .as_ref()
+            .and_then(|(_, weak)| weak.upgrade());
+        while let Some(inner) = next {
+            if Arc::ptr_eq(&inner, &target.0) {
+                return true;
+            }
+            next = Self(inner)
+                .lock()
+                .following
+                .as_ref()
+                .and_then(|(_, weak)| weak.upgrade());
+        }
+        false
+    }
+
+    /// Stops forwarding blocking state to any followed leader and releases any active
+    /// claim on that leader.
+    pub fn unfollow(&self) {
+        let old_leader = {
+            let mut state = self.lock();
+            state.following = None;
+            state
+                .blocked_leader
+                .take()
+                .and_then(|(_, weak)| weak.upgrade())
+                .map(Self)
+        };
+        if let Some(old) = old_leader {
+            old.dec_blocker();
         }
     }
-}
 
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
-
-impl Drop for ClearWaiter<'_> {
-    fn drop(&mut self) {
-        if let Some((urgency, id)) = self.0 {
-            urgency.clear_waiter(id);
+    fn unfollow_token(&self, token: u64) {
+        let old_leader = {
+            let mut state = self.lock();
+            if state.following.as_ref().is_some_and(|(t, _)| *t == token) {
+                state.following = None;
+            }
+            if state
+                .blocked_leader
+                .as_ref()
+                .is_some_and(|(t, _)| *t == token)
+            {
+                state
+                    .blocked_leader
+                    .take()
+                    .and_then(|(_, weak)| weak.upgrade())
+                    .map(Self)
+            } else {
+                None
+            }
+        };
+        if let Some(old) = old_leader {
+            old.dec_blocker();
         }
     }
-}
 
-/// Request slots shared by every provider pool. A freed slot goes to the oldest waiting
-/// priority request (blocking head or hedge) before urgent (prefetch) before background
-/// (import, health), each lane strictly in order; requests already admitted run to
-/// completion.
-#[derive(Debug)]
-pub struct Downloads {
-    lanes: Mutex<Lanes>,
+    /// Locks two distinct demands in address order so pair operations cannot deadlock.
+    fn lock_pair<'a>(
+        first: &'a Self,
+        second: &'a Self,
+    ) -> (MutexGuard<'a, DemandState>, MutexGuard<'a, DemandState>) {
+        if std::ptr::addr_of!(*first.0) < std::ptr::addr_of!(*second.0) {
+            let a = first.lock();
+            let b = second.lock();
+            (a, b)
+        } else {
+            let b = second.lock();
+            let a = first.lock();
+            (a, b)
+        }
+    }
+
+    /// Validates the follower and increments the leader atomically under both state locks
+    /// (ordered by address) so a concurrent demotion or unfollow can never transiently
+    /// promote the leader, while dropping both locks before touching `Downloads`.
+    fn attach_leader_blocker(&self, leader: &Self, token: u64) {
+        let mut current = Some((self.clone(), leader.clone(), token));
+        while let Some((follower, leader, token)) = current.take() {
+            if Arc::ptr_eq(&follower.0, &leader.0) {
+                break;
+            }
+            let leader_weak = Arc::downgrade(&leader.0);
+            let (promoted, queued, next_leader) = {
+                let (mut follower_state, mut leader_state) = Self::lock_pair(&follower, &leader);
+                let valid = follower.is_blocking()
+                    && follower_state.blocked_leader.is_none()
+                    && follower_state
+                        .following
+                        .as_ref()
+                        .is_some_and(|(t, weak)| *t == token && weak.ptr_eq(&leader_weak));
+                if !valid {
+                    return;
+                }
+                follower_state.blocked_leader = Some((token, leader_weak));
+                let prev = leader.0.blockers.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 {
+                    leader_state.epoch += 1;
+                    leader_state.since = Some(tokio::time::Instant::now());
+                    let next = leader_state
+                        .blocked_leader
+                        .is_none()
+                        .then(|| {
+                            leader_state
+                                .following
+                                .as_ref()
+                                .and_then(|(t, weak)| Some((*t, Self(weak.upgrade()?))))
+                        })
+                        .flatten();
+                    (true, leader_state.queued.clone(), next)
+                } else {
+                    (false, None, None)
+                }
+            };
+            if promoted {
+                leader.0.promoted.notify_waiters();
+                if let Some((weak, id)) = queued
+                    && let Some(downloads) = weak.upgrade()
+                {
+                    downloads.sync_lane(id, &leader);
+                }
+                if let Some((next_token, next)) = next_leader {
+                    current = Some((leader, next, next_token));
+                }
+            }
+        }
+    }
+
+    fn dec_blocker(&self) {
+        let (demoted, queued, old_leader) = {
+            let mut state = self.lock();
+            let prev = self.0.blockers.fetch_sub(1, Ordering::AcqRel);
+            if prev == 1 {
+                let leader = state
+                    .blocked_leader
+                    .take()
+                    .and_then(|(_, weak)| weak.upgrade())
+                    .map(Self);
+                (true, state.queued.clone(), leader)
+            } else {
+                (false, None, None)
+            }
+        };
+        if demoted {
+            if let Some((weak, id)) = queued
+                && let Some(downloads) = weak.upgrade()
+            {
+                downloads.sync_lane(id, self);
+            }
+            if let Some(leader) = old_leader {
+                leader.dec_blocker();
+            }
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, DemandState> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 
 #[derive(Debug)]
 struct Waiter {
+    /// Non-zero for stream waiters tracked by a [`Demand`] so [`Downloads::sync_lane`]
+    /// can move them between `readahead` and `blocking`.
     id: u64,
     weight: usize,
     tx: oneshot::Sender<Permit>,
@@ -170,16 +496,93 @@ struct Lanes {
     total: usize,
     free: usize,
     next_id: u64,
-    priority: VecDeque<Waiter>,
-    urgent: VecDeque<Waiter>,
+    blocking: VecDeque<Waiter>,
+    readahead: VecDeque<Waiter>,
     background: VecDeque<Waiter>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Lane {
-    Priority,
-    Urgent,
-    Background,
+impl Lanes {
+    fn prune_fronts(&mut self) {
+        for lane in [
+            &mut self.blocking,
+            &mut self.readahead,
+            &mut self.background,
+        ] {
+            while lane.front().is_some_and(|w| w.tx.is_closed()) {
+                lane.pop_front();
+            }
+        }
+    }
+
+    /// Read-only check used by `can_acquire` so snapshots never mutate queues or strand
+    /// lighter waiters behind a cancelled front entry.
+    fn has_live_ahead(&self, lane: Lane) -> bool {
+        let live = |q: &VecDeque<Waiter>| q.iter().any(|w| !w.tx.is_closed());
+        match lane {
+            Lane::Blocking => live(&self.blocking),
+            Lane::ReadAhead => live(&self.blocking) || live(&self.readahead),
+            Lane::Background => {
+                live(&self.blocking) || live(&self.readahead) || live(&self.background)
+            }
+        }
+    }
+
+    fn can_admit(&self, lane: Lane, weight: usize) -> bool {
+        let ahead = match lane {
+            Lane::Blocking => !self.blocking.is_empty(),
+            Lane::ReadAhead => !self.blocking.is_empty() || !self.readahead.is_empty(),
+            Lane::Background => {
+                !self.blocking.is_empty()
+                    || !self.readahead.is_empty()
+                    || !self.background.is_empty()
+            }
+        };
+        !ahead && self.free >= weight
+    }
+
+    fn can_dispatch_front(&self) -> bool {
+        let lane = if !self.blocking.is_empty() {
+            &self.blocking
+        } else if !self.readahead.is_empty() {
+            &self.readahead
+        } else {
+            &self.background
+        };
+        lane.front().is_some_and(|front| front.weight <= self.free)
+    }
+
+    const fn queue_mut(&mut self, lane: Lane) -> &mut VecDeque<Waiter> {
+        match lane {
+            Lane::Blocking => &mut self.blocking,
+            Lane::ReadAhead => &mut self.readahead,
+            Lane::Background => &mut self.background,
+        }
+    }
+}
+
+fn sweep(lane: &mut VecDeque<Waiter>) {
+    // Amortised sweep of waiters that gave up.
+    if lane.len() >= 64 && lane.len().is_power_of_two() {
+        lane.retain(|w| !w.tx.is_closed());
+    }
+}
+
+/// Drops a cancelled waiter's receiver before checking whether free slots should be
+/// handed to eligible waiters behind it (e.g. a cancelled heavy waiter).
+struct AcquireCancel<'a> {
+    downloads: &'a Arc<Downloads>,
+    rx: Option<oneshot::Receiver<Permit>>,
+}
+
+impl Drop for AcquireCancel<'_> {
+    fn drop(&mut self) {
+        if let Some(rx) = self.rx.take() {
+            drop(rx);
+            if self.downloads.free_hint.load(Ordering::SeqCst) > 0 {
+                Arc::clone(self.downloads).release(0);
+            }
+        }
+    }
 }
 
 /// One admitted request holding `.1` slots; dropping it hands them to the next waiters.
@@ -208,11 +611,12 @@ impl Downloads {
             lanes: Mutex::new(Lanes {
                 total: permits,
                 free: permits,
-                next_id: 0,
-                priority: VecDeque::new(),
-                urgent: VecDeque::new(),
+                next_id: 1,
+                blocking: VecDeque::new(),
+                readahead: VecDeque::new(),
                 background: VecDeque::new(),
             }),
+            free_hint: AtomicUsize::new(permits),
         })
     }
 
@@ -228,174 +632,158 @@ impl Downloads {
         self.lock().total
     }
 
-    /// Whether [`Self::acquire_priority`] would admit this request right now. A snapshot,
-    /// not a reservation.
-    pub(crate) fn can_acquire_priority(&self, weight: usize) -> bool {
-        let mut lanes = self.lock();
-        while lanes.priority.front().is_some_and(|w| w.tx.is_closed()) {
-            lanes.priority.pop_front();
-        }
+    /// Whether [`Self::acquire`] would admit a request in `lane` right now. A read-only
+    /// snapshot, not a reservation.
+    pub(crate) fn can_acquire(&self, lane: Lane, weight: usize) -> bool {
+        let lanes = self.lock();
         let weight = weight.clamp(1, lanes.total.max(1));
-        lanes.priority.is_empty() && lanes.free >= weight
+        !lanes.has_live_ahead(lane) && lanes.free >= weight
     }
 
-    /// Waits for `weight` slots (capped at the total); `urgent` waiters are served
-    /// before every background one, each lane strictly in order.
-    /// Cancel-safe: slots granted to a waiter that left are handed on.
-    pub(crate) async fn acquire(self: &Arc<Self>, urgent: bool, weight: usize) -> Option<Permit> {
-        let lane = if urgent {
-            Lane::Urgent
-        } else {
-            Lane::Background
-        };
-        self.acquire_lane(lane, weight, None).await
-    }
-
-    /// Like [`acquire`](Self::acquire) for a playback head or hedge: served ahead of the
-    /// urgent and background lanes so blocking reads and rescues do not queue behind
-    /// prefetch. Priority waiters are still served in arrival order among themselves.
-    pub(crate) async fn acquire_priority(self: &Arc<Self>, weight: usize) -> Option<Permit> {
-        self.acquire_lane(Lane::Priority, weight, None).await
-    }
-
-    /// Like [`acquire`](Self::acquire) for speculative stream prefetch with a promotable
-    /// [`Urgency`] handle.
-    pub(crate) async fn acquire_urgent(
+    /// Waits for `weight` slots (capped at the total); blocking stream waiters are served
+    /// before read-ahead waiters, and all stream waiters before background ones, each
+    /// lane strictly in order.
+    /// Cancel-safe: slots granted to a waiter that left are handed on, and cancelling a
+    /// waiter while slots are free immediately dispatches eligible waiters behind it.
+    pub(crate) async fn acquire(
         self: &Arc<Self>,
+        request: Request<'_>,
         weight: usize,
-        urgency: Option<&Urgency>,
     ) -> Option<Permit> {
-        let lane = if urgency.is_some_and(Urgency::is_priority) {
-            Lane::Priority
-        } else {
-            Lane::Urgent
-        };
-        self.acquire_lane(lane, weight, urgency).await
-    }
-
-    async fn acquire_lane(
-        self: &Arc<Self>,
-        kind: Lane,
-        weight: usize,
-        urgency: Option<&Urgency>,
-    ) -> Option<Permit> {
-        let (id, rx) = {
-            let mut guard = self.lock();
-            let Lanes {
-                total,
-                free,
-                next_id,
-                priority,
-                urgent,
-                background,
-            } = &mut *guard;
-            for lane in [&mut *priority, &mut *urgent, &mut *background] {
-                while lane.front().is_some_and(|w| w.tx.is_closed()) {
-                    lane.pop_front();
-                }
-            }
-            let weight = weight.clamp(1, (*total).max(1));
-            let queued = match kind {
-                Lane::Priority => !priority.is_empty(),
-                Lane::Urgent => !priority.is_empty() || !urgent.is_empty(),
-                Lane::Background => {
-                    !priority.is_empty() || !urgent.is_empty() || !background.is_empty()
-                }
+        let (rx, wake) = {
+            let mut lanes = self.lock();
+            lanes.prune_fronts();
+            let weight = weight.clamp(1, lanes.total.max(1));
+            let mut lane = match request {
+                Request::Blocking => Lane::Blocking,
+                Request::Stream(demand) if demand.is_blocking() => Lane::Blocking,
+                Request::Stream(_) => Lane::ReadAhead,
+                Request::Background => Lane::Background,
             };
-            if !queued && *free >= weight {
-                *free -= weight;
+            if lanes.can_admit(lane, weight) {
+                lanes.free -= weight;
+                self.free_hint.store(lanes.free, Ordering::SeqCst);
+                drop(lanes);
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
+            let mut id = 0;
+            if let Request::Stream(demand) = request {
+                // Lock order is strictly `lanes` -> `demand.state`. `Demand::block` and
+                // `dec_blocker` drop `demand.state` before calling `Downloads::sync_lane`.
+                let mut state = demand.lock();
+                lane = if demand.is_blocking() {
+                    Lane::Blocking
+                } else {
+                    Lane::ReadAhead
+                };
+                if lanes.can_admit(lane, weight) {
+                    lanes.free -= weight;
+                    self.free_hint.store(lanes.free, Ordering::SeqCst);
+                    drop(state);
+                    drop(lanes);
+                    return Some(Permit(Some(Arc::clone(self)), weight));
+                }
+                id = lanes.next_id;
+                lanes.next_id += 1;
+                state.queued = Some((Arc::downgrade(self), id));
+                drop(state);
+            }
             let (tx, rx) = oneshot::channel();
-            *next_id += 1;
-            let id = *next_id;
-            let lane = match kind {
-                Lane::Priority => priority,
-                Lane::Urgent => urgent,
-                Lane::Background => background,
-            };
-            // Amortised sweep of waiters that gave up.
-            if lane.len() >= 64 && lane.len().is_power_of_two() {
-                lane.retain(|w| !w.tx.is_closed());
-            }
-            lane.push_back(Waiter { id, weight, tx });
-            drop(guard);
-            (id, rx)
+            let queue = lanes.queue_mut(lane);
+            sweep(queue);
+            queue.push_back(Waiter { id, weight, tx });
+            let wake = lanes.free > 0 && lanes.can_dispatch_front();
+            drop(lanes);
+            (rx, wake)
         };
-        let _clear = if kind == Lane::Urgent
-            && let Some(urgency) = urgency
-        {
-            urgency.set_waiter(self, id);
-            if urgency.is_priority() {
-                self.promote(id);
-            }
-            ClearWaiter(Some((urgency, id)))
-        } else {
-            ClearWaiter(None)
+        if wake {
+            Arc::clone(self).release(0);
+        }
+        let mut cancel = AcquireCancel {
+            downloads: self,
+            rx: Some(rx),
         };
-        rx.await.ok()
+        let permit = cancel.rx.as_mut().expect("just set").await.ok();
+        cancel.rx = None;
+        permit
     }
 
-    fn promote(self: &Arc<Self>, id: u64) {
-        let moved = {
-            let mut lanes = self.lock();
-            if let Some(pos) = lanes.urgent.iter().position(|w| w.id == id) {
-                let waiter = lanes.urgent.remove(pos).expect("position was just found");
-                if waiter.tx.is_closed() {
-                    false
-                } else {
-                    lanes.priority.push_back(waiter);
-                    true
+    /// Moves a queued stream waiter between `readahead` and `blocking` to match
+    /// `demand`'s current blocking state, and hands out any free slots now usable.
+    fn sync_lane(self: Arc<Self>, id: u64, demand: &Demand) {
+        let mut lanes = self.lock();
+        // Lock order is strictly `lanes` -> `demand.state`. Reading `is_blocking()` under
+        // `demand.lock()` serializes against concurrent `block()` / `dec_blocker()`.
+        let blocking = {
+            let _state = demand.lock();
+            demand.is_blocking()
+        };
+        let changed = if blocking {
+            if let Some(idx) = lanes.readahead.iter().position(|w| w.id == id) {
+                let waiter = lanes.readahead.remove(idx).expect("index was just found");
+                if !waiter.tx.is_closed() {
+                    sweep(&mut lanes.blocking);
+                    lanes.blocking.push_back(waiter);
                 }
+                true
             } else {
                 false
             }
+        } else if let Some(idx) = lanes.blocking.iter().position(|w| w.id == id) {
+            let waiter = lanes.blocking.remove(idx).expect("index was just found");
+            if !waiter.tx.is_closed() {
+                sweep(&mut lanes.readahead);
+                lanes.readahead.push_back(waiter);
+            }
+            true
+        } else {
+            false
         };
-        if moved {
-            self.grant_loop(0);
+        drop(lanes);
+        if changed {
+            self.release(0);
         }
     }
 
     fn release(self: Arc<Self>, weight: usize) {
-        self.grant_loop(weight);
-    }
-
-    fn grant_loop(self: &Arc<Self>, mut returned: usize) {
+        let mut returned = weight;
         loop {
             let mut guard = self.lock();
+            guard.free += returned;
+            self.free_hint.store(guard.free, Ordering::SeqCst);
+            guard.prune_fronts();
             let Lanes {
                 free,
-                priority,
-                urgent,
+                blocking,
+                readahead,
                 background,
                 ..
             } = &mut *guard;
-            *free += returned;
-            for lane in [&mut *priority, &mut *urgent, &mut *background] {
-                while lane.front().is_some_and(|w| w.tx.is_closed()) {
-                    lane.pop_front();
-                }
-            }
-            let lane = if !priority.is_empty() {
-                priority
-            } else if !urgent.is_empty() {
-                urgent
+            let lane = if !blocking.is_empty() {
+                blocking
+            } else if !readahead.is_empty() {
+                readahead
             } else {
                 background
             };
             match lane.front() {
-                Some(front) if front.weight <= *free => *free -= front.weight,
+                Some(front) if front.weight <= *free => {
+                    *free -= front.weight;
+                    self.free_hint.store(*free, Ordering::SeqCst);
+                }
                 _ => return,
             }
             let waiter = lane.pop_front().expect("front was just checked");
-            let next = waiter.weight;
             drop(guard);
-            returned = match waiter.tx.send(Permit(Some(Arc::clone(self)), next)) {
+            returned = match waiter
+                .tx
+                .send(Permit(Some(Arc::clone(&self)), waiter.weight))
+            {
                 Ok(()) => 0,
                 // That waiter left; disarm so its slots are handed on here, not recursively.
                 Err(mut permit) => {
                     permit.0 = None;
-                    next
+                    waiter.weight
                 }
             };
         }
@@ -413,22 +801,22 @@ mod tests {
     #[tokio::test]
     async fn streams_overtake_waiting_background_requests() {
         let downloads = Downloads::new(1);
-        let held = downloads.acquire(false, 1).await;
+        let held = downloads.acquire(Request::Background, 1).await;
         let background = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(false, 1).await }
+            async move { d.acquire(Request::Background, 1).await }
         });
         tokio::task::yield_now().await;
         let abandoned = {
             let d = Arc::clone(&downloads);
-            tokio::spawn(async move { d.acquire(true, 1).await })
+            tokio::spawn(async move { d.acquire(Request::Blocking, 1).await })
         };
         tokio::task::yield_now().await;
         abandoned.abort();
         let _ = abandoned.await;
         let stream = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 1).await }
+            async move { d.acquire(Request::Blocking, 1).await }
         });
         tokio::task::yield_now().await;
 
@@ -444,22 +832,26 @@ mod tests {
     #[tokio::test]
     async fn a_heavy_waiter_is_not_overtaken_by_lighter_ones() {
         let downloads = Downloads::new(4);
-        let held = downloads.acquire(true, 2).await;
-        assert!(downloads.can_acquire_priority(1));
-        assert!(!downloads.can_acquire_priority(4));
+        let held = downloads.acquire(Request::Blocking, 2).await;
+        assert!(downloads.can_acquire(Lane::Blocking, 1));
+        assert!(!downloads.can_acquire(Lane::Blocking, 4));
         let heavy = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 9).await }
+            async move { d.acquire(Request::Blocking, 9).await }
         });
         tokio::task::yield_now().await;
         let light = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 1).await }
+            async move { d.acquire(Request::Blocking, 1).await }
         });
         tokio::task::yield_now().await;
         assert!(
             !light.is_finished(),
             "free slots wait for the older heavy request"
+        );
+        assert!(
+            !downloads.can_acquire(Lane::Blocking, 1),
+            "an older heavy waiter goes first"
         );
 
         drop(held);
@@ -472,201 +864,528 @@ mod tests {
         drop(heavy);
         drop(light.await.unwrap());
         assert_eq!(downloads.available_permits(), 4, "no slot leaked");
-        assert!(downloads.can_acquire_priority(9));
+        assert!(downloads.can_acquire(Lane::Blocking, 9));
+    }
+
+    fn assert_pending<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "future must remain pending"
+        );
     }
 
     #[tokio::test]
-    async fn priority_waiters_overtake_urgent_and_background_in_fifo_order() {
+    async fn blocking_waiters_overtake_read_ahead_while_preserving_lane_fifo() {
+        let timeout = std::time::Duration::from_secs(1);
         let downloads = Downloads::new(1);
-        let held = downloads.acquire(false, 1).await;
+        let held = downloads.acquire(Request::Background, 1).await;
 
-        let background = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire(false, 1).await }
-        });
-        tokio::task::yield_now().await;
-        let urgent = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 1).await }
-        });
-        tokio::task::yield_now().await;
-        let first_priority = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire_priority(1).await }
-        });
-        tokio::task::yield_now().await;
-        let second_priority = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire_priority(1).await }
-        });
-        tokio::task::yield_now().await;
+        // Poll each acquire to `Pending` in order so enqueue order is deterministic.
+        let ra1_demand = Demand::read_ahead();
+        let mut ra1 = std::pin::pin!(downloads.acquire(Request::Stream(&ra1_demand), 1));
+        assert_pending(ra1.as_mut());
 
-        assert!(!downloads.can_acquire_priority(1));
+        let ra2_demand = Demand::read_ahead();
+        let mut ra2 = std::pin::pin!(downloads.acquire(Request::Stream(&ra2_demand), 1));
+        assert_pending(ra2.as_mut());
+
+        let mut background = std::pin::pin!(downloads.acquire(Request::Background, 1));
+        assert_pending(background.as_mut());
+
+        let mut b1 = std::pin::pin!(downloads.acquire(Request::Blocking, 1));
+        assert_pending(b1.as_mut());
+
+        let b2_demand = Demand::blocking();
+        let mut b2 = std::pin::pin!(downloads.acquire(Request::Stream(&b2_demand), 1));
+        assert_pending(b2.as_mut());
+
         drop(held);
+        let b1 = tokio::time::timeout(timeout, b1.as_mut())
+            .await
+            .expect("first blocking waiter goes before read-ahead");
+        assert!(b1.is_some());
+        assert_pending(b2.as_mut());
+        assert_pending(ra1.as_mut());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
-        let p1 = first_priority.await.unwrap();
-        assert!(p1.is_some(), "oldest priority waiter runs first");
-        assert!(!second_priority.is_finished());
-        assert!(!urgent.is_finished());
-        assert!(!background.is_finished());
+        drop(b1);
+        let b2 = tokio::time::timeout(timeout, b2.as_mut())
+            .await
+            .expect("blocking waiters stay FIFO");
+        assert!(b2.is_some());
+        assert_pending(ra1.as_mut());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
-        drop(p1);
-        let p2 = second_priority.await.unwrap();
-        assert!(p2.is_some(), "priority waiters are served in arrival order");
-        assert!(!urgent.is_finished());
-        assert!(!background.is_finished());
+        drop(b2);
+        let ra1 = tokio::time::timeout(timeout, ra1.as_mut())
+            .await
+            .expect("read-ahead goes after blocking and FIFO");
+        assert!(ra1.is_some());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
-        drop(p2);
-        let u = urgent.await.unwrap();
-        assert!(u.is_some(), "urgent runs after priority");
-        assert!(!background.is_finished());
+        drop(ra1);
+        let ra2 = tokio::time::timeout(timeout, ra2.as_mut())
+            .await
+            .expect("second read-ahead goes next");
+        assert!(ra2.is_some());
+        assert_pending(background.as_mut());
 
-        drop(u);
-        drop(background.await.unwrap());
+        drop(ra2);
+        let background = tokio::time::timeout(timeout, background.as_mut())
+            .await
+            .expect("background goes last");
+        assert!(background.is_some());
+        drop(background);
         assert_eq!(downloads.available_permits(), 1, "no slot leaked");
     }
 
     #[tokio::test]
-    async fn priority_waiter_bypasses_queued_heavy_urgent_waiter() {
-        let downloads = Downloads::new(4);
-        let held = downloads.acquire(true, 2).await;
+    async fn promoting_a_queued_read_ahead_serves_it_before_older_read_ahead() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
 
-        let heavy = tokio::spawn({
+        let first_demand = Demand::read_ahead();
+        let first = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 4).await }
+            let demand = first_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
         });
         tokio::task::yield_now().await;
-        let regular = tokio::spawn({
+
+        let second_demand = Demand::read_ahead();
+        let second = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 1).await }
+            let demand = second_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
         });
         tokio::task::yield_now().await;
-        assert!(!regular.is_finished());
+
+        // The second read-ahead becomes blocking while queued behind the first.
+        let _blocker = second_demand.block();
+
+        drop(held);
+        let second = second.await.unwrap();
         assert!(
-            downloads.can_acquire_priority(1),
-            "priority hedges see the free slot ahead of queued urgent waiters"
+            second.is_some(),
+            "promoted read-ahead is served before older read-ahead"
+        );
+        assert!(!first.is_finished());
+
+        drop(second);
+        let first = first.await.unwrap();
+        assert!(first.is_some());
+        drop(first);
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn dropping_last_blocker_demotes_queued_waiter_below_live_blocking_work() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
+
+        let shared_demand = Demand::read_ahead();
+        let shared = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = shared_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let b1 = shared_demand.block();
+        let b2 = shared_demand.block();
+        drop(b1);
+        assert!(
+            shared_demand.is_blocking(),
+            "second blocker keeps the demand blocking"
+        );
+        drop(b2);
+        assert!(
+            !shared_demand.is_blocking(),
+            "dropping the last blocker demotes back to read-ahead"
         );
 
-        let hedge = downloads.acquire_priority(1).await;
+        let live = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        drop(held);
+        let live = live.await.unwrap();
         assert!(
-            hedge.is_some(),
-            "priority hedge takes a free slot ahead of queued urgent waiters"
+            live.is_some(),
+            "live blocking waiter goes before demoted read-ahead"
+        );
+        assert!(!shared.is_finished());
+
+        drop(live);
+        drop(shared.await.unwrap());
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn demand_promoted_before_acquire_enters_blocking_lane() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
+
+        let ra_demand = Demand::read_ahead();
+        let ra = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = ra_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let promoted_demand = Demand::read_ahead();
+        let _blocker = promoted_demand.block();
+        let promoted = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = promoted_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        drop(held);
+        let promoted = promoted.await.unwrap();
+        assert!(
+            promoted.is_some(),
+            "a read-ahead promoted before acquiring enters the blocking lane"
+        );
+        assert!(!ra.is_finished());
+
+        drop(promoted);
+        drop(ra.await.unwrap());
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn promoted_heavy_waiter_is_not_overtaken_by_lighter_blocking_waiters() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(Request::Background, 2).await;
+
+        let heavy_demand = Demand::read_ahead();
+        let heavy = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = heavy_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 4).await }
+        });
+        tokio::task::yield_now().await;
+
+        let _blocker = heavy_demand.block();
+        assert!(
+            !downloads.can_acquire(Lane::Blocking, 1),
+            "promoted heavy waiter blocks lighter blocking requests"
+        );
+
+        let light = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !light.is_finished(),
+            "lighter blocking waiter waits behind promoted heavy waiter"
+        );
+
+        drop(held);
+        let heavy = heavy.await.unwrap();
+        assert!(heavy.is_some());
+        assert!(!light.is_finished());
+
+        drop(heavy);
+        drop(light.await.unwrap());
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn promoting_a_light_read_ahead_claims_free_slots_behind_a_heavy_read_ahead() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(Request::Background, 2).await;
+
+        let heavy_demand = Demand::read_ahead();
+        let heavy = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = heavy_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 4).await }
+        });
+        tokio::task::yield_now().await;
+
+        let light_demand = Demand::read_ahead();
+        let light = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = light_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        assert!(
+            !light.is_finished(),
+            "read-ahead respects heavy read-ahead ahead of it"
+        );
+        assert!(!downloads.can_acquire(Lane::ReadAhead, 1));
+        assert!(
+            downloads.can_acquire(Lane::Blocking, 1),
+            "blocking work can use free slots held back for read-ahead"
+        );
+
+        let _blocker = light_demand.block();
+        let light = light.await.unwrap();
+        assert!(
+            light.is_some(),
+            "promoted waiter immediately takes one of the free slots"
         );
         assert_eq!(downloads.available_permits(), 1);
         assert!(!heavy.is_finished());
 
-        drop(hedge);
+        drop(light);
         drop(held);
         let heavy = heavy.await.unwrap();
         assert!(heavy.is_some());
         drop(heavy);
-        drop(regular.await.unwrap());
         assert_eq!(downloads.available_permits(), 4, "no slot leaked");
     }
 
     #[tokio::test]
-    async fn promoting_a_queued_urgent_waiter_moves_it_to_priority() {
+    async fn cancelling_a_heavy_waiter_serves_lighter_waiters_even_after_can_acquire() {
         let downloads = Downloads::new(4);
-        let held = downloads.acquire(true, 3).await;
+        let held = downloads.acquire(Request::Background, 2).await;
+
         let heavy = tokio::spawn({
             let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 4).await }
+            async move { d.acquire(Request::Blocking, 4).await }
         });
         tokio::task::yield_now().await;
 
-        let urgency = Urgency::urgent();
-        let promoted = tokio::spawn({
+        let light = tokio::spawn({
             let d = Arc::clone(&downloads);
-            let u = urgency.clone();
-            async move { d.acquire_urgent(1, Some(&u)).await }
+            async move { d.acquire(Request::Blocking, 1).await }
         });
         tokio::task::yield_now().await;
-        assert!(
-            !promoted.is_finished(),
-            "waiting behind older heavy urgent waiter"
-        );
+        assert!(!light.is_finished());
 
-        urgency.promote();
-        let promoted = tokio::time::timeout(std::time::Duration::from_millis(200), promoted)
+        heavy.abort();
+        let _ = heavy.await;
+
+        // Even with a capacity check and another acquire, `light` already received a free slot.
+        let _ = downloads.can_acquire(Lane::Blocking, 1);
+        let light = tokio::time::timeout(std::time::Duration::from_secs(1), light)
             .await
-            .expect("promoted waiter admitted immediately into free slot")
+            .expect("cancelling the heavy waiter unblocks the lighter waiter immediately")
             .unwrap();
-        assert!(promoted.is_some());
-        assert!(!heavy.is_finished());
+        assert!(light.is_some());
+        let another = downloads.acquire(Request::Blocking, 1).await;
+        assert!(another.is_some());
+        assert_eq!(downloads.available_permits(), 0);
 
-        drop(promoted);
-        drop(held);
-        drop(heavy.await.unwrap());
+        drop((light, another, held));
         assert_eq!(downloads.available_permits(), 4, "no slot leaked");
     }
 
     #[tokio::test]
-    async fn a_joiner_is_released_by_the_leaders_connection_claim() {
-        let early = Urgency::urgent();
-        early.mark_connected();
-        let joiner = Urgency::priority();
-        joiner.follow(&early);
+    async fn can_acquire_ignores_cancelled_front_waiters() {
+        let downloads = Downloads::new(4);
+        let held = downloads.acquire(Request::Background, 2).await;
+
+        let cancelled = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 4).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(!downloads.can_acquire(Lane::Blocking, 1));
+
+        cancelled.abort();
+        let _ = cancelled.await;
+        assert!(
+            downloads.can_acquire(Lane::Blocking, 1),
+            "a cancelled front waiter does not block admission"
+        );
+
+        drop(held);
+        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn cancelled_promoted_waiter_does_not_leak_slots() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
+
+        let ra_demand = Demand::read_ahead();
+        let ra = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = ra_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let cancelled_demand = Demand::read_ahead();
+        let cancelled = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = cancelled_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let _blocker = cancelled_demand.block();
+        cancelled.abort();
+        let _ = cancelled.await;
+
+        drop(held);
+        let ra = ra.await.unwrap();
+        assert!(
+            ra.is_some(),
+            "slot passes to read-ahead after promoted waiter left"
+        );
+        drop(ra);
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+    }
+
+    #[tokio::test]
+    async fn following_demand_promotes_and_demotes_its_leader_without_leaking_cycles() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Background, 1).await;
+
+        let older_demand = Demand::read_ahead();
+        let older = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = older_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        let leader_demand = Demand::read_ahead();
+        let leader = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            let demand = leader_demand.clone();
+            async move { d.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::task::yield_now().await;
+
+        // Dropping the FollowGuard before blocking prevents promotion.
+        let unfollowed = Demand::read_ahead();
+        let guard = unfollowed.follow(&leader_demand);
+        drop(guard);
+        let _unfollowed_blocker = unfollowed.block();
+        assert!(!leader_demand.is_blocking());
+
+        // Blocking a follower promotes the leader; dropping its blocker demotes it back.
+        let transient = Demand::read_ahead();
+        let _transient_follow = transient.follow(&leader_demand);
+        let transient_blocker = transient.block();
+        assert!(leader_demand.is_blocking());
+        drop(transient_blocker);
+        assert!(!leader_demand.is_blocking());
+
+        let follower = Demand::read_ahead();
+        let _follower_guard = follower.follow(&leader_demand);
+        let _follower_blocker = follower.block();
+
+        drop(held);
+        let leader = leader.await.unwrap();
+        assert!(leader.is_some(), "follower promotion promotes the leader");
+        assert!(!older.is_finished());
+
+        drop(leader);
+        drop(older.await.unwrap());
+        assert_eq!(downloads.available_permits(), 1, "no slot leaked");
+
+        // A link closing a follow cycle is refused, so a claim cannot feed back into
+        // itself; weak links mean dropping everything leaks nothing.
+        let a = Demand::read_ahead();
+        let b = Demand::read_ahead();
+        let c = Demand::read_ahead();
+        let weak_a = Arc::downgrade(&a.0);
+        let weak_b = Arc::downgrade(&b.0);
+        let ga = a.follow(&b);
+        let gb = b.follow(&a);
+        let gc = b.follow(&c);
+        let gca = c.follow(&a);
+        let blocker = a.block();
+        assert!(
+            b.is_blocking() && c.is_blocking(),
+            "claim reaches every leader"
+        );
+        drop(blocker);
+        assert!(
+            !a.is_blocking() && !b.is_blocking() && !c.is_blocking(),
+            "no claim outlives the reader"
+        );
+        drop((ga, gb, gc, gca, a, b, c));
+        assert!(weak_a.upgrade().is_none(), "no Arc cycle on a");
+        assert!(weak_b.upgrade().is_none(), "no Arc cycle on b");
+    }
+
+    #[test]
+    fn superseded_follow_guard_does_not_release_newer_leader_and_epochs_advance_on_demotion() {
+        let follower = Demand::read_ahead();
+        let first_leader = Demand::read_ahead();
+        let second_leader = Demand::read_ahead();
+
+        let _blocker = follower.block();
+        let first_guard = follower.follow(&first_leader);
+        assert!(first_leader.is_blocking());
+
+        let second_guard = follower.follow(&second_leader);
+        assert!(!first_leader.is_blocking());
+        assert!(second_leader.is_blocking());
+
+        // Dropping the superseded guard must not release the newer follow's claim.
+        drop(first_guard);
+        assert!(second_leader.is_blocking());
+
+        // Dropping the newest guard releases the newer leader.
+        drop(second_guard);
+        assert!(!second_leader.is_blocking());
+
+        // Epoch stays unchanged across overlapping blockers and advances after demotion.
+        let demand = Demand::read_ahead();
+        assert_eq!(demand.blocking_epoch(), None);
+        let b1 = demand.block();
+        let e1 = demand.blocking_epoch().unwrap();
+        let b2 = demand.block();
+        assert_eq!(demand.blocking_epoch(), Some(e1));
+        drop(b1);
+        assert_eq!(demand.blocking_epoch(), Some(e1));
+        drop(b2);
+        assert_eq!(demand.blocking_epoch(), None);
+        let b3 = demand.block();
+        assert!(demand.blocking_epoch().unwrap() > e1);
+        drop(b3);
+    }
+
+    #[tokio::test]
+    async fn follow_relays_connection_claim_before_and_after_join() {
+        let already = Demand::read_ahead();
+        already.mark_connected();
+        let late_joiner = Demand::read_ahead();
+        let _g1 = late_joiner.follow(&already);
         tokio::time::timeout(
-            std::time::Duration::from_millis(200),
-            joiner.wait_connected(),
+            std::time::Duration::from_millis(50),
+            late_joiner.wait_connected(),
         )
         .await
-        .expect("a claim before the join releases the joiner");
+        .expect("joiner sees a leader's prior connection claim at once");
 
-        let leader = Urgency::urgent();
-        let joiner = Urgency::priority();
-        joiner.follow(&leader);
-        let waiting = tokio::spawn({
-            let joiner = joiner.clone();
-            async move { joiner.wait_connected().await }
+        let pending = Demand::read_ahead();
+        let early_joiner = Demand::read_ahead();
+        let _g2 = early_joiner.follow(&pending);
+        let waiter = tokio::spawn({
+            let j = early_joiner.clone();
+            async move { j.wait_connected().await }
         });
         tokio::task::yield_now().await;
-        assert!(!waiting.is_finished(), "promotion alone does not release");
-        leader.mark_connected();
-        tokio::time::timeout(std::time::Duration::from_millis(200), waiting)
-            .await
-            .expect("a claim after the join releases the joiner")
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn promoting_a_joiner_promotes_the_flight_leader() {
-        let leader = Urgency::urgent();
-        Urgency::priority().follow(&leader);
-        assert!(leader.is_priority(), "a priority joiner promotes at once");
-
-        let downloads = Downloads::new(4);
-        let held = downloads.acquire(true, 3).await;
-        let heavy = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire(true, 4).await }
-        });
-        tokio::task::yield_now().await;
-        let leader = Urgency::urgent();
-        let queued = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            let u = leader.clone();
-            async move { d.acquire_urgent(1, Some(&u)).await }
-        });
-        tokio::task::yield_now().await;
-        let joiner = Urgency::urgent();
-        joiner.follow(&leader);
         assert!(
-            !leader.is_priority(),
-            "a speculative joiner does not promote"
+            !waiter.is_finished(),
+            "gate stays closed until leader claims"
         );
-        assert!(!queued.is_finished());
 
-        joiner.promote();
-        let queued = tokio::time::timeout(std::time::Duration::from_millis(200), queued)
+        pending.mark_connected();
+        tokio::time::timeout(std::time::Duration::from_millis(50), waiter)
             .await
-            .expect("the leader's waiter moves to priority when the joiner is promoted")
+            .expect("leader's claim unblocks joiners")
             .unwrap();
-        assert!(queued.is_some());
-
-        drop(queued);
-        drop(held);
-        drop(heavy.await.unwrap());
-        assert_eq!(downloads.available_permits(), 4, "no slot leaked");
     }
 }

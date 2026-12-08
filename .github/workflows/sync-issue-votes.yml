@@ -17,9 +17,14 @@ permissions:
   contents: read
   issues: write
 
+concurrency:
+  group: sync-issue-votes
+  cancel-in-progress: false
+
 jobs:
   sync-votes:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
       - name: Sync thumbs-up counts to Votes
         env:
@@ -251,7 +256,8 @@ jobs:
           import sys
 
           FOOTER_MARKER = "<!-- infinidysk-votes-footer -->"
-          OLD_FOOTER_MARKER = "<!-- nzbdav-votes-footer -->"
+          LEGACY_FOOTER_MARKER = "<!-- nzbdav-votes-footer -->"
+          FOOTER_MARKERS = (FOOTER_MARKER, LEGACY_FOOTER_MARKER)
           FOOTER = "\n".join(
               [
                   "<!-- infinidysk-votes-footer -->",
@@ -293,7 +299,6 @@ jobs:
           repo_owner = os.environ["REPO_OWNER"]
           repo_name = os.environ["REPO_NAME"]
           footer_appended = 0
-          footer_migrated = 0
           footer_present = 0
           footer_skipped = 0
           cursor = None
@@ -334,6 +339,12 @@ jobs:
                       footer_skipped += 1
                       continue
 
+                  page_body = issue.get("body") or ""
+                  if any(marker in page_body for marker in FOOTER_MARKERS):
+                      footer_present += 1
+                      continue
+
+                  # Re-read right before writing so a concurrent user edit is preserved.
                   current = gh_graphql(
                       """
                       query($id: ID!) {
@@ -346,26 +357,8 @@ jobs:
                       """,
                       {"id": issue["id"]},
                   )
-                  body = current["node"].get("body") or ""
-                  if OLD_FOOTER_MARKER in body:
-                      new_body = body.replace(OLD_FOOTER_MARKER, FOOTER_MARKER)
-                      gh_graphql(
-                          """
-                          mutation($id: ID!, $body: String!) {
-                            updateIssue(input: { id: $id, body: $body }) {
-                              issue {
-                                id
-                              }
-                            }
-                          }
-                          """,
-                          {"id": issue["id"], "body": new_body},
-                      )
-                      print(f"Migrated upvote footer on #{issue['number']}")
-                      footer_migrated += 1
-                      continue
-
-                  if FOOTER_MARKER in body:
+                  body = (current.get("node") or {}).get("body") or ""
+                  if any(marker in body for marker in FOOTER_MARKERS):
                       footer_present += 1
                       continue
 
@@ -392,7 +385,7 @@ jobs:
 
           print(
               "Feature footers done. "
-              f"appended={footer_appended} migrated={footer_migrated} already-present={footer_present} "
+              f"appended={footer_appended} already-present={footer_present} "
               f"skipped={footer_skipped}"
           )
           PY
