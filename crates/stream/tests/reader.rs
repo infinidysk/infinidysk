@@ -1555,9 +1555,7 @@ async fn head_gate_unblocks_when_head_task_panics() {
     let mut reader = SegmentReader::new(client, layout, 4).with_access(Arc::new(move |id| {
         let should_panic = id == panic_id;
         Box::pin(async move {
-            if should_panic {
-                panic!("simulated head access panic");
-            }
+            assert!(!should_panic, "simulated head access panic");
             Ok(())
         })
     }));
