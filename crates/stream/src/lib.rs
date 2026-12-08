@@ -1223,6 +1223,10 @@ impl SegmentReader {
 
     fn end_partial_stall(&mut self, index: usize) {
         // Bytes reached the reader: the wait ends here, not when the body does.
+        // Release the blocking claim until the caller polls for more bytes and blocks again.
+        if let Some(head) = self.pending.front_mut() {
+            head.blocker = None;
+        }
         if let Some((at, since)) = self.waiting.take()
             && at == index
         {
@@ -1996,5 +2000,103 @@ mod tests {
         assert_eq!(cache.stats().memory_items, 0);
         assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
         assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn partial_read_releases_head_blocker_until_caller_polls_again() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use std::task::{Context, Waker};
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        // Sends the first half of segment 0 immediately, then pauses before the second half.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]);
+        let mut reader = SegmentReader::new(Arc::new(client), Arc::new(layout), 0);
+
+        // Read the first chunk via `poll_chunk`: partial bytes arrive while the rest of the
+        // body is stalled, so `head.blocker` must be released until the caller polls again.
+        let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &corpus.data[..1024]);
+        let demand = reader
+            .pending
+            .front()
+            .and_then(|head| head.demand.clone())
+            .expect("head fetch should still be in flight");
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_chunk must release head.blocker"
+        );
+
+        // Read the next slice via `poll_read_capped`: also releases `head.blocker`.
+        let mut buf = [0u8; 1024];
+        std::future::poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            reader.poll_read_capped(cx, &mut read_buf, 1024)
+        })
+        .await
+        .unwrap();
+        assert_eq!(buf.as_ref(), &corpus.data[1024..2048]);
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_read_capped must release head.blocker"
+        );
+
+        // Drain the first half already published, then poll once more for the stalled second
+        // half: `Poll::Pending` must restore and retain `head.blocker`.
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match reader.poll_chunk(&mut cx, 4096) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    assert!(!chunk.is_empty());
+                    assert!(!demand.is_blocking());
+                }
+                Poll::Pending => break,
+                other @ Poll::Ready(_) => {
+                    panic!("expected partial bytes or Pending, got {other:?}")
+                }
+            }
+        }
+        assert!(
+            demand.is_blocking(),
+            "blocking on Pending after a partial read must restore and retain head.blocker"
+        );
     }
 }

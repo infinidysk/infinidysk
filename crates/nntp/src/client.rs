@@ -2049,4 +2049,140 @@ mod tests {
         ra2.await.unwrap().unwrap();
         assert_eq!(downloads.available_permits(), 2);
     }
+
+    #[tokio::test]
+    async fn detached_cold_handshake_timeout_trips_circuit_breaker_after_early_failover() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        // Accepts and never greets; its endpoint timeout (4.0s) outlives the 3.0s cold-connect
+        // floor so the reader detaches and fails over early before the handshake times out.
+        let hung =
+            LoopbackServer::start_hanging(corpus.articles.clone(), 0, usize::MAX, Duration::ZERO)
+                .await
+                .unwrap();
+        let healthy = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+
+        let mut p0 = timed(
+            &hung,
+            &downloads,
+            Duration::from_secs(4),
+            Duration::from_millis(100),
+        );
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = provider(&healthy, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Client::new([p0, p1]);
+
+        let started = Instant::now();
+        let body = client.body(id, Workload::Stream, None).await.unwrap();
+        assert_eq!(body.data, corpus.data);
+        // Reader detached around STREAM_CONNECT_WAIT (3s) and failed over before the 4s timeout.
+        assert!(
+            started.elapsed() < Duration::from_millis(3700),
+            "reader should fail over at the cold-connect floor, not wait for the 4s timeout (took {:?})",
+            started.elapsed()
+        );
+        assert!(
+            !client.snapshot()[0].breaker.is_open(),
+            "circuit breaker must not open before the detached handshake actually fails"
+        );
+
+        // Once the detached handshake hits its 4s endpoint timeout, it reports Failure::Connect
+        // to the breaker so future requests skip the dead provider.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !client.snapshot()[0].breaker.is_open() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(
+            client.snapshot()[0].breaker.is_open(),
+            "detached cold handshake timeout must trip the circuit breaker"
+        );
+        let stats = &client.stats()[0];
+        assert_eq!((stats.connect_failures, stats.trips), (1, 1));
+        assert_eq!(downloads.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn queued_read_ahead_skips_provider_when_quota_exhausts_during_wait() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let primary = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(1);
+
+        let usage = Arc::new(crate::Usage::default());
+        usage.set_cap(Some(100));
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            primary.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let p0 = Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        };
+        let mut p1 = provider(&fallback, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        // Hold the sole download permit so the speculative read-ahead queues on p0 after
+        // passing the initial `exhausted()` pre-check.
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert!(!fetch.is_finished());
+
+        // Exhaust p0's quota while the read-ahead is queued, then free the permit.
+        usage.set_used(100);
+        drop(held);
+
+        let body = tokio::time::timeout(Duration::from_secs(2), fetch)
+            .await
+            .expect("read-ahead should fail over to fallback once p0's quota is exhausted")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body.data, corpus.data);
+        assert_eq!(
+            primary.body_commands(),
+            0,
+            "exhausted primary must not receive BODY after quota ran out during the wait"
+        );
+        assert_eq!(fallback.body_commands(), 1);
+        assert_eq!(downloads.available_permits(), 1);
+    }
 }

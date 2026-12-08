@@ -99,12 +99,6 @@ static FOLLOW_LINKING: Mutex<()> = Mutex::new(());
 #[derive(Debug)]
 pub struct Blocker(Option<Demand>);
 
-impl Blocker {
-    fn disarm(&mut self) {
-        self.0 = None;
-    }
-}
-
 impl Drop for Blocker {
     fn drop(&mut self) {
         if let Some(demand) = self.0.take() {
@@ -333,30 +327,75 @@ impl Demand {
         }
     }
 
-    /// Increments `leader` first, then stores a weak marker under `self.lock()` so a
-    /// matching decrement can never run before the increment and no `Arc` cycle forms.
-    fn attach_leader_blocker(&self, leader: &Self, token: u64) {
-        let mut leader_blocker = leader.block();
-        let leader_weak = Arc::downgrade(&leader.0);
-        let attached = {
-            let mut state = self.lock();
-            let ok = self.is_blocking()
-                && state.blocked_leader.is_none()
-                && state
-                    .following
-                    .as_ref()
-                    .is_some_and(|(t, weak)| *t == token && weak.ptr_eq(&leader_weak));
-            if ok {
-                state.blocked_leader = Some((token, leader_weak));
-            }
-            drop(state);
-            ok
-        };
-        if attached {
-            leader_blocker.disarm();
+    /// Locks two distinct demands in address order so pair operations cannot deadlock.
+    fn lock_pair<'a>(
+        first: &'a Self,
+        second: &'a Self,
+    ) -> (MutexGuard<'a, DemandState>, MutexGuard<'a, DemandState>) {
+        if std::ptr::addr_of!(*first.0) < std::ptr::addr_of!(*second.0) {
+            let a = first.lock();
+            let b = second.lock();
+            (a, b)
+        } else {
+            let b = second.lock();
+            let a = first.lock();
+            (a, b)
         }
-        // If not disarmed (we unblocked, unfollowed, or raced), drops outside the lock.
-        drop(leader_blocker);
+    }
+
+    /// Validates the follower and increments the leader atomically under both state locks
+    /// (ordered by address) so a concurrent demotion or unfollow can never transiently
+    /// promote the leader, while dropping both locks before touching `Downloads`.
+    fn attach_leader_blocker(&self, leader: &Self, token: u64) {
+        let mut current = Some((self.clone(), leader.clone(), token));
+        while let Some((follower, leader, token)) = current.take() {
+            if Arc::ptr_eq(&follower.0, &leader.0) {
+                break;
+            }
+            let leader_weak = Arc::downgrade(&leader.0);
+            let (promoted, queued, next_leader) = {
+                let (mut follower_state, mut leader_state) = Self::lock_pair(&follower, &leader);
+                let valid = follower.is_blocking()
+                    && follower_state.blocked_leader.is_none()
+                    && follower_state
+                        .following
+                        .as_ref()
+                        .is_some_and(|(t, weak)| *t == token && weak.ptr_eq(&leader_weak));
+                if !valid {
+                    return;
+                }
+                follower_state.blocked_leader = Some((token, leader_weak));
+                let prev = leader.0.blockers.fetch_add(1, Ordering::AcqRel);
+                if prev == 0 {
+                    leader_state.epoch += 1;
+                    leader_state.since = Some(tokio::time::Instant::now());
+                    let next = leader_state
+                        .blocked_leader
+                        .is_none()
+                        .then(|| {
+                            leader_state
+                                .following
+                                .as_ref()
+                                .and_then(|(t, weak)| Some((*t, Self(weak.upgrade()?))))
+                        })
+                        .flatten();
+                    (true, leader_state.queued.clone(), next)
+                } else {
+                    (false, None, None)
+                }
+            };
+            if promoted {
+                leader.0.promoted.notify_waiters();
+                if let Some((weak, id)) = queued
+                    && let Some(downloads) = weak.upgrade()
+                {
+                    downloads.sync_lane(id, &leader);
+                }
+                if let Some((next_token, next)) = next_leader {
+                    current = Some((leader, next, next_token));
+                }
+            }
+        }
     }
 
     fn dec_blocker(&self) {
@@ -776,76 +815,78 @@ mod tests {
         assert!(downloads.can_acquire(Lane::Blocking, 9));
     }
 
+    fn assert_pending<F: std::future::Future>(mut fut: std::pin::Pin<&mut F>) {
+        let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+        assert!(
+            fut.as_mut().poll(&mut cx).is_pending(),
+            "future must remain pending"
+        );
+    }
+
     #[tokio::test]
     async fn blocking_waiters_overtake_read_ahead_while_preserving_lane_fifo() {
+        let timeout = std::time::Duration::from_secs(1);
         let downloads = Downloads::new(1);
         let held = downloads.acquire(Request::Background, 1).await;
 
+        // Poll each acquire to `Pending` in order so enqueue order is deterministic.
         let ra1_demand = Demand::read_ahead();
-        let ra1 = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            let demand = ra1_demand.clone();
-            async move { d.acquire(Request::Stream(&demand), 1).await }
-        });
-        tokio::task::yield_now().await;
+        let mut ra1 = std::pin::pin!(downloads.acquire(Request::Stream(&ra1_demand), 1));
+        assert_pending(ra1.as_mut());
 
         let ra2_demand = Demand::read_ahead();
-        let ra2 = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            let demand = ra2_demand.clone();
-            async move { d.acquire(Request::Stream(&demand), 1).await }
-        });
-        tokio::task::yield_now().await;
+        let mut ra2 = std::pin::pin!(downloads.acquire(Request::Stream(&ra2_demand), 1));
+        assert_pending(ra2.as_mut());
 
-        let background = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire(Request::Background, 1).await }
-        });
-        tokio::task::yield_now().await;
+        let mut background = std::pin::pin!(downloads.acquire(Request::Background, 1));
+        assert_pending(background.as_mut());
 
-        let b1 = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            async move { d.acquire(Request::Blocking, 1).await }
-        });
-        tokio::task::yield_now().await;
+        let mut b1 = std::pin::pin!(downloads.acquire(Request::Blocking, 1));
+        assert_pending(b1.as_mut());
 
         let b2_demand = Demand::blocking();
-        let b2 = tokio::spawn({
-            let d = Arc::clone(&downloads);
-            let demand = b2_demand.clone();
-            async move { d.acquire(Request::Stream(&demand), 1).await }
-        });
-        tokio::task::yield_now().await;
+        let mut b2 = std::pin::pin!(downloads.acquire(Request::Stream(&b2_demand), 1));
+        assert_pending(b2.as_mut());
 
         drop(held);
-        let b1 = b1.await.unwrap();
-        assert!(b1.is_some(), "first blocking waiter goes before read-ahead");
-        assert!(!b2.is_finished());
-        assert!(!ra1.is_finished());
-        assert!(!ra2.is_finished());
-        assert!(!background.is_finished());
+        let b1 = tokio::time::timeout(timeout, b1.as_mut())
+            .await
+            .expect("first blocking waiter goes before read-ahead");
+        assert!(b1.is_some());
+        assert_pending(b2.as_mut());
+        assert_pending(ra1.as_mut());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
         drop(b1);
-        let b2 = b2.await.unwrap();
-        assert!(b2.is_some(), "blocking waiters stay FIFO");
-        assert!(!ra1.is_finished());
-        assert!(!ra2.is_finished());
-        assert!(!background.is_finished());
+        let b2 = tokio::time::timeout(timeout, b2.as_mut())
+            .await
+            .expect("blocking waiters stay FIFO");
+        assert!(b2.is_some());
+        assert_pending(ra1.as_mut());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
         drop(b2);
-        let ra1 = ra1.await.unwrap();
-        assert!(ra1.is_some(), "read-ahead goes after blocking and FIFO");
-        assert!(!ra2.is_finished());
-        assert!(!background.is_finished());
+        let ra1 = tokio::time::timeout(timeout, ra1.as_mut())
+            .await
+            .expect("read-ahead goes after blocking and FIFO");
+        assert!(ra1.is_some());
+        assert_pending(ra2.as_mut());
+        assert_pending(background.as_mut());
 
         drop(ra1);
-        let ra2 = ra2.await.unwrap();
-        assert!(ra2.is_some(), "second read-ahead goes next");
-        assert!(!background.is_finished());
+        let ra2 = tokio::time::timeout(timeout, ra2.as_mut())
+            .await
+            .expect("second read-ahead goes next");
+        assert!(ra2.is_some());
+        assert_pending(background.as_mut());
 
         drop(ra2);
-        let background = background.await.unwrap();
-        assert!(background.is_some(), "background goes last");
+        let background = tokio::time::timeout(timeout, background.as_mut())
+            .await
+            .expect("background goes last");
+        assert!(background.is_some());
         drop(background);
         assert_eq!(downloads.available_permits(), 1, "no slot leaked");
     }

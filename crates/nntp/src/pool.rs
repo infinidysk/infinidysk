@@ -608,6 +608,10 @@ impl<'a> AdmissionBudget<'a> {
 
     /// Commits elapsed time from the current admission attempt before a transfer starts.
     fn finish_attempt(&mut self) {
+        // Refresh against the demand's current blocking interval before charging:
+        // if demoted to read-ahead, charge nothing; if a new reader took over,
+        // charge only the new blocking interval's elapsed time.
+        let _ = self.sync();
         if let Some((started, _)) = self.started.take() {
             self.remaining = self.remaining.saturating_sub(started.elapsed());
         }
@@ -1138,6 +1142,9 @@ impl Pool {
                     }
                 }
             };
+            if self.exhausted() {
+                return FetchOutcome::Skipped;
+            }
             if let (None, Some((breaker, force))) = (&attempt, breaker) {
                 let Some(reserved) = breaker.attempt(force) else {
                     return FetchOutcome::Skipped;
@@ -1146,12 +1153,23 @@ impl Pool {
             }
             let held = Held::count(tag.probe.as_ref(), &download);
             tag.step(Step::Permitted { provider });
-            let (tx, load, ahead, connection) =
-                match self.worker_with_budget(stream, fresh, &mut budget).await {
-                    Ok(worker) => worker,
-                    Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
-                };
+            let (tx, load, ahead, connection) = match self
+                .worker_with_budget(
+                    stream,
+                    fresh,
+                    &mut budget,
+                    attempt.as_ref(),
+                    tag.stats.as_ref(),
+                )
+                .await
+            {
+                Ok(worker) => worker,
+                Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
+            };
             drop(fresh_guard);
+            if self.exhausted() {
+                return FetchOutcome::Skipped;
+            }
             budget.finish_attempt();
             tag.step(Step::Connected {
                 provider,
@@ -1336,7 +1354,8 @@ impl Pool {
             }
             None => AdmissionBudget::new(false, None, Duration::ZERO),
         };
-        self.worker_with_budget(stream, fresh, &mut budget).await
+        self.worker_with_budget(stream, fresh, &mut budget, None, None)
+            .await
     }
 
     async fn worker_with_budget(
@@ -1344,6 +1363,8 @@ impl Pool {
         stream: bool,
         fresh: Option<Fresh>,
         budget: &mut AdmissionBudget<'_>,
+        attempt: Option<&Attempt>,
+        stats: Option<&Arc<Stats>>,
     ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
@@ -1571,9 +1592,21 @@ impl Pool {
                                 .is_some_and(|deadline| now >= deadline.max(min_connect))
                             {
                                 // The current reader's deadline expired before the endpoint
-                                // timeout: detach the handshake so a healthy slow provider
-                                // is not falsely tripped, and let the reader fail over.
-                                tokio::spawn(open);
+                                // timeout: detach the handshake so the reader fails over
+                                // now without blaming a healthy slow provider, while still
+                                // reporting a real connect failure to the breaker if the
+                                // handshake later fails at `endpoint.timeout()`.
+                                let detached_attempt = attempt.cloned();
+                                let detached_stats = stats.cloned();
+                                tokio::spawn(async move {
+                                    if let Err(Failure::Connect(_)) = open.await
+                                        && let Some(attempt) = detached_attempt
+                                        && attempt.finish(BreakerOutcome::Fatal)
+                                        && let Some(stats) = detached_stats
+                                    {
+                                        stats.tripped();
+                                    }
+                                });
                                 return Err(Failure::Request(Error::Unavailable));
                             }
                         } else if let Some(demand) = budget.watch() {
@@ -3788,5 +3821,45 @@ mod tests {
         );
 
         pool.abort();
+    }
+
+    #[tokio::test]
+    async fn finish_attempt_charges_only_current_blocking_interval_and_nothing_when_demoted() {
+        let demand = Demand::read_ahead();
+
+        // Scenario 1: promoted, then demoted to read-ahead and waited past the full budget
+        // before `finish_attempt` runs. Nothing is charged because the wait is speculative.
+        let mut budget = AdmissionBudget::new(true, Some(&demand), Duration::from_millis(120));
+        budget.start_attempt();
+        let blocker_a = demand.block();
+        assert!(budget.sync().is_some());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        drop(blocker_a);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        budget.finish_attempt();
+        assert_eq!(
+            budget.remaining,
+            Duration::from_millis(120),
+            "demoted read-ahead time must not exhaust the admission budget"
+        );
+
+        // Scenario 2: promoted (epoch 1), demoted while waiting, then re-promoted by a new
+        // reader (epoch 2). `finish_attempt` must charge only epoch 2's elapsed time.
+        let mut budget = AdmissionBudget::new(true, Some(&demand), Duration::from_millis(200));
+        budget.start_attempt();
+        let blocker_1 = demand.block();
+        assert!(budget.sync().is_some());
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        drop(blocker_1);
+        tokio::time::sleep(Duration::from_millis(180)).await;
+        let _blocker_2 = demand.block();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        budget.finish_attempt();
+        assert!(
+            budget.remaining >= Duration::from_millis(100)
+                && budget.remaining < Duration::from_millis(200),
+            "only the active blocking interval (~20 ms) should be charged on reader handoff, remaining = {:?}",
+            budget.remaining
+        );
     }
 }
