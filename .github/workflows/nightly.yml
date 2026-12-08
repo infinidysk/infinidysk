@@ -58,7 +58,7 @@ jobs:
             paths=$(mktemp)
             trap 'rm -f "$paths"' EXIT
             git diff --no-renames --name-only -z "$published" "$GITHUB_SHA" > "$paths"
-            re_image='^(crates/|vendor/|providers/|release-keys/|ui/|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|version\.txt$|CHANGELOG\.md$|Dockerfile$|\.dockerignore$)'
+            re_image='^(crates/|vendor/|providers/|release-keys/|ui/|\.cargo/|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|version\.txt$|CHANGELOG\.md$|Dockerfile$|\.dockerignore$|\.github/workflows/nightly\.yml$)'
             changed=false
             while IFS= read -r -d '' path; do
               if [[ "$path" =~ $re_image ]]; then

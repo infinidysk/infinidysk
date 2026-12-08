@@ -251,6 +251,8 @@ jobs:
           import sys
 
           FOOTER_MARKER = "<!-- infinidysk-votes-footer -->"
+          LEGACY_FOOTER_MARKER = "<!-- nzbdav-votes-footer -->"
+          FOOTER_MARKERS = (FOOTER_MARKER, LEGACY_FOOTER_MARKER)
           FOOTER = "\n".join(
               [
                   "<!-- infinidysk-votes-footer -->",
@@ -332,8 +334,26 @@ jobs:
                       footer_skipped += 1
                       continue
 
-                  body = issue.get("body") or ""
-                  if FOOTER_MARKER in body:
+                  page_body = issue.get("body") or ""
+                  if any(marker in page_body for marker in FOOTER_MARKERS):
+                      footer_present += 1
+                      continue
+
+                  # Re-read right before writing so a concurrent user edit is preserved.
+                  current = gh_graphql(
+                      """
+                      query($id: ID!) {
+                        node(id: $id) {
+                          ... on Issue {
+                            body
+                          }
+                        }
+                      }
+                      """,
+                      {"id": issue["id"]},
+                  )
+                  body = (current.get("node") or {}).get("body") or ""
+                  if any(marker in body for marker in FOOTER_MARKERS):
                       footer_present += 1
                       continue
 
