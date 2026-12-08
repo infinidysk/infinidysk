@@ -7,7 +7,7 @@ use std::io::SeekFrom;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use infinidysk_core::trace::Trace;
+use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_core::wait::Watch;
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Layout, Segment, SegmentReader};
@@ -46,6 +46,7 @@ struct Stalled {
 
 /// Provider 0 is cold and has one connection, so the whole read-ahead window queues on
 /// it and none of it finishes before the head; provider 1 is warm and idle.
+/// [`assert_hedged_while_quiet`] checks that this routing held.
 async fn stalled(silence: Silence) -> Stalled {
     let corpus = Corpus::generate(1025, SEGMENTS, SIZE);
     let silent = LoopbackServer::start_impaired(
@@ -141,6 +142,41 @@ async fn first_byte(stalled: &mut Stalled, offset: usize) -> Duration {
     started.elapsed()
 }
 
+/// The hedge for the target came from its quiet transfer, not from a later segment
+/// arriving first: before it, the target was receiving its body from the silent
+/// provider and no segment behind it had finished.
+fn assert_hedged_while_quiet(trace: &Trace, silence: Silence) {
+    let target = u32::try_from(TARGET).unwrap();
+    let (records, _) = trace.records();
+    let hedge = records
+        .iter()
+        .position(|r| matches!(r.event, Event::Hedge { segment } if segment == target))
+        .unwrap_or_else(|| panic!("{silence:?}: no hedge for the target"));
+    let before = &records[..hedge];
+    assert!(
+        before.iter().any(|r| matches!(
+            r.event,
+            Event::Segment {
+                segment,
+                hedge: false,
+                step: Step::Receiving { provider: 0 },
+            } if segment == target
+        )),
+        "{silence:?}: the target was not receiving from the silent provider"
+    );
+    assert!(
+        !before.iter().any(|r| matches!(
+            r.event,
+            Event::Segment {
+                segment,
+                step: Step::Done { .. },
+                ..
+            } if segment > target
+        )),
+        "{silence:?}: a later segment finished before the hedge"
+    );
+}
+
 #[tokio::test]
 async fn a_head_whose_body_goes_silent_after_a_seek_is_hedged() {
     for (silence, offset) in [
@@ -155,6 +191,7 @@ async fn a_head_whose_body_goes_silent_after_a_seek_is_hedged() {
         let hedges = stalled.trace.summary().hedges;
         assert!(took < TIMEOUT / 4, "{silence:?}: {took:?}, {hedges} hedges");
         assert!(hedges >= 1, "{silence:?}");
+        assert_hedged_while_quiet(&stalled.trace, silence);
         assert!(
             stalled.watch.supplied().iter().any(|s| s.provider == 1),
             "{silence:?}: the idle provider served it"
