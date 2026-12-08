@@ -337,12 +337,14 @@ type Fetched = (Bytes, Option<Held>, bool);
 
 /// Releases the window head's gate when the head's task ends, including when the task
 /// is aborted before its first poll, so initial read-ahead never waits out the timeout.
+/// Only this reader's gate opens: a shared flight the head leads may outlive the task,
+/// and readers that joined it wait for the flight's own connection claim.
 struct ReleaseGate(Option<Demand>);
 
 impl Drop for ReleaseGate {
     fn drop(&mut self) {
         if let Some(demand) = &self.0 {
-            demand.mark_connected();
+            demand.release_gate();
         }
     }
 }
