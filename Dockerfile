@@ -14,6 +14,8 @@ RUN apt-get update \
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src
 COPY rust-toolchain.toml ./
+# cargo-chef is pinned for reproducibility; Dependabot does not track `cargo install`,
+# so bump this version manually when updating the Rust toolchain.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain none \
     && rustup toolchain install \
