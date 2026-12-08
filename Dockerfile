@@ -14,10 +14,12 @@ RUN apt-get update \
 ENV RUSTUP_HOME=/usr/local/rustup CARGO_HOME=/usr/local/cargo PATH=/usr/local/cargo/bin:$PATH
 WORKDIR /src
 COPY rust-toolchain.toml ./
+# cargo-chef is pinned for reproducibility; Dependabot does not track `cargo install`,
+# so bump this version manually when updating the Rust toolchain.
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
         | sh -s -- -y --profile minimal --default-toolchain none \
     && rustup toolchain install \
-    && cargo install cargo-chef --locked
+    && cargo install cargo-chef --version 0.1.78 --locked
 
 FROM rust AS plan
 COPY . .
@@ -36,7 +38,8 @@ ARG COMMIT=""
 # The name of an unreleased build (`edge-<YYYYMMDD>.<HHMM>`), shown in the UI; empty for a release.
 ARG BUILD=""
 RUN INFINIDYSK_COMMIT="$COMMIT" INFINIDYSK_BUILD="$BUILD" cargo build --release --locked -p infinidysk \
-    && cp target/release/infinidysk /usr/local/bin/infinidysk
+    && cp target/release/infinidysk /usr/local/bin/infinidysk \
+    && rm -rf target
 
 # Only the binary, for the release archives (`--target binary --output type=local,dest=<dir>`).
 FROM scratch AS binary

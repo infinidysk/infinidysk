@@ -18,8 +18,8 @@ env:
 
 jobs:
   resolve:
-    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: read
@@ -27,6 +27,11 @@ jobs:
       build: ${{ steps.check.outputs.build }}
       label: ${{ steps.check.outputs.label }}
     steps:
+      - name: Check target branch
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "::error::edge builds run from main only (got $GITHUB_REF). Pick main under 'Use workflow from', or run: gh workflow run edge.yml --ref main"
+          exit 1
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
@@ -71,6 +76,7 @@ jobs:
           - runner: ubuntu-26.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -107,6 +113,7 @@ jobs:
   image-manifest:
     needs: [resolve, image]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -115,7 +122,6 @@ jobs:
         with:
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -142,6 +148,7 @@ jobs:
   promote:
     needs: [resolve, image-manifest]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     concurrency:
       group: edge-tag
       cancel-in-progress: false
@@ -153,7 +160,6 @@ jobs:
         with:
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -180,6 +186,7 @@ jobs:
   announce:
     needs: [resolve, promote]
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:

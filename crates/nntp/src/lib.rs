@@ -29,7 +29,7 @@ pub use connection::{
     Connection, ConnectionStats, Endpoint, Phase, Progress, ProviderRoute, Streamed, Timing,
     TlsMode,
 };
-pub use downloads::{Downloads, Urgency};
+pub use downloads::{Blocker, Demand, Downloads, FollowGuard};
 pub use pool::{Pool, PoolConfig};
 pub use socks::Proxy;
 pub use stats::{
