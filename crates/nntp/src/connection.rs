@@ -139,20 +139,34 @@ struct Metered {
     /// Unconsumed bytes currently in `inner`'s exposed buffer that are already accounted
     /// for in `usage` and `unpaid`.
     accounted: usize,
+    /// Sticky TLS error surfaced by `is_buffer_empty`'s `decrypt_buffered_tls()`, returned
+    /// on the next live read without waiting on the socket.
+    tls_error: Option<io::Error>,
     link: Arc<Link>,
 }
 
 impl Metered {
     /// Whether the next `fill_buf` must wait on the network socket (no exposed bytes,
-    /// no queued decrypted TLS plaintext, and no buffered ciphertext).
+    /// no queued decrypted TLS plaintext, no pending TLS error, and no buffered ciphertext).
     ///
     /// Buffered TLS ciphertext is decrypted first: a record can start in rustls and end
     /// in the `BufReader`, so its bytes cannot be judged by reading a record header.
     fn is_buffer_empty(&mut self) -> bool {
-        if self.accounted > 0 {
+        if self.accounted > 0 || self.tls_error.is_some() {
             return false;
         }
-        self.decrypt_buffered_tls();
+        if let Either::Right(tls) = &mut self.inner
+            && matches!(
+                io::BufRead::fill_buf(&mut tls.get_mut().1.reader()),
+                Ok(b) if !b.is_empty()
+            )
+        {
+            return false;
+        }
+        if let Err(err) = self.decrypt_buffered_tls() {
+            self.tls_error = Some(err);
+            return false;
+        }
         match &mut self.inner {
             Either::Left(buf_tcp) => buf_tcp.buffer().is_empty(),
             Either::Right(tls) => {
@@ -167,23 +181,35 @@ impl Metered {
 
     /// Feeds any already-buffered TLS ciphertext from `BufReader<TcpStream>` into rustls
     /// without reading from the TCP socket.
-    fn decrypt_buffered_tls(&mut self) {
+    fn decrypt_buffered_tls(&mut self) -> io::Result<()> {
         let Either::Right(tls) = &mut self.inner else {
-            return;
+            return Ok(());
         };
         let (buf_tcp, conn) = tls.get_mut();
         while !buf_tcp.buffer().is_empty() {
             let mut slice = buf_tcp.buffer();
             match conn.read_tls(&mut slice) {
+                // `slice` is an in-memory buffer, so `Err` here is rustls backpressure
+                // ("received plaintext buffer full"), not a TLS protocol error.
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     Pin::new(&mut *buf_tcp).consume(n);
-                    if conn.process_new_packets().is_err() {
-                        break;
-                    }
+                    conn.process_new_packets()
+                        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
                 }
             }
         }
+        Ok(())
+    }
+
+    fn has_queued_tls_plaintext(&mut self) -> bool {
+        let Either::Right(tls) = &mut self.inner else {
+            return false;
+        };
+        matches!(
+            io::BufRead::fill_buf(&mut tls.get_mut().1.reader()),
+            Ok(b) if !b.is_empty()
+        )
     }
 
     fn account(&mut self, bytes: u64) {
@@ -209,7 +235,7 @@ impl Drop for Metered {
         let mut total = 0usize;
         let mut sink = [0u8; 4096];
         loop {
-            self.decrypt_buffered_tls();
+            let _ = self.decrypt_buffered_tls();
             let Either::Right(tls) = &mut self.inner else {
                 return;
             };
@@ -238,6 +264,12 @@ impl AsyncBufRead for Metered {
     fn poll_fill_buf(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<&[u8]>> {
         // `Metered` is `Unpin`, so `get_mut()` is safe.
         let this = self.get_mut();
+        if this.accounted == 0
+            && !this.has_queued_tls_plaintext()
+            && let Some(err) = this.tls_error.take()
+        {
+            return Poll::Ready(Err(err));
+        }
         let buf = ready!(Pin::new(&mut this.inner).poll_fill_buf(cx))?;
         if buf.len() > this.accounted {
             let fresh = (buf.len() - this.accounted) as u64;
@@ -263,6 +295,12 @@ impl AsyncRead for Metered {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
+        if self.accounted == 0
+            && !self.has_queued_tls_plaintext()
+            && let Some(err) = self.tls_error.take()
+        {
+            return Poll::Ready(Err(err));
+        }
         let before = buf.filled().len();
         let poll = Pin::new(&mut self.inner).poll_read(cx, buf);
         let read = buf.filled().len() - before;
@@ -771,6 +809,7 @@ impl Connection {
                 usage: endpoint.usage.clone(),
                 unpaid: 0,
                 accounted: 0,
+                tls_error: None,
                 link: Arc::new(Link::new()),
             },
             line: Vec::with_capacity(1024),
@@ -2045,27 +2084,134 @@ mod tests {
         let after_greeting = usage.used();
         conn.send_stat(&id).unwrap();
         conn.send_body(&id).unwrap();
+        // Follow with a second STAT so complete TLS records past the whole BODY are
+        // unambiguous in the socket peek buffer.
+        conn.send_stat(&id).unwrap();
         conn.flush().await.unwrap();
-        // Wait until both replies are in the socket, so reading the STAT reply pulls the
-        // whole BODY ciphertext into the `BufReader`.
+        let stat_len = format!("223 0 <{id}>\r\n").len();
+        let body_status_len = format!("222 0 <{id}>\r\n").len();
+        let expected_plain = stat_len + body_status_len + wire_len + stat_len;
+        // Wait until complete TLS records covering STAT + full BODY + trailing STAT are
+        // in the socket, so reading the first STAT pulls the entire BODY ciphertext into
+        // the `BufReader`.
         let Either::Right(tls) = &conn.stream.inner else {
             panic!("expected a TLS stream");
         };
+        let complete_tls_plaintext = |buf: &[u8]| -> usize {
+            let mut off = 0;
+            let mut plain = 0;
+            while buf.len() - off >= 5 {
+                let len = usize::from(u16::from_be_bytes([buf[off + 3], buf[off + 4]]));
+                if buf.len() - off < 5 + len {
+                    break;
+                }
+                // TLS 1.3 record payload = plaintext + 1-byte content type + 16-byte AEAD tag.
+                plain += len.saturating_sub(17);
+                off += 5 + len;
+            }
+            plain
+        };
         let mut peek = vec![0u8; READ_BUFFER_LEN];
         tokio::time::timeout(Duration::from_secs(5), async {
-            while tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap() < wire_len {
+            loop {
+                let n = tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap();
+                if complete_tls_plaintext(&peek[..n]) >= expected_plain {
+                    break;
+                }
                 tokio::task::yield_now().await;
             }
         })
         .await
-        .expect("BODY reply reaches the socket");
+        .expect("complete STAT and BODY TLS records reach the socket");
         conn.read_stat().await.unwrap();
         drop(conn);
         assert!(
-            usage.used() >= after_greeting + wire_len as u64,
+            usage.used() >= after_greeting + (stat_len + body_status_len + wire_len) as u64,
             "buffered TLS BODY ({wire_len} B) must be charged on close: got {} after_greeting={after_greeting}",
             usage.used()
         );
+    }
+
+    #[tokio::test]
+    async fn malformed_buffered_tls_record_fails_next_read_immediately() {
+        let server = LoopbackServer::start_tls(Vec::new()).await.unwrap();
+        let backend_addr = server.addr();
+        let relay_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = relay_listener.local_addr().unwrap();
+        let (inject_tx, inject_rx) = tokio::sync::oneshot::channel::<()>();
+        let relay = tokio::spawn(async move {
+            let (client_sock, _) = relay_listener.accept().await.unwrap();
+            let backend_sock = TcpStream::connect(backend_addr).await.unwrap();
+            let (mut c_read, mut c_write) = client_sock.into_split();
+            let (mut b_read, mut b_write) = backend_sock.into_split();
+            let c2b = tokio::spawn(async move {
+                let _ = tokio::io::copy(&mut c_read, &mut b_write).await;
+            });
+            let mut buf = [0u8; 4096];
+            let mut inject = inject_rx;
+            loop {
+                tokio::select! {
+                    _ = &mut inject => break,
+                    res = b_read.read(&mut buf) => match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if c_write.write_all(&buf[..n]).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            // Write a syntactically framed TLS record with corrupted ciphertext and hold
+            // the socket open silently so any socket wait would time out.
+            let mut bad = vec![0x17, 0x03, 0x03, 0x00, 0x20];
+            bad.extend_from_slice(&[0xde; 32]);
+            let _ = c_write.write_all(&bad).await;
+            let _ = c_write.flush().await;
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            c2b.abort();
+        });
+
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            relay_addr.port(),
+            TlsMode::Unverified,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let mut conn = Connection::connect(&endpoint).await.unwrap();
+        let _ = inject_tx.send(());
+
+        // Pull the malformed TLS record into the ciphertext `BufReader` below TLS.
+        let Either::Right(tls) = &mut conn.stream.inner else {
+            panic!("expected a TLS stream");
+        };
+        let mut peek = [0u8; 64];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while tls.get_ref().0.get_ref().peek(&mut peek).await.unwrap() < 37 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("malformed TLS record arrives at socket");
+        let n = tls.get_mut().0.fill_buf().await.unwrap().len();
+        assert!(n >= 37);
+
+        // `is_buffer_empty()` consumes the malformed record and retains the TLS error.
+        assert!(!conn.stream.is_buffer_empty());
+        assert!(conn.stream.tls_error.is_some());
+
+        // The next live read must surface the TLS error immediately without waiting on
+        // the silent socket.
+        let result = tokio::time::timeout(Duration::from_millis(200), conn.stream.fill_buf())
+            .await
+            .expect("retained TLS error must surface without waiting for socket timeout");
+        let err = result.expect_err("malformed TLS record must fail");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        relay.abort();
+        let _ = relay.await;
     }
 
     /// Connects over TLS, asks for one 32 KiB BODY and pulls its ciphertext into the
