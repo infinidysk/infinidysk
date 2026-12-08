@@ -13,7 +13,7 @@ pub struct Experiment {
 
 pub(crate) const IDLE_MEMORY_TRIM: &str = "idle-memory-trim";
 
-pub const EXPERIMENTS: [Experiment; 4] = [
+pub const EXPERIMENTS: [Experiment; 5] = [
     Experiment {
         name: IDLE_MEMORY_TRIM,
         title: "Release unused memory when idle",
@@ -33,6 +33,11 @@ pub const EXPERIMENTS: [Experiment; 4] = [
         name: "weight-large",
         title: "Large articles use a whole connection",
         description: "Articles of 2.1 MB or more count as a full connection's pipeline, so a deep pipeline cannot stack them on one connection. Matters most with a high pipeline depth.",
+    },
+    Experiment {
+        name: crate::client_delete::EXPERIMENT,
+        title: "Delete downloads from file managers",
+        description: "Lets WebDAV clients delete folders and files of downloads in categories no Arr uses. Deletes are permanent. Downloads an Arr imported, Arr categories and files being played cannot be deleted.",
     },
 ];
 

@@ -620,6 +620,14 @@ pub async fn serve_with(
         )
         .context("building the Arr client")?,
     );
+    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
+        vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
+            db: db.clone(),
+            config: Arc::clone(&config),
+            discovery: Arc::clone(&discovery),
+            handoff: Arc::clone(&handoff),
+        }));
+    }
     let cleanup_task = tokio::spawn(crate::cleanup::run(
         db.clone(),
         Arc::clone(&live.cleanup),

@@ -6,6 +6,7 @@ pub mod arr;
 pub mod auth;
 mod backup;
 mod cleanup;
+mod client_delete;
 pub mod config;
 mod confined;
 pub mod database;
