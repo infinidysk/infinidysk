@@ -10,7 +10,6 @@ use tokio::sync::RwLock;
 
 use crate::arr::Discovery;
 use crate::config::ConfigStore;
-use crate::handoff;
 
 pub const EXPERIMENT: &str = "client-delete";
 
@@ -18,7 +17,6 @@ pub struct Parts {
     pub db: Db,
     pub config: Arc<RwLock<ConfigStore>>,
     pub discovery: Arc<Discovery>,
-    pub handoff: Arc<handoff::Writer>,
 }
 
 /// The remover to install with [`infinidysk_vfs::Vfs::set_remover`].
@@ -46,26 +44,34 @@ async fn remove(
         return Ok(Removal::NotReady);
     };
     let protected = crate::arr::protected_folders(&used, &settings.sab.manual_category);
-    let category = item
-        .path
-        .split('/')
-        .filter(|p| !p.is_empty())
-        .nth(1)
-        .unwrap_or_default()
-        .to_lowercase();
-    if protected.contains(&category) {
+    // `/content/<category>/<job>/…`; `Vfs::remove` already refused anything shallower.
+    let parts_of: Vec<&str> = item.path.split('/').filter(|p| !p.is_empty()).collect();
+    let [_, category, job_name, ..] = parts_of.as_slice() else {
+        return Ok(Removal::Refused("categories cannot be deleted"));
+    };
+    let job_dir = format!("/content/{category}/{job_name}");
+    let job = parts.db.job_at(&job_dir).await?.map(|(id, _)| id);
+    // Like remove unread downloads: the folder, and the category the download came with,
+    // which differs when an Arr sent `*` or none and the manual category was renamed since.
+    let history_category = match job {
+        Some(id) => parts.db.history_entry(id).await?.map(|h| h.category),
+        None => None,
+    };
+    if protected.contains(&category.to_lowercase())
+        || history_category.is_some_and(|c| protected.contains(&c.to_lowercase()))
+    {
         return Ok(Removal::Refused("an Arr uses this category"));
     }
     let stats = parts.db.subtree_stats(item.id).await?;
-    // Only a job folder has a job; deleting files in it keeps the history row.
-    let job = parts.db.job_at(&item.path).await?;
     match parts.db.delete_unowned_exact(item.id).await? {
         UnownedDelete::Removed => {}
         UnownedDelete::NotFound => return Ok(Removal::NotFound),
         UnownedDelete::Owned => return Ok(Removal::Refused("an Arr imported this download")),
     }
     // A job whose download folder is gone reports as failed; the client meant it gone.
-    if let Some((job, _)) = job
+    // Deleting files in the folder keeps the row.
+    if item.path == job_dir
+        && let Some(job) = job
         && let Err(e) = parts.db.delete_history(&[job]).await
     {
         tracing::warn!(
@@ -75,8 +81,6 @@ async fn remove(
              it shows as failed"
         );
     }
-    // Its STRM handoffs go now, not at the daily sweep.
-    parts.handoff.sweep(&parts.db).await;
     tracing::info!(
         path = %item.path,
         client,

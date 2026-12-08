@@ -625,7 +625,6 @@ pub async fn serve_with(
             db: db.clone(),
             config: Arc::clone(&config),
             discovery: Arc::clone(&discovery),
-            handoff: Arc::clone(&handoff),
         }));
     }
     let cleanup_task = tokio::spawn(crate::cleanup::run(

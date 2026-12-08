@@ -19,7 +19,7 @@ use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, T
 use infinidysk_queue::Queue;
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{LoopbackServer, post};
-use infinidysk_vfs::Vfs;
+use infinidysk_vfs::{Delivery, Node, Origin, Removal, Vfs};
 use infinidysk_webdav::{Access, Auth, WebDav, router, sign_view, strm_key};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
@@ -573,6 +573,26 @@ async fn deleted_completed_links_go_while_content_stays() {
     }
     let r = send(&app, "GET", "/content/tv/my%20job/a.mkv", &auth, Vec::new()).await;
     assert!(body(r).await == data, "content stays readable");
+}
+
+/// With client deletes on, a download someone is reading answers `423` until they stop.
+#[tokio::test]
+async fn a_download_being_read_is_locked_against_deletes() {
+    let data = vec![7; ARTICLE + 5];
+    let (_server, app, file, _, vfs) = setup(&data).await;
+    vfs.set_remover(Box::new(|_, _| Box::pin(async { Ok(Removal::Removed) })));
+    let auth = [("authorization", BASIC)];
+    let origin = Origin {
+        delivery: Delivery::WebDav,
+        client: "test".into(),
+        player: None,
+    };
+    let reader = vfs.open(&Node::Item(file), origin).await.unwrap().unwrap();
+    let r = send(&app, "DELETE", "/content/tv/my%20job", &auth, Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::LOCKED);
+    drop(reader);
+    let r = send(&app, "DELETE", "/content/tv/my%20job", &auth, Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
 }
 
 #[tokio::test]

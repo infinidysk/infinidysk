@@ -82,6 +82,17 @@ async fn fake_radarr(State(app): State<SocketAddr>, req: Request) -> Json<Value>
 
 /// A finished download `/content/<cat>/<folder>` holding `names`, with its history row.
 async fn download(db: &Db, cat: &str, folder: &str, names: &[&str]) -> (JobId, Item, Vec<Item>) {
+    download_as(db, cat, cat, folder, names).await
+}
+
+/// Like [`download`], with `sent_as` as the category its history row names.
+async fn download_as(
+    db: &Db,
+    cat: &str,
+    sent_as: &str,
+    folder: &str,
+    names: &[&str],
+) -> (JobId, Item, Vec<Item>) {
     let path = format!("/content/{cat}");
     let category = if let Some(found) = db.item_by_path(&path).await.unwrap() {
         found
@@ -108,7 +119,7 @@ async fn download(db: &Db, cat: &str, folder: &str, names: &[&str]) -> (JobId, I
         created_at: infinidysk_db::now_ms(),
         file_name: format!("{folder}.nzb"),
         job_name: folder.to_owned(),
-        category: cat.to_owned(),
+        category: sent_as.to_owned(),
         status: JobStatus::Completed,
         total_bytes: 1,
         download_seconds: 1,
@@ -161,12 +172,6 @@ async fn start(
         let cancel = cancel.clone();
         async move { serve(listener, &boot, vars, cancel).await }
     });
-    // Startup takes the listener over once the database is ready.
-    let deadline = Instant::now() + Duration::from_secs(20);
-    while TcpStream::connect(addr).await.is_err() {
-        assert!(Instant::now() < deadline, "the server never answered");
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
     (addr, server, cancel)
 }
 
@@ -188,6 +193,8 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
         download(&db, "backlog", "several", &["a.mkv", "b.mkv"]).await;
     let (_, owned_dir, owned) = download(&db, "backlog", "owned", &["a.mkv"]).await;
     let (_, arr_dir, _) = download(&db, "movies", "arr", &["a.mkv"]).await;
+    // Sent with the Arr's category but stored under another folder.
+    let (_, moved_dir, _) = download_as(&db, "renamed", "movies", "moved", &["a.mkv"]).await;
 
     let (addr, server, cancel) = start(&root).await;
 
@@ -236,6 +243,9 @@ async fn deletes_only_downloads_no_arr_uses_and_only_what_is_named() {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     assert!(exists(&arr_dir).await);
+    let (code, _) = delete(addr, "/content/renamed/moved").await;
+    assert_eq!(code, "HTTP/1.1 403 Forbidden");
+    assert!(exists(&moved_dir).await);
 
     // Categories and what an Arr imported stay.
     let (code, _) = delete(addr, "/content/backlog").await;
