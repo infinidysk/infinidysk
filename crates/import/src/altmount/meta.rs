@@ -1,0 +1,697 @@
+//! altmount `.meta` files: reading both formats and turning one into a [`FileMeta`].
+//!
+//! v1 is a raw `FileMetadata` with its segments inline. v3 starts with [`MAGIC_V3`] and
+//! points at a release's shared zstd [`NzbStore`] through refs and runs. Both list the
+//! file's segments in order, each with the inclusive range of its decoded bytes the
+//! file uses.
+
+use std::fs::File;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
+use prost::Message as _;
+
+use super::Paths;
+use super::proto::{
+    ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata, NzbStore,
+    SegmentData, SegmentRef, SegmentRun,
+};
+
+/// Starts every v3 `.meta`. Its first byte is no valid protobuf tag, so v1 never does.
+const MAGIC_V3: [u8; 5] = [0, b'A', b'M', b'3', 1];
+/// Message-ID prefix of a segment standing in for an article the NZB never listed.
+const PLACEHOLDER: &str = "altmount-gap-";
+/// Largest `.meta` or `.nzbz` read. A store holds about 80 bytes per segment, so this
+/// is far above a season pack of 100 GB.
+const MAX_FILE: u64 = 64 << 20;
+/// Largest decompressed store.
+const MAX_STORE: usize = 512 << 20;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Format {
+    V1,
+    V3,
+}
+
+/// Why a file is not carried over yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum Skip {
+    RcloneCrypt,
+    HeaderEncryption,
+    Aes,
+    Nested,
+    Clips,
+}
+
+impl Skip {
+    #[must_use]
+    pub const fn reason(self) -> &'static str {
+        match self {
+            Self::RcloneCrypt => "rclone crypt",
+            Self::HeaderEncryption => "header encryption",
+            Self::Aes => "AES-encrypted archive member (not yet supported)",
+            Self::Nested => "archive inside an archive (not yet supported)",
+            Self::Clips => "disc image joined from several clips",
+        }
+    }
+}
+
+/// What a `.meta` file becomes.
+#[derive(Debug)]
+pub enum Outcome {
+    /// Ready to write.
+    File(FileMeta),
+    /// altmount did not record the decoded segment sizes, or where a run of segments
+    /// starts in its volume. One article header per run tells the import.
+    Probe,
+    Skipped(Skip),
+    /// The file cannot be carried over; the reason names no file.
+    Failed(&'static str),
+}
+
+/// One segment as the `.meta` lists it.
+#[derive(Clone, Debug)]
+struct Seg {
+    id: String,
+    size: u32,
+    /// Inclusive range of the decoded bytes the file uses.
+    start: u64,
+    end: u64,
+    /// v3: `(file entry, index in it)` in the store.
+    at: Option<(u32, u32)>,
+    /// Whether `size` is the decoded size rather than the NZB's encoded `bytes`.
+    decoded: bool,
+}
+
+impl Seg {
+    fn new(id: String, size: i64, start: i64, end: i64) -> Result<Self, &'static str> {
+        const RANGE: &str = "a segment size or range is out of bounds";
+        let size = u32::try_from(size).map_err(|_| RANGE)?;
+        let start = u64::try_from(start).map_err(|_| RANGE)?;
+        let end = u64::try_from(end).map_err(|_| RANGE)?;
+        if size == 0 || start > end || end >= u64::from(size) {
+            return Err(RANGE);
+        }
+        Ok(Self {
+            id,
+            size,
+            start,
+            end,
+            at: None,
+            decoded: true,
+        })
+    }
+
+    fn whole(&self) -> bool {
+        self.start == 0 && self.end + 1 == u64::from(self.size)
+    }
+
+    fn len(&self) -> u64 {
+        self.end + 1 - self.start
+    }
+}
+
+/// A store's segments in flat order, with their place in its file entries.
+struct Flat {
+    /// `(message-id, encoded bytes, file entry, index in it)`.
+    segments: Vec<(String, i64, u32, u32)>,
+    /// Segments in each file entry.
+    entries: Vec<u32>,
+}
+
+impl Flat {
+    fn new(store: NzbStore) -> Result<Self, &'static str> {
+        const LARGE: &str = "the shared store is too large";
+        let (mut segments, mut entries) = (Vec::new(), Vec::new());
+        for (entry, file) in store.files.into_iter().enumerate() {
+            let entry = u32::try_from(entry).map_err(|_| LARGE)?;
+            entries.push(u32::try_from(file.segments.len()).map_err(|_| LARGE)?);
+            for (i, s) in file.segments.into_iter().enumerate() {
+                let i = u32::try_from(i).map_err(|_| LARGE)?;
+                segments.push((s.id, s.bytes, entry, i));
+            }
+        }
+        Ok(Self { segments, entries })
+    }
+
+    fn get(&self, index: i64, decoded: i64) -> Result<Seg, &'static str> {
+        let (id, bytes, entry, i) = usize::try_from(index)
+            .ok()
+            .and_then(|i| self.segments.get(i))
+            .ok_or("a segment points outside its shared store")?;
+        let size = if decoded == 0 { *bytes } else { decoded };
+        let mut seg = Seg::new(id.clone(), size, 0, size - 1)?;
+        seg.at = Some((*entry, *i));
+        seg.decoded = decoded != 0;
+        Ok(seg)
+    }
+
+    fn entry_len(&self, entry: u32) -> usize {
+        usize::try_from(entry)
+            .ok()
+            .and_then(|e| self.entries.get(e))
+            .and_then(|&n| usize::try_from(n).ok())
+            .unwrap_or(0)
+    }
+
+    fn by_ref(&self, r: &SegmentRef) -> Result<Seg, &'static str> {
+        let whole = self.get(r.store_index, r.decoded_bytes)?;
+        let mut seg = Seg::new(
+            whole.id,
+            i64::from(whole.size),
+            r.start_offset,
+            r.end_offset,
+        )?;
+        seg.at = whole.at;
+        seg.decoded = whole.decoded;
+        Ok(seg)
+    }
+
+    fn by_run(&self, run: &SegmentRun, out: &mut Vec<(i64, Seg)>) -> Result<(), &'static str> {
+        let end = run
+            .base_store_index
+            .checked_add(run.count)
+            .filter(|&end| {
+                run.count >= 0 && usize::try_from(end).is_ok_and(|e| e <= self.segments.len())
+            })
+            .ok_or("a segment points outside its shared store")?;
+        for index in run.base_store_index..end {
+            out.push((index, self.get(index, run.decoded_bytes)?));
+        }
+        Ok(())
+    }
+}
+
+/// The last store read: the `.meta` files of one release sit together.
+// ponytail: one entry. A walk that interleaves releases rereads stores; keep a small LRU
+// if a survey of a large library shows it.
+#[derive(Default)]
+pub struct Stores {
+    last: Option<(PathBuf, Arc<Flat>)>,
+}
+
+impl Stores {
+    fn get(&mut self, path: &Path) -> Result<Arc<Flat>, &'static str> {
+        const MISSING: &str = "its shared store is missing or unreadable";
+        if let Some((p, flat)) = &self.last
+            && p == path
+        {
+            return Ok(Arc::clone(flat));
+        }
+        let compressed = read_limited(path).map_err(|_| MISSING)?;
+        let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
+        let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
+        let flat = Arc::new(Flat::new(store)?);
+        self.last = Some((path.to_owned(), Arc::clone(&flat)));
+        Ok(flat)
+    }
+}
+
+/// `compressed` decoded, or `None` when it is no zstd frame or decodes past `limit` bytes.
+fn decompress(compressed: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let mut raw = Vec::new();
+    zstd::stream::read::Decoder::new(compressed)
+        .ok()?
+        .take(u64::try_from(limit).ok()? + 1)
+        .read_to_end(&mut raw)
+        .ok()?;
+    (raw.len() <= limit).then_some(raw)
+}
+
+fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    File::open(path)?
+        .take(MAX_FILE + 1)
+        .read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_FILE {
+        return Err(std::io::Error::other("file too large"));
+    }
+    Ok(bytes)
+}
+
+/// Reads a `.meta` file.
+pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
+    const BAD: &str = "unreadable metadata";
+    let bytes = read_limited(path).map_err(|_| BAD)?;
+    let (format, body) = match bytes.strip_prefix(&MAGIC_V3) {
+        Some(body) => (Format::V3, body),
+        None => (Format::V1, bytes.as_slice()),
+    };
+    let meta = FileMetadata::decode(body).map_err(|_| BAD)?;
+    Ok((format, meta))
+}
+
+/// What `meta` becomes; `stores` and `paths` resolve a v3 store.
+pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: &Paths) -> Outcome {
+    match meta.encryption {
+        ENCRYPTION_NONE => {}
+        ENCRYPTION_RCLONE => return Outcome::Skipped(Skip::RcloneCrypt),
+        ENCRYPTION_HEADERS => return Outcome::Skipped(Skip::HeaderEncryption),
+        ENCRYPTION_AES => return Outcome::Skipped(Skip::Aes),
+        _ => return Outcome::Failed("unknown encryption"),
+    }
+    if !meta.nested_sources.is_empty() {
+        return Outcome::Skipped(Skip::Nested);
+    }
+    if meta.clip_boundaries.len() > 1 {
+        return Outcome::Skipped(Skip::Clips);
+    }
+    let resolved = match format {
+        Format::V1 => inline(&meta.segment_data).map(|s| (s, None)),
+        Format::V3 => resolve(meta, stores, paths).map(|(s, flat)| (s, Some(flat))),
+    };
+    match resolved.and_then(|(segs, flat)| layout(meta, &segs, flat.as_deref())) {
+        Ok(outcome) => outcome,
+        Err(reason) => Outcome::Failed(reason),
+    }
+}
+
+fn inline(segments: &[SegmentData]) -> Result<Vec<Seg>, &'static str> {
+    segments
+        .iter()
+        .map(|s| Seg::new(s.id.clone(), s.segment_size, s.start_offset, s.end_offset))
+        .collect()
+}
+
+/// v3 segments in file order. Refs alone and runs alone keep their order; altmount writes
+/// both only for strictly increasing store indices, so a mix merges by index.
+fn resolve(
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+) -> Result<(Vec<Seg>, Arc<Flat>), &'static str> {
+    let path = paths
+        .local(&meta.store_ref)
+        .ok_or("its shared store is outside the altmount folder")?;
+    let flat = stores.get(&path)?;
+    let mut indexed = Vec::with_capacity(meta.segment_refs.len());
+    for r in &meta.segment_refs {
+        indexed.push((r.store_index, flat.by_ref(r)?));
+    }
+    if !meta.segment_runs.is_empty() {
+        for run in &meta.segment_runs {
+            flat.by_run(run, &mut indexed)?;
+        }
+        if !meta.segment_refs.is_empty() {
+            indexed.sort_by_key(|(index, _)| *index);
+        }
+    }
+    Ok((indexed.into_iter().map(|(_, s)| s).collect(), flat))
+}
+
+/// Missing segment indices: placeholders and recorded holes.
+fn missing(meta: &FileMetadata, segs: &[Seg]) -> Result<Vec<u32>, &'static str> {
+    const HOLE: &str = "a recorded hole lies outside the file's segments";
+    let mut missing: Vec<u32> = segs
+        .iter()
+        .enumerate()
+        .filter(|(_, s)| s.id.starts_with(PLACEHOLDER))
+        .filter_map(|(i, _)| u32::try_from(i).ok())
+        .collect();
+    for hole in &meta.known_holes {
+        let end = hole.start_segment.checked_add(hole.count).ok_or(HOLE)?;
+        if hole.start_segment < 0
+            || hole.count < 0
+            || usize::try_from(end).map_err(|_| HOLE)? > segs.len()
+        {
+            return Err(HOLE);
+        }
+        for i in hole.start_segment..end {
+            missing.push(u32::try_from(i).map_err(|_| HOLE)?);
+        }
+    }
+    missing.sort_unstable();
+    missing.dedup();
+    Ok(missing)
+}
+
+/// Whether every size but the last is one size `part` and the last is no larger.
+fn uniform(sizes: &[u32]) -> Option<u32> {
+    let (&last, body) = sizes.split_last()?;
+    let part = body.first().copied().unwrap_or(last);
+    (body.iter().all(|&s| s == part) && last <= part).then_some(part)
+}
+
+fn segment(s: &Seg) -> Segment {
+    Segment {
+        id: if s.id.starts_with(PLACEHOLDER) {
+            String::new()
+        } else {
+            s.id.clone()
+        },
+        size: s.size,
+        fallbacks: Vec::new(),
+    }
+}
+
+fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outcome, &'static str> {
+    const SIZE: &str = "the segment ranges do not add up to the file size";
+    let size = u64::try_from(meta.file_size).map_err(|_| SIZE)?;
+    if segs.is_empty() {
+        return Err("the file has no segments");
+    }
+    let missing = missing(meta, segs)?;
+    let used: u64 = segs.iter().map(Seg::len).sum();
+    let whole_entry = match flat {
+        // One whole file entry, in order.
+        Some(flat) => {
+            segs.iter().enumerate().all(|(i, s)| {
+                s.at.is_some_and(|(entry, at)| {
+                    entry == segs[0].at.map_or(u32::MAX, |a| a.0)
+                        && usize::try_from(at).is_ok_and(|at| at == i)
+                })
+            }) && segs[0]
+                .at
+                .is_some_and(|(entry, _)| flat.entry_len(entry) == segs.len())
+        }
+        None => true,
+    };
+    if whole_entry && segs.iter().all(Seg::whole) {
+        if used != size || !segs.iter().all(|s| s.decoded) {
+            return Ok(Outcome::Probe);
+        }
+        let sizes: Vec<u32> = segs.iter().map(|s| s.size).collect();
+        let segments = Segments {
+            items: segs.iter().map(segment).collect(),
+            sizes_trusted: uniform(&sizes).is_some(),
+            missing,
+            corrupt: Vec::new(),
+        };
+        return Ok(Outcome::File(FileMeta::Nzb(NzbFile {
+            segments,
+            proof: None,
+        })));
+    }
+    // An archive member: split where a segment is cut or the volume changes.
+    let Some(flat) = flat else {
+        if used != size {
+            return Err(SIZE);
+        }
+        // v1 never recorded where a run starts in its volume.
+        return Ok(Outcome::Probe);
+    };
+    if !segs.iter().all(|s| s.decoded) {
+        return Ok(Outcome::Probe);
+    }
+    if used != size {
+        return Err(SIZE);
+    }
+    // altmount posts every article of a release at one size; the last of each volume
+    // may be shorter.
+    let last = |s: &Seg| {
+        s.at.is_some_and(|(e, i)| usize::try_from(i).is_ok_and(|i| i + 1 == flat.entry_len(e)))
+    };
+    let mut parts_sizes = segs.iter().filter(|s| !last(s)).map(|s| s.size);
+    let part = parts_sizes.next();
+    if part.is_some_and(|p| parts_sizes.any(|s| s != p))
+        || segs
+            .iter()
+            .any(|s| last(s) && part.is_some_and(|p| s.size > p))
+    {
+        return Ok(Outcome::Probe);
+    }
+    let mut runs: Vec<Vec<(usize, &Seg)>> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let joins = runs.last().and_then(|r| r.last()).is_some_and(|(_, prev)| {
+            s.start == 0
+                && prev.end + 1 == u64::from(prev.size)
+                && matches!((prev.at, s.at), (Some((pe, pi)), Some((e, si))) if pe == e && pi + 1 == si)
+        });
+        match runs.last_mut() {
+            Some(run) if joins => run.push((i, s)),
+            _ => runs.push(vec![(i, s)]),
+        }
+    }
+    let count = runs.len();
+    let mut parts = Vec::with_capacity(count);
+    for (n, run) in runs.into_iter().enumerate() {
+        let (first_index, first) = run[0];
+        let at = first.at.map_or(0, |a| a.1);
+        let offset = match part {
+            Some(p) => u64::from(at) * u64::from(p),
+            None if at == 0 => 0,
+            None => return Ok(Outcome::Probe),
+        };
+        let span: u64 = run.iter().map(|(_, s)| u64::from(s.size)).sum();
+        let tail = run.last().map_or(0, |(_, s)| u64::from(s.size) - s.end - 1);
+        let local = |i: u32| {
+            usize::try_from(i)
+                .ok()
+                .and_then(|i| i.checked_sub(first_index))
+                .filter(|&i| i < run.len())
+                .and_then(|i| u32::try_from(i).ok())
+        };
+        parts.push(FilePart {
+            segments: Segments {
+                items: run.iter().map(|(_, s)| segment(s)).collect(),
+                sizes_trusted: true,
+                missing: missing.iter().filter_map(|&i| local(i)).collect(),
+                corrupt: Vec::new(),
+            },
+            offset,
+            data: ByteRange {
+                start: offset + first.start,
+                end: offset + span - tail,
+            },
+            split_after: n + 1 < count,
+            proof: None,
+        });
+    }
+    Ok(Outcome::File(FileMeta::Multipart(MultipartFile {
+        parts,
+        crypt: None,
+    })))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::altmount::proto::{HoleRun, NzbFileEntry, NzbSeg};
+
+    fn dir() -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-altmount-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join(".nzbs")).unwrap();
+        dir
+    }
+
+    fn paths(dir: &Path) -> Paths {
+        Paths {
+            dir: dir.to_owned(),
+            seen_as: PathBuf::from("/config"),
+        }
+    }
+
+    fn write_store(dir: &Path, sizes: &[i64]) {
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                subject: String::new(),
+                poster: String::new(),
+                date: 0,
+                groups: Vec::new(),
+                segments: sizes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &bytes)| NzbSeg {
+                        id: format!("s-{i}@test"),
+                        number: i32::try_from(i + 1).unwrap(),
+                        bytes,
+                    })
+                    .collect(),
+            }],
+        };
+        let bytes = zstd::bulk::compress(&store.encode_to_vec(), 3).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), bytes).unwrap();
+    }
+
+    fn v3(refs: Vec<SegmentRef>, runs: Vec<SegmentRun>, size: i64) -> FileMetadata {
+        FileMetadata {
+            file_size: size,
+            store_ref: "/config/.nzbs/1.nzbz".to_owned(),
+            segment_refs: refs,
+            segment_runs: runs,
+            ..FileMetadata::default()
+        }
+    }
+
+    fn failed(format: Format, meta: &FileMetadata, dir: &Path) -> &'static str {
+        match convert(format, meta, &mut Stores::default(), &paths(dir)) {
+            Outcome::Failed(reason) => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn unreadable_metadata_fails_alone() {
+        let dir = dir();
+        for (name, bytes) in [
+            ("a.meta", b"\xff\xff\xff".as_slice()),
+            ("b.meta", b"\0AM3\x01\xff\xff".as_slice()),
+        ] {
+            std::fs::write(dir.join(name), bytes).unwrap();
+            assert_eq!(read(&dir.join(name)).unwrap_err(), "unreadable metadata");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_outside_the_folder_or_missing_fails() {
+        let dir = dir();
+        let mut meta = v3(
+            Vec::new(),
+            vec![SegmentRun {
+                base_store_index: 0,
+                count: 1,
+                decoded_bytes: 10,
+            }],
+            10,
+        );
+        assert_eq!(
+            failed(Format::V3, &meta, &dir),
+            "its shared store is missing or unreadable"
+        );
+        meta.store_ref = "/elsewhere/1.nzbz".to_owned();
+        assert_eq!(
+            failed(Format::V3, &meta, &dir),
+            "its shared store is outside the altmount folder"
+        );
+        meta.store_ref = "/config/../1.nzbz".to_owned();
+        assert_eq!(
+            failed(Format::V3, &meta, &dir),
+            "its shared store is outside the altmount folder"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_store_that_decodes_past_the_limit_is_refused() {
+        let bomb = zstd::bulk::compress(&vec![0; 1 << 20], 19).unwrap();
+        assert!(bomb.len() < 1 << 10);
+        assert!(decompress(&bomb, 1 << 19).is_none());
+        assert_eq!(decompress(&bomb, 1 << 20).unwrap().len(), 1 << 20);
+        assert!(decompress(b"not zstd", 1 << 20).is_none());
+    }
+
+    #[test]
+    fn indices_outside_the_store_fail_without_looping() {
+        let dir = dir();
+        write_store(&dir, &[100, 100]);
+        let run = |base, count| SegmentRun {
+            base_store_index: base,
+            count,
+            decoded_bytes: 10,
+        };
+        for runs in [
+            vec![run(0, i64::MAX)],
+            vec![run(i64::MAX, 2)],
+            vec![run(1, 2)],
+            vec![run(0, -1)],
+        ] {
+            assert_eq!(
+                failed(Format::V3, &v3(Vec::new(), runs, 20), &dir),
+                "a segment points outside its shared store"
+            );
+        }
+        let r = SegmentRef {
+            store_index: 2,
+            start_offset: 0,
+            end_offset: 9,
+            decoded_bytes: 10,
+        };
+        assert_eq!(
+            failed(Format::V3, &v3(vec![r], Vec::new(), 10), &dir),
+            "a segment points outside its shared store"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn bad_ranges_holes_and_sizes_fail() {
+        const RANGE: &str = "a segment size or range is out of bounds";
+        let dir = dir();
+        let seg = |size, start, end| SegmentData {
+            segment_size: size,
+            start_offset: start,
+            end_offset: end,
+            id: "a@test".to_owned(),
+        };
+        let v1 = |segments: Vec<SegmentData>, size| FileMetadata {
+            file_size: size,
+            segment_data: segments,
+            ..FileMetadata::default()
+        };
+        assert_eq!(failed(Format::V1, &v1(vec![seg(-1, 0, 0)], 1), &dir), RANGE);
+        assert_eq!(
+            failed(Format::V1, &v1(vec![seg(10, 0, 10)], 10), &dir),
+            RANGE
+        );
+        assert_eq!(
+            failed(Format::V1, &v1(vec![seg(10, 5, 4)], 10), &dir),
+            RANGE
+        );
+        assert_eq!(
+            failed(Format::V1, &v1(Vec::new(), 0), &dir),
+            "the file has no segments"
+        );
+        let mut holed = v1(vec![seg(10, 0, 9)], 10);
+        holed.known_holes = vec![HoleRun {
+            start_segment: 0,
+            count: 2,
+        }];
+        assert_eq!(
+            failed(Format::V1, &holed, &dir),
+            "a recorded hole lies outside the file's segments"
+        );
+        holed.known_holes = vec![HoleRun {
+            start_segment: i64::MAX,
+            count: 2,
+        }];
+        assert_eq!(
+            failed(Format::V1, &holed, &dir),
+            "a recorded hole lies outside the file's segments"
+        );
+        // A cut segment whose ranges miss the file size.
+        assert_eq!(
+            failed(Format::V1, &v1(vec![seg(10, 2, 9)], 10), &dir),
+            "the segment ranges do not add up to the file size"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn mixed_refs_and_runs_merge_by_store_index() {
+        let dir = dir();
+        write_store(&dir, &[200, 200, 200, 200]);
+        // Runs for whole segments 0..2, a cut ref for segment 2 written first.
+        let meta = v3(
+            vec![SegmentRef {
+                store_index: 2,
+                start_offset: 0,
+                end_offset: 49,
+                decoded_bytes: 100,
+            }],
+            vec![SegmentRun {
+                base_store_index: 0,
+                count: 2,
+                decoded_bytes: 100,
+            }],
+            250,
+        );
+        let Outcome::File(FileMeta::Multipart(file)) =
+            convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir))
+        else {
+            panic!()
+        };
+        let ids: Vec<_> = file.parts[0]
+            .segments
+            .items
+            .iter()
+            .map(|s| s.id.as_str())
+            .collect();
+        assert_eq!(ids, ["s-0@test", "s-1@test", "s-2@test"]);
+        assert_eq!(file.parts[0].data, ByteRange { start: 0, end: 250 });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+}
