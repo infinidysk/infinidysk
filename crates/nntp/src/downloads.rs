@@ -87,6 +87,11 @@ struct DemandState {
     blocked_leader: Option<(u64, Weak<DemandInner>)>,
 }
 
+/// Serializes [`Demand::follow`] cycle checks with linking, so two concurrent joins
+/// cannot each pass the check and close a cycle together. Unlinking never creates a
+/// cycle, so `unfollow` does not take it.
+static FOLLOW_LINKING: Mutex<()> = Mutex::new(());
+
 /// Active claim keeping a [`Demand`] in the blocking lane until dropped.
 #[derive(Debug)]
 pub struct Blocker(Option<Demand>);
@@ -212,9 +217,19 @@ impl Demand {
     /// Links this fetch to `leader`, a shared flight it joined. While the returned
     /// [`FollowGuard`] is alive, blocking this fetch also blocks `leader`; dropping the
     /// guard (or cancelling this fetch's [`Blocker`]) releases the claim on `leader`.
+    ///
+    /// A link that would close a follow cycle (`leader` already follows this fetch,
+    /// directly or through other flights) is refused, so a claim can never feed back
+    /// into itself and outlive the reader that made it.
     #[must_use]
     pub fn follow(&self, leader: &Self) -> FollowGuard {
         if Arc::ptr_eq(&self.0, &leader.0) {
+            return FollowGuard(None);
+        }
+        let linking = FOLLOW_LINKING
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if leader.follows(self) {
             return FollowGuard(None);
         }
         let (token, needs_block, old_leader) = {
@@ -231,6 +246,7 @@ impl Demand {
             drop(state);
             (token, blocking, old)
         };
+        drop(linking);
         if let Some(old) = old_leader {
             old.dec_blocker();
         }
@@ -238,6 +254,27 @@ impl Demand {
             self.attach_leader_blocker(leader, token);
         }
         FollowGuard(Some((self.clone(), token)))
+    }
+
+    /// Whether this fetch reaches `target` through its chain of followed leaders.
+    /// Callers hold the follow linking lock, under which the chain stays acyclic.
+    fn follows(&self, target: &Self) -> bool {
+        let mut next = self
+            .lock()
+            .following
+            .as_ref()
+            .and_then(|(_, weak)| weak.upgrade());
+        while let Some(inner) = next {
+            if Arc::ptr_eq(&inner, &target.0) {
+                return true;
+            }
+            next = Self(inner)
+                .lock()
+                .following
+                .as_ref()
+                .and_then(|(_, weak)| weak.upgrade());
+        }
+        false
     }
 
     /// Stops forwarding blocking state to any followed leader and releases any active
@@ -1148,14 +1185,28 @@ mod tests {
         drop(older.await.unwrap());
         assert_eq!(downloads.available_permits(), 1, "no slot leaked");
 
-        // Mutual follow uses weak links so dropping both leaks nothing.
+        // A link closing a follow cycle is refused, so a claim cannot feed back into
+        // itself; weak links mean dropping everything leaks nothing.
         let a = Demand::read_ahead();
         let b = Demand::read_ahead();
+        let c = Demand::read_ahead();
         let weak_a = Arc::downgrade(&a.0);
         let weak_b = Arc::downgrade(&b.0);
         let ga = a.follow(&b);
         let gb = b.follow(&a);
-        drop((ga, gb, a, b));
+        let gc = b.follow(&c);
+        let gca = c.follow(&a);
+        let blocker = a.block();
+        assert!(
+            b.is_blocking() && c.is_blocking(),
+            "claim reaches every leader"
+        );
+        drop(blocker);
+        assert!(
+            !a.is_blocking() && !b.is_blocking() && !c.is_blocking(),
+            "no claim outlives the reader"
+        );
+        drop((ga, gb, gc, gca, a, b, c));
         assert!(weak_a.upgrade().is_none(), "no Arc cycle on a");
         assert!(weak_b.upgrade().is_none(), "no Arc cycle on b");
     }
