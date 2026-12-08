@@ -17,10 +17,12 @@ env:
   IMAGE: ghcr.io/infinidysk/infinidysk-next
 
 jobs:
-  # A scheduled run skips a commit `nightly` already carries; a manual run always builds.
+  # A scheduled run skips when `nightly` already carries this commit or only non-image files
+  # (docs, charts, workflows) changed since then; a manual run always builds.
   changed:
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: read
@@ -28,6 +30,11 @@ jobs:
       build: ${{ steps.check.outputs.build }}
       label: ${{ steps.check.outputs.label }}
     steps:
+      - if: github.event_name == 'schedule'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -46,9 +53,27 @@ jobs:
           if [[ "$published" == "$GITHUB_SHA" ]]; then
             echo "nightly already carries $GITHUB_SHA"
             echo "build=false" >> "$GITHUB_OUTPUT"
-          else
-            echo "build=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          if [[ "$published" =~ ^[0-9a-f]{40}$ ]] && git cat-file -e "$published^{commit}" 2>/dev/null; then
+            paths=$(mktemp)
+            trap 'rm -f "$paths"' EXIT
+            git diff --no-renames --name-only -z "$published" "$GITHUB_SHA" > "$paths"
+            re_image='^(crates/|vendor/|providers/|release-keys/|ui/|\.cargo/|(.*/)?Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|version\.txt$|CHANGELOG\.md$|Dockerfile$|\.dockerignore$|\.github/workflows/nightly\.yml$)'
+            changed=false
+            while IFS= read -r -d '' path; do
+              if [[ "$path" =~ $re_image ]]; then
+                changed=true
+                break
+              fi
+            done < "$paths"
+            if [[ "$changed" == "false" ]]; then
+              echo "no image-affecting files changed between $published and $GITHUB_SHA"
+              echo "build=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "build=true" >> "$GITHUB_OUTPUT"
 
   image:
     needs: changed
@@ -62,6 +87,7 @@ jobs:
           - runner: ubuntu-26.04-arm
             platform: linux/arm64
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     permissions:
       contents: read
       packages: write
@@ -98,6 +124,7 @@ jobs:
   image-manifest:
     needs: image
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       packages: write
@@ -106,7 +133,6 @@ jobs:
         with:
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io

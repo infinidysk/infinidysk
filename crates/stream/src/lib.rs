@@ -18,12 +18,15 @@ use futures_util::FutureExt;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
-use infinidysk_nntp::{Client, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload};
+use infinidysk_nntp::{
+    Blocker, Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
+};
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio::time::{Instant, Sleep, sleep_until};
 
+use cache::Priority;
 pub use cache::{Cache, CacheConfig, CacheStats, DiskConfig};
 pub use disk::{DiskStats, free_space};
 pub use gaps::Gaps;
@@ -344,6 +347,10 @@ struct Fetch {
     partial: Option<Partial>,
     /// Its lease's [`Lease::urgent`], until fired.
     urgent: Option<Arc<Notify>>,
+    /// Promotes this fetch from read-ahead to blocking when the reader reaches it.
+    demand: Option<Demand>,
+    /// Active blocking claim held while this reader waits on this fetch.
+    blocker: Option<Blocker>,
     /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
     /// Its [`Hole::fills`].
@@ -804,6 +811,16 @@ impl SegmentReader {
                 self.next,
                 self.strict,
             );
+            let (mode, demand, blocker) = if strict {
+                (Mode::Strict, None, None)
+            } else if index == read_index {
+                let demand = Demand::read_ahead();
+                let blocker = demand.block();
+                (Mode::Stream(demand.clone()), Some(demand), Some(blocker))
+            } else {
+                let demand = Demand::read_ahead();
+                (Mode::Stream(demand.clone()), Some(demand), None)
+            };
             if !strict
                 && !client.may_repair(match &hole.omitted {
                     Some(key) => RepairKey::Omitted(key),
@@ -822,7 +839,7 @@ impl SegmentReader {
                             None,
                             None,
                             &hole,
-                            false,
+                            mode,
                         )
                         .await?;
                         Ok(((data, None, filled), started.elapsed(), from_provider))
@@ -832,6 +849,8 @@ impl SegmentReader {
                     waited: false,
                     partial: None,
                     urgent: None,
+                    demand,
+                    blocker,
                     wait: None,
                     fills,
                 });
@@ -901,7 +920,7 @@ impl SegmentReader {
                         Some(&probe),
                         progress,
                         &hole,
-                        strict,
+                        mode,
                     )
                     .await?;
                     Ok(((data, permit, filled), started.elapsed(), from_provider))
@@ -911,6 +930,8 @@ impl SegmentReader {
                 waited: false,
                 partial,
                 urgent,
+                demand,
+                blocker,
                 wait,
                 fills,
             });
@@ -1044,24 +1065,29 @@ impl SegmentReader {
         };
         let partial = Partial::new(rx, wanted);
         let fills = Arc::clone(&hole.fills);
-        let task = tokio::spawn(async move {
-            probe.step(Step::Bypassed);
-            let started = Instant::now();
-            let source = match &cache {
-                Some(cache) => Source::Shared(cache),
-                None => Source::Direct,
-            };
-            let (data, filled, from_provider) = fetch(
-                &client,
-                source,
-                &layout.segments[index],
-                Some(&probe),
-                Some(progress),
-                &hole,
-                false,
-            )
-            .await?;
-            Ok(((data, None, filled), started.elapsed(), from_provider))
+        let demand = Demand::read_ahead();
+        let blocker = demand.block();
+        let task = tokio::spawn({
+            let demand = demand.clone();
+            async move {
+                probe.step(Step::Bypassed);
+                let started = Instant::now();
+                let source = match &cache {
+                    Some(cache) => Source::Shared(cache),
+                    None => Source::Direct,
+                };
+                let (data, filled, from_provider) = fetch(
+                    &client,
+                    source,
+                    &layout.segments[index],
+                    Some(&probe),
+                    Some(progress),
+                    &hole,
+                    Mode::Stream(demand),
+                )
+                .await?;
+                Ok(((data, None, filled), started.elapsed(), from_provider))
+            }
         });
         self.drop_hedge();
         self.recheck = None;
@@ -1079,6 +1105,8 @@ impl SegmentReader {
             waited: true,
             partial: Some(partial),
             urgent: None,
+            demand: Some(demand),
+            blocker: Some(blocker),
             wait,
             fills,
         };
@@ -1093,6 +1121,12 @@ impl SegmentReader {
             .expect("index is below the segment count, so schedule queued it");
         if let Some(urgent) = head.urgent.take() {
             urgent.notify_one();
+        }
+        if head.blocker.is_none()
+            && let Some(demand) = &head.demand
+            && !head.task.is_finished()
+        {
+            head.blocker = Some(demand.block());
         }
         let first = !head.waited;
         if first && let Some(watch) = &self.watch {
@@ -1314,7 +1348,7 @@ impl SegmentReader {
                     Some(&probe),
                     hedge_progress,
                     &hole,
-                    false,
+                    Mode::Stream(Demand::blocking()),
                 )
                 .await
             });
@@ -1449,6 +1483,10 @@ impl SegmentReader {
 
     fn end_partial_stall(&mut self, index: usize) {
         // Bytes reached the reader: the wait ends here, not when the body does.
+        // Release the blocking claim until the caller polls for more bytes and blocks again.
+        if let Some(head) = self.pending.front_mut() {
+            head.blocker = None;
+        }
         if let Some((at, since)) = self.waiting.take()
             && at == index
         {
@@ -1644,6 +1682,20 @@ impl AsyncSeek for SegmentReader {
         self.pos = pos.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
+        // Release the head's blocking claim immediately if the seek leaves the head
+        // segment (including EOF), while keeping `head.demand` so seeking back re-promotes.
+        // Its hedge always waits in the blocking lane, so it stops too; seeking back
+        // starts a new one if the head is still slow.
+        let in_head = self.pos < self.layout.len()
+            && self.head < self.layout.segments.len()
+            && self.layout.locate(self.pos) == self.head;
+        if !in_head {
+            if let Some(head) = self.pending.front_mut() {
+                head.blocker = None;
+            }
+            self.drop_hedge();
+            self.recheck = None;
+        }
         Ok(())
     }
 
@@ -1719,10 +1771,16 @@ struct Hole {
     fills: Arc<AtomicBool>,
 }
 
+/// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
+enum Mode {
+    Stream(Demand),
+    Strict,
+}
+
 /// Body sized exactly to the segment, whether it was zero-filled, and whether it was
 /// fetched directly from a provider. Articles unusable on every provider are filled so
 /// playback continues and later offsets stay right, and reported with their layout
-/// index; `strict` fails instead.
+/// index; `Mode::Strict` fails instead.
 async fn fetch(
     client: &Arc<Client>,
     source: Source<'_>,
@@ -1730,8 +1788,13 @@ async fn fetch(
     probe: Option<&Probe>,
     progress: Option<Progress>,
     hole: &Hole,
-    strict: bool,
+    mode: Mode,
 ) -> io::Result<(Bytes, bool, bool)> {
+    let strict = matches!(mode, Mode::Strict);
+    let priority = match mode {
+        Mode::Strict => Priority::Background(Workload::Health),
+        Mode::Stream(demand) => Priority::Stream(demand),
+    };
     if let Some(access) = &hole.access {
         access(&segment.message_id).await?;
     }
@@ -1787,11 +1850,6 @@ async fn fetch(
     {
         return Ok((hole.filler.fill(hole.at, size).into(), true, false));
     }
-    let workload = if strict {
-        Workload::Health
-    } else {
-        Workload::Stream
-    };
     let cached = matches!(
         source,
         Source::Shared(_) | Source::Hedge { cache: Some(_), .. }
@@ -1800,13 +1858,13 @@ async fn fetch(
         Err(Arc::new(Error::NotFound))
     } else {
         let resend = progress.clone();
-        let body = request(client, source, id, workload, expect, probe, progress).await;
+        let body = request(client, source, id, &priority, expect, probe, progress).await;
         match body {
             // No provider has a copy that fits an untrusted guess: play one as posted.
             Err(error) if !segment.trusted && !hole.speculative => match &*error {
                 Error::Placement(placement) => {
                     unresolved(segment, hole, expect, placement);
-                    request(client, source, id, workload, None, probe, resend)
+                    request(client, source, id, &priority, None, probe, resend)
                         .await
                         .map(|(data, from_provider)| (data, true, from_provider))
                 }
@@ -1822,15 +1880,15 @@ async fn fetch(
         let body = match body {
             Ok((data, explained, _)) if cached && data.len() != size => {
                 let expect = expect.filter(|_| !explained);
-                match client
-                    .provider_body_with(id, workload, probe, None, expect)
+                match priority
+                    .provider_body(client, id, probe, None, expect)
                     .await
                 {
                     // As above: no copy fits an untrusted guess, so play one as posted.
                     Err(Error::Placement(placement)) if !segment.trusted && !hole.speculative => {
                         unresolved(segment, hole, expect, &placement);
-                        client
-                            .provider_body_with(id, workload, probe, None, None)
+                        priority
+                            .provider_body(client, id, probe, None, None)
                             .await
                             .map(|body| (body.data, true, true))
                             .map_err(Arc::new)
@@ -1937,20 +1995,20 @@ async fn request(
     client: &Arc<Client>,
     source: Source<'_>,
     id: &str,
-    workload: Workload,
+    priority: &Priority,
     expect: Option<Expect>,
     probe: Option<&Probe>,
     progress: Option<Progress>,
 ) -> Result<(Bytes, bool), Arc<Error>> {
     match source {
-        Source::Direct => client
-            .provider_body_with(id, workload, probe, progress.as_ref(), expect)
+        Source::Direct => priority
+            .provider_body(client, id, probe, progress.as_ref(), expect)
             .await
             .map(|body| (body.data, true))
             .map_err(Arc::new),
         Source::Shared(cache) => {
             cache
-                .body(client, id, workload, expect, probe, progress)
+                .body(client, id, priority, expect, probe, progress)
                 .await
         }
         Source::Hedge {
@@ -2298,5 +2356,103 @@ mod tests {
         assert_eq!(cache.stats().memory_items, 0);
         assert_eq!(first.as_ref(), &corpus.data[..16 * 1024]);
         assert_eq!(second.as_ref(), &corpus.data[16 * 1024..32 * 1024]);
+    }
+
+    #[tokio::test]
+    async fn partial_read_releases_head_blocker_until_caller_polls_again() {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_testkit::{Corpus, LoopbackServer};
+        use std::task::{Context, Waker};
+
+        const SIZE: usize = 64 * 1024;
+        let corpus = Corpus::generate(1025, 1, SIZE);
+        // Sends the first half of segment 0 immediately, then pauses before the second half.
+        let server = LoopbackServer::start_stalling_midway(
+            corpus.articles.clone(),
+            0,
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(60),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let client = Client::new([Provider {
+            pool: Pool::new(endpoint, config, Downloads::new(4)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]);
+        let layout = Layout::new(vec![Segment {
+            message_id: corpus.articles[0].message_id.clone(),
+            size: SIZE as u64,
+            expect: None,
+            trusted: false,
+        }]);
+        let mut reader = SegmentReader::new(Arc::new(client), Arc::new(layout), 0);
+
+        // Read the first chunk via `poll_chunk`: partial bytes arrive while the rest of the
+        // body is stalled, so `head.blocker` must be released until the caller polls again.
+        let first = std::future::poll_fn(|cx| reader.poll_chunk(cx, 1024))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(first.as_ref(), &corpus.data[..1024]);
+        let demand = reader
+            .pending
+            .front()
+            .and_then(|head| head.demand.clone())
+            .expect("head fetch should still be in flight");
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_chunk must release head.blocker"
+        );
+
+        // Read the next slice via `poll_read_capped`: also releases `head.blocker`.
+        let mut buf = [0u8; 1024];
+        std::future::poll_fn(|cx| {
+            let mut read_buf = ReadBuf::new(&mut buf);
+            reader.poll_read_capped(cx, &mut read_buf, 1024)
+        })
+        .await
+        .unwrap();
+        assert_eq!(buf.as_ref(), &corpus.data[1024..2048]);
+        assert!(
+            !demand.is_blocking(),
+            "receiving partial bytes via poll_read_capped must release head.blocker"
+        );
+
+        // Drain the first half already published, then poll once more for the stalled second
+        // half: `Poll::Pending` must restore and retain `head.blocker`.
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        loop {
+            match reader.poll_chunk(&mut cx, 4096) {
+                Poll::Ready(Ok(Some(chunk))) => {
+                    assert!(!chunk.is_empty());
+                    assert!(!demand.is_blocking());
+                }
+                Poll::Pending => break,
+                other @ Poll::Ready(_) => {
+                    panic!("expected partial bytes or Pending, got {other:?}")
+                }
+            }
+        }
+        assert!(
+            demand.is_blocking(),
+            "blocking on Pending after a partial read must restore and retain head.blocker"
+        );
     }
 }
