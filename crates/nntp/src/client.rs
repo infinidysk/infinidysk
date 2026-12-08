@@ -2185,4 +2185,98 @@ mod tests {
         assert_eq!(fallback.body_commands(), 1);
         assert_eq!(downloads.available_permits(), 1);
     }
+
+    #[tokio::test]
+    async fn read_ahead_waiting_for_worker_skips_provider_when_quota_exhausts_during_wait() {
+        let corpus = Corpus::generate(1025, 2, 1024);
+        let primary = LoopbackServer::start_impaired(
+            corpus.articles.clone(),
+            Impairment {
+                handshake_delay: Duration::from_millis(150),
+                ..Impairment::default()
+            },
+        )
+        .await
+        .unwrap();
+        let fallback = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(2);
+
+        let usage = Arc::new(crate::Usage::default());
+        usage.set_cap(Some(100));
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            primary.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let p0 = Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        };
+        let mut p1 = provider(&fallback, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        // First request takes the sole connection slot and starts a 150 ms handshake.
+        let first = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[0].message_id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        // Second request (read-ahead) acquires the second download permit immediately and
+        // parks inside `worker_with_budget` waiting for the first handshake to finish.
+        let demand = Demand::read_ahead();
+        let second = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = corpus.articles[1].message_id.clone();
+            let demand = demand.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, None, None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(!second.is_finished());
+
+        // Exhaust primary's quota while `second` is parked in `worker_with_budget`.
+        usage.set_used(100);
+
+        let body0 = tokio::time::timeout(Duration::from_secs(2), first)
+            .await
+            .expect("already-connecting request should finish on primary")
+            .unwrap()
+            .unwrap();
+        let body1 = tokio::time::timeout(Duration::from_secs(2), second)
+            .await
+            .expect("worker-wait read-ahead should fail over once quota is exhausted")
+            .unwrap()
+            .unwrap();
+        assert_eq!(body0.data, corpus.data[..1024]);
+        assert_eq!(body1.data, corpus.data[1024..]);
+        assert_eq!(
+            primary.body_commands(),
+            1,
+            "only the already-admitted connecting request should dispatch BODY on primary"
+        );
+        assert_eq!(fallback.body_commands(), 1);
+        assert_eq!(downloads.available_permits(), 2);
+    }
 }

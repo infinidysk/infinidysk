@@ -1163,13 +1163,11 @@ impl Pool {
                 )
                 .await
             {
-                Ok(worker) => worker,
+                Ok(Some(worker)) => worker,
+                Ok(None) => return FetchOutcome::Skipped,
                 Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
             };
             drop(fresh_guard);
-            if self.exhausted() {
-                return FetchOutcome::Skipped;
-            }
             budget.finish_attempt();
             tag.step(Step::Connected {
                 provider,
@@ -1355,9 +1353,11 @@ impl Pool {
             None => AdmissionBudget::new(false, None, Duration::ZERO),
         };
         self.worker_with_budget(stream, fresh, &mut budget, None, None)
-            .await
+            .await?
+            .ok_or(Failure::Request(Error::Unavailable))
     }
 
+    /// Returns `Ok(None)` when the provider's quota ran out before a worker was claimed.
     async fn worker_with_budget(
         &self,
         stream: bool,
@@ -1365,7 +1365,7 @@ impl Pool {
         budget: &mut AdmissionBudget<'_>,
         attempt: Option<&Attempt>,
         stats: Option<&Arc<Stats>>,
-    ) -> Result<(mpsc::Sender<Request>, Load, usize, u32), Failure> {
+    ) -> Result<Option<(mpsc::Sender<Request>, Load, usize, u32)>, Failure> {
         let (mut impatient, mut first) = (false, true);
         let mut peer_wait_since: Option<tokio::time::Instant> = None;
         let peer_patience = PEER_CONNECT_PATIENCE.min(self.endpoint.timeout() / 2);
@@ -1375,6 +1375,9 @@ impl Pool {
         let is_fresh = fresh.is_some();
         let avoid_connection = fresh.and_then(|f| f.avoid);
         loop {
+            if self.exhausted() {
+                return Ok(None);
+            }
             let deadline = budget.sync();
             let now = tokio::time::Instant::now();
             // A spent budget still takes a connection that is free right away.
@@ -1466,7 +1469,7 @@ impl Pool {
                             w.link.id,
                         );
                         state.next_pick = index.wrapping_add(1);
-                        return Ok(chosen);
+                        return Ok(Some(chosen));
                     }
                     _ if deadline.is_some_and(|deadline| now >= deadline) => {
                         return Err(Failure::Request(Error::Unavailable));
@@ -1623,7 +1626,7 @@ impl Pool {
                     open.await
                 };
                 if let Some((tx, load, id)) = opened? {
-                    return Ok((tx, load, 0, id));
+                    return Ok(Some((tx, load, 0, id)));
                 }
                 continue;
             }
