@@ -15,7 +15,7 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Body, Client, Error, Expect, Progress, Workload};
+use infinidysk_nntp::{Body, Client, Error, Expect, Progress, Urgency, Workload};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
@@ -99,14 +99,15 @@ struct Inflight {
     flights: HashMap<Arc<str>, WeakFlight>,
 }
 
-/// A flight's generation, future, leader wait, starting workload and the expectation
-/// it fetches with.
+/// A flight's generation, future, leader wait, starting workload, expectation, and
+/// stream urgency handle (for promotion when a priority reader joins a prefetch).
 type WeakFlight = (
     u64,
     WeakShared<BoxFuture<'static, Landed>>,
     Option<Arc<Wait>>,
     Workload,
     Option<Expect>,
+    Option<Urgency>,
 );
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -334,6 +335,7 @@ impl Cache {
 
     /// The article's body from memory, another reader's fetch in flight, or providers.
     /// Only a fetch this call starts sends to `progress`.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn body(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -342,6 +344,7 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
+        urgency: Option<&Urgency>,
     ) -> Served {
         let cached = self
             .enabled
@@ -362,6 +365,7 @@ impl Cache {
             expect,
             probe,
             progress.clone(),
+            urgency,
         );
         let landed = flight.await;
         let Some(Joined { expect: theirs }) = joined else {
@@ -387,6 +391,7 @@ impl Cache {
                         expect,
                         probe,
                         progress.as_ref(),
+                        urgency,
                     )
                     .await;
                 fetched.map(|entry| entry.data)
@@ -403,6 +408,7 @@ impl Cache {
                         expect,
                         probe,
                         progress.as_ref(),
+                        urgency,
                     )
                     .await;
                 fetched.map(|entry| entry.data)
@@ -412,6 +418,7 @@ impl Cache {
     }
 
     /// Fetches from providers outside any shared flight, keeping the result.
+    #[allow(clippy::too_many_arguments)]
     async fn direct(
         &self,
         client: &Client,
@@ -420,10 +427,11 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
+        urgency: Option<&Urgency>,
     ) -> Fetched {
         self.provided(message_id, expect, false, async {
             client
-                .provider_body_with(message_id, workload, probe, progress, expect)
+                .provider_body_with_urgency(message_id, workload, probe, progress, expect, urgency)
                 .await
         })
         .await
@@ -474,6 +482,7 @@ impl Cache {
 
     /// The fetch in flight for `message_id`, and the expectation it was started with when
     /// it was already running.
+    #[allow(clippy::too_many_arguments)]
     fn flight(
         self: &Arc<Self>,
         client: &Arc<Client>,
@@ -482,19 +491,31 @@ impl Cache {
         expect: Option<Expect>,
         probe: Option<&Probe>,
         progress: Option<Progress>,
+        urgency: Option<&Urgency>,
     ) -> (Flight, Option<Joined>) {
         let mut inflight = self.inflight.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((generation, flight, leader, theirs)) = inflight
+        if let Some((generation, flight, leader, theirs, leader_urgency)) = inflight
             .flights
             .get(message_id)
-            .filter(|(_, _, _, started, _)| {
+            .filter(|(_, _, _, started, _, _)| {
                 workload != Workload::Stream || *started == Workload::Stream
             })
-            .and_then(|(generation, weak, leader, _, theirs)| {
-                Some((*generation, weak.upgrade()?, leader.clone(), *theirs))
+            .and_then(|(generation, weak, leader, _, theirs, leader_urgency)| {
+                Some((
+                    *generation,
+                    weak.upgrade()?,
+                    leader.clone(),
+                    *theirs,
+                    leader_urgency.clone(),
+                ))
             })
         {
             drop(inflight);
+            if urgency.is_some_and(Urgency::is_priority)
+                && let Some(leader_urgency) = leader_urgency
+            {
+                leader_urgency.promote();
+            }
             if let Some(probe) = probe {
                 probe.step(Step::Joined { flight: generation });
                 if let (Some(wait), Some(leader)) = (&probe.wait, leader) {
@@ -514,7 +535,13 @@ impl Cache {
             key: message_id.into(),
             generation,
         };
-        let (cache, client, probe) = (Arc::clone(self), Arc::clone(client), probe.cloned());
+        let (cache, client, probe, flight_urgency) = (
+            Arc::clone(self),
+            Arc::clone(client),
+            probe.cloned(),
+            urgency.cloned(),
+        );
+        let stored_urgency = flight_urgency.clone();
         let flight = async move {
             let mut passed_over = false;
             if let Some(disk) = cache.disk()
@@ -532,12 +559,13 @@ impl Cache {
             let body = cache
                 .provided(&landing.key, expect, passed_over, async {
                     client
-                        .provider_body_with(
+                        .provider_body_with_urgency(
                             &landing.key,
                             workload,
                             probe.as_ref(),
                             progress.as_ref(),
                             expect,
+                            flight_urgency.as_ref(),
                         )
                         .await
                 })
@@ -550,7 +578,7 @@ impl Cache {
         if let Some(weak) = flight.downgrade() {
             inflight.flights.insert(
                 message_id.into(),
-                (generation, weak, leader, workload, expect),
+                (generation, weak, leader, workload, expect, stored_urgency),
             );
         }
         drop(inflight);
@@ -583,7 +611,7 @@ impl Drop for Landing {
         if inflight
             .flights
             .get(&self.key)
-            .is_some_and(|(generation, _, _, _, _)| *generation == self.generation)
+            .is_some_and(|(generation, _, _, _, _, _)| *generation == self.generation)
         {
             inflight.flights.remove(&self.key);
         }
@@ -618,7 +646,7 @@ mod tests {
             let client = Arc::new(Client::new([]));
             let cache = Arc::new(Cache::new(true, 1 << 20));
             let flight =
-                |workload| cache.flight(&client, "priority@test", workload, None, None, None);
+                |workload| cache.flight(&client, "priority@test", workload, None, None, None, None);
             let (original, joined) = flight(background);
             assert!(joined.is_none());
             let (follower, joined) = flight(background);

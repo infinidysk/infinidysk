@@ -1470,3 +1470,109 @@ async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
     reader.read_to_end(&mut rest).await.unwrap();
     assert_eq!([&head[..n], &rest[..]].concat(), corpus.data[1000..]);
 }
+
+#[tokio::test]
+async fn head_gate_unblocks_prefetch_when_head_misses_primary_and_cascades_to_backup() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    // Primary lacks segment 0; backup holds everything.
+    let primary = LoopbackServer::start(corpus.articles[1..].to_vec())
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&primary, &backup]);
+
+    let mut reader = SegmentReader::new(client, layout, 8);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut bytes))
+        .await
+        .expect("cascade head miss did not stall prefetch")
+        .unwrap();
+    assert_eq!(bytes, corpus.data);
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_prefetch_during_slow_cold_dial() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    let slow_dial = Impairment {
+        handshake_delay: Duration::from_millis(250),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), slow_dial)
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+
+    let started = std::time::Instant::now();
+    let mut reader = SegmentReader::new(client, layout, 8);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(bytes, corpus.data);
+    // All 4 connections dial concurrently during the 250 ms handshake instead of serially.
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "cold-start dials serialized behind head gate: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_on_cancel_and_seek() {
+    let corpus = Corpus::generate(1025, 10, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (arrived, _release) = server.hold_article(&corpus.articles[0].message_id);
+    let (client, layout) = setup(&corpus, &server);
+
+    let mut reader = SegmentReader::new(client, layout, 4);
+    let mut buf = [0u8; 64];
+    tokio::select! {
+        _ = reader.read(&mut buf) => panic!("segment 0 is held"),
+        res = arrived => res.unwrap(),
+    }
+    // Seek past the held head: the old head gate is dropped and the new window proceeds.
+    let from = 4 * ARTICLE_SIZE;
+    reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        .await
+        .expect("new window proceeded after cancelling old head")
+        .unwrap();
+    assert_eq!(rest, corpus.data[from..]);
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_when_head_task_panics() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let panic_id = corpus.articles[0].message_id.clone();
+
+    let mut reader = SegmentReader::new(client, layout, 4).with_access(Arc::new(move |id| {
+        let should_panic = id == panic_id;
+        Box::pin(async move {
+            if should_panic {
+                panic!("simulated head access panic");
+            }
+            Ok(())
+        })
+    }));
+    let mut buf = [0u8; 64];
+    assert!(
+        reader.read(&mut buf).await.is_err(),
+        "head panic surfaces as an io::Error"
+    );
+    // Prefetch / subsequent reads must not hang on the panicked head's gate.
+    let from = ARTICLE_SIZE;
+    reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        .await
+        .expect("reader recovered after head task panic")
+        .unwrap();
+    assert_eq!(rest, corpus.data[from..]);
+}
