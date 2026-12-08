@@ -825,6 +825,16 @@ impl Pool {
     }
 
     /// Open connections, and connects in progress.
+    /// How long open connection `id` has been silent, excluding local bandwidth pacing;
+    /// `None` when this pool has no such connection.
+    pub(crate) fn silence(&self, id: u32) -> Option<Duration> {
+        self.lock()
+            .workers
+            .iter()
+            .find(|w| w.link.id == id && !w.tx.is_closed())
+            .map(|w| w.link.silence())
+    }
+
     pub(crate) fn links(&self) -> (Vec<ConnectionStats>, usize) {
         let state = self.lock();
         let links = state

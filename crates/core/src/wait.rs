@@ -1,7 +1,7 @@
 //! Always-on state of reads in progress: what each one waits on right now, so a stall
 //! can be explained while it lasts. Fed by the same steps as traces; atomics only.
 
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -111,6 +111,8 @@ pub struct Wait {
     flight: AtomicU64,
     /// The fetch this one joined, whose stage is the real one.
     follow: OnceLock<Arc<Self>>,
+    /// Left the joined fetch for one of its own, whose stage is now the real one.
+    left: AtomicBool,
 }
 
 impl Default for Wait {
@@ -122,6 +124,7 @@ impl Default for Wait {
             connection: AtomicU32::new(NONE32),
             flight: AtomicU64::new(0),
             follow: OnceLock::new(),
+            left: AtomicBool::new(false),
         }
     }
 }
@@ -162,10 +165,19 @@ impl Wait {
         let _ = self.follow.set(leader);
     }
 
+    /// This fetch stopped waiting on the fetch it joined and fetches on its own.
+    pub fn leave(&self) {
+        self.left.store(true, Ordering::Relaxed);
+    }
+
     #[must_use]
     pub fn view(&self) -> WaitView {
         let flight = self.flight.load(Ordering::Relaxed);
-        let (from, joined) = match self.follow.get() {
+        let leader = self
+            .follow
+            .get()
+            .filter(|_| !self.left.load(Ordering::Relaxed));
+        let (from, joined) = match leader {
             Some(leader) => (&**leader, true),
             None => (self, false),
         };
@@ -267,5 +279,40 @@ impl Watch {
 
     fn lock(&self) -> MutexGuard<'_, Option<(u32, Option<Arc<Wait>>)>> {
         self.head.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_fetch_that_leaves_its_flight_shows_its_own_stage() {
+        let leader = Arc::new(Wait::default());
+        leader.step(Step::Permitted { provider: 1 });
+        let follower = Wait::default();
+        follower.follow(Arc::clone(&leader));
+        let joined = follower.view();
+        assert!(joined.joined);
+        assert_eq!(joined.provider, Some(1));
+
+        follower.leave();
+        follower.step(Step::Connected {
+            provider: 2,
+            ahead: 0,
+            connection: 7,
+        });
+        let own = follower.view();
+        assert!(!own.joined);
+        assert_eq!(
+            own.stage,
+            Stage::after(Step::Connected {
+                provider: 2,
+                ahead: 0,
+                connection: 7,
+            })
+        );
+        assert_eq!(own.provider, Some(2));
+        assert_eq!(own.connection, Some(7));
     }
 }

@@ -437,11 +437,11 @@ impl Link {
         self.resumed.load(Ordering::Relaxed)
     }
 
-    /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
-    /// at least `threshold`. Excludes local bandwidth pacing.
-    pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
+    /// How long this connection has been silent in `Reply`, `Transfer` or `Draining`,
+    /// excluding local bandwidth pacing; zero while idle or paced.
+    pub(crate) fn silence(&self) -> Duration {
         match self.phase() {
-            Phase::Idle | Phase::Bandwidth => false,
+            Phase::Idle | Phase::Bandwidth => Duration::ZERO,
             // A status line arriving in fragments is activity too. `since` keeps bytes
             // read before this phase from extending its silence window.
             Phase::Reply | Phase::Transfer | Phase::Draining => {
@@ -450,9 +450,18 @@ impl Link {
                     .load(Ordering::Relaxed)
                     .max(self.last_byte.load(Ordering::Relaxed))
                     .max(self.resumed.load(Ordering::Relaxed));
-                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
+                age(stamp).unwrap_or_default()
             }
         }
+    }
+
+    /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
+    /// at least `threshold`. Excludes local bandwidth pacing.
+    pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
+        matches!(
+            self.phase(),
+            Phase::Reply | Phase::Transfer | Phase::Draining
+        ) && self.silence() >= threshold
     }
 }
 
@@ -2759,6 +2768,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn link_silence_leaves_out_bandwidth_pacing() {
+        let link = Link::new();
+        link.set(Phase::Idle);
+        assert_eq!(
+            link.silence(),
+            Duration::ZERO,
+            "an idle connection is not silent"
+        );
+        link.set(Phase::Transfer);
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            link.silence() >= Duration::from_millis(60),
+            "a quiet transfer is silent"
+        );
+        let since = link.since.load(Ordering::Relaxed);
+        link.set(Phase::Bandwidth);
+        assert_eq!(link.silence(), Duration::ZERO, "pacing is not silence");
+        link.since.store(since, Ordering::Relaxed);
+        link.resumed.store(now_ns(), Ordering::Relaxed);
+        link.phase.store(Phase::Transfer as u8, Ordering::Release);
+        assert!(
+            link.silence() < Duration::from_millis(50),
+            "silence restarts when pacing ends"
+        );
+    }
+
+    #[tokio::test]
     async fn streamed_since_published_updates_on_each_publication() {
         let empty = Streamed::default();
         assert!(
@@ -2802,6 +2838,15 @@ mod tests {
             "resuming from bandwidth pacing resets the silence window"
         );
 
+        // Age both the publication and the resume stamps, so only the next publication
+        // can reset the silence.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(
+            streamed
+                .since_published()
+                .is_some_and(|d| d >= Duration::from_millis(60)),
+            "silence accumulates again after resuming"
+        );
         let _ = sink.publish(11, Some(Arc::clone(&link)));
         assert!(
             streamed

@@ -381,6 +381,7 @@ impl Cache {
             }
             Ok((entry, _)) => {
                 self.bypass(message_id, &entry, expect, Tier::Shared);
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
@@ -397,6 +398,7 @@ impl Cache {
             // one, as misplaced or behind a provider that failed after it. Only a miss
             // everywhere holds for every expectation.
             Err(error) if theirs != expect && !matches!(*error, Error::NotFound) => {
+                leave(probe);
                 let fetched = self
                     .direct(
                         client,
@@ -567,6 +569,14 @@ impl Cache {
 /// A fetch another reader had already started, and the expectation it fetches with.
 struct Joined {
     expect: Option<Expect>,
+}
+
+/// A reader that joined a flight and now fetches on its own waits on its own fetch, so
+/// its hedging sees that fetch's stage instead of the finished leader's.
+fn leave(probe: Option<&Probe>) {
+    if let Some(wait) = probe.and_then(|probe| probe.wait.as_ref()) {
+        wait.leave();
+    }
 }
 
 /// Removes its flight from the in-flight map when the fetch ends or every reader

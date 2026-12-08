@@ -396,6 +396,16 @@ impl Client {
             .is_some_and(|entry| entry.provider.pool.can_hedge(size))
     }
 
+    /// How long connection `id` has been silent in a reply or transfer, excluding local
+    /// bandwidth pacing; `None` when no provider has that connection open. Lets a reader
+    /// judge a stall before the first decoded bytes are published.
+    #[must_use]
+    pub fn connection_silence(&self, id: u32) -> Option<Duration> {
+        self.snapshot()
+            .iter()
+            .find_map(|entry| entry.provider.pool.silence(id))
+    }
+
     /// Connection limit of the first priority level.
     #[must_use]
     pub fn max_connections(&self) -> usize {

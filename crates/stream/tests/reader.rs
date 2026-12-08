@@ -1803,3 +1803,111 @@ async fn head_failure_does_not_abort_active_rescue_hedge() {
 
     server_task.abort();
 }
+
+/// `wire` with one payload byte changed, so its CRC no longer matches.
+fn corrupted(wire: &[u8]) -> Vec<u8> {
+    let mut wire = wire.to_vec();
+    let mid = wire.len() / 2;
+    let at = (mid..wire.len())
+        .find(|&i| wire[i].is_ascii_alphanumeric())
+        .expect("a yEnc payload holds plain characters");
+    wire[at] = if wire[at] == b'A' { b'B' } else { b'A' };
+    wire
+}
+
+#[tokio::test]
+async fn a_hedge_that_finds_only_a_corrupt_copy_does_not_replace_a_live_head() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let articles = corpus.articles.clone();
+
+    // One provider. Its first connection sends half the body, stalls 1.5 s mid-body,
+    // then completes it intact. Later connections (the hedge's) send a copy whose CRC
+    // fails, so the hedge's only copy is corrupt.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = tokio::spawn(async move {
+        let mut first = true;
+        while let Ok((stream, _)) = listener.accept().await {
+            let articles = articles.clone();
+            let stalls = std::mem::replace(&mut first, false);
+            tokio::spawn(async move {
+                let (read, mut write) = stream.into_split();
+                let _ = write.write_all(b"200 ready\r\n").await;
+                let mut lines = BufReader::new(read).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    let Some(article) = articles.iter().find(|a| line.contains(&a.message_id))
+                    else {
+                        continue;
+                    };
+                    let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                    let _ = write.write_all(head.as_bytes()).await;
+                    if stalls {
+                        let half = article.wire.len() / 2;
+                        let _ = write.write_all(&article.wire[..half]).await;
+                        let _ = write.flush().await;
+                        tokio::time::sleep(Duration::from_millis(1500)).await;
+                        let _ = write.write_all(&article.wire[half..]).await;
+                    } else {
+                        let _ = write.write_all(&corrupted(&article.wire)).await;
+                    }
+                    let _ = write.flush().await;
+                }
+            });
+        }
+    });
+
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(16),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: corpus.articles[0].message_id.clone(),
+        size: SIZE as u64,
+        expect: None,
+        trusted: false,
+    }]));
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .expect("the live head should finish after its mid-body stall")
+        .unwrap();
+    assert!(
+        out == corpus.data,
+        "the head's intact copy is served, not filler"
+    );
+    let summary = trace.summary();
+    assert!(summary.hedges >= 1, "the mid-body stall is hedged");
+    assert_eq!(summary.hedges_won, 0, "a corrupt copy never wins");
+
+    server.abort();
+}
