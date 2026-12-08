@@ -829,7 +829,7 @@ impl Client {
                 let tag = Tag {
                     provider: entry.id,
                     stats: Some(Arc::clone(&entry.stats)),
-                    breaker: Some(Arc::clone(&entry.breaker)),
+                    attempt: Some(attempt.clone()),
                     sink: Some(Arc::clone(&self.sink)),
                     ..base.clone()
                 };
@@ -1296,6 +1296,48 @@ mod tests {
             "the probe recorded nothing and freed its slot"
         );
         drop(held);
+    }
+
+    #[tokio::test]
+    async fn abandoned_silent_mid_body_probe_restarts_breaker_cooldown() {
+        let corpus = Corpus::generate(1025, 1, 64 * 1024);
+        let server = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let id = corpus.articles[0].message_id.clone();
+        let (arrived, _release) = server.drop_midway(&id);
+        let downloads = Downloads::new(4);
+        let client = Arc::new(Client::new([provider(&server, &downloads)]));
+        let providers = client.snapshot();
+        let breaker = Arc::clone(&providers[0].breaker);
+        assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        breaker.lapse();
+        assert!(breaker.probe_due());
+
+        let probe = tokio::spawn({
+            let (client, id) = (Arc::clone(&client), id.clone());
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+        arrived.await.unwrap();
+        probe.abort();
+        // While the abandoned probe drains, it still owns the probe slot.
+        assert!(!breaker.probe_due());
+
+        let started = Instant::now();
+        while client.stats()[0].busy != 0 {
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "probe drain did not finish in time"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(breaker.is_open());
+        assert!(!breaker.probe_due());
+        assert!(
+            breaker.open_for().unwrap() > Duration::from_secs(60),
+            "abandoned mid-body probe timeout must restart and double cooldown: {:?}",
+            breaker.open_for()
+        );
     }
 
     #[tokio::test]
