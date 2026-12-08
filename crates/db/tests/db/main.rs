@@ -936,7 +936,7 @@ async fn exercise(db: &Db) {
         .await
         .expect("record");
     assert_eq!(
-        db.delete_unowned_exact(client_job.id, Some(client_job_id))
+        db.delete_unowned_exact(client_job.id, true, Some(client_job_id))
             .await
             .expect("delete"),
         UnownedDelete::Owned
@@ -950,7 +950,7 @@ async fn exercise(db: &Db) {
         "a refused delete keeps the history row"
     );
     assert_eq!(
-        db.delete_unowned_exact(loose.id, None)
+        db.delete_unowned_exact(loose.id, false, None)
             .await
             .expect("delete"),
         UnownedDelete::Removed
@@ -960,8 +960,18 @@ async fn exercise(db: &Db) {
         db.forget_owner(a, &owner).await.expect("forget"),
         Some(owned.id)
     );
+    // A non-recursive delete (`rmdir`) refuses a folder that still holds entries.
     assert_eq!(
-        db.delete_unowned_exact(sub.id, None).await.expect("delete"),
+        db.delete_unowned_exact(sub.id, false, None)
+            .await
+            .expect("delete"),
+        UnownedDelete::NotEmpty
+    );
+    assert!(db.item(owned.id).await.expect("query").is_some());
+    assert_eq!(
+        db.delete_unowned_exact(sub.id, true, None)
+            .await
+            .expect("delete"),
         UnownedDelete::Removed
     );
     assert!(
@@ -973,7 +983,7 @@ async fn exercise(db: &Db) {
         "with its NZB"
     );
     assert_eq!(
-        db.delete_unowned_exact(client_job.id, Some(client_job_id))
+        db.delete_unowned_exact(client_job.id, false, Some(client_job_id))
             .await
             .expect("delete"),
         UnownedDelete::Removed
@@ -990,7 +1000,7 @@ async fn exercise(db: &Db) {
         "and the NZB blob is released once both are gone"
     );
     assert_eq!(
-        db.delete_unowned_exact(ItemId::new(), None)
+        db.delete_unowned_exact(ItemId::new(), false, None)
             .await
             .expect("delete"),
         UnownedDelete::NotFound
