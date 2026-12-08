@@ -10,7 +10,7 @@ use sqlx::ConnectOptions as _;
 use sqlx::sqlite::SqliteConnectOptions;
 
 use super::config::Config;
-use super::{Error, File, Outcome, Paths, RESERVED, Skip, Walk};
+use super::{Error, File, MAX_FILE, Outcome, Paths, RESERVED, Skip, Walk, read_limited};
 use crate::{Progress, Stage};
 
 /// The oldest altmount database imported: migration 34 gave health rows the download id
@@ -30,6 +30,8 @@ pub struct Survey {
     pub providers: u64,
     pub v1: u64,
     pub v3: u64,
+    /// Metadata files or directory entries whose format could not be read.
+    pub unreadable: u64,
     /// Files ready to import, by kind.
     pub plain: u64,
     pub members: u64,
@@ -42,6 +44,8 @@ pub struct Survey {
     /// Of those, plain files that played through altmount's local repairs, which are not
     /// imported; health checks find their damage again.
     pub patched: u64,
+    /// True when the local repair folder existed but could not be fully read.
+    pub patches_incomplete: bool,
     /// Files that need one article header per run at import.
     pub probe: u64,
     pub skipped: BTreeMap<Skip, u64>,
@@ -70,14 +74,14 @@ impl Survey {
 
     #[must_use]
     pub fn files(&self) -> u64 {
-        self.v1 + self.v3 + self.failures.values().sum::<u64>()
+        self.v1 + self.v3 + self.unreadable
     }
 
     fn add(&mut self, file: &File, patches: &HashSet<String>, seen: &mut HashSet<uuid::Uuid>) {
         match file.format {
             Some(super::Format::V1) => self.v1 += 1,
             Some(super::Format::V3) => self.v3 += 1,
-            None => {}
+            None => self.unreadable += 1,
         }
         if let Some(id) = file.id {
             if seen.insert(id) {
@@ -124,21 +128,43 @@ fn patch_name(message_id: &str) -> String {
     name
 }
 
-/// File names in the patch folder's two-character subfolders.
-fn patch_names(dir: &Path) -> HashSet<String> {
+/// File names in the patch folder's two-character subfolders, plus whether any
+/// existing folder could not be read. A missing patch folder is treated as empty.
+fn patch_names(dir: &Path) -> (HashSet<String>, bool) {
     let mut names = HashSet::new();
-    for sub in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        for entry in std::fs::read_dir(sub.path())
-            .into_iter()
-            .flatten()
-            .flatten()
-        {
+    let mut incomplete = false;
+    let subs = match std::fs::read_dir(dir) {
+        Ok(subs) => subs,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return (names, false),
+        Err(_) => return (names, true),
+    };
+    for sub in subs {
+        let Ok(sub) = sub else {
+            incomplete = true;
+            continue;
+        };
+        let Ok(kind) = sub.file_type() else {
+            incomplete = true;
+            continue;
+        };
+        if !kind.is_dir() {
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(sub.path()) else {
+            incomplete = true;
+            continue;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                incomplete = true;
+                continue;
+            };
             if let Some(name) = entry.file_name().to_str() {
                 names.insert(name.to_owned());
             }
         }
     }
-    names
+    (names, incomplete)
 }
 
 /// `.meta` files under `root` that [`Walk`] reads, for progress.
@@ -171,7 +197,23 @@ fn count(root: &Path) -> u64 {
 /// Reads altmount's `config.yaml` in `dir`.
 pub(super) fn read_config(dir: &Path) -> Result<Config, Error> {
     let path = dir.join("config.yaml");
-    let yaml = std::fs::read_to_string(&path).map_err(|_| Error::NoConfig(path))?;
+    let root = std::fs::canonicalize(dir).map_err(|_| Error::NoConfig(path.clone()))?;
+    let resolved = std::fs::canonicalize(&path).map_err(|_| Error::NoConfig(path.clone()))?;
+    if !resolved.starts_with(&root) {
+        return Err(Error::Outside(
+            "config.yaml",
+            "config.yaml".to_owned(),
+            dir.to_owned(),
+        ));
+    }
+    let bytes = read_limited(&resolved, MAX_FILE).map_err(|e| {
+        if e.kind() == std::io::ErrorKind::InvalidData {
+            Error::Config
+        } else {
+            Error::NoConfig(path)
+        }
+    })?;
+    let yaml = String::from_utf8(bytes).map_err(|_| Error::Config)?;
     Config::parse(&yaml).map_err(|_| Error::Config)
 }
 
@@ -213,8 +255,11 @@ pub async fn survey(
     let walk = tokio::task::spawn_blocking(move || {
         let total = count(&root);
         let _ = tx.send((0, Some(total)));
-        let patches = patch_names(&patch_dir);
-        let mut s = Survey::default();
+        let (patches, patches_incomplete) = patch_names(&patch_dir);
+        let mut s = Survey {
+            patches_incomplete,
+            ..Survey::default()
+        };
         let mut seen = HashSet::new();
         for (done, file) in (1..).zip(Walk::new(root.clone(), paths)) {
             s.add(&file, &patches, &mut seen);
@@ -363,6 +408,12 @@ impl fmt::Display for Survey {
             "  {} played through altmount's local repairs; health checks repair them again",
             self.patched
         )?;
+        if self.patches_incomplete {
+            writeln!(
+                f,
+                "  local repair folder could not be fully read; the repair count above may be incomplete"
+            )?;
+        }
         writeln!(
             f,
             "  {} keep the id of an earlier nzbdav install; {} duplicate ids get new ones; {} ids are invalid",

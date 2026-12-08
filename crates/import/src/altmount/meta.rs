@@ -5,7 +5,6 @@
 //! file's segments in order, each with the inclusive range of its decoded bytes the
 //! file uses.
 
-use std::fs::File;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -13,21 +12,20 @@ use std::sync::Arc;
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
 use prost::Message as _;
 
-use super::Paths;
 use super::proto::{
     ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata, NzbStore,
     SegmentData, SegmentRef, SegmentRun,
 };
+use super::{MAX_FILE, Paths, read_limited};
 
 /// Starts every v3 `.meta`. Its first byte is no valid protobuf tag, so v1 never does.
 const MAGIC_V3: [u8; 5] = [0, b'A', b'M', b'3', 1];
 /// Message-ID prefix of a segment standing in for an article the NZB never listed.
 const PLACEHOLDER: &str = "altmount-gap-";
-/// Largest `.meta` or `.nzbz` read. A store holds about 80 bytes per segment, so this
-/// is far above a season pack of 100 GB.
-const MAX_FILE: u64 = 64 << 20;
 /// Largest decompressed store.
 const MAX_STORE: usize = 512 << 20;
+/// Maximum segments allowed in a single file after expanding runs.
+const MAX_SEGMENTS: usize = 1_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Format {
@@ -142,7 +140,10 @@ impl Flat {
             .and_then(|i| self.segments.get(i))
             .ok_or("a segment points outside its shared store")?;
         let size = if decoded == 0 { *bytes } else { decoded };
-        let mut seg = Seg::new(id.clone(), size, 0, size - 1)?;
+        let end = size
+            .checked_sub(1)
+            .ok_or("a segment size or range is out of bounds")?;
+        let mut seg = Seg::new(id.clone(), size, 0, end)?;
         seg.at = Some((*entry, *i));
         seg.decoded = decoded != 0;
         Ok(seg)
@@ -170,13 +171,22 @@ impl Flat {
     }
 
     fn by_run(&self, run: &SegmentRun, out: &mut Vec<(i64, Seg)>) -> Result<(), &'static str> {
+        let count = usize::try_from(run.count)
+            .ok()
+            .filter(|_| run.base_store_index >= 0)
+            .ok_or("a segment points outside its shared store")?;
         let end = run
             .base_store_index
             .checked_add(run.count)
-            .filter(|&end| {
-                run.count >= 0 && usize::try_from(end).is_ok_and(|e| e <= self.segments.len())
-            })
+            .filter(|&end| usize::try_from(end).is_ok_and(|e| e <= self.segments.len()))
             .ok_or("a segment points outside its shared store")?;
+        if out
+            .len()
+            .checked_add(count)
+            .is_none_or(|total| total > MAX_SEGMENTS)
+        {
+            return Err("the file has too many segments");
+        }
         for index in run.base_store_index..end {
             out.push((index, self.get(index, run.decoded_bytes)?));
         }
@@ -200,7 +210,7 @@ impl Stores {
         {
             return Ok(Arc::clone(flat));
         }
-        let compressed = read_limited(path).map_err(|_| MISSING)?;
+        let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
         let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
         let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
         let flat = Arc::new(Flat::new(store)?);
@@ -220,21 +230,10 @@ fn decompress(compressed: &[u8], limit: usize) -> Option<Vec<u8>> {
     (raw.len() <= limit).then_some(raw)
 }
 
-fn read_limited(path: &Path) -> std::io::Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_FILE + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_FILE {
-        return Err(std::io::Error::other("file too large"));
-    }
-    Ok(bytes)
-}
-
 /// Reads a `.meta` file.
 pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
     const BAD: &str = "unreadable metadata";
-    let bytes = read_limited(path).map_err(|_| BAD)?;
+    let bytes = read_limited(path, MAX_FILE).map_err(|_| BAD)?;
     let (format, body) = match bytes.strip_prefix(&MAGIC_V3) {
         Some(body) => (Format::V3, body),
         None => (Format::V1, bytes.as_slice()),
@@ -269,6 +268,9 @@ pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: 
 }
 
 fn inline(segments: &[SegmentData]) -> Result<Vec<Seg>, &'static str> {
+    if segments.len() > MAX_SEGMENTS {
+        return Err("the file has too many segments");
+    }
     segments
         .iter()
         .map(|s| Seg::new(s.id.clone(), s.segment_size, s.start_offset, s.end_offset))
@@ -282,6 +284,9 @@ fn resolve(
     stores: &mut Stores,
     paths: &Paths,
 ) -> Result<(Vec<Seg>, Arc<Flat>), &'static str> {
+    if meta.segment_refs.len() > MAX_SEGMENTS {
+        return Err("the file has too many segments");
+    }
     let path = paths
         .local(&meta.store_ref)
         .ok_or("its shared store is outside the altmount folder")?;
@@ -304,27 +309,33 @@ fn resolve(
 /// Missing segment indices: placeholders and recorded holes.
 fn missing(meta: &FileMetadata, segs: &[Seg]) -> Result<Vec<u32>, &'static str> {
     const HOLE: &str = "a recorded hole lies outside the file's segments";
-    let mut missing: Vec<u32> = segs
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.id.starts_with(PLACEHOLDER))
-        .filter_map(|(i, _)| u32::try_from(i).ok())
-        .collect();
+    let mut is_missing: Vec<bool> = segs.iter().map(|s| s.id.starts_with(PLACEHOLDER)).collect();
+    let mut ranges = Vec::with_capacity(meta.known_holes.len());
     for hole in &meta.known_holes {
-        let end = hole.start_segment.checked_add(hole.count).ok_or(HOLE)?;
-        if hole.start_segment < 0
-            || hole.count < 0
-            || usize::try_from(end).map_err(|_| HOLE)? > segs.len()
-        {
+        let start = usize::try_from(hole.start_segment).map_err(|_| HOLE)?;
+        let count = usize::try_from(hole.count).map_err(|_| HOLE)?;
+        let end = start.checked_add(count).ok_or(HOLE)?;
+        if end > segs.len() {
             return Err(HOLE);
         }
-        for i in hole.start_segment..end {
-            missing.push(u32::try_from(i).map_err(|_| HOLE)?);
+        if start < end {
+            ranges.push((start, end));
         }
     }
-    missing.sort_unstable();
-    missing.dedup();
-    Ok(missing)
+    ranges.sort_unstable();
+    let mut cursor = 0;
+    for (start, end) in ranges {
+        let from = start.max(cursor);
+        if from < end {
+            is_missing[from..end].fill(true);
+            cursor = end;
+        }
+    }
+    is_missing
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, m)| m.then(|| u32::try_from(i).map_err(|_| HOLE)))
+        .collect()
 }
 
 /// Whether every size but the last is one size `part` and the last is no larger.
@@ -692,6 +703,87 @@ mod tests {
             .collect();
         assert_eq!(ids, ["s-0@test", "s-1@test", "s-2@test"]);
         assert_eq!(file.parts[0].data, ByteRange { start: 0, end: 250 });
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn hostile_min_size_run_expansion_and_overlapping_holes_fail_safely() {
+        let dir = dir();
+        write_store(&dir, &[i64::MIN, 100]);
+        // Store bytes = i64::MIN with decoded_bytes = 0 must not panic on size - 1.
+        let min_store = v3(
+            Vec::new(),
+            vec![SegmentRun {
+                base_store_index: 0,
+                count: 1,
+                decoded_bytes: 0,
+            }],
+            100,
+        );
+        assert_eq!(
+            failed(Format::V3, &min_store, &dir),
+            "a segment size or range is out of bounds"
+        );
+        // decoded_bytes = i64::MIN on a valid store entry must not panic either.
+        let min_decoded = v3(
+            Vec::new(),
+            vec![SegmentRun {
+                base_store_index: 1,
+                count: 1,
+                decoded_bytes: i64::MIN,
+            }],
+            100,
+        );
+        assert_eq!(
+            failed(Format::V3, &min_decoded, &dir),
+            "a segment size or range is out of bounds"
+        );
+        // Combined run expansion past MAX_SEGMENTS fails before allocating.
+        let runs = vec![
+            SegmentRun {
+                base_store_index: 1,
+                count: 1,
+                decoded_bytes: 100,
+            };
+            MAX_SEGMENTS + 1
+        ];
+        assert_eq!(
+            failed(Format::V3, &v3(Vec::new(), runs, 100), &dir),
+            "the file has too many segments"
+        );
+        // Overlapping and duplicate holes merge cleanly without quadratic expansion.
+        let holed = FileMetadata {
+            file_size: 40,
+            segment_data: (0..4)
+                .map(|i| SegmentData {
+                    segment_size: 10,
+                    start_offset: 0,
+                    end_offset: 9,
+                    id: format!("s-{i}@test"),
+                })
+                .collect(),
+            known_holes: vec![
+                HoleRun {
+                    start_segment: 1,
+                    count: 2,
+                },
+                HoleRun {
+                    start_segment: 0,
+                    count: 3,
+                },
+                HoleRun {
+                    start_segment: 1,
+                    count: 2,
+                },
+            ],
+            ..FileMetadata::default()
+        };
+        let Outcome::File(FileMeta::Nzb(file)) =
+            convert(Format::V1, &holed, &mut Stores::default(), &paths(&dir))
+        else {
+            panic!()
+        };
+        assert_eq!(file.segments.missing, [0, 1, 2]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -310,6 +310,54 @@ async fn converted_files_read_the_bytes_altmount_served() {
     }
     // Trusted layouts fetch each article where they expect it: no article is asked
     // for twice because a copy sat somewhere else.
-    assert!(server.body_commands() <= 12, "{}", server.body_commands());
+    let counts = server.body_counts();
+    assert_eq!(counts.len(), 11, "{counts:?}");
+    assert!(
+        counts.values().all(|&n| n == 1),
+        "repeated BODY request: {counts:?}"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn containment_sidecar_caps_and_single_counting_hold() {
+    use std::os::unix::fs::symlink;
+
+    let dir = install().await;
+    let outside = std::env::temp_dir().join(format!("infinidysk-altmount-out-{}", ItemId::new()));
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("1-1.nzbz"), b"x").unwrap();
+
+    // Symlinked store folder escaping the install is refused.
+    let nzbs = dir.join(".nzbs");
+    std::fs::remove_dir_all(&nzbs).unwrap();
+    symlink(&outside, &nzbs).unwrap();
+    assert!(paths(&dir).local("/config/.nzbs/1-1.nzbz").is_none());
+
+    // A v3 file whose store cannot be read counts once in files(), not twice.
+    let s = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
+        .await
+        .unwrap();
+    assert_eq!(s.v1 + s.v3, 14);
+    assert_eq!(s.files(), 14);
+    assert!(!s.failures.is_empty());
+
+    // Oversized .meta.id sidecar marks bad_id instead of loading unbounded bytes.
+    let sidecar = dir.join("metadata/tv/1/5.mkv.meta.id");
+    std::fs::write(&sidecar, vec![b'a'; 1024]).unwrap();
+    let files = walk(&dir);
+    assert!(files["tv/1/5.mkv"].id.is_none());
+    assert!(files["tv/1/5.mkv"].bad_id);
+
+    // Symlinked metadata root escaping the install is refused.
+    let meta_dir = dir.join("metadata");
+    std::fs::remove_dir_all(&meta_dir).unwrap();
+    symlink(&outside, &meta_dir).unwrap();
+    let err = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
+        .await
+        .unwrap_err();
+    assert!(err.to_string().contains("not inside"), "{err}");
+
+    std::fs::remove_dir_all(outside).unwrap();
     std::fs::remove_dir_all(dir).unwrap();
 }
