@@ -216,7 +216,7 @@ async fn source_reads_overlap_a_stalled_first_article_and_cancel_cleanly() {
         "another connection should fetch while the first article waits"
     );
     tokio::time::timeout(Duration::from_secs(4), async {
-        while client.free_permits() != Some(32) {
+        while client.free_permits() != Some(16) {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })

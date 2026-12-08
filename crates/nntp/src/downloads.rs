@@ -507,8 +507,9 @@ struct Waiter {
 
 #[derive(Debug)]
 struct Lanes {
-    total: usize,
-    free: usize,
+    capacity: usize,
+    reserve: usize,
+    held: usize,
     next_id: u64,
     blocking: VecDeque<Waiter>,
     readahead: VecDeque<Waiter>,
@@ -516,6 +517,26 @@ struct Lanes {
 }
 
 impl Lanes {
+    const fn free(&self) -> usize {
+        self.capacity.saturating_sub(self.held)
+    }
+
+    const fn background_cap(&self) -> usize {
+        self.capacity.saturating_sub(self.reserve)
+    }
+
+    const fn background_free(&self) -> usize {
+        self.background_cap().saturating_sub(self.held)
+    }
+
+    fn clamp_weight(&self, lane: Lane, weight: usize) -> usize {
+        let cap = match lane {
+            Lane::Blocking | Lane::ReadAhead => self.capacity.max(1),
+            Lane::Background => self.background_cap().max(1),
+        };
+        weight.clamp(1, cap)
+    }
+
     fn prune_fronts(&mut self) {
         for lane in [
             &mut self.blocking,
@@ -542,27 +563,68 @@ impl Lanes {
     }
 
     fn can_admit(&self, lane: Lane, weight: usize) -> bool {
-        let ahead = match lane {
-            Lane::Blocking => !self.blocking.is_empty(),
-            Lane::ReadAhead => !self.blocking.is_empty() || !self.readahead.is_empty(),
-            Lane::Background => {
-                !self.blocking.is_empty()
-                    || !self.readahead.is_empty()
-                    || !self.background.is_empty()
+        match lane {
+            Lane::Blocking => self.blocking.is_empty() && self.free() >= weight,
+            Lane::ReadAhead => {
+                self.blocking.is_empty() && self.readahead.is_empty() && self.free() >= weight
             }
-        };
-        !ahead && self.free >= weight
+            Lane::Background => {
+                self.background_cap() > 0
+                    && self.blocking.is_empty()
+                    && self.readahead.is_empty()
+                    && self.background.is_empty()
+                    && self.background_free() >= weight
+            }
+        }
     }
 
     fn can_dispatch_front(&self) -> bool {
-        let lane = if !self.blocking.is_empty() {
-            &self.blocking
-        } else if !self.readahead.is_empty() {
-            &self.readahead
-        } else {
-            &self.background
-        };
-        lane.front().is_some_and(|front| front.weight <= self.free)
+        if let Some(front) = self.blocking.front() {
+            return front.weight.clamp(1, self.capacity.max(1)) <= self.free();
+        }
+        if let Some(front) = self.readahead.front() {
+            return front.weight.clamp(1, self.capacity.max(1)) <= self.free();
+        }
+        if let Some(front) = self.background.front() {
+            let bg_cap = self.background_cap();
+            return bg_cap > 0 && front.weight.clamp(1, bg_cap) <= self.background_free();
+        }
+        false
+    }
+
+    fn pop_next(&mut self) -> Option<(usize, oneshot::Sender<Permit>)> {
+        self.prune_fronts();
+        if let Some(front) = self.blocking.front() {
+            let need = front.weight.clamp(1, self.capacity.max(1));
+            if need <= self.free() {
+                let waiter = self.blocking.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+            return None;
+        }
+        if let Some(front) = self.readahead.front() {
+            let need = front.weight.clamp(1, self.capacity.max(1));
+            if need <= self.free() {
+                let waiter = self.readahead.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+            return None;
+        }
+        if let Some(front) = self.background.front() {
+            let bg_cap = self.background_cap();
+            if bg_cap == 0 {
+                return None;
+            }
+            let need = front.weight.clamp(1, bg_cap);
+            if need <= self.background_free() {
+                let waiter = self.background.pop_front().expect("front was just checked");
+                self.held += need;
+                return Some((need, waiter.tx));
+            }
+        }
+        None
     }
 
     const fn queue_mut(&mut self, lane: Lane) -> &mut VecDeque<Waiter> {
@@ -621,10 +683,16 @@ impl Drop for Permit {
 impl Downloads {
     #[must_use]
     pub fn new(permits: usize) -> Arc<Self> {
+        Self::with_reserve(permits, 0)
+    }
+
+    #[must_use]
+    pub(crate) fn with_reserve(permits: usize, reserve: usize) -> Arc<Self> {
         Arc::new(Self {
             lanes: Mutex::new(Lanes {
-                total: permits,
-                free: permits,
+                capacity: permits,
+                reserve,
+                held: 0,
                 next_id: 1,
                 blocking: VecDeque::new(),
                 readahead: VecDeque::new(),
@@ -634,24 +702,80 @@ impl Downloads {
         })
     }
 
+    /// Updates effective capacity and playback headroom reserve (for example when a pool
+    /// throttles or regrows) without waking waiters. Returns `true` if room increased;
+    /// callers must call [`wake_waiters`](Self::wake_waiters) after releasing any outer lock.
+    pub(crate) fn update_limits(&self, capacity: usize, reserve: usize) -> bool {
+        let mut lanes = self.lock();
+        if lanes.capacity == capacity && lanes.reserve == reserve {
+            return false;
+        }
+        let grew = capacity > lanes.capacity || reserve < lanes.reserve;
+        lanes.capacity = capacity;
+        lanes.reserve = reserve;
+        self.free_hint.store(lanes.free(), Ordering::SeqCst);
+        grew
+    }
+
+    /// Wakes waiters that may now fit after [`update_limits`](Self::update_limits) grew room.
+    pub(crate) fn wake_waiters(self: &Arc<Self>) {
+        Arc::clone(self).release(0);
+    }
+
     /// Slots nobody holds.
     #[must_use]
     pub fn available_permits(&self) -> usize {
-        self.lock().free
+        self.lock().free()
     }
 
     /// Every slot, held or not.
     #[must_use]
     pub fn total_permits(&self) -> usize {
-        self.lock().total
+        self.lock().capacity
+    }
+
+    /// Slots available to background requests (excludes reserved playback headroom).
+    #[must_use]
+    pub fn background_available_permits(&self) -> usize {
+        self.lock().background_free()
+    }
+
+    /// Total slots usable by background requests (excludes reserved playback headroom).
+    #[must_use]
+    pub fn background_total_permits(&self) -> usize {
+        self.lock().background_cap()
+    }
+
+    /// Whether any permit from this budget is currently held.
+    pub(crate) fn has_held(&self) -> bool {
+        self.lock().held > 0
+    }
+
+    /// `(background_free, can_admit_background_1, background_total)` read under one lock.
+    pub(crate) fn background_snapshot(&self) -> (usize, bool, usize) {
+        let lanes = self.lock();
+        let cap = lanes.background_cap();
+        let free = lanes.background_free();
+        let admits = cap > 0 && !lanes.has_live_ahead(Lane::Background) && free >= 1;
+        drop(lanes);
+        (free, admits, cap)
     }
 
     /// Whether [`Self::acquire`] would admit a request in `lane` right now. A read-only
     /// snapshot, not a reservation.
     pub(crate) fn can_acquire(&self, lane: Lane, weight: usize) -> bool {
         let lanes = self.lock();
-        let weight = weight.clamp(1, lanes.total.max(1));
-        !lanes.has_live_ahead(lane) && lanes.free >= weight
+        let weight = lanes.clamp_weight(lane, weight);
+        match lane {
+            Lane::Blocking | Lane::ReadAhead => {
+                !lanes.has_live_ahead(lane) && lanes.free() >= weight
+            }
+            Lane::Background => {
+                lanes.background_cap() > 0
+                    && !lanes.has_live_ahead(lane)
+                    && lanes.background_free() >= weight
+            }
+        }
     }
 
     /// Waits for `weight` slots (capped at the total); blocking stream waiters are served
@@ -667,16 +791,16 @@ impl Downloads {
         let (rx, wake) = {
             let mut lanes = self.lock();
             lanes.prune_fronts();
-            let weight = weight.clamp(1, lanes.total.max(1));
             let mut lane = match request {
                 Request::Blocking => Lane::Blocking,
                 Request::Stream(demand) if demand.is_blocking() => Lane::Blocking,
                 Request::Stream(_) => Lane::ReadAhead,
                 Request::Background => Lane::Background,
             };
+            let weight = lanes.clamp_weight(lane, weight);
             if lanes.can_admit(lane, weight) {
-                lanes.free -= weight;
-                self.free_hint.store(lanes.free, Ordering::SeqCst);
+                lanes.held += weight;
+                self.free_hint.store(lanes.free(), Ordering::SeqCst);
                 drop(lanes);
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
@@ -691,8 +815,8 @@ impl Downloads {
                     Lane::ReadAhead
                 };
                 if lanes.can_admit(lane, weight) {
-                    lanes.free -= weight;
-                    self.free_hint.store(lanes.free, Ordering::SeqCst);
+                    lanes.held += weight;
+                    self.free_hint.store(lanes.free(), Ordering::SeqCst);
                     drop(state);
                     drop(lanes);
                     return Some(Permit(Some(Arc::clone(self)), weight));
@@ -706,7 +830,7 @@ impl Downloads {
             let queue = lanes.queue_mut(lane);
             sweep(queue);
             queue.push_back(Waiter { id, weight, tx });
-            let wake = lanes.free > 0 && lanes.can_dispatch_front();
+            let wake = lanes.free() > 0 && lanes.can_dispatch_front();
             drop(lanes);
             (rx, wake)
         };
@@ -762,42 +886,22 @@ impl Downloads {
     fn release(self: Arc<Self>, weight: usize) {
         let mut returned = weight;
         loop {
-            let mut guard = self.lock();
-            guard.free += returned;
-            self.free_hint.store(guard.free, Ordering::SeqCst);
-            guard.prune_fronts();
-            let Lanes {
-                free,
-                blocking,
-                readahead,
-                background,
-                ..
-            } = &mut *guard;
-            let lane = if !blocking.is_empty() {
-                blocking
-            } else if !readahead.is_empty() {
-                readahead
-            } else {
-                background
+            let next = {
+                let mut guard = self.lock();
+                guard.held = guard.held.saturating_sub(returned);
+                let next = guard.pop_next();
+                self.free_hint.store(guard.free(), Ordering::SeqCst);
+                next
             };
-            match lane.front() {
-                Some(front) if front.weight <= *free => {
-                    *free -= front.weight;
-                    self.free_hint.store(*free, Ordering::SeqCst);
-                }
-                _ => return,
-            }
-            let waiter = lane.pop_front().expect("front was just checked");
-            drop(guard);
-            returned = match waiter
-                .tx
-                .send(Permit(Some(Arc::clone(&self)), waiter.weight))
-            {
+            let Some((slots, tx)) = next else {
+                return;
+            };
+            returned = match tx.send(Permit(Some(Arc::clone(&self)), slots)) {
                 Ok(()) => 0,
                 // That waiter left; disarm so its slots are handed on here, not recursively.
                 Err(mut permit) => {
                     permit.0 = None;
-                    waiter.weight
+                    slots
                 }
             };
         }
@@ -1444,5 +1548,73 @@ mod tests {
             .await
             .expect("the flight's claim unblocks joiners")
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn headroom_reserve_keeps_permits_for_playback() {
+        let downloads = Downloads::with_reserve(8, 2);
+        let mut bg = Vec::new();
+        for _ in 0..6 {
+            bg.push(downloads.acquire(Request::Background, 1).await.unwrap());
+        }
+        assert_eq!(downloads.available_permits(), 2);
+        assert_eq!(downloads.background_available_permits(), 0);
+        assert!(downloads.can_acquire(Lane::Blocking, 2));
+
+        let extra_bg = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Background, 1).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !extra_bg.is_finished(),
+            "background cannot consume reserved headroom permits"
+        );
+
+        let stream = downloads.acquire(Request::Blocking, 2).await;
+        assert!(stream.is_some(), "playback uses reserved permits");
+        assert_eq!(downloads.available_permits(), 0);
+
+        drop(stream);
+        assert_eq!(downloads.available_permits(), 2, "headroom stays reserved");
+        assert!(!extra_bg.is_finished(), "headroom stays reserved");
+        bg.pop();
+        let extra = tokio::time::timeout(std::time::Duration::from_millis(200), extra_bg)
+            .await
+            .expect("background waiter wakes once a background permit returns")
+            .unwrap();
+        assert!(extra.is_some());
+        drop(extra);
+        drop(bg);
+        assert_eq!(downloads.available_permits(), 8, "no slot leaked");
+        assert_eq!(downloads.background_available_permits(), 6);
+    }
+
+    #[tokio::test]
+    async fn background_snapshot_reports_blocked_behind_heavy_playback_waiter() {
+        let downloads = Downloads::with_reserve(8, 0);
+        let held = downloads.acquire(Request::Blocking, 6).await.unwrap();
+        assert_eq!(downloads.background_snapshot(), (2, true, 8));
+
+        let heavy_stream = tokio::spawn({
+            let d = Arc::clone(&downloads);
+            async move { d.acquire(Request::Blocking, 4).await }
+        });
+        tokio::task::yield_now().await;
+        assert!(
+            !heavy_stream.is_finished(),
+            "weight-4 playback waits while only 2 slots are free"
+        );
+        // Two slots are free, but background cannot overtake the queued blocking waiter.
+        assert_eq!(downloads.background_snapshot(), (2, false, 8));
+
+        drop(held);
+        let stream = tokio::time::timeout(std::time::Duration::from_millis(200), heavy_stream)
+            .await
+            .expect("heavy playback waiter acquires once held slots return")
+            .unwrap()
+            .unwrap();
+        assert_eq!(downloads.background_snapshot(), (4, true, 8));
+        drop(stream);
     }
 }
