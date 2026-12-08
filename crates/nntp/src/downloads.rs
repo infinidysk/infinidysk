@@ -139,6 +139,16 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
+
+impl Drop for ClearWaiter<'_> {
+    fn drop(&mut self) {
+        if let Some((urgency, id)) = self.0 {
+            urgency.clear_waiter(id);
+        }
+    }
+}
+
 /// Request slots shared by every provider pool. A freed slot goes to the oldest waiting
 /// priority request (blocking head or hedge) before urgent (prefetch) before background
 /// (import, health), each lane strictly in order; requests already admitted run to
@@ -312,14 +322,6 @@ impl Downloads {
             drop(guard);
             (id, rx)
         };
-        struct ClearWaiter<'a>(Option<(&'a Urgency, u64)>);
-        impl Drop for ClearWaiter<'_> {
-            fn drop(&mut self) {
-                if let Some((urgency, id)) = self.0 {
-                    urgency.clear_waiter(id);
-                }
-            }
-        }
         let _clear = if kind == Lane::Urgent
             && let Some(urgency) = urgency
         {
