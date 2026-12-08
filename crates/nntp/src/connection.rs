@@ -1527,8 +1527,9 @@ impl Connection {
     }
 }
 
-/// Waits for one socket read: [`Error::Timeout`] after `limit`, or [`DRAIN_STALL`]
-/// after the caller of the reply being read left, whichever comes first.
+/// Waits for one socket read: [`Error::Timeout`] after `limit`, or after
+/// [`DRAIN_STALL`] without a byte once the caller of the reply being read left,
+/// whichever comes first. A line still trickling in keeps its read.
 async fn bounded<T>(
     link: &Link,
     limit: Duration,
@@ -1541,7 +1542,8 @@ async fn bounded<T>(
     {
         return Ok(result?);
     }
-    let mut deadline = tokio::time::Instant::now() + limit;
+    let budget = tokio::time::Instant::now() + limit;
+    let mut deadline = budget;
     let mut capped = false;
     loop {
         let leaving = link.leaving.notified();
@@ -1555,7 +1557,17 @@ async fn bounded<T>(
         tokio::select! {
             biased;
             result = &mut read => return Ok(result?),
-            () = tokio::time::sleep_until(deadline) => return Err(Error::Timeout),
+            () = tokio::time::sleep_until(deadline) => {
+                // Silence counts from the last byte, not from the start of the read.
+                let quiet = age(link.last_byte.load(Ordering::Relaxed))
+                    .unwrap_or(DRAIN_STALL);
+                let next = budget
+                    .min(tokio::time::Instant::now() + DRAIN_STALL.saturating_sub(quiet));
+                if !capped || quiet >= DRAIN_STALL || next <= deadline {
+                    return Err(Error::Timeout);
+                }
+                deadline = next;
+            }
             () = leaving, if !capped => {}
         }
     }
@@ -1723,6 +1735,58 @@ mod tests {
         fn drop(&mut self) {
             self.0.store(true, Ordering::SeqCst);
         }
+    }
+
+    #[tokio::test]
+    async fn a_drained_line_that_keeps_trickling_in_is_not_given_up_on() {
+        let link = Arc::new(Link::new());
+        link.leave();
+        // A byte every 500 ms for twice the drain limit, then the end of the line.
+        let trickle = {
+            let link = Arc::clone(&link);
+            async move {
+                for _ in 0..8 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                    link.last_byte.store(now_ns(), Ordering::Relaxed);
+                }
+                Ok(())
+            }
+        };
+        let started = Instant::now();
+        bounded(&link, Duration::from_secs(10), trickle)
+            .await
+            .unwrap();
+        assert!(started.elapsed() > DRAIN_STALL, "{:?}", started.elapsed());
+
+        // A drained read that stays silent still gives up after the drain limit.
+        let started = Instant::now();
+        let silent = std::future::pending::<io::Result<()>>();
+        let res = bounded(&link, Duration::from_secs(10), silent).await;
+        assert!(matches!(res, Err(Error::Timeout)), "{res:?}");
+        let waited = started.elapsed();
+        assert!(
+            waited >= DRAIN_STALL && waited < 2 * DRAIN_STALL,
+            "{waited:?}"
+        );
+
+        // The read budget still caps a line that keeps trickling in.
+        let started = Instant::now();
+        let endless = {
+            let link = Arc::clone(&link);
+            async move {
+                loop {
+                    tokio::time::sleep(Duration::from_millis(200)).await;
+                    link.last_byte.store(now_ns(), Ordering::Relaxed);
+                }
+            }
+        };
+        let res: Result<(), Error> = bounded(&link, Duration::from_secs(3), endless).await;
+        assert!(matches!(res, Err(Error::Timeout)), "{res:?}");
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
