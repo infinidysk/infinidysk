@@ -18,7 +18,76 @@ env:
   CARGO_PROFILE_DEV_DEBUG: line-tables-only
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      deps: ${{ steps.filter.outputs.deps }}
+      ui: ${{ steps.filter.outputs.ui }}
+      charts: ${{ steps.filter.outputs.charts }}
+      scripts: ${{ steps.filter.outputs.scripts }}
+      docker: ${{ steps.filter.outputs.docker }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        run: |
+          set -euo pipefail
+          emit_all() {
+            {
+              echo "rust=true"
+              echo "deps=true"
+              echo "ui=true"
+              echo "charts=true"
+              echo "scripts=true"
+              echo "docker=false"
+            } >> "$GITHUB_OUTPUT"
+          }
+
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            emit_all
+            exit 0
+          fi
+
+          if ! git rev-parse --verify -q HEAD^2 > /dev/null; then
+            echo "::warning::HEAD is not a merge commit; running all CI jobs"
+            emit_all
+            exit 0
+          fi
+
+          files=$(git diff --name-only HEAD^1 HEAD)
+          match() {
+            if printf '%s\n' "$files" | grep -Eq "$1"; then
+              echo "true"
+            else
+              echo "false"
+            fi
+          }
+
+          rust=$(match '^(crates/|vendor/|providers/|release-keys/|version\.txt$|CHANGELOG\.md$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|clippy\.toml$|\.github/scripts/(pack-archive|sign-archives)\.sh$|\.github/workflows/ci\.yml$)')
+          deps=$(match '^(Cargo\.toml$|Cargo\.lock$|deny\.toml$|\.github/workflows/ci\.yml$)')
+          ui=$(match '^(ui/|\.github/workflows/ci\.yml$)')
+          charts=$(match '^(charts/|crates/infinidysk/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)')
+          scripts=$(match '^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)')
+          docker=$(match '^(Dockerfile$|\.dockerignore$)')
+
+          {
+            echo "rust=$rust"
+            echo "deps=$deps"
+            echo "ui=$ui"
+            echo "charts=$charts"
+            echo "scripts=$scripts"
+            echo "docker=$docker"
+          } >> "$GITHUB_OUTPUT"
+          echo "changes: rust=$rust deps=$deps ui=$ui charts=$charts scripts=$scripts docker=$docker"
+
   fmt:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -29,6 +98,8 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
@@ -43,6 +114,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
   test-linux:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 25
     services:
@@ -70,6 +143,8 @@ jobs:
       - run: cargo test --workspace --locked
 
   test-macos:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     runs-on: macos-latest
     timeout-minutes: 25
     steps:
@@ -84,6 +159,8 @@ jobs:
       - run: cargo test --workspace --locked
 
   deny:
+    needs: changes
+    if: needs.changes.outputs.deps == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -97,7 +174,57 @@ jobs:
       # A new advisory arrives without a commit of ours; advisories.yml checks those.
       - run: cargo deny --all-features check bans licenses sources
 
-  discord-announce:
+  ui:
+    needs: changes
+    if: needs.changes.outputs.ui == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 26
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - run: npm ci && npm run build && npm test && npm run i18n
+        working-directory: ui
+
+  helm:
+    needs: changes
+    if: needs.changes.outputs.charts == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
+        with:
+          version: v4.3.2
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.13'
+      - run: python -m pip install PyYAML==6.0.3
+      - run: helm lint charts/infinidysk --strict --kube-version 1.31.0
+      - name: Check chart rendering
+        run: python .github/scripts/test-helm.py
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: linux-debug
+          env-vars: CARGO_PROFILE_DEV_DEBUG
+          save-if: false
+      - run: cargo build --locked --bin infinidysk
+      - name: Check application configuration contract
+        env:
+          HELM_TEST_BINARY: target/debug/infinidysk
+        run: python .github/scripts/test-helm.py ChartTests.test_rendered_environment_passes_application_preflight
+
+  scripts:
+    needs: changes
+    if: needs.changes.outputs.scripts == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -105,18 +232,12 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/test-post-discord-messages.sh
-
-  release-signing:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: bash .github/scripts/test-sign-archives.sh
 
   release-build:
+    needs: changes
+    if: needs.changes.outputs.rust == 'true'
     strategy:
       fail-fast: false
       matrix:
@@ -128,38 +249,54 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+      # Embed the built UI when UI files changed or on main; otherwise build.rs supplies a placeholder.
+      - if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - run: npm ci && npm run build && npm test
-        working-directory: ui
-      # The English catalog matches the keys the UI uses, and converted files hold no text outside it.
-      # The answer is the same on every architecture, so check it once.
-      - run: npm run i18n
-        if: matrix.runner == 'ubuntu-26.04'
+      - if: github.event_name == 'push' || needs.changes.outputs.ui == 'true'
+        run: npm ci && npm run build
         working-directory: ui
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - run: cargo build --release --locked -p infinidysk
-      # The chart renders the same on every architecture, so check it once.
-      - uses: azure/setup-helm@2f5e7bc67f1f9972ab16657bb795f36d8f04de0e # v5.1.0
-        if: matrix.runner == 'ubuntu-26.04'
+
+  docker:
+    needs: changes
+    if: github.event_name == 'pull_request' && needs.changes.outputs.docker == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          version: v4.3.2
-      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        if: matrix.runner == 'ubuntu-26.04'
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
-          python-version: '3.13'
-      - run: python -m pip install PyYAML==6.0.3
-        if: matrix.runner == 'ubuntu-26.04'
-      - run: helm lint charts/infinidysk --strict --kube-version 1.31.0
-        if: matrix.runner == 'ubuntu-26.04'
-      - name: Check chart rendering and application configuration
-        if: matrix.runner == 'ubuntu-26.04'
+          context: .
+          platforms: linux/amd64
+          push: false
+          cache-from: type=gha,scope=linux/amd64
+
+  ci-gate:
+    name: CI gate
+    if: always()
+    needs: [changes, fmt, clippy, test-linux, test-macos, deny, ui, helm, scripts, release-build, docker]
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Check job results
         env:
-          HELM_TEST_BINARY: target/release/infinidysk
-        run: python .github/scripts/test-helm.py
+          RESULTS: ${{ toJson(needs) }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$RESULTS" | jq -r 'to_entries[] | "\(.key): \(.value.result)"'
+          bad=$(printf '%s\n' "$RESULTS" | jq -r 'to_entries[] | select(.value.result != "success" and .value.result != "skipped") | "\(.key)=\(.value.result)"')
+          if [[ -n "$bad" ]]; then
+            echo "::error::One or more CI jobs did not pass: $bad"
+            exit 1
+          fi

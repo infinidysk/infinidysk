@@ -17,8 +17,55 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      languages: ${{ steps.filter.outputs.languages }}
+    steps:
+      - if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: filter
+        run: |
+          set -euo pipefail
+          all='["rust","javascript-typescript","actions"]'
+          if [[ "$GITHUB_EVENT_NAME" != "pull_request" ]]; then
+            echo "languages=$all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify -q HEAD^2 > /dev/null; then
+            echo "::warning::HEAD is not a merge commit; running all CodeQL languages"
+            echo "languages=$all" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          files=$(git diff --name-only HEAD^1 HEAD)
+          langs=()
+          if printf '%s\n' "$files" | grep -Eq '^(crates/|vendor/|providers/|release-keys/|version\.txt$|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$)'; then
+            langs+=("rust")
+          fi
+          if printf '%s\n' "$files" | grep -Eq '^(ui/|crates/infinidysk/assets/.*\.js$)'; then
+            langs+=("javascript-typescript")
+          fi
+          if printf '%s\n' "$files" | grep -Eq '^\.github/(workflows|actions)/'; then
+            langs+=("actions")
+          fi
+
+          if (( ${#langs[@]} == 0 )); then
+            json='[]'
+          else
+            json=$(printf '%s\n' "${langs[@]}" | jq -R . | jq -cs .)
+          fi
+          echo "languages=$json" >> "$GITHUB_OUTPUT"
+          echo "codeql languages: $json"
+
   analyze:
     name: Analyze (${{ matrix.language }})
+    needs: changes
+    if: needs.changes.outputs.languages != '[]'
     runs-on: ubuntu-latest
     timeout-minutes: 120
     permissions:
@@ -28,7 +75,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        language: [rust, javascript-typescript, actions]
+        language: ${{ fromJson(needs.changes.outputs.languages) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
