@@ -1597,14 +1597,22 @@ impl Pool {
                                 // The current reader's deadline expired before the endpoint
                                 // timeout: detach the handshake so the reader fails over
                                 // now without blaming a healthy slow provider, while still
-                                // reporting a real connect failure to the breaker if the
-                                // handshake later fails at `endpoint.timeout()`.
+                                // reporting a real connect failure or post-accept timeout
+                                // to the breaker if the handshake later fails at
+                                // `endpoint.timeout()`.
                                 let detached_attempt = attempt.cloned();
                                 let detached_stats = stats.cloned();
                                 tokio::spawn(async move {
-                                    if let Err(Failure::Connect(_)) = open.await
+                                    let outcome = match open.await {
+                                        Err(Failure::Connect(_)) => Some(BreakerOutcome::Fatal),
+                                        Err(Failure::Request(Error::Timeout)) => {
+                                            Some(BreakerOutcome::Failure)
+                                        }
+                                        _ => None,
+                                    };
+                                    if let Some(outcome) = outcome
                                         && let Some(attempt) = detached_attempt
-                                        && attempt.finish(BreakerOutcome::Fatal)
+                                        && attempt.finish(outcome)
                                         && let Some(stats) = detached_stats
                                     {
                                         stats.tripped();

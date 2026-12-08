@@ -2102,9 +2102,87 @@ mod tests {
             client.snapshot()[0].breaker.is_open(),
             "detached cold handshake timeout must trip the circuit breaker"
         );
-        let stats = &client.stats()[0];
-        assert_eq!((stats.connect_failures, stats.trips), (1, 1));
+        assert_eq!(client.stats()[0].connect_failures, 1);
+        assert_eq!(client.stats()[0].trips, 1);
         assert_eq!(downloads.available_permits(), 4);
+    }
+
+    #[tokio::test]
+    async fn detached_probe_post_accept_timeout_with_peer_connecting_restarts_cooldown() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = corpus.articles[0].message_id.clone();
+        // Accepts and never greets: when a second handshake is still connecting at timeout,
+        // `Pool::open` returns `Failure::Request(Error::Timeout)` instead of `Failure::Connect`.
+        let hung =
+            LoopbackServer::start_hanging(corpus.articles.clone(), 0, usize::MAX, Duration::ZERO)
+                .await
+                .unwrap();
+        let healthy = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let downloads = Downloads::new(4);
+
+        let mut p0 = timed(
+            &hung,
+            &downloads,
+            Duration::from_millis(3800),
+            Duration::from_millis(100),
+        );
+        p0.key = "p0".into();
+        p0.priority = 0;
+        let mut p1 = provider(&healthy, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        let snapshot = client.snapshot();
+        let breaker = Arc::clone(&snapshot[0].breaker);
+        assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
+        breaker.lapse();
+        assert!(breaker.probe_due());
+
+        // Start a recovery probe that will detach at STREAM_CONNECT_WAIT (3s) and time out at 3.8s.
+        let probe = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = id.clone();
+            async move { client.body(&id, Workload::Stream, None).await }
+        });
+
+        // Start a second handshake via `Client::retry` 1s later (times out at ~4.8s) so
+        // `others > 0` when the probe's detached handshake expires at 3.8s.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let peer = tokio::spawn({
+            let client = Arc::clone(&client);
+            async move { client.retry("p0").await }
+        });
+
+        let body = probe.await.unwrap().unwrap();
+        assert_eq!(body.data, corpus.data);
+        // While the detached probe is still in flight, it owns the probe slot.
+        assert!(!breaker.probe_due());
+
+        // Wait for the probe's detached handshake to expire at 3.8s (while `peer` is still
+        // connecting) and settle the breaker with `Outcome::Failure`, doubling cooldown.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while breaker
+            .open_for()
+            .is_none_or(|d| d <= Duration::from_secs(60))
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert!(breaker.is_open());
+        assert!(
+            !breaker.probe_due(),
+            "post-accept timeout on detached probe must restart cooldown, not re-expose probe"
+        );
+        assert!(
+            breaker.open_for().unwrap() > Duration::from_secs(60),
+            "detached probe Failure::Request(Timeout) must double breaker cooldown: {:?}",
+            breaker.open_for()
+        );
+
+        peer.abort();
     }
 
     #[tokio::test]
