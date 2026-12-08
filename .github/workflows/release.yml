@@ -48,7 +48,7 @@ jobs:
     needs: release-please
     if: needs.release-please.outputs.release_created == 'true'
     strategy:
-      fail-fast: true
+      fail-fast: false
       matrix:
         include:
           - runner: ubuntu-26.04
@@ -181,7 +181,6 @@ jobs:
         with:
           pattern: digest-*
           merge-multiple: true
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -222,9 +221,9 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
           sparse-checkout: .github/scripts
-      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
       - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
         with:
           registry: ghcr.io
@@ -374,13 +373,14 @@ jobs:
             oci://ghcr.io/infinidysk/charts
 
   announce:
-    needs: [release-please, image-manifest, archives]
+    needs: [release-please, image-manifest, archives, chart]
     runs-on: ubuntu-latest
     permissions:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: ${{ needs.release-please.outputs.sha }}
           persist-credentials: false
       # A stable release goes to announcements, a pre-release to dev-announcements.
       - name: Post the release to Discord
