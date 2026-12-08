@@ -1606,9 +1606,6 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
         while let Ok((stream, _)) = primary_listener.accept().await {
             let articles = articles.clone();
             tasks.push(tokio::spawn(async move {
-                // Brief handshake delay keeps all initial prefetches on `slow` (so
-                // `fast` stays untouched until a mid-body stall hedge fires).
-                tokio::time::sleep(Duration::from_millis(150)).await;
                 let (read, mut write) = stream.into_split();
                 let _ = write.write_all(b"200 ready\r\n").await;
                 let mut lines = BufReader::new(read).lines();
@@ -1686,9 +1683,26 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
     ]));
     let (_, layout) = setup(&corpus, &fast);
     let trace = Arc::new(Trace::new(2048));
+    // Gate later prefetches behind an explicit Notify so `fast` stays idle and `later`
+    // stays false until segment 0 is rescued via spare-capacity hedging.
+    let seg0_id = corpus.articles[0].message_id.clone();
+    let release_later = Arc::new(tokio::sync::Notify::new());
     let mut reader = SegmentReader::new(client, layout, 4)
         .with_prewarm(false)
-        .with_trace(Arc::clone(&trace));
+        .with_trace(Arc::clone(&trace))
+        .with_access(Arc::new({
+            let release_later = Arc::clone(&release_later);
+            move |id| {
+                let blocked = id != seg0_id;
+                let release_later = Arc::clone(&release_later);
+                Box::pin(async move {
+                    if blocked {
+                        release_later.notified().await;
+                    }
+                    Ok(())
+                })
+            }
+        }));
 
     // Read the first byte from the active partial transfer, proving we are in Transfer.
     let mut out = vec![0u8; SIZE];
@@ -1699,12 +1713,12 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
     assert_eq!(
         fast.body_commands(),
         0,
-        "all initial prefetches must stay on slow so later == false"
+        "later prefetches are gated so fast stays idle and later == false"
     );
 
     // The rest of segment 0 stalls mid-body; hedging must rescue it before the 4 s stall.
     tokio::time::timeout(
-        Duration::from_millis(1800),
+        Duration::from_millis(2000),
         reader.read_exact(&mut out[1..]),
     )
     .await
@@ -1714,6 +1728,7 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
     assert!(trace.summary().hedges >= 1);
     assert!(fast.body_commands() >= 1);
 
+    release_later.notify_waiters();
     primary_task.abort();
 }
 

@@ -1,7 +1,7 @@
 //! Always-on state of reads in progress: what each one waits on right now, so a stall
 //! can be explained while it lasts. Fed by the same steps as traces; atomics only.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -114,10 +114,9 @@ pub struct Wait {
     connection: AtomicU32,
     /// The shared fetch this one started or joined; 0 for none.
     flight: AtomicU64,
-    /// The fetch this one joined, whose stage is the real one.
-    follow: OnceLock<Arc<Self>>,
-    /// Left the joined fetch for one of its own, whose stage is now the real one.
-    left: AtomicBool,
+    /// The fetch this one currently joined, whose stage is the real one. Replaced if a
+    /// retry joins another flight, and cleared when this fetch leads or fetches on its own.
+    follow: Mutex<Option<Arc<Self>>>,
 }
 
 impl Default for Wait {
@@ -129,8 +128,7 @@ impl Default for Wait {
             provider: AtomicU16::new(NONE16),
             connection: AtomicU32::new(NONE32),
             flight: AtomicU64::new(0),
-            follow: OnceLock::new(),
-            left: AtomicBool::new(false),
+            follow: Mutex::new(None),
         }
     }
 }
@@ -175,19 +173,20 @@ impl Wait {
         self.progress.store(PACING, Ordering::Relaxed);
     }
 
-    /// This fetch started the shared fetch `flight`.
+    /// This fetch started the shared fetch `flight`, clearing any earlier followed leader.
     pub fn lead(&self, flight: u64) {
         self.flight.store(flight, Ordering::Relaxed);
+        *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
-    /// This fetch waits on `leader`'s instead of its own.
+    /// This fetch waits on `leader`'s instead of its own (replacing any earlier leader).
     pub fn follow(&self, leader: Arc<Self>) {
-        let _ = self.follow.set(leader);
+        *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = Some(leader);
     }
 
     /// This fetch stopped waiting on the fetch it joined and fetches on its own.
     pub fn leave(&self) {
-        self.left.store(true, Ordering::Relaxed);
+        *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
     #[must_use]
@@ -195,10 +194,11 @@ impl Wait {
         let flight = self.flight.load(Ordering::Relaxed);
         let leader = self
             .follow
-            .get()
-            .filter(|_| !self.left.load(Ordering::Relaxed));
-        let (from, joined) = match leader {
-            Some(leader) => (&**leader, true),
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let (from, joined) = match leader.as_deref() {
+            Some(leader) => (leader, true),
             None => (self, false),
         };
         let stage = Stage::ALL
@@ -377,5 +377,34 @@ mod tests {
         assert!(joined.view().quiet >= GAP);
         leader.progressed(now_ns());
         assert!(joined.view().quiet < GAP);
+    }
+
+    #[test]
+    fn follow_replaces_earlier_leader_and_lead_clears_it() {
+        let first = Arc::new(Wait::default());
+        first.step(Step::Budgeted);
+        let second = Arc::new(Wait::default());
+        second.step(Step::Receiving { provider: 2 });
+
+        let follower = Wait::default();
+        follower.follow(Arc::clone(&first));
+        assert_eq!(follower.view().stage, Stage::Permit);
+        assert!(follower.view().joined);
+
+        // Retrying into a second shared flight switches to the second leader.
+        follower.follow(Arc::clone(&second));
+        let v2 = follower.view();
+        assert_eq!(v2.stage, Stage::Transfer);
+        assert_eq!(v2.provider, Some(2));
+        assert!(v2.joined);
+
+        // Starting its own flight clears the followed leader.
+        follower.lead(42);
+        follower.step(Step::Reading { provider: 3 });
+        let own = follower.view();
+        assert!(!own.joined);
+        assert_eq!(own.stage, Stage::Reply);
+        assert_eq!(own.provider, Some(3));
+        assert_eq!(own.flight, Some(42));
     }
 }

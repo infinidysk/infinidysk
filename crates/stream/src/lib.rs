@@ -340,6 +340,8 @@ struct Fetch {
     /// Error from `task` when it failed while an active rescue hedge was still running.
     failed: Option<io::Error>,
     started: Instant,
+    /// Placement expectation this head attempt started with, reused by its hedge.
+    expect: Option<Expect>,
     /// The reader has needed this fetch as its head.
     waited: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
@@ -353,8 +355,6 @@ struct Fetch {
     blocker: Option<Blocker>,
     /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
-    /// Its [`Hole::fills`].
-    fills: Arc<AtomicBool>,
 }
 
 /// Duplicate request racing a slow head fetch, with its own isolated partial-streaming
@@ -362,8 +362,6 @@ struct Fetch {
 struct Hedge {
     task: JoinHandle<io::Result<(Bytes, bool, bool)>>,
     partial: Option<Partial>,
-    /// Its [`Hole::fills`].
-    fills: Arc<AtomicBool>,
 }
 
 struct Partial {
@@ -662,6 +660,11 @@ impl SegmentReader {
     }
 
     fn hole(&self, index: usize) -> Hole {
+        let segment = &self.layout.segments[index];
+        // An untrusted layout's guess is checked until the file has shown it is wrong.
+        let expect = segment.expect.filter(|_| {
+            segment.trusted || self.gaps.as_ref().is_none_or(|gaps| gaps.validates(index))
+        });
         Hole {
             index,
             at: self.layout.start(index),
@@ -672,7 +675,7 @@ impl SegmentReader {
             omitted: self.layout.omitted.get(&index).copied(),
             item: self.item.clone(),
             speculative: false,
-            fills: Arc::new(AtomicBool::new(true)),
+            expect,
         }
     }
 
@@ -750,15 +753,51 @@ impl SegmentReader {
     }
 
     /// Aborts the fetch of segment `index`, unless the reader already streamed all of it:
-    /// that one finishes in the background so a CRC failure is still reported, even when
-    /// a hedge had left that to the reader.
+    /// that one finishes in the background so a CRC failure is still reported, whether the
+    /// task already completed or completes after cancellation.
     fn cancel(&self, fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        if fetch.partial.is_none_or(|p| p.received() < size) {
-            fetch.task.abort();
-        } else {
-            fetch.fills.store(true, Ordering::Release);
+        let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
+        if let Some(error) = fetch.failed {
+            if !self.strict
+                && streamed
+                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+            {
+                let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
+            }
+            return;
         }
+        if streamed {
+            self.detach_for_crc(fetch.task, index);
+        } else {
+            fetch.task.abort();
+        }
+    }
+
+    /// Reports a gap error from a fully published fetch whose bytes the reader already
+    /// took, whether the task finished before cancellation or finishes afterward.
+    fn detach_for_crc<T: Send + 'static>(&self, mut task: JoinHandle<io::Result<T>>, index: usize) {
+        if self.strict {
+            return;
+        }
+        let layout = Arc::clone(&self.layout);
+        let hole = self.hole(index);
+        let size = usize::try_from(layout.segments[index].size).unwrap_or(usize::MAX);
+        if let Some(result) = (&mut task).now_or_never() {
+            if let Ok(Err(error)) = result
+                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+            {
+                let _ = gap(&layout.segments[index], &hole, size, error);
+            }
+            return;
+        }
+        tokio::spawn(async move {
+            if let Ok(Err(error)) = task.await
+                && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+            {
+                let _ = gap(&layout.segments[index], &hole, size, error);
+            }
+        });
     }
 
     /// Opens connections in the background so the opening burst skips handshakes.
@@ -828,7 +867,7 @@ impl SegmentReader {
                 })
                 && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index))
             {
-                let fills = Arc::clone(&hole.fills);
+                let expect = hole.expect;
                 self.pending.push_back(Fetch {
                     task: tokio::spawn(async move {
                         let started = Instant::now();
@@ -846,13 +885,13 @@ impl SegmentReader {
                     }),
                     failed: None,
                     started: Instant::now(),
+                    expect,
                     waited: false,
                     partial: None,
                     urgent: None,
                     demand,
                     blocker,
                     wait: None,
-                    fills,
                 });
                 self.next += 1;
                 continue;
@@ -891,7 +930,7 @@ impl SegmentReader {
                 };
                 (Some(progress), Some(Partial::new(rx, wanted)))
             };
-            let fills = Arc::clone(&hole.fills);
+            let expect = hole.expect;
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
                     // Waiting for publication must not hold memory needed to drain other readers.
@@ -927,13 +966,13 @@ impl SegmentReader {
                 }),
                 failed: None,
                 started: Instant::now(),
+                expect,
                 waited: false,
                 partial,
                 urgent,
                 demand,
                 blocker,
                 wait,
-                fills,
             });
             self.next += 1;
         }
@@ -982,13 +1021,7 @@ impl SegmentReader {
             if hedge.partial.as_mut().is_none_or(|p| p.published() < size) {
                 hedge.task.abort();
             } else if owned && served {
-                hedge.fills.store(true, Ordering::Release);
-                // A check that already failed is reported here: nobody polls the task.
-                if let Some(Ok(Err(error))) = (&mut hedge.task).now_or_never()
-                    && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
-                {
-                    let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
-                }
+                self.detach_for_crc(hedge.task, index);
             }
             hedge.partial
         });
@@ -1064,7 +1097,7 @@ impl SegmentReader {
             wanted: Arc::clone(&wanted),
         };
         let partial = Partial::new(rx, wanted);
-        let fills = Arc::clone(&hole.fills);
+        let expect = hole.expect;
         let demand = Demand::read_ahead();
         let blocker = demand.block();
         let task = tokio::spawn({
@@ -1102,13 +1135,13 @@ impl SegmentReader {
             task,
             failed: None,
             started: Instant::now(),
+            expect,
             waited: true,
             partial: Some(partial),
             urgent: None,
             demand: Some(demand),
             blocker: Some(blocker),
             wait,
-            fills,
         };
     }
 
@@ -1319,18 +1352,12 @@ impl SegmentReader {
             } else {
                 (None, None)
             };
-            let fills = Arc::new(AtomicBool::new(false));
+            let head_expect = self.pending.front().expect("head checked above").expect;
             let hole = Hole {
                 speculative: true,
-                fills: Arc::clone(&fills),
+                expect: head_expect,
                 ..hole
             };
-            // The head no longer fills on its own: the hedge may still find a copy.
-            self.pending
-                .front()
-                .expect("head checked above")
-                .fills
-                .store(false, Ordering::Release);
             tracing::debug!(segment = index, "hedging slow segment");
             self.note(Event::Hedge {
                 segment: segment_id(index),
@@ -1355,7 +1382,6 @@ impl SegmentReader {
             self.hedge = Some(Hedge {
                 task,
                 partial: hedge_partial,
-                fills,
             });
             cx.waker().wake_by_ref();
             return Poll::Pending;
@@ -1365,7 +1391,7 @@ impl SegmentReader {
         } else if ineligible || is_due {
             now + HEDGE_RECHECK
         } else {
-            now + delay.saturating_sub(stalled_for)
+            now + threshold.saturating_sub(stalled_for)
         };
         let recheck = self
             .recheck
@@ -1765,10 +1791,8 @@ struct Hole {
     /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
     /// of playing as posted, and leaves the live fetch to finish.
     speculative: bool,
-    /// Whether this fetch fills and reports a copy no provider has whole. A head fetch
-    /// stops when a hedge races it, so the reader fills only once both have failed. A
-    /// hedge starts when the reader drops it after serving its bytes.
-    fills: Arc<AtomicBool>,
+    /// Placement expectation captured when the head attempt started.
+    expect: Option<Expect>,
 }
 
 /// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
@@ -1801,14 +1825,7 @@ async fn fetch(
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
     let id = &segment.message_id;
-    // An untrusted layout's guess is checked until the file has shown it is wrong.
-    let expect = segment.expect.filter(|_| {
-        segment.trusted
-            || hole
-                .gaps
-                .as_ref()
-                .is_none_or(|gaps| gaps.validates(hole.index))
-    });
+    let expect = hole.expect;
     // Placed by offset on trusted runs, as before; the size decides below.
     let placed = segment.expect.filter(|_| segment.trusted);
     let repaired = match &hole.omitted {
@@ -1845,15 +1862,11 @@ async fn fetch(
     }
     if local.is_none()
         && !strict
-        && hole.fills.load(Ordering::Acquire)
+        && !hole.speculative
         && hole.gaps.as_ref().is_some_and(|g| g.is_hole(hole.index))
     {
         return Ok((hole.filler.fill(hole.at, size).into(), true, false));
     }
-    let cached = matches!(
-        source,
-        Source::Shared(_) | Source::Hedge { cache: Some(_), .. }
-    );
     let body = if id.is_empty() {
         Err(Arc::new(Error::NotFound))
     } else {
@@ -1878,7 +1891,7 @@ async fn fetch(
         // It is asked again as the copy was found: a copy that fit nowhere, without
         // the layout's guess.
         let body = match body {
-            Ok((data, explained, _)) if cached && data.len() != size => {
+            Ok((data, explained, from_provider)) if !from_provider && data.len() != size => {
                 let expect = expect.filter(|_| !explained);
                 match priority
                     .provider_body(client, id, probe, None, expect)
@@ -1941,9 +1954,6 @@ async fn fetch(
         }
         Ok((data, _, from_provider)) => sized(&data, segment, size, hole, strict)
             .map(|(bytes, filled)| (bytes, filled, from_provider)),
-        Err(error) if !strict && hole.fills.load(Ordering::Acquire) && is_gap(&error) => {
-            Ok((gap(segment, hole, size, &error), true, false))
-        }
         Err(error) => Err(io::Error::other(error)),
     }
 }
