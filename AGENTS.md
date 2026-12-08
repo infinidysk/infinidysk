@@ -17,6 +17,7 @@ These files are binding. Read each one only when the task needs it.
 | Adding or moving crates, adding cross-crate dependencies, or changing NNTP, stream, pool, permit or prefetch code | [`.agents/skills/infinidysk-crates/SKILL.md`](.agents/skills/infinidysk-crates/SKILL.md) |
 | Writing a commit message, creating a PR or editing a PR title | [`.agents/skills/infinidysk-commits/SKILL.md`](.agents/skills/infinidysk-commits/SKILL.md) |
 | Addressing CodeRabbit, Code Quality or code scanning findings | [`.agents/skills/infinidysk-review-triage/SKILL.md`](.agents/skills/infinidysk-review-triage/SKILL.md) |
+| Before `git push` of a change to `crates/` or `ui/` | [`.agents/skills/infinidysk-pre-push/SKILL.md`](.agents/skills/infinidysk-pre-push/SKILL.md) |
 | Adding or changing UI in `ui/` | [`DESIGN.md`](DESIGN.md) |
 | Writing or reviewing Rust, when the `rust-skills` skill is installed | Its `SKILL.md` once per session (it is one file behind several symlinked paths), then only the relevant `rules/` files |
 
@@ -101,6 +102,7 @@ Local checks verify the change. PR CI verifies the workspace.
 - For Rust changes, run `cargo fmt --all --check` and the smallest test that exercises the changed behavior. For docs-only changes, skip builds and tests.
 - Reuse a passing local result while its inputs are unchanged. Committing, pushing, opening a PR, or editing its description is not a reason to rerun a check.
 - Leave workspace-wide Clippy, the full test suite, dependency checks, and production builds to PR CI. Run a broader check locally only when the maintainer asks, when diagnosing a specific failure, or when CI does not cover the behavior you need to verify.
+- Before the push, read your diff against the `infinidysk-pre-push` checklist (see Load on demand). It needs no build.
 - In the PR test plan, distinguish checks passed locally from checks left to CI. Do not report pending checks as passed.
 
 ## Never write media titles

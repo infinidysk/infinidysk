@@ -1470,3 +1470,728 @@ async fn a_retry_after_a_seek_compares_only_the_bytes_read() {
     reader.read_to_end(&mut rest).await.unwrap();
     assert_eq!([&head[..n], &rest[..]].concat(), corpus.data[1000..]);
 }
+
+#[tokio::test]
+async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
+    let corpus = Corpus::generate(1025, 24, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(2);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+
+    // Hold every read-ahead segment Reader A will queue after reading segment 0.
+    let mut holds: Vec<(
+        usize,
+        tokio::sync::oneshot::Receiver<()>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    )> = (1..13)
+        .map(|i| {
+            let (arrived, release) = server.hold_article(&corpus.articles[i].message_id);
+            (i, arrived, Some(release))
+        })
+        .collect();
+
+    let trace_a = Arc::new(Trace::new(10_000));
+    let mut reader_a = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 12)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace_a));
+    // Read all of segment 0 so `consumed` increments and the full 12-segment read-ahead
+    // window (segments 1..=12) is scheduled rather than the initial partial-stream window.
+    let mut seg0 = vec![0_u8; ARTICLE_SIZE];
+    reader_a.read_exact(&mut seg0).await.unwrap();
+    assert_eq!(seg0, corpus.data[..ARTICLE_SIZE]);
+
+    // Wait until both permits are held on the server and all 12 read-ahead fetches
+    // have reached permit acquisition.
+    let mut arrived = Vec::new();
+    let arrive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arrived.len() < 2 && tokio::time::Instant::now() < arrive_deadline {
+        for (idx, (_, rx, _)) in holds.iter_mut().enumerate() {
+            if !arrived.contains(&idx) && rx.try_recv().is_ok() {
+                arrived.push(idx);
+            }
+        }
+        if arrived.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(arrived.len(), 2, "two read-ahead fetches hold both permits");
+
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut budgeted = 0;
+    while tokio::time::Instant::now() < budget_deadline {
+        budgeted = trace_a
+            .records()
+            .0
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    Event::Segment {
+                        segment: 1..=12,
+                        step: Step::Budgeted,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if budgeted == 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        budgeted, 12,
+        "all 12 read-ahead fetches reached permit wait"
+    );
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(downloads.available_permits(), 0);
+
+    // Reader B seeks to segment 20 and blocks waiting for a permit.
+    let watch_b = Arc::new(Watch::default());
+    let mut reader_b = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 4)
+        .with_prewarm(false)
+        .with_watch(Arc::clone(&watch_b));
+    reader_b
+        .seek(SeekFrom::Start((20 * ARTICLE_SIZE) as u64))
+        .await
+        .unwrap();
+    let read_b = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        reader_b.read_exact(&mut buf).await.unwrap();
+        (buf[0], reader_b)
+    });
+    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut waiting_for_permit = false;
+    while tokio::time::Instant::now() < permit_deadline {
+        if let Some((20, Some(view))) = watch_b.head()
+            && view.stage == Stage::Permit
+        {
+            waiting_for_permit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waiting_for_permit, "Reader B reached the permit wait stage");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        !read_b.is_finished(),
+        "both permits are still held by Reader A"
+    );
+
+    // Release one of Reader A's two in-flight read-ahead fetches; the single freed permit
+    // must go to Reader B's blocked seek rather than Reader A's 10 queued read-ahead fetches.
+    let release_one = holds[arrived[0]].2.take().unwrap();
+    let _ = release_one.send(());
+
+    let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)
+        .await
+        .expect("Reader B's seek must not wait behind Reader A's read-ahead")
+        .unwrap();
+    assert_eq!(byte_b, corpus.data[20 * ARTICLE_SIZE]);
+
+    drop(reader_a);
+    drop(reader_b);
+    for (_, _, release) in holds {
+        if let Some(release) = release {
+            let _ = release.send(());
+        }
+    }
+    let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
+    while downloads.available_permits() < 2 && tokio::time::Instant::now() < cleanup {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(downloads.available_permits(), 2, "no permit leaked");
+}
+
+#[tokio::test]
+async fn a_blocked_reader_joining_a_cached_read_ahead_promotes_its_permit() {
+    let corpus = Corpus::generate(1025, 16, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(2);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    let cache = Arc::new(Cache::new(true, 4 * 1024 * 1024));
+
+    let mut holds: Vec<(
+        usize,
+        tokio::sync::oneshot::Receiver<()>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    )> = (1..13)
+        .map(|i| {
+            let (arrived, release) = server.hold_article(&corpus.articles[i].message_id);
+            (i, arrived, Some(release))
+        })
+        .collect();
+
+    let trace_a = Arc::new(Trace::new(10_000));
+    let mut reader_a = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 12)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache))
+        .with_trace(Arc::clone(&trace_a));
+    // Read all of segment 0 so `consumed` increments and segments 1..=12 are all scheduled.
+    let mut seg0 = vec![0_u8; ARTICLE_SIZE];
+    reader_a.read_exact(&mut seg0).await.unwrap();
+    assert_eq!(seg0, corpus.data[..ARTICLE_SIZE]);
+
+    let mut arrived = Vec::new();
+    let arrive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arrived.len() < 2 && tokio::time::Instant::now() < arrive_deadline {
+        for (idx, (_, rx, _)) in holds.iter_mut().enumerate() {
+            if !arrived.contains(&idx) && rx.try_recv().is_ok() {
+                arrived.push(idx);
+            }
+        }
+        if arrived.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(arrived.len(), 2);
+
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut budgeted = 0;
+    while tokio::time::Instant::now() < budget_deadline {
+        budgeted = trace_a
+            .records()
+            .0
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    Event::Segment {
+                        segment: 1..=12,
+                        step: Step::Budgeted,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if budgeted == 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(
+        budgeted, 12,
+        "all 12 read-ahead fetches reached permit wait"
+    );
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    // Pick the last queued (not yet in-flight) read-ahead segment so it sits behind
+    // Reader A's other queued read-ahead segments, and unhold it on the server.
+    let target_idx = (0..holds.len())
+        .rev()
+        .find(|idx| !arrived.contains(idx))
+        .unwrap();
+    let target_seg = holds[target_idx].0;
+    let _ = holds[target_idx].2.take().unwrap().send(());
+
+    // Reader B seeks to `target_seg`, joining Reader A's queued cache flight and promoting it.
+    let watch_b = Arc::new(Watch::default());
+    let mut reader_b = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache))
+        .with_watch(Arc::clone(&watch_b));
+    reader_b
+        .seek(SeekFrom::Start((target_seg * ARTICLE_SIZE) as u64))
+        .await
+        .unwrap();
+    let read_b = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        reader_b.read_exact(&mut buf).await.unwrap();
+        (buf[0], reader_b)
+    });
+    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut joined_permit = false;
+    while tokio::time::Instant::now() < join_deadline {
+        if let Some((seg, Some(view))) = watch_b.head()
+            && seg == u32::try_from(target_seg).unwrap()
+            && view.joined
+            && view.stage == Stage::Permit
+        {
+            joined_permit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(
+        joined_permit,
+        "Reader B joined Reader A's cached flight while waiting on a permit"
+    );
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+    assert!(!read_b.is_finished(), "both permits are still held");
+
+    let _ = holds[arrived[0]].2.take().unwrap().send(());
+    let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)
+        .await
+        .expect("Reader B's joined read-ahead flight must be promoted ahead of other read-ahead")
+        .unwrap();
+    assert_eq!(byte_b, corpus.data[target_seg * ARTICLE_SIZE]);
+
+    drop(reader_a);
+    drop(reader_b);
+    for (_, _, release) in holds {
+        if let Some(release) = release {
+            let _ = release.send(());
+        }
+    }
+    let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
+    while downloads.available_permits() < 2 && tokio::time::Instant::now() < cleanup {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(downloads.available_permits(), 2, "no permit leaked");
+}
+
+#[tokio::test]
+async fn a_cancelled_seek_demotes_its_shared_flight_below_live_seeks() {
+    let corpus = Corpus::generate(1025, 18, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(2);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    let cache = Arc::new(Cache::new(true, 4 * 1024 * 1024));
+
+    let mut holds: Vec<(
+        usize,
+        tokio::sync::oneshot::Receiver<()>,
+        Option<tokio::sync::oneshot::Sender<()>>,
+    )> = (1..13)
+        .map(|i| {
+            let (arrived, release) = server.hold_article(&corpus.articles[i].message_id);
+            (i, arrived, Some(release))
+        })
+        .collect();
+
+    let trace_a = Arc::new(Trace::new(10_000));
+    let mut reader_a = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 12)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache))
+        .with_trace(Arc::clone(&trace_a));
+    let mut seg0 = vec![0_u8; ARTICLE_SIZE];
+    reader_a.read_exact(&mut seg0).await.unwrap();
+    assert_eq!(seg0, corpus.data[..ARTICLE_SIZE]);
+
+    let mut arrived = Vec::new();
+    let arrive_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while arrived.len() < 2 && tokio::time::Instant::now() < arrive_deadline {
+        for (idx, (_, rx, _)) in holds.iter_mut().enumerate() {
+            if !arrived.contains(&idx) && rx.try_recv().is_ok() {
+                arrived.push(idx);
+            }
+        }
+        if arrived.len() < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+    assert_eq!(arrived.len(), 2);
+
+    let budget_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut budgeted = 0;
+    while tokio::time::Instant::now() < budget_deadline {
+        budgeted = trace_a
+            .records()
+            .0
+            .into_iter()
+            .filter(|e| {
+                matches!(
+                    e.event,
+                    Event::Segment {
+                        segment: 1..=12,
+                        step: Step::Budgeted,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if budgeted == 12 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(budgeted, 12);
+    for _ in 0..16 {
+        tokio::task::yield_now().await;
+    }
+
+    // Pick a queued read-ahead segment (keep it held on the server so if it took the
+    // freed permit ahead of Reader C, Reader C would time out).
+    let target_idx = (0..holds.len())
+        .rev()
+        .find(|idx| !arrived.contains(idx))
+        .unwrap();
+    let target_seg = holds[target_idx].0;
+
+    // Reader B seeks to `target_seg`, joins Reader A's queued flight (promoting it),
+    // and then cancels before any permit frees.
+    let watch_b = Arc::new(Watch::default());
+    let mut reader_b = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache))
+        .with_watch(Arc::clone(&watch_b));
+    reader_b
+        .seek(SeekFrom::Start((target_seg * ARTICLE_SIZE) as u64))
+        .await
+        .unwrap();
+    let read_b = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        reader_b.read_exact(&mut buf).await.unwrap();
+    });
+    let join_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut joined_permit = false;
+    while tokio::time::Instant::now() < join_deadline {
+        if let Some((seg, Some(view))) = watch_b.head()
+            && seg == u32::try_from(target_seg).unwrap()
+            && view.joined
+            && view.stage == Stage::Permit
+        {
+            joined_permit = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(joined_permit, "Reader B joined the queued flight");
+    read_b.abort();
+    let _ = read_b.await;
+
+    // Now Reader C seeks to segment 15 (unheld) and blocks on a permit.
+    let watch_c = Arc::new(Watch::default());
+    let mut reader_c = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+        .with_prewarm(false)
+        .with_cache(Arc::clone(&cache))
+        .with_watch(Arc::clone(&watch_c));
+    reader_c
+        .seek(SeekFrom::Start((15 * ARTICLE_SIZE) as u64))
+        .await
+        .unwrap();
+    let read_c = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        reader_c.read_exact(&mut buf).await.unwrap();
+        (buf[0], reader_c)
+    });
+    let permit_deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut waiting_c = false;
+    while tokio::time::Instant::now() < permit_deadline {
+        if let Some((15, Some(view))) = watch_c.head()
+            && view.stage == Stage::Permit
+        {
+            waiting_c = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waiting_c, "Reader C is waiting for a permit");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Free one slot: Reader C must be served before the demoted shared flight for `target_seg`.
+    let _ = holds[arrived[0]].2.take().unwrap().send(());
+    let (byte_c, reader_c) = tokio::time::timeout(Duration::from_secs(2), read_c)
+        .await
+        .expect("live seek must beat an abandoned shared seek that demoted back to read-ahead")
+        .unwrap();
+    assert_eq!(byte_c, corpus.data[15 * ARTICLE_SIZE]);
+
+    drop(reader_a);
+    drop(reader_c);
+    for (_, _, release) in holds {
+        if let Some(release) = release {
+            let _ = release.send(());
+        }
+    }
+    let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
+    while downloads.available_permits() < 2 && tokio::time::Instant::now() < cleanup {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(downloads.available_permits(), 2, "no permit leaked");
+}
+
+#[tokio::test]
+async fn seeking_to_eof_releases_head_blocking_claim_and_seeking_back_re_promotes() {
+    let corpus = Corpus::generate(1025, 16, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let downloads = Downloads::new(1);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: ARTICLE_SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+
+    // Occupy the only slot with an in-flight read on segment 0 (held at the server).
+    let (arrived0, release0) = server.hold_article(&corpus.articles[0].message_id);
+    // Hold segments 1 and 2 (Reader A's head and its older read-ahead) and 10 (Reader
+    // B's head), so each arrival at the server shows which fetch took the single permit.
+    let (mut arrived1, release1) = server.hold_article(&corpus.articles[1].message_id);
+    let (mut arrived2, release2) = server.hold_article(&corpus.articles[2].message_id);
+    let (arrived10, release10) = server.hold_article(&corpus.articles[10].message_id);
+    let mut holder =
+        SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1).with_prewarm(false);
+    let hold_task = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        let _ = holder.read_exact(&mut buf).await;
+        holder
+    });
+    arrived0.await.unwrap();
+
+    // Reader A starts a blocking read on segment 1, then stops polling (e.g. cancelled read)
+    // and seeks to EOF.
+    let watch_a = Arc::new(Watch::default());
+    let mut reader_a = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 2)
+        .with_prewarm(false)
+        .with_watch(Arc::clone(&watch_a));
+    reader_a
+        .seek(SeekFrom::Start(ARTICLE_SIZE as u64))
+        .await
+        .unwrap();
+    {
+        let mut buf = [0_u8; 1];
+        let read_fut = reader_a.read_exact(&mut buf);
+        tokio::pin!(read_fut);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let mut waiting = false;
+        while tokio::time::Instant::now() < deadline {
+            if tokio::time::timeout(Duration::from_millis(5), &mut read_fut)
+                .await
+                .is_ok()
+            {
+                panic!("permit is held by segment 0");
+            }
+            if let Some((1, Some(view))) = watch_a.head()
+                && view.stage == Stage::Permit
+            {
+                waiting = true;
+                break;
+            }
+        }
+        assert!(waiting, "Reader A queued segment 1 in the blocking lane");
+    }
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Seeking Reader A to EOF releases segment 1's blocking claim immediately (even
+    // reading at EOF returns 0 bytes without calling `align`).
+    reader_a.seek(SeekFrom::End(0)).await.unwrap();
+    let mut eof_buf = [0_u8; 1];
+    assert_eq!(reader_a.read(&mut eof_buf).await.unwrap(), 0);
+
+    // Reader B seeks to segment 10 (unheld) and queues in the blocking lane.
+    let watch_b = Arc::new(Watch::default());
+    let mut reader_b = SegmentReader::new(Arc::clone(&client), Arc::clone(&layout), 1)
+        .with_prewarm(false)
+        .with_watch(Arc::clone(&watch_b));
+    reader_b
+        .seek(SeekFrom::Start((10 * ARTICLE_SIZE) as u64))
+        .await
+        .unwrap();
+    let read_b = tokio::spawn(async move {
+        let mut buf = [0_u8; 1];
+        reader_b.read_exact(&mut buf).await.unwrap();
+        (buf[0], reader_b)
+    });
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut waiting_b = false;
+    while tokio::time::Instant::now() < deadline {
+        if let Some((10, Some(view))) = watch_b.head()
+            && view.stage == Stage::Permit
+        {
+            waiting_b = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert!(waiting_b, "Reader B is waiting on a permit");
+    for _ in 0..8 {
+        tokio::task::yield_now().await;
+    }
+
+    // Free segment 0: Reader B must get the single permit ahead of Reader A's demoted
+    // segment 1 and its read-ahead segment 2. Segment 10 then keeps that permit.
+    let _ = release0.send(());
+    tokio::time::timeout(Duration::from_secs(2), arrived10)
+        .await
+        .expect("live seek must beat an EOF-seeked reader's old head")
+        .unwrap();
+    assert!(arrived1.try_recv().is_err() && arrived2.try_recv().is_err());
+
+    // Seeking Reader A back into segment 1 re-promotes its head fetch: once segment 10
+    // frees the permit, segment 1 takes it ahead of the older read-ahead segment 2.
+    reader_a
+        .seek(SeekFrom::Start(ARTICLE_SIZE as u64))
+        .await
+        .unwrap();
+    let mut back = [0_u8; 1];
+    let read_back = reader_a.read_exact(&mut back);
+    tokio::pin!(read_back);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(50), &mut read_back)
+            .await
+            .is_err(),
+        "segment 10 still holds the permit"
+    );
+    let _ = release10.send(());
+    tokio::time::timeout(Duration::from_secs(2), &mut arrived1)
+        .await
+        .expect("the re-promoted head takes the freed permit")
+        .unwrap();
+    assert!(
+        arrived2.try_recv().is_err(),
+        "the older read-ahead stays queued behind the re-promoted head"
+    );
+    let _ = release1.send(());
+    tokio::time::timeout(Duration::from_secs(2), &mut read_back)
+        .await
+        .expect("seeking back into segment 1 completes")
+        .unwrap();
+    assert_eq!(back[0], corpus.data[ARTICLE_SIZE]);
+    let (byte_b, reader_b) = tokio::time::timeout(Duration::from_secs(2), read_b)
+        .await
+        .expect("Reader B's segment 10 completes")
+        .unwrap();
+    assert_eq!(byte_b, corpus.data[10 * ARTICLE_SIZE]);
+    let _ = release2.send(());
+
+    drop((reader_a, reader_b, hold_task.await.unwrap()));
+    let cleanup = tokio::time::Instant::now() + Duration::from_secs(2);
+    while downloads.available_permits() < 1 && tokio::time::Instant::now() < cleanup {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    assert_eq!(downloads.available_permits(), 1, "no permit leaked");
+}
