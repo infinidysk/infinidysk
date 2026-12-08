@@ -61,17 +61,27 @@ impl Db {
     /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it or anything
     /// below it, checked in the same transaction. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
-        Ok(self.unowned_delete(id, true).await? == UnownedDelete::Removed)
+        Ok(self.unowned_delete(id, true, None).await? == UnownedDelete::Removed)
     }
 
     /// Deletes `id` and its subtree like [`Db::delete_unowned`], but never the folders
     /// above it, even when it leaves them empty: a client deleting a folder file by file
-    /// still finds the folder for its last call.
-    pub async fn delete_unowned_exact(&self, id: ItemId) -> Result<UnownedDelete, Error> {
-        self.unowned_delete(id, false).await
+    /// still finds the folder for its last call. When `forget_history` is set, removes that
+    /// history row in the same transaction so the folder and its history go together.
+    pub async fn delete_unowned_exact(
+        &self,
+        id: ItemId,
+        forget_history: Option<JobId>,
+    ) -> Result<UnownedDelete, Error> {
+        self.unowned_delete(id, false, forget_history).await
     }
 
-    async fn unowned_delete(&self, id: ItemId, climb: bool) -> Result<UnownedDelete, Error> {
+    async fn unowned_delete(
+        &self,
+        id: ItemId,
+        climb: bool,
+        forget_history: Option<JobId>,
+    ) -> Result<UnownedDelete, Error> {
         // READ COMMITTED lets the check below see an owner committed while the lock waited.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
         // `1` when an Arr owns `$1` or anything below it, `0` when none does; no row when
@@ -82,7 +92,7 @@ impl Db {
             SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
                 THEN 1 ELSE 0 END FROM items WHERE id = $1";
         let postgres = matches!(self.pool, Pool::Postgres(_));
-        let outcome = on!(self, pool => {
+        let (outcome, forgot_history) = on!(self, pool => {
             let owned: Option<i32> = sqlx::query_scalar(OWNED)
                 .bind(id.0)
                 .fetch_optional(pool)
@@ -100,14 +110,32 @@ impl Db {
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
+            let mut forgot_history = false;
             if owned == Some(0) {
                 delete_subtree!(self, tx, id.0, climb = climb);
+                if let Some(job) = forget_history {
+                    let blob: Option<Option<Uuid>> = sqlx::query_scalar(
+                        "DELETE FROM history WHERE id = $1 RETURNING nzb_blob",
+                    )
+                    .bind(job.0)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+                    if let Some(blob) = blob {
+                        forgot_history = true;
+                        if let Some(blob) = blob {
+                            release_nzb!(self, tx, blob);
+                        }
+                    }
+                }
                 tx.commit().await?;
             }
-            UnownedDelete::from_owned(owned)
+            (UnownedDelete::from_owned(owned), forgot_history)
         });
         if outcome == UnownedDelete::Removed {
             self.listing_changed(|| ListingChange::Tree);
+            if forgot_history {
+                self.listing_changed(|| ListingChange::Completed);
+            }
             self.notify(Change::History);
         }
         Ok(outcome)

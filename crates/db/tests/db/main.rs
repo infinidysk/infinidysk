@@ -892,15 +892,31 @@ async fn exercise(db: &Db) {
         "no such item"
     );
 
-    // A client delete refuses a folder with an owned file anywhere below it, and never
-    // takes the folders above what it names.
+    // A client delete refuses a folder with an owned file anywhere below it, never takes the
+    // folders above what it names, and forgets the history row only when the folder goes.
     let mut client_job = Item::child(&content, "client", ItemKind::Directory).expect("valid");
     let job_nzb = BlobId::new();
     client_job.nzb_blob = Some(job_nzb);
     let sub = Item::child(&client_job, "sub", ItemKind::Directory).expect("valid");
     let owned = Item::child(&sub, "owned.mkv", ItemKind::NzbFile).expect("valid");
     let loose = Item::child(&client_job, "loose.mkv", ItemKind::NzbFile).expect("valid");
-    db.insert(
+    let client_job_id = JobId::new();
+    let client_history = HistoryEntry {
+        id: client_job_id,
+        created_at: 1,
+        file_name: "client.nzb".into(),
+        job_name: "client".into(),
+        category: "manual".into(),
+        status: JobStatus::Completed,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(client_job.id),
+        nzb_blob: Some(job_nzb),
+        storage: None,
+    };
+    db.add_history(
+        &client_history,
         &[
             client_job.clone(),
             sub.clone(),
@@ -910,7 +926,7 @@ async fn exercise(db: &Db) {
         &[(job_nzb, b"nzb")],
     )
     .await
-    .expect("insert");
+    .expect("add_history");
     let owner = ArrOwner {
         item: owned.id,
         file_id: Some(12),
@@ -920,14 +936,23 @@ async fn exercise(db: &Db) {
         .await
         .expect("record");
     assert_eq!(
-        db.delete_unowned_exact(client_job.id)
+        db.delete_unowned_exact(client_job.id, Some(client_job_id))
             .await
             .expect("delete"),
         UnownedDelete::Owned
     );
     assert!(db.item(loose.id).await.expect("query").is_some());
+    assert!(
+        db.history_entry(client_job_id)
+            .await
+            .expect("query")
+            .is_some(),
+        "a refused delete keeps the history row"
+    );
     assert_eq!(
-        db.delete_unowned_exact(loose.id).await.expect("delete"),
+        db.delete_unowned_exact(loose.id, None)
+            .await
+            .expect("delete"),
         UnownedDelete::Removed
     );
     assert_eq!(db.item(loose.id).await.expect("query"), None);
@@ -936,7 +961,7 @@ async fn exercise(db: &Db) {
         Some(owned.id)
     );
     assert_eq!(
-        db.delete_unowned_exact(sub.id).await.expect("delete"),
+        db.delete_unowned_exact(sub.id, None).await.expect("delete"),
         UnownedDelete::Removed
     );
     assert!(
@@ -948,14 +973,24 @@ async fn exercise(db: &Db) {
         "with its NZB"
     );
     assert_eq!(
-        db.delete_unowned_exact(client_job.id)
+        db.delete_unowned_exact(client_job.id, Some(client_job_id))
             .await
             .expect("delete"),
         UnownedDelete::Removed
     );
     assert_eq!(db.item(client_job.id).await.expect("query"), None);
     assert_eq!(
-        db.delete_unowned_exact(ItemId::new())
+        db.history_entry(client_job_id).await.expect("query"),
+        None,
+        "folder and history row go in the same transaction"
+    );
+    assert_eq!(
+        db.blob(job_nzb).await.expect("query"),
+        None,
+        "and the NZB blob is released once both are gone"
+    );
+    assert_eq!(
+        db.delete_unowned_exact(ItemId::new(), None)
             .await
             .expect("delete"),
         UnownedDelete::NotFound
