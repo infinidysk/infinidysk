@@ -2121,15 +2121,31 @@ async fn a_reader_joining_a_stalled_transfer_hedges_it() {
     let mut byte = [0; 1];
     leader.read_exact(&mut byte).await.unwrap();
 
+    let trace = Arc::new(Trace::new(1024));
     let mut follower = SegmentReader::new(client, layout, 1)
         .with_prewarm(false)
-        .with_cache(cache);
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace));
     let mut out = Vec::new();
     tokio::time::timeout(Duration::from_secs(3), follower.read_to_end(&mut out))
         .await
         .expect("the joined reader hedges the stalled transfer")
         .unwrap();
     assert!(out == corpus.data);
+    assert!(
+        trace.records().0.iter().any(|record| matches!(
+            record.event,
+            Event::Segment {
+                step: Step::Joined { .. },
+                ..
+            }
+        )),
+        "follower must have joined the stalled leader's flight"
+    );
+    assert!(
+        trace.summary().hedges_won >= 1,
+        "follower must rescue the stalled flight with a hedge"
+    );
     drop(leader);
     server.abort();
 }

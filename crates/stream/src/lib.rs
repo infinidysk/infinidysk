@@ -8,8 +8,8 @@ use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::io::{self, SeekFrom};
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -339,9 +339,15 @@ struct Fetch {
     task: JoinHandle<io::Result<(Fetched, Duration, bool)>>,
     /// Error from `task` when it failed while an active rescue hedge was still running.
     failed: Option<io::Error>,
+    /// Whether `failed` came from a response that already streamed and served the whole
+    /// segment, so abandoning this fetch still reports a gap error.
+    report_failed: bool,
+    /// Gap error from a rescue hedge that served bytes and finished its whole body
+    /// before failing; discarded if `task` succeeds, reported if `task` is cancelled.
+    deferred_gap: Option<io::Error>,
     started: Instant,
-    /// Placement expectation this head attempt started with, reused by its hedge.
-    expect: Option<Expect>,
+    /// Active placement expectation of this head attempt, reused by its hedge.
+    expect: Arc<Mutex<Option<Expect>>>,
     /// The reader has needed this fetch as its head.
     waited: bool,
     /// Bytes of a fetch the reader was already waiting on when it started, served
@@ -660,11 +666,6 @@ impl SegmentReader {
     }
 
     fn hole(&self, index: usize) -> Hole {
-        let segment = &self.layout.segments[index];
-        // An untrusted layout's guess is checked until the file has shown it is wrong.
-        let expect = segment.expect.filter(|_| {
-            segment.trusted || self.gaps.as_ref().is_none_or(|gaps| gaps.validates(index))
-        });
         Hole {
             index,
             at: self.layout.start(index),
@@ -675,7 +676,7 @@ impl SegmentReader {
             omitted: self.layout.omitted.get(&index).copied(),
             item: self.item.clone(),
             speculative: false,
-            expect,
+            expect: ExpectPolicy::Fixed(None),
         }
     }
 
@@ -758,9 +759,15 @@ impl SegmentReader {
     fn cancel(&self, fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
+        if !self.strict
+            && let Some(error) = fetch.deferred_gap
+            && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
+        {
+            let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
+        }
         if let Some(error) = fetch.failed {
             if !self.strict
-                && streamed
+                && fetch.report_failed
                 && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
             {
                 let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
@@ -867,7 +874,11 @@ impl SegmentReader {
                 })
                 && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index))
             {
-                let expect = hole.expect;
+                let expect = Arc::new(Mutex::new(None));
+                let hole = Hole {
+                    expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                    ..hole
+                };
                 self.pending.push_back(Fetch {
                     task: tokio::spawn(async move {
                         let started = Instant::now();
@@ -884,6 +895,8 @@ impl SegmentReader {
                         Ok(((data, None, filled), started.elapsed(), from_provider))
                     }),
                     failed: None,
+                    report_failed: false,
+                    deferred_gap: None,
                     started: Instant::now(),
                     expect,
                     waited: false,
@@ -930,7 +943,11 @@ impl SegmentReader {
                 };
                 (Some(progress), Some(Partial::new(rx, wanted)))
             };
-            let expect = hole.expect;
+            let expect = Arc::new(Mutex::new(None));
+            let hole = Hole {
+                expect: ExpectPolicy::Head(Arc::clone(&expect)),
+                ..hole
+            };
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
                     // Waiting for publication must not hold memory needed to drain other readers.
@@ -965,6 +982,8 @@ impl SegmentReader {
                     Ok(((data, permit, filled), started.elapsed(), from_provider))
                 }),
                 failed: None,
+                report_failed: false,
+                deferred_gap: None,
                 started: Instant::now(),
                 expect,
                 waited: false,
@@ -1046,6 +1065,22 @@ impl SegmentReader {
         ))
     }
 
+    /// Preserves bytes already served from a cancelled or failed hedge on the head fetch
+    /// so the head's eventual completion still checks them via [`diverged`].
+    fn preserve_served_hedge(&mut self, hedge_partial: Option<Partial>) {
+        if let Some(hp) = hedge_partial.filter(|p| !p.served.is_empty())
+            && let Some(head_partial) = self
+                .pending
+                .front_mut()
+                .and_then(|head| head.partial.as_mut())
+        {
+            head_partial.body = hp.body;
+            head_partial.served = hp.served;
+            head_partial.polled = 0;
+            head_partial.stopped = true;
+        }
+    }
+
     fn drop_hedge(&mut self) -> Option<Partial> {
         let partial = self.hedge.take().and_then(|hedge| {
             hedge.task.abort();
@@ -1097,7 +1132,11 @@ impl SegmentReader {
             wanted: Arc::clone(&wanted),
         };
         let partial = Partial::new(rx, wanted);
-        let expect = hole.expect;
+        let expect = Arc::new(Mutex::new(None));
+        let hole = Hole {
+            expect: ExpectPolicy::Head(Arc::clone(&expect)),
+            ..hole
+        };
         let demand = Demand::read_ahead();
         let blocker = demand.block();
         let task = tokio::spawn({
@@ -1134,6 +1173,8 @@ impl SegmentReader {
         *head = Fetch {
             task,
             failed: None,
+            report_failed: false,
+            deferred_gap: None,
             started: Instant::now(),
             expect,
             waited: true,
@@ -1198,20 +1239,13 @@ impl SegmentReader {
                 // A failed hedge leaves the head fetch to finish on its own (or surfaces
                 // the head's deferred error if the head already failed).
                 Poll::Ready(hedge_err) => {
-                    let hedge_partial = self.hedge.take().and_then(|h| h.partial);
-                    if let Some(hp) = hedge_partial.filter(|p| !p.served.is_empty())
-                        && let Some(head_partial) = self
-                            .pending
-                            .front_mut()
-                            .and_then(|head| head.partial.as_mut())
-                    {
-                        // Preserve bytes already served from the failed hedge so head's
-                        // completion still verifies them via `diverged()`.
-                        head_partial.body = hp.body;
-                        head_partial.served = hp.served;
-                        head_partial.polled = 0;
-                        head_partial.stopped = true;
-                    }
+                    let size =
+                        usize::try_from(self.layout.segments[self.head].size).unwrap_or(usize::MAX);
+                    let mut hedge_partial = self.hedge.take().and_then(|h| h.partial);
+                    let hedge_served_full = hedge_partial.as_mut().is_some_and(|p| {
+                        !p.stopped && !p.served.is_empty() && p.published() >= size
+                    });
+                    self.preserve_served_hedge(hedge_partial);
                     if let Some(head_err) =
                         self.pending.front_mut().and_then(|head| head.failed.take())
                     {
@@ -1222,6 +1256,13 @@ impl SegmentReader {
                         self.clear_head();
                         let _ = hedge_err;
                         return Poll::Ready(settled);
+                    }
+                    if hedge_served_full
+                        && let Ok(Err(err)) = hedge_err
+                        && provider_error(&err).is_some_and(is_gap)
+                        && let Some(head) = self.pending.front_mut()
+                    {
+                        head.deferred_gap = Some(err);
                     }
                     self.hedge_after = Some(now + self.hedge_delay());
                 }
@@ -1260,9 +1301,15 @@ impl SegmentReader {
                     if self.hedge.is_some() {
                         // Keep the active rescue hedge running instead of failing now. The
                         // failed copy serves no more bytes; what it served stays for the
-                        // hedge's comparison.
+                        // hedge's comparison, and a fully published copy still reports if
+                        // this fetch is abandoned before the hedge resolves.
+                        let size = usize::try_from(self.layout.segments[self.head].size)
+                            .unwrap_or(usize::MAX);
                         let head = self.pending.front_mut().expect("head checked above");
                         if let Some(partial) = head.partial.as_mut() {
+                            head.report_failed = !partial.stopped
+                                && !partial.served.is_empty()
+                                && partial.published() >= size;
                             partial.stopped = true;
                         }
                         head.failed = Some(error);
@@ -1352,10 +1399,16 @@ impl SegmentReader {
             } else {
                 (None, None)
             };
-            let head_expect = self.pending.front().expect("head checked above").expect;
+            let head_expect = *self
+                .pending
+                .front()
+                .expect("head checked above")
+                .expect
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
             let hole = Hole {
                 speculative: true,
-                expect: head_expect,
+                expect: ExpectPolicy::Fixed(head_expect),
                 ..hole
             };
             tracing::debug!(segment = index, "hedging slow segment");
@@ -1719,7 +1772,13 @@ impl AsyncSeek for SegmentReader {
             if let Some(head) = self.pending.front_mut() {
                 head.blocker = None;
             }
-            self.drop_hedge();
+            if self.head < self.layout.segments.len() {
+                let head = self.head;
+                let hedge_partial = self.cancel_hedge(head, true);
+                self.preserve_served_hedge(hedge_partial);
+            } else {
+                self.drop_hedge();
+            }
             self.recheck = None;
         }
         Ok(())
@@ -1777,6 +1836,38 @@ enum Source<'a> {
     },
 }
 
+/// Placement expectation for a [`fetch`] call.
+enum ExpectPolicy {
+    /// Head fetch: resolves from the layout and current [`Gaps`] after admission/budget
+    /// waits, and publishes the active expectation so a later hedge matches it (including
+    /// after an untrusted as-posted retry drops the expectation to `None`).
+    Head(Arc<Mutex<Option<Expect>>>),
+    /// Fixed expectation, used by speculative hedges to mirror the active head request.
+    Fixed(Option<Expect>),
+}
+
+impl ExpectPolicy {
+    fn resolve(&self, segment: &Segment, gaps: Option<&Gaps>, index: usize) -> Option<Expect> {
+        match self {
+            Self::Head(slot) => {
+                // An untrusted layout's guess is checked until the file has shown it is wrong.
+                let expect = segment
+                    .expect
+                    .filter(|_| segment.trusted || gaps.is_none_or(|gaps| gaps.validates(index)));
+                *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+                expect
+            }
+            Self::Fixed(expect) => *expect,
+        }
+    }
+
+    fn set(&self, expect: Option<Expect>) {
+        if let Self::Head(slot) = self {
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = expect;
+        }
+    }
+}
+
 /// Where a segment sits, should it need filling.
 struct Hole {
     index: usize,
@@ -1791,8 +1882,8 @@ struct Hole {
     /// A hedge racing a live fetch: a copy posted somewhere else fails the hedge instead
     /// of playing as posted, and leaves the live fetch to finish.
     speculative: bool,
-    /// Placement expectation captured when the head attempt started.
-    expect: Option<Expect>,
+    /// Placement expectation resolved when this attempt begins fetching.
+    expect: ExpectPolicy,
 }
 
 /// Playback stream fetch (with its permit [`Demand`]) or strict analysis read.
@@ -1825,7 +1916,9 @@ async fn fetch(
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
     let id = &segment.message_id;
-    let expect = hole.expect;
+    let expect = hole
+        .expect
+        .resolve(segment, hole.gaps.as_deref(), hole.index);
     // Placed by offset on trusted runs, as before; the size decides below.
     let placed = segment.expect.filter(|_| segment.trusted);
     let repaired = match &hole.omitted {
@@ -1877,6 +1970,7 @@ async fn fetch(
             Err(error) if !segment.trusted && !hole.speculative => match &*error {
                 Error::Placement(placement) => {
                     unresolved(segment, hole, expect, placement);
+                    hole.expect.set(None);
                     request(client, source, id, &priority, None, probe, resend)
                         .await
                         .map(|(data, from_provider)| (data, true, from_provider))
@@ -1892,7 +1986,13 @@ async fn fetch(
         // the layout's guess.
         let body = match body {
             Ok((data, explained, from_provider)) if !from_provider && data.len() != size => {
+                // Stop following the completed cache flight before starting a direct
+                // provider re-fetch so hedging observes the new request's wait state.
+                if let Some(wait) = probe.and_then(|p| p.wait.as_ref()) {
+                    wait.leave();
+                }
                 let expect = expect.filter(|_| !explained);
+                hole.expect.set(expect);
                 match priority
                     .provider_body(client, id, probe, None, expect)
                     .await
@@ -1900,6 +2000,7 @@ async fn fetch(
                     // As above: no copy fits an untrusted guess, so play one as posted.
                     Err(Error::Placement(placement)) if !segment.trusted && !hole.speculative => {
                         unresolved(segment, hole, expect, &placement);
+                        hole.expect.set(None);
                         priority
                             .provider_body(client, id, probe, None, None)
                             .await
