@@ -2295,6 +2295,67 @@ async fn a_used_hedge_still_reports_a_bad_crc_when_the_head_times_out() {
 }
 
 #[tokio::test]
+async fn a_used_hedge_left_by_a_seek_does_not_report_while_the_head_can_supply_it() {
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 1, SIZE);
+    let trailer = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::clone(&trailer);
+    // The head's connection answers with a good copy after 2 s. The first hedge sends the
+    // whole body, then a trailer whose CRC is wrong once released.
+    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+        if conn == 0 {
+            vec![
+                Act::Sleep(Duration::from_secs(2)),
+                body_follows(article),
+                Act::Send(article.wire.clone()),
+            ]
+        } else {
+            let wire = with_crc(&article.wire, "00000000");
+            let key = b"\r\n=yend";
+            let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + 2;
+            vec![
+                body_follows(article),
+                Act::Send(wire[..at].to_vec()),
+                Act::Wait(Arc::clone(&release)),
+                Act::Send(wire[at..].to_vec()),
+            ]
+        }
+    });
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let report: Report = Arc::new(move |index, fault| {
+        let _ = tx.send((index, fault));
+    });
+    let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
+        .with_prewarm(false)
+        .with_report(report);
+
+    let mut out = vec![0; SIZE - 1];
+    tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out == corpus.data[..SIZE - 1]);
+    // Leave the segment while the hedge's CRC is pending, let it fail, then come back.
+    reader.seek(SeekFrom::End(0)).await.unwrap();
+    trailer.notify_one();
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    reader.seek(SeekFrom::Start(0)).await.unwrap();
+    let mut out = Vec::new();
+    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(out == corpus.data, "the head's good copy is served");
+    drop(reader);
+    let reported = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+    assert!(
+        !matches!(reported, Ok(Some(_))),
+        "the head supplied the segment, so nothing is reported: {reported:?}"
+    );
+    server.abort();
+}
+
+#[tokio::test]
 async fn a_blocked_seek_does_not_wait_behind_another_readers_read_ahead() {
     let corpus = Corpus::generate(1025, 24, ARTICLE_SIZE);
     let server = LoopbackServer::start(corpus.articles.clone())
