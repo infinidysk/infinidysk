@@ -680,6 +680,37 @@ pub async fn report(
     describe(&survey, &cs, &settings(&cs, default_cache_dir)?)
 }
 
+const SOURCE_USAGE: &str = "usage: import-report --from altmount <folder> [--seen-as <path>]\n\
+    <folder> is altmount's config folder as mounted here, holding its config.yaml; \
+    --seen-as is what altmount called that folder (default /config).";
+
+/// `import-report --from <source> …`: the survey of another app's install, as text without
+/// secrets or names. `args` follow `--from`.
+pub async fn source_report(
+    args: &[String],
+    progress: impl Fn(infinidysk_import::Progress),
+) -> anyhow::Result<String> {
+    let (source, dir, rest) = match args {
+        [source, dir, rest @ ..] => (source.as_str(), Path::new(dir), rest),
+        _ => anyhow::bail!(SOURCE_USAGE),
+    };
+    let seen_as = match rest {
+        [] => infinidysk_import::altmount::DEFAULT_SEEN_AS,
+        [flag, path] if flag == "--seen-as" => path.as_str(),
+        _ => anyhow::bail!(SOURCE_USAGE),
+    };
+    anyhow::ensure!(
+        source.eq_ignore_ascii_case("altmount"),
+        "unknown source {source:?}; the only one is altmount"
+    );
+    eprintln!(
+        "Reading the altmount install in {}. A large install takes a few minutes; the report prints when done.",
+        dir.display()
+    );
+    let survey = infinidysk_import::altmount::survey(dir, Path::new(seen_as), progress).await?;
+    Ok(survey.to_string())
+}
+
 /// `import-report`'s progress lines: the first, one every 5 seconds, and the last once.
 #[derive(Default)]
 pub struct ReportProgress {
@@ -1520,6 +1551,36 @@ fn describe(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_source_report_names_its_mistakes() {
+        let args = |a: &[&str]| a.iter().map(|&s| s.to_owned()).collect::<Vec<_>>();
+        for bad in [
+            &["altmount"][..],
+            &["altmount", "/x", "--seen"],
+            &["altmount", "/x", "--seen-as"],
+        ] {
+            let error = source_report(&args(bad), |_| {}).await.unwrap_err();
+            assert!(
+                error.to_string().starts_with("usage: import-report"),
+                "{error}"
+            );
+        }
+        let error = source_report(&args(&["other", "/x"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("only one is altmount"),
+            "{error}"
+        );
+        let error = source_report(&args(&["altmount", "/nonexistent-altmount"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no altmount config.yaml"),
+            "{error}"
+        );
+    }
 
     #[test]
     fn upgrade_clock_excludes_preparation_and_resets_between_stages_and_attempts() {

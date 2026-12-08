@@ -1,6 +1,8 @@
 //! One-time importer of a C# `/config`, deleted together with C# support: a survey of
 //! what an import would carry over, the C# settings, and [`apply`], which writes the data.
+//! [`altmount`] reads an altmount install.
 
+pub mod altmount;
 mod apply;
 mod csharp;
 pub mod legacy_repairs;
