@@ -23,7 +23,7 @@ use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
 use futures_util::{TryStreamExt as _, stream};
 use hmac::{Hmac, KeyInit as _, Mac as _};
 use infinidysk_queue::{Queue, Submission, service};
-use infinidysk_vfs::{Delivery, Kind, Node, Origin, Vfs};
+use infinidysk_vfs::{Delivery, Kind, Node, Origin, Removal, Vfs};
 use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, percent_decode_str, utf8_percent_encode};
 use quick_xml::escape::escape;
 use serde::Deserialize;
@@ -293,7 +293,14 @@ async fn dav(State(dav): State<Arc<WebDav>>, request: Request) -> Response {
             }
         }
         "PUT" => put(&dav.queue, &path, request.into_body()).await,
-        "DELETE" => delete(&dav.vfs, &dav.queue, &path).await,
+        "DELETE" => {
+            let client = client(
+                request.headers(),
+                peer(request.extensions()),
+                &dav.access().trusted_proxies,
+            );
+            delete(&dav, &path, &client).await
+        }
         "MKCOL" => match resolve(&dav.vfs, &path).await {
             Ok(Some(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),
             Ok(None) => Ok(StatusCode::FORBIDDEN.into_response()),
@@ -770,7 +777,8 @@ async fn put(queue: &Queue, path: &str, body: Body) -> Result<Response, infinidy
     })
 }
 
-async fn delete(vfs: &Vfs, queue: &Queue, path: &str) -> Result<Response, infinidysk_vfs::Error> {
+async fn delete(dav: &WebDav, path: &str, client: &str) -> Result<Response, infinidysk_vfs::Error> {
+    let (vfs, queue) = (&dav.vfs, &dav.queue);
     if nzb_target(path).is_some() {
         let Some(Node::Nzb(entry)) = vfs.lookup(path).await? else {
             return Ok(StatusCode::NOT_FOUND.into_response());
@@ -785,12 +793,51 @@ async fn delete(vfs: &Vfs, queue: &Queue, path: &str) -> Result<Response, infini
     let Some(node) = resolve(vfs, path).await? else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
-    Ok(if vfs.delete_link(&node).await {
-        StatusCode::NO_CONTENT
-    } else {
-        StatusCode::FORBIDDEN
+    if !matches!(node, Node::Item(_)) {
+        return Ok(if vfs.delete_link(&node).await {
+            StatusCode::NO_CONTENT
+        } else {
+            StatusCode::FORBIDDEN
+        }
+        .into_response());
     }
-    .into_response())
+    // Without a login anyone who reaches the port could delete.
+    let removal = if matches!(dav.access().auth, Auth::Disabled) {
+        Removal::Refused("WebDAV has no login")
+    } else {
+        vfs.remove(&node, client).await?
+    };
+    Ok(match removal {
+        Removal::Removed => StatusCode::NO_CONTENT.into_response(),
+        Removal::NotFound => StatusCode::NOT_FOUND.into_response(),
+        Removal::ReadOnly => StatusCode::FORBIDDEN.into_response(),
+        Removal::Refused(reason) => {
+            tracing::debug!(path, client, reason, "refused a WebDAV delete");
+            StatusCode::FORBIDDEN.into_response()
+        }
+        Removal::NotReady => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "which categories the Arrs use is not known yet",
+                "refused a WebDAV delete"
+            );
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                [(header::RETRY_AFTER, "60")],
+            )
+                .into_response()
+        }
+        Removal::Busy => {
+            tracing::debug!(
+                path,
+                client,
+                reason = "the file is being read",
+                "refused a WebDAV delete"
+            );
+            StatusCode::LOCKED.into_response()
+        }
+    })
 }
 
 /// By extension; unknown types are `application/octet-stream`.

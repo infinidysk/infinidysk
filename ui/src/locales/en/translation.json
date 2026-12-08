@@ -2029,8 +2029,8 @@
         "title": "Download client"
       },
       "experiments": {
-        "description": "Unfinished streaming changes you can switch on while they are measured",
         "discard": "Your unsaved changes to Experiments will be lost.",
+        "overview": "Unfinished changes you can switch on while they are measured",
         "title": "Experiments"
       },
       "health": {
@@ -2090,7 +2090,7 @@
     "description": "Saved changes apply right away unless noted",
     "every_segment": "Every segment",
     "experiments": {
-      "warning": "An experiment can make playback slower as well as faster. Each applies after a restart; turn it off again if anything gets worse."
+      "unfinished_warning": "Experiments are unfinished. Each applies after a restart; turn it off again if anything gets worse."
     },
     "group": {
       "automation": "Automation",

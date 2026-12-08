@@ -11,8 +11,8 @@ use uuid::Uuid;
 
 use crate::{
     Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, Guarded, HealthState, Item, ItemRow,
-    JobStatus, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, insert_rows,
-    item_columns, now_ms, on, release_nzb, select_items,
+    JobStatus, LOCK_SUBTREE, ListingChange, Pool, RELEASE_NZB, SUBTREE_BLOBS, delete_subtree,
+    insert_rows, item_columns, now_ms, on, release_nzb, select_items,
 };
 
 /// `1` when a file is anywhere below item `$1`.
@@ -219,14 +219,9 @@ impl Db {
     /// Deletes `id` like [`Db::delete_item`] if its subtree still holds exactly `files`
     /// files, checked in the same transaction. Returns whether it went.
     pub async fn delete_item_holding(&self, id: ItemId, files: u64) -> Result<bool, Error> {
-        // A child insert's foreign-key check share-locks its parent row, so locking every
-        // folder in the subtree holds new files out; SQLite has one writer. READ COMMITTED
-        // lets the count below see files committed while the lock waited.
+        // Locking every folder in the subtree holds new files out; SQLite has one writer.
+        // READ COMMITTED lets the count below see files committed while the lock waited.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        const LOCK: &str = "WITH RECURSIVE sub (id) AS ( \
-                SELECT id FROM items WHERE id = $1 \
-                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
-            SELECT id FROM items WHERE id IN (SELECT id FROM sub) FOR UPDATE";
         const COUNT: &str = "WITH RECURSIVE sub (id) AS ( \
                 SELECT id FROM items WHERE id = $1 \
                 UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
@@ -237,7 +232,7 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if postgres {
                 sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
             }
             let held: i64 = sqlx::query_scalar(COUNT)
                 .bind(id.0)

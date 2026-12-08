@@ -15,10 +15,12 @@ mod scope;
 mod session;
 
 use std::collections::HashMap;
+use std::future::Future;
 use std::hash::RandomState;
 use std::io::Cursor;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
@@ -213,6 +215,31 @@ pub struct Vfs {
     /// fetching and decoding it.
     metas: Metas,
     deleted: Arc<hide::Deleted>,
+    /// Deletes a download for a client; set only while the `client-delete` experiment is on.
+    remover: OnceLock<Remover>,
+}
+
+/// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
+/// item and the client (user agent and address).
+pub type Remover = Box<
+    dyn Fn(Item, String) -> Pin<Box<dyn Future<Output = Result<Removal, Error>> + Send>>
+        + Send
+        + Sync,
+>;
+
+/// What [`Vfs::remove`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Removal {
+    Removed,
+    NotFound,
+    /// Client deletes are off: the tree is read-only.
+    ReadOnly,
+    /// Deleting this item is not allowed; the reason is for the log.
+    Refused(&'static str),
+    /// Which categories the Arrs use is not known yet; try again later.
+    NotReady,
+    /// A reader has the item, or a file below it, open.
+    Busy,
 }
 
 // ponytail: a fixed 64 MB, about 570k segments; make it a setting if libraries outgrow it.
@@ -274,7 +301,41 @@ impl Vfs {
                 quick_cache::sync::DefaultLifecycle::default(),
             ),
             deleted: Arc::default(),
+            remover: OnceLock::new(),
         }
+    }
+
+    /// Lets clients delete downloads through [`Self::remove`]. Only the first call has an
+    /// effect.
+    pub fn set_remover(&self, remover: Remover) {
+        // A second remover is ignored; startup sets one at most.
+        let _ = self.remover.set(remover);
+    }
+
+    /// Deletes `node` for a client (a `WebDAV` `DELETE`): a download's folder or a file in it,
+    /// with everything below it, while nobody reads it. The remover decides the rest.
+    pub async fn remove(&self, node: &Node, client: &str) -> Result<Removal, Error> {
+        let Some(remover) = self.remover.get() else {
+            return Ok(Removal::ReadOnly);
+        };
+        let Node::Item(item) = node else {
+            return Ok(Removal::Refused(
+                "only downloads under /content can be deleted",
+            ));
+        };
+        // `/content/<category>/<job>/…`: `/content` and its categories stay.
+        if item.path.split('/').filter(|p| !p.is_empty()).count() < 3 {
+            return Ok(Removal::Refused("categories cannot be deleted"));
+        }
+        if self
+            .sessions
+            .open()
+            .iter()
+            .any(|s| is_at_or_below(&s.path, &item.path))
+        {
+            return Ok(Removal::Busy);
+        }
+        remover(item.clone(), client.to_owned()).await
     }
 
     /// Lets [`Self::begin_publication`] replace bytes under open readers.
@@ -820,6 +881,12 @@ fn id_range(prefix: &str) -> Result<(ItemId, Option<ItemId>), Error> {
     Ok((ItemId(Uuid::from_u128(value << shift)), end))
 }
 
+/// Whether `path` is `dir` or below it; `/a/b2` is not below `/a/b`.
+fn is_at_or_below(path: &str, dir: &str) -> bool {
+    path.strip_prefix(dir)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -830,5 +897,14 @@ mod tests {
         assert_eq!(start.0, Uuid::from_u128(0xabcde << 108));
         assert_eq!(end.map(|e| e.0), Some(Uuid::from_u128(0xabcdf << 108)));
         assert_eq!(id_range("fffff").map(|r| r.1).ok(), Some(None));
+    }
+
+    #[test]
+    fn a_reader_below_a_deleted_folder_counts_and_a_sibling_does_not() {
+        let job = "/content/manual/job";
+        assert!(is_at_or_below(job, job));
+        assert!(is_at_or_below("/content/manual/job/a.mkv", job));
+        assert!(!is_at_or_below("/content/manual/job2/a.mkv", job));
+        assert!(!is_at_or_below("/content/manual", job));
     }
 }

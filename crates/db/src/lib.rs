@@ -41,7 +41,7 @@ pub mod repair_jobs;
 pub mod replacements;
 pub mod transfer;
 
-pub use arr::{ArrOwner, OwnedFile};
+pub use arr::{ArrOwner, OwnedFile, UnownedDelete};
 pub use backup::{FileCheck, check_file, latest_postgres_schema, latest_sqlite_schema};
 pub use connect::ConnectFailure;
 pub use files::{Catalogue, FileQuery, FileRow, FileSort, SubtreeStats};
@@ -527,6 +527,14 @@ const SUBTREE_BLOBS: &str = "WITH RECURSIVE sub (id) AS ( \
         UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
     SELECT meta_blob, nzb_blob FROM items WHERE id IN (SELECT id FROM sub)";
 
+/// Locks item `$1` and its subtree (PostgreSQL). A child insert's foreign-key check
+/// share-locks its parent row, so this holds new files and owners out. Rows lock in id
+/// order, so two overlapping deletes cannot deadlock on each other.
+const LOCK_SUBTREE: &str = "WITH RECURSIVE sub (id) AS ( \
+        SELECT id FROM items WHERE id = $1 \
+        UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+    SELECT id FROM items WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE";
+
 /// `(parent, nzb)` of folder `$1` when nothing but `$2` is left in it.
 const EMPTY_DIR: &str = "SELECT parent_id, nzb_blob FROM items d WHERE id = $1 AND kind = 1 \
     AND NOT EXISTS (SELECT 1 FROM items c WHERE c.parent_id = d.id AND c.id <> $2)";
@@ -592,20 +600,27 @@ pub(crate) use release_nzb;
 
 /// Deletes item `$id` (a `Uuid`), its subtree, the job folders this leaves empty, and the
 /// blobs nothing references anymore, in `$tx`. Evaluates to how many of `$id` and the
-/// folders above it went.
+/// folders above it went. With `climb = false`, folders above `$id` stay, even empty.
 macro_rules! delete_subtree {
-    ($db:expr, $tx:ident, $id:expr) => {{
+    ($db:expr, $tx:ident, $id:expr) => {
+        delete_subtree!($db, $tx, $id, climb = true)
+    };
+    ($db:expr, $tx:ident, $id:expr, climb = $climb:expr) => {{
         let id: Uuid = $id;
+        let climb: bool = $climb;
         let refs: Vec<(Option<Uuid>, Option<Uuid>)> = sqlx::query_as(SUBTREE_BLOBS)
             .bind(id)
             .fetch_all(&mut *$tx)
             .await?;
-        let mut parent: Option<Uuid> =
+        let mut parent: Option<Uuid> = if climb {
             sqlx::query_scalar("SELECT parent_id FROM items WHERE id = $1")
                 .bind(id)
                 .fetch_optional(&mut *$tx)
                 .await?
-                .flatten();
+                .flatten()
+        } else {
+            None
+        };
         let mut removed = sqlx::query("DELETE FROM items WHERE id = $1")
             .bind(id)
             .execute(&mut *$tx)
