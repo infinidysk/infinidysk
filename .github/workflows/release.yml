@@ -249,8 +249,9 @@ jobs:
             *) exit 1 ;;
           esac
 
-  # Signs the archives and attaches them to the release. An archive is out a few minutes before
-  # its commit is published as `sha-<12>`; until then its update check offers nothing.
+  # Signs the archives, attaches them to the draft release and publishes it. Publishing
+  # happens before `image-manifest` so `/releases/download/...` serves the signed archives
+  # before the registry advertises the new version tag to in-app updates.
   archives:
     needs: [release-please, image]
     runs-on: ubuntu-latest
@@ -333,14 +334,22 @@ jobs:
           exit 1
       - name: Check the signatures against the committed keys
         run: bash .github/scripts/verify-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives" release-keys
-      - name: Attach the archives and their signatures to the release
+      - name: Attach the signed archives and publish the release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/archives"
-          gh release upload "$RELEASE_TAG" infinidysk-*.tar.gz infinidysk-*.tar.gz.minisig \
+          # Name every expected architecture explicitly so a missing artifact stops before upload or publish.
+          archives=(
+            "infinidysk-${RELEASE_TAG}-linux-arm64.tar.gz"
+            "infinidysk-${RELEASE_TAG}-linux-x64.tar.gz"
+          )
+          sigs=("${archives[@]/%/.minisig}")
+          sha256sum "${archives[@]}" > SHA256SUMS
+          gh release upload "$RELEASE_TAG" "${archives[@]}" "${sigs[@]}" SHA256SUMS \
             --clobber --repo "$GITHUB_REPOSITORY"
+          gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
 
   # After image-manifest, so the image a chart installs already exists.
   chart:
