@@ -491,13 +491,12 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         probe: Option<&Probe>,
-        progress: Option<&Progress>,
         avoid_connection: Option<u32>,
     ) -> Served {
         let fetched = self
             .provided(message_id, expect, false, async {
                 client
-                    .provider_hedge_with(message_id, probe, progress, expect, avoid_connection)
+                    .provider_hedge_with(message_id, probe, None, expect, avoid_connection)
                     .await
             })
             .await;

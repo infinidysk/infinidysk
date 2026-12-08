@@ -1,5 +1,5 @@
 //! Always-on state of reads in progress: what each one waits on right now, so a stall
-//! can be explained while it lasts. Fed by the same steps as traces; atomics only.
+//! can be explained while it lasts. Fed by the same steps as traces.
 
 use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
@@ -186,6 +186,7 @@ impl Wait {
 
     /// This fetch stopped waiting on the fetch it joined and fetches on its own.
     pub fn leave(&self) {
+        self.flight.store(0, Ordering::Relaxed);
         *self.follow.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 
@@ -319,9 +320,11 @@ mod tests {
         let leader = Arc::new(Wait::default());
         leader.step(Step::Permitted { provider: 1 });
         let follower = Wait::default();
+        follower.step(Step::Joined { flight: 9 });
         follower.follow(Arc::clone(&leader));
         let joined = follower.view();
         assert!(joined.joined);
+        assert_eq!(joined.flight, Some(9));
         assert_eq!(joined.provider, Some(1));
 
         follower.leave();
@@ -332,6 +335,7 @@ mod tests {
         });
         let own = follower.view();
         assert!(!own.joined);
+        assert_eq!(own.flight, None);
         assert_eq!(
             own.stage,
             Stage::after(Step::Connected {

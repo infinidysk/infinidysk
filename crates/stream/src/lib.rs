@@ -334,9 +334,6 @@ impl Lease {
 /// A segment's bytes, their budget lease, and whether they are filler.
 type Fetched = (Bytes, Option<Held>, bool);
 
-/// A hedge's bytes, whether they are filler, and whether they came from a provider.
-type HedgeTask = JoinHandle<io::Result<(Bytes, bool, bool)>>;
-
 struct Fetch {
     /// Also yields how long the request itself took and whether it hit a provider, for
     /// the hedge threshold.
@@ -346,13 +343,6 @@ struct Fetch {
     /// Whether `failed` came from a response that already streamed and served the whole
     /// segment, so abandoning this fetch still reports a gap error.
     report_failed: bool,
-    /// Gap error from a rescue hedge that served bytes and finished its whole body
-    /// before failing; discarded if `task` succeeds, reported if `task` is cancelled.
-    deferred_gap: Option<io::Error>,
-    /// A hedge the reader took bytes from that published its whole body before a seek
-    /// left this segment, still checking its CRC. Discarded if this segment is supplied,
-    /// reported if it is abandoned without a usable copy.
-    deferred_hedge: Option<HedgeTask>,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
     expect: Arc<Mutex<Option<Expect>>>,
@@ -369,13 +359,6 @@ struct Fetch {
     blocker: Option<Blocker>,
     /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
-}
-
-/// Duplicate request racing a slow head fetch, with its own isolated partial-streaming
-/// channel so a failed hedge never contaminates the head fetch's partial state.
-struct Hedge {
-    task: HedgeTask,
-    partial: Option<Partial>,
 }
 
 struct Partial {
@@ -511,7 +494,7 @@ pub struct SegmentReader {
     /// Cached median-based hedge threshold, recomputed on provider completions only.
     cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
-    hedge: Option<Hedge>,
+    hedge: Option<JoinHandle<io::Result<(Bytes, bool, bool)>>>,
     recheck: Option<Pin<Box<Sleep>>>,
     recheck_at: Option<Instant>,
     /// Earliest time another hedge may start after one failed on this head.
@@ -759,8 +742,7 @@ impl SegmentReader {
             if let Some(fetch) = self.pending.pop_front() {
                 self.cancel(fetch, self.head);
             }
-            // The reader moved past the head fetch, so a hedge it read from reports.
-            let _ = self.cancel_hedge(self.head, true);
+            self.drop_hedge();
             self.head += 1;
         }
     }
@@ -769,17 +751,8 @@ impl SegmentReader {
     /// that one finishes in the background so a CRC failure is still reported, whether the
     /// task already completed or completes after cancellation.
     fn cancel(&self, fetch: Fetch, index: usize) {
-        if let Some(task) = fetch.deferred_hedge {
-            self.detach_for_crc(task, index);
-        }
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
-        if !self.strict
-            && let Some(error) = fetch.deferred_gap
-            && let Some(error) = provider_error(&error).filter(|e| is_gap(e))
-        {
-            let _ = gap(&self.layout.segments[index], &self.hole(index), size, error);
-        }
         if let Some(error) = fetch.failed {
             if !self.strict
                 && fetch.report_failed
@@ -838,7 +811,11 @@ impl SegmentReader {
             return;
         }
         let client = Arc::clone(&self.client);
-        tokio::spawn(async move { client.prewarm(target).await });
+        // The reader may be dropped outside the runtime its fetches run on.
+        let Some(runtime) = self.runtime.clone().or_else(|| Handle::try_current().ok()) else {
+            return;
+        };
+        runtime.spawn(async move { client.prewarm(target).await });
     }
 
     /// Segments to keep in flight ahead of the reader. Large articles grow the window by
@@ -918,8 +895,6 @@ impl SegmentReader {
                     }),
                     failed: None,
                     report_failed: false,
-                    deferred_gap: None,
-                    deferred_hedge: None,
                     started: Instant::now(),
                     expect,
                     waited: false,
@@ -1006,8 +981,6 @@ impl SegmentReader {
                 }),
                 failed: None,
                 report_failed: false,
-                deferred_gap: None,
-                deferred_hedge: None,
                 started: Instant::now(),
                 expect,
                 waited: false,
@@ -1041,77 +1014,9 @@ impl SegmentReader {
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
         }
-        if self.head < self.layout.segments.len() {
-            // The head fetch is gone, so a hedge whose bytes the reader took reports them.
-            let _ = self.cancel_hedge(self.head, true);
-        } else {
-            self.drop_hedge();
-        }
+        self.drop_hedge();
         self.acquired = None;
         self.clear_head();
-    }
-
-    /// Drops the active hedge and returns its streamed bytes, aborting it unless it
-    /// already streamed all of segment `index` (so its CRC check still completes). With
-    /// `owned`, no other fetch checks the bytes the reader took from the hedge, so the
-    /// hedge fills and reports a copy that fails that check.
-    fn cancel_hedge(&mut self, index: usize, owned: bool) -> Option<Partial> {
-        let partial = self.hedge.take().and_then(|mut hedge| {
-            let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-            let served = hedge.partial.as_ref().is_some_and(|p| !p.served.is_empty());
-            // Counts bytes published since the last poll, so a hedge that streamed its
-            // whole body just now still finishes its CRC check.
-            if hedge.partial.as_mut().is_none_or(|p| p.published() < size) {
-                hedge.task.abort();
-            } else if owned && served {
-                self.detach_for_crc(hedge.task, index);
-            }
-            hedge.partial
-        });
-        self.recheck_at = None;
-        self.hedge_after = None;
-        partial
-    }
-
-    /// [`cancel_hedge`](Self::cancel_hedge) with `owned` while the head fetch can still
-    /// supply segment `index`: a hedge the reader took bytes from that published its
-    /// whole body waits on the head for its CRC report instead of marking a gap now.
-    fn defer_hedge(&mut self, index: usize) -> Option<Partial> {
-        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let full = self
-            .hedge
-            .as_mut()
-            .and_then(|hedge| hedge.partial.as_mut())
-            .is_some_and(|p| !p.served.is_empty() && p.published() >= size);
-        if !full {
-            return self.cancel_hedge(index, true);
-        }
-        let hedge = self.hedge.take()?;
-        self.recheck_at = None;
-        self.hedge_after = None;
-        let replaced = self
-            .pending
-            .front_mut()
-            .and_then(|head| head.deferred_hedge.replace(hedge.task));
-        if let Some(task) = replaced {
-            self.detach_for_crc(task, index);
-        }
-        hedge.partial
-    }
-
-    /// Settles the popped head fetch that failed with `error`. A hedge copy whose CRC
-    /// check waited on it reports now that no copy replaces it, unless the head's own
-    /// gap already fills the segment.
-    fn settle_head(&self, head: Option<Fetch>, error: io::Error) -> io::Result<Fetched> {
-        let settled = self.settle(error);
-        if let Some(task) = head.and_then(|head| head.deferred_hedge) {
-            if settled.is_err() {
-                self.detach_for_crc(task, self.head);
-            } else {
-                task.abort();
-            }
-        }
-        settled
     }
 
     /// The head's error, or filler for a copy no provider has whole when a hedge left
@@ -1130,30 +1035,12 @@ impl SegmentReader {
         ))
     }
 
-    /// Preserves bytes already served from a cancelled or failed hedge on the head fetch
-    /// so the head's eventual completion still checks them via [`diverged`].
-    fn preserve_served_hedge(&mut self, hedge_partial: Option<Partial>) {
-        if let Some(hp) = hedge_partial.filter(|p| !p.served.is_empty())
-            && let Some(head_partial) = self
-                .pending
-                .front_mut()
-                .and_then(|head| head.partial.as_mut())
-        {
-            head_partial.body = hp.body;
-            head_partial.served = hp.served;
-            head_partial.polled = 0;
-            head_partial.stopped = true;
+    fn drop_hedge(&mut self) {
+        if let Some(hedge) = self.hedge.take() {
+            hedge.abort();
         }
-    }
-
-    fn drop_hedge(&mut self) -> Option<Partial> {
-        let partial = self.hedge.take().and_then(|hedge| {
-            hedge.task.abort();
-            hedge.partial
-        });
         self.recheck_at = None;
         self.hedge_after = None;
-        partial
     }
 
     fn record_latency(&mut self, took: Duration) {
@@ -1235,13 +1122,10 @@ impl SegmentReader {
             .pending
             .front_mut()
             .expect("called with the failed head fetch still queued");
-        let deferred_hedge = head.deferred_hedge.take();
         *head = Fetch {
             task,
             failed: None,
             report_failed: false,
-            deferred_gap: None,
-            deferred_hedge,
             started: Instant::now(),
             expect,
             waited: true,
@@ -1281,91 +1165,47 @@ impl SegmentReader {
         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
         // failure on the stalled head fetch.
         if let Some(hedge) = &mut self.hedge {
-            match Pin::new(&mut hedge.task).poll(cx) {
+            match Pin::new(hedge).poll(cx) {
                 Poll::Ready(Ok(Ok((data, filled, _)))) => {
-                    let hedge_partial = self.hedge.take().and_then(|h| h.partial);
+                    self.hedge = None;
                     self.recheck_at = None;
                     self.hedge_after = None;
                     let mut head_partial = None;
                     if let Some(head) = self.pending.pop_front() {
                         head.task.abort();
-                        if let Some(task) = head.deferred_hedge {
-                            task.abort();
-                        }
                         head_partial = head.partial;
                     }
-                    let served = hedge_partial
-                        .as_ref()
-                        .filter(|p| !p.served.is_empty())
-                        .or(head_partial.as_ref());
-                    self.diverged =
-                        diverged(served, &(data.clone(), None, filled)).then_some(self.head);
+                    self.diverged = diverged(head_partial.as_ref(), &(data.clone(), None, filled))
+                        .then_some(self.head);
                     self.clear_head();
                     self.note(Event::HedgeWon {
                         segment: segment_id(self.head),
                     });
                     return Poll::Ready(Ok((data, None, filled)));
                 }
-                // A failed hedge leaves the head fetch to finish on its own (or surfaces
-                // the head's deferred error if the head already failed).
-                Poll::Ready(hedge_err) => {
-                    let size =
-                        usize::try_from(self.layout.segments[self.head].size).unwrap_or(usize::MAX);
-                    let mut hedge_partial = self.hedge.take().and_then(|h| h.partial);
-                    let hedge_served_full = hedge_partial.as_mut().is_some_and(|p| {
-                        !p.stopped && !p.served.is_empty() && p.published() >= size
-                    });
-                    self.preserve_served_hedge(hedge_partial);
-                    if let Some(head_err) =
-                        self.pending.front_mut().and_then(|head| head.failed.take())
-                    {
-                        let head = self.pending.pop_front();
-                        self.recheck_at = None;
-                        self.hedge_after = None;
-                        let settled = self.settle_head(head, head_err);
-                        // Neither copy succeeded and the head's error filled nothing, so
-                        // the hedge copy the reader took still reports its gap error.
-                        if settled.is_err()
-                            && hedge_served_full
-                            && !self.strict
-                            && let Ok(Err(err)) = &hedge_err
-                            && let Some(err) = provider_error(err).filter(|e| is_gap(e))
-                        {
-                            let _ = gap(
-                                &self.layout.segments[self.head],
-                                &self.hole(self.head),
-                                size,
-                                err,
-                            );
-                        }
-                        self.clear_head();
-                        return Poll::Ready(settled);
-                    }
-                    if hedge_served_full
-                        && let Ok(Err(err)) = hedge_err
-                        && provider_error(&err).is_some_and(is_gap)
-                        && let Some(head) = self.pending.front_mut()
-                    {
-                        head.deferred_gap = Some(err);
-                    }
+                // A failed hedge leaves the head fetch to finish on its own (or lets the
+                // check below settle a head that already failed).
+                Poll::Ready(_) => {
+                    self.hedge = None;
                     self.hedge_after = Some(now + self.hedge_delay());
                 }
                 Poll::Pending => {}
             }
         }
 
-        // A seek dropped the rescue hedge this failed head waited on, so no copy is
-        // coming: settle the head's saved error instead of waiting.
+        // If the head already failed while a rescue hedge was running and no hedge
+        // remains (it failed, or a seek cancelled it), settle the deferred head error.
         if self.hedge.is_none()
-            && let Some(error) = self.pending.front_mut().and_then(|head| head.failed.take())
+            && let Some(head_err) = self.pending.front_mut().and_then(|head| head.failed.take())
         {
-            let head = self.pending.pop_front();
+            self.pending.pop_front();
             self.recheck_at = None;
             self.hedge_after = None;
-            let settled = self.settle_head(head, error);
+            let settled = self.settle(head_err);
             self.clear_head();
             return Poll::Ready(settled);
         }
+
         let head_failed = self
             .pending
             .front()
@@ -1378,21 +1218,10 @@ impl SegmentReader {
         {
             match result.map_err(io::Error::other).and_then(|r| r) {
                 Ok((fetched, took, from_provider)) => {
-                    let head_partial = self.pending.pop_front().and_then(|head| {
-                        if let Some(task) = head.deferred_hedge {
-                            task.abort();
-                        }
-                        head.partial
-                    });
-                    // A losing hedge that already streamed the whole body keeps running,
-                    // so its CRC check still completes.
-                    let hedge_partial = self.cancel_hedge(self.head, false);
+                    let head_partial = self.pending.pop_front().and_then(|head| head.partial);
+                    self.drop_hedge();
                     self.clear_head();
-                    let served = hedge_partial
-                        .as_ref()
-                        .filter(|p| !p.served.is_empty())
-                        .or(head_partial.as_ref());
-                    self.diverged = diverged(served, &fetched).then_some(self.head);
+                    self.diverged = diverged(head_partial.as_ref(), &fetched).then_some(self.head);
                     if !fetched.2 && from_provider {
                         self.record_latency(took);
                     }
@@ -1422,9 +1251,9 @@ impl SegmentReader {
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    let head = self.pending.pop_front();
+                    self.pending.pop_front();
                     self.drop_hedge();
-                    let settled = self.settle_head(head, error);
+                    let settled = self.settle(error);
                     self.clear_head();
                     return Poll::Ready(settled);
                 }
@@ -1482,24 +1311,6 @@ impl SegmentReader {
                 self.hole(self.head),
                 self.head,
             );
-            let stream_hedge = self
-                .pending
-                .front()
-                .and_then(|f| f.partial.as_ref())
-                .is_some_and(|p| p.served.is_empty() && !p.stopped);
-            let (hedge_progress, hedge_partial) = if stream_hedge {
-                let wanted = Arc::new(AtomicBool::new(true));
-                let (tx, rx) = mpsc::unbounded_channel();
-                (
-                    Some(Progress {
-                        tx,
-                        wanted: Arc::clone(&wanted),
-                    }),
-                    Some(Partial::new(rx, wanted)),
-                )
-            } else {
-                (None, None)
-            };
             let head_expect = *self
                 .pending
                 .front()
@@ -1517,7 +1328,7 @@ impl SegmentReader {
                 segment: segment_id(index),
             });
             let probe = self.probe(index, None, true);
-            let task = tokio::spawn(async move {
+            self.hedge = Some(tokio::spawn(async move {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
                     avoid_connection,
@@ -1527,16 +1338,12 @@ impl SegmentReader {
                     source,
                     &layout.segments[index],
                     Some(&probe),
-                    hedge_progress,
+                    None,
                     &hole,
                     Mode::Stream(Demand::blocking()),
                 )
                 .await
-            });
-            self.hedge = Some(Hedge {
-                task,
-                partial: hedge_partial,
-            });
+            }));
             cx.waker().wake_by_ref();
             return Poll::Pending;
         }
@@ -1746,64 +1553,6 @@ impl SegmentReader {
         Poll::Ready(Ok(Some(slice)))
     }
 
-    /// Picks which in-flight partial buffer (head or active hedge) may serve bytes at
-    /// `self.pos`. Once either has served bytes, only that one may continue serving.
-    fn pick_partial(
-        &mut self,
-        cx: &mut Context<'_>,
-        index: usize,
-    ) -> Option<(&mut Partial, usize, usize)> {
-        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
-        let offset = usize::try_from(self.pos - self.layout.start(index))
-            .expect("offset lies within a segment held in memory");
-        // The last byte waits for the whole article, so the reader cannot finish a
-        // segment whose copy may still fail and be replaced.
-        let limit = size.saturating_sub(1);
-        let head_served = self
-            .pending
-            .front()
-            .and_then(|f| f.partial.as_ref())
-            .is_some_and(|p| !p.served.is_empty());
-        let hedge_served = self
-            .hedge
-            .as_ref()
-            .and_then(|h| h.partial.as_ref())
-            .is_some_and(|p| !p.served.is_empty());
-        if head_served {
-            let p = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
-            let available = p.poll(cx).min(limit);
-            return (available > offset).then_some((p, offset, available));
-        }
-        if hedge_served {
-            let p = self.hedge.as_mut().and_then(|h| h.partial.as_mut())?;
-            let available = p.poll(cx).min(limit);
-            return (available > offset).then_some((p, offset, available));
-        }
-        let head_live = self.pending.front().is_some_and(|f| f.failed.is_none());
-        let head_available = if head_live {
-            self.pending
-                .front_mut()
-                .and_then(|f| f.partial.as_mut())
-                .map_or(0, |p| p.poll(cx).min(limit))
-        } else {
-            0
-        };
-        if head_available > offset {
-            let p = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
-            return Some((p, offset, head_available));
-        }
-        let hedge_available = self
-            .hedge
-            .as_mut()
-            .and_then(|h| h.partial.as_mut())
-            .map_or(0, |p| p.poll(cx).min(limit));
-        if hedge_available > offset {
-            let p = self.hedge.as_mut().and_then(|h| h.partial.as_mut())?;
-            return Some((p, offset, hedge_available));
-        }
-        None
-    }
-
     /// Serves the head segment's bytes already received; `false` when none are new.
     /// Streamed bytes are served before the article's CRC is checked; a copy that fails
     /// later stops the stream, and the whole body must start with what was served.
@@ -1815,10 +1564,17 @@ impl SegmentReader {
         buf: &mut ReadBuf<'_>,
         cap: usize,
     ) -> bool {
-        let Some((partial, offset, available)) = self.pick_partial(cx, index) else {
+        let Some(partial) = self.pending.front_mut().and_then(|f| f.partial.as_mut()) else {
             return false;
         };
-        let Some(body) = partial.body.as_ref() else {
+        let received = partial.poll(cx);
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        // The last byte waits for the whole article, so the reader cannot finish a
+        // segment whose copy may still fail and be replaced.
+        let available = received.min(size.saturating_sub(1));
+        let Some(body) = partial.body.as_ref().filter(|_| available > offset) else {
             return false;
         };
         let n = cap.min(available - offset);
@@ -1842,8 +1598,13 @@ impl SegmentReader {
         index: usize,
         cap: usize,
     ) -> Option<Bytes> {
-        let (partial, offset, available) = self.pick_partial(cx, index)?;
-        let body = partial.body.as_ref()?;
+        let partial = self.pending.front_mut().and_then(|f| f.partial.as_mut())?;
+        let received = partial.poll(cx);
+        let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
+        let offset = usize::try_from(self.pos - self.layout.start(index))
+            .expect("offset lies within a segment held in memory");
+        let available = received.min(size.saturating_sub(1));
+        let body = partial.body.as_ref().filter(|_| available > offset)?;
         let n = cap.min(available - offset);
         let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
         partial.serve(offset..offset + n);
@@ -1873,20 +1634,7 @@ impl AsyncSeek for SegmentReader {
             if let Some(head) = self.pending.front_mut() {
                 head.blocker = None;
             }
-            if self.head < self.layout.segments.len() {
-                let head = self.head;
-                // A live head can still supply the segment, so a hedge copy the reader
-                // took waits on it instead of marking a gap the head may disprove.
-                let head_live = self.pending.front().is_some_and(|f| f.failed.is_none());
-                let hedge_partial = if head_live {
-                    self.defer_hedge(head)
-                } else {
-                    self.cancel_hedge(head, true)
-                };
-                self.preserve_served_hedge(hedge_partial);
-            } else {
-                self.drop_hedge();
-            }
+            self.drop_hedge();
             self.recheck = None;
         }
         Ok(())
@@ -2126,8 +1874,8 @@ async fn fetch(
             Ok(body) => body,
             // A provider outage stays transient, so read-ahead still refetches.
             Err(error) if is_transient(&error) => return Err(error),
-            Err(_) => match as_posted {
-                Some(data) => {
+            Err(error) => match as_posted {
+                Some(data) if !hole.speculative => {
                     if let Some(gaps) = &hole.gaps {
                         gaps.repaired(hole.index);
                     }
@@ -2135,6 +1883,7 @@ async fn fetch(
                     return sized(&data, segment, size, hole, strict)
                         .map(|(bytes, filled)| (bytes, filled, false));
                 }
+                Some(_) => return Err(error),
                 None => return Err(local),
             },
         };
@@ -2235,21 +1984,14 @@ async fn request(
             avoid_connection,
         } => {
             cache
-                .hedge(
-                    client,
-                    id,
-                    expect,
-                    probe,
-                    progress.as_ref(),
-                    avoid_connection,
-                )
+                .hedge(client, id, expect, probe, avoid_connection)
                 .await
         }
         Source::Hedge {
             cache: None,
             avoid_connection,
         } => client
-            .provider_hedge_with(id, probe, progress.as_ref(), expect, avoid_connection)
+            .provider_hedge_with(id, probe, None, expect, avoid_connection)
             .await
             .map(|body| (body.data, true))
             .map_err(Arc::new),

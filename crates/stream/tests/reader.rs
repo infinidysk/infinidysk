@@ -2096,48 +2096,6 @@ async fn a_missing_head_waits_for_the_hedge_that_is_still_streaming() {
 }
 
 #[tokio::test]
-async fn a_missing_head_whose_hedge_a_seek_dropped_settles_on_the_next_read() {
-    const SIZE: usize = 64 * 1024;
-    let corpus = Corpus::generate(1025, 1, SIZE);
-    // The head's connection says the article is missing while the hedge never answers.
-    let (client, server) = scripted(corpus.articles.clone(), |conn, _| {
-        if conn == 0 {
-            vec![
-                Act::Sleep(Duration::from_millis(1000)),
-                Act::Send(b"430 no such article\r\n".to_vec()),
-            ]
-        } else {
-            vec![Act::Sleep(Duration::from_secs(30))]
-        }
-    });
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let report: Report = Arc::new(move |index, fault| {
-        let _ = tx.send((index, fault));
-    });
-    let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
-        .with_prewarm(false)
-        .with_report(report);
-
-    // The head fails while its hedge is still pending, so the read keeps waiting.
-    let mut byte = [0; 1];
-    let waited = tokio::time::timeout(Duration::from_millis(1500), reader.read(&mut byte)).await;
-    assert!(waited.is_err(), "the read waits on the hedge: {waited:?}");
-    // Seeking to the end drops the hedge; seeking back must not wait for one forever.
-    reader.seek(SeekFrom::End(0)).await.unwrap();
-    reader.seek(SeekFrom::Start(0)).await.unwrap();
-    let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
-        .await
-        .expect("the saved head error settles instead of waiting")
-        .unwrap();
-    assert_eq!(out.len(), SIZE);
-    assert!(out.iter().all(|&b| b == 0), "the missing segment is filled");
-    let reported = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-    assert_eq!(reported.unwrap(), Some((0, Fault::Missing)));
-    server.abort();
-}
-
-#[tokio::test]
 async fn a_reader_joining_a_stalled_transfer_hedges_it() {
     const SIZE: usize = 64 * 1024;
     let corpus = Corpus::generate(1025, 1, SIZE);
@@ -2193,165 +2151,79 @@ async fn a_reader_joining_a_stalled_transfer_hedges_it() {
 }
 
 #[tokio::test]
-async fn a_hedge_the_reader_dropped_after_using_it_still_reports_a_bad_crc() {
+async fn seeking_away_and_back_after_head_fails_under_hedge_does_not_hang() {
     const SIZE: usize = 64 * 1024;
     let corpus = Corpus::generate(1025, 1, SIZE);
-    let trailer = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::clone(&trailer);
-    // The head's connection never answers in time. The hedge's sends the whole body,
-    // then holds a trailer whose CRC is wrong until the reader is gone.
-    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
+    let fail_head = Arc::new(tokio::sync::Notify::new());
+    let trigger = Arc::clone(&fail_head);
+    // Conn 0 (head) waits until the hedge arrives on conn 1, then replies 430 so head
+    // fails while the hedge is active. Conn 1 (hedge) stalls so the reader stays pending.
+    let (client, server) = scripted(corpus.articles.clone(), move |conn, _article| {
         if conn == 0 {
+            vec![
+                Act::Wait(Arc::clone(&trigger)),
+                Act::Send(b"430 no such article\r\n".to_vec()),
+            ]
+        } else {
+            trigger.notify_one();
             vec![Act::Sleep(Duration::from_secs(30))]
-        } else {
-            let wire = with_crc(&article.wire, "00000000");
-            let key = b"\r\n=yend";
-            let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + 2;
-            vec![
-                body_follows(article),
-                Act::Send(wire[..at].to_vec()),
-                Act::Wait(Arc::clone(&release)),
-                Act::Send(wire[at..].to_vec()),
-            ]
         }
     });
+    let trace = Arc::new(Trace::new(1024));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let report: Report = Arc::new(move |index, fault| {
         let _ = tx.send((index, fault));
     });
     let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
         .with_prewarm(false)
+        .with_trace(Arc::clone(&trace))
         .with_report(report);
 
-    let mut out = vec![0; SIZE - 1];
-    tokio::time::timeout(Duration::from_secs(4), reader.read_exact(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(out == corpus.data[..SIZE - 1]);
-    drop(reader);
-    trailer.notify_one();
-    let reported = tokio::time::timeout(Duration::from_secs(3), rx.recv()).await;
-    assert_eq!(reported.unwrap(), Some((0, Fault::Corrupt)));
-    server.abort();
-}
-
-#[tokio::test]
-async fn a_used_hedge_still_reports_a_bad_crc_when_the_head_times_out() {
-    const SIZE: usize = 64 * 1024;
-    let corpus = Corpus::generate(1025, 1, SIZE);
-    let trailer = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::clone(&trailer);
-    // The head's connection never answers, so its reply times out after 6 s. The hedge's
-    // sends the whole body at about 3.5 s, then holds a trailer whose CRC is wrong until
-    // the head has failed; neither silence is long enough to stall the hedge's body.
-    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
-        if conn == 0 {
-            vec![Act::Sleep(Duration::from_secs(30))]
-        } else {
-            let wire = with_crc(&article.wire, "00000000");
-            let key = b"\r\n=yend";
-            let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + 2;
-            vec![
-                body_follows(article),
-                Act::Sleep(Duration::from_secs(3)),
-                Act::Send(wire[..at].to_vec()),
-                Act::Wait(Arc::clone(&release)),
-                Act::Send(wire[at..].to_vec()),
-            ]
+    let mut scratch = [0u8; 64];
+    tokio::time::timeout(Duration::from_secs(4), async {
+        tokio::select! {
+            res = reader.read(&mut scratch) => {
+                panic!("read should stay pending while hedge is active: {res:?}");
+            }
+            () = async {
+                loop {
+                    let head_done = trace.records().0.iter().any(|record| {
+                        matches!(
+                            record.event,
+                            Event::Segment {
+                                hedge: false,
+                                step: Step::Done {
+                                    outcome: infinidysk_core::trace::Outcome::NotFound,
+                                    ..
+                                },
+                                ..
+                            }
+                        )
+                    });
+                    if head_done {
+                        // Let `poll_head` observe the finished head task and defer its error.
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            } => {}
         }
-    });
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let report: Report = Arc::new(move |index, fault| {
-        let _ = tx.send((index, fault));
-    });
-    let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
-        .with_prewarm(false)
-        .with_report(report);
+    })
+    .await
+    .expect("hedge should launch and head should fail with 430");
 
-    let started = tokio::time::Instant::now();
-    let mut out = vec![0; SIZE - 1];
-    tokio::time::timeout(Duration::from_secs(6), reader.read_exact(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(out == corpus.data[..SIZE - 1]);
-    // Release the bad trailer once the head's reply timeout has passed.
-    tokio::spawn(async move {
-        tokio::time::sleep_until(started + Duration::from_secs(7)).await;
-        trailer.notify_one();
-    });
-    let mut last = [0; 1];
-    let read = tokio::time::timeout(Duration::from_secs(6), reader.read(&mut last))
-        .await
-        .unwrap();
-    assert!(
-        read.is_err(),
-        "the head's timeout is the read error: {read:?}"
-    );
-    let reported = tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
-    assert_eq!(reported.unwrap(), Some((0, Fault::Corrupt)));
-    server.abort();
-}
-
-#[tokio::test]
-async fn a_used_hedge_left_by_a_seek_does_not_report_while_the_head_can_supply_it() {
-    const SIZE: usize = 64 * 1024;
-    let corpus = Corpus::generate(1025, 1, SIZE);
-    let trailer = Arc::new(tokio::sync::Notify::new());
-    let release = Arc::clone(&trailer);
-    // The head's connection answers with a good copy after 2 s. The first hedge sends the
-    // whole body, then a trailer whose CRC is wrong once released.
-    let (client, server) = scripted(corpus.articles.clone(), move |conn, article| {
-        if conn == 0 {
-            vec![
-                Act::Sleep(Duration::from_secs(2)),
-                body_follows(article),
-                Act::Send(article.wire.clone()),
-            ]
-        } else {
-            let wire = with_crc(&article.wire, "00000000");
-            let key = b"\r\n=yend";
-            let at = wire.windows(key.len()).rposition(|w| w == key).unwrap() + 2;
-            vec![
-                body_follows(article),
-                Act::Send(wire[..at].to_vec()),
-                Act::Wait(Arc::clone(&release)),
-                Act::Send(wire[at..].to_vec()),
-            ]
-        }
-    });
-    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
-    let report: Report = Arc::new(move |index, fault| {
-        let _ = tx.send((index, fault));
-    });
-    let mut reader = SegmentReader::new(client, one_segment(&corpus, None), 1)
-        .with_prewarm(false)
-        .with_report(report);
-
-    let mut out = vec![0; SIZE - 1];
-    tokio::time::timeout(Duration::from_secs(2), reader.read_exact(&mut out))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(out == corpus.data[..SIZE - 1]);
-    // Leave the segment while the hedge's CRC is pending, let it fail, then come back.
+    // Seeking away drops the active hedge; seeking back must settle the deferred head error.
     reader.seek(SeekFrom::End(0)).await.unwrap();
-    trailer.notify_one();
-    tokio::time::sleep(Duration::from_millis(300)).await;
     reader.seek(SeekFrom::Start(0)).await.unwrap();
     let mut out = Vec::new();
-    tokio::time::timeout(Duration::from_secs(4), reader.read_to_end(&mut out))
+    tokio::time::timeout(Duration::from_secs(2), reader.read_to_end(&mut out))
         .await
-        .unwrap()
+        .expect("seek-back after head failed under hedge must not hang")
         .unwrap();
-    assert!(out == corpus.data, "the head's good copy is served");
-    drop(reader);
-    let reported = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-    assert!(
-        !matches!(reported, Ok(Some(_))),
-        "the head supplied the segment, so nothing is reported: {reported:?}"
-    );
+    assert_eq!(out, vec![0u8; SIZE]);
+    let reported = tokio::time::timeout(Duration::from_secs(2), rx.recv()).await;
+    assert_eq!(reported.unwrap(), Some((0, Fault::Missing)));
     server.abort();
 }
 
