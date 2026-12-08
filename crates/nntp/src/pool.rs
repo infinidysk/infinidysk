@@ -1468,23 +1468,31 @@ impl Pool {
                     .map(|deadline| deadline.max(now + STREAM_CONNECT_WAIT));
                 let mut open = Box::pin(self.open(self.slot(probe), until));
                 let opened = if patient {
-                    let mut patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
-                    if let Some(deadline) = deadline {
-                        patience = patience.min(deadline);
-                    }
-                    let result = if let Some(demand) = budget.watch() {
-                        tokio::select! {
-                            biased;
-                            opened = tokio::time::timeout_at(patience, &mut open) => opened.ok(),
-                            () = demand.wait_blocking() => {
-                                let until = budget
-                                    .sync()
-                                    .map_or(patience, |deadline| patience.min(deadline));
-                                tokio::time::timeout_at(until, &mut open).await.ok()
+                    let patience = now + STREAM_CONNECT_WAIT.min(self.endpoint.timeout() / 2);
+                    // Each timer re-reads the deadline of the current blocking interval,
+                    // so a demotion and re-promotion during the handshake does not end
+                    // it at a superseded deadline.
+                    let result = loop {
+                        let until = budget
+                            .sync()
+                            .map_or(patience, |deadline| patience.min(deadline));
+                        let timed = if let Some(demand) = budget.watch() {
+                            tokio::select! {
+                                biased;
+                                opened = tokio::time::timeout_at(until, &mut open) => opened,
+                                () = demand.wait_blocking() => continue,
                             }
+                        } else {
+                            tokio::time::timeout_at(until, &mut open).await
+                        };
+                        if let Ok(opened) = timed {
+                            break Some(opened);
                         }
-                    } else {
-                        tokio::time::timeout_at(patience, &mut open).await.ok()
+                        let now = tokio::time::Instant::now();
+                        if now >= patience || budget.sync().is_some_and(|deadline| now >= deadline)
+                        {
+                            break None;
+                        }
                     };
                     if let Some(opened) = result {
                         opened
