@@ -1,0 +1,42 @@
+# A small altmount config.yaml: the keys the importer reads, with altmount's container paths.
+webdav:
+  port: 8080
+  user: 'usenet'
+  password: 'fixture-password'
+  host: ''
+api:
+  key_override: ''
+database:
+  path: '/config/altmount.db'
+metadata:
+  root_path: '/config/metadata'
+import:
+  import_strategy: 'SYMLINK'
+  import_dir: '/import'
+health:
+  enabled: true
+  library_dir: '/library'
+mount_path: '/mnt/altmount'
+mount_type: 'fuse'
+sabnzbd:
+  enabled: true
+  complete_dir: '/'
+  categories:
+    - name: 'Default'
+      order: 0
+      priority: 0
+      dir: 'complete'
+    - name: 'tv'
+      order: 1
+      priority: 0
+      dir: 'tv'
+providers:
+  - id: '1'
+    host: 'news.example.invalid'
+    port: 563
+    username: 'fixture-user'
+    password: 'fixture-password'
+    max_connections: 20
+    tls: true
+    enabled: true
+    is_backup_provider: false

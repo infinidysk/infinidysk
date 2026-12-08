@@ -19,8 +19,8 @@ use infinidysk_health::{
     Arr, Health, Profile, Settings as HealthSettings, UnownedAction, Unverified,
 };
 use infinidysk_nntp::{
-    Articles, Bandwidth, Client, Credentials, Downloads, Endpoint, Pool, PoolConfig, Provider,
-    ProviderRoute, Proxy, TlsMode, Workload,
+    Articles, Bandwidth, Client, Credentials, Endpoint, Pool, PoolConfig, Provider, ProviderRoute,
+    Proxy, TlsMode, Workload,
 };
 use infinidysk_queue::Queue;
 use infinidysk_queue::import::{self, Output, Verifier};
@@ -513,6 +513,25 @@ pub async fn serve_with(
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
         .await
         .context("loading read recording")?;
+    let config = Arc::new(RwLock::new(store));
+    let sab =
+        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
+    let discovery = Arc::new(
+        Discovery::new(
+            Arc::clone(&config),
+            Arc::clone(&sab.probes),
+            Arc::clone(&queue),
+        )
+        .context("building the Arr client")?,
+    );
+    // Installed before FUSE mounts so the first lookup and delete see the experiment.
+    if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
+        vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {
+            db: db.clone(),
+            config: Arc::clone(&config),
+            discovery: Arc::clone(&discovery),
+        }));
+    }
     let fuse = fuse_enabled(settings.mount.fuse);
     // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
     // below. A start that stops earlier read nothing, so its recording marker must not
@@ -608,18 +627,7 @@ pub async fn serve_with(
         rclone_rc: settings.rclone_rc.clone(),
         handoff: Arc::clone(&handoff),
     };
-    let config = Arc::new(RwLock::new(store));
     let auth = Auth::start(&db, &config, initial_admin).await?;
-    let sab =
-        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
-    let discovery = Arc::new(
-        Discovery::new(
-            Arc::clone(&config),
-            Arc::clone(&sab.probes),
-            Arc::clone(&queue),
-        )
-        .context("building the Arr client")?,
-    );
     let cleanup_task = tokio::spawn(crate::cleanup::run(
         db.clone(),
         Arc::clone(&live.cleanup),
@@ -1644,12 +1652,6 @@ pub(crate) fn providers(
             "imports and playback stay unavailable until a provider is added"
         );
     }
-    let downloads = Downloads::new(
-        enabled
-            .iter()
-            .map(|p| usize::from(p.max_connections) * pipeline_depth(p))
-            .sum(),
-    );
     let weight_large = infinidysk_core::experiment("weight-large");
     enabled
         .into_iter()
@@ -1665,12 +1667,11 @@ pub(crate) fn providers(
                 },
             };
             Ok(Provider {
-                pool: Pool::new(
+                pool: Pool::with_own_downloads(
                     endpoint(p, proxy)?
                         .with_usage(quotas.usage(p.id))
                         .with_bandwidth(Arc::clone(bandwidth)),
                     config,
-                    Arc::clone(&downloads),
                 )?
                 .with_weight_large(weight_large),
                 key: p.id.to_string(),

@@ -31,6 +31,20 @@ async fn main() -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("import-report") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        if args.first().is_some_and(|a| a == "--from") {
+            let lines = infinidysk::upgrade::ReportProgress::default();
+            let progress = |p| {
+                if let Some(line) = lines.line(p, std::time::Instant::now()) {
+                    eprintln!("{line}");
+                }
+            };
+            print!(
+                "{}",
+                infinidysk::upgrade::source_report(&args[1..], progress).await?
+            );
+            return Ok(());
+        }
         let home = app::home_from_env()?;
         let config = std::env::args()
             .nth(2)

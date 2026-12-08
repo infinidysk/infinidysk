@@ -66,6 +66,7 @@ pub struct LoopbackServer {
     open: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
@@ -103,6 +104,7 @@ struct Acceptor {
     open: Arc<AtomicUsize>,
     peak: Arc<AtomicUsize>,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
@@ -128,6 +130,7 @@ impl Acceptor {
                     behavior: self.behavior,
                     rejected: now > self.behavior.max_connections,
                     bodies: Arc::clone(&self.bodies),
+                    body_counts: Arc::clone(&self.body_counts),
                     stats: Arc::clone(&self.stats),
                     quits: Arc::clone(&self.quits),
                     logins: Arc::clone(&self.logins),
@@ -266,6 +269,7 @@ impl LoopbackServer {
             open: Arc::default(),
             peak: Arc::default(),
             bodies: Arc::default(),
+            body_counts: Arc::default(),
             stats: Arc::default(),
             quits: Arc::default(),
             logins: Arc::default(),
@@ -280,6 +284,7 @@ impl LoopbackServer {
             open: Arc::clone(&acceptor.open),
             peak: Arc::clone(&acceptor.peak),
             bodies: Arc::clone(&acceptor.bodies),
+            body_counts: Arc::clone(&acceptor.body_counts),
             stats: Arc::clone(&acceptor.stats),
             quits: Arc::clone(&acceptor.quits),
             logins: Arc::clone(&acceptor.logins),
@@ -335,6 +340,15 @@ impl LoopbackServer {
     #[must_use]
     pub fn body_commands(&self) -> usize {
         self.bodies.load(Ordering::SeqCst)
+    }
+
+    /// BODY commands received per message-id across all connections.
+    #[must_use]
+    pub fn body_counts(&self) -> HashMap<String, usize> {
+        self.body_counts
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     pub fn stat_commands(&self) -> usize {
@@ -454,6 +468,7 @@ struct Limit {
     behavior: Behavior,
     rejected: bool,
     bodies: Arc<AtomicUsize>,
+    body_counts: Arc<Mutex<HashMap<String, usize>>>,
     stats: Arc<AtomicUsize>,
     quits: Arc<AtomicUsize>,
     logins: Arc<AtomicUsize>,
@@ -532,6 +547,12 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 }
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
+                *limit
+                    .body_counts
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .entry(id.to_owned())
+                    .or_default() += 1;
                 let hold = limit
                     .holds
                     .lock()

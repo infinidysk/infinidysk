@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Rewrite conventional-commit / release-please notes into Discord-friendly
-# user-facing copy via OpenAI. Prints the summary to stdout on success.
-# On any failure (missing key, API error, empty/invalid output) exits 1 with
-# no stdout so callers can fall back to the raw notes.
+# Rewrite conventional-commit / release-please notes into concise user-facing
+# release notes for GitHub Releases and Discord via OpenAI. Prints the summary
+# to stdout on success. On any failure (missing key, API error, empty/invalid
+# output) exits 1 with no stdout so callers can fall back to the raw notes.
 #
 # Usage:
 #   summarize-release-notes.sh --type stable|rc|dev --version <tag>
@@ -56,7 +56,7 @@ fail() {
 }
 
 NOTES=$(cat)
-if [[ -z "${NOTES// }" ]]; then
+if [[ -z "${NOTES//[[:space:]]/}" ]]; then
   fail "No notes on stdin"
 fi
 
@@ -70,17 +70,17 @@ MODEL="${OPENAI_MODEL:-gpt-5.6-luna}"
 API_BASE="${OPENAI_API_BASE:-https://api.openai.com/v1}"
 
 SYSTEM_PROMPT=$(cat <<'EOF'
-You write Discord announcement copy for infinidysk, a Usenet-backed virtual filesystem. It imports NZBs through a SABnzbd-compatible API so Sonarr, Radarr, and similar tools can use it as a download client, and serves the media through a FUSE mount and WebDAV, streaming straight from Usenet. Readers run the Docker image and care about what they will notice when they pull this build.
+You write concise user-facing release notes for infinidysk, a Usenet-backed virtual filesystem. It imports NZBs through a SABnzbd-compatible API so Sonarr, Radarr, and similar tools can use it as a download client, and serves the media through a FUSE mount and WebDAV, streaming straight from Usenet. The notes appear on GitHub Releases and Discord. Readers care about what they will notice when they upgrade.
 
 Rewrite the source notes (release-please changelog or conventional-commit first lines) into user-facing release notes.
 
 Rules:
 - Group related items under these section labels, omitting empty ones: **New**, **Improved**, **Fixed**, and **Before you upgrade** (only if there is a breaking change or an action the user must take).
-- Describe what the user will experience. Drop conventional-commit type(scope): prefixes and PR/issue numbers.
+- Describe what the user will experience. Drop conventional-commit type(scope): prefixes, PR/issue numbers, and commit author handles.
 - Omit chore, ci, docs, test, and other non-user-visible work, including invisible dependency bumps.
-- Discord markdown only: **bold**, *italic*, __underline__, ~~strikethrough~~, - bullets, > quotes, inline `code`, and masked links [label](url). Use **bold** section labels, not # headings.
-- Never emit tables, images, HTML, task-list checkboxes, or horizontal rules.
-- Do not @mention anyone or write @everyone/@here.
+- Use only basic Markdown supported identically on GitHub and Discord: **bold**, *italic*, ~~strikethrough~~, - bullets, > quotes, and inline `code`. Use **bold** section labels, not # headings.
+- Never emit links, raw URLs, tables, images, HTML, HTML comments, task-list checkboxes, or horizontal rules.
+- Do not @mention anyone (no @handles, @everyone, or @here).
 - Keep the entire output under 1200 characters.
 - Output only the notes. No preamble, no closing sign-off, no wrapping code fences.
 EOF
@@ -133,16 +133,20 @@ if printf '%s\n' "$SUMMARY" | grep -qE '^\s*\|.*\|'; then
   fail "Summary contains a markdown table"
 fi
 
-if printf '%s\n' "$SUMMARY" | grep -qE '!\[[^]]*\]\('; then
-  fail "Summary contains a markdown image"
+if printf '%s\n' "$SUMMARY" | grep -qE '\[[^]]*\]\(|https?://'; then
+  fail "Summary contains a link or URL"
 fi
 
 if printf '%s\n' "$SUMMARY" | grep -qiE '<(html|div|span|p|br/?|img|table|thead|tbody|tr|td|th|ul|ol|li|h[1-6])[ >]'; then
   fail "Summary contains HTML"
 fi
 
-if printf '%s\n' "$SUMMARY" | grep -qE '@(everyone|here)([^[:alnum:]_]|$)|<@!?[0-9]+>|<@&[0-9]+>'; then
-  fail "Summary contains a Discord mention"
+if printf '%s\n' "$SUMMARY" | grep -qE '<!--|-->'; then
+  fail "Summary contains an HTML comment"
+fi
+
+if printf '%s\n' "$SUMMARY" | grep -qE '(^|[^[:alnum:]_./-])@[[:alnum:]][[:alnum:]-]*|<@!?[0-9]+>|<@&[0-9]+>'; then
+  fail "Summary contains a mention"
 fi
 
 printf '%s\n' "$SUMMARY"

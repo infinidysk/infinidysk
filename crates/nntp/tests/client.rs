@@ -1,10 +1,10 @@
 #![allow(clippy::unwrap_used)] // Test helpers outside `#[test]` fns; panics are the assertions.
 
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use infinidysk_core::trace::Probe;
+use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
     Client, Downloads, Endpoint, Error, Expect, Phase, Pool, PoolConfig, Progress, Provider,
     TlsMode, Usage, Workload,
@@ -1316,7 +1316,7 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         .await
         .unwrap();
     let downloads = Downloads::new(16);
-    let held = Arc::new(AtomicUsize::new(0));
+    let held = Arc::new(SlotTracker::default());
     let plain = provider(server.addr().port(), 0, None, &downloads);
     let client = Arc::new(Client::new([Provider {
         pool: single_connection(server.addr().port(), 8, &downloads).with_weight_large(true),
@@ -1346,14 +1346,10 @@ async fn a_large_article_takes_a_whole_depth_of_permits() {
         8,
         "not ceil(size / 1 MB) = 3"
     );
-    assert_eq!(
-        held.load(Ordering::Relaxed),
-        8,
-        "the probe counts the slots it holds"
-    );
+    assert_eq!(held.total_held(), 8, "the probe counts the slots it holds");
     fetch.await.unwrap().unwrap();
     assert_eq!(downloads.available_permits(), 16);
-    assert_eq!(held.load(Ordering::Relaxed), 0);
+    assert_eq!(held.total_held(), 0);
 }
 
 #[tokio::test]
@@ -2261,4 +2257,478 @@ async fn provider_hedge_with_skips_stalled_alternative_and_cascades_to_backup() 
     slow0.abort();
     slow1.abort();
     primary_task.abort();
+}
+
+#[tokio::test]
+async fn backup_provider_does_not_inflate_primary_large_article_load() {
+    let max_connections = 4;
+    let pipeline_depth = 4;
+    let article_size = 4_000_000;
+    let large = Corpus::generate(1025, 1, article_size);
+    let ids: Vec<_> = (0..12)
+        .map(|index| format!("large-{index}@loopback"))
+        .collect();
+    let articles: Vec<_> = ids
+        .iter()
+        .map(|id| {
+            let mut article = large.articles[0].clone();
+            article.message_id.clone_from(id);
+            article
+        })
+        .collect();
+    let impairment = Impairment {
+        bandwidth: Some(4_000_000),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(articles.clone(), impairment)
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+
+    // Even with a summed shared Downloads, P0 must stay capped at its own weighted
+    // capacity (4 * 4 = 16 -> 4 articles of weight 4 = max_connections).
+    let downloads = Downloads::new(2 * max_connections * pipeline_depth);
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(10),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections,
+            pipeline_depth,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for id in &ids {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        tasks.spawn(async move {
+            let probe = Probe {
+                trace: None,
+                wait: None,
+                watch: None,
+                segment: 0,
+                hedge: false,
+                size: u32::try_from(article_size).unwrap(),
+                held: None,
+            };
+            client
+                .body(&id, Workload::Stream, Some(&probe))
+                .await
+                .map(drop)
+        });
+    }
+
+    let mut peak_busy = 0;
+    for _ in 0..40 {
+        let busy = client.stats()[0].busy;
+        peak_busy = peak_busy.max(busy);
+        assert!(
+            busy <= max_connections,
+            "primary P0 over-admitted {busy} > {max_connections} large articles"
+        );
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+    assert!(peak_busy >= 1, "requests ran on primary P0");
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn saturated_background_imports_keep_headroom_for_playback() {
+    let max_connections = 4;
+    let pipeline_depth = 2;
+    let large = Corpus::generate(1025, 1, 4_000_000);
+    let small = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let ids: Vec<_> = (0..max_connections * pipeline_depth)
+        .map(|index| format!("sat-bg-{index}@loopback"))
+        .collect();
+    let mut articles = vec![small.articles[0].clone()];
+    for id in &ids {
+        let mut article = large.articles[0].clone();
+        article.message_id.clone_from(id);
+        articles.push(article);
+    }
+    let impairment = Impairment {
+        bandwidth: Some(2_000_000),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(articles, impairment)
+        .await
+        .unwrap();
+    let port = server.addr().port();
+    let downloads = Downloads::new(max_connections * pipeline_depth);
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections,
+        pipeline_depth,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Arc::new(Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        ..provider(port, 0, None, &downloads)
+    }]));
+
+    let mut busy = tokio::task::JoinSet::new();
+    for id in &ids {
+        let (client, id) = (Arc::clone(&client), id.clone());
+        busy.spawn(async move { client.body(&id, Workload::Queue, None).await.map(drop) });
+    }
+    let expected_bg = (max_connections - 1) * pipeline_depth;
+    tokio::time::timeout(Duration::from_millis(600), async {
+        while client.stats()[0].busy < expected_bg {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.stats()[0].busy, expected_bg);
+    assert_eq!(client.stats()[0].connections.len(), max_connections - 1);
+
+    let started = std::time::Instant::now();
+    let received = body(&client, &small.articles[0].message_id).await.unwrap();
+    let elapsed = started.elapsed();
+    assert!(
+        elapsed < Duration::from_millis(600),
+        "playback blocked behind saturated background imports: {elapsed:?}"
+    );
+    assert_eq!(received.data, small.data);
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = busy.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn active_level_permits_ignore_idle_backup_and_separate_headroom() {
+    let corpus = Corpus::generate(1025, 6, 4_000_000);
+    let impairment = Impairment {
+        bandwidth: Some(4_000_000),
+        ..Impairment::default()
+    };
+    let primary = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start_impaired(corpus.articles.clone(), impairment)
+        .await
+        .unwrap();
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]));
+
+    // Active priority level is P0 (4c * 2d = 8 total, 6 background), not P0 + P1 (16).
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(6));
+    assert_eq!(client.background_free_permits(), Some(6));
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for article in &corpus.articles {
+        let (client, id) = (Arc::clone(&client), article.message_id.clone());
+        tasks.spawn(async move { client.body(&id, Workload::Queue, None).await.map(drop) });
+    }
+    tokio::time::timeout(Duration::from_millis(600), async {
+        while client.background_free_permits() != Some(0) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.free_permits(), Some(2), "2 headroom slots stay free");
+    assert_eq!(
+        client.background_free_permits(),
+        Some(0),
+        "background sees 0 free slots while saturated"
+    );
+
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while let Some(task) = tasks.join_next().await {
+            task.unwrap().unwrap();
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_free_permits(), Some(6));
+}
+
+#[tokio::test]
+async fn unusable_equal_priority_peer_is_excluded_from_active_permit_counts() {
+    let primary_a = LoopbackServer::start([]).await.unwrap();
+    let primary_b = LoopbackServer::start([]).await.unwrap();
+    let usage_a = Arc::new(Usage::default());
+    let usage_b = Arc::new(Usage::default());
+    usage_b.set_cap(Some(1));
+    usage_b.set_used(1);
+
+    let make = |port, key: &str, usage: Arc<Usage>| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(usage);
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(primary_a.addr().port(), "p0a", Arc::clone(&usage_a)),
+        make(primary_b.addr().port(), "p0b", usage_b),
+    ]);
+
+    // Only p0a is usable (4c * 2d = 8 total, 6 background); exhausted p0b is excluded.
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(6));
+    assert_eq!(client.background_free_permits(), Some(6));
+
+    // When every provider on the level is exhausted, usable permits drop to 0.
+    usage_a.set_cap(Some(1));
+    usage_a.set_used(1);
+    assert_eq!(client.total_permits(), Some(0));
+    assert_eq!(client.free_permits(), Some(0));
+    assert_eq!(client.background_total_permits(), Some(0));
+    assert_eq!(client.background_free_permits(), Some(0));
+}
+
+#[tokio::test]
+async fn shared_budget_permit_counts_are_bounded_by_active_pool_admission() {
+    let primary = LoopbackServer::start([]).await.unwrap();
+    let backup = LoopbackServer::start([]).await.unwrap();
+    let shared = Downloads::new(32);
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&shared)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(primary.addr().port(), 0, "p0"),
+        make(backup.addr().port(), 1, "p1"),
+    ]);
+
+    // Primary P0's own admission is 4c * 4d = 16 (12 background), not the 32 shared cap.
+    assert_eq!(client.total_permits(), Some(16));
+    assert_eq!(client.free_permits(), Some(16));
+    assert_eq!(client.background_total_permits(), Some(12));
+    assert_eq!(client.background_free_permits(), Some(12));
+}
+
+#[tokio::test]
+async fn shared_budget_caps_apply_per_budget_group_on_active_level() {
+    let s1 = LoopbackServer::start([]).await.unwrap();
+    let s2 = LoopbackServer::start([]).await.unwrap();
+    let s3 = LoopbackServer::start([]).await.unwrap();
+    let tight = Downloads::new(4);
+    let wide = Downloads::new(32);
+    let make = |port, key: &str, downloads: &Arc<Downloads>| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(downloads)).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority: 0,
+            backbone: None,
+        }
+    };
+    let client = Client::new([
+        make(s1.addr().port(), "p0a", &tight),
+        make(s2.addr().port(), "p0b", &tight),
+        make(s3.addr().port(), "p0c", &wide),
+    ]);
+
+    // p0a + p0b share a 4-slot cap (min(8, 4) = 4), plus p0c's 4-slot pool = 8, not 12.
+    assert_eq!(client.total_permits(), Some(8));
+    assert_eq!(client.free_permits(), Some(8));
+    assert_eq!(client.background_total_permits(), Some(8));
+    assert_eq!(client.background_free_permits(), Some(8));
+}
+
+#[tokio::test]
+async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let id = corpus.articles[0].message_id.clone();
+    // Old primary lacks the article; old backup has it.
+    let old_primary = LoopbackServer::start([]).await.unwrap();
+    let old_backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let replacement = LoopbackServer::start([]).await.unwrap();
+    let (p0_arrived, p0_release) = old_primary.hold_article(&id);
+    let (p1_arrived, p1_release) = old_backup.hold_article(&id);
+
+    let make = |port, priority, key: &str| {
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+            key: key.to_owned(),
+            name: key.to_owned(),
+            priority,
+            backbone: None,
+        }
+    };
+    let client = Arc::new(Client::new([
+        make(old_primary.addr().port(), 0, "p0"),
+        make(old_backup.addr().port(), 1, "p1"),
+    ]));
+    let fetch = tokio::spawn({
+        let (client, id) = (Arc::clone(&client), id.clone());
+        async move { body(&client, &id).await.map(drop) }
+    });
+    tokio::time::timeout(Duration::from_secs(2), p0_arrived)
+        .await
+        .expect("old P0 received the request")
+        .unwrap();
+
+    // Replace providers while the in-flight request is still on old P0 (old P1 is idle).
+    client.replace([make(replacement.addr().port(), 0, "p2")]);
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "old P0 still holds a slot; checking must not evict live idle old P1"
+    );
+
+    // Old P0 misses and the request cascades to old P1.
+    p0_release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), p1_arrived)
+        .await
+        .expect("old P1 received the cascaded request")
+        .unwrap();
+    assert_eq!(
+        client.total_permits(),
+        None,
+        "old P1 now holds the cascaded slot, so totals remain unknown until it finishes"
+    );
+
+    p1_release.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(2), fetch)
+        .await
+        .expect("cascaded request finished")
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while client.total_permits() != Some(4) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("new totals appear once the cascaded request finishes");
 }

@@ -49,6 +49,9 @@ const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
 /// Shortest silence that makes a body transfer hedgeable. A live provider sends a
 /// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
 const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
+/// Upper bound on how long initial read-ahead waits for the window head to claim a
+/// connection, so read-ahead can never stall indefinitely behind a blocked head.
+const HEAD_GATE_TIMEOUT: Duration = Duration::from_secs(2);
 /// Fetch times kept for the median.
 const LATENCY_SAMPLES: usize = 32;
 /// How often a late head checks again for a later arrival or spare capacity.
@@ -334,6 +337,20 @@ impl Lease {
 /// A segment's bytes, their budget lease, and whether they are filler.
 type Fetched = (Bytes, Option<Held>, bool);
 
+/// Releases the window head's gate when the head's task ends, including when the task
+/// is aborted before its first poll, so initial read-ahead never waits out the timeout.
+/// Only this reader's gate opens: a shared flight the head leads may outlive the task,
+/// and readers that joined it wait for the flight's own connection claim.
+struct ReleaseGate(Option<Demand>);
+
+impl Drop for ReleaseGate {
+    fn drop(&mut self) {
+        if let Some(demand) = &self.0 {
+            demand.release_gate();
+        }
+    }
+}
+
 struct Fetch {
     /// Also yields how long the request itself took and whether it hit a provider, for
     /// the hedge threshold.
@@ -467,6 +484,9 @@ pub struct SegmentReader {
     consumed: usize,
     /// Read-ahead before the first segment since a reset is read.
     initial: usize,
+    /// Demand of the opening window head; initial read-ahead waits briefly for it to
+    /// claim a connection before racing it for connections.
+    head_gate: Option<Demand>,
     current: Option<(usize, Fetched)>,
     /// The segment read before `current`, kept outside the budget so reads that arrive
     /// slightly out of order (kernel readahead) do not reset the window.
@@ -527,6 +547,7 @@ impl SegmentReader {
             next: usize::MAX,
             consumed: 0,
             initial,
+            head_gate: None,
             current: None,
             previous: None,
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
@@ -833,9 +854,10 @@ impl SegmentReader {
                 self.next,
                 self.strict,
             );
+            let is_head = index == read_index;
             let (mode, demand, blocker) = if strict {
                 (Mode::Strict, None, None)
-            } else if index == read_index {
+            } else if is_head {
                 let demand = Demand::read_ahead();
                 let blocker = demand.block();
                 (Mode::Stream(demand.clone()), Some(demand), Some(blocker))
@@ -843,6 +865,11 @@ impl SegmentReader {
                 let demand = Demand::read_ahead();
                 (Mode::Stream(demand.clone()), Some(demand), None)
             };
+            if self.consumed == 0 && is_head {
+                self.head_gate.clone_from(&demand);
+            } else if self.consumed > 0 {
+                self.head_gate = None;
+            }
             if !strict
                 && !client.may_repair(match &hole.omitted {
                     Some(key) => RepairKey::Omitted(key),
@@ -850,6 +877,9 @@ impl SegmentReader {
                 })
                 && hole.gaps.as_ref().is_some_and(|g| g.is_hole(index))
             {
+                if is_head && let Some(demand) = &demand {
+                    demand.mark_connected();
+                }
                 let expect = Arc::new(Mutex::new(None));
                 let hole = Hole {
                     expect: ExpectPolicy::Head(Arc::clone(&expect)),
@@ -922,8 +952,17 @@ impl SegmentReader {
                 expect: ExpectPolicy::Head(Arc::clone(&expect)),
                 ..hole
             };
+            let gate = (self.consumed == 0 && !is_head)
+                .then(|| self.head_gate.clone())
+                .flatten();
+            let release_gate = ReleaseGate(is_head.then(|| demand.clone()).flatten());
             self.pending.push_back(Fetch {
                 task: tokio::spawn(async move {
+                    let _release_gate = release_gate;
+                    if let Some(gate) = gate {
+                        let _ =
+                            tokio::time::timeout(HEAD_GATE_TIMEOUT, gate.wait_connected()).await;
+                    }
                     // Waiting for publication must not hold memory needed to drain other readers.
                     if let Some(access) = &hole.access {
                         access(&layout.segments[index].message_id).await?;
@@ -991,6 +1030,7 @@ impl SegmentReader {
         }
         self.drop_hedge();
         self.acquired = None;
+        self.head_gate = None;
         self.clear_head();
     }
 

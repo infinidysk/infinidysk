@@ -28,6 +28,8 @@ jobs:
       # while a run holds the `release` group, a later push replaces the pending run of the
       # release PR merge, and this run then creates the tag of that merge.
       sha: ${{ steps.release.outputs.sha }}
+      # The release notes (edited release PR body) written to the draft release.
+      body: ${{ steps.release.outputs.body }}
     steps:
       - id: release
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
@@ -44,6 +46,59 @@ jobs:
             exit 1
           fi
           echo "the release is on $RELEASE_SHA; this run is for $GITHUB_SHA"
+
+  # Generates the user-facing summary once with read-only permissions while `image` builds,
+  # keeping OPENAI_API_KEY isolated from `release-signing` and any job with `contents: write`.
+  # Always exits 0 (empty output on failure) so summarization never blocks publishing a release.
+  summarize:
+    needs: release-please
+    if: needs.release-please.outputs.release_created == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      summary: ${{ steps.summarize.outputs.summary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: summarize
+        name: Summarize the release notes
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          NOTES: ${{ needs.release-please.outputs.body }}
+        run: |
+          set -euo pipefail
+          if [[ "$RELEASE_TAG" == *-* ]]; then
+            KIND=dev
+          else
+            KIND=stable
+          fi
+
+          SUMMARY=""
+          if SOURCE=$(printf '%s' "$NOTES" | bash .github/scripts/release-body-summary.sh strip); then
+            if [[ -n "${SOURCE//[[:space:]]/}" ]]; then
+              if ! SUMMARY=$(printf '%s' "$SOURCE" | bash .github/scripts/summarize-release-notes.sh --type "$KIND" --version "$RELEASE_TAG"); then
+                echo "::warning::Release summary generation failed; publishing release without summary" >&2
+                SUMMARY=""
+              fi
+            fi
+          fi
+
+          if [[ -n "$SUMMARY" ]]; then
+            EOF_DELIM=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            {
+              printf 'summary<<%s\n' "$EOF_DELIM"
+              printf '%s\n' "$SUMMARY"
+              printf '%s\n' "$EOF_DELIM"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "summary=" >> "$GITHUB_OUTPUT"
+          fi
 
   image:
     needs: release-please
@@ -170,10 +225,13 @@ jobs:
           # are already out, and their installs see no update until it has run.
           retention-days: 7
 
-  # After archives, so a version tag reaches the registry only when its signed archives are on
-  # the release. The server's update check reads the registry, so what it offers can be downloaded.
+  # After publish-release (which waits on signed archives), so a version tag reaches the registry
+  # only when its signed archives are live on the published GitHub release. The server's update
+  # check reads the registry, so what it offers can be downloaded.
   image-manifest:
-    needs: [release-please, image, archives]
+    needs: [release-please, image, publish-release]
+    # Explicit status checks prevent an optional `summarize` job failure from skipping distribution.
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image.result == 'success' && needs.publish-release.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -214,6 +272,7 @@ jobs:
   # Check and move in one job under the group the edge workflow's `promote` job shares.
   edge:
     needs: [release-please, image-manifest]
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image-manifest.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     concurrency:
@@ -247,9 +306,8 @@ jobs:
             *) exit 1 ;;
           esac
 
-  # Signs the archives, attaches them to the draft release and publishes it. Publishing
-  # happens before `image-manifest` so `/releases/download/...` serves the signed archives
-  # before the registry advertises the new version tag to in-app updates.
+  # Signs the archives and attaches them to the draft release. `publish-release` publishes
+  # the draft next, before `image-manifest` advertises the version tag to in-app updates.
   archives:
     needs: [release-please, image]
     runs-on: ubuntu-latest
@@ -332,7 +390,7 @@ jobs:
           exit 1
       - name: Check the signatures against the committed keys
         run: bash .github/scripts/verify-archives.sh "$RELEASE_TAG" "$RUNNER_TEMP/archives" release-keys
-      - name: Attach the signed archives and publish the release
+      - name: Attach the signed archives to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -347,12 +405,62 @@ jobs:
           sha256sum "${archives[@]}" > SHA256SUMS
           gh release upload "$RELEASE_TAG" "${archives[@]}" "${sigs[@]}" SHA256SUMS \
             --clobber --repo "$GITHUB_REPOSITORY"
-          gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+
+  # Prepends the summary (if generated) to the draft release body and publishes it in one call,
+  # after signed archives are uploaded and before `image-manifest` pushes the GHCR version tag.
+  publish-release:
+    needs: [release-please, archives, summarize]
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true' && needs.archives.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    outputs:
+      summary: ${{ steps.publish.outputs.summary }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - id: publish
+        name: Update release notes and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          SUMMARY: ${{ needs.summarize.outputs.summary }}
+        run: |
+          set -euo pipefail
+          TMP=$(mktemp -d)
+          trap 'rm -rf "$TMP"' EXIT
+
+          gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body > "$TMP/body.md"
+
+          if [[ -n "$SUMMARY" ]]; then
+            printf '%s\n' "$SUMMARY" > "$TMP/summary.md"
+            if bash .github/scripts/release-body-summary.sh apply "$TMP/summary.md" < "$TMP/body.md" > "$TMP/updated.md"; then
+              gh release edit "$RELEASE_TAG" --notes-file "$TMP/updated.md" --draft=false --repo "$GITHUB_REPOSITORY"
+            else
+              gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+            fi
+          else
+            gh release edit "$RELEASE_TAG" --draft=false --repo "$GITHUB_REPOSITORY"
+          fi
+
+          if [[ -n "$SUMMARY" ]]; then
+            EOF_DELIM=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n')
+            {
+              printf 'summary<<%s\n' "$EOF_DELIM"
+              printf '%s\n' "$SUMMARY"
+              printf '%s\n' "$EOF_DELIM"
+            } >> "$GITHUB_OUTPUT"
+          else
+            echo "summary=" >> "$GITHUB_OUTPUT"
+          fi
 
   # After image-manifest, so the image a chart installs already exists.
   chart:
     needs: [release-please, image-manifest]
-    if: needs.release-please.outputs.release_created == 'true'
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.release-please.outputs.release_created == 'true' && needs.image-manifest.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -388,7 +496,8 @@ jobs:
             oci://ghcr.io/infinidysk/charts
 
   announce:
-    needs: [release-please, image-manifest, archives, chart]
+    needs: [release-please, image-manifest, publish-release, chart]
+    if: ${{ !cancelled() && needs.release-please.result == 'success' && needs.image-manifest.result == 'success' && needs.publish-release.result == 'success' && needs.chart.result == 'success' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -397,23 +506,23 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          sparse-checkout: .github/scripts
       # A stable release goes to announcements, a pre-release to dev-announcements.
       - name: Post the release to Discord
         env:
           STABLE_WEBHOOK_URL: ${{ secrets.DISCORD_ANNOUNCEMENTS_WEBHOOK_URL }}
           DEV_WEBHOOK_URL: ${{ secrets.DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL }}
-          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
-          OPENAI_MODEL: ${{ vars.OPENAI_MODEL }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ needs.release-please.outputs.tag_name }}
+          SUMMARY: ${{ needs.publish-release.outputs.summary }}
         run: |
           set -euo pipefail
           if [[ "$RELEASE_TAG" == *-* ]]; then
-            KIND=dev TAG="$RELEASE_TAG" HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
+            TAG="$RELEASE_TAG" HEADING="🛠️ **infinidysk 2.x: $RELEASE_TAG**"
             SECRET=DISCORD_DEVANNOUNCEMENTS_WEBHOOK_URL
             export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$DEV_WEBHOOK_URL"
           else
-            KIND=stable TAG=latest HEADING="🚀 **infinidysk $RELEASE_TAG**"
+            TAG=latest HEADING="🚀 **infinidysk $RELEASE_TAG**"
             SECRET=DISCORD_ANNOUNCEMENTS_WEBHOOK_URL
             export DISCORD_ANNOUNCEMENTS_WEBHOOK_URL="$STABLE_WEBHOOK_URL"
           fi
@@ -422,15 +531,14 @@ jobs:
             exit 1
           fi
 
-          # The release body is the edited release PR notes, not just the generated changelog.
-          NOTES=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
           URL="https://github.com/${GITHUB_REPOSITORY}/releases/tag/${RELEASE_TAG}"
-          SUMMARY=$(printf '%s' "$NOTES" | bash .github/scripts/summarize-release-notes.sh --type "$KIND" --version "$RELEASE_TAG" || true)
           if [ -n "$SUMMARY" ]; then
             BODY=$(printf '%s\nImage: `%s:%s`\n\n%s\n\nRelease notes: %s' \
               "$HEADING" "$IMAGE" "$TAG" "$SUMMARY" "$URL")
           else
+            NOTES=$(gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --json body --jq .body)
+            STRIPPED=$(printf '%s' "$NOTES" | bash .github/scripts/release-body-summary.sh strip) || STRIPPED="$NOTES"
             BODY=$(printf '%s\nImage: `%s:%s`\nRelease notes: %s\n\n%s' \
-              "$HEADING" "$IMAGE" "$TAG" "$URL" "$NOTES")
+              "$HEADING" "$IMAGE" "$TAG" "$URL" "$STRIPPED")
           fi
           printf '%s' "$BODY" | bash .github/scripts/post-discord-messages.sh

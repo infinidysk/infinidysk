@@ -16,7 +16,6 @@ use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const ARTICLE_SIZE: usize = 16 * 1024;
 const MISSING: usize = 5;
-
 #[tokio::test]
 async fn waiting_segment_admission_leaves_memory_for_other_readers() {
     let client = Arc::new(Client::new([]));
@@ -2939,4 +2938,154 @@ async fn seeking_to_eof_releases_head_blocking_claim_and_seeking_back_re_promote
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     assert_eq!(downloads.available_permits(), 1, "no permit leaked");
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_prefetch_when_head_misses_primary_and_cascades_to_backup() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    // Primary lacks segment 0; backup holds everything.
+    let primary = LoopbackServer::start(corpus.articles[1..].to_vec())
+        .await
+        .unwrap();
+    let backup = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup_on(&corpus, &[&primary, &backup]);
+
+    let mut reader = SegmentReader::new(client, layout, 8);
+    let mut bytes = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut bytes))
+        .await
+        .expect("cascade head miss did not stall prefetch")
+        .unwrap();
+    assert_eq!(bytes, corpus.data);
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_prefetch_during_slow_cold_dial() {
+    let corpus = Corpus::generate(1025, 8, ARTICLE_SIZE);
+    let slow_dial = Impairment {
+        handshake_delay: Duration::from_millis(250),
+        ..Impairment::default()
+    };
+    let server = LoopbackServer::start_impaired(corpus.articles.clone(), slow_dial)
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+
+    let started = std::time::Instant::now();
+    let mut reader = SegmentReader::new(client, layout, 8);
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes).await.unwrap();
+    let elapsed = started.elapsed();
+    assert_eq!(bytes, corpus.data);
+    // All 4 connections dial concurrently during the 250 ms handshake instead of serially.
+    assert!(
+        elapsed < Duration::from_millis(750),
+        "cold-start dials serialized behind head gate: {elapsed:?}"
+    );
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_on_cancel_and_seek() {
+    let corpus = Corpus::generate(1025, 10, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (arrived, _release) = server.hold_article(&corpus.articles[0].message_id);
+    let (client, layout) = setup(&corpus, &server);
+
+    let mut reader = SegmentReader::new(client, layout, 4);
+    let mut buf = [0u8; 64];
+    tokio::select! {
+        _ = reader.read(&mut buf) => panic!("segment 0 is held"),
+        res = arrived => res.unwrap(),
+    }
+    // Seek past the held head: the old head gate is dropped and the new window proceeds.
+    let from = 4 * ARTICLE_SIZE;
+    reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        .await
+        .expect("new window proceeded after cancelling old head")
+        .unwrap();
+    assert_eq!(rest, corpus.data[from..]);
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_when_head_task_panics() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let panic_id = corpus.articles[0].message_id.clone();
+    let trace = Arc::new(Trace::new(10_000));
+
+    let mut reader = SegmentReader::new(client, layout, 4)
+        .with_trace(Arc::clone(&trace))
+        .with_access(Arc::new(move |id| {
+            let should_panic = id == panic_id;
+            Box::pin(async move {
+                assert!(!should_panic, "simulated head access panic");
+                Ok(())
+            })
+        }));
+    let mut buf = [0u8; 64];
+    assert!(
+        reader.read(&mut buf).await.is_err(),
+        "head panic surfaces as an io::Error"
+    );
+    // Retained prefetch must not wait on the panicked head's gate.
+    let from = ARTICLE_SIZE;
+    reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        .await
+        .expect("reader recovered after head task panic")
+        .unwrap();
+    assert_eq!(rest, corpus.data[from..]);
+    assert_retained_prefetch_was_not_hedged(&trace);
+}
+
+#[tokio::test]
+async fn head_gate_unblocks_when_head_task_is_aborted_before_first_poll() {
+    let corpus = Corpus::generate(1025, 6, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, layout) = setup(&corpus, &server);
+    let trace = Arc::new(Trace::new(10_000));
+
+    let mut reader = SegmentReader::new(client, layout, 4).with_trace(Arc::clone(&trace));
+    let mut buf = [0u8; 64];
+    {
+        // One poll spawns the window. The current-thread runtime has not run any of its
+        // tasks yet, so the seek below aborts the head before its first poll.
+        let read = reader.read(&mut buf);
+        tokio::pin!(read);
+        let polled = std::future::poll_fn(|cx| std::task::Poll::Ready(read.as_mut().poll(cx)));
+        assert!(polled.await.is_pending(), "no segment is fetched yet");
+    }
+    let from = ARTICLE_SIZE;
+    reader.seek(SeekFrom::Start(from as u64)).await.unwrap();
+    let mut rest = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), reader.read_to_end(&mut rest))
+        .await
+        .expect("reader recovered after aborting the head")
+        .unwrap();
+    assert_eq!(rest, corpus.data[from..]);
+    assert_retained_prefetch_was_not_hedged(&trace);
+}
+
+/// Read-ahead kept from before a seek still waits on the old head's gate. Without the
+/// head task's release guard it waits out the gate timeout, and the reader hedges each
+/// segment after 500 ms instead; loopback fetches never come near that delay.
+fn assert_retained_prefetch_was_not_hedged(trace: &Trace) {
+    let summary = trace.summary();
+    assert_eq!(
+        (summary.hedges, summary.hedges_won),
+        (0, 0),
+        "retained prefetch stalled on the ended head's gate"
+    );
 }

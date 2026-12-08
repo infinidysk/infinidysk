@@ -484,7 +484,8 @@ pub(super) async fn adoption_during_cleanup_keeps_the_item(db: &Db, url: &str) {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         while sqlx::query_scalar::<_, i64>(
             "SELECT COUNT(*) FROM pg_stat_activity WHERE datname = current_database() \
-             AND wait_event_type = 'Lock' AND query LIKE '%FROM items WHERE id = $1 FOR UPDATE'",
+             AND wait_event_type = 'Lock' \
+             AND query LIKE '%WHERE id IN (SELECT id FROM sub) ORDER BY id FOR UPDATE'",
         )
         .fetch_one(&raw)
         .await
