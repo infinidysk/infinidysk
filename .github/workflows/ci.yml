@@ -277,6 +277,7 @@ jobs:
         with:
           persist-credentials: false
       - run: bash .github/scripts/test-post-discord-messages.sh
+      - run: bash .github/scripts/test-release-summary.sh
       - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends minisign
       - run: bash .github/scripts/test-sign-archives.sh
 
