@@ -11,7 +11,7 @@ use tokio::sync::{Notify, mpsc, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect};
-use crate::breaker::{Attempt, Breaker};
+use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
 use crate::client::BodySink;
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
@@ -314,6 +314,8 @@ pub(crate) struct Tag {
     pub(crate) workload: Workload,
     pub(crate) provider: u16,
     pub(crate) stats: Option<Arc<Stats>>,
+    /// Breaker attempt for this request, settled from the drain outcome if the caller leaves.
+    pub(crate) attempt: Option<Attempt>,
     pub(crate) probe: Option<Probe>,
     pub(crate) progress: Option<Progress>,
     /// Where the article must be posted; see [`Connection::read_body_with`].
@@ -338,6 +340,7 @@ impl Tag {
         workload: Workload::Stream,
         provider: 0,
         stats: None,
+        attempt: None,
         probe: None,
         progress: None,
         expect: None,
@@ -372,25 +375,54 @@ struct Request {
 }
 
 impl Request {
-    fn answer(mut self, result: Reply, decode: Duration) {
+    fn answer(mut self, result: Reply, decode: Duration, replied: bool, drain_cut: bool) {
         let reply = self.reply.take();
         let bytes = match &result {
             Ok(Some(body)) => u32::try_from(body.data.len()).unwrap_or(u32::MAX),
             _ => 0,
         };
+        let left = reply.as_ref().is_none_or(oneshot::Sender::is_closed);
+        let local_cutoff = left && matches!(result, Err(Error::Timeout)) && drain_cut && !replied;
         let ended = match &result {
+            // Local pre-reply cleanup cutoff on an abandoned request: close the socket
+            // without counting it as a provider failure.
+            _ if local_cutoff => Outcome::Cancelled,
+            // The caller stopped waiting, and the drain lost the connection.
+            Err(error) if left && !error.is_connection_reusable() => outcome(error),
             // The caller stopped waiting; the reply was drained anyway.
-            _ if reply.as_ref().is_none_or(oneshot::Sender::is_closed) => Outcome::Cancelled,
+            _ if left => Outcome::Cancelled,
             Ok(_) => Outcome::Retrieved,
             Err(error) => outcome(error),
         };
         self.record(ended, bytes, decode);
-        if let Some(reply) = reply.filter(|r| !r.is_closed()) {
-            let _ = reply.send(result);
-        } else if let (Ok(Some(body)), Some(sink)) =
-            (&result, self.tag.sink.as_ref().and_then(|s| s.get()))
+        let abandoned_outcome = match &result {
+            Ok(Some(_)) => Some(BreakerOutcome::Success),
+            Ok(None) | Err(Error::NotFound) => Some(BreakerOutcome::Miss),
+            Err(error) if error.is_bad_copy() => Some(BreakerOutcome::Miss),
+            Err(Error::Timeout) if drain_cut && !replied => None,
+            Err(Error::Timeout) => Some(BreakerOutcome::Failure),
+            _ => None,
+        };
+        let delivered = if let Some(reply) = reply.filter(|r| !r.is_closed()) {
+            reply.send(result).is_ok()
+        } else {
+            if let (Ok(Some(body)), Some(sink)) =
+                (&result, self.tag.sink.as_ref().and_then(|s| s.get()))
+            {
+                sink(&self.message_id, self.tag.workload, body, true);
+            }
+            false
+        };
+        // Settle the original breaker attempt (preserving probe identity) when the caller
+        // left before receiving the reply. A local pre-reply cleanup cutoff is dropped
+        // unrecorded so a healthy slow provider is not penalized by ordinary seeks.
+        if !delivered
+            && let Some(outcome) = abandoned_outcome
+            && let Some(attempt) = &self.tag.attempt
+            && attempt.finish(outcome)
+            && let Some(stats) = &self.tag.stats
         {
-            sink(&self.message_id, self.tag.workload, body, true);
+            stats.tripped();
         }
     }
 
@@ -478,7 +510,7 @@ impl Drop for Load {
 }
 
 /// Outcome of [`Pool::fetch_guarded`] when coordinated with a circuit [`Breaker`].
-pub(crate) enum Guarded<'a> {
+pub(crate) enum Guarded {
     /// The breaker rejected the request after a download permit arrived (another probe
     /// started or the circuit tripped while waiting); the permit was released at once.
     Skipped,
@@ -487,14 +519,14 @@ pub(crate) enum Guarded<'a> {
     /// Acquired a breaker attempt and ran against the pool.
     Finished {
         result: Result<Option<Body>, Failure>,
-        attempt: Attempt<'a>,
+        attempt: Attempt,
     },
 }
 
-enum FetchOutcome<'a> {
+enum FetchOutcome {
     Skipped,
     Unattempted(Failure),
-    Finished(Result<Option<Body>, Failure>, Option<Attempt<'a>>),
+    Finished(Result<Option<Body>, Failure>, Option<Attempt>),
 }
 
 /// Tracks a stream request's remaining admission wait budget across permit and worker
@@ -967,14 +999,14 @@ impl Pool {
 
     /// Like [`fetch`](Self::fetch), reserving the circuit-breaker [`Attempt`] only after
     /// a download permit is acquired so queued read-ahead never holds a recovery probe.
-    pub(crate) async fn fetch_guarded<'a>(
+    pub(crate) async fn fetch_guarded(
         &self,
         command: Command,
         message_id: &str,
         tag: &Tag,
-        breaker: &'a Breaker,
+        breaker: &Arc<Breaker>,
         force: bool,
-    ) -> Guarded<'a> {
+    ) -> Guarded {
         match self
             .fetch_inner(command, message_id, tag, Some((breaker, force)))
             .await
@@ -989,13 +1021,13 @@ impl Pool {
     }
 
     #[allow(clippy::significant_drop_tightening)] // False positive: the permit moves into the ticket.
-    async fn fetch_inner<'a>(
+    async fn fetch_inner(
         &self,
         command: Command,
         message_id: &str,
         tag: &Tag,
-        breaker: Option<(&'a Breaker, bool)>,
-    ) -> FetchOutcome<'a> {
+        breaker: Option<(&Arc<Breaker>, bool)>,
+    ) -> FetchOutcome {
         let (mut failed, mut unanswered) = (0, 0);
         let provider = tag.provider;
         let stream = tag.workload == Workload::Stream;
@@ -1136,7 +1168,10 @@ impl Pool {
                 command,
                 message_id: message_id.to_owned(),
                 reply: None,
-                tag: tag.clone(),
+                tag: Tag {
+                    attempt: attempt.clone().or_else(|| tag.attempt.clone()),
+                    ..tag.clone()
+                },
                 started: Instant::now(),
                 recorded: false,
                 _ticket: ticket,
@@ -2119,11 +2154,11 @@ async fn run(
             let head = in_flight.pop_front();
             dropped(&host, &error, in_flight.len() + rx.len());
             if let Some(request) = head {
-                request.answer(Err(error), Duration::ZERO);
+                request.answer(Err(error), Duration::ZERO, false, false);
             }
             return;
         }
-        let Some(request) = in_flight.pop_front() else {
+        let Some(mut request) = in_flight.pop_front() else {
             continue;
         };
         let provider = request.tag.provider;
@@ -2132,20 +2167,44 @@ async fn run(
             .reply
             .as_ref()
             .is_none_or(oneshot::Sender::is_closed);
-        conn.link().set(if abandoned {
+        let link = Arc::clone(conn.link());
+        link.set(if abandoned {
             Phase::Draining
         } else {
             Phase::Reply
         });
-        let result = match request.command {
-            Command::Body => conn
-                .read_body_with(request.tag.progress.as_ref(), request.tag.expect, || {
-                    request.tag.step(Step::Receiving { provider });
-                })
-                .await
-                .map(Some),
-            Command::Stat => conn.read_stat().await.map(|()| None),
+        let wait = request.tag.probe.as_ref().and_then(|p| p.wait.clone());
+        conn.serve(wait, abandoned);
+        let mut replied = false;
+        let result = {
+            let (command, tag) = (&request.command, &request.tag);
+            let read = async {
+                match command {
+                    Command::Body => conn
+                        .read_body_with(tag.progress.as_ref(), tag.expect, || {
+                            replied = true;
+                            tag.step(Step::Receiving { provider });
+                        })
+                        .await
+                        .map(Some),
+                    Command::Stat => conn.read_stat().await.map(|()| None),
+                }
+            };
+            let mut read = pin!(read);
+            // A caller that leaves mid-read shortens the wait for a silent provider.
+            match request.reply.as_mut().filter(|_| !abandoned) {
+                Some(reply) => tokio::select! {
+                    biased;
+                    result = &mut read => result,
+                    () = reply.closed() => {
+                        link.leave();
+                        read.await
+                    }
+                },
+                None => read.await,
+            }
         };
+        let drain_cut = conn.served();
         let timing = match request.command {
             Command::Body => conn.timing(),
             Command::Stat => Timing::default(),
@@ -2159,7 +2218,7 @@ async fn run(
             dropped(&host, error, in_flight.len() + rx.len());
         }
         // A dropped receiver means the caller was cancelled; the reply is drained anyway.
-        request.answer(result, timing.decode);
+        request.answer(result, timing.decode, replied, drain_cut);
         if !reusable {
             return;
         }
@@ -2187,7 +2246,7 @@ fn enqueue(conn: &mut Connection, in_flight: &mut VecDeque<Request>, request: Re
     };
     match sent {
         Ok(()) => in_flight.push_back(request),
-        Err(error) => request.answer(Err(error), Duration::ZERO),
+        Err(error) => request.answer(Err(error), Duration::ZERO, false, false),
     }
 }
 

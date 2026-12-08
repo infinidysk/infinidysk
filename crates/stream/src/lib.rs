@@ -44,6 +44,9 @@ const MIN_PREWARM_BYTES: u64 = 8 * 1024 * 1024;
 /// or sooner while it still waits for a response and the preferred provider has room.
 const HEDGE_FACTOR: u32 = 2;
 const MIN_HEDGE_DELAY: Duration = Duration::from_millis(500);
+/// Shortest silence that makes a body transfer hedgeable. A live provider sends a
+/// body in small, steady reads; a longer gap is a lost connection or a stuck provider.
+const MIN_TRANSFER_STALL: Duration = Duration::from_secs(1);
 /// Fetch times kept for the median.
 const LATENCY_SAMPLES: usize = 32;
 /// How often a late head checks again for a later arrival or spare capacity.
@@ -344,7 +347,7 @@ struct Fetch {
     demand: Option<Demand>,
     /// Active blocking claim held while this reader waits on this fetch.
     blocker: Option<Blocker>,
-    /// What it waits on, for pre-response hedging and the reader's [`Watch`].
+    /// What it waits on, for hedging a stuck fetch and the reader's [`Watch`].
     wait: Option<Arc<Wait>>,
 }
 
@@ -1012,10 +1015,7 @@ impl SegmentReader {
         }
         head.waited = true;
         let started = head.started;
-        let waiting_for_response = head
-            .wait
-            .as_ref()
-            .is_some_and(|wait| matches!(wait.view().stage, Stage::Pipeline | Stage::Reply));
+        let view = head.wait.as_ref().map(|wait| wait.view());
         if let Poll::Ready(result) = Pin::new(&mut head.task).poll(cx) {
             // Read-ahead that failed while nobody waited gets one fetch on demand.
             if first
@@ -1066,13 +1066,21 @@ impl SegmentReader {
             }
             return Poll::Pending;
         }
-        let due = started + self.hedge_delay();
+        let hedge_delay = self.hedge_delay();
+        let due = started + hedge_delay;
+        // No reply yet, or a body that stopped arriving: either way the provider, not the
+        // link, holds it up, so spare capacity elsewhere may win.
+        let stuck = view.is_some_and(|view| match view.stage {
+            Stage::Pipeline | Stage::Reply => true,
+            Stage::Transfer => view.quiet >= hedge_delay.max(MIN_TRANSFER_STALL),
+            _ => false,
+        });
         // With nothing behind the head (end of file) there is no later arrival to wait for.
         let later =
             self.pending.len() == 1 || self.pending.iter().skip(1).any(|f| f.task.is_finished());
         if now >= due
             && (later
-                || (waiting_for_response
+                || (stuck
                     && self.client.can_hedge(
                         u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
                     )))

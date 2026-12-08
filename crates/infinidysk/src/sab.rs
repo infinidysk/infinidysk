@@ -74,9 +74,12 @@ impl Sab {
     }
 }
 
+/// `/sabnzbd/api` is the path under SABnzbd's default URL base, so an Arr set up for
+/// SABnzbd works with its URL base left as it is.
 pub fn router(state: Arc<Sab>) -> Router {
     Router::new()
         .route("/api", axum::routing::get(api).post(api))
+        .route("/sabnzbd/api", axum::routing::get(api).post(api))
         .layer(DefaultBodyLimit::max(MAX_NZB))
         .with_state(state)
 }
