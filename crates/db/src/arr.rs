@@ -7,9 +7,28 @@ use infinidysk_core::{ItemId, JobId};
 use uuid::Uuid;
 
 use crate::{
-    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, ListingChange, Pool, RELEASE_NZB,
-    SUBTREE_BLOBS, delete_subtree, now_ms, on, release_nzb,
+    Change, DELETE_UNUSED_BLOB, Db, EMPTY_DIR, Error, LOCK_SUBTREE, ListingChange, Pool,
+    RELEASE_NZB, SUBTREE_BLOBS, delete_subtree, now_ms, on, release_nzb,
 };
+
+/// What [`Db::delete_unowned_exact`] did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UnownedDelete {
+    Removed,
+    /// An Arr owns the item or something below it; nothing went.
+    Owned,
+    NotFound,
+}
+
+impl UnownedDelete {
+    const fn from_owned(owned: Option<i32>) -> Self {
+        match owned {
+            None => Self::NotFound,
+            Some(0) => Self::Removed,
+            Some(_) => Self::Owned,
+        }
+    }
+}
 
 /// Which of an Arr instance's library files.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -39,44 +58,59 @@ fn under(folder: &str) -> String {
 }
 
 impl Db {
-    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it, checked in the
-    /// same transaction. Returns whether it went.
+    /// Deletes `id` like [`Db::delete_item`] if it exists and no Arr owns it or anything
+    /// below it, checked in the same transaction. Returns whether it went.
     pub async fn delete_unowned(&self, id: ItemId) -> Result<bool, Error> {
-        // An owner insert's foreign-key check share-locks the item row; SQLite has one writer.
+        Ok(self.unowned_delete(id, true).await? == UnownedDelete::Removed)
+    }
+
+    /// Deletes `id` and its subtree like [`Db::delete_unowned`], but never the folders
+    /// above it, even when it leaves them empty: a client deleting a folder file by file
+    /// still finds the folder for its last call.
+    pub async fn delete_unowned_exact(&self, id: ItemId) -> Result<UnownedDelete, Error> {
+        self.unowned_delete(id, false).await
+    }
+
+    async fn unowned_delete(&self, id: ItemId, climb: bool) -> Result<UnownedDelete, Error> {
         // READ COMMITTED lets the check below see an owner committed while the lock waited.
         const ISOLATION: &str = "SET TRANSACTION ISOLATION LEVEL READ COMMITTED";
-        const LOCK: &str = "SELECT 1 FROM items WHERE id = $1 FOR UPDATE";
-        const UNOWNED: &str = "SELECT 1 FROM items WHERE id = $1 \
-                               AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE item_id = $1)";
+        // `1` when an Arr owns `$1` or anything below it, `0` when none does; no row when
+        // `$1` does not exist.
+        const OWNED: &str = "WITH RECURSIVE sub (id) AS ( \
+                SELECT id FROM items WHERE id = $1 \
+                UNION ALL SELECT i.id FROM items i JOIN sub ON i.parent_id = sub.id) \
+            SELECT CASE WHEN EXISTS (SELECT 1 FROM arr_owners o JOIN sub ON o.item_id = sub.id) \
+                THEN 1 ELSE 0 END FROM items WHERE id = $1";
         let postgres = matches!(self.pool, Pool::Postgres(_));
-        let deleted = on!(self, pool => {
-            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
+        let outcome = on!(self, pool => {
+            let owned: Option<i32> = sqlx::query_scalar(OWNED)
                 .bind(id.0)
                 .fetch_optional(pool)
                 .await?;
-            if unowned.is_none() {
-                return Ok(false);
+            if owned != Some(0) {
+                return Ok(UnownedDelete::from_owned(owned));
             }
+            // SQLite has one writer; on PostgreSQL the subtree lock holds owner inserts out.
             let mut tx = pool.begin_with(self.begin_write()).await?;
             if postgres {
                 sqlx::query(ISOLATION).execute(&mut *tx).await?;
-                sqlx::query(LOCK).bind(id.0).execute(&mut *tx).await?;
+                sqlx::query(LOCK_SUBTREE).bind(id.0).execute(&mut *tx).await?;
             }
-            let unowned: Option<i32> = sqlx::query_scalar(UNOWNED)
+            let owned: Option<i32> = sqlx::query_scalar(OWNED)
                 .bind(id.0)
                 .fetch_optional(&mut *tx)
                 .await?;
-            if unowned.is_some() {
-                delete_subtree!(self, tx, id.0);
+            if owned == Some(0) {
+                delete_subtree!(self, tx, id.0, climb = climb);
                 tx.commit().await?;
             }
-            unowned.is_some()
+            UnownedDelete::from_owned(owned)
         });
-        if deleted {
+        if outcome == UnownedDelete::Removed {
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }
-        Ok(deleted)
+        Ok(outcome)
     }
 
     /// Lowercased categories with finished jobs their Arrs have not been told about, with

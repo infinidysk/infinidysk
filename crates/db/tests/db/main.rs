@@ -8,7 +8,7 @@ use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     ArrOwner, Db, Error, FileQuery, FileSort, Handoff, HealthCheck, HealthResult, HealthState,
     HealthStatus, HistoryEntry, HistoryQuery, Item, JobStatus, MediaProbe, OwnedFile, QueueEntry,
-    Recheck, Repair, SubtreeStats,
+    Recheck, Repair, SubtreeStats, UnownedDelete,
 };
 use items::listing_changes_follow_committed_writes;
 use maintenance::{adoption_during_cleanup_keeps_the_item, unlinked, unread_jobs};
@@ -890,6 +890,75 @@ async fn exercise(db: &Db) {
     assert!(
         !db.delete_unowned(ItemId::new()).await.expect("delete"),
         "no such item"
+    );
+
+    // A client delete refuses a folder with an owned file anywhere below it, and never
+    // takes the folders above what it names.
+    let mut client_job = Item::child(&content, "client", ItemKind::Directory).expect("valid");
+    let job_nzb = BlobId::new();
+    client_job.nzb_blob = Some(job_nzb);
+    let sub = Item::child(&client_job, "sub", ItemKind::Directory).expect("valid");
+    let owned = Item::child(&sub, "owned.mkv", ItemKind::NzbFile).expect("valid");
+    let loose = Item::child(&client_job, "loose.mkv", ItemKind::NzbFile).expect("valid");
+    db.insert(
+        &[
+            client_job.clone(),
+            sub.clone(),
+            owned.clone(),
+            loose.clone(),
+        ],
+        &[(job_nzb, b"nzb")],
+    )
+    .await
+    .expect("insert");
+    let owner = ArrOwner {
+        item: owned.id,
+        file_id: Some(12),
+        path: "/tv/owned.mkv".into(),
+    };
+    db.record_owner(a, owned.id, owner.file_id, &owner.path, None)
+        .await
+        .expect("record");
+    assert_eq!(
+        db.delete_unowned_exact(client_job.id)
+            .await
+            .expect("delete"),
+        UnownedDelete::Owned
+    );
+    assert!(db.item(loose.id).await.expect("query").is_some());
+    assert_eq!(
+        db.delete_unowned_exact(loose.id).await.expect("delete"),
+        UnownedDelete::Removed
+    );
+    assert_eq!(db.item(loose.id).await.expect("query"), None);
+    assert_eq!(
+        db.forget_owner(a, &owner).await.expect("forget"),
+        Some(owned.id)
+    );
+    assert_eq!(
+        db.delete_unowned_exact(sub.id).await.expect("delete"),
+        UnownedDelete::Removed
+    );
+    assert!(
+        db.item(client_job.id).await.expect("query").is_some(),
+        "the emptied job folder stays"
+    );
+    assert!(
+        db.blob(job_nzb).await.expect("query").is_some(),
+        "with its NZB"
+    );
+    assert_eq!(
+        db.delete_unowned_exact(client_job.id)
+            .await
+            .expect("delete"),
+        UnownedDelete::Removed
+    );
+    assert_eq!(db.item(client_job.id).await.expect("query"), None);
+    assert_eq!(
+        db.delete_unowned_exact(ItemId::new())
+            .await
+            .expect("delete"),
+        UnownedDelete::NotFound
     );
 
     // A removal confirmed for one file count goes only while the folder holds that many.
