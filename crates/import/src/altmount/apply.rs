@@ -1151,8 +1151,9 @@ async fn import_queue(
                 done.omit_queue(
                     row.nzb_path,
                     "queued NZB is outside the altmount config folder; mount altmount's \
-                     .altmount-queue folder read-only with INFINIDYSK_IMPORT_QUEUE_DIR or \
-                     drain altmount's pending queue before retrying"
+                     .altmount-queue folder read-only with INFINIDYSK_IMPORT_QUEUE_DIR and \
+                     restart (do not change altmount's queue: a resumed import only accepts \
+                     the install it started from)"
                         .to_owned(),
                     true,
                 );
