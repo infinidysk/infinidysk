@@ -76,6 +76,7 @@ pub(crate) const TABLES: &[(&str, Key)] = &[
     ("config", Key::One("key")),
     ("accounts", Key::Two("kind", "username")),
     ("handoff_files", Key::One("path")),
+    ("legacy_paths", Key::One("virtual_path")),
     ("library_files", Key::One("source")),
     ("unlinked_files", Key::One("item_id")),
 ];

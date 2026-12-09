@@ -1,0 +1,747 @@
+//! Writes an altmount install's metadata tree, regenerated NZBs, `legacy_paths`, history,
+//! and pending queue into our database. Resumable: rows already written are skipped.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
+
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob};
+use infinidysk_db::{
+    Db, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
+};
+use infinidysk_nntp::Client;
+use sha2::{Digest as _, Sha256};
+use tokio::sync::mpsc;
+use uuid::Uuid;
+
+use super::config::{Config, non_empty};
+use super::meta::{Stores, probe_convert, read_store_nzb_xml};
+use super::survey::{OLDEST_MIGRATION, count, local, patch_name, patch_names, read_config};
+use super::{Error, Outcome, Paths, SourceDb, Walk, read_limited};
+use crate::writer::{Imported, ItemBatch, Progress, Stage, cap_next_check, write_history};
+
+/// Category used when an altmount file has no parent folder.
+const UNCATEGORIZED: &str = "uncategorized";
+/// Largest `.nzb` file read from disk (256 MiB, matching the C# importer).
+const MAX_NZB_BYTES: u64 = 256 << 20;
+/// Bounded channel between the blocking `.meta` walker and the async DB writer.
+const WALK_CHANNEL: usize = 64;
+
+/// SQLite UTC datetime text to Unix milliseconds.
+macro_rules! utc_ms {
+    ($column:literal) => {
+        concat!(
+            "CAST(ROUND((julianday(",
+            $column,
+            ") - 2440587.5) * 86400000) AS INTEGER)"
+        )
+    };
+}
+
+/// Settings and hashed STRM keys read from a stopped altmount install.
+/// No `Debug`: contains provider/WebDAV passwords and the SAB API key.
+pub struct InstallSettings {
+    pub config: Config,
+    /// Effective SABnzbd API key (`api.key_override`, else first admin user's key).
+    pub sab_api_key: Option<String>,
+    /// Lowercase hex SHA-256 hashes of every admin API key (for `upgrade.altmount_strm`).
+    pub strm_key_hashes: Vec<String>,
+}
+
+/// Reads `config.yaml` and the admin API keys from the stopped altmount install in `dir`.
+pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings, Error> {
+    let config = read_config(dir)?;
+    let paths = Paths {
+        dir: dir.to_owned(),
+        seen_as: seen_as.to_owned(),
+    };
+    let mut admin_keys: Vec<String> = Vec::new();
+    if !config.postgres() {
+        let db_path = local(&paths, "database", config.database_path())?;
+        if db_path.is_file() {
+            let mut source = SourceDb::open(&db_path).await?;
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT api_key FROM users \
+                 WHERE is_admin = 1 AND api_key IS NOT NULL AND api_key != '' \
+                 ORDER BY id ASC",
+            )
+            .fetch_all(&mut source.conn)
+            .await?;
+            admin_keys = rows;
+        }
+    }
+    let override_key = non_empty(&config.api.key_override).map(str::to_owned);
+    let sab_api_key = override_key.clone().or_else(|| admin_keys.first().cloned());
+    let mut strm_key_hashes = Vec::new();
+    for key in override_key.into_iter().chain(admin_keys) {
+        let hash = sha256_hex(key.trim());
+        if !strm_key_hashes.contains(&hash) {
+            strm_key_hashes.push(hash);
+        }
+    }
+    Ok(InstallSettings {
+        config,
+        sab_api_key,
+        strm_key_hashes,
+    })
+}
+
+fn sha256_hex(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
+}
+
+#[derive(sqlx::FromRow)]
+struct HealthRow {
+    file_path: String,
+    status: String,
+    last_checked: Option<i64>,
+    scheduled_check_at: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct HistoryRow {
+    download_id: String,
+    nzb_name: String,
+    file_size: Option<i64>,
+    virtual_path: String,
+    category: Option<String>,
+    completed_at: Option<i64>,
+}
+
+#[derive(sqlx::FromRow)]
+struct QueueRow {
+    download_id: Option<String>,
+    nzb_path: String,
+    category: Option<String>,
+    priority: i64,
+    file_size: Option<i64>,
+    created_at: Option<i64>,
+}
+
+/// Imports the stopped altmount install at `dir` (which altmount saw as `seen_as`) into
+/// `db`, using `client` only for files whose metadata needs article header probing.
+pub async fn apply(
+    dir: &Path,
+    seen_as: &Path,
+    db: &Db,
+    client: &Client,
+) -> Result<Imported, Error> {
+    apply_with_progress(dir, seen_as, db, client, |_| {}).await
+}
+
+/// Like [`apply`], reporting progress through each stage.
+#[allow(
+    clippy::too_many_lines,
+    reason = "sequential import pipeline stages share state cleanly in one flow"
+)]
+pub async fn apply_with_progress(
+    dir: &Path,
+    seen_as: &Path,
+    db: &Db,
+    client: &Client,
+    progress: impl Fn(Progress) + Sync,
+) -> Result<Imported, Error> {
+    progress(Progress::counting(Stage::Checking));
+    let config = read_config(dir)?;
+    if config.postgres() {
+        return Err(Error::PostgresNotSupported);
+    }
+    if config.strategy().eq_ignore_ascii_case("NONE") {
+        return Err(Error::UnsupportedStrategy);
+    }
+    let paths = Paths {
+        dir: dir.to_owned(),
+        seen_as: seen_as.to_owned(),
+    };
+    let root = local(&paths, "metadata root", config.metadata_root())?;
+    if !root.is_dir() {
+        return Err(Error::NoMetadata(root));
+    }
+    let db_path = local(&paths, "database", config.database_path())?;
+    let patch_dir = local(&paths, "patch folder", &config.patch_dir())?;
+
+    let mut source = SourceDb::open(&db_path).await?;
+    let migration: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")
+            .fetch_one(&mut source.conn)
+            .await?;
+    let version = migration.unwrap_or(0);
+    if version < OLDEST_MIGRATION {
+        return Err(Error::TooOld(version));
+    }
+
+    let health_rows: Vec<HealthRow> = sqlx::query_as(concat!(
+        "SELECT file_path, status, ",
+        utc_ms!("last_checked"),
+        " AS last_checked, ",
+        utc_ms!("scheduled_check_at"),
+        " AS scheduled_check_at FROM file_health"
+    ))
+    .fetch_all(&mut source.conn)
+    .await?;
+    let health_map: HashMap<String, HealthRow> = health_rows
+        .into_iter()
+        .map(|row| (normalize_virtual_path(&row.file_path), row))
+        .collect();
+
+    let (total_files, patches, patches_incomplete) = {
+        let root_c = root.clone();
+        let patch_c = patch_dir.clone();
+        tokio::task::spawn_blocking(move || {
+            let total = count(&root_c);
+            let (patches, incomplete) = patch_names(&patch_c);
+            (total, patches, incomplete)
+        })
+        .await?
+    };
+    if patches_incomplete {
+        tracing::warn!(
+            "altmount patch folder could not be fully read; marking plain files unchecked for health recheck"
+        );
+    }
+
+    let existing_legacy: HashSet<String> = db.legacy_paths().await?.into_iter().collect();
+    let mut existing_ids: HashSet<Uuid> = db.item_ids().await?.into_iter().map(|i| i.0).collect();
+    let content = db
+        .item(ItemId::CONTENT)
+        .await?
+        .ok_or_else(|| Error::NoMetadata(PathBuf::from("/content")))?;
+    let mut dir_cache: HashMap<String, Item> = HashMap::new();
+    dir_cache.insert(content.path.clone(), content);
+
+    let mut done = Imported::default();
+    let remaining = total_files.saturating_sub(existing_legacy.len() as u64);
+    progress(Progress {
+        stage: Stage::Files,
+        done: 0,
+        total: Some(remaining),
+        skipped: 0,
+    });
+
+    let (tx, mut rx) = mpsc::channel(WALK_CHANNEL);
+    let walk_root = root.clone();
+    let walk_paths = paths.clone();
+    let walker = tokio::task::spawn_blocking(move || {
+        for file in Walk::new(walk_root, walk_paths) {
+            if tx.blocking_send(file).is_err() {
+                break;
+            }
+        }
+    });
+
+    let mut batch = ItemBatch::default();
+    let mut nzb_cache: HashMap<PathBuf, BlobId> = HashMap::new();
+    let mut probe_stores = Stores::default();
+    let mut path_to_nzb: HashMap<String, BlobId> = HashMap::new();
+    let now = now_ms();
+
+    while let Some(file) = rx.recv().await {
+        if existing_legacy.contains(&file.path) {
+            continue;
+        }
+        let meta = match file.outcome {
+            Outcome::File(meta) => meta,
+            Outcome::Probe => {
+                let (Some(format), Some(raw_meta)) = (file.format, file.probe_meta.as_ref()) else {
+                    done.skip(file.path, "missing metadata for article probe".to_owned());
+                    continue;
+                };
+                match probe_convert(
+                    format,
+                    raw_meta,
+                    &mut probe_stores,
+                    &paths,
+                    client,
+                    &mut done.fetched,
+                    &mut done.provider_errors,
+                )
+                .await
+                {
+                    Ok(meta) => meta,
+                    Err(reason) => {
+                        done.skip(file.path, reason);
+                        continue;
+                    }
+                }
+            }
+            Outcome::Skipped(skip) => {
+                done.skip(file.path, skip.reason().to_owned());
+                continue;
+            }
+            Outcome::Failed(reason) => {
+                done.skip(file.path, reason.to_owned());
+                continue;
+            }
+        };
+
+        let Some((parent_parts, file_name)) = split_content_path(&file.path) else {
+            done.skip(file.path, "invalid virtual path".to_owned());
+            continue;
+        };
+
+        let Some(parent) = ensure_parent_dirs(
+            &parent_parts,
+            db,
+            &mut dir_cache,
+            &mut batch,
+            &mut existing_ids,
+            &mut done.directories,
+        )
+        .await?
+        else {
+            done.skip(
+                file.path,
+                "a file already occupies one of its parent folders".to_owned(),
+            );
+            continue;
+        };
+
+        let item_path = format!("{}/{file_name}", parent.path);
+        if let Some(existing) = db.item_by_path(&item_path).await? {
+            if !batch.is_empty() {
+                batch.flush(db).await?;
+            }
+            db.import_legacy_paths(&[(file.path, existing.id)]).await?;
+            continue;
+        }
+
+        let nzb_blob = resolve_nzb_blob(
+            &file.store_ref,
+            &file.source_nzb_path,
+            &paths,
+            &mut nzb_cache,
+            &mut batch,
+            &mut done.nzbs,
+        );
+        if let Some(nzb_id) = nzb_blob {
+            path_to_nzb.insert(file.path.clone(), nzb_id);
+        }
+
+        let item_id = match file.id {
+            Some(uuid) if uuid.as_u128() > 4 && existing_ids.insert(uuid) => ItemId(uuid),
+            _ => {
+                let fresh = ItemId::new();
+                existing_ids.insert(fresh.0);
+                fresh
+            }
+        };
+
+        let kind = match meta {
+            FileMeta::Nzb(_) => ItemKind::NzbFile,
+            FileMeta::Multipart(_) | FileMeta::Sliced(_) => ItemKind::Multipart,
+        };
+        let meta_bytes = blob::encode_meta(&meta)?;
+        let meta_blob_id = BlobId::new();
+        let created_at = if file.created_at > 0 {
+            file.created_at.saturating_mul(1000)
+        } else {
+            now
+        };
+        let release_date = (file.release_date > 0).then(|| file.release_date.saturating_mul(1000));
+        let health = file_health_status(
+            &meta,
+            &file.path,
+            &patches,
+            patches_incomplete,
+            &health_map,
+            now,
+        );
+
+        let mut item = Item::child(&parent, &file_name, kind)?;
+        item.id = item_id;
+        item.size = Some(meta.size());
+        item.meta_blob = Some(meta_blob_id);
+        item.nzb_blob = nzb_blob;
+        item.created_at = created_at;
+        item.release_date = release_date;
+
+        batch.push(
+            item,
+            health,
+            Some((meta_blob_id, meta_bytes)),
+            Some(file.path),
+        );
+        done.files += 1;
+
+        if batch.is_full() {
+            batch.flush(db).await?;
+            progress(Progress {
+                stage: Stage::Files,
+                done: done.files,
+                total: Some(remaining),
+                skipped: done.skipped_count,
+            });
+        }
+    }
+    drop(rx);
+    walker.await?;
+    batch.flush(db).await?;
+    progress(Progress {
+        stage: Stage::Files,
+        done: done.files,
+        total: Some(remaining),
+        skipped: done.skipped_count,
+    });
+
+    progress(Progress::counting(Stage::Finishing));
+    done.history = import_history(&mut source.conn, db, &path_to_nzb, now).await?;
+    done.queued = import_queue(&mut source.conn, db, &paths, now).await?;
+    Ok(done)
+}
+
+fn normalize_virtual_path(path: &str) -> String {
+    path.trim_matches('/').to_owned()
+}
+
+fn split_content_path(virtual_path: &str) -> Option<(Vec<String>, String)> {
+    let parts: Vec<&str> = virtual_path.split('/').filter(|p| !p.is_empty()).collect();
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|&p| p == "." || p == ".." || p.contains('\0'))
+    {
+        return None;
+    }
+    if parts.len() == 1 {
+        return Some((vec![UNCATEGORIZED.to_owned()], parts[0].to_owned()));
+    }
+    let (file_name, dirs) = parts.split_last()?;
+    Some((
+        dirs.iter().map(|&d| d.to_owned()).collect(),
+        (*file_name).to_owned(),
+    ))
+}
+
+async fn ensure_parent_dirs(
+    dirs: &[String],
+    db: &Db,
+    cache: &mut HashMap<String, Item>,
+    batch: &mut ItemBatch,
+    existing_ids: &mut HashSet<Uuid>,
+    dir_count: &mut u64,
+) -> Result<Option<Item>, Error> {
+    let mut parent = cache
+        .get("/content")
+        .cloned()
+        .ok_or_else(|| Error::NoMetadata(PathBuf::from("/content")))?;
+    for name in dirs {
+        let next_path = format!("{}/{name}", parent.path);
+        if let Some(cached) = cache.get(&next_path) {
+            if cached.kind != ItemKind::Directory {
+                return Ok(None);
+            }
+            parent = cached.clone();
+            continue;
+        }
+        if let Some(existing) = db.item_by_path(&next_path).await? {
+            if existing.kind != ItemKind::Directory {
+                return Ok(None);
+            }
+            cache.insert(next_path, existing.clone());
+            parent = existing;
+            continue;
+        }
+        let dir = Item::child(&parent, name, ItemKind::Directory)?;
+        existing_ids.insert(dir.id.0);
+        batch.push(dir.clone(), HealthStatus::default(), None, None);
+        *dir_count += 1;
+        cache.insert(next_path, dir.clone());
+        parent = dir;
+    }
+    Ok(Some(parent))
+}
+
+fn resolve_nzb_blob(
+    store_ref: &str,
+    source_nzb_path: &str,
+    paths: &Paths,
+    cache: &mut HashMap<PathBuf, BlobId>,
+    batch: &mut ItemBatch,
+    nzb_count: &mut u64,
+) -> Option<BlobId> {
+    if let Some(store_path) = non_empty(store_ref).and_then(|s| paths.local(s)) {
+        if let Some(&id) = cache.get(&store_path) {
+            return Some(id);
+        }
+        match read_store_nzb_xml(&store_path).and_then(|xml| {
+            blob::encode_nzb(&xml).map_err(|_| "could not compress regenerated NZB")
+        }) {
+            Ok(encoded) => {
+                let id = BlobId::new();
+                batch.push_blob(id, encoded);
+                cache.insert(store_path, id);
+                *nzb_count += 1;
+                return Some(id);
+            }
+            Err(reason) => {
+                tracing::warn!(reason, "altmount import: continuing without store NZB");
+            }
+        }
+    }
+    if let Some(nzb_path) = non_empty(source_nzb_path).and_then(|s| paths.local(s)) {
+        if let Some(&id) = cache.get(&nzb_path) {
+            return Some(id);
+        }
+        match read_limited(&nzb_path, MAX_NZB_BYTES) {
+            Ok(raw) => match blob::encode_nzb(&raw) {
+                Ok(encoded) => {
+                    let id = BlobId::new();
+                    batch.push_blob(id, encoded);
+                    cache.insert(nzb_path, id);
+                    *nzb_count += 1;
+                    return Some(id);
+                }
+                Err(error) => {
+                    tracing::warn!(reason = %error, "altmount import: continuing without source NZB");
+                }
+            },
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => {
+                tracing::warn!(reason = %error, "altmount import: continuing without source NZB");
+            }
+        }
+    }
+    None
+}
+
+fn file_health_status(
+    meta: &FileMeta,
+    virtual_path: &str,
+    patches: &HashSet<String>,
+    patches_incomplete: bool,
+    health_map: &HashMap<String, HealthRow>,
+    now: i64,
+) -> HealthStatus {
+    let has_holes = meta.segment_lists().iter().any(|s| !s.missing.is_empty());
+    let patched = match meta {
+        FileMeta::Nzb(_) if patches_incomplete => true,
+        FileMeta::Nzb(nzb) if !patches.is_empty() => nzb
+            .segments
+            .items
+            .iter()
+            .any(|s| !s.id.is_empty() && patches.contains(&patch_name(&s.id))),
+        _ => false,
+    };
+    if has_holes || patched {
+        return HealthStatus {
+            state: HealthState::Unchecked,
+            last_check: None,
+            next_check: Some(now),
+            ..HealthStatus::default()
+        };
+    }
+    if let Some(row) = health_map.get(virtual_path)
+        && row.status.eq_ignore_ascii_case("healthy")
+    {
+        return HealthStatus {
+            state: HealthState::Healthy,
+            last_check: row.last_checked,
+            next_check: cap_next_check(row.scheduled_check_at, now),
+            ..HealthStatus::default()
+        };
+    }
+    HealthStatus::default()
+}
+
+fn deterministic_uuid(namespace: &str, key: &str) -> Uuid {
+    let mut hasher = Sha256::new();
+    hasher.update(namespace.as_bytes());
+    hasher.update(b"\0");
+    hasher.update(key.as_bytes());
+    let digest = hasher.finalize();
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    // Set RFC 4122 version 5 and variant bits so the UUID is canonical.
+    bytes[6] = (bytes[6] & 0x0f) | 0x50;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
+fn parse_job_id(download_id: &str) -> JobId {
+    let trimmed = download_id.trim();
+    let stripped = trimmed.strip_prefix("SABnzbd_nzo_").unwrap_or(trimmed);
+    Uuid::parse_str(stripped).map_or_else(
+        |_| JobId(deterministic_uuid("altmount:job", trimmed)),
+        JobId,
+    )
+}
+
+async fn import_history(
+    conn: &mut sqlx::SqliteConnection,
+    db: &Db,
+    path_to_nzb: &HashMap<String, BlobId>,
+    now: i64,
+) -> Result<u64, Error> {
+    struct Group {
+        nzb_name: String,
+        category: String,
+        completed_at: i64,
+        total_bytes: u64,
+        paths: Vec<String>,
+    }
+    let finished: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
+    let rows: Vec<HistoryRow> = sqlx::query_as(concat!(
+        "SELECT download_id, nzb_name, file_size, virtual_path, category, ",
+        utc_ms!("completed_at"),
+        " AS completed_at FROM import_history \
+         WHERE download_id IS NOT NULL AND download_id != ''"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    for row in rows {
+        let key = row.download_id.trim().to_owned();
+        if key.is_empty() {
+            continue;
+        }
+        let bytes = row
+            .file_size
+            .and_then(|b| u64::try_from(b).ok())
+            .unwrap_or(0);
+        let vpath = normalize_virtual_path(&row.virtual_path);
+        let ts = row.completed_at.unwrap_or(now);
+        groups
+            .entry(key)
+            .and_modify(|g| {
+                g.total_bytes = g.total_bytes.saturating_add(bytes);
+                g.completed_at = g.completed_at.max(ts);
+                g.paths.push(vpath.clone());
+            })
+            .or_insert_with(|| Group {
+                nzb_name: row.nzb_name,
+                category: row
+                    .category
+                    .as_deref()
+                    .and_then(non_empty)
+                    .unwrap_or(UNCATEGORIZED)
+                    .to_owned(),
+                completed_at: ts,
+                total_bytes: bytes,
+                paths: vec![vpath],
+            });
+    }
+
+    let mut entries = Vec::new();
+    for (download_id, group) in groups {
+        let id = parse_job_id(&download_id);
+        if finished.contains(&id) {
+            continue;
+        }
+        let nzb_blob = group.paths.iter().find_map(|p| path_to_nzb.get(p).copied());
+        let mut parent_dirs: HashSet<String> = HashSet::new();
+        for p in &group.paths {
+            if let Some((dirs, _)) = split_content_path(p) {
+                parent_dirs.insert(format!("/content/{}", dirs.join("/")));
+            }
+        }
+        let download_dir = if parent_dirs.len() == 1
+            && let Some(dir_path) = parent_dirs.into_iter().next()
+        {
+            db.item_by_path(&dir_path)
+                .await?
+                .filter(|item| item.kind == ItemKind::Directory)
+                .map(|item| item.id)
+        } else {
+            None
+        };
+        let job_name = group
+            .nzb_name
+            .strip_suffix(".nzb")
+            .unwrap_or(&group.nzb_name)
+            .to_owned();
+        entries.push(HistoryEntry {
+            id,
+            created_at: group.completed_at,
+            file_name: group.nzb_name,
+            job_name,
+            category: group.category,
+            status: JobStatus::Completed,
+            total_bytes: group.total_bytes,
+            download_seconds: 0,
+            fail_message: None,
+            download_dir,
+            nzb_blob,
+            storage: None,
+        });
+    }
+    Ok(write_history(db, &entries).await?)
+}
+
+async fn import_queue(
+    conn: &mut sqlx::SqliteConnection,
+    db: &Db,
+    paths: &Paths,
+    now: i64,
+) -> Result<u64, Error> {
+    let queued: HashSet<JobId> = db.queue().await?.into_iter().map(|q| q.id).collect();
+    let rows: Vec<QueueRow> = sqlx::query_as(concat!(
+        "SELECT download_id, nzb_path, category, priority, file_size, ",
+        utc_ms!("created_at"),
+        " AS created_at FROM import_queue \
+         WHERE status IN ('pending', 'processing') ORDER BY priority ASC, id ASC"
+    ))
+    .fetch_all(&mut *conn)
+    .await?;
+
+    let mut count = 0u64;
+    for row in rows {
+        let Some(nzb_path) = paths.local(&row.nzb_path) else {
+            continue;
+        };
+        let Ok(raw) = read_limited(&nzb_path, MAX_NZB_BYTES) else {
+            continue;
+        };
+        let id = row.download_id.as_deref().and_then(non_empty).map_or_else(
+            || JobId(deterministic_uuid("altmount:queue", &row.nzb_path)),
+            parse_job_id,
+        );
+        if queued.contains(&id) {
+            continue;
+        }
+        let encoded = blob::encode_nzb(&raw)?;
+        let file_name = nzb_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("queued.nzb")
+            .to_owned();
+        let job_name = file_name
+            .strip_suffix(".nzb")
+            .unwrap_or(&file_name)
+            .to_owned();
+        let job = QueueEntry {
+            id,
+            created_at: row.created_at.unwrap_or(now),
+            file_name,
+            job_name,
+            category: row
+                .category
+                .as_deref()
+                .and_then(non_empty)
+                .unwrap_or(UNCATEGORIZED)
+                .to_owned(),
+            priority: i16::try_from(row.priority).unwrap_or_default(),
+            post_processing: 0,
+            nzb_blob: BlobId::new(),
+            nzb_size: raw.len() as u64,
+            total_bytes: row
+                .file_size
+                .and_then(|b| u64::try_from(b).ok())
+                .unwrap_or_default(),
+            paused: false,
+            retry_at: None,
+            attempts: 0,
+            stuck_count: 0,
+            last_error: None,
+            content_hash: None,
+        };
+        db.enqueue(&job, &encoded).await?;
+        count += 1;
+    }
+    Ok(count)
+}

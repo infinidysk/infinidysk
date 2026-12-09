@@ -1,24 +1,51 @@
 //! The keys of altmount's `config.yaml` the importer reads. altmount writes the file, so
 //! unknown keys are ignored and missing ones take altmount's defaults.
+//!
+//! Credential-bearing structs intentionally omit `Debug` so secrets are never logged.
 
 use serde::Deserialize;
+use uuid::Uuid;
+
+use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
 
 /// altmount's defaults for a Docker install, where its config folder is `/config`.
 const DEFAULT_DATABASE: &str = "/config/altmount.db";
 const DEFAULT_METADATA: &str = "/config/metadata";
+const DEFAULT_WEBDAV_PORT: u16 = 8080;
 
-#[derive(Debug, Default, Deserialize)]
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Config {
+    pub webdav: WebDav,
+    pub api: Api,
     pub database: Database,
     pub metadata: Metadata,
     pub import: Import,
     pub health: Health,
+    pub fuse: Fuse,
     pub mount_path: String,
     pub mount_type: String,
     pub sabnzbd: Sabnzbd,
+    pub arrs: Arrs,
     pub par2_repair: Par2Repair,
-    pub providers: Vec<Provider>,
+    pub providers: Vec<ProviderConfig>,
+}
+
+/// No `Debug`: holds the `WebDAV` password.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct WebDav {
+    pub port: u16,
+    pub user: String,
+    pub password: String,
+    pub host: String,
+}
+
+/// No `Debug`: holds the optional API key override.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Api {
+    pub key_override: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -40,20 +67,65 @@ pub struct Metadata {
 #[serde(default)]
 pub struct Import {
     /// `NONE`, `SYMLINK` or `STRM`.
-    pub import_strategy: String,
-    pub import_dir: Option<String>,
+    #[serde(rename = "import_strategy")]
+    pub strategy: String,
+    #[serde(rename = "import_dir")]
+    pub dir: Option<String>,
+    pub max_processor_workers: Option<i64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Health {
+    pub enabled: bool,
     pub library_dir: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct Fuse {
+    pub mount_path: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Sabnzbd {
     pub complete_dir: String,
+    pub categories: Vec<SabCategory>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct SabCategory {
+    pub name: String,
+    pub dir: String,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Arrs {
+    #[serde(rename = "radarr_instances")]
+    pub radarr: Vec<ArrConfig>,
+    #[serde(rename = "sonarr_instances")]
+    pub sonarr: Vec<ArrConfig>,
+    #[serde(rename = "lidarr_instances")]
+    pub lidarr: Vec<ArrConfig>,
+    #[serde(rename = "readarr_instances")]
+    pub readarr: Vec<ArrConfig>,
+    #[serde(rename = "whisparr_instances")]
+    pub whisparr: Vec<ArrConfig>,
+    #[serde(rename = "sportarr_instances")]
+    pub sportarr: Vec<ArrConfig>,
+}
+
+/// No `Debug`: holds the Arr API key.
+#[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct ArrConfig {
+    pub name: String,
+    pub url: String,
+    pub api_key: String,
+    pub enabled: Option<bool>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -63,12 +135,25 @@ pub struct Par2Repair {
     pub patch_dir: String,
 }
 
-/// A provider; the importer reads no credentials yet.
-#[derive(Debug, Default, Deserialize)]
+/// An altmount NNTP provider. No `Debug`: holds the password and optional proxy URL.
+#[derive(Default, Deserialize)]
 #[serde(default)]
-pub struct Provider {
+pub struct ProviderConfig {
+    pub id: String,
+    pub name: String,
     pub host: String,
-    pub port: u16,
+    pub port: i64,
+    pub username: String,
+    pub password: String,
+    pub max_connections: i64,
+    pub inflight_requests: Option<i64>,
+    pub tls: bool,
+    pub insecure_tls: bool,
+    pub proxy_url: String,
+    pub enabled: Option<bool>,
+    pub is_backup_provider: Option<bool>,
+    pub storage_group: String,
+    pub max_article_age_days: Option<i64>,
 }
 
 impl Config {
@@ -77,19 +162,23 @@ impl Config {
     }
 
     /// Whether altmount keeps its database in PostgreSQL.
+    #[must_use]
     pub fn postgres(&self) -> bool {
         self.database.kind.eq_ignore_ascii_case("postgres")
     }
 
+    #[must_use]
     pub fn database_path(&self) -> &str {
         non_empty(&self.database.path).unwrap_or(DEFAULT_DATABASE)
     }
 
+    #[must_use]
     pub fn metadata_root(&self) -> &str {
         non_empty(&self.metadata.root_path).unwrap_or(DEFAULT_METADATA)
     }
 
     /// Where repaired articles live, as altmount's path.
+    #[must_use]
     pub fn patch_dir(&self) -> String {
         non_empty(&self.par2_repair.patch_dir).map_or_else(
             || format!("{}/patches", self.metadata_root().trim_end_matches('/')),
@@ -98,12 +187,116 @@ impl Config {
     }
 
     /// `NONE` when unset, as in altmount.
+    #[must_use]
     pub fn strategy(&self) -> &str {
-        non_empty(&self.import.import_strategy).unwrap_or("NONE")
+        non_empty(&self.import.strategy).unwrap_or("NONE")
+    }
+
+    /// The mount path altmount served (top-level `mount_path`, falling back to `fuse.mount_path`).
+    #[must_use]
+    pub fn mount_dir(&self) -> &str {
+        non_empty(&self.mount_path)
+            .or_else(|| non_empty(&self.fuse.mount_path))
+            .unwrap_or("")
+    }
+
+    /// Origin altmount wrote into `.strm` files (`http://<host>:<port>`).
+    #[must_use]
+    pub fn strm_origin(&self) -> String {
+        let host = non_empty(&self.webdav.host).unwrap_or("localhost");
+        let port = if self.webdav.port == 0 {
+            DEFAULT_WEBDAV_PORT
+        } else {
+            self.webdav.port
+        };
+        format!("http://{host}:{port}")
+    }
+
+    /// Non-default SABnzbd category names from `sabnzbd.categories`.
+    #[must_use]
+    pub fn sab_categories(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        for cat in &self.sabnzbd.categories {
+            let Some(name) = non_empty(&cat.name) else {
+                continue;
+            };
+            if name.eq_ignore_ascii_case("default") || name == "*" {
+                continue;
+            }
+            if !out.iter().any(|c: &String| c.eq_ignore_ascii_case(name)) {
+                out.push(name.to_owned());
+            }
+        }
+        out
+    }
+
+    /// Providers mapped into the source-neutral [`Provider`] model.
+    #[must_use]
+    pub fn model_providers(&self) -> Vec<Provider> {
+        self.providers
+            .iter()
+            .map(|p| {
+                let kind = if p.enabled == Some(false) {
+                    ProviderKind::Disabled
+                } else if p.is_backup_provider == Some(true) {
+                    ProviderKind::Backup
+                } else {
+                    ProviderKind::Pooled
+                };
+                Provider {
+                    provider_id: Uuid::nil(),
+                    kind,
+                    host: p.host.trim().to_owned(),
+                    port: p.port,
+                    use_ssl: p.tls,
+                    skip_tls_verification: p.insecure_tls,
+                    user: p.username.clone(),
+                    pass: p.password.clone(),
+                    max_connections: p.max_connections,
+                    priority: i64::from(kind == ProviderKind::Backup),
+                    pipelining_depth: p.inflight_requests.filter(|&d| d > 0),
+                    nickname: non_empty(&p.name)
+                        .or_else(|| non_empty(&p.id))
+                        .map(str::to_owned),
+                    storage_group: p.storage_group.trim().to_owned(),
+                    byte_limit: None,
+                    proxy_url: non_empty(&p.proxy_url).map(str::to_owned),
+                    retention_days: p.max_article_age_days.filter(|&d| d > 0),
+                }
+            })
+            .collect()
+    }
+
+    /// Arr instances from all six per-type lists mapped into the neutral [`ArrInstance`] list.
+    #[must_use]
+    pub fn model_arr_instances(&self) -> Vec<(ArrKind, ArrInstance)> {
+        [
+            (ArrKind::Radarr, &self.arrs.radarr),
+            (ArrKind::Sonarr, &self.arrs.sonarr),
+            (ArrKind::Lidarr, &self.arrs.lidarr),
+            (ArrKind::Chaptarr, &self.arrs.readarr),
+            (ArrKind::Whisparr, &self.arrs.whisparr),
+            (ArrKind::Sportarr, &self.arrs.sportarr),
+        ]
+        .into_iter()
+        .flat_map(|(kind, list)| {
+            list.iter().map(move |a| {
+                (
+                    kind,
+                    ArrInstance {
+                        name: non_empty(&a.name).map(str::to_owned),
+                        host: a.url.clone(),
+                        api_key: a.api_key.clone(),
+                        enabled: a.enabled.unwrap_or(true),
+                    },
+                )
+            })
+        })
+        .collect()
     }
 }
 
-fn non_empty(s: &str) -> Option<&str> {
+pub(super) fn non_empty(s: &str) -> Option<&str> {
     let s = s.trim();
     (!s.is_empty()).then_some(s)
 }

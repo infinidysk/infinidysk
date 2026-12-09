@@ -1,7 +1,8 @@
 //! Writes of the one-time importer: items, finished jobs and download directories
 //! carried over from another install.
 
-use infinidysk_core::{BlobId, JobId, name::fold};
+use infinidysk_core::{BlobId, ItemId, JobId, name::fold};
+use uuid::Uuid;
 
 use crate::{
     Change, Db, Error, HealthStatus, HistoryEntry, Item, ListingChange, Pool,
@@ -85,5 +86,68 @@ impl Db {
             tx.commit().await?;
         });
         Ok(stamped)
+    }
+
+    /// Records `(virtual_path, item_id)` rows carried over from an imported app, in one
+    /// transaction. Existing paths are kept so a resumed import is idempotent.
+    pub async fn import_legacy_paths(&self, paths: &[(String, ItemId)]) -> Result<(), Error> {
+        if paths.is_empty() {
+            return Ok(());
+        }
+        let sql = "INSERT INTO legacy_paths (virtual_path, item_id) VALUES ($1, $2) \
+                   ON CONFLICT (virtual_path) DO NOTHING";
+        on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            for (path, item) in paths {
+                sqlx::query(sql).bind(path).bind(item.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        });
+        Ok(())
+    }
+
+    /// The item mapped to an imported app's `virtual_path` (no leading slash), if any.
+    pub async fn legacy_path(&self, virtual_path: &str) -> Result<Option<ItemId>, Error> {
+        let sql = "SELECT item_id FROM legacy_paths WHERE virtual_path = $1";
+        let id: Option<Uuid> = on!(self, pool => {
+            sqlx::query_scalar(sql).bind(virtual_path).fetch_optional(pool).await?
+        });
+        Ok(id.map(ItemId))
+    }
+
+    /// All recorded `virtual_path` values, for resuming an interrupted import.
+    pub async fn legacy_paths(&self) -> Result<Vec<String>, Error> {
+        let sql = "SELECT virtual_path FROM legacy_paths";
+        on!(self, pool => {
+            Ok(sqlx::query_scalar(sql).fetch_all(pool).await?)
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use infinidysk_core::{ItemId, ItemKind};
+
+    use crate::{Db, Item};
+
+    #[tokio::test]
+    async fn legacy_paths_record_resume_and_cascade_on_item_delete() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let file = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
+        db.insert(std::slice::from_ref(&file), &[]).await.unwrap();
+
+        db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), file.id)])
+            .await
+            .unwrap();
+        // Resuming with the same path keeps the original row.
+        db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), ItemId::new())])
+            .await
+            .unwrap();
+        assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(file.id));
+        assert_eq!(db.legacy_paths().await.unwrap(), ["tv/1/1.mkv"]);
+
+        db.delete_item(file.id).await.unwrap();
+        assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), None);
     }
 }

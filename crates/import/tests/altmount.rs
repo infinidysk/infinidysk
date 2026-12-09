@@ -8,10 +8,10 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
-use infinidysk_db::{Db, Item};
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob};
+use infinidysk_db::{Db, HealthState, Item, JobStatus};
 use infinidysk_import::altmount::{
-    DEFAULT_SEEN_AS, File, Format, Outcome, Paths, Skip, Walk, survey,
+    DEFAULT_SEEN_AS, File, Format, Outcome, Paths, Skip, Walk, apply, read_settings, survey,
 };
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Budget, Cache};
@@ -361,5 +361,243 @@ async fn containment_sidecar_caps_and_single_counting_hold() {
     assert!(err.to_string().contains("not inside"), "{err}");
 
     std::fs::remove_dir_all(outside).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+fn loopback_client(server: &LoopbackServer) -> Arc<Client> {
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool = Pool::new(endpoint, config, Downloads::new(32)).unwrap();
+    Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]))
+}
+
+#[tokio::test]
+async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() {
+    let plain = Corpus::generate(1, 5, ARTICLE).data[..5 * ARTICLE - 100].to_vec();
+    let vol1 = Corpus::generate(2, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+    let vol2 = Corpus::generate(3, 4, ARTICLE).data[..4 * ARTICLE - 20].to_vec();
+    let member = [
+        &vol1[37..vol1.len() - 5],
+        &vol2[ARTICLE + 5..vol2.len() - 3],
+    ]
+    .concat();
+    let server = LoopbackServer::start(
+        [
+            post("plain", "1.bin", &plain, ARTICLE),
+            post("vol1", "2.bin", &vol1, ARTICLE),
+            post("vol2", "3.bin", &vol2, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let client = loopback_client(&server);
+
+    let dir = install().await;
+    // Remove the two Probe fixtures so every remaining eligible file is purely offline.
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+
+    // Add a readable pending NZB for queued job 3.
+    std::fs::write(
+        dir.join(".nzbs/tv/3.nzb"),
+        b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
+    )
+    .unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(
+        server.body_commands(),
+        0,
+        "offline apply must fetch 0 articles"
+    );
+    assert_eq!(imported.fetched, 0);
+    assert_eq!(imported.files, 8);
+    assert_eq!(imported.skipped_count, 4);
+    assert_eq!(imported.nzbs, 1);
+    assert_eq!(imported.history, 1);
+    assert_eq!(imported.queued, 1);
+
+    // Preserved nzbdav UUID from .meta.id sidecar becomes ItemId directly.
+    let kept_id: ItemId = "0190a6f2-0c3e-7d4b-8a1f-2b3c4d5e6f70".parse().unwrap();
+    let kept = db.item(kept_id).await.unwrap().unwrap();
+    assert_eq!(kept.path, "/content/tv/1/5.mkv");
+    assert_eq!(db.legacy_path("tv/1/5.mkv").await.unwrap(), Some(kept_id));
+
+    // Regenerated NZB blob is attached to v3 items and decodes to valid XML.
+    let item1 = db
+        .item_by_path("/content/tv/1/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(item1.id));
+    let nzb_blob_id = item1.nzb_blob.unwrap();
+    let nzb_xml = blob::decode_nzb(&db.blob(nzb_blob_id).await.unwrap().unwrap()).unwrap();
+    let nzb_str = String::from_utf8(nzb_xml).unwrap();
+    assert!(nzb_str.contains("<nzb") && nzb_str.contains("plain-0@loopback"));
+
+    // Health state: clean healthy file stays Healthy; holed file is Unchecked due now.
+    let (_, h1) = db.health(item1.id).await.unwrap().unwrap();
+    assert_eq!(h1.state, HealthState::Healthy);
+    let item13 = db
+        .item_by_path("/content/tv/3/13.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, h13) = db.health(item13.id).await.unwrap().unwrap();
+    assert_eq!(h13.state, HealthState::Unchecked);
+    assert!(h13.next_check.is_some());
+
+    // History row preserves download_id as JobId and links to the shared release dir.
+    let job_id: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
+    let hist = db.history_ids(false).await.unwrap();
+    assert_eq!(hist, [job_id]);
+    let entry = db.history().await.unwrap();
+    assert_eq!(entry.len(), 1);
+    assert_eq!(entry[0].0.status, JobStatus::Completed);
+    assert_eq!(entry[0].0.total_bytes, 20380 + 24496);
+    assert!(entry[0].0.download_dir.is_some());
+
+    // Running apply a second time resumes cleanly with zero duplicates and zero fetches.
+    let second = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(second.files, 0);
+    assert_eq!(second.directories, 0);
+    assert_eq!(second.history, 0);
+    assert_eq!(second.queued, 0);
+    assert_eq!(server.body_commands(), 0);
+
+    // Imported files read back byte-for-byte through Vfs.
+    let vfs = Vfs::new(
+        db,
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt/dysk/",
+    )
+    .with_cache(Arc::new(Cache::new(true, 1 << 20)));
+    for (path, expected) in [
+        ("/content/tv/1/1.mkv", &plain),
+        ("/content/tv/1/2.mkv", &member),
+        ("/content/tv/1/5.mkv", &plain),
+    ] {
+        let node = vfs.lookup(path).await.unwrap().unwrap();
+        let got = read_from(&vfs, &node, 0).await;
+        assert!(got == *expected, "{path}");
+    }
+    let counts = server.body_counts();
+    assert_eq!(counts.len(), 11, "{counts:?}");
+    assert!(counts.values().all(|&n| n == 1), "{counts:?}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn apply_probes_v1_members_and_marks_patched_files_due_now() {
+    let plain = Corpus::generate(1, 5, ARTICLE).data[..5 * ARTICLE - 100].to_vec();
+    let vol1 = Corpus::generate(2, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+    let vol2 = Corpus::generate(3, 4, ARTICLE).data[..4 * ARTICLE - 20].to_vec();
+    let member = [
+        &vol1[37..vol1.len() - 5],
+        &vol2[ARTICLE + 5..vol2.len() - 3],
+    ]
+    .concat();
+    let server = LoopbackServer::start(
+        [
+            post("plain", "1.bin", &plain, ARTICLE),
+            post("vol1", "2.bin", &vol1, ARTICLE),
+            post("vol2", "3.bin", &vol2, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let client = loopback_client(&server);
+
+    let dir = install().await;
+    // Mark plain-4@loopback as patched so 1.mkv (healthy in DB) must be forced Unchecked due now.
+    let patch = sha256_hex("plain-4@loopback");
+    let patch_sub = dir.join("metadata/patches").join(&patch[..2]);
+    std::fs::create_dir_all(&patch_sub).unwrap();
+    std::fs::write(patch_sub.join(format!("{patch}.patch")), b"x").unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    // All 10 eligible files (8 offline + 2 probed: v1 member 4.mkv and raw-NZB 11.mkv) succeed.
+    assert_eq!(imported.files, 10);
+    assert!(imported.fetched > 0);
+
+    // Patched file is Unchecked and due now despite being marked healthy in file_health.
+    let item1 = db
+        .item_by_path("/content/tv/1/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    let (_, h1) = db.health(item1.id).await.unwrap().unwrap();
+    assert_eq!(h1.state, HealthState::Unchecked);
+    assert!(h1.next_check.is_some());
+
+    // Both probed files read back byte-for-byte through Vfs.
+    let vfs = Vfs::new(
+        db,
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt/dysk/",
+    )
+    .with_cache(Arc::new(Cache::new(true, 1 << 20)));
+    for (path, expected) in [
+        ("/content/tv/1/4.mkv", &member),
+        ("/content/tv/3/11.mkv", &plain),
+    ] {
+        let node = vfs.lookup(path).await.unwrap().unwrap();
+        for start in [0, ARTICLE - 1, expected.len() - 1] {
+            let got = read_from(&vfs, &node, start).await;
+            assert!(got == expected[start..], "{path} from {start}");
+        }
+    }
+
+    // read_settings extracts the admin API key and hashes it for STRM compatibility.
+    let settings = read_settings(&dir, Path::new(DEFAULT_SEEN_AS))
+        .await
+        .unwrap();
+    assert_eq!(settings.sab_api_key.as_deref(), Some("fixture-api-key"));
+    assert_eq!(settings.strm_key_hashes, [sha256_hex("fixture-api-key")]);
+
     std::fs::remove_dir_all(dir).unwrap();
 }

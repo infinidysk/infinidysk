@@ -5,11 +5,13 @@
 //! file's segments in order, each with the inclusive range of its decoded bytes the
 //! file uses.
 
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
+use infinidysk_nntp::{Body, Client, Workload};
 use prost::Message as _;
 
 use super::proto::{
@@ -548,6 +550,355 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
         parts,
         crypt: None,
     })))
+}
+
+/// Regenerates valid NZB XML from an altmount v3 `.nzbz` store file so PAR2 files and
+/// original segment metadata stay available for repair.
+pub(super) fn read_store_nzb_xml(path: &Path) -> Result<Vec<u8>, &'static str> {
+    const MISSING: &str = "its shared store is missing or unreadable";
+    let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
+    let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
+    check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
+    let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+    );
+    for file in &store.files {
+        let _ = write!(xml, "  <file poster=\"");
+        push_xml_escaped(&mut xml, &file.poster);
+        let _ = write!(xml, "\" date=\"{}\" subject=\"", file.date);
+        push_xml_escaped(&mut xml, &file.subject);
+        xml.push_str("\">\n    <groups>\n");
+        for group in &file.groups {
+            xml.push_str("      <group>");
+            push_xml_escaped(&mut xml, group);
+            xml.push_str("</group>\n");
+        }
+        xml.push_str("    </groups>\n    <segments>\n");
+        for seg in &file.segments {
+            let _ = write!(
+                xml,
+                "      <segment bytes=\"{}\" number=\"{}\">",
+                seg.bytes.max(0),
+                seg.number
+            );
+            push_xml_escaped(&mut xml, &seg.id);
+            xml.push_str("</segment>\n");
+        }
+        xml.push_str("    </segments>\n  </file>\n");
+    }
+    xml.push_str("</nzb>\n");
+    Ok(xml.into_bytes())
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+async fn fetch_article(
+    client: &Client,
+    id: &str,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<Body, String> {
+    use infinidysk_nntp::Error as E;
+    *fetched += 1;
+    let res = client.body(id, Workload::Queue, None).await;
+    if let Err(ref error) = res
+        && !matches!(
+            error,
+            E::NotFound | E::Yenc(_) | E::CrcMismatch { .. } | E::TooLarge | E::Placement(_)
+        )
+    {
+        *provider_errors += 1;
+    }
+    res.map_err(|e| format!("probing article failed: {e}"))
+}
+
+/// Resolves a file whose offline conversion returned [`Outcome::Probe`] by reading one
+/// article header per segment run to learn its true decoded article size and volume offset.
+pub(super) async fn probe_convert(
+    format: Format,
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, String> {
+    let (segs, flat) = match format {
+        Format::V1 => inline(&meta.segment_data)
+            .map(|s| (s, None))
+            .map_err(str::to_owned)?,
+        Format::V3 => resolve(meta, stores, paths)
+            .map(|(s, flat)| (s, Some(flat)))
+            .map_err(str::to_owned)?,
+    };
+    let file_size =
+        u64::try_from(meta.file_size).map_err(|_| "the file size is out of bounds".to_owned())?;
+    if segs.is_empty() {
+        return Err("the file has no segments".to_owned());
+    }
+    let missing = missing(meta, &segs).map_err(str::to_owned)?;
+    let whole_entry = match flat.as_deref() {
+        Some(flat) => {
+            segs.iter().enumerate().all(|(i, s)| {
+                s.at.is_some_and(|(entry, at)| {
+                    entry == segs[0].at.map_or(u32::MAX, |a| a.0)
+                        && usize::try_from(at).is_ok_and(|at| at == i)
+                })
+            }) && segs[0]
+                .at
+                .is_some_and(|(entry, _)| flat.entry_len(entry) == segs.len())
+        }
+        None => true,
+    };
+    if whole_entry && segs.iter().all(Seg::whole) {
+        return probe_plain(&segs, file_size, missing, client, fetched, provider_errors).await;
+    }
+    probe_multipart(
+        &segs,
+        flat.is_some(),
+        file_size,
+        &missing,
+        client,
+        fetched,
+        provider_errors,
+    )
+    .await
+}
+
+async fn probe_plain(
+    segs: &[Seg],
+    file_size: u64,
+    missing: Vec<u32>,
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, String> {
+    let n = segs.len();
+    let mut probed = None;
+    for (i, s) in segs.iter().enumerate() {
+        if s.id.starts_with(PLACEHOLDER) {
+            continue;
+        }
+        if let Ok(body) = fetch_article(client, &s.id, fetched, provider_errors).await {
+            probed = Some((i, body));
+            break;
+        }
+    }
+    let Some((idx, body)) = probed else {
+        return Err("no readable article found to learn segment sizes".to_owned());
+    };
+    let len = u64::try_from(body.data.len()).map_err(|_| "article too large".to_owned())?;
+    if len == 0 {
+        return Err("probed article is empty".to_owned());
+    }
+    if n == 1 {
+        if len != file_size || body.offset != 0 {
+            return Err("probed article size does not match file size".to_owned());
+        }
+        let mut item = segment(&segs[0]);
+        item.size = u32::try_from(len).map_err(|_| "article too large".to_owned())?;
+        return Ok(FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![item],
+                sizes_trusted: true,
+                missing,
+                corrupt: Vec::new(),
+            },
+            proof: None,
+        }));
+    }
+    if idx + 1 == n {
+        return Err("only the last article is readable; uniform segment size unknown".to_owned());
+    }
+    let part = len;
+    let expected_offset = (idx as u64)
+        .checked_mul(part)
+        .ok_or_else(|| "segment offset overflow".to_owned())?;
+    if body.offset != expected_offset {
+        return Err("probed article offset does not match uniform layout".to_owned());
+    }
+    let body_bytes = ((n - 1) as u64)
+        .checked_mul(part)
+        .ok_or_else(|| "file size overflow".to_owned())?;
+    let last = file_size
+        .checked_sub(body_bytes)
+        .filter(|&l| l > 0 && l <= part)
+        .ok_or_else(|| "probed segment sizes do not add up to the file size".to_owned())?;
+    let part_u32 = u32::try_from(part).map_err(|_| "article too large".to_owned())?;
+    let last_u32 = u32::try_from(last).map_err(|_| "article too large".to_owned())?;
+    let mut items: Vec<Segment> = segs.iter().map(segment).collect();
+    for (i, item) in items.iter_mut().enumerate() {
+        item.size = if i + 1 == n { last_u32 } else { part_u32 };
+    }
+    Ok(FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items,
+            sizes_trusted: true,
+            missing,
+            corrupt: Vec::new(),
+        },
+        proof: None,
+    }))
+}
+
+async fn probe_multipart(
+    segs: &[Seg],
+    has_store: bool,
+    file_size: u64,
+    missing: &[u32],
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, String> {
+    let mut runs: Vec<Vec<(usize, &Seg)>> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let joins = runs.last().and_then(|r| r.last()).is_some_and(|(_, prev)| {
+            let seam_clear = s.start == 0 && prev.end + 1 == u64::from(prev.size);
+            if has_store {
+                seam_clear
+                    && matches!(
+                        (prev.at, s.at),
+                        (Some((pe, pi)), Some((e, si))) if pe == e && pi + 1 == si
+                    )
+            } else {
+                seam_clear
+            }
+        });
+        match runs.last_mut() {
+            Some(run) if joins => run.push((i, s)),
+            _ => runs.push(vec![(i, s)]),
+        }
+    }
+    let count = runs.len();
+    let mut parts = Vec::with_capacity(count);
+    let mut missing_cursor = 0usize;
+    let mut total_data = 0u64;
+    for (n, run) in runs.into_iter().enumerate() {
+        let (first_index, first) = run[0];
+        let last_seg = run.last().map_or(first, |(_, s)| *s);
+        let mut probed = None;
+        for (k, (_, s)) in run.iter().enumerate() {
+            if s.id.starts_with(PLACEHOLDER) {
+                continue;
+            }
+            if let Ok(body) = fetch_article(client, &s.id, fetched, provider_errors).await {
+                probed = Some((k, body));
+                break;
+            }
+        }
+        let Some((k, body)) = probed else {
+            return Err("no readable article found to learn volume offset".to_owned());
+        };
+        let probed_len =
+            u64::try_from(body.data.len()).map_err(|_| "article too large".to_owned())?;
+        if probed_len == 0 {
+            return Err("probed article is empty".to_owned());
+        }
+        let (offset, items, span, tail) = if run.len() == 1 {
+            let size = u32::try_from(probed_len).map_err(|_| "article too large".to_owned())?;
+            if first.end >= probed_len {
+                return Err("probed article is shorter than recorded slice".to_owned());
+            }
+            let mut item = segment(first);
+            item.size = size;
+            let tail = probed_len - first.end - 1;
+            (body.offset, vec![item], probed_len, tail)
+        } else {
+            if k + 1 == run.len() {
+                return Err("cannot learn volume article size from last segment alone".to_owned());
+            }
+            let part = probed_len;
+            let run_offset = body
+                .offset
+                .checked_sub((k as u64).saturating_mul(part))
+                .ok_or_else(|| "probed volume offset underflow".to_owned())?;
+            let last_size = if run.iter().all(|(_, s)| s.decoded) {
+                u64::from(last_seg.size)
+            } else {
+                let last_body =
+                    fetch_article(client, &last_seg.id, fetched, provider_errors).await?;
+                u64::try_from(last_body.data.len()).map_err(|_| "article too large".to_owned())?
+            };
+            if last_size == 0 || last_size > part || last_seg.end >= last_size {
+                return Err("probed trailing article does not fit recorded slice".to_owned());
+            }
+            let part_u32 = u32::try_from(part).map_err(|_| "article too large".to_owned())?;
+            let last_u32 = u32::try_from(last_size).map_err(|_| "article too large".to_owned())?;
+            let mut items: Vec<Segment> = run.iter().map(|(_, s)| segment(s)).collect();
+            for (i, item) in items.iter_mut().enumerate() {
+                item.size = if i + 1 == run.len() {
+                    last_u32
+                } else {
+                    part_u32
+                };
+            }
+            let span = ((run.len() - 1) as u64)
+                .checked_mul(part)
+                .and_then(|b| b.checked_add(last_size))
+                .ok_or_else(|| "volume span overflow".to_owned())?;
+            let tail = last_size - last_seg.end - 1;
+            (run_offset, items, span, tail)
+        };
+        let data_start = offset + first.start;
+        let data_end = offset
+            .checked_add(span)
+            .and_then(|e| e.checked_sub(tail))
+            .filter(|&e| e >= data_start)
+            .ok_or_else(|| "probed slice bounds overflow".to_owned())?;
+        total_data = total_data
+            .checked_add(data_end - data_start)
+            .ok_or_else(|| "file size overflow".to_owned())?;
+
+        let run_end = first_index + run.len();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < first_index)
+        {
+            missing_cursor += 1;
+        }
+        let mut run_missing = Vec::new();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < run_end)
+        {
+            if let Ok(idx) = usize::try_from(missing[missing_cursor])
+                && let Ok(local) = u32::try_from(idx - first_index)
+            {
+                run_missing.push(local);
+            }
+            missing_cursor += 1;
+        }
+        parts.push(FilePart {
+            segments: Segments {
+                items,
+                sizes_trusted: true,
+                missing: run_missing,
+                corrupt: Vec::new(),
+            },
+            offset,
+            data: ByteRange {
+                start: data_start,
+                end: data_end,
+            },
+            split_after: n + 1 < count,
+            proof: None,
+        });
+    }
+    if total_data != file_size {
+        return Err("probed slices do not add up to the file size".to_owned());
+    }
+    Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
 }
 
 #[cfg(test)]

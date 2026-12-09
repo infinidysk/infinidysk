@@ -58,6 +58,8 @@ pub struct HoleRun {
 pub struct FileMetadata {
     #[prost(int64, tag = "1")]
     pub file_size: i64,
+    #[prost(string, tag = "2")]
+    pub source_nzb_path: String,
     #[prost(int64, tag = "4")]
     pub created_at: i64,
     #[prost(int64, tag = "5")]

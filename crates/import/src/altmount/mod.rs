@@ -4,6 +4,7 @@
 //! altmount's config and metadata are the ones altmount saw, usually inside its
 //! container; [`Paths`] maps them into the folder as it is mounted here.
 
+mod apply;
 mod config;
 mod meta;
 mod proto;
@@ -13,8 +14,13 @@ use std::fs::File as FsFile;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+use sqlx::ConnectOptions as _;
+use sqlx::SqliteConnection;
+use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
+pub use self::apply::{InstallSettings, apply, apply_with_progress, read_settings};
+pub use self::config::Config;
 use self::meta::Stores;
 pub use self::meta::{Format, Outcome, Skip};
 pub use self::survey::{OLDEST_MIGRATION, Survey, survey};
@@ -68,8 +74,91 @@ pub enum Error {
     NoDatabase(PathBuf),
     #[error("reading the altmount database: {0}")]
     Db(#[from] sqlx::Error),
+    #[error("writing the import: {0}")]
+    Write(#[from] infinidysk_db::Error),
+    #[error("encoding an NZB or metadata blob: {0}")]
+    Blob(#[from] infinidysk_core::blob::Error),
     #[error("reading altmount metadata: {0}")]
     Task(#[from] tokio::task::JoinError),
+    #[error("PostgreSQL altmount installs are not supported yet")]
+    PostgresNotSupported,
+    #[error(
+        "altmount database migration {0} is too old; upgrade altmount to migration {OLDEST_MIGRATION} or later first"
+    )]
+    TooOld(i64),
+    #[error("import strategy NONE is not supported; switch altmount to SYMLINK or STRM first")]
+    UnsupportedStrategy,
+}
+
+/// Removes a temporary directory on drop, even if an async task is cancelled.
+struct TempDir(PathBuf);
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Read-only connection to a stopped altmount SQLite database without mutating the source
+/// folder. Uses `immutable=true` when no `-wal` sidecar exists, and a drop-cleaned temp
+/// snapshot when `-wal` is present so committed WAL rows are preserved.
+pub(super) struct SourceDb {
+    pub(super) conn: SqliteConnection,
+    _snapshot: Option<TempDir>,
+}
+
+impl SourceDb {
+    pub(super) async fn open(path: &Path) -> Result<Self, Error> {
+        if !path.is_file() {
+            return Err(Error::NoDatabase(path.to_owned()));
+        }
+        let wal_path = {
+            let mut os = path.as_os_str().to_owned();
+            os.push("-wal");
+            PathBuf::from(os)
+        };
+        let snapshot = if wal_path.is_file() {
+            let dir =
+                std::env::temp_dir().join(format!("infinidysk-altmount-db-{}", Uuid::new_v4()));
+            std::fs::create_dir_all(&dir).map_err(|_| Error::NoDatabase(path.to_owned()))?;
+            let guard = TempDir(dir);
+            let name = path
+                .file_name()
+                .ok_or_else(|| Error::NoDatabase(path.to_owned()))?;
+            let copy_if_present = |suffix: &str| -> std::io::Result<()> {
+                let mut src = path.as_os_str().to_owned();
+                src.push(suffix);
+                let src = PathBuf::from(src);
+                if src.is_file() {
+                    let mut dst = name.to_owned();
+                    dst.push(suffix);
+                    std::fs::copy(&src, guard.0.join(dst))?;
+                }
+                Ok(())
+            };
+            std::fs::copy(path, guard.0.join(name))
+                .map_err(|_| Error::NoDatabase(path.to_owned()))?;
+            copy_if_present("-wal").map_err(|_| Error::NoDatabase(path.to_owned()))?;
+            copy_if_present("-shm").map_err(|_| Error::NoDatabase(path.to_owned()))?;
+            Some((guard, name.to_owned()))
+        } else {
+            None
+        };
+        let options = match &snapshot {
+            Some((guard, name)) => SqliteConnectOptions::new()
+                .filename(guard.0.join(name))
+                .read_only(true),
+            None => SqliteConnectOptions::new()
+                .filename(path)
+                .read_only(true)
+                .immutable(true),
+        };
+        let conn = options.connect().await?;
+        Ok(Self {
+            conn,
+            _snapshot: snapshot.map(|(guard, _)| guard),
+        })
+    }
 }
 
 /// Maps altmount's paths into its folder as mounted here.
@@ -132,6 +221,15 @@ pub struct File {
     /// An id was recorded that is no UUID.
     pub bad_id: bool,
     pub outcome: Outcome,
+    /// Unix seconds from `.meta`, or `0` when absent.
+    pub(super) created_at: i64,
+    pub(super) release_date: i64,
+    /// v3 shared `.nzbz` store path (as altmount saw it).
+    pub(super) store_ref: String,
+    /// Original `.nzb` path recorded in `.meta` (as altmount saw it).
+    pub(super) source_nzb_path: String,
+    /// Kept only when `outcome` is [`Outcome::Probe`] so `apply` does not reread the file.
+    pub(super) probe_meta: Option<proto::FileMetadata>,
 }
 
 /// Every virtual file under altmount's metadata root, in path order. Symlinks and
@@ -218,6 +316,11 @@ impl Walk {
                     id: None,
                     bad_id: false,
                     outcome: Outcome::Failed(reason),
+                    created_at: 0,
+                    release_date: 0,
+                    store_ref: String::new(),
+                    source_nzb_path: String::new(),
+                    probe_meta: None,
                 };
             }
         };
@@ -237,12 +340,23 @@ impl Walk {
         let id = recorded
             .as_deref()
             .and_then(|s| Uuid::parse_str(s.trim()).ok());
+        let outcome = meta::convert(format, &meta, &mut self.stores, &self.paths);
+        let created_at = meta.created_at;
+        let release_date = meta.release_date;
+        let store_ref = meta.store_ref.clone();
+        let source_nzb_path = meta.source_nzb_path.clone();
+        let probe_meta = matches!(outcome, Outcome::Probe).then_some(meta);
         File {
             path,
             format: Some(format),
             id,
             bad_id: recorded.is_some() && id.is_none(),
-            outcome: meta::convert(format, &meta, &mut self.stores, &self.paths),
+            outcome,
+            created_at,
+            release_date,
+            store_ref,
+            source_nzb_path,
+            probe_meta,
         }
     }
 }
@@ -259,6 +373,11 @@ impl Iterator for Walk {
                     id: None,
                     bad_id: false,
                     outcome: Outcome::Failed("a folder or file name could not be read"),
+                    created_at: 0,
+                    release_date: 0,
+                    store_ref: String::new(),
+                    source_nzb_path: String::new(),
+                    probe_meta: None,
                 });
             }
             if let Some((meta_path, path)) = self.files.pop() {
