@@ -1100,6 +1100,23 @@ async fn import_queue(
     .fetch_all(&mut *conn)
     .await?;
 
+    // History IDs, persisted or still to import on a later resume, are taken: a pending job
+    // that reuses one could never finish, because its history row would collide.
+    let mut history_ids: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
+    let source_history: Vec<String> = sqlx::query_scalar(
+        "SELECT download_id FROM import_history \
+         WHERE download_id IS NOT NULL AND download_id != ''",
+    )
+    .fetch_all(&mut *conn)
+    .await?;
+    history_ids.extend(
+        source_history
+            .iter()
+            .map(|raw| raw.trim())
+            .filter(|raw| !raw.is_empty())
+            .map(parse_job_id),
+    );
+
     let mut claimed_source_ids: HashSet<JobId> = HashSet::new();
     let mut legacy_ids = Vec::new();
     let mut count = 0u64;
@@ -1108,12 +1125,13 @@ async fn import_queue(
         let fallback_id = JobId(deterministic_uuid("altmount:queue", &row.nzb_path));
         let (id, external_id) = if let Some(raw) = raw_download_id {
             let candidate = parse_job_id(raw);
-            if claimed_source_ids.insert(candidate) {
+            if !history_ids.contains(&candidate) && claimed_source_ids.insert(candidate) {
                 let ext = (raw != candidate.to_string()).then(|| raw.to_owned());
                 (candidate, ext)
             } else {
-                // Two distinct pending NZBs share a download_id; assign a stable
-                // per-path ID so the second job is neither dropped nor collides.
+                // Two distinct pending NZBs share a download_id, or a finished job already
+                // owns it; assign a stable per-path ID so this job is neither dropped nor
+                // collides.
                 claimed_source_ids.insert(fallback_id);
                 (fallback_id, None)
             }

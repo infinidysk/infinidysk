@@ -879,6 +879,48 @@ async fn resume_recovers_history_nzb_and_reports_unreadable_queued_nzb() {
 }
 
 #[tokio::test]
+async fn a_pending_job_reusing_a_history_id_gets_its_own_id() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+    std::fs::create_dir_all(dir.join(".nzbs/tv")).unwrap();
+    std::fs::write(dir.join(".nzbs/tv/3.nzb"), SAMPLE_NZB).unwrap();
+    let history_job: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
+    let mut am_db = SqliteConnectOptions::new()
+        .filename(dir.join("altmount.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("UPDATE import_queue SET download_id = $1 WHERE status = 'pending'")
+        .bind(history_job.0.to_string())
+        .execute(&mut am_db)
+        .await
+        .unwrap();
+    drop(am_db);
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.history, 1);
+    assert_eq!(imported.queued, 1);
+    assert_eq!(imported.retryable_failures, 0);
+    let queue = db.queue().await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_ne!(queue[0].id, history_job);
+    assert!(db.history_ids(false).await.unwrap().contains(&history_job));
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn provider_error_keeps_probe_file_retryable_while_committing_independent_files() {
     let plain = Corpus::generate(1, 5, ARTICLE).data[..5 * ARTICLE - 100].to_vec();
     let vol1 = Corpus::generate(2, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
