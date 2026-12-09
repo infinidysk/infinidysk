@@ -1090,7 +1090,10 @@ async fn probe_multipart(
                 u64::try_from(last_body.data.len())
                     .map_err(|_| ProbeError::permanent("article too large"))?
             };
-            if last_size == 0 || last_size > part {
+            // A v3 decoded size is what altmount recorded for that article, so it may be
+            // larger than the probed head; only sizes we derived must fit the head's size.
+            let known_size = has_store && last_seg.decoded;
+            if last_size == 0 || (!known_size && last_size > part) {
                 return Err(ProbeError::permanent(
                     "probed trailing article does not fit recorded slice",
                 ));
@@ -1822,6 +1825,69 @@ mod tests {
         };
         let sizes: Vec<u32> = mp.parts[0].segments.items.iter().map(|s| s.size).collect();
         assert_eq!(sizes, [4096, 3072, 5120, 4096]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_keeps_a_recorded_trailing_size_larger_than_the_head() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, placed};
+        // The member takes the first two articles of a three-article entry. The probed
+        // head is smaller than the recorded decoded size of the trailing article.
+        let decoded = [3072i64, 4096];
+        let vol = Corpus::generate(17, 9, 1024).data;
+        let server = LoopbackServer::start([
+            placed("lt-0@loopback", 1, 3, vol.len(), 0, &vol[..3072]),
+            placed("lt-1@loopback", 2, 3, vol.len(), 3072, &vol[3072..7168]),
+        ])
+        .await
+        .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..3)
+                    .map(|i| NzbSeg {
+                        id: format!("lt-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 6000,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let meta_in = v3(
+            decoded
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| SegmentRef {
+                    store_index: i64::try_from(i).unwrap(),
+                    start_offset: 0,
+                    end_offset: d - 1,
+                    decoded_bytes: d,
+                })
+                .collect(),
+            Vec::new(),
+            decoded.iter().sum(),
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        let sizes: Vec<u32> = mp.parts[0].segments.items.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [3072, 4096]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
