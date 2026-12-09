@@ -155,6 +155,7 @@ impl Config {
                 nickname: p.nickname,
                 storage_group: p.storage_group,
                 byte_limit: p.byte_limit,
+                quota_period_hours: None,
                 proxy_url: None,
                 retention_days: None,
             })
@@ -337,5 +338,43 @@ mod tests {
             Some("api.categories")
         );
         assert_eq!(overlay_key("MOUNT_DIR"), None);
+    }
+
+    #[test]
+    fn quota_used_combines_offset_with_matching_tracked_bytes() {
+        let id = Uuid::now_v7();
+        let cfg = Config {
+            values: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            admin: None,
+            quota_used: BTreeMap::from([(id.simple().to_string(), (500, 1000))]),
+            provider_offsets: BTreeMap::from([(id, (250, 1000))]),
+        };
+        let p = Provider {
+            provider_id: id,
+            kind: ProviderKind::Pooled,
+            host: "news.example.net".to_owned(),
+            port: 563,
+            use_ssl: true,
+            skip_tls_verification: false,
+            user: String::new(),
+            pass: String::new(),
+            max_connections: 10,
+            priority: 0,
+            pipelining_depth: None,
+            nickname: None,
+            storage_group: String::new(),
+            byte_limit: Some(10_000),
+            quota_period_hours: None,
+            proxy_url: None,
+            retention_days: None,
+        };
+        assert_eq!(cfg.quota_used(&p), 750);
+
+        let stale = Config {
+            quota_used: BTreeMap::from([(id.simple().to_string(), (500, 999))]),
+            ..cfg
+        };
+        assert_eq!(stale.quota_used(&p), 250);
     }
 }

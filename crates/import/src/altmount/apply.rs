@@ -10,6 +10,7 @@ use infinidysk_db::{
     Db, HealthState, HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, now_ms,
 };
 use infinidysk_nntp::Client;
+use jiff::Timestamp;
 use sha2::{Digest as _, Sha256};
 use tokio::sync::mpsc;
 use uuid::Uuid;
@@ -27,15 +28,29 @@ const MAX_NZB_BYTES: u64 = 256 << 20;
 /// Bounded channel between the blocking `.meta` walker and the async DB writer.
 const WALK_CHANNEL: usize = 64;
 
-/// SQLite UTC datetime text to Unix milliseconds.
-macro_rules! utc_ms {
-    ($column:literal) => {
-        concat!(
-            "CAST(ROUND((julianday(",
-            $column,
-            ") - 2440587.5) * 86400000) AS INTEGER)"
-        )
+/// Parses timestamps written by SQLite (`YYYY-MM-DD HH:MM:SS`) or Go's `mattn/go-sqlite3`
+/// driver (`YYYY-MM-DD HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]` or `... +0000 UTC`).
+pub(super) fn parse_timestamp(raw: &str) -> Option<i64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Ok(ts) = s.parse::<Timestamp>() {
+        return Some(ts.as_millisecond());
+    }
+    let s = s.split(" m=").next().unwrap_or(s).trim();
+    let mut parts = s.split_whitespace();
+    let date = parts.next()?;
+    let time = parts.next()?;
+    let offset = parts.next();
+    let iso = match offset {
+        None => format!("{date}T{time}Z"),
+        Some(off) if off.len() == 5 && (off.starts_with('+') || off.starts_with('-')) => {
+            format!("{date}T{time}{}:{}", &off[..3], &off[3..])
+        }
+        Some(off) => format!("{date}T{time}{off}"),
     };
+    iso.parse::<Timestamp>().ok().map(Timestamp::as_millisecond)
 }
 
 /// Settings and hashed STRM keys read from a stopped altmount install.
@@ -99,8 +114,8 @@ fn sha256_hex(s: &str) -> String {
 struct HealthRow {
     file_path: String,
     status: String,
-    last_checked: Option<i64>,
-    scheduled_check_at: Option<i64>,
+    last_checked: Option<String>,
+    scheduled_check_at: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -110,17 +125,18 @@ struct HistoryRow {
     file_size: Option<i64>,
     virtual_path: String,
     category: Option<String>,
-    completed_at: Option<i64>,
+    completed_at: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
 struct QueueRow {
     download_id: Option<String>,
     nzb_path: String,
+    status: String,
     category: Option<String>,
     priority: i64,
     file_size: Option<i64>,
-    created_at: Option<i64>,
+    created_at: Option<String>,
 }
 
 /// Imports the stopped altmount install at `dir` (which altmount saw as `seen_as`) into
@@ -175,19 +191,17 @@ pub async fn apply_with_progress(
         return Err(Error::TooOld(version));
     }
 
-    let health_rows: Vec<HealthRow> = sqlx::query_as(concat!(
-        "SELECT file_path, status, ",
-        utc_ms!("last_checked"),
-        " AS last_checked, ",
-        utc_ms!("scheduled_check_at"),
-        " AS scheduled_check_at FROM file_health"
-    ))
+    let health_rows: Vec<HealthRow> = sqlx::query_as(
+        "SELECT file_path, status, CAST(last_checked AS TEXT) AS last_checked, \
+         CAST(scheduled_check_at AS TEXT) AS scheduled_check_at FROM file_health",
+    )
     .fetch_all(&mut source.conn)
     .await?;
     let health_map: HashMap<String, HealthRow> = health_rows
         .into_iter()
         .map(|row| (normalize_virtual_path(&row.file_path), row))
         .collect();
+    let complete_prefix = config.complete_dir_prefix().map(str::to_owned);
 
     let (total_files, patches, patches_incomplete) = {
         let root_c = root.clone();
@@ -279,7 +293,9 @@ pub async fn apply_with_progress(
             }
         };
 
-        let Some((parent_parts, file_name)) = split_content_path(&file.path) else {
+        let Some((parent_parts, file_name)) =
+            split_content_path(&file.path, complete_prefix.as_deref())
+        else {
             done.skip(file.path, "invalid virtual path".to_owned());
             continue;
         };
@@ -389,7 +405,14 @@ pub async fn apply_with_progress(
     });
 
     progress(Progress::counting(Stage::Finishing));
-    done.history = import_history(&mut source.conn, db, &path_to_nzb, now).await?;
+    done.history = import_history(
+        &mut source.conn,
+        db,
+        &path_to_nzb,
+        complete_prefix.as_deref(),
+        now,
+    )
+    .await?;
     done.queued = import_queue(&mut source.conn, db, &paths, now).await?;
     Ok(done)
 }
@@ -398,8 +421,26 @@ fn normalize_virtual_path(path: &str) -> String {
     path.trim_matches('/').to_owned()
 }
 
-fn split_content_path(virtual_path: &str) -> Option<(Vec<String>, String)> {
-    let parts: Vec<&str> = virtual_path.split('/').filter(|p| !p.is_empty()).collect();
+/// Strips `complete_prefix` (from `sabnzbd.complete_dir`, e.g. `"complete"`) from a
+/// virtual path so `/content/<category>/<release>/<file>` stays category-rooted while
+/// `legacy_paths` keeps the full original virtual path.
+fn strip_complete_prefix<'a>(virtual_path: &'a str, complete_prefix: Option<&str>) -> &'a str {
+    let path = virtual_path.trim_matches('/');
+    let Some(prefix) = complete_prefix.filter(|p| !p.is_empty()) else {
+        return path;
+    };
+    path.strip_prefix(prefix)
+        .and_then(|rest| rest.strip_prefix('/'))
+        .filter(|rest| !rest.is_empty())
+        .unwrap_or(path)
+}
+
+fn split_content_path(
+    virtual_path: &str,
+    complete_prefix: Option<&str>,
+) -> Option<(Vec<String>, String)> {
+    let trimmed = strip_complete_prefix(virtual_path, complete_prefix);
+    let parts: Vec<&str> = trimmed.split('/').filter(|p| !p.is_empty()).collect();
     if parts.is_empty()
         || parts
             .iter()
@@ -540,8 +581,11 @@ fn file_health_status(
     {
         return HealthStatus {
             state: HealthState::Healthy,
-            last_check: row.last_checked,
-            next_check: cap_next_check(row.scheduled_check_at, now),
+            last_check: row.last_checked.as_deref().and_then(parse_timestamp),
+            next_check: cap_next_check(
+                row.scheduled_check_at.as_deref().and_then(parse_timestamp),
+                now,
+            ),
             ..HealthStatus::default()
         };
     }
@@ -575,6 +619,7 @@ async fn import_history(
     conn: &mut sqlx::SqliteConnection,
     db: &Db,
     path_to_nzb: &HashMap<String, BlobId>,
+    complete_prefix: Option<&str>,
     now: i64,
 ) -> Result<u64, Error> {
     struct Group {
@@ -585,12 +630,11 @@ async fn import_history(
         paths: Vec<String>,
     }
     let finished: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
-    let rows: Vec<HistoryRow> = sqlx::query_as(concat!(
-        "SELECT download_id, nzb_name, file_size, virtual_path, category, ",
-        utc_ms!("completed_at"),
-        " AS completed_at FROM import_history \
-         WHERE download_id IS NOT NULL AND download_id != ''"
-    ))
+    let rows: Vec<HistoryRow> = sqlx::query_as(
+        "SELECT download_id, nzb_name, file_size, virtual_path, category, \
+         CAST(completed_at AS TEXT) AS completed_at FROM import_history \
+         WHERE download_id IS NOT NULL AND download_id != ''",
+    )
     .fetch_all(&mut *conn)
     .await?;
 
@@ -605,7 +649,11 @@ async fn import_history(
             .and_then(|b| u64::try_from(b).ok())
             .unwrap_or(0);
         let vpath = normalize_virtual_path(&row.virtual_path);
-        let ts = row.completed_at.unwrap_or(now);
+        let ts = row
+            .completed_at
+            .as_deref()
+            .and_then(parse_timestamp)
+            .unwrap_or(now);
         groups
             .entry(key)
             .and_modify(|g| {
@@ -636,7 +684,7 @@ async fn import_history(
         let nzb_blob = group.paths.iter().find_map(|p| path_to_nzb.get(p).copied());
         let mut parent_dirs: HashSet<String> = HashSet::new();
         for p in &group.paths {
-            if let Some((dirs, _)) = split_content_path(p) {
+            if let Some((dirs, _)) = split_content_path(p, complete_prefix) {
                 parent_dirs.insert(format!("/content/{}", dirs.join("/")));
             }
         }
@@ -673,6 +721,16 @@ async fn import_history(
     Ok(write_history(db, &entries).await?)
 }
 
+/// Maps altmount `QueuePriority` (1=High, 2=Normal, 3=Low) to SABnzbd/infinidysk
+/// priority (1=High, 0=Normal, -1=Low).
+const fn map_queue_priority(altmount_priority: i64) -> i16 {
+    match altmount_priority {
+        1 => 1,
+        3 => -1,
+        _ => 0,
+    }
+}
+
 async fn import_queue(
     conn: &mut sqlx::SqliteConnection,
     db: &Db,
@@ -680,12 +738,11 @@ async fn import_queue(
     now: i64,
 ) -> Result<u64, Error> {
     let queued: HashSet<JobId> = db.queue().await?.into_iter().map(|q| q.id).collect();
-    let rows: Vec<QueueRow> = sqlx::query_as(concat!(
-        "SELECT download_id, nzb_path, category, priority, file_size, ",
-        utc_ms!("created_at"),
-        " AS created_at FROM import_queue \
-         WHERE status IN ('pending', 'processing') ORDER BY priority ASC, id ASC"
-    ))
+    let rows: Vec<QueueRow> = sqlx::query_as(
+        "SELECT download_id, nzb_path, status, category, priority, file_size, \
+         CAST(created_at AS TEXT) AS created_at FROM import_queue \
+         WHERE status IN ('pending', 'processing', 'paused') ORDER BY priority ASC, id ASC",
+    )
     .fetch_all(&mut *conn)
     .await?;
 
@@ -716,7 +773,11 @@ async fn import_queue(
             .to_owned();
         let job = QueueEntry {
             id,
-            created_at: row.created_at.unwrap_or(now),
+            created_at: row
+                .created_at
+                .as_deref()
+                .and_then(parse_timestamp)
+                .unwrap_or(now),
             file_name,
             job_name,
             category: row
@@ -725,7 +786,7 @@ async fn import_queue(
                 .and_then(non_empty)
                 .unwrap_or(UNCATEGORIZED)
                 .to_owned(),
-            priority: i16::try_from(row.priority).unwrap_or_default(),
+            priority: map_queue_priority(row.priority),
             post_processing: 0,
             nzb_blob: BlobId::new(),
             nzb_size: raw.len() as u64,
@@ -733,7 +794,7 @@ async fn import_queue(
                 .file_size
                 .and_then(|b| u64::try_from(b).ok())
                 .unwrap_or_default(),
-            paused: false,
+            paused: row.status.eq_ignore_ascii_case("paused"),
             retry_at: None,
             attempts: 0,
             stuck_count: 0,
@@ -744,4 +805,44 @@ async fn import_queue(
         count += 1;
     }
     Ok(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_sqlite_and_go_driver_timestamps() {
+        let expected = "2026-12-08T03:08:18Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        assert_eq!(parse_timestamp("2026-12-08 03:08:18"), Some(expected));
+        assert_eq!(parse_timestamp("2026-12-08T03:08:18Z"), Some(expected));
+        assert_eq!(
+            parse_timestamp("2026-12-08 03:08:18.000000+00:00"),
+            Some(expected)
+        );
+        assert_eq!(parse_timestamp("2026-12-07 20:08:18-07:00"), Some(expected));
+        assert_eq!(
+            parse_timestamp("2026-12-08 03:08:18 +0000 UTC m=+1.234"),
+            Some(expected)
+        );
+        assert_eq!(parse_timestamp(""), None);
+    }
+
+    #[test]
+    fn maps_altmount_priorities_and_complete_dir_prefix() {
+        assert_eq!(map_queue_priority(1), 1);
+        assert_eq!(map_queue_priority(2), 0);
+        assert_eq!(map_queue_priority(3), -1);
+        assert_eq!(
+            split_content_path("complete/tv/1/1.mkv", Some("complete")),
+            Some((vec!["tv".to_owned(), "1".to_owned()], "1.mkv".to_owned()))
+        );
+        assert_eq!(
+            split_content_path("tv/1/1.mkv", Some("complete")),
+            Some((vec!["tv".to_owned(), "1".to_owned()], "1.mkv".to_owned()))
+        );
+    }
 }

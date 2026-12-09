@@ -577,13 +577,19 @@ fn providers(
                 .and_then(|b| u64::try_from(b).ok())
                 .filter(|b| *b > 0)
                 .map(|b| {
-                    notes.push(format!(
-                        "provider {name}: download limit carried over as a prepaid block; \
-                         make it monthly if it resets"
-                    ));
+                    let period = match p.quota_period_hours {
+                        Some(h) if (672..=744).contains(&h) => QuotaPeriod::Monthly,
+                        _ => {
+                            notes.push(format!(
+                                "provider {name}: download limit carried over as a prepaid block; \
+                                 make it monthly if it resets"
+                            ));
+                            QuotaPeriod::Block
+                        }
+                    };
                     Quota {
                         gb: u32::try_from(b.div_ceil(1_000_000_000)).unwrap_or(u32::MAX),
-                        period: QuotaPeriod::Block,
+                        period,
                         reset_day: 1,
                     }
                 });
@@ -704,7 +710,9 @@ pub fn altmount_settings(
     if let Some(n) = cfg.import.max_processor_workers {
         s.queue.concurrency = u8::try_from(n.clamp(1, 10)).unwrap_or(s.queue.concurrency);
     }
-    s.health.enabled = cfg.health.enabled;
+    if let Some(on) = cfg.health.enabled {
+        s.health.enabled = on;
+    }
     if cfg.strategy().eq_ignore_ascii_case("strm") {
         s.imports.strategy = ImportStrategy::Strm;
         if let Some(dir) = cfg
@@ -732,6 +740,13 @@ pub fn altmount_settings(
     let mut quota_used = Vec::new();
     s.providers = providers(cfg.model_providers(), |_| 0, &mut quota_used, &mut notes);
     s.arr_instances = arr_instances(cfg.model_arr_instances(), &mut notes);
+    if cfg.readarr_count() > 0 {
+        notes.push(format!(
+            "Readarr ({} instance(s)) not carried over: infinidysk no longer supports Readarr; \
+             add Chaptarr under Settings → Automation → Arr instances instead",
+            cfg.readarr_count()
+        ));
+    }
     keep_valid(&mut s, &mut notes, default_cache_dir);
     notes.push(
         "accounts are not carried over from altmount; create the admin account on first visit"
@@ -2593,6 +2608,7 @@ mod tests {
             nickname: None,
             storage_group: String::new(),
             byte_limit: None,
+            quota_period_hours: None,
             proxy_url: None,
             retention_days: None,
         }
@@ -2671,6 +2687,7 @@ mod tests {
             nickname: None,
             storage_group: group.to_owned(),
             byte_limit: limit,
+            quota_period_hours: None,
             proxy_url: None,
             retention_days: None,
         };
@@ -2849,7 +2866,6 @@ import:
   import_dir: /strm
   max_processor_workers: 4
 health:
-  enabled: true
   library_dir: /library
 mount_path: /mnt/altmount/
 sabnzbd:
@@ -2879,6 +2895,8 @@ providers:
     is_backup_provider: false
     proxy_url: socks5://proxy:1080
     max_article_age_days: 100
+    quota_bytes: 500000000000
+    quota_period_hours: 720
   - id: backup
     host: custom.example.net
     port: 119
@@ -2888,6 +2906,7 @@ providers:
     tls: false
     insecure_tls: true
     is_backup_provider: true
+    quota_bytes: 100000000000
 ";
         let config = infinidysk_import::altmount::Config::parse(yaml).unwrap();
         let install = infinidysk_import::altmount::InstallSettings {
@@ -2906,7 +2925,11 @@ providers:
         assert_eq!(up.settings.webdav.password.0, "davpassword123");
         assert_eq!(up.settings.mount.dir, "/mnt/altmount");
         assert_eq!(up.settings.queue.concurrency, 4);
-        assert!(up.settings.health.enabled);
+        // Omitted health.enabled preserves our default instead of forcing it off.
+        assert_eq!(
+            up.settings.health.enabled,
+            Settings::default().health.enabled
+        );
         assert_eq!(up.settings.imports.strategy, ImportStrategy::Strm);
         assert_eq!(up.settings.imports.strm_dir, "/strm");
         assert_eq!(up.settings.imports.library_dirs.len(), 1);
@@ -2914,13 +2937,116 @@ providers:
 
         assert_eq!(up.settings.providers.len(), 2);
         assert_eq!(up.settings.providers[0].priority, 0);
+        assert_eq!(
+            up.settings.providers[0].quota,
+            Some(Quota {
+                gb: 500,
+                period: QuotaPeriod::Monthly,
+                reset_day: 1,
+            })
+        );
         assert_eq!(up.settings.providers[1].priority, 1);
+        assert_eq!(
+            up.settings.providers[1].quota,
+            Some(Quota {
+                gb: 100,
+                period: QuotaPeriod::Block,
+                reset_day: 1,
+            })
+        );
         assert!(up.notes.iter().any(|n| n.contains("per-provider proxy")));
         assert!(up.notes.iter().any(|n| n.contains("retention limit")));
         assert!(up.notes.iter().any(|n| n.contains("TLS certificates")));
 
-        assert_eq!(up.settings.arr_instances.len(), 2);
+        // Readarr is dropped with a note instead of mapped to Chaptarr.
+        assert_eq!(up.settings.arr_instances.len(), 1);
         assert_eq!(up.settings.arr_instances[0].profile, ArrProfile::Radarr);
-        assert_eq!(up.settings.arr_instances[1].profile, ArrProfile::Chaptarr);
+        assert!(up.notes.iter().any(|n| n.contains("Readarr")));
+    }
+
+    #[tokio::test]
+    async fn altmount_end_to_end_startup_import_and_restart_after_done() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        fn copy_dir(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy_dir(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), target).unwrap();
+                }
+            }
+        }
+
+        let fixtures =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
+        let work = std::env::temp_dir().join(format!("infinidysk-am-e2e-{}", Uuid::new_v4()));
+        let src = work.join("altmount");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        copy_dir(&fixtures, &src);
+        // Remove the two Probe files so no live provider is needed.
+        std::fs::remove_file(src.join("metadata/tv/1/4.mkv.meta")).unwrap();
+        std::fs::remove_file(src.join("metadata/tv/3/11.mkv.meta")).unwrap();
+        let sql = std::fs::read_to_string(src.join("altmount.sql")).unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        drop(raw_db);
+
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let vars = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src.display()),
+        )];
+        let cache = work.join("cache").to_string_lossy().into_owned();
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_eq!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"done\"")
+        );
+        assert!(cfg.contains_key(REPORT_KEY));
+        let paths: AltmountPaths = serde_json::from_str(&cfg[ALTMOUNT_PATHS_KEY]).unwrap();
+        assert_eq!(paths.mount_dir, "/mnt/altmount");
+        let strm: AltmountStrm = serde_json::from_str(&cfg[ALTMOUNT_STRM_KEY]).unwrap();
+        assert_eq!(strm.key_hashes.len(), 1);
+        assert!(!cfg[ALTMOUNT_STRM_KEY].contains("fixture-api-key"));
+
+        let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache.clone())
+            .await
+            .unwrap();
+        assert_eq!(store.settings().sab.api_key.0, "fixture-api-key");
+        assert_eq!(
+            store.settings().health.unowned_action,
+            UnownedAction::ActionNeeded
+        );
+        assert!(db.legacy_path("tv/1/1.mkv").await.unwrap().is_some());
+
+        // Second start with INFINIDYSK_IMPORT_FROM still set is a clean no-op.
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        std::fs::remove_dir_all(work).unwrap();
     }
 }

@@ -32,6 +32,8 @@ const MAX_SEGMENTS: usize = 1_000_000;
 const MAX_PROTO_FIELDS: usize = MAX_SEGMENTS + 4096;
 /// Maximum aggregate Message-ID bytes cloned while expanding a single file.
 const MAX_ID_BYTES: usize = 64 << 20;
+/// Maximum article probe attempts per segment run before treating a dead file as unreadable.
+const MAX_PROBE_ATTEMPTS: usize = 5;
 
 /// Counts fields in a protobuf wire buffer (and optionally one nested level of a given
 /// length-delimited tag) without allocating, rejecting inputs past `MAX_PROTO_FIELDS`.
@@ -688,10 +690,15 @@ async fn probe_plain(
 ) -> Result<FileMeta, String> {
     let n = segs.len();
     let mut probed = None;
+    let mut attempts = 0usize;
     for (i, s) in segs.iter().enumerate() {
         if s.id.starts_with(PLACEHOLDER) {
             continue;
         }
+        if attempts >= MAX_PROBE_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
         if let Ok(body) = fetch_article(client, &s.id, fetched, provider_errors).await {
             probed = Some((i, body));
             break;
@@ -790,10 +797,15 @@ async fn probe_multipart(
         let (first_index, first) = run[0];
         let last_seg = run.last().map_or(first, |(_, s)| *s);
         let mut probed = None;
+        let mut attempts = 0usize;
         for (k, (_, s)) in run.iter().enumerate() {
             if s.id.starts_with(PLACEHOLDER) {
                 continue;
             }
+            if attempts >= MAX_PROBE_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
             if let Ok(body) = fetch_article(client, &s.id, fetched, provider_errors).await {
                 probed = Some((k, body));
                 break;

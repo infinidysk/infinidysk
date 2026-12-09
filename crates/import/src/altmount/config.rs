@@ -77,7 +77,7 @@ pub struct Import {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 pub struct Health {
-    pub enabled: bool,
+    pub enabled: Option<bool>,
     pub library_dir: Option<String>,
 }
 
@@ -154,6 +154,8 @@ pub struct ProviderConfig {
     pub is_backup_provider: Option<bool>,
     pub storage_group: String,
     pub max_article_age_days: Option<i64>,
+    pub quota_bytes: Option<i64>,
+    pub quota_period_hours: Option<i64>,
 }
 
 impl Config {
@@ -259,7 +261,8 @@ impl Config {
                         .or_else(|| non_empty(&p.id))
                         .map(str::to_owned),
                     storage_group: p.storage_group.trim().to_owned(),
-                    byte_limit: None,
+                    byte_limit: p.quota_bytes.filter(|&b| b > 0),
+                    quota_period_hours: p.quota_period_hours.filter(|&h| h > 0),
                     proxy_url: non_empty(&p.proxy_url).map(str::to_owned),
                     retention_days: p.max_article_age_days.filter(|&d| d > 0),
                 }
@@ -267,14 +270,15 @@ impl Config {
             .collect()
     }
 
-    /// Arr instances from all six per-type lists mapped into the neutral [`ArrInstance`] list.
+    /// Supported Arr instances mapped into the neutral [`ArrInstance`] list.
+    /// Readarr is excluded (infinidysk dropped Readarr support); callers inspect
+    /// [`Self::readarr_count`] to add a migration note.
     #[must_use]
     pub fn model_arr_instances(&self) -> Vec<(ArrKind, ArrInstance)> {
         [
             (ArrKind::Radarr, &self.arrs.radarr),
             (ArrKind::Sonarr, &self.arrs.sonarr),
             (ArrKind::Lidarr, &self.arrs.lidarr),
-            (ArrKind::Chaptarr, &self.arrs.readarr),
             (ArrKind::Whisparr, &self.arrs.whisparr),
             (ArrKind::Sportarr, &self.arrs.sportarr),
         ]
@@ -293,6 +297,19 @@ impl Config {
             })
         })
         .collect()
+    }
+
+    /// Number of configured Readarr instances (not carried over).
+    #[must_use]
+    pub fn readarr_count(&self) -> usize {
+        self.arrs.readarr.len()
+    }
+
+    /// Configured `sabnzbd.complete_dir` prefix trimmed of slashes, or `None` when root/empty.
+    #[must_use]
+    pub fn complete_dir_prefix(&self) -> Option<&str> {
+        let trimmed = self.sabnzbd.complete_dir.trim().trim_matches('/');
+        (!trimmed.is_empty()).then_some(trimmed)
     }
 }
 

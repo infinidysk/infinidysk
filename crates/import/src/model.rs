@@ -20,6 +20,8 @@ pub struct Provider {
     pub nickname: Option<String>,
     pub storage_group: String,
     pub byte_limit: Option<i64>,
+    /// Quota reset period in hours when the source specifies one (e.g. ~720h = monthly).
+    pub quota_period_hours: Option<i64>,
     /// Per-provider proxy URL (dropped with a note: infinidysk uses one app-wide SOCKS5 proxy).
     pub proxy_url: Option<String>,
     /// Per-provider retention limit in days (dropped with a note).

@@ -485,6 +485,12 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     assert_eq!(entry[0].0.total_bytes, 20380 + 24496);
     assert!(entry[0].0.download_dir.is_some());
 
+    // Queued job 3 had altmount priority 1 (High) -> SAB priority 1, not paused.
+    let queue = db.queue().await.unwrap();
+    assert_eq!(queue.len(), 1);
+    assert_eq!(queue[0].priority, 1);
+    assert!(!queue[0].paused);
+
     // Running apply a second time resumes cleanly with zero duplicates and zero fetches.
     let second = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
@@ -598,6 +604,49 @@ async fn apply_probes_v1_members_and_marks_patched_files_due_now() {
         .unwrap();
     assert_eq!(settings.sab_api_key.as_deref(), Some("fixture-api-key"));
     assert_eq!(settings.strm_key_hashes, [sha256_hex("fixture-api-key")]);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn apply_strips_complete_dir_and_caps_dead_file_probes() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+
+    // Move metadata under `complete/` and set `complete_dir: '/complete'`.
+    let complete = dir.join("metadata/complete");
+    std::fs::create_dir_all(&complete).unwrap();
+    std::fs::rename(dir.join("metadata/tv"), complete.join("tv")).unwrap();
+    let cfg = std::fs::read_to_string(dir.join("config.yaml"))
+        .unwrap()
+        .replace("complete_dir: '/'", "complete_dir: '/complete'");
+    std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+
+    // Update 11.mkv (raw-NZB Probe file) to stay under complete/tv/3/11.mkv.meta;
+    // with an empty NNTP server, probing 4.mkv and 11.mkv must cap at 5 attempts per run.
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    // 1.mkv lands under /content/tv/1/1.mkv (stripped) while legacy_paths keeps full path.
+    let item1 = db
+        .item_by_path("/content/tv/1/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        db.legacy_path("complete/tv/1/1.mkv").await.unwrap(),
+        Some(item1.id)
+    );
+    // Dead-file probes stopped at the cap (<= 15 across 3 runs: 1 plain + 2 multipart runs).
+    assert!(imported.fetched <= 15, "fetched={}", imported.fetched);
+    assert!(server.body_commands() <= 15);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
