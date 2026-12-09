@@ -446,7 +446,7 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     assert_eq!(imported.nzbs, 1);
     assert_eq!(imported.history, 1);
     assert_eq!(imported.queued, 1);
-    assert!(imported.queue_omitted.is_empty());
+    assert_eq!(imported.queue_omitted, Vec::<(String, String)>::new());
     assert_eq!(imported.retryable_failures, 0);
 
     // Preserved nzbdav UUID from .meta.id sidecar becomes ItemId directly.
@@ -674,10 +674,10 @@ async fn apply_strips_complete_dir_and_caps_dead_file_probes() {
 fn encode_v1_meta(file_size: u64, segs: &[(&str, u64, u64, u64)]) -> Vec<u8> {
     fn varint(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {
-            out.push(((v as u8) & 0x7f) | 0x80);
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
             v >>= 7;
         }
-        out.push(v as u8);
+        out.push(u8::try_from(v).unwrap());
     }
     fn field_varint(out: &mut Vec<u8>, tag: u32, v: u64) {
         if v != 0 {

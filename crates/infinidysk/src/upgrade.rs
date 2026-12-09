@@ -684,14 +684,18 @@ pub fn altmount_settings(
     install: &infinidysk_import::altmount::InstallSettings,
     default_cache_dir: &str,
 ) -> anyhow::Result<Upgrade> {
-    altmount_settings_with_public_url(install, default_cache_dir, None)
+    Ok(altmount_settings_with_public_url(
+        install,
+        default_cache_dir,
+        None,
+    ))
 }
 
 fn altmount_settings_with_public_url(
     install: &infinidysk_import::altmount::InstallSettings,
     default_cache_dir: &str,
     public_url_override: Option<&str>,
-) -> anyhow::Result<Upgrade> {
+) -> Upgrade {
     let cfg = &install.config;
     let mut s = Settings::default();
     // Ownership rebuilds through Arr reconciliation; keep unowned files safe until then.
@@ -790,12 +794,12 @@ fn altmount_settings_with_public_url(
         "accounts are not carried over from altmount; create the admin account on first visit"
             .to_owned(),
     );
-    Ok(Upgrade {
+    Upgrade {
         settings: s,
         webdav_hash: None,
         quota_used,
         notes,
-    })
+    }
 }
 
 /// The survey of the C# `/config` at `config` plus the settings it would become, as
@@ -1382,7 +1386,7 @@ async fn import_altmount_with_progress(
     let public_url_override = crate::config::overrides_path(&overrides, &["network", "public_url"])
         .then_some(supplied.network.public_url.as_str());
     let mut upgrade =
-        altmount_settings_with_public_url(&install, default_cache_dir, public_url_override)?;
+        altmount_settings_with_public_url(&install, default_cache_dir, public_url_override);
 
     let effective_providers = if crate::config::overrides_path(&overrides, &["providers"]) {
         &supplied.providers
@@ -3219,7 +3223,7 @@ providers:
                 );
             } else {
                 assert_eq!(store.settings().imports.strategy, ImportStrategy::Symlinks);
-                assert!(store.settings().network.public_url.is_empty());
+                assert_eq!(store.settings().network.public_url, "");
             }
 
             std::fs::remove_dir_all(work).unwrap();

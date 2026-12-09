@@ -1487,6 +1487,7 @@ mod tests {
     async fn probe_v1_splits_cross_volume_full_article_seam_and_rejects_hidden_boundary() {
         use infinidysk_testkit::{Corpus, LoopbackServer, post};
         const ART: usize = 4096;
+        const ART_I64: i64 = 4096;
         let vol1 = Corpus::generate(10, 3, ART).data[..3 * ART].to_vec();
         let vol2 = Corpus::generate(11, 4, ART).data[..4 * ART].to_vec();
         let server = LoopbackServer::start(
@@ -1505,20 +1506,20 @@ mod tests {
         // are full-size (end + 1 == size and start == 0).
         let seg = |id: &str, start: i64, end: i64| SegmentData {
             id: id.to_owned(),
-            segment_size: ART as i64,
+            segment_size: ART_I64,
             start_offset: start,
             end_offset: end,
         };
         let cross = FileMetadata {
-            file_size: (3 * ART - 37 + 4 * ART - 3) as i64,
+            file_size: 3 * ART_I64 - 37 + 4 * ART_I64 - 3,
             segment_data: vec![
-                seg("v1a-0@loopback", 37, (ART - 1) as i64),
-                seg("v1a-1@loopback", 0, (ART - 1) as i64),
-                seg("v1a-2@loopback", 0, (ART - 1) as i64),
-                seg("v1b-0@loopback", 0, (ART - 1) as i64),
-                seg("v1b-1@loopback", 0, (ART - 1) as i64),
-                seg("v1b-2@loopback", 0, (ART - 1) as i64),
-                seg("v1b-3@loopback", 0, (ART - 4) as i64),
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("v1a-2@loopback", 0, ART_I64 - 1),
+                seg("v1b-0@loopback", 0, ART_I64 - 1),
+                seg("v1b-1@loopback", 0, ART_I64 - 1),
+                seg("v1b-2@loopback", 0, ART_I64 - 1),
+                seg("v1b-3@loopback", 0, ART_I64 - 4),
             ],
             ..FileMetadata::default()
         };
@@ -1546,12 +1547,12 @@ mod tests {
         // Hidden boundary before vol1 ends (only 2 of vol1's 3 articles, then 2 of vol2):
         // trailing verification catches the mismatched offset/volume and refuses the import.
         let hidden = FileMetadata {
-            file_size: (2 * ART - 37 + 2 * ART - 3) as i64,
+            file_size: 2 * ART_I64 - 37 + 2 * ART_I64 - 3,
             segment_data: vec![
-                seg("v1a-0@loopback", 37, (ART - 1) as i64),
-                seg("v1a-1@loopback", 0, (ART - 1) as i64),
-                seg("v1b-0@loopback", 0, (ART - 1) as i64),
-                seg("v1b-1@loopback", 0, (ART - 4) as i64),
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("v1b-0@loopback", 0, ART_I64 - 1),
+                seg("v1b-1@loopback", 0, ART_I64 - 4),
             ],
             ..FileMetadata::default()
         };
@@ -1572,11 +1573,11 @@ mod tests {
         // Unreadable trailing article (A0, A1, missing B0) must not fall back to A1 and
         // accept an unverified trailing segment as trusted.
         let unverified_tail = FileMetadata {
-            file_size: (3 * ART - 37) as i64,
+            file_size: 3 * ART_I64 - 37,
             segment_data: vec![
-                seg("v1a-0@loopback", 37, (ART - 1) as i64),
-                seg("v1a-1@loopback", 0, (ART - 1) as i64),
-                seg("missing-b0@loopback", 0, (ART - 1) as i64),
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("missing-b0@loopback", 0, ART_I64 - 1),
             ],
             ..FileMetadata::default()
         };
@@ -1600,6 +1601,8 @@ mod tests {
     async fn probe_v3_skips_trailing_placeholder_and_respects_probe_cap() {
         use infinidysk_testkit::{Corpus, LoopbackServer, post};
         const ART: usize = 4096;
+        const ART_I64: i64 = 4096;
+        const ART_U32: u32 = 4096;
         let vol = Corpus::generate(12, 3, ART).data[..3 * ART - 25].to_vec();
         let server = LoopbackServer::start(post("ph", "a.r00", &vol, ART))
             .await
@@ -1655,7 +1658,7 @@ mod tests {
                 },
             ],
             Vec::new(),
-            (3 * ART - 25 - 20) as i64,
+            3 * ART_I64 - 25 - 20,
         );
         let (mut fetched, mut pe) = (0, 0);
         let meta = probe_convert(
@@ -1678,7 +1681,7 @@ mod tests {
             panic!("expected multipart");
         };
         assert_eq!(mp.parts[0].segments.missing, [2]);
-        assert_eq!(mp.parts[0].segments.items[2].size, (ART - 25) as u32);
+        assert_eq!(mp.parts[0].segments.items[2].size, ART_U32 - 25);
 
         // A 6-article undecoded v3 run where the first 4 segments miss, the 5th returns
         // a usable head article, and the 6th is a readable non-placeholder tail must stop
@@ -1713,7 +1716,7 @@ mod tests {
                 })
                 .collect(),
             Vec::new(),
-            (6 * ART - 17 - 15) as i64,
+            6 * ART_I64 - 17 - 15,
         );
         let (mut fetched6, mut pe6) = (0, 0);
         let err = probe_convert(
