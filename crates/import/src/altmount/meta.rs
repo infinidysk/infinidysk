@@ -969,14 +969,20 @@ async fn probe_multipart(
         let (offset, items, span, tail) = if run.len() == 1 {
             let size = u32::try_from(probed_len)
                 .map_err(|_| ProbeError::permanent("article too large"))?;
-            if first.end >= probed_len {
-                return Err(ProbeError::permanent(
-                    "probed article is shorter than recorded slice",
-                ));
-            }
+            // A whole article uses every byte the fetch returned; its recorded end may be
+            // the NZB's encoded size, which is larger than the decoded article.
+            let tail = if first.whole() {
+                0
+            } else {
+                if first.end >= probed_len {
+                    return Err(ProbeError::permanent(
+                        "probed article is shorter than recorded slice",
+                    ));
+                }
+                probed_len - first.end - 1
+            };
             let mut item = segment(first);
             item.size = size;
-            let tail = probed_len - first.end - 1;
             (body.offset, vec![item], probed_len, tail)
         } else {
             if k + 1 == run.len() {
@@ -1671,6 +1677,74 @@ mod tests {
         .unwrap_err();
         assert!(!err.provider_error);
         assert!(err.reason.contains("verify end"), "{}", err.reason);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_whole_undecoded_singleton_uses_the_fetched_length() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        let vol_a = Corpus::generate(14, 2, ART).data;
+        let vol_b = Corpus::generate(15, 2, ART).data;
+        let mut posts = post("va", "a.r00", &vol_a, ART);
+        posts.extend(post("vb", "a.r01", &vol_b, ART));
+        let server = LoopbackServer::start(posts).await.unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let entry = |prefix: &str| NzbFileEntry {
+            segments: (0..2)
+                .map(|i| NzbSeg {
+                    id: format!("{prefix}-{i}@loopback"),
+                    number: i + 1,
+                    bytes: 4200,
+                })
+                .collect(),
+            ..NzbFileEntry::default()
+        };
+        let store = NzbStore {
+            files: vec![entry("va"), entry("vb")],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        // The member is the whole last article of one volume, then 100 bytes of the next.
+        let meta_in = v3(
+            vec![
+                SegmentRef {
+                    store_index: 1,
+                    start_offset: 0,
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                },
+                SegmentRef {
+                    store_index: 2,
+                    start_offset: 0,
+                    end_offset: 99,
+                    decoded_bytes: 0,
+                },
+            ],
+            Vec::new(),
+            4096 + 100,
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        assert_eq!(mp.parts.len(), 2);
+        assert_eq!(mp.parts[0].data.start, 4096);
+        assert_eq!(mp.parts[0].data.end, 8192);
+        assert_eq!(mp.parts[0].segments.items[0].size, 4096);
+        assert_eq!((mp.parts[1].data.start, mp.parts[1].data.end), (0, 100));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
