@@ -1671,7 +1671,8 @@ fn segment_id(index: usize) -> u32 {
 }
 
 /// A failure another request may not repeat: a dropped or stalled connection, no
-/// provider free in time, or a SOCKS5 proxy or the provider behind it failing.
+/// provider free in time, every provider over its download quota, or a SOCKS5 proxy
+/// or the provider behind it failing.
 fn is_transient(error: &io::Error) -> bool {
     provider_error(error).is_some_and(|error| {
         matches!(
@@ -1680,6 +1681,7 @@ fn is_transient(error: &io::Error) -> bool {
                     | Error::Io(_)
                     | Error::Timeout
                     | Error::Unavailable
+                    | Error::QuotaExhausted
                     // A SOCKS5 proxy or the provider behind it may answer on a retry.
                     | Error::Proxy(_)
                     | Error::Tunnel(_)
@@ -2095,6 +2097,7 @@ mod tests {
             "did not answer in time".into()
         ))));
         assert!(is_transient(&wrap(Error::Tunnel(4))));
+        assert!(is_transient(&wrap(Error::QuotaExhausted)));
         assert!(!is_transient(&wrap(Error::NotFound)));
     }
 

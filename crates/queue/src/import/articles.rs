@@ -101,6 +101,7 @@ pub(super) async fn stat(job: &Job, id: &str) -> Result<bool, Error> {
         match found {
             Ok(()) => break Ok(true),
             Err(E::NotFound | E::InvalidArgument(_)) => break Ok(false),
+            Err(E::QuotaExhausted) => break Err(Error::Retry(E::QuotaExhausted)),
             Err(error) => {
                 attempt += 1;
                 if attempt == STAT_ATTEMPTS {
