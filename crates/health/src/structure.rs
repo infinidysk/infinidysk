@@ -1,11 +1,14 @@
 //! Container structure checks on verified article bytes (§5.7): the top-level box chain
 //! of an MP4-family file must add up to the file's length.
 
-use infinidysk_core::crypt::{BLOCK, Cipher, Crypt, Key};
+use infinidysk_core::crypt::{BLOCK, Chains, Crypt, Key};
 use infinidysk_core::{FileMeta, Par2Proof, Segment, Segments};
 use infinidysk_db::Defect;
 use infinidysk_nntp::{Articles, Expect};
 
+/// Classifier version for unencrypted layouts whose walk rules have not changed since v2,
+/// so existing NZB and plain multipart evidence stays valid across upgrades.
+const CLASSIFIER_PLAIN: u8 = 2;
 /// Bumped whenever a rule changes, so evidence from older rules needs a fresh sighting.
 const CLASSIFIER: u8 = 3;
 /// Top-level boxes walked before giving up; a plain MP4 has a handful.
@@ -126,23 +129,6 @@ struct Span<'a> {
     proof: Option<&'a Par2Proof>,
 }
 
-/// One CBC chain of a file: plaintext `skip..size` of the chain is logical file bytes
-/// `start..start + (size - skip)`, backed by ciphertext starting at posted offset `at`.
-#[derive(Clone, Copy)]
-struct Chain {
-    /// Posted (ciphertext) offset of the chain's first block inside [`Bytes::spans`].
-    at: u64,
-    /// Logical plaintext offset of the chain's first byte after `skip`.
-    start: u64,
-    /// Plaintext bytes discarded before the slice's data in its first block (`< BLOCK`).
-    skip: u64,
-    /// Plaintext bytes in the chain, `skip` included (`> skip`).
-    size: u64,
-    iv: [u8; BLOCK],
-    /// Index into [`Bytes::ciphers`].
-    cipher: usize,
-}
-
 /// Logical bytes of a file from CRC-verified bodies; never zero-filled.
 struct Bytes<'a> {
     articles: &'a dyn Articles,
@@ -151,9 +137,8 @@ struct Bytes<'a> {
     len: u64,
     /// Posted (ciphertext) length of the spans.
     raw_len: u64,
-    ciphers: Vec<Cipher>,
-    /// Non-empty when encrypted; in file order, covering `0..len` without gaps.
-    chains: Vec<Chain>,
+    /// `Some` when encrypted; chains are in file order, covering `0..len` without gaps.
+    chains: Option<Chains>,
     /// The last segment read, by flat index.
     held: Option<(usize, Vec<u8>)>,
 }
@@ -169,7 +154,7 @@ impl<'a> Bytes<'a> {
                         start: u64,
                         end: u64,
                         proof: Option<&'a Par2Proof>|
-         -> Option<u64> {
+         -> Option<()> {
             let seg_len = segments
                 .items
                 .iter()
@@ -193,13 +178,10 @@ impl<'a> Bytes<'a> {
                 raw_len = next_raw;
             }
             base = base.checked_add(segments.items.len())?;
-            Some(len)
+            Some(())
         };
 
-        let block = BLOCK as u64;
-        let mut ciphers = Vec::new();
-        let mut chains = Vec::new();
-        let len = match meta {
+        let chains = match meta {
             FileMeta::Nzb(file) => {
                 let size = file
                     .segments
@@ -207,7 +189,7 @@ impl<'a> Bytes<'a> {
                     .iter()
                     .try_fold(0u64, |acc, s| acc.checked_add(u64::from(s.size)))?;
                 push(&file.segments, 0, 0, size, file.proof.as_ref())?;
-                raw_len
+                None
             }
             FileMeta::Multipart(file) => {
                 for part in &file.parts {
@@ -220,80 +202,32 @@ impl<'a> Bytes<'a> {
                     )?;
                 }
                 match &file.crypt {
-                    None => raw_len,
-                    Some(crypt) => {
-                        let needed = crypt.size.checked_next_multiple_of(block)?;
-                        if crypt.size == 0 || needed > raw_len {
-                            return None;
-                        }
-                        ciphers.push(Cipher::new(&crypt.key));
-                        chains.push(Chain {
-                            at: 0,
-                            start: 0,
-                            skip: 0,
-                            size: crypt.size,
-                            iv: crypt.iv,
-                            cipher: 0,
-                        });
-                        crypt.size
-                    }
+                    None => None,
+                    Some(crypt) => Some(Chains::single(crypt, raw_len).ok()?),
                 }
             }
             FileMeta::Sliced(file) => {
-                let mut keys = Vec::new();
-                let (mut plain_len, mut at) = (0u64, 0u64);
                 for slice in &file.slices {
-                    let skip = u64::from(slice.skip);
-                    if skip >= block || slice.crypt.size <= skip {
-                        return None;
-                    }
-                    let needed = slice.crypt.size.checked_next_multiple_of(block)?;
-                    let mut posted = 0u64;
                     for part in &slice.parts {
-                        let part_len = push(
+                        push(
                             &part.segments,
                             part.offset,
                             part.data.start,
                             part.data.end,
                             part.proof.as_ref(),
                         )?;
-                        posted = posted.checked_add(part_len)?;
                     }
-                    if posted < needed {
-                        return None;
-                    }
-                    let next_at = at.checked_add(posted)?;
-                    let cipher = keys
-                        .iter()
-                        .position(|k| *k == &slice.crypt.key)
-                        .unwrap_or_else(|| {
-                            keys.push(&slice.crypt.key);
-                            ciphers.push(Cipher::new(&slice.crypt.key));
-                            ciphers.len() - 1
-                        });
-                    let slice_plain = slice.crypt.size - skip;
-                    let next_plain = plain_len.checked_add(slice_plain)?;
-                    chains.push(Chain {
-                        at,
-                        start: plain_len,
-                        skip,
-                        size: slice.crypt.size,
-                        iv: slice.crypt.iv,
-                        cipher,
-                    });
-                    at = next_at;
-                    plain_len = next_plain;
                 }
-                plain_len
+                Some(Chains::from_slices(&file.slices).ok()?)
             }
         };
 
+        let len = chains.as_ref().map_or(raw_len, |c| c.size);
         (len > 0).then_some(Self {
             articles,
             spans,
             len,
             raw_len,
-            ciphers,
             chains,
             held: None,
         })
@@ -301,7 +235,7 @@ impl<'a> Bytes<'a> {
 
     /// Up to `n` bytes at `pos`; fewer only at the end of the file.
     async fn read(&mut self, pos: u64, n: usize) -> Result<Vec<u8>, String> {
-        if self.chains.is_empty() {
+        if self.chains.is_none() {
             return self.raw(pos, n).await;
         }
         let want = usize::try_from(self.len.saturating_sub(pos)).map_or(n, |left| left.min(n));
@@ -312,7 +246,10 @@ impl<'a> Bytes<'a> {
         let mut out = Vec::with_capacity(want);
         while out.len() < want {
             let cursor = pos + out.len() as u64;
-            let chain = self.chains[self.chains.partition_point(|c| c.start <= cursor) - 1];
+            let chain = {
+                let chains = self.chains.as_ref().expect("checked encrypted above");
+                chains.chains[chains.chain_of(cursor)]
+            };
             let in_chain = cursor - chain.start + chain.skip;
             let take = usize::try_from(chain.size - in_chain)
                 .map_or(want - out.len(), |left| left.min(want - out.len()));
@@ -330,7 +267,11 @@ impl<'a> Bytes<'a> {
                 iv.copy_from_slice(&data[..BLOCK]);
                 data.drain(..BLOCK);
             }
-            self.ciphers[chain.cipher].decrypt(&mut iv, &mut data);
+            self.chains
+                .as_ref()
+                .expect("checked encrypted above")
+                .ciphers[chain.cipher]
+                .decrypt(&mut iv, &mut data);
             let within = usize::try_from(in_chain - block).expect("less than a block");
             out.extend_from_slice(&data[within..within + take]);
         }
@@ -431,7 +372,7 @@ impl Fnv {
         self.write(&crypt.size.to_le_bytes());
     }
 
-    fn part(
+    fn part_v2(
         &mut self,
         segments: &Segments,
         offset: u64,
@@ -439,7 +380,6 @@ impl Fnv {
         end: u64,
         proof: Option<&Par2Proof>,
     ) {
-        self.write(&[u8::from(segments.sizes_trusted)]);
         if let Some(proof) = proof
             && let Some(set) = proof.set_id
         {
@@ -453,7 +393,6 @@ impl Fnv {
         for v in [offset, start, end] {
             self.write(&v.to_le_bytes());
         }
-        self.write(&(segments.items.len() as u64).to_le_bytes());
         for s in &segments.items {
             self.write(&s.size.to_le_bytes());
             self.write(s.id.as_bytes());
@@ -461,36 +400,47 @@ impl Fnv {
             self.write(&[1]);
         }
     }
+
+    fn part_v3(
+        &mut self,
+        segments: &Segments,
+        offset: u64,
+        start: u64,
+        end: u64,
+        proof: Option<&Par2Proof>,
+    ) {
+        self.write(&[u8::from(segments.sizes_trusted)]);
+        self.write(&(segments.items.len() as u64).to_le_bytes());
+        self.part_v2(segments, offset, start, end, proof);
+    }
 }
 
 /// Identity of `meta`'s article layout, decryption layout, and of these rules, so
 /// evidence follows neither a replaced file nor changed rules. FNV-1a, stable across
 /// builds.
+///
+/// Unencrypted `Nzb` and `Multipart` files keep the v2 hash input because their walk
+/// rules did not change; encrypted `Multipart` and `Sliced` files use v3 and include
+/// encryption and slice metadata.
 pub fn source(meta: &FileMeta) -> i64 {
     let mut hasher = Fnv::new();
-    hasher.write(&[CLASSIFIER]);
     match meta {
-        FileMeta::Nzb(f) => {
-            hasher.write(&[0]);
-            let end = f
-                .segments
-                .items
-                .iter()
-                .fold(0u64, |acc, s| acc.saturating_add(u64::from(s.size)));
-            hasher.part(&f.segments, 0, 0, end, f.proof.as_ref());
-        }
-        FileMeta::Multipart(f) => {
-            hasher.write(&[1]);
-            match &f.crypt {
-                Some(c) => {
-                    hasher.write(&[1]);
-                    hasher.crypt(c);
-                }
-                None => hasher.write(&[0]),
+        FileMeta::Nzb(_)
+        | FileMeta::Multipart(infinidysk_core::MultipartFile { crypt: None, .. }) => {
+            hasher.write(&[CLASSIFIER_PLAIN]);
+            for r in meta.runs() {
+                hasher.part_v2(r.segments, r.offset, r.data.start, r.data.end, r.proof);
             }
-            hasher.write(&(f.parts.len() as u64).to_le_bytes());
-            for p in &f.parts {
-                hasher.part(
+        }
+        FileMeta::Multipart(infinidysk_core::MultipartFile {
+            parts,
+            crypt: Some(c),
+        }) => {
+            hasher.write(&[CLASSIFIER, 1]);
+            hasher.crypt(c);
+            hasher.write(&(parts.len() as u64).to_le_bytes());
+            for p in parts {
+                hasher.part_v3(
                     &p.segments,
                     p.offset,
                     p.data.start,
@@ -500,14 +450,14 @@ pub fn source(meta: &FileMeta) -> i64 {
             }
         }
         FileMeta::Sliced(f) => {
-            hasher.write(&[2]);
+            hasher.write(&[CLASSIFIER, 2]);
             hasher.write(&(f.slices.len() as u64).to_le_bytes());
             for slice in &f.slices {
                 hasher.write(&[slice.skip]);
                 hasher.crypt(&slice.crypt);
                 hasher.write(&(slice.parts.len() as u64).to_le_bytes());
                 for p in &slice.parts {
-                    hasher.part(
+                    hasher.part_v3(
                         &p.segments,
                         p.offset,
                         p.data.start,
@@ -583,6 +533,8 @@ mod tests {
     use infinidysk_nntp::{ArticleFuture, Error as NntpError};
 
     use super::*;
+
+    type SliceEdit = (&'static str, fn(&mut SlicedFile));
 
     fn encrypt_cbc(key: &Key, iv: [u8; BLOCK], plain: &[u8]) -> Vec<u8> {
         let mut data = plain.to_vec();
@@ -930,7 +882,7 @@ mod tests {
 
         // Truncated 64-bit extended header spanning across a slice boundary at EOF.
         let mut trunc_store = TestArticles::new();
-        let mut header_tail = vec![0x11; 36];
+        let mut header_tail = [0x11; 36];
         header_tail[0..8].copy_from_slice(&boxes(&[(24, b"ftyp")]));
         // 12-byte truncated extended header at offset 24..36 (6 bytes in slice 0, 6 in slice 1).
         header_tail[24..32].copy_from_slice(&boxes(&[(1, b"mdat")]));
@@ -1002,7 +954,7 @@ mod tests {
             Structure::Unrecognized
         );
 
-        let mutations: [(&str, fn(&mut SlicedFile)); 10] = [
+        let mutations: [SliceEdit; 10] = [
             ("untrusted later slice", |f| {
                 f.slices[2].parts[1].segments.sizes_trusted = false;
             }),
@@ -1091,7 +1043,25 @@ mod tests {
         assert_ne!(source(&crypt_multi), base_source);
         assert_ne!(source(&plain_multi), source(&crypt_multi));
 
-        let changes: [(&str, fn(&mut SlicedFile)); 7] = [
+        // Unencrypted Nzb and Multipart layouts keep the v2 FNV-1a hash so upgrading
+        // does not reset their stored evidence.
+        let v2_source = |meta: &FileMeta| -> i64 {
+            let mut h = Fnv::new();
+            h.write(&[2]);
+            for r in meta.runs() {
+                h.part_v2(r.segments, r.offset, r.data.start, r.data.end, r.proof);
+            }
+            h.0.cast_signed()
+        };
+        let nzb = FileMeta::Nzb(infinidysk_core::NzbFile {
+            segments: plain_multi.segment_lists()[0].clone(),
+            proof: None,
+        });
+        assert_eq!(source(&plain_multi), v2_source(&plain_multi));
+        assert_eq!(source(&nzb), v2_source(&nzb));
+        assert_ne!(source(&base), v2_source(&base));
+
+        let changes: [SliceEdit; 7] = [
             ("skip changed", |f| f.slices[0].skip += 1),
             ("iv changed", |f| f.slices[1].crypt.iv[0] ^= 1),
             ("key bytes changed", |f| {
@@ -1119,7 +1089,7 @@ mod tests {
         }
 
         // Recording missing/corrupt segment indices must not invalidate `source`.
-        let mut probed = base.clone();
+        let mut probed = base;
         let FileMeta::Sliced(file) = &mut probed else {
             unreachable!()
         };
