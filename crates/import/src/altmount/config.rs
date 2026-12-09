@@ -214,6 +214,22 @@ impl Config {
         format!("http://{host}:{port}")
     }
 
+    /// Validated public playback URL derived from `webdav.host`/`webdav.port` when a
+    /// non-wildcard host was explicitly configured; `None` when unset or a wildcard bind.
+    #[must_use]
+    pub fn strm_public_url(&self) -> Option<String> {
+        let host = non_empty(&self.webdav.host)?;
+        if matches!(host, "0.0.0.0" | "::" | "[::]") {
+            return None;
+        }
+        let port = if self.webdav.port == 0 {
+            DEFAULT_WEBDAV_PORT
+        } else {
+            self.webdav.port
+        };
+        Some(format!("http://{host}:{port}"))
+    }
+
     /// Non-default SABnzbd category names from `sabnzbd.categories`.
     #[must_use]
     pub fn sab_categories(&self) -> Vec<String> {
@@ -262,6 +278,7 @@ impl Config {
                         .map(str::to_owned),
                     storage_group: p.storage_group.trim().to_owned(),
                     byte_limit: p.quota_bytes.filter(|&b| b > 0),
+                    quota_used: 0,
                     quota_period_hours: p.quota_period_hours.filter(|&h| h > 0),
                     proxy_url: non_empty(&p.proxy_url).map(str::to_owned),
                     retention_days: p.max_article_age_days.filter(|&d| d > 0),

@@ -26,11 +26,16 @@ pub struct Imported {
     /// Of those, fetches that failed at the provider rather than on the article; files
     /// they cost may carry over on a later try.
     pub provider_errors: u64,
+    /// Files or pending queue jobs whose import hit a transient/provider error and must
+    /// keep the import resumable until a later attempt resolves them.
+    pub retryable_failures: u64,
     /// Files not carried over, as `(path, reason)`.
     pub skipped: Vec<(String, String)>,
     /// Files not carried over, by reason.
     pub skip_reasons: BTreeMap<String, u64>,
     pub skipped_count: u64,
+    /// Pending queue jobs not carried over, as `(nzb_path, reason)`.
+    pub queue_omitted: Vec<(String, String)>,
 }
 
 impl Imported {
@@ -38,6 +43,13 @@ impl Imported {
         self.skipped_count += 1;
         *self.skip_reasons.entry(reason.clone()).or_default() += 1;
         self.skipped.push((path, reason));
+    }
+
+    pub(crate) fn omit_queue(&mut self, nzb_path: String, reason: String, retryable: bool) {
+        if retryable {
+            self.retryable_failures += 1;
+        }
+        self.queue_omitted.push((nzb_path, reason));
     }
 }
 
@@ -60,6 +72,16 @@ impl fmt::Display for Imported {
                 for (path, _) in self.skipped.iter().filter(|(_, r)| r == reason) {
                     writeln!(f, "    {path}")?;
                 }
+            }
+        }
+        if !self.queue_omitted.is_empty() {
+            writeln!(
+                f,
+                "Queued jobs not carried over: {}",
+                self.queue_omitted.len()
+            )?;
+            for (path, reason) in &self.queue_omitted {
+                writeln!(f, "  {path}: {reason}")?;
             }
         }
         Ok(())
@@ -162,8 +184,8 @@ impl ItemBatch {
         self.items.is_empty() && self.blobs.is_empty() && self.legacy.is_empty()
     }
 
-    /// Commits queued items, blobs, and `legacy_paths` to `db`, returning the number of
-    /// items written.
+    /// Commits queued items, blobs, and `legacy_paths` to `db` in one transaction,
+    /// returning the number of items written.
     pub async fn flush(&mut self, db: &Db) -> Result<u64, DbError> {
         if self.is_empty() {
             return Ok(0);
@@ -173,10 +195,8 @@ impl ItemBatch {
             .iter()
             .map(|(id, bytes)| (*id, bytes.as_slice()))
             .collect();
-        db.import_items(&self.items, &blob_refs).await?;
-        if !self.legacy.is_empty() {
-            db.import_legacy_paths(&self.legacy).await?;
-        }
+        db.import_items_with_legacy_paths(&self.items, &blob_refs, &self.legacy)
+            .await?;
         let written = self.items.len() as u64;
         self.items.clear();
         self.blobs.clear();

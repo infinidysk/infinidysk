@@ -20,6 +20,8 @@ pub struct Provider {
     pub nickname: Option<String>,
     pub storage_group: String,
     pub byte_limit: Option<i64>,
+    /// Bytes already counted against `byte_limit` in the source install.
+    pub quota_used: u64,
     /// Quota reset period in hours when the source specifies one (e.g. ~720h = monthly).
     pub quota_period_hours: Option<i64>,
     /// Per-provider proxy URL (dropped with a note: infinidysk uses one app-wide SOCKS5 proxy).

@@ -29,6 +29,7 @@ mod handoffs;
 mod health;
 mod history;
 mod import;
+pub use import::LegacyPathItem;
 mod items;
 pub mod legacy_repairs;
 mod library;

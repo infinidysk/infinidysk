@@ -9,6 +9,15 @@ use crate::{
     history::insert_history_row, insert_rows, on,
 };
 
+/// One row from `legacy_paths` joined with its target item's destination path and NZB blob.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LegacyPathItem {
+    pub virtual_path: String,
+    pub item_id: ItemId,
+    pub item_path: String,
+    pub nzb_blob: Option<BlobId>,
+}
+
 impl Db {
     /// Writes `blobs`, then items carried over from another install with their health
     /// bookkeeping (parents before children), in one transaction.
@@ -17,6 +26,19 @@ impl Db {
         items: &[(Item, HealthStatus)],
         blobs: &[(BlobId, &[u8])],
     ) -> Result<(), Error> {
+        self.import_items_with_legacy_paths(items, blobs, &[]).await
+    }
+
+    /// Writes `blobs`, items carried over from another install, and their `legacy_paths`
+    /// rows (keeping existing paths on conflict) in one transaction.
+    pub async fn import_items_with_legacy_paths(
+        &self,
+        items: &[(Item, HealthStatus)],
+        blobs: &[(BlobId, &[u8])],
+        legacy_paths: &[(String, ItemId)],
+    ) -> Result<(), Error> {
+        let legacy_sql = "INSERT INTO legacy_paths (virtual_path, item_id) VALUES ($1, $2) \
+                          ON CONFLICT (virtual_path) DO NOTHING";
         on!(self, pool => {
             let mut tx = pool.begin().await?;
             insert_rows!(tx, &[] as &[Item], blobs);
@@ -46,6 +68,9 @@ impl Db {
                 .bind(fold(&item.path))
                 .execute(&mut *tx)
                 .await?;
+            }
+            for (path, item) in legacy_paths {
+                sqlx::query(legacy_sql).bind(path).bind(item.0).execute(&mut *tx).await?;
             }
             tx.commit().await?;
         });
@@ -122,32 +147,76 @@ impl Db {
             Ok(sqlx::query_scalar(sql).fetch_all(pool).await?)
         })
     }
+
+    /// Whether any `legacy_paths` row is persisted.
+    pub async fn has_legacy_paths(&self) -> Result<bool, Error> {
+        let sql = "SELECT EXISTS (SELECT 1 FROM legacy_paths)";
+        Ok(on!(self, pool => sqlx::query_scalar(sql).fetch_one(pool).await?))
+    }
+
+    /// All persisted `legacy_paths` rows joined with their target item's path and NZB blob,
+    /// used on resume to detect destination collisions and recover history NZB references.
+    pub async fn legacy_path_items(&self) -> Result<Vec<LegacyPathItem>, Error> {
+        let sql = "SELECT l.virtual_path, i.id, i.path, i.nzb_blob \
+                   FROM legacy_paths l JOIN items i ON i.id = l.item_id";
+        let rows: Vec<(String, Uuid, String, Option<Uuid>)> = on!(self, pool => {
+            sqlx::query_as(sql).fetch_all(pool).await?
+        });
+        Ok(rows
+            .into_iter()
+            .map(
+                |(virtual_path, item_id, item_path, nzb_blob)| LegacyPathItem {
+                    virtual_path,
+                    item_id: ItemId(item_id),
+                    item_path,
+                    nzb_blob: nzb_blob.map(BlobId),
+                },
+            )
+            .collect())
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use infinidysk_core::{ItemId, ItemKind};
+    use infinidysk_core::{BlobId, ItemId, ItemKind};
 
-    use crate::{Db, Item};
+    use crate::{Db, HealthStatus, Item, LegacyPathItem};
 
     #[tokio::test]
     async fn legacy_paths_record_resume_and_cascade_on_item_delete() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
+        assert!(!db.has_legacy_paths().await.unwrap());
         let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
-        let file = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
-        db.insert(std::slice::from_ref(&file), &[]).await.unwrap();
+        let nzb_id = BlobId::new();
+        let mut file = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
+        file.nzb_blob = Some(nzb_id);
 
-        db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), file.id)])
-            .await
-            .unwrap();
+        db.import_items_with_legacy_paths(
+            &[(file.clone(), HealthStatus::default())],
+            &[(nzb_id, b"nzb")],
+            &[("tv/1/1.mkv".to_owned(), file.id)],
+        )
+        .await
+        .unwrap();
+        assert!(db.has_legacy_paths().await.unwrap());
         // Resuming with the same path keeps the original row.
         db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), ItemId::new())])
             .await
             .unwrap();
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(file.id));
         assert_eq!(db.legacy_paths().await.unwrap(), ["tv/1/1.mkv"]);
+        assert_eq!(
+            db.legacy_path_items().await.unwrap(),
+            [LegacyPathItem {
+                virtual_path: "tv/1/1.mkv".to_owned(),
+                item_id: file.id,
+                item_path: "/content/1.mkv".to_owned(),
+                nzb_blob: Some(nzb_id),
+            }]
+        );
 
         db.delete_item(file.id).await.unwrap();
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), None);
+        assert!(!db.has_legacy_paths().await.unwrap());
     }
 }

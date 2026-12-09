@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob};
-use infinidysk_db::{Db, HealthState, Item, JobStatus};
+use infinidysk_db::{Db, HealthState, Item, JobStatus, now_ms};
 use infinidysk_import::altmount::{
     DEFAULT_SEEN_AS, File, Format, Outcome, Paths, Skip, Walk, apply, read_settings, survey,
 };
@@ -430,9 +430,11 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     .await
     .unwrap();
 
+    let before = now_ms();
     let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
         .unwrap();
+    let after = now_ms();
     assert_eq!(
         server.body_commands(),
         0,
@@ -444,6 +446,8 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     assert_eq!(imported.nzbs, 1);
     assert_eq!(imported.history, 1);
     assert_eq!(imported.queued, 1);
+    assert!(imported.queue_omitted.is_empty());
+    assert_eq!(imported.retryable_failures, 0);
 
     // Preserved nzbdav UUID from .meta.id sidecar becomes ItemId directly.
     let kept_id: ItemId = "0190a6f2-0c3e-7d4b-8a1f-2b3c4d5e6f70".parse().unwrap();
@@ -473,7 +477,11 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
         .unwrap();
     let (_, h13) = db.health(item13.id).await.unwrap().unwrap();
     assert_eq!(h13.state, HealthState::Unchecked);
-    assert!(h13.next_check.is_some());
+    let next13 = h13.next_check.unwrap();
+    assert!(
+        (before..=after).contains(&next13),
+        "holed file next_check={next13} not in {before}..={after}"
+    );
 
     // History row preserves download_id as JobId and links to the shared release dir.
     let job_id: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
@@ -561,12 +569,18 @@ async fn apply_probes_v1_members_and_marks_patched_files_due_now() {
     ))
     .await
     .unwrap();
+    let before = now_ms();
     let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
         .unwrap();
+    let after = now_ms();
     // All 10 eligible files (8 offline + 2 probed: v1 member 4.mkv and raw-NZB 11.mkv) succeed.
     assert_eq!(imported.files, 10);
     assert!(imported.fetched > 0);
+    // Absent queued NZB 3.nzb is reported as a permanent queue omission, not retryable.
+    assert_eq!(imported.queue_omitted.len(), 1);
+    assert!(imported.queue_omitted[0].1.contains("not found"));
+    assert_eq!(imported.retryable_failures, 0);
 
     // Patched file is Unchecked and due now despite being marked healthy in file_health.
     let item1 = db
@@ -576,7 +590,11 @@ async fn apply_probes_v1_members_and_marks_patched_files_due_now() {
         .unwrap();
     let (_, h1) = db.health(item1.id).await.unwrap().unwrap();
     assert_eq!(h1.state, HealthState::Unchecked);
-    assert!(h1.next_check.is_some());
+    let next1 = h1.next_check.unwrap();
+    assert!(
+        (before..=after).contains(&next1),
+        "patched file next_check={next1} not in {before}..={after}"
+    );
 
     // Both probed files read back byte-for-byte through Vfs.
     let vfs = Vfs::new(
@@ -647,6 +665,273 @@ async fn apply_strips_complete_dir_and_caps_dead_file_probes() {
     // Dead-file probes stopped at the cap (<= 15 across 3 runs: 1 plain + 2 multipart runs).
     assert!(imported.fetched <= 15, "fetched={}", imported.fetched);
     assert!(server.body_commands() <= 15);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Encodes a minimal v1 `FileMetadata` protobuf with `file_size` and inline `SegmentData`
+/// rows (`segment_size`, `start_offset`, `end_offset`, `id`) for probe-cap tests.
+fn encode_v1_meta(file_size: u64, segs: &[(&str, u64, u64, u64)]) -> Vec<u8> {
+    fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    fn field_varint(out: &mut Vec<u8>, tag: u32, v: u64) {
+        if v != 0 {
+            varint(out, u64::from(tag << 3));
+            varint(out, v);
+        }
+    }
+    fn field_bytes(out: &mut Vec<u8>, tag: u32, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            varint(out, u64::from((tag << 3) | 2));
+            varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+    }
+    let mut out = Vec::new();
+    field_varint(&mut out, 1, file_size);
+    for &(id, seg_size, start, end) in segs {
+        let mut s = Vec::new();
+        field_varint(&mut s, 1, seg_size);
+        field_varint(&mut s, 3, start);
+        field_varint(&mut s, 4, end);
+        field_bytes(&mut s, 5, id.as_bytes());
+        field_bytes(&mut out, 9, &s);
+    }
+    out
+}
+
+#[tokio::test]
+async fn probe_cap_stops_at_five_attempts_and_never_requests_sixth_article() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    // Keep only one custom 6-segment v1 multipart file so only one run is probed.
+    std::fs::remove_dir_all(dir.join("metadata")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata/tv/dead")).unwrap();
+    let segs: Vec<(String, u64, u64, u64)> = (0..6)
+        .map(|i| {
+            let start = if i == 0 { 10 } else { 0 };
+            (
+                format!("dead-{i}@loopback"),
+                ARTICLE as u64,
+                start,
+                (ARTICLE - 1) as u64,
+            )
+        })
+        .collect();
+    let seg_refs: Vec<(&str, u64, u64, u64)> = segs
+        .iter()
+        .map(|(id, sz, s, e)| (id.as_str(), *sz, *s, *e))
+        .collect();
+    std::fs::write(
+        dir.join("metadata/tv/dead/1.mkv.meta"),
+        encode_v1_meta((6 * ARTICLE - 10) as u64, &seg_refs),
+    )
+    .unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.files, 0);
+    assert_eq!(imported.fetched, 5);
+    assert_eq!(server.body_commands(), 5);
+    let counts = server.body_counts();
+    assert!(!counts.contains_key("dead-5@loopback"), "{counts:?}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn destination_collision_is_reported_without_mislinking_or_failing_batch() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+
+    // Put a second file at `complete/tv/1/1.mkv` while keeping `tv/1/1.mkv`, with
+    // `complete_dir: '/complete'`, so both map to `/content/tv/1/1.mkv` in one batch.
+    std::fs::create_dir_all(dir.join("metadata/complete/tv/1")).unwrap();
+    std::fs::copy(
+        dir.join("metadata/tv/1/1.mkv.meta"),
+        dir.join("metadata/complete/tv/1/1.mkv.meta"),
+    )
+    .unwrap();
+    let cfg = std::fs::read_to_string(dir.join("config.yaml"))
+        .unwrap()
+        .replace("complete_dir: '/'", "complete_dir: '/complete'");
+    std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.files, 8);
+    assert!(
+        imported
+            .skipped
+            .iter()
+            .any(|(_, r)| r.contains("collides with another altmount file")),
+        "{:?}",
+        imported.skipped
+    );
+    // Only one of the two colliding source paths may be mapped in legacy_paths.
+    let a = db.legacy_path("complete/tv/1/1.mkv").await.unwrap();
+    let b = db.legacy_path("tv/1/1.mkv").await.unwrap();
+    assert_ne!(a.is_some(), b.is_some(), "a={a:?} b={b:?}");
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn resume_recovers_history_nzb_and_reports_unreadable_queued_nzb() {
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+    // Place a directory at `.nzbs/tv/3.nzb` so reading it fails with an I/O error
+    // (EISDIR) even when tests run as root.
+    std::fs::create_dir_all(dir.join(".nzbs/tv/3.nzb")).unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let first = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(first.files, 8);
+    assert_eq!(first.queued, 0);
+    assert_eq!(first.retryable_failures, 1);
+    assert_eq!(first.queue_omitted.len(), 1);
+    assert!(first.queue_omitted[0].1.contains("could not be read"));
+
+    // Simulate interruption before history was written, then fix the queued NZB and resume.
+    let job_id: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
+    db.delete_history(&[job_id]).await.unwrap();
+    std::fs::remove_dir(dir.join(".nzbs/tv/3.nzb")).unwrap();
+    std::fs::write(
+        dir.join(".nzbs/tv/3.nzb"),
+        b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
+    )
+    .unwrap();
+
+    let second = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(second.files, 0);
+    assert_eq!(second.history, 1);
+    assert_eq!(second.queued, 1);
+    assert_eq!(second.retryable_failures, 0);
+    let hist = db.history().await.unwrap();
+    assert_eq!(hist.len(), 1);
+    let item1 = db
+        .item_by_path("/content/tv/1/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(hist[0].0.nzb_blob, item1.nzb_blob);
+    assert!(hist[0].0.nzb_blob.is_some());
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn provider_error_keeps_probe_file_retryable_while_committing_independent_files() {
+    let plain = Corpus::generate(1, 5, ARTICLE).data[..5 * ARTICLE - 100].to_vec();
+    let vol1 = Corpus::generate(2, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+    let vol2 = Corpus::generate(3, 4, ARTICLE).data[..4 * ARTICLE - 20].to_vec();
+    let dir = install().await;
+
+    // Keep a local listener bound for the whole test that immediately closes every
+    // accepted connection so the NNTP client gets a provider-side error without freeing a port.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let dead_port = listener.local_addr().unwrap().port();
+    let drop_task = tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            drop(stream);
+        }
+    });
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        dead_port,
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(2),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(32),
+    )
+    .unwrap();
+    let dead_client = Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: "down".to_owned(),
+        priority: 0,
+        backbone: None,
+    }]);
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let first = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &dead_client)
+        .await
+        .unwrap();
+    // Independent offline files committed; the 2 probe files failed at the provider and
+    // stayed retryable (with history deferred until they can land).
+    drop_task.abort();
+    assert_eq!(first.files, 8);
+    assert_eq!(first.retryable_failures, 2);
+    assert_eq!(first.history, 0);
+
+    // Restore the provider and retry: the 2 blocked files import and history finishes.
+    let server = LoopbackServer::start(
+        [
+            post("plain", "1.bin", &plain, ARTICLE),
+            post("vol1", "2.bin", &vol1, ARTICLE),
+            post("vol2", "3.bin", &vol2, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let live_client = loopback_client(&server);
+    let second = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &live_client)
+        .await
+        .unwrap();
+    assert_eq!(second.files, 2);
+    assert_eq!(second.retryable_failures, 0);
+    assert_eq!(second.history, 1);
 
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -41,8 +41,6 @@ pub struct Config {
     /// Bytes C# counted per provider since its quota reset: `(bytes, reset at)` by
     /// provider id in `N` form.
     quota_used: BTreeMap<String, (i64, i64)>,
-    /// Per-provider C# quota offset and reset time keyed by provider id.
-    provider_offsets: BTreeMap<Uuid, (i64, i64)>,
 }
 
 impl Config {
@@ -72,35 +70,24 @@ impl Config {
                 values.insert(key, value);
             }
         }
-        let mut cfg = Self {
+        let cfg = Self {
             values,
             vars: fallback,
             admin: admin.map(|(user, hash, salt)| (user, legacy_hash(&hash, &salt))),
             quota_used: quota_used(config).await,
-            provider_offsets: BTreeMap::new(),
         };
-        if let Ok(raw) = cfg.raw_providers() {
-            cfg.provider_offsets = raw
-                .into_iter()
-                .map(|p| (p.provider_id, (p.bytes_used_offset, p.bytes_used_reset_at)))
-                .collect();
-        }
         Ok(cfg)
     }
 
-    /// What C# counted against `p`'s download limit: its offset plus the bytes tracked
-    /// since its last reset.
-    pub fn quota_used(&self, p: &Provider) -> u64 {
-        let (offset, reset_at) = self
-            .provider_offsets
-            .get(&p.provider_id)
-            .copied()
-            .unwrap_or((0, 0));
-        let tracked = self
-            .quota_used
-            .get(&p.provider_id.simple().to_string())
-            .filter(|(_, reset)| *reset == reset_at)
-            .map_or(0, |(bytes, _)| *bytes);
+    fn quota_used_for(&self, provider_id: Uuid, offset: i64, reset_at: i64) -> u64 {
+        let tracked = if provider_id.is_nil() {
+            0
+        } else {
+            self.quota_used
+                .get(&provider_id.simple().to_string())
+                .filter(|(_, reset)| *reset == reset_at)
+                .map_or(0, |(bytes, _)| *bytes)
+        };
         u64::try_from(tracked.max(0).saturating_add(offset.max(0))).unwrap_or(0)
     }
 
@@ -140,24 +127,29 @@ impl Config {
         Ok(self
             .raw_providers()?
             .into_iter()
-            .map(|p| Provider {
-                provider_id: p.provider_id,
-                kind: p.kind.into(),
-                host: p.host,
-                port: p.port,
-                use_ssl: p.use_ssl,
-                skip_tls_verification: p.skip_tls_verification,
-                user: p.user,
-                pass: p.pass,
-                max_connections: p.max_connections,
-                priority: p.priority,
-                pipelining_depth: p.pipelining_depth,
-                nickname: p.nickname,
-                storage_group: p.storage_group,
-                byte_limit: p.byte_limit,
-                quota_period_hours: None,
-                proxy_url: None,
-                retention_days: None,
+            .map(|p| {
+                let quota_used =
+                    self.quota_used_for(p.provider_id, p.bytes_used_offset, p.bytes_used_reset_at);
+                Provider {
+                    provider_id: p.provider_id,
+                    kind: p.kind.into(),
+                    host: p.host,
+                    port: p.port,
+                    use_ssl: p.use_ssl,
+                    skip_tls_verification: p.skip_tls_verification,
+                    user: p.user,
+                    pass: p.pass,
+                    max_connections: p.max_connections,
+                    priority: p.priority,
+                    pipelining_depth: p.pipelining_depth,
+                    nickname: p.nickname,
+                    storage_group: p.storage_group,
+                    byte_limit: p.byte_limit,
+                    quota_used,
+                    quota_period_hours: None,
+                    proxy_url: None,
+                    retention_days: None,
+                }
             })
             .collect())
     }
@@ -343,38 +335,73 @@ mod tests {
     #[test]
     fn quota_used_combines_offset_with_matching_tracked_bytes() {
         let id = Uuid::now_v7();
+        let json = serde_json::json!({
+            "Providers": [
+                {
+                    "ProviderId": id,
+                    "Type": 1,
+                    "Host": "news.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 10_000,
+                    "BytesUsedOffset": 250,
+                    "BytesUsedResetAt": 1000
+                }
+            ]
+        })
+        .to_string();
         let cfg = Config {
-            values: BTreeMap::new(),
+            values: BTreeMap::from([("usenet.providers".to_owned(), json)]),
             vars: BTreeMap::new(),
             admin: None,
             quota_used: BTreeMap::from([(id.simple().to_string(), (500, 1000))]),
-            provider_offsets: BTreeMap::from([(id, (250, 1000))]),
         };
-        let p = Provider {
-            provider_id: id,
-            kind: ProviderKind::Pooled,
-            host: "news.example.net".to_owned(),
-            port: 563,
-            use_ssl: true,
-            skip_tls_verification: false,
-            user: String::new(),
-            pass: String::new(),
-            max_connections: 10,
-            priority: 0,
-            pipelining_depth: None,
-            nickname: None,
-            storage_group: String::new(),
-            byte_limit: Some(10_000),
-            quota_period_hours: None,
-            proxy_url: None,
-            retention_days: None,
-        };
-        assert_eq!(cfg.quota_used(&p), 750);
+        assert_eq!(cfg.providers().unwrap()[0].quota_used, 750);
 
         let stale = Config {
             quota_used: BTreeMap::from([(id.simple().to_string(), (500, 999))]),
             ..cfg
         };
-        assert_eq!(stale.quota_used(&p), 250);
+        assert_eq!(stale.providers().unwrap()[0].quota_used, 250);
+    }
+
+    #[test]
+    fn providers_without_ids_keep_distinct_quota_offsets() {
+        let json = serde_json::json!({
+            "Providers": [
+                {
+                    "Type": 1,
+                    "Host": "a.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 1_000_000_000_000i64,
+                    "BytesUsedOffset": 250_000_000_000i64,
+                    "BytesUsedResetAt": 1000
+                },
+                {
+                    "Type": 1,
+                    "Host": "b.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 1_000_000_000_000i64,
+                    "BytesUsedOffset": 900_000_000_000i64,
+                    "BytesUsedResetAt": 2000
+                }
+            ]
+        })
+        .to_string();
+        let cfg = Config {
+            values: BTreeMap::from([("usenet.providers".to_owned(), json)]),
+            vars: BTreeMap::new(),
+            admin: None,
+            quota_used: BTreeMap::new(),
+        };
+        let list = cfg.providers().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].quota_used, 250_000_000_000);
+        assert_eq!(list[1].quota_used, 900_000_000_000);
     }
 }

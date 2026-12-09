@@ -19,7 +19,7 @@ use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
-pub use self::apply::{InstallSettings, apply, apply_with_progress, read_settings};
+pub use self::apply::{InstallSettings, apply, apply_with_progress, read_settings, source_id};
 pub use self::config::Config;
 use self::meta::Stores;
 pub use self::meta::{Format, Outcome, Skip};
