@@ -113,7 +113,9 @@ impl Survey {
             }
             Outcome::Probe => self.probe += 1,
             Outcome::Skipped(skip) => *self.skipped.entry(*skip).or_default() += 1,
-            Outcome::Failed(reason) => *self.failures.entry(reason).or_default() += 1,
+            Outcome::Failed(reason) | Outcome::Unavailable(reason) => {
+                *self.failures.entry(reason).or_default() += 1;
+            }
         }
     }
 }

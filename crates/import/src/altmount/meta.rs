@@ -114,6 +114,32 @@ pub enum Outcome {
     Skipped(Skip),
     /// The file cannot be carried over; the reason names no file.
     Failed(&'static str),
+    /// A read error that may clear (such as `PermissionDenied` on the shared store), so a
+    /// later try may carry the file over; the reason names no file.
+    Unavailable(&'static str),
+}
+
+/// Why resolving a v3 file's shared store failed.
+enum StoreError {
+    /// The store or the file is broken; retrying does not help.
+    Bad(&'static str),
+    /// The store could not be read now; a later try may succeed.
+    Io(&'static str),
+}
+
+impl From<&'static str> for StoreError {
+    fn from(reason: &'static str) -> Self {
+        Self::Bad(reason)
+    }
+}
+
+/// `NotFound` and oversized files are permanent; other I/O errors may clear.
+fn store_io(err: &std::io::Error, reason: &'static str) -> StoreError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound | ErrorKind::InvalidData => StoreError::Bad(reason),
+        _ => StoreError::Io(reason),
+    }
 }
 
 /// One segment as the `.meta` lists it.
@@ -260,14 +286,14 @@ pub struct Stores {
 }
 
 impl Stores {
-    fn get(&mut self, path: &Path) -> Result<Arc<Flat>, &'static str> {
+    fn get(&mut self, path: &Path) -> Result<Arc<Flat>, StoreError> {
         const MISSING: &str = "its shared store is missing or unreadable";
         if let Some((p, flat)) = &self.last
             && p == path
         {
             return Ok(Arc::clone(flat));
         }
-        let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
+        let compressed = read_limited(path, MAX_FILE).map_err(|e| store_io(&e, MISSING))?;
         let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
         check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
         let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
@@ -318,7 +344,11 @@ pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: 
     }
     let resolved = match format {
         Format::V1 => inline(&meta.segment_data).map(|s| (s, None)),
-        Format::V3 => resolve(meta, stores, paths).map(|(s, flat)| (s, Some(flat))),
+        Format::V3 => match resolve(meta, stores, paths) {
+            Ok((s, flat)) => Ok((s, Some(flat))),
+            Err(StoreError::Io(reason)) => return Outcome::Unavailable(reason),
+            Err(StoreError::Bad(reason)) => Err(reason),
+        },
     };
     match resolved.and_then(|(segs, flat)| layout(meta, &segs, flat.as_deref())) {
         Ok(outcome) => outcome,
@@ -349,13 +379,15 @@ fn resolve(
     meta: &FileMetadata,
     stores: &mut Stores,
     paths: &Paths,
-) -> Result<(Vec<Seg>, Arc<Flat>), &'static str> {
+) -> Result<(Vec<Seg>, Arc<Flat>), StoreError> {
+    const OUTSIDE: &str = "its shared store is outside the altmount folder";
     if meta.segment_refs.len() > MAX_SEGMENTS {
-        return Err("the file has too many segments");
+        return Err("the file has too many segments".into());
     }
     let path = paths
-        .local(&meta.store_ref)
-        .ok_or("its shared store is outside the altmount folder")?;
+        .resolve_local(&meta.store_ref)
+        .map_err(|e| store_io(&e, "its shared store could not be read"))?
+        .ok_or(OUTSIDE)?;
     let flat = stores.get(&path)?;
     let mut id_bytes = 0usize;
     let mut indexed = Vec::with_capacity(meta.segment_refs.len());
@@ -612,8 +644,8 @@ fn push_xml_escaped(out: &mut String, s: &str) {
 #[derive(Debug)]
 pub(super) struct ProbeError {
     pub(super) reason: String,
-    /// True when a provider-side error prevented probing from finishing, so retrying once
-    /// the provider recovers may succeed.
+    /// True when a provider-side error, or a read error on the shared store, prevented
+    /// probing from finishing, so a later try may succeed.
     pub(super) provider_error: bool,
 }
 
@@ -678,9 +710,16 @@ pub(super) async fn probe_convert(
         Format::V1 => inline(&meta.segment_data)
             .map(|s| (s, None))
             .map_err(ProbeError::permanent)?,
-        Format::V3 => resolve(meta, stores, paths)
-            .map(|(s, flat)| (s, Some(flat)))
-            .map_err(ProbeError::permanent)?,
+        Format::V3 => match resolve(meta, stores, paths) {
+            Ok((s, flat)) => (s, Some(flat)),
+            Err(StoreError::Bad(reason)) => return Err(ProbeError::permanent(reason)),
+            Err(StoreError::Io(reason)) => {
+                return Err(ProbeError {
+                    reason: reason.to_owned(),
+                    provider_error: true,
+                });
+            }
+        },
     };
     let file_size = u64::try_from(meta.file_size)
         .map_err(|_| ProbeError::permanent("the file size is out of bounds"))?;
@@ -1204,6 +1243,39 @@ mod tests {
             failed(Format::V3, &meta, &dir),
             "its shared store is outside the altmount folder"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_folder_is_retryable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = dir();
+        write_store(&dir, &[10]);
+        let meta = v3(
+            Vec::new(),
+            vec![SegmentRun {
+                base_store_index: 0,
+                count: 1,
+                decoded_bytes: 10,
+            }],
+            10,
+        );
+        let nzbs = dir.join(".nzbs");
+        std::fs::set_permissions(&nzbs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores folder permissions; the check only holds for other users.
+        let root = std::fs::read_dir(&nzbs).is_ok();
+        let outcome = convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir));
+        std::fs::set_permissions(&nzbs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert!(matches!(outcome, Outcome::Unavailable(_)), "{outcome:?}");
+        assert!(matches!(
+            convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir)),
+            Outcome::File(_)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 

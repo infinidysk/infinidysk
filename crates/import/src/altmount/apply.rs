@@ -505,6 +505,12 @@ pub async fn apply_with_queue_dir(
                 done.skip(file.path, reason.to_owned());
                 continue;
             }
+            Outcome::Unavailable(reason) => {
+                unresolved_provider_files += 1;
+                done.retryable_failures += 1;
+                done.skip(file.path, reason.to_owned());
+                continue;
+            }
         };
 
         let Some((parent_parts, file_name)) =
