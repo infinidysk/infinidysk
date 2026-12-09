@@ -646,11 +646,13 @@ impl Client {
     /// Fetches and decodes one body (message-id without angle brackets); `probe` traces
     /// each provider attempt.
     ///
-    /// [`Error::NotFound`] only when every provider (or a backbone sibling) answered
-    /// that it lacks the article, or the id is empty (an article the NZB never listed);
-    /// otherwise the last provider error, or [`Error::Unavailable`] when open circuits
-    /// were skipped. A final corrupt copy becomes [`Error::Unavailable`] when another
-    /// provider was skipped or failed.
+    /// [`Error::NotFound`] only when every eligible provider (or a backbone sibling)
+    /// answered that it lacks the article, or the id is empty (an article the NZB never
+    /// listed); otherwise the last provider error, [`Error::Unavailable`] when a provider
+    /// was skipped for a transient reason (open circuit, paused login, proxy fault or
+    /// slot timeout), or [`Error::QuotaExhausted`] when every provider has used up its
+    /// download quota and no remembered miss applies. A final corrupt copy becomes
+    /// [`Error::Unavailable`] when another provider was transiently skipped or failed.
     pub async fn body(
         &self,
         message_id: &str,
@@ -955,6 +957,7 @@ impl Client {
 
         let mut last_error = None;
         let mut skipped = false;
+        let mut quota_skipped = false;
         // Some attempt ended in a provider failure rather than an answer.
         let mut failed = false;
         // The first provider that missed or failed, for rescue counts.
@@ -972,14 +975,14 @@ impl Client {
                     continue;
                 }
                 let group = backbone.unwrap_or(&entry.provider.key);
-                // Never forced: a used-up quota is the user's limit, not a fault.
-                if entry.provider.pool.exhausted() {
-                    skipped = true;
-                    continue;
-                }
                 if self.missing.contains(group, message_id) {
                     missed.extend(backbone);
                     first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
+                    continue;
+                }
+                // Never forced: a used-up quota is the user's limit, not a fault.
+                if entry.provider.pool.exhausted() {
+                    quota_skipped = true;
                     continue;
                 }
                 // Never forced either: its pause, not the circuit breaker, paces logins.
@@ -1005,6 +1008,10 @@ impl Client {
                 {
                     Guarded::Skipped => {
                         skipped = true;
+                        continue;
+                    }
+                    Guarded::Exhausted => {
+                        quota_skipped = true;
                         continue;
                     }
                     Guarded::Unattempted(failure) => {
@@ -1138,7 +1145,7 @@ impl Client {
         // ponytail: a request that never reached a provider (all skipped) is not
         // counted; give the client its own counter if quota cut-offs need showing.
         let error = match last_error {
-            // A skipped or failed provider may hold an intact copy.
+            // A transiently skipped or failed provider may hold an intact copy.
             Some((error, stats)) if error.is_bad_copy() && (skipped || failed) => {
                 stats.failed(workload);
                 Error::Unavailable
@@ -1149,6 +1156,7 @@ impl Client {
             }
             None if retired => Error::Closed,
             None if skipped => Error::Unavailable,
+            None if quota_skipped && first_miss.is_none() => Error::QuotaExhausted,
             None => Error::NotFound,
         };
         (Err(error), retired)
@@ -2501,5 +2509,181 @@ mod tests {
         );
         assert_eq!(fallback.body_commands(), 1);
         assert_eq!(downloads.available_permits(), 2);
+    }
+
+    #[tokio::test]
+    async fn exhausted_provider_with_open_circuit_still_returns_unavailable() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+
+        let mut corrupt = corpus.articles[0].clone();
+        let at = corrupt
+            .wire
+            .windows(7)
+            .position(|w| w == b"pcrc32=")
+            .unwrap()
+            + 7;
+        corrupt.wire[at] = if corrupt.wire[at] == b'0' { b'1' } else { b'0' };
+
+        let full = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let empty = LoopbackServer::start([]).await.unwrap();
+        let bad = LoopbackServer::start([corrupt]).await.unwrap();
+        let tripped = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+
+        let downloads = Downloads::new(8);
+        let usage = Arc::new(crate::Usage::default());
+        usage.set_cap(Some(1));
+        usage.set_used(1);
+
+        let exhausted = || {
+            let endpoint = Endpoint::new(
+                "127.0.0.1",
+                full.addr().port(),
+                TlsMode::Plain,
+                None,
+                Duration::from_secs(5),
+            )
+            .unwrap()
+            .with_usage(Arc::clone(&usage));
+            let config = PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 1,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+                key: "quota".into(),
+                name: "quota".into(),
+                priority: 0,
+                backbone: None,
+            }
+        };
+
+        // Exhausted + healthy 430 + open circuit -> Unavailable (not NotFound).
+        let client = Client::new([
+            exhausted(),
+            provider(&empty, &downloads),
+            provider(&tripped, &downloads),
+        ]);
+        let snap = client.snapshot();
+        assert!(
+            snap[2]
+                .breaker
+                .attempt(true)
+                .unwrap()
+                .finish(Outcome::Fatal)
+        );
+        let result = client.body(id, Workload::Stream, None).await;
+        assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+        assert_eq!(full.body_commands(), 0);
+        assert_eq!(empty.body_commands(), 1);
+        assert_eq!(tripped.body_commands(), 0);
+
+        // Exhausted + corrupt copy + open circuit -> Unavailable (not CrcMismatch).
+        let client = Client::new([
+            exhausted(),
+            provider(&bad, &downloads),
+            provider(&tripped, &downloads),
+        ]);
+        let snap = client.snapshot();
+        assert!(
+            snap[2]
+                .breaker
+                .attempt(true)
+                .unwrap()
+                .finish(Outcome::Fatal)
+        );
+        let result = client.body(id, Workload::Stream, None).await;
+        assert!(matches!(result, Err(Error::Unavailable)), "{result:?}");
+        assert_eq!(bad.body_commands(), 1);
+        assert_eq!(tripped.body_commands(), 0);
+    }
+
+    #[tokio::test]
+    async fn mid_wait_quota_exhaustion_still_allows_not_found_from_fallback() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let primary = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let empty = LoopbackServer::start([]).await.unwrap();
+        let downloads = Downloads::new(1);
+
+        let usage = Arc::new(crate::Usage::default());
+        usage.set_cap(Some(100));
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            primary.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(&usage));
+        let config = PoolConfig {
+            max_connections: 1,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let p0 = Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: "p0".into(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        };
+        let mut p1 = provider(&empty, &downloads);
+        p1.key = "p1".into();
+        p1.priority = 1;
+        let client = Arc::new(Client::new([p0, p1]));
+
+        let held = downloads
+            .acquire(crate::downloads::Request::Background, 1)
+            .await;
+        let tracker = Arc::new(trace::SlotTracker::default());
+        let probe = Probe {
+            trace: None,
+            wait: None,
+            watch: None,
+            segment: 0,
+            hedge: false,
+            size: 0,
+            held: Some(Arc::clone(&tracker)),
+        };
+        let demand = Demand::read_ahead();
+        let fetch = tokio::spawn({
+            let client = Arc::clone(&client);
+            let id = id.clone();
+            async move {
+                client
+                    .provider_stream_body(&id, Some(&probe), None, None, &demand)
+                    .await
+            }
+        });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while tracker.active_providers().is_empty() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("fetch parked on p0's permit wait");
+
+        // Exhaust p0's quota while the request waits for the permit, then release it.
+        usage.set_used(100);
+        drop(held);
+
+        let result = tokio::time::timeout(Duration::from_secs(2), fetch)
+            .await
+            .expect("fetch finished")
+            .unwrap();
+        assert!(matches!(result, Err(Error::NotFound)), "{result:?}");
+        assert_eq!(primary.body_commands(), 0);
+        assert_eq!(empty.body_commands(), 1);
     }
 }

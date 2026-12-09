@@ -215,6 +215,7 @@ pub(crate) const fn outcome(error: &Error) -> Outcome {
             Reason::Corrupt
         }
         Error::Unavailable
+        | Error::QuotaExhausted
         | Error::InvalidArgument(_)
         | Error::Repair(_)
         | Error::DamagedRepair(_) => Reason::Other,

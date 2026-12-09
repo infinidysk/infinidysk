@@ -68,9 +68,13 @@ pub enum Error {
     WrongArticle,
     #[error("article not found")]
     NotFound,
-    /// Some provider was skipped or unreachable, so a miss is not conclusive.
+    /// Some provider was skipped for a transient reason or unreachable, so a miss is not
+    /// conclusive.
     #[error("provider unavailable")]
     Unavailable,
+    /// Every configured provider has used up its download quota.
+    #[error("all providers have used up their download quota")]
+    QuotaExhausted,
     #[error("unexpected server response {code} {reply}")]
     Status { code: u16, reply: Box<str> },
     /// The provider refused the login: the credentials or the account.

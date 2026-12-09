@@ -566,6 +566,8 @@ pub(crate) enum Guarded {
     /// The breaker rejected the request after a download permit arrived (another probe
     /// started or the circuit tripped while waiting); the permit was released at once.
     Skipped,
+    /// The provider's download quota ran out while waiting for a permit or worker.
+    Exhausted,
     /// Failed before acquiring a permit (admission timeout or retired pool).
     Unattempted(Failure),
     /// Acquired a breaker attempt and ran against the pool.
@@ -577,6 +579,7 @@ pub(crate) enum Guarded {
 
 enum FetchOutcome {
     Skipped,
+    Exhausted,
     Unattempted(Failure),
     Finished(Result<Option<Body>, Failure>, Option<Attempt>),
 }
@@ -1158,6 +1161,7 @@ impl Pool {
         match self.fetch_inner(command, message_id, tag, None).await {
             FetchOutcome::Unattempted(failure) => Err(failure),
             FetchOutcome::Skipped => Err(Failure::Request(Error::Unavailable)),
+            FetchOutcome::Exhausted => Err(Failure::Request(Error::QuotaExhausted)),
             FetchOutcome::Finished(result, _) => result,
         }
     }
@@ -1177,6 +1181,7 @@ impl Pool {
             .await
         {
             FetchOutcome::Skipped => Guarded::Skipped,
+            FetchOutcome::Exhausted => Guarded::Exhausted,
             FetchOutcome::Unattempted(failure) => Guarded::Unattempted(failure),
             FetchOutcome::Finished(result, attempt) => Guarded::Finished {
                 result,
@@ -1314,7 +1319,7 @@ impl Pool {
                 }
             };
             if self.exhausted() {
-                return FetchOutcome::Skipped;
+                return FetchOutcome::Exhausted;
             }
             if let (None, Some((breaker, force))) = (&attempt, breaker) {
                 let Some(reserved) = breaker.attempt(force) else {
@@ -1341,7 +1346,7 @@ impl Pool {
                 .await
             {
                 Ok(Some(worker)) => worker,
-                Ok(None) => return FetchOutcome::Skipped,
+                Ok(None) => return FetchOutcome::Exhausted,
                 Err(failure) => return FetchOutcome::Finished(Err(failure), attempt),
             };
             drop(fresh_guard);

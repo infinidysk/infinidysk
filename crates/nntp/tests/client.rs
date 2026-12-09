@@ -1523,6 +1523,159 @@ async fn used_up_quota_falls_back_and_is_never_forced() {
     client.replace([metered()]);
     assert!(matches!(
         body(&client, &corpus.articles[0].message_id).await,
+        Err(Error::QuotaExhausted)
+    ));
+}
+
+#[tokio::test]
+#[allow(clippy::significant_drop_tightening)] // False positive: the client is used to the end.
+async fn exhausted_provider_does_not_mask_not_found_or_corrupt_answers() {
+    let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+    let missing_id = &corpus.articles[0].message_id;
+    let other_id = &corpus.articles[1].message_id;
+
+    let mut corrupt_article = corpus.articles[0].clone();
+    let at = corrupt_article
+        .wire
+        .windows(7)
+        .position(|w| w == b"pcrc32=")
+        .unwrap()
+        + 7;
+    corrupt_article.wire[at] = if corrupt_article.wire[at] == b'0' {
+        b'1'
+    } else {
+        b'0'
+    };
+
+    let full = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let empty = LoopbackServer::start([]).await.unwrap();
+    let corrupt = LoopbackServer::start([corrupt_article]).await.unwrap();
+    let refusing = LoopbackServer::start([]).await.unwrap();
+    refusing.refuse_logins(Some("481 Authentication failed"));
+
+    let downloads = Downloads::new(16);
+    let exhausted_usage = Arc::new(Usage::default());
+    exhausted_usage.set_cap(Some(1));
+    exhausted_usage.set_used(1);
+
+    let metered = |server: &LoopbackServer, key: &str, priority: u32, usage: &Arc<Usage>| {
+        let port = server.addr().port();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap()
+        .with_usage(Arc::clone(usage));
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        Provider {
+            pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+            key: key.to_owned(),
+            ..provider(port, priority, None, &downloads)
+        }
+    };
+
+    // 1. Exhausted provider + healthy 430 gives NotFound for BODY, STAT, and remembered misses.
+    let client = Client::new([
+        metered(&full, "quota", 0, &exhausted_usage),
+        provider(empty.addr().port(), 1, None, &downloads),
+    ]);
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(full.body_commands(), 0);
+    assert_eq!(empty.body_commands(), 1);
+    assert!(matches!(
+        client.stat(missing_id, Workload::Health, None).await,
+        Err(Error::NotFound)
+    ));
+    // Second BODY hits the remembered-miss cache without asking the healthy server again.
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::NotFound)
+    ));
+    assert_eq!(empty.body_commands(), 1);
+
+    // 2. Exhausted provider + healthy corrupt copy returns the corrupt error, not Unavailable.
+    let client = Client::new([
+        metered(&full, "quota", 0, &exhausted_usage),
+        provider(corrupt.addr().port(), 1, None, &downloads),
+    ]);
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::CrcMismatch { .. })
+    ));
+    assert_eq!(full.body_commands(), 0);
+    assert_eq!(corrupt.body_commands(), 1);
+
+    // 3. Multiple exhausted providers with no healthy provider return QuotaExhausted.
+    let client = Client::new([
+        metered(&full, "quota-a", 0, &exhausted_usage),
+        metered(&empty, "quota-b", 1, &exhausted_usage),
+    ]);
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::QuotaExhausted)
+    ));
+
+    // 4. Lone exhausted provider with a remembered miss still returns NotFound for that id,
+    //    and QuotaExhausted for an unremembered id.
+    let single_usage = Arc::new(Usage::default());
+    single_usage.set_cap(Some(100));
+    let client = Client::new([metered(&empty, "lone", 0, &single_usage)]);
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::NotFound)
+    ));
+    single_usage.set_used(100);
+    assert!(matches!(
+        body(&client, missing_id).await,
+        Err(Error::NotFound)
+    ));
+    assert!(matches!(
+        body(&client, other_id).await,
+        Err(Error::QuotaExhausted)
+    ));
+
+    // 5. Exhausted provider + healthy 430 + login-paused provider still returns Unavailable.
+    let mut paused_provider = provider(refusing.addr().port(), 1, None, &downloads);
+    let credentials = infinidysk_nntp::Credentials {
+        username: "user".into(),
+        password: "secret".into(),
+    };
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        refusing.addr().port(),
+        TlsMode::Plain,
+        Some(credentials),
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 2,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    paused_provider.pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
+    paused_provider.key = "paused".to_owned();
+    let client = Client::new([
+        metered(&full, "quota", 0, &exhausted_usage),
+        provider(empty.addr().port(), 1, None, &downloads),
+        paused_provider,
+    ]);
+    assert!(matches!(
+        body(&client, missing_id).await,
         Err(Error::Unavailable)
     ));
 }
