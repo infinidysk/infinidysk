@@ -1159,7 +1159,7 @@ mod tests {
             let output = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
-                    "postgres::tests::an_empty_options_entry_is_refused_while_pgoptions_is_set",
+                    "csharp::postgres::tests::an_empty_options_entry_is_refused_while_pgoptions_is_set",
                     "--nocapture",
                 ])
                 .env(CHILD, "1")

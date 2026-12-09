@@ -3,7 +3,6 @@
 //! interrupted import resumes where it stopped.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::fmt;
 use std::path::Path;
 
 use futures_util::{StreamExt as _, stream};
@@ -21,8 +20,11 @@ use jiff::Timestamp;
 use jiff::tz::TimeZone;
 use uuid::Uuid;
 
-use crate::csharp::{self, LongRange, decode};
-use crate::{Error, MAX_NZB_BLOB_BYTES, open, open_blob, read_blob};
+use super::blobs::{self as csharp, LongRange, decode};
+use super::{Error, MAX_NZB_BLOB_BYTES, open, open_blob, read_blob};
+use crate::writer::{
+    BATCH, Imported, MAX_CHECK_INTERVAL_MS, NZB_BATCH, Progress, Stage, write_history,
+};
 
 /// C#'s fixed folders (`/`, `/nzbs`, `/content`, `/completed-symlinks`, `/.ids`) have
 /// ids up to this one.
@@ -32,14 +34,8 @@ const CS_CONTENT: Uuid = Uuid::from_u128(2);
 const UNCATEGORIZED: &str = "uncategorized";
 /// Directories converted at once; each may fetch a few articles.
 const PARALLEL: usize = 16;
-/// Rows per write transaction.
-const BATCH: usize = 500;
-/// NZB bytes per write transaction.
-const NZB_BATCH: usize = 64 << 20;
 /// Archive trailer bytes C# may omit from a volume's recorded length.
 const MAX_TRAILER: u64 = 4096;
-/// The longest interval between routine health checks (the health crate's cadence cap).
-const MAX_CHECK_INTERVAL_MS: i64 = 90 * 86_400_000;
 /// C# stores times as `DateTime` text; this is Unix milliseconds in SQLite, read as UTC.
 /// C# wrote local wall-clock time, so pass the result through [`from_wall`].
 macro_rules! ms {
@@ -50,106 +46,6 @@ macro_rules! ms {
             ") - 2440587.5) * 86400000) AS INTEGER)"
         )
     };
-}
-
-/// What [`apply`] wrote and what it left behind.
-#[derive(Debug, Default)]
-pub struct Imported {
-    pub directories: u64,
-    pub files: u64,
-    pub nzbs: u64,
-    pub history: u64,
-    pub queued: u64,
-    /// Articles fetched to learn segment sizes C# never recorded.
-    pub fetched: u64,
-    /// Of those, fetches that failed at the provider rather than on the article; files
-    /// they cost may carry over on a later try.
-    pub provider_errors: u64,
-    /// Files not carried over, as `(path, reason)`.
-    pub skipped: Vec<(String, String)>,
-    /// Files not carried over, by reason.
-    pub skip_reasons: BTreeMap<String, u64>,
-    pub skipped_count: u64,
-}
-
-/// What an import is doing, in order.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum Stage {
-    /// Copying the tables the import reads from a 1.x PostgreSQL database.
-    Copying,
-    /// Reading the C# database and every file's metadata blob.
-    #[default]
-    Checking,
-    Directories,
-    Nzbs,
-    Files,
-    /// History, queue and settings.
-    Finishing,
-}
-
-/// One stage of this attempt; items an earlier attempt wrote are not counted.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Progress {
-    pub stage: Stage,
-    /// Items this stage has finished; in [`Stage::Files`], files written.
-    pub done: u64,
-    /// Items this stage has to do; `None` while still counting them.
-    pub total: Option<u64>,
-    /// Files not carried over in [`Stage::Files`].
-    pub skipped: u64,
-}
-
-impl Progress {
-    pub(crate) const fn counting(stage: Stage) -> Self {
-        Self {
-            stage,
-            done: 0,
-            total: None,
-            skipped: 0,
-        }
-    }
-
-    pub(crate) const fn at(stage: Stage, done: u64, total: u64) -> Self {
-        Self {
-            stage,
-            done,
-            total: Some(total),
-            skipped: 0,
-        }
-    }
-}
-
-impl Imported {
-    fn skip(&mut self, path: String, reason: String) {
-        self.skipped_count += 1;
-        *self.skip_reasons.entry(reason.clone()).or_default() += 1;
-        self.skipped.push((path, reason));
-    }
-}
-
-impl fmt::Display for Imported {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        writeln!(
-            f,
-            "Imported {} directories, {} files, {} NZBs, {} history rows, {} queued jobs",
-            self.directories, self.files, self.nzbs, self.history, self.queued
-        )?;
-        writeln!(
-            f,
-            "  fetched {} articles to learn segment sizes",
-            self.fetched
-        )?;
-        if self.skipped_count > 0 {
-            writeln!(f, "Files not carried over: {}", self.skipped_count)?;
-            for (reason, n) in &self.skip_reasons {
-                writeln!(f, "  {n}: {reason}")?;
-                for (path, _) in self.skipped.iter().filter(|(_, r)| r == reason) {
-                    writeln!(f, "    {path}")?;
-                }
-            }
-        }
-        Ok(())
-    }
 }
 
 /// `(id, parent, name, path, created ms)`.
@@ -340,10 +236,7 @@ pub async fn apply_with_progress(
             storage,
         });
     }
-    for chunk in history.chunks(BATCH) {
-        db.import_history(chunk).await?;
-    }
-    done.history = history.len() as u64;
+    done.history = write_history(db, &history).await?;
     let jobs: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
     record_handoffs(&mut cs, db, &items, &jobs).await?;
     let stamped = stamp_download_ids(config, db).await?;
@@ -1808,8 +1701,8 @@ fn parent(id: Uuid) -> ItemId {
 
 #[cfg(test)]
 mod tests {
+    use super::super::blob_path;
     use super::*;
-    use crate::blob_path;
 
     #[test]
     fn derives_even_splits_and_refuses_others() {

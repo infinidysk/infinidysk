@@ -659,6 +659,13 @@ pub(crate) struct Override {
     value: Value,
 }
 
+/// Whether any parsed environment override sets `target` or a parent object containing it.
+pub(crate) fn overrides_path(overrides: &[Override], target: &[&str]) -> bool {
+    overrides
+        .iter()
+        .any(|o| o.path.len() <= target.len() && o.path.iter().zip(target).all(|(a, b)| a == b))
+}
+
 /// Server secrets [`ConfigStore::generate_missing_secrets`] fills when empty.
 const GENERATED: [[&str; 2]; 6] = [
     ["sab", "api_key"],
@@ -1346,6 +1353,21 @@ pub(crate) fn check_supplied(env: &[Override]) -> Result<Settings, Error> {
 
 pub(crate) fn fresh(env: &[Override], default_cache_dir: &str) -> Result<Settings, Error> {
     effective(&Map::new(), env, default_cache_dir)
+}
+
+/// The settings startup would use once `settings` is saved and `env` applies on top,
+/// checked as startup checks them. A one-time import runs it before it saves, so a
+/// variable that clashes with an imported setting fails before the import is done.
+pub(crate) fn check_saved_with(
+    settings: &Settings,
+    env: &[Override],
+    default_cache_dir: &str,
+) -> Result<Settings, Error> {
+    let stored = match serde_json::to_value(settings)? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    effective(&stored, env, default_cache_dir)
 }
 
 fn effective(

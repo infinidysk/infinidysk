@@ -1640,12 +1640,14 @@ name = "infinidysk-import"
 version = "0.0.0"
 dependencies = [
  "base64 0.23.1",
+ "flate2",
  "futures-util",
  "hmac 0.13.0",
  "infinidysk-archive",
  "infinidysk-core",
  "infinidysk-db",
  "infinidysk-nntp",
+ "infinidysk-queue",
  "infinidysk-stream",
  "infinidysk-testkit",
  "infinidysk-vfs",

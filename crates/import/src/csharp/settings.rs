@@ -9,7 +9,8 @@ use sqlx::ConnectOptions as _;
 use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
-use crate::{Error, legacy_hash, open};
+use super::{Error, legacy_hash, open};
+use crate::model::{ArrInstance, ArrKind, Provider, ProviderKind};
 
 const ENV_PREFIX: &str = "NZBDAV_CONFIG__";
 /// Variables C# read directly when the matching setting was empty, and the 1.x frontend's
@@ -69,23 +70,25 @@ impl Config {
                 values.insert(key, value);
             }
         }
-        Ok(Self {
+        let cfg = Self {
             values,
             vars: fallback,
             admin: admin.map(|(user, hash, salt)| (user, legacy_hash(&hash, &salt))),
             quota_used: quota_used(config).await,
-        })
+        };
+        Ok(cfg)
     }
 
-    /// What C# counted against `p`'s download limit: its offset plus the bytes tracked
-    /// since its last reset.
-    pub fn quota_used(&self, p: &Provider) -> u64 {
-        let tracked = self
-            .quota_used
-            .get(&p.provider_id.simple().to_string())
-            .filter(|(_, reset)| *reset == p.bytes_used_reset_at)
-            .map_or(0, |(bytes, _)| *bytes);
-        u64::try_from(tracked.max(0).saturating_add(p.bytes_used_offset.max(0))).unwrap_or(0)
+    fn quota_used_for(&self, provider_id: Uuid, offset: i64, reset_at: i64) -> u64 {
+        let tracked = if provider_id.is_nil() {
+            0
+        } else {
+            self.quota_used
+                .get(&provider_id.simple().to_string())
+                .filter(|(_, reset)| *reset == reset_at)
+                .map_or(0, |(bytes, _)| *bytes)
+        };
+        u64::try_from(tracked.max(0).saturating_add(offset.max(0))).unwrap_or(0)
     }
 
     /// A non-empty setting.
@@ -108,16 +111,47 @@ impl Config {
         self.values.keys().map(String::as_str)
     }
 
-    pub fn providers(&self) -> Result<Vec<Provider>, serde_json::Error> {
+    fn raw_providers(&self) -> Result<Vec<CSharpProvider>, serde_json::Error> {
         #[derive(Deserialize)]
         #[serde(rename_all = "PascalCase")]
         struct Providers {
             #[serde(default)]
-            providers: Vec<Provider>,
+            providers: Vec<CSharpProvider>,
         }
         self.get("usenet.providers").map_or(Ok(Vec::new()), |v| {
             Ok(serde_json::from_str::<Providers>(v)?.providers)
         })
+    }
+
+    pub fn providers(&self) -> Result<Vec<Provider>, serde_json::Error> {
+        Ok(self
+            .raw_providers()?
+            .into_iter()
+            .map(|p| {
+                let quota_used =
+                    self.quota_used_for(p.provider_id, p.bytes_used_offset, p.bytes_used_reset_at);
+                Provider {
+                    provider_id: p.provider_id,
+                    kind: p.kind.into(),
+                    host: p.host,
+                    port: p.port,
+                    use_ssl: p.use_ssl,
+                    skip_tls_verification: p.skip_tls_verification,
+                    user: p.user,
+                    pass: p.pass,
+                    max_connections: p.max_connections,
+                    priority: p.priority,
+                    pipelining_depth: p.pipelining_depth,
+                    nickname: p.nickname,
+                    storage_group: p.storage_group,
+                    byte_limit: p.byte_limit,
+                    quota_used,
+                    quota_period_hours: None,
+                    proxy_url: None,
+                    retention_days: None,
+                }
+            })
+            .collect())
     }
 
     pub fn arr_instances(&self) -> Result<Vec<(ArrKind, ArrInstance)>, serde_json::Error> {
@@ -127,13 +161,13 @@ impl Config {
         #[serde(default)]
         struct Lists {
             #[serde(rename = "RadarrInstances")]
-            radarr: Vec<ArrInstance>,
+            radarr: Vec<CSharpArrInstance>,
             #[serde(rename = "SonarrInstances")]
-            sonarr: Vec<ArrInstance>,
+            sonarr: Vec<CSharpArrInstance>,
             #[serde(rename = "LidarrInstances")]
-            lidarr: Vec<ArrInstance>,
+            lidarr: Vec<CSharpArrInstance>,
             #[serde(rename = "WhisparrInstances")]
-            whisparr: Vec<ArrInstance>,
+            whisparr: Vec<CSharpArrInstance>,
         }
         let Some(raw) = self.get("arr.instances") else {
             return Ok(Vec::new());
@@ -146,7 +180,19 @@ impl Config {
             (ArrKind::Whisparr, i.whisparr),
         ]
         .into_iter()
-        .flat_map(|(kind, list)| list.into_iter().map(move |a| (kind, a)))
+        .flat_map(|(kind, list)| {
+            list.into_iter().map(move |a| {
+                (
+                    kind,
+                    ArrInstance {
+                        name: a.name,
+                        host: a.host,
+                        api_key: a.api_key,
+                        enabled: a.enabled,
+                    },
+                )
+            })
+        })
         .collect())
     }
 }
@@ -197,46 +243,44 @@ fn overlay_key(var: &str) -> Option<String> {
 /// A C# Usenet provider. No `Debug`: it holds the password.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct Provider {
+struct CSharpProvider {
     #[serde(default)]
-    pub provider_id: Uuid,
+    provider_id: Uuid,
     #[serde(rename = "Type")]
-    pub kind: ProviderKind,
-    pub host: String,
-    pub port: i64,
-    pub use_ssl: bool,
+    kind: CSharpProviderKind,
+    host: String,
+    port: i64,
+    use_ssl: bool,
     #[serde(default)]
-    pub skip_tls_verification: bool,
+    skip_tls_verification: bool,
     #[serde(default)]
-    pub user: String,
+    user: String,
     #[serde(default)]
-    pub pass: String,
-    pub max_connections: i64,
+    pass: String,
+    max_connections: i64,
     #[serde(default)]
-    pub priority: i64,
-    pub pipelining_depth: Option<i64>,
-    pub nickname: Option<String>,
+    priority: i64,
+    pipelining_depth: Option<i64>,
+    nickname: Option<String>,
     #[serde(default)]
-    pub storage_group: String,
-    pub byte_limit: Option<i64>,
+    storage_group: String,
+    byte_limit: Option<i64>,
     /// Bytes the user said were already used when the limit was set.
     #[serde(default)]
-    pub bytes_used_offset: i64,
+    bytes_used_offset: i64,
     #[serde(default)]
-    pub bytes_used_reset_at: i64,
+    bytes_used_reset_at: i64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Copy, Deserialize)]
 #[serde(from = "u8")]
-pub enum ProviderKind {
+enum CSharpProviderKind {
     Disabled,
-    /// Shares the load with the other pooled providers.
     Pooled,
-    /// Asked only after the pooled providers miss.
     Backup,
 }
 
-impl From<u8> for ProviderKind {
+impl From<u8> for CSharpProviderKind {
     fn from(n: u8) -> Self {
         match n {
             1 => Self::Pooled,
@@ -246,23 +290,25 @@ impl From<u8> for ProviderKind {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ArrKind {
-    Radarr,
-    Sonarr,
-    Lidarr,
-    Whisparr,
+impl From<CSharpProviderKind> for ProviderKind {
+    fn from(kind: CSharpProviderKind) -> Self {
+        match kind {
+            CSharpProviderKind::Disabled => Self::Disabled,
+            CSharpProviderKind::Pooled => Self::Pooled,
+            CSharpProviderKind::Backup => Self::Backup,
+        }
+    }
 }
 
 /// A C# Arr instance. No `Debug`: it holds the API key.
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct ArrInstance {
-    pub name: Option<String>,
-    pub host: String,
-    pub api_key: String,
+struct CSharpArrInstance {
+    name: Option<String>,
+    host: String,
+    api_key: String,
     #[serde(default = "enabled")]
-    pub enabled: bool,
+    enabled: bool,
 }
 
 const fn enabled() -> bool {
@@ -284,5 +330,78 @@ mod tests {
             Some("api.categories")
         );
         assert_eq!(overlay_key("MOUNT_DIR"), None);
+    }
+
+    #[test]
+    fn quota_used_combines_offset_with_matching_tracked_bytes() {
+        let id = Uuid::now_v7();
+        let json = serde_json::json!({
+            "Providers": [
+                {
+                    "ProviderId": id,
+                    "Type": 1,
+                    "Host": "news.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 10_000,
+                    "BytesUsedOffset": 250,
+                    "BytesUsedResetAt": 1000
+                }
+            ]
+        })
+        .to_string();
+        let cfg = Config {
+            values: BTreeMap::from([("usenet.providers".to_owned(), json)]),
+            vars: BTreeMap::new(),
+            admin: None,
+            quota_used: BTreeMap::from([(id.simple().to_string(), (500, 1000))]),
+        };
+        assert_eq!(cfg.providers().unwrap()[0].quota_used, 750);
+
+        let stale = Config {
+            quota_used: BTreeMap::from([(id.simple().to_string(), (500, 999))]),
+            ..cfg
+        };
+        assert_eq!(stale.providers().unwrap()[0].quota_used, 250);
+    }
+
+    #[test]
+    fn providers_without_ids_keep_distinct_quota_offsets() {
+        let json = serde_json::json!({
+            "Providers": [
+                {
+                    "Type": 1,
+                    "Host": "a.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 1_000_000_000_000i64,
+                    "BytesUsedOffset": 250_000_000_000i64,
+                    "BytesUsedResetAt": 1000
+                },
+                {
+                    "Type": 1,
+                    "Host": "b.example.net",
+                    "Port": 563,
+                    "UseSsl": true,
+                    "MaxConnections": 10,
+                    "ByteLimit": 1_000_000_000_000i64,
+                    "BytesUsedOffset": 900_000_000_000i64,
+                    "BytesUsedResetAt": 2000
+                }
+            ]
+        })
+        .to_string();
+        let cfg = Config {
+            values: BTreeMap::from([("usenet.providers".to_owned(), json)]),
+            vars: BTreeMap::new(),
+            admin: None,
+            quota_used: BTreeMap::new(),
+        };
+        let list = cfg.providers().unwrap();
+        assert_eq!(list.len(), 2);
+        assert_eq!(list[0].quota_used, 250_000_000_000);
+        assert_eq!(list[1].quota_used, 900_000_000_000);
     }
 }

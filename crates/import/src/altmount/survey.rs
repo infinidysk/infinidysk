@@ -6,12 +6,11 @@ use std::path::{Path, PathBuf};
 
 use infinidysk_core::FileMeta;
 use sha2::{Digest as _, Sha256};
-use sqlx::ConnectOptions as _;
-use sqlx::sqlite::SqliteConnectOptions;
+use sqlx::SqliteConnection;
 
 use super::config::Config;
-use super::{Error, File, MAX_FILE, Outcome, Paths, RESERVED, Skip, Walk, read_limited};
-use crate::{Progress, Stage};
+use super::{Error, File, MAX_FILE, Outcome, Paths, RESERVED, Skip, SourceDb, Walk, read_limited};
+use crate::writer::{Progress, Stage};
 
 /// The oldest altmount database imported: migration 34 gave health rows the download id
 /// that ties a file to its job.
@@ -114,13 +113,15 @@ impl Survey {
             }
             Outcome::Probe => self.probe += 1,
             Outcome::Skipped(skip) => *self.skipped.entry(*skip).or_default() += 1,
-            Outcome::Failed(reason) => *self.failures.entry(reason).or_default() += 1,
+            Outcome::Failed(reason) | Outcome::Unavailable(reason) => {
+                *self.failures.entry(reason).or_default() += 1;
+            }
         }
     }
 }
 
 /// A repaired article's file name in altmount's patch folder.
-fn patch_name(message_id: &str) -> String {
+pub(super) fn patch_name(message_id: &str) -> String {
     let hash = Sha256::digest(message_id.as_bytes());
     let mut name = String::with_capacity(70);
     for b in hash {
@@ -132,7 +133,7 @@ fn patch_name(message_id: &str) -> String {
 
 /// File names in the patch folder's two-character subfolders, plus whether any
 /// existing folder could not be read. A missing patch folder is treated as empty.
-fn patch_names(dir: &Path) -> (HashSet<String>, bool) {
+pub(super) fn patch_names(dir: &Path) -> (HashSet<String>, bool) {
     let mut names = HashSet::new();
     let mut incomplete = false;
     let subs = match std::fs::read_dir(dir) {
@@ -170,7 +171,7 @@ fn patch_names(dir: &Path) -> (HashSet<String>, bool) {
 }
 
 /// `.meta` files under `root` that [`Walk`] reads, for progress.
-fn count(root: &Path) -> u64 {
+pub(super) fn count(root: &Path) -> u64 {
     let mut n = 0;
     let mut folders = vec![root.to_owned()];
     while let Some(dir) = folders.pop() {
@@ -219,10 +220,33 @@ pub(super) fn read_config(dir: &Path) -> Result<Config, Error> {
     Config::parse(&yaml).map_err(|_| Error::Config)
 }
 
-fn local(paths: &Paths, what: &'static str, path: &str) -> Result<PathBuf, Error> {
+pub(super) fn local(paths: &Paths, what: &'static str, path: &str) -> Result<PathBuf, Error> {
     paths
         .local(path)
         .ok_or_else(|| Error::Outside(what, path.to_owned(), paths.seen_as.clone()))
+}
+
+/// The patch folder, or `None` when an access error hides it: the import goes on and
+/// marks plain files for a health recheck, as for a patch folder read only in part. A
+/// path outside the altmount folder still fails.
+pub(super) fn patch_folder(paths: &Paths, path: &str) -> Result<Option<PathBuf>, Error> {
+    match paths.resolve_local(path) {
+        Ok(Some(dir)) => Ok(Some(dir)),
+        Ok(None) => Err(Error::Outside(
+            "patch folder",
+            path.to_owned(),
+            paths.seen_as.clone(),
+        )),
+        Err(error) => {
+            tracing::debug!(reason = %error, "altmount patch folder could not be reached");
+            Ok(None)
+        }
+    }
+}
+
+/// Repaired article names under `dir`, and whether any part could not be read.
+pub(super) fn patches_in(dir: Option<&Path>) -> (HashSet<String>, bool) {
+    dir.map_or_else(|| (HashSet::new(), true), patch_names)
 }
 
 /// Surveys the altmount folder `dir`, which altmount called `seen_as`.
@@ -251,13 +275,13 @@ pub async fn survey(
     if !s.postgres {
         database(&mut s, &local(&paths, "database", config.database_path())?).await?;
     }
-    let patch_dir = local(&paths, "patch folder", &config.patch_dir())?;
+    let patch_dir = patch_folder(&paths, &config.patch_dir())?;
 
     let (tx, mut rx) = tokio::sync::watch::channel((0, None));
     let walk = tokio::task::spawn_blocking(move || {
         let total = count(&root);
         let _ = tx.send((0, Some(total)));
-        let (patches, patches_incomplete) = patch_names(&patch_dir);
+        let (patches, patches_incomplete) = patches_in(patch_dir.as_deref());
         let mut s = Survey {
             patches_incomplete,
             ..Survey::default()
@@ -310,71 +334,16 @@ fn top_level_collisions(root: &Path) -> Vec<String> {
 }
 
 /// Reads the database counts the report shows without writing to the source folder.
-///
-/// When no `-wal` sidecar exists, opens with `immutable=true` so SQLite does not try to
-/// create `-wal`/`-shm` files on a read-only mount or mutate a writable folder. When a
-/// `-wal` sidecar exists, copies the database and its sidecars to a temporary folder so
-/// committed WAL transactions are still read without touching the source.
 async fn database(s: &mut Survey, path: &Path) -> Result<(), Error> {
-    if !path.is_file() {
-        return Err(Error::NoDatabase(path.to_owned()));
-    }
-    let wal_path = {
-        let mut os = path.as_os_str().to_owned();
-        os.push("-wal");
-        PathBuf::from(os)
-    };
-    let snapshot_dir = if wal_path.is_file() {
-        let dir =
-            std::env::temp_dir().join(format!("infinidysk-altmount-db-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).map_err(|_| Error::NoDatabase(path.to_owned()))?;
-        let name = path
-            .file_name()
-            .ok_or_else(|| Error::NoDatabase(path.to_owned()))?;
-        let copy_if_present = |suffix: &str| -> std::io::Result<()> {
-            let mut src = path.as_os_str().to_owned();
-            src.push(suffix);
-            let src = PathBuf::from(src);
-            if src.is_file() {
-                let mut dst = name.to_owned();
-                dst.push(suffix);
-                std::fs::copy(&src, dir.join(dst))?;
-            }
-            Ok(())
-        };
-        if std::fs::copy(path, dir.join(name)).is_err()
-            || copy_if_present("-wal").is_err()
-            || copy_if_present("-shm").is_err()
-        {
-            let _ = std::fs::remove_dir_all(&dir);
-            return Err(Error::NoDatabase(path.to_owned()));
-        }
-        Some((dir, name.to_owned()))
-    } else {
-        None
-    };
-    let options = match &snapshot_dir {
-        Some((dir, name)) => SqliteConnectOptions::new()
-            .filename(dir.join(name))
-            .read_only(true),
-        None => SqliteConnectOptions::new()
-            .filename(path)
-            .read_only(true)
-            .immutable(true),
-    };
-    let res = read_database_counts(s, options).await;
-    if let Some((dir, _)) = snapshot_dir {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-    res
+    let mut source = SourceDb::open(path).await?;
+    read_database_counts(s, &mut source.conn).await
 }
 
-async fn read_database_counts(s: &mut Survey, options: SqliteConnectOptions) -> Result<(), Error> {
-    let mut db = options.connect().await?;
+async fn read_database_counts(s: &mut Survey, db: &mut SqliteConnection) -> Result<(), Error> {
     let count = |n: i64| u64::try_from(n).unwrap_or_default();
     s.migration =
         sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")
-            .fetch_one(&mut db)
+            .fetch_one(&mut *db)
             .await?;
     // Older schemas lack columns the queries below read.
     if !s.supported() {
@@ -382,19 +351,19 @@ async fn read_database_counts(s: &mut Survey, options: SqliteConnectOptions) -> 
     }
     let rows: Vec<(String, i64)> =
         sqlx::query_as("SELECT status, COUNT(*) FROM import_queue GROUP BY status")
-            .fetch_all(&mut db)
+            .fetch_all(&mut *db)
             .await?;
     s.queue = rows.into_iter().map(|(k, n)| (k, count(n))).collect();
     let rows: Vec<(String, i64)> =
         sqlx::query_as("SELECT status, COUNT(*) FROM file_health GROUP BY status")
-            .fetch_all(&mut db)
+            .fetch_all(&mut *db)
             .await?;
     s.health = rows.into_iter().map(|(k, n)| (k, count(n))).collect();
     let (jobs, without): (i64, i64) = sqlx::query_as(
         "SELECT COUNT(DISTINCT download_id), COALESCE(SUM(download_id IS NULL), 0) \
          FROM import_history",
     )
-    .fetch_one(&mut db)
+    .fetch_one(&mut *db)
     .await?;
     s.history_jobs = count(jobs);
     s.history_without_id = count(without);
@@ -514,5 +483,41 @@ impl fmt::Display for Survey {
             self.history_jobs, self.history_without_id
         )?;
         writeln!(f, "Health: {}", list(&self.health))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_patch_folder_marks_patches_incomplete() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "infinidysk-altmount-patch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(locked.join("patches")).unwrap();
+        let paths = Paths {
+            dir: dir.clone(),
+            seen_as: PathBuf::from("/config"),
+        };
+        assert!(matches!(
+            patch_folder(&paths, "/elsewhere/patches"),
+            Err(Error::Outside(..))
+        ));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores folder permissions; the check only holds for other users.
+        let root = std::fs::read_dir(&locked).is_ok();
+        let found = patch_folder(&paths, "/config/locked/patches");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !root {
+            let found = found.unwrap();
+            assert_eq!(found, None);
+            assert_eq!(patches_in(found.as_deref()), (HashSet::new(), true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

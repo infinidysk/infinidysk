@@ -326,13 +326,18 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
         ("config", _) => Ok(json!({ "status": true, "error": null })),
         ("queue", "delete") => delete_queue(state, &p).await,
         ("queue", "pause" | "resume") => {
-            let ids = job_ids(p.get("value").unwrap_or_default().split(','));
+            let db = state.queue.db();
+            let ids = resolve_job_ids(db, p.get("value").unwrap_or_default().split(',')).await?;
             state
                 .queue
                 .pause_jobs(&ids, name == "pause")
                 .await
                 .map_err(queue_failed)?;
-            let ids: Vec<String> = ids.iter().map(ToString::to_string).collect();
+            let external = db.legacy_external_ids(&ids).await?;
+            let ids: Vec<String> = ids
+                .iter()
+                .map(|id| external.get(id).cloned().unwrap_or_else(|| id.to_string()))
+                .collect();
             Ok(json!({ "status": true, "error": null, "nzo_ids": ids }))
         }
         ("queue", _) => list_queue(state, &ctx, &p).await,
@@ -596,15 +601,23 @@ async fn list_queue(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail> {
     // Importing jobs first, in start order; the sort is stable.
     jobs.sort_by_key(|j| active.iter().position(|a| *a == j.id).unwrap_or(usize::MAX));
     let total = jobs.len();
-    let slots: Vec<Value> = page(jobs, start, limit)
+    let page_jobs: Vec<_> = page(jobs, start, limit).collect();
+    let page_ids: Vec<JobId> = page_jobs.iter().map(|j| j.id).collect();
+    let external = state.queue.db().legacy_external_ids(&page_ids).await?;
+    let slots: Vec<Value> = page_jobs
+        .into_iter()
         .enumerate()
         .map(|(i, j)| {
             let p = progress.get(&j.id);
             let percent = p.map_or(0, |p| p.percent).to_string();
             let left = j.total_bytes / 100 * u64::from(100 - p.map_or(0, |p| p.percent));
+            let nzo_id = external
+                .get(&j.id)
+                .cloned()
+                .unwrap_or_else(|| j.id.to_string());
             json!({
                 "index": start + i,
-                "nzo_id": j.id.to_string(),
+                "nzo_id": nzo_id,
                 "priority": priority_name(j.priority),
                 "filename": j.job_name,
                 "cat": j.category,
@@ -644,13 +657,31 @@ fn time_left(eta: Option<Duration>) -> String {
     }
 }
 
-fn job_ids<'a>(tokens: impl Iterator<Item = &'a str>) -> Vec<JobId> {
+async fn resolve_job_id(db: &infinidysk_db::Db, token: &str) -> Result<Option<JobId>, Fail> {
+    let token = token.trim();
+    if token.is_empty() {
+        return Ok(None);
+    }
+    if let Ok(uuid) = Uuid::parse_str(token) {
+        return Ok(Some(JobId(uuid)));
+    }
+    Ok(db.legacy_job_id_by_external(token).await?)
+}
+
+async fn resolve_job_ids<'a>(
+    db: &infinidysk_db::Db,
+    tokens: impl Iterator<Item = &'a str>,
+) -> Result<Vec<JobId>, Fail> {
     let mut seen = HashSet::new();
-    tokens
-        .filter_map(|t| Uuid::parse_str(t).ok())
-        .filter(|id| seen.insert(*id))
-        .map(JobId)
-        .collect()
+    let mut out = Vec::new();
+    for token in tokens {
+        if let Some(id) = resolve_job_id(db, token).await?
+            && seen.insert(id)
+        {
+            out.push(id);
+        }
+    }
+    Ok(out)
 }
 
 async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
@@ -667,7 +698,7 @@ async fn delete_queue(state: &Sab, p: &Params) -> Result<Value, Fail> {
             .map(|j| j.id)
             .collect()
     } else {
-        job_ids(p.values())
+        resolve_job_ids(db, p.values()).await?
     };
     for id in ids {
         state.queue.remove_job(id).await?;
@@ -692,6 +723,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
         .limit("pageSize", "Invalid pageSize parameter")?
         .unwrap_or(HISTORY_CAP)
         .min(HISTORY_CAP);
+    let db = state.queue.db();
     let ids = match p.get("nzo_ids") {
         None => None,
         Some(raw) => {
@@ -700,11 +732,19 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
                 .map(str::trim)
                 .filter(|t| !t.is_empty())
                 .collect();
-            let invalid: Vec<&str> = tokens
-                .iter()
-                .copied()
-                .filter(|t| Uuid::parse_str(t).is_err())
-                .collect();
+            let mut resolved = Vec::with_capacity(tokens.len());
+            let mut seen = HashSet::new();
+            let mut invalid = Vec::new();
+            for token in tokens {
+                match resolve_job_id(db, token).await? {
+                    Some(id) => {
+                        if seen.insert(id) {
+                            resolved.push(id);
+                        }
+                    }
+                    None => invalid.push(token),
+                }
+            }
             if !invalid.is_empty() {
                 let shown: Vec<String> = invalid.iter().take(5).map(|t| format!("'{t}'")).collect();
                 let more = invalid.len().saturating_sub(5);
@@ -718,7 +758,7 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
                     shown.join(", ")
                 )));
             }
-            Some(job_ids(tokens.into_iter()))
+            Some(resolved)
         }
     };
     let failed_only = matches!(p.get("failed_only"), Some("1" | "true" | "True"));
@@ -753,6 +793,8 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
             limit: Some(limit),
         })
         .await?;
+    let row_ids: Vec<JobId> = rows.iter().map(|(h, _)| h.id).collect();
+    let external = db.legacy_external_ids(&row_ids).await?;
     let slots: Vec<Value> = rows
         .into_iter()
         .map(|(h, dir)| {
@@ -762,8 +804,12 @@ async fn list_history(state: &Sab, ctx: &Ctx, p: &Params) -> Result<Value, Fail>
                     .clone()
                     .unwrap_or_else(|| format!("{}{}", ctx.links_dir, d.trim_prefix("/content")))
             });
+            let nzo_id = external
+                .get(&h.id)
+                .cloned()
+                .unwrap_or_else(|| h.id.to_string());
             json!({
-                "nzo_id": h.id.to_string(),
+                "nzo_id": nzo_id,
                 "nzb_name": h.file_name,
                 "name": h.job_name,
                 "category": h.category,
@@ -789,7 +835,7 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
     let ids: Vec<JobId> = if all || failed {
         db.history_ids(!all).await?
     } else {
-        job_ids(p.values())
+        resolve_job_ids(db, p.values()).await?
     };
     db.delete_history(&ids).await?;
     Ok(json!({ "status": true, "error": null }))
@@ -799,17 +845,20 @@ async fn delete_history(state: &Sab, p: &Params) -> Result<Value, Fail> {
 /// is reported in `failed`; the call fails when none could be queued, or at once on an
 /// internal error, which leaves jobs queued before it in place.
 async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
-    let ids = job_ids(p.values());
+    let db = state.queue.db();
+    let ids = resolve_job_ids(db, p.values()).await?;
     if ids.is_empty() {
         return Err(bad("Missing or invalid value (nzo_id)."));
     }
+    let external = db.legacy_external_ids(&ids).await?;
     let mut queued = Vec::new();
     let mut failed = Vec::new();
     for id in ids {
         match retry_one(state, id).await {
             Ok(new) => queued.push(new.to_string()),
             Err(Fail::Bad(error)) => {
-                failed.push(json!({ "nzo_id": id.to_string(), "error": error }));
+                let nzo_id = external.get(&id).cloned().unwrap_or_else(|| id.to_string());
+                failed.push(json!({ "nzo_id": nzo_id, "error": error }));
             }
             Err(fail) => return Err(fail),
         }

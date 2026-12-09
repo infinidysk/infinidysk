@@ -11,7 +11,7 @@ use std::io::{BufReader, Read};
 
 use uuid::Uuid;
 
-use crate::memorypack::{Error, Object, Reader};
+use super::memorypack::{Error, Object, Reader};
 
 /// `[start, end)` byte offsets.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

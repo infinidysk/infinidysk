@@ -5,11 +5,14 @@
 //! file's segments in order, each with the inclusive range of its decoded bytes the
 //! file uses.
 
+use std::collections::VecDeque;
+use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
+use infinidysk_nntp::{Body, Client, Workload};
 use prost::Message as _;
 
 use super::proto::{
@@ -30,6 +33,8 @@ const MAX_SEGMENTS: usize = 1_000_000;
 const MAX_PROTO_FIELDS: usize = MAX_SEGMENTS + 4096;
 /// Maximum aggregate Message-ID bytes cloned while expanding a single file.
 const MAX_ID_BYTES: usize = 64 << 20;
+/// Maximum article probe attempts per segment run before treating a dead file as unreadable.
+const MAX_PROBE_ATTEMPTS: usize = 5;
 
 /// Counts fields in a protobuf wire buffer (and optionally one nested level of a given
 /// length-delimited tag) without allocating, rejecting inputs past `MAX_PROTO_FIELDS`.
@@ -109,6 +114,32 @@ pub enum Outcome {
     Skipped(Skip),
     /// The file cannot be carried over; the reason names no file.
     Failed(&'static str),
+    /// A read error that may clear (such as `PermissionDenied` on the shared store), so a
+    /// later try may carry the file over; the reason names no file.
+    Unavailable(&'static str),
+}
+
+/// Why resolving a v3 file's shared store failed.
+enum StoreError {
+    /// The store or the file is broken; retrying does not help.
+    Bad(&'static str),
+    /// The store could not be read now; a later try may succeed.
+    Io(&'static str),
+}
+
+impl From<&'static str> for StoreError {
+    fn from(reason: &'static str) -> Self {
+        Self::Bad(reason)
+    }
+}
+
+/// `NotFound` and oversized files are permanent; other I/O errors may clear.
+fn store_io(err: &std::io::Error, reason: &'static str) -> StoreError {
+    use std::io::ErrorKind;
+    match err.kind() {
+        ErrorKind::NotFound | ErrorKind::InvalidData => StoreError::Bad(reason),
+        _ => StoreError::Io(reason),
+    }
 }
 
 /// One segment as the `.meta` lists it.
@@ -255,14 +286,14 @@ pub struct Stores {
 }
 
 impl Stores {
-    fn get(&mut self, path: &Path) -> Result<Arc<Flat>, &'static str> {
+    fn get(&mut self, path: &Path) -> Result<Arc<Flat>, StoreError> {
         const MISSING: &str = "its shared store is missing or unreadable";
         if let Some((p, flat)) = &self.last
             && p == path
         {
             return Ok(Arc::clone(flat));
         }
-        let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
+        let compressed = read_limited(path, MAX_FILE).map_err(|e| store_io(&e, MISSING))?;
         let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
         check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
         let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
@@ -313,7 +344,11 @@ pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: 
     }
     let resolved = match format {
         Format::V1 => inline(&meta.segment_data).map(|s| (s, None)),
-        Format::V3 => resolve(meta, stores, paths).map(|(s, flat)| (s, Some(flat))),
+        Format::V3 => match resolve(meta, stores, paths) {
+            Ok((s, flat)) => Ok((s, Some(flat))),
+            Err(StoreError::Io(reason)) => return Outcome::Unavailable(reason),
+            Err(StoreError::Bad(reason)) => Err(reason),
+        },
     };
     match resolved.and_then(|(segs, flat)| layout(meta, &segs, flat.as_deref())) {
         Ok(outcome) => outcome,
@@ -344,13 +379,15 @@ fn resolve(
     meta: &FileMetadata,
     stores: &mut Stores,
     paths: &Paths,
-) -> Result<(Vec<Seg>, Arc<Flat>), &'static str> {
+) -> Result<(Vec<Seg>, Arc<Flat>), StoreError> {
+    const OUTSIDE: &str = "its shared store is outside the altmount folder";
     if meta.segment_refs.len() > MAX_SEGMENTS {
-        return Err("the file has too many segments");
+        return Err("the file has too many segments".into());
     }
     let path = paths
-        .local(&meta.store_ref)
-        .ok_or("its shared store is outside the altmount folder")?;
+        .resolve_local(&meta.store_ref)
+        .map_err(|e| store_io(&e, "its shared store could not be read"))?
+        .ok_or(OUTSIDE)?;
     let flat = stores.get(&path)?;
     let mut id_bytes = 0usize;
     let mut indexed = Vec::with_capacity(meta.segment_refs.len());
@@ -550,6 +587,592 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
     })))
 }
 
+/// Regenerates valid NZB XML from an altmount v3 `.nzbz` store file so PAR2 files and
+/// original segment metadata stay available for repair.
+pub(super) fn read_store_nzb_xml(path: &Path) -> Result<Vec<u8>, &'static str> {
+    const MISSING: &str = "its shared store is missing or unreadable";
+    let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
+    let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
+    check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
+    let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
+         <nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\">\n",
+    );
+    for file in &store.files {
+        let _ = write!(xml, "  <file poster=\"");
+        push_xml_escaped(&mut xml, &file.poster);
+        let _ = write!(xml, "\" date=\"{}\" subject=\"", file.date);
+        push_xml_escaped(&mut xml, &file.subject);
+        xml.push_str("\">\n    <groups>\n");
+        for group in &file.groups {
+            xml.push_str("      <group>");
+            push_xml_escaped(&mut xml, group);
+            xml.push_str("</group>\n");
+        }
+        xml.push_str("    </groups>\n    <segments>\n");
+        for seg in &file.segments {
+            let _ = write!(
+                xml,
+                "      <segment bytes=\"{}\" number=\"{}\">",
+                seg.bytes.max(0),
+                seg.number
+            );
+            push_xml_escaped(&mut xml, &seg.id);
+            xml.push_str("</segment>\n");
+        }
+        xml.push_str("    </segments>\n  </file>\n");
+    }
+    xml.push_str("</nzb>\n");
+    Ok(xml.into_bytes())
+}
+
+fn push_xml_escaped(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Why probing an [`Outcome::Probe`] file failed.
+#[derive(Debug)]
+pub(super) struct ProbeError {
+    pub(super) reason: String,
+    /// True when a provider-side error, or a read error on the shared store, prevented
+    /// probing from finishing, so a later try may succeed.
+    pub(super) provider_error: bool,
+}
+
+impl ProbeError {
+    fn permanent(reason: impl Into<String>) -> Self {
+        Self {
+            reason: reason.into(),
+            provider_error: false,
+        }
+    }
+}
+
+struct FetchError {
+    message: String,
+    is_provider: bool,
+}
+
+async fn fetch_article(
+    client: &Client,
+    id: &str,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<Body, FetchError> {
+    use infinidysk_nntp::Error as E;
+    *fetched += 1;
+    let res = client.body(id, Workload::Queue, None).await;
+    match res {
+        Ok(body) => Ok(body),
+        Err(error) => {
+            let is_provider = !matches!(
+                error,
+                E::NotFound
+                    | E::Yenc(_)
+                    | E::CrcMismatch { .. }
+                    | E::TooLarge
+                    | E::Placement(_)
+                    | E::InvalidArgument(_)
+            );
+            if is_provider {
+                *provider_errors += 1;
+            }
+            Err(FetchError {
+                message: format!("probing article failed: {error}"),
+                is_provider,
+            })
+        }
+    }
+}
+
+/// Resolves a file whose offline conversion returned [`Outcome::Probe`] by reading one
+/// article header per segment run to learn its true decoded article size and volume offset.
+pub(super) async fn probe_convert(
+    format: Format,
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, ProbeError> {
+    let (segs, flat) = match format {
+        Format::V1 => inline(&meta.segment_data)
+            .map(|s| (s, None))
+            .map_err(ProbeError::permanent)?,
+        Format::V3 => match resolve(meta, stores, paths) {
+            Ok((s, flat)) => (s, Some(flat)),
+            Err(StoreError::Bad(reason)) => return Err(ProbeError::permanent(reason)),
+            Err(StoreError::Io(reason)) => {
+                return Err(ProbeError {
+                    reason: reason.to_owned(),
+                    provider_error: true,
+                });
+            }
+        },
+    };
+    let file_size = u64::try_from(meta.file_size)
+        .map_err(|_| ProbeError::permanent("the file size is out of bounds"))?;
+    if segs.is_empty() {
+        return Err(ProbeError::permanent("the file has no segments"));
+    }
+    let missing = missing(meta, &segs).map_err(ProbeError::permanent)?;
+    let whole_entry = match flat.as_deref() {
+        Some(flat) => {
+            segs.iter().enumerate().all(|(i, s)| {
+                s.at.is_some_and(|(entry, at)| {
+                    entry == segs[0].at.map_or(u32::MAX, |a| a.0)
+                        && usize::try_from(at).is_ok_and(|at| at == i)
+                })
+            }) && segs[0]
+                .at
+                .is_some_and(|(entry, _)| flat.entry_len(entry) == segs.len())
+        }
+        None => true,
+    };
+    if whole_entry && segs.iter().all(Seg::whole) {
+        return probe_plain(&segs, file_size, missing, client, fetched, provider_errors).await;
+    }
+    probe_multipart(
+        &segs,
+        flat.is_some(),
+        file_size,
+        &missing,
+        client,
+        fetched,
+        provider_errors,
+    )
+    .await
+}
+
+async fn probe_plain(
+    segs: &[Seg],
+    file_size: u64,
+    missing: Vec<u32>,
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, ProbeError> {
+    let n = segs.len();
+    let mut probed = None;
+    let mut attempts = 0usize;
+    let mut had_provider_error = false;
+    for (i, s) in segs.iter().enumerate() {
+        if s.id.starts_with(PLACEHOLDER) {
+            continue;
+        }
+        if attempts >= MAX_PROBE_ATTEMPTS {
+            break;
+        }
+        attempts += 1;
+        match fetch_article(client, &s.id, fetched, provider_errors).await {
+            Ok(body) => {
+                probed = Some((i, body));
+                break;
+            }
+            Err(err) => {
+                had_provider_error |= err.is_provider;
+            }
+        }
+    }
+    let Some((idx, body)) = probed else {
+        return Err(ProbeError {
+            reason: "no readable article found to learn segment sizes".to_owned(),
+            provider_error: had_provider_error,
+        });
+    };
+    let len =
+        u64::try_from(body.data.len()).map_err(|_| ProbeError::permanent("article too large"))?;
+    if len == 0 {
+        return Err(ProbeError::permanent("probed article is empty"));
+    }
+    if n == 1 {
+        if len != file_size || body.offset != 0 {
+            return Err(ProbeError::permanent(
+                "probed article size does not match file size",
+            ));
+        }
+        let mut item = segment(&segs[0]);
+        item.size = u32::try_from(len).map_err(|_| ProbeError::permanent("article too large"))?;
+        return Ok(FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![item],
+                sizes_trusted: true,
+                missing,
+                corrupt: Vec::new(),
+            },
+            proof: None,
+        }));
+    }
+    if idx + 1 == n {
+        return Err(ProbeError {
+            reason: "only the last article is readable; uniform segment size unknown".to_owned(),
+            provider_error: had_provider_error,
+        });
+    }
+    let part = len;
+    let expected_offset = (idx as u64)
+        .checked_mul(part)
+        .ok_or_else(|| ProbeError::permanent("segment offset overflow"))?;
+    if body.offset != expected_offset {
+        return Err(ProbeError::permanent(
+            "probed article offset does not match uniform layout",
+        ));
+    }
+    let body_bytes = ((n - 1) as u64)
+        .checked_mul(part)
+        .ok_or_else(|| ProbeError::permanent("file size overflow"))?;
+    let last = file_size
+        .checked_sub(body_bytes)
+        .filter(|&l| l > 0 && l <= part)
+        .ok_or_else(|| {
+            ProbeError::permanent("probed segment sizes do not add up to the file size")
+        })?;
+    let part_u32 = u32::try_from(part).map_err(|_| ProbeError::permanent("article too large"))?;
+    let last_u32 = u32::try_from(last).map_err(|_| ProbeError::permanent("article too large"))?;
+    let mut items: Vec<Segment> = segs.iter().map(segment).collect();
+    for (i, item) in items.iter_mut().enumerate() {
+        item.size = if i + 1 == n { last_u32 } else { part_u32 };
+    }
+    Ok(FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items,
+            sizes_trusted: true,
+            missing,
+            corrupt: Vec::new(),
+        },
+        proof: None,
+    }))
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "multipart run probing keeps volume-boundary splits and probe-cap accounting together"
+)]
+async fn probe_multipart(
+    segs: &[Seg],
+    has_store: bool,
+    file_size: u64,
+    missing: &[u32],
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, ProbeError> {
+    let mut initial: Vec<Vec<(usize, &Seg)>> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let joins = initial
+            .last()
+            .and_then(|r| r.last())
+            .is_some_and(|(_, prev)| {
+                let seam_clear = s.start == 0 && prev.end + 1 == u64::from(prev.size);
+                if has_store {
+                    seam_clear
+                        && matches!(
+                            (prev.at, s.at),
+                            (Some((pe, pi)), Some((e, si))) if pe == e && pi + 1 == si
+                        )
+                } else {
+                    seam_clear
+                }
+            });
+        match initial.last_mut() {
+            Some(run) if joins => run.push((i, s)),
+            _ => initial.push(vec![(i, s)]),
+        }
+    }
+    let mut runs: VecDeque<Vec<(usize, &Seg)>> = VecDeque::from(initial);
+    let mut parts = Vec::with_capacity(runs.len());
+    let mut missing_cursor = 0usize;
+    let mut total_data = 0u64;
+    while let Some(mut run) = runs.pop_front() {
+        let mut probed = None;
+        let mut attempts = 0usize;
+        let mut head_provider_error = false;
+        for (k, (_, s)) in run.iter().enumerate() {
+            if s.id.starts_with(PLACEHOLDER) {
+                continue;
+            }
+            if attempts >= MAX_PROBE_ATTEMPTS {
+                break;
+            }
+            attempts += 1;
+            match fetch_article(client, &s.id, fetched, provider_errors).await {
+                Ok(body) => {
+                    probed = Some((k, body));
+                    break;
+                }
+                Err(err) => {
+                    head_provider_error |= err.is_provider;
+                }
+            }
+        }
+        let Some((k, body)) = probed else {
+            return Err(ProbeError {
+                reason: "no readable article found to learn volume offset".to_owned(),
+                provider_error: head_provider_error,
+            });
+        };
+        let probed_len = u64::try_from(body.data.len())
+            .map_err(|_| ProbeError::permanent("article too large"))?;
+        if probed_len == 0 {
+            return Err(ProbeError::permanent("probed article is empty"));
+        }
+        // v1 metadata has no volume identity, so adjacent full-size articles from different
+        // volumes can land in one candidate run. Split at the probed volume's end first.
+        if !has_store && run.len() > 1 {
+            if k + 1 == run.len() {
+                return Err(ProbeError {
+                    reason: "cannot learn volume article size from last segment alone".to_owned(),
+                    provider_error: head_provider_error,
+                });
+            }
+            let part = probed_len;
+            let run_offset = body
+                .offset
+                .checked_sub((k as u64).saturating_mul(part))
+                .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
+            if body.file_size > 0 {
+                let vol_rem = body
+                    .file_size
+                    .checked_sub(run_offset)
+                    .filter(|&r| r > 0)
+                    .ok_or_else(|| {
+                        ProbeError::permanent("probed volume size does not fit segment")
+                    })?;
+                let max_in_vol = vol_rem.div_ceil(part);
+                if let Ok(split) = usize::try_from(max_in_vol)
+                    && split < run.len()
+                {
+                    if split == 0 || k >= split {
+                        return Err(ProbeError::permanent(
+                            "v1 segment run crosses a volume boundary",
+                        ));
+                    }
+                    let rest = run.split_off(split);
+                    runs.push_front(rest);
+                }
+            }
+        }
+
+        let (first_index, first) = run[0];
+        let last_seg = run.last().map_or(first, |(_, s)| *s);
+        let (offset, items, span, tail) = if run.len() == 1 {
+            let size = u32::try_from(probed_len)
+                .map_err(|_| ProbeError::permanent("article too large"))?;
+            // A whole article uses every byte the fetch returned; its recorded end may be
+            // the NZB's encoded size, which is larger than the decoded article.
+            let tail = if first.whole() {
+                0
+            } else {
+                if first.end >= probed_len {
+                    return Err(ProbeError::permanent(
+                        "probed article is shorter than recorded slice",
+                    ));
+                }
+                probed_len - first.end - 1
+            };
+            let mut item = segment(first);
+            item.size = size;
+            (body.offset, vec![item], probed_len, tail)
+        } else {
+            if k + 1 == run.len() {
+                return Err(ProbeError {
+                    reason: "cannot learn volume article size from last segment alone".to_owned(),
+                    provider_error: head_provider_error,
+                });
+            }
+            let part = probed_len;
+            // v3 keeps every decoded size altmount recorded; only unknown sizes take the
+            // probed article's size. v1 sizes are not decoded sizes, so they all take it.
+            let sizes: Vec<u64> = run[..run.len() - 1]
+                .iter()
+                .map(|(_, s)| {
+                    if has_store && s.decoded {
+                        u64::from(s.size)
+                    } else {
+                        part
+                    }
+                })
+                .collect();
+            if sizes[k] != part {
+                return Err(ProbeError::permanent(
+                    "probed article does not match its recorded decoded size",
+                ));
+            }
+            let before = |n: usize| {
+                sizes[..n]
+                    .iter()
+                    .try_fold(0u64, |sum, &size| sum.checked_add(size))
+                    .ok_or_else(|| ProbeError::permanent("volume span overflow"))
+            };
+            let run_offset = body
+                .offset
+                .checked_sub(before(k)?)
+                .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
+            let last_offset = run_offset
+                .checked_add(before(sizes.len())?)
+                .ok_or_else(|| ProbeError::permanent("volume span overflow"))?;
+            if !has_store {
+                // Verify the last non-placeholder segment in the run stays in the same
+                // volume; never skip an unreadable trailing article to accept an earlier one.
+                if let Some(j) = (k + 1..run.len())
+                    .rev()
+                    .find(|&idx| !run[idx].1.id.starts_with(PLACEHOLDER))
+                {
+                    if attempts >= MAX_PROBE_ATTEMPTS {
+                        return Err(ProbeError {
+                            reason:
+                                "probe attempt limit reached before verifying end of v1 segment run"
+                                    .to_owned(),
+                            provider_error: head_provider_error,
+                        });
+                    }
+                    let (_, s) = run[j];
+                    let trail = fetch_article(client, &s.id, fetched, provider_errors)
+                        .await
+                        .map_err(|err| ProbeError {
+                            reason: "could not verify end of v1 segment run".to_owned(),
+                            provider_error: head_provider_error || err.is_provider,
+                        })?;
+                    let expected_off = (j as u64)
+                        .checked_mul(part)
+                        .and_then(|d| run_offset.checked_add(d));
+                    if Some(trail.offset) != expected_off
+                        || trail.file_size != body.file_size
+                        || trail.total != body.total
+                    {
+                        return Err(ProbeError::permanent(
+                            "v1 segment run crosses an unknown volume boundary",
+                        ));
+                    }
+                }
+            }
+            let last_size = if run.iter().all(|(_, s)| s.decoded) || last_seg.decoded {
+                u64::from(last_seg.size)
+            } else if last_seg.id.starts_with(PLACEHOLDER) {
+                if body.file_size > 0 {
+                    body.file_size
+                        .checked_sub(last_offset)
+                        .filter(|&r| r > 0)
+                        .map(|r| r.min(part))
+                        .ok_or_else(|| {
+                            ProbeError::permanent(
+                                "probed trailing placeholder does not fit volume size",
+                            )
+                        })?
+                } else {
+                    u64::from(last_seg.size).min(part)
+                }
+            } else {
+                if attempts >= MAX_PROBE_ATTEMPTS {
+                    return Err(ProbeError {
+                        reason: "probe attempt limit reached before reading trailing segment"
+                            .to_owned(),
+                        provider_error: head_provider_error,
+                    });
+                }
+                let last_body = fetch_article(client, &last_seg.id, fetched, provider_errors)
+                    .await
+                    .map_err(|err| ProbeError {
+                        reason: err.message,
+                        provider_error: head_provider_error || err.is_provider,
+                    })?;
+                u64::try_from(last_body.data.len())
+                    .map_err(|_| ProbeError::permanent("article too large"))?
+            };
+            // A v3 decoded size is what altmount recorded for that article, so it may be
+            // larger than the probed head; only sizes we derived must fit the head's size.
+            let known_size = has_store && last_seg.decoded;
+            if last_size == 0 || (!known_size && last_size > part) {
+                return Err(ProbeError::permanent(
+                    "probed trailing article does not fit recorded slice",
+                ));
+            }
+            let tail = if last_seg.whole() {
+                0
+            } else {
+                if last_seg.end >= last_size {
+                    return Err(ProbeError::permanent(
+                        "probed trailing article does not fit recorded slice",
+                    ));
+                }
+                last_size - last_seg.end - 1
+            };
+            let mut items: Vec<Segment> = run.iter().map(|(_, s)| segment(s)).collect();
+            for (item, &size) in items
+                .iter_mut()
+                .zip(sizes.iter().chain(std::iter::once(&last_size)))
+            {
+                item.size =
+                    u32::try_from(size).map_err(|_| ProbeError::permanent("article too large"))?;
+            }
+            let span = last_offset
+                .checked_sub(run_offset)
+                .and_then(|b| b.checked_add(last_size))
+                .ok_or_else(|| ProbeError::permanent("volume span overflow"))?;
+            (run_offset, items, span, tail)
+        };
+        let data_start = offset + first.start;
+        let data_end = offset
+            .checked_add(span)
+            .and_then(|e| e.checked_sub(tail))
+            .filter(|&e| e >= data_start)
+            .ok_or_else(|| ProbeError::permanent("probed slice bounds overflow"))?;
+        total_data = total_data
+            .checked_add(data_end - data_start)
+            .ok_or_else(|| ProbeError::permanent("file size overflow"))?;
+
+        let run_end = first_index + run.len();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < first_index)
+        {
+            missing_cursor += 1;
+        }
+        let mut run_missing = Vec::new();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < run_end)
+        {
+            if let Ok(idx) = usize::try_from(missing[missing_cursor])
+                && let Ok(local) = u32::try_from(idx - first_index)
+            {
+                run_missing.push(local);
+            }
+            missing_cursor += 1;
+        }
+        parts.push(FilePart {
+            segments: Segments {
+                items,
+                sizes_trusted: true,
+                missing: run_missing,
+                corrupt: Vec::new(),
+            },
+            offset,
+            data: ByteRange {
+                start: data_start,
+                end: data_end,
+            },
+            split_after: !runs.is_empty(),
+            proof: None,
+        });
+    }
+    if total_data != file_size {
+        return Err(ProbeError::permanent(
+            "probed slices do not add up to the file size",
+        ));
+    }
+    Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -647,6 +1270,39 @@ mod tests {
             failed(Format::V3, &meta, &dir),
             "its shared store is outside the altmount folder"
         );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_store_folder_is_retryable() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = dir();
+        write_store(&dir, &[10]);
+        let meta = v3(
+            Vec::new(),
+            vec![SegmentRun {
+                base_store_index: 0,
+                count: 1,
+                decoded_bytes: 10,
+            }],
+            10,
+        );
+        let nzbs = dir.join(".nzbs");
+        std::fs::set_permissions(&nzbs, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores folder permissions; the check only holds for other users.
+        let root = std::fs::read_dir(&nzbs).is_ok();
+        let outcome = convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir));
+        std::fs::set_permissions(&nzbs, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if root {
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert!(matches!(outcome, Outcome::Unavailable(_)), "{outcome:?}");
+        assert!(matches!(
+            convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir)),
+            Outcome::File(_)
+        ));
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -900,6 +1556,482 @@ mod tests {
         assert_eq!(
             failed(Format::V3, &v3(refs, Vec::new(), 650), &dir),
             "the file has too many segments"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn loopback_client(server: &infinidysk_testkit::LoopbackServer) -> Client {
+        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use std::time::Duration;
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let config = PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 1,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        };
+        let pool = Pool::new(endpoint, config, Downloads::new(32)).unwrap();
+        Client::new([Provider {
+            pool,
+            key: String::new(),
+            name: "loopback".to_owned(),
+            priority: 0,
+            backbone: None,
+        }])
+    }
+
+    #[tokio::test]
+    async fn probe_v1_splits_cross_volume_full_article_seam_and_rejects_hidden_boundary() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        const ART_I64: i64 = 4096;
+        let vol1 = Corpus::generate(10, 3, ART).data[..3 * ART].to_vec();
+        let vol2 = Corpus::generate(11, 4, ART).data[..4 * ART].to_vec();
+        let server = LoopbackServer::start(
+            [
+                post("v1a", "a.r00", &vol1, ART),
+                post("v1b", "a.r01", &vol2, ART),
+            ]
+            .concat(),
+        )
+        .await
+        .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+
+        // v1 member spans vol1[37..] + vol2[..vol2.len() - 3]: both articles at the seam
+        // are full-size (end + 1 == size and start == 0).
+        let seg = |id: &str, start: i64, end: i64| SegmentData {
+            id: id.to_owned(),
+            segment_size: ART_I64,
+            start_offset: start,
+            end_offset: end,
+        };
+        let cross = FileMetadata {
+            file_size: 3 * ART_I64 - 37 + 4 * ART_I64 - 3,
+            segment_data: vec![
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("v1a-2@loopback", 0, ART_I64 - 1),
+                seg("v1b-0@loopback", 0, ART_I64 - 1),
+                seg("v1b-1@loopback", 0, ART_I64 - 1),
+                seg("v1b-2@loopback", 0, ART_I64 - 1),
+                seg("v1b-3@loopback", 0, ART_I64 - 4),
+            ],
+            ..FileMetadata::default()
+        };
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V1,
+            &cross,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        assert_eq!(mp.parts.len(), 2, "must split at the volume boundary");
+        assert_eq!(mp.parts[0].offset, 0);
+        assert_eq!(mp.parts[0].segments.items.len(), 3);
+        assert_eq!(mp.parts[1].offset, 0);
+        assert_eq!(mp.parts[1].segments.items.len(), 4);
+
+        // Hidden boundary before vol1 ends (only 2 of vol1's 3 articles, then 2 of vol2):
+        // trailing verification catches the mismatched offset/volume and refuses the import.
+        let hidden = FileMetadata {
+            file_size: 2 * ART_I64 - 37 + 2 * ART_I64 - 3,
+            segment_data: vec![
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("v1b-0@loopback", 0, ART_I64 - 1),
+                seg("v1b-1@loopback", 0, ART_I64 - 4),
+            ],
+            ..FileMetadata::default()
+        };
+        let err = probe_convert(
+            Format::V1,
+            &hidden,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.provider_error);
+        assert!(err.reason.contains("volume boundary"), "{}", err.reason);
+
+        // Unreadable trailing article (A0, A1, missing B0) must not fall back to A1 and
+        // accept an unverified trailing segment as trusted.
+        let unverified_tail = FileMetadata {
+            file_size: 3 * ART_I64 - 37,
+            segment_data: vec![
+                seg("v1a-0@loopback", 37, ART_I64 - 1),
+                seg("v1a-1@loopback", 0, ART_I64 - 1),
+                seg("missing-b0@loopback", 0, ART_I64 - 1),
+            ],
+            ..FileMetadata::default()
+        };
+        let err = probe_convert(
+            Format::V1,
+            &unverified_tail,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.provider_error);
+        assert!(err.reason.contains("verify end"), "{}", err.reason);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_whole_undecoded_singleton_uses_the_fetched_length() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        let vol_a = Corpus::generate(14, 2, ART).data;
+        let vol_b = Corpus::generate(15, 2, ART).data;
+        let mut posts = post("va", "a.r00", &vol_a, ART);
+        posts.extend(post("vb", "a.r01", &vol_b, ART));
+        let server = LoopbackServer::start(posts).await.unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let entry = |prefix: &str| NzbFileEntry {
+            segments: (0..2)
+                .map(|i| NzbSeg {
+                    id: format!("{prefix}-{i}@loopback"),
+                    number: i + 1,
+                    bytes: 4200,
+                })
+                .collect(),
+            ..NzbFileEntry::default()
+        };
+        let store = NzbStore {
+            files: vec![entry("va"), entry("vb")],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        // The member is the whole last article of one volume, then 100 bytes of the next.
+        let meta_in = v3(
+            vec![
+                SegmentRef {
+                    store_index: 1,
+                    start_offset: 0,
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                },
+                SegmentRef {
+                    store_index: 2,
+                    start_offset: 0,
+                    end_offset: 99,
+                    decoded_bytes: 0,
+                },
+            ],
+            Vec::new(),
+            4096 + 100,
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        assert_eq!(mp.parts.len(), 2);
+        assert_eq!(mp.parts[0].data.start, 4096);
+        assert_eq!(mp.parts[0].data.end, 8192);
+        assert_eq!(mp.parts[0].segments.items[0].size, 4096);
+        assert_eq!((mp.parts[1].data.start, mp.parts[1].data.end), (0, 100));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_keeps_recorded_nonuniform_decoded_sizes() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        let vol = Corpus::generate(16, 5, ART).data;
+        let server = LoopbackServer::start(post("nu", "a.r00", &vol, ART))
+            .await
+            .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..5)
+                    .map(|i| NzbSeg {
+                        id: format!("nu-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 6000,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let decoded = [4096i64, 3072, 5120, 4096];
+        let meta_in = v3(
+            decoded
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| SegmentRef {
+                    store_index: i64::try_from(i).unwrap(),
+                    start_offset: 0,
+                    end_offset: d - 1,
+                    decoded_bytes: d,
+                })
+                .collect(),
+            Vec::new(),
+            decoded.iter().sum(),
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        let sizes: Vec<u32> = mp.parts[0].segments.items.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [4096, 3072, 5120, 4096]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_keeps_a_recorded_trailing_size_larger_than_the_head() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, placed};
+        // The member takes the first two articles of a three-article entry. The probed
+        // head is smaller than the recorded decoded size of the trailing article.
+        let decoded = [3072i64, 4096];
+        let vol = Corpus::generate(17, 9, 1024).data;
+        let server = LoopbackServer::start([
+            placed("lt-0@loopback", 1, 3, vol.len(), 0, &vol[..3072]),
+            placed("lt-1@loopback", 2, 3, vol.len(), 3072, &vol[3072..7168]),
+        ])
+        .await
+        .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..3)
+                    .map(|i| NzbSeg {
+                        id: format!("lt-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 6000,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let meta_in = v3(
+            decoded
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| SegmentRef {
+                    store_index: i64::try_from(i).unwrap(),
+                    start_offset: 0,
+                    end_offset: d - 1,
+                    decoded_bytes: d,
+                })
+                .collect(),
+            Vec::new(),
+            decoded.iter().sum(),
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        let sizes: Vec<u32> = mp.parts[0].segments.items.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [3072, 4096]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_skips_trailing_placeholder_and_respects_probe_cap() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        const ART_I64: i64 = 4096;
+        const ART_U32: u32 = 4096;
+        let vol = Corpus::generate(12, 3, ART).data[..3 * ART - 25].to_vec();
+        let server = LoopbackServer::start(post("ph", "a.r00", &vol, ART))
+            .await
+            .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+
+        // Store has 3 segments where segment 2 is an altmount-gap placeholder and
+        // decoded_bytes is 0 (undecoded).
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: vec![
+                    NzbSeg {
+                        id: "ph-0@loopback".to_owned(),
+                        number: 1,
+                        bytes: 4200,
+                    },
+                    NzbSeg {
+                        id: "ph-1@loopback".to_owned(),
+                        number: 2,
+                        bytes: 4200,
+                    },
+                    NzbSeg {
+                        id: "altmount-gap-3-salt".to_owned(),
+                        number: 3,
+                        bytes: 4200,
+                    },
+                ],
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let meta_in = v3(
+            vec![
+                SegmentRef {
+                    store_index: 0,
+                    start_offset: 20,
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                },
+                SegmentRef {
+                    store_index: 1,
+                    start_offset: 0,
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                },
+                SegmentRef {
+                    store_index: 2,
+                    start_offset: 0,
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                },
+            ],
+            Vec::new(),
+            3 * ART_I64 - 25 - 20,
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        assert_eq!(fetched, 1, "must not fetch placeholder trailing segment");
+        assert!(
+            !server.body_counts().contains_key("altmount-gap-3-salt"),
+            "placeholder must never be fetched"
+        );
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        assert_eq!(mp.parts[0].segments.missing, [2]);
+        assert_eq!(mp.parts[0].segments.items[2].size, ART_U32 - 25);
+
+        // A 6-article undecoded v3 run where the first 4 segments miss, the 5th returns
+        // a usable head article, and the 6th is a readable non-placeholder tail must stop
+        // at 5 attempts and never fetch the 6th article.
+        let vol6 = Corpus::generate(13, 6, ART).data[..6 * ART - 17].to_vec();
+        let all_posts = post("cap", "b.r00", &vol6, ART);
+        let server6 = LoopbackServer::start(vec![all_posts[4].clone(), all_posts[5].clone()])
+            .await
+            .unwrap();
+        let client6 = loopback_client(&server6);
+        let store6 = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..6)
+                    .map(|i| NzbSeg {
+                        id: format!("cap-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 4200,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed6 = zstd::bulk::compress(&store6.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed6).unwrap();
+        let meta6 = v3(
+            (0..6)
+                .map(|i| SegmentRef {
+                    store_index: i,
+                    start_offset: if i == 0 { 15 } else { 0 },
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                })
+                .collect(),
+            Vec::new(),
+            6 * ART_I64 - 17 - 15,
+        );
+        let (mut fetched6, mut pe6) = (0, 0);
+        let err = probe_convert(
+            Format::V3,
+            &meta6,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client6,
+            &mut fetched6,
+            &mut pe6,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.provider_error);
+        assert!(err.reason.contains("attempt limit"), "{}", err.reason);
+        assert_eq!(fetched6, 5);
+        assert_eq!(server6.body_commands(), 5);
+        assert!(
+            !server6.body_counts().contains_key("cap-5@loopback"),
+            "{:?}",
+            server6.body_counts()
         );
         std::fs::remove_dir_all(dir).unwrap();
     }

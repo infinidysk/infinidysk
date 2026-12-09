@@ -143,6 +143,11 @@ impl Quotas {
         )
     }
 
+    /// Whether a counter for provider `id` was stored or configured.
+    pub fn tracks(&self, id: Uuid) -> bool {
+        self.lock().contains_key(&id)
+    }
+
     /// Applies caps and reset days from the settings; forgets removed providers.
     pub fn configure(&self, providers: &[config::Provider]) {
         let mut tracked = self.lock();
@@ -211,8 +216,9 @@ impl Quotas {
             .collect()
     }
 
+    /// Stores the current usage when it changed since the last store.
     #[allow(clippy::significant_drop_tightening)] // Held across the write so stores land in order.
-    async fn flush(&self) {
+    pub(crate) async fn flush(&self) {
         let json = {
             let stored: HashMap<Uuid, Stored> = self
                 .lock()
