@@ -773,6 +773,25 @@ async fn destination_collision_is_reported_without_mislinking_or_failing_batch()
         .replace("complete_dir: '/'", "complete_dir: '/complete'");
     std::fs::write(dir.join("config.yaml"), cfg).unwrap();
 
+    // Add a history row for the colliding `complete/tv/1/1.mkv` path under a second job id
+    // so we can verify that only the job whose file actually landed gets `download_dir`.
+    let losing_job: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000002".parse().unwrap();
+    let mut am_db = SqliteConnectOptions::new()
+        .filename(dir.join("altmount.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO import_history (download_id, nzb_name, nzb_id, file_name, file_size, \
+         virtual_path, category, completed_at) VALUES ($1, '2.nzb', 2, '1.mkv', 20380, \
+         'complete/tv/1/1.mkv', 'tv', '2026-12-08 03:09:00')",
+    )
+    .bind(losing_job.0.to_string())
+    .execute(&mut am_db)
+    .await
+    .unwrap();
+    drop(am_db);
+
     let db = Db::connect(&format!(
         "sqlite:{}",
         dir.join("infinidysk.sqlite").display()
@@ -795,6 +814,18 @@ async fn destination_collision_is_reported_without_mislinking_or_failing_batch()
     let a = db.legacy_path("complete/tv/1/1.mkv").await.unwrap();
     let b = db.legacy_path("tv/1/1.mkv").await.unwrap();
     assert_ne!(a.is_some(), b.is_some(), "a={a:?} b={b:?}");
+    // Only the job whose file landed owns the shared directory; the skipped colliding job
+    // keeps its history row with `download_dir == None`.
+    let hist = db.history().await.unwrap();
+    assert_eq!(hist.len(), 2);
+    let losing_entry = hist.iter().find(|(h, _)| h.id == losing_job).unwrap();
+    let winning_entry = hist.iter().find(|(h, _)| h.id != losing_job).unwrap();
+    if a.is_some() {
+        assert!(losing_entry.0.download_dir.is_some());
+    } else {
+        assert_eq!(losing_entry.0.download_dir, None);
+        assert!(winning_entry.0.download_dir.is_some());
+    }
 
     std::fs::remove_dir_all(dir).unwrap();
 }

@@ -211,15 +211,22 @@ impl Config {
         } else {
             self.webdav.port
         };
-        format!("http://{host}:{port}")
+        format_http_origin(host, port)
     }
 
     /// Validated public playback URL derived from `webdav.host`/`webdav.port` when a
-    /// non-wildcard host was explicitly configured; `None` when unset or a wildcard bind.
+    /// non-wildcard host was explicitly configured; `None` when unset or an unspecified bind.
     #[must_use]
     pub fn strm_public_url(&self) -> Option<String> {
         let host = non_empty(&self.webdav.host)?;
-        if matches!(host, "0.0.0.0" | "::" | "[::]") {
+        let unbracketed = host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(host);
+        if unbracketed
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_unspecified())
+        {
             return None;
         }
         let port = if self.webdav.port == 0 {
@@ -227,7 +234,7 @@ impl Config {
         } else {
             self.webdav.port
         };
-        Some(format!("http://{host}:{port}"))
+        Some(format_http_origin(host, port))
     }
 
     /// Non-default SABnzbd category names from `sabnzbd.categories`.
@@ -333,4 +340,41 @@ impl Config {
 pub(super) fn non_empty(s: &str) -> Option<&str> {
     let s = s.trim();
     (!s.is_empty()).then_some(s)
+}
+
+fn format_http_origin(host: &str, port: u16) -> String {
+    if !host.starts_with('[') && host.parse::<std::net::Ipv6Addr>().is_ok() {
+        format!("http://[{host}]:{port}")
+    } else {
+        format!("http://{host}:{port}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn strm_public_url_brackets_bare_ipv6_and_rejects_unspecified_binds() {
+        let parse = |host: &str| {
+            Config::parse(&format!("webdav:\n  host: '{host}'\n  port: 8080\n")).unwrap()
+        };
+        assert_eq!(
+            parse("fd00::1").strm_public_url().as_deref(),
+            Some("http://[fd00::1]:8080")
+        );
+        assert_eq!(
+            parse("[fd00::1]").strm_public_url().as_deref(),
+            Some("http://[fd00::1]:8080")
+        );
+        assert_eq!(
+            parse("media.local").strm_public_url().as_deref(),
+            Some("http://media.local:8080")
+        );
+        assert_eq!(parse("0.0.0.0").strm_public_url(), None);
+        assert_eq!(parse("::").strm_public_url(), None);
+        assert_eq!(parse("[::]").strm_public_url(), None);
+        assert_eq!(parse("0:0:0:0:0:0:0:0").strm_public_url(), None);
+        assert_eq!(parse("").strm_public_url(), None);
+    }
 }

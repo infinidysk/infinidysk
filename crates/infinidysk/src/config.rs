@@ -659,6 +659,13 @@ pub(crate) struct Override {
     value: Value,
 }
 
+/// Whether any parsed environment override sets `target` or a parent object containing it.
+pub(crate) fn overrides_path(overrides: &[Override], target: &[&str]) -> bool {
+    overrides
+        .iter()
+        .any(|o| o.path.len() <= target.len() && o.path.iter().zip(target).all(|(a, b)| a == b))
+}
+
 /// Server secrets [`ConfigStore::generate_missing_secrets`] fills when empty.
 const GENERATED: [[&str; 2]; 6] = [
     ["sab", "api_key"],

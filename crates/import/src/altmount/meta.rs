@@ -771,9 +771,10 @@ async fn probe_plain(
         }));
     }
     if idx + 1 == n {
-        return Err(ProbeError::permanent(
-            "only the last article is readable; uniform segment size unknown",
-        ));
+        return Err(ProbeError {
+            reason: "only the last article is readable; uniform segment size unknown".to_owned(),
+            provider_error: had_provider_error,
+        });
     }
     let part = len;
     let expected_offset = (idx as u64)
@@ -886,9 +887,10 @@ async fn probe_multipart(
         // volumes can land in one candidate run. Split at the probed volume's end first.
         if !has_store && run.len() > 1 {
             if k + 1 == run.len() {
-                return Err(ProbeError::permanent(
-                    "cannot learn volume article size from last segment alone",
-                ));
+                return Err(ProbeError {
+                    reason: "cannot learn volume article size from last segment alone".to_owned(),
+                    provider_error: head_provider_error,
+                });
             }
             let part = probed_len;
             let run_offset = body
@@ -904,8 +906,9 @@ async fn probe_multipart(
                         ProbeError::permanent("probed volume size does not fit segment")
                     })?;
                 let max_in_vol = vol_rem.div_ceil(part);
-                if usize::try_from(max_in_vol).is_ok_and(|split| split < run.len()) {
-                    let split = max_in_vol as usize;
+                if let Ok(split) = usize::try_from(max_in_vol)
+                    && split < run.len()
+                {
                     if split == 0 || k >= split {
                         return Err(ProbeError::permanent(
                             "v1 segment run crosses a volume boundary",
@@ -933,9 +936,10 @@ async fn probe_multipart(
             (body.offset, vec![item], probed_len, tail)
         } else {
             if k + 1 == run.len() {
-                return Err(ProbeError::permanent(
-                    "cannot learn volume article size from last segment alone",
-                ));
+                return Err(ProbeError {
+                    reason: "cannot learn volume article size from last segment alone".to_owned(),
+                    provider_error: head_provider_error,
+                });
             }
             let part = probed_len;
             let run_offset = body
@@ -947,47 +951,38 @@ async fn probe_multipart(
                 .and_then(|d| run_offset.checked_add(d))
                 .ok_or_else(|| ProbeError::permanent("volume span overflow"))?;
             if !has_store {
-                // Verify the trailing readable segment stays in the same volume so an
-                // unidentified volume seam never receives a single inferred offset.
-                let mut saw_non_placeholder = false;
-                let mut verified = false;
-                let mut trail_provider_error = false;
-                for j in (k + 1..run.len()).rev() {
-                    let (_, s) = run[j];
-                    if s.id.starts_with(PLACEHOLDER) {
-                        continue;
-                    }
-                    saw_non_placeholder = true;
+                // Verify the last non-placeholder segment in the run stays in the same
+                // volume; never skip an unreadable trailing article to accept an earlier one.
+                if let Some(j) = (k + 1..run.len())
+                    .rev()
+                    .find(|&idx| !run[idx].1.id.starts_with(PLACEHOLDER))
+                {
                     if attempts >= MAX_PROBE_ATTEMPTS {
-                        break;
+                        return Err(ProbeError {
+                            reason:
+                                "probe attempt limit reached before verifying end of v1 segment run"
+                                    .to_owned(),
+                            provider_error: head_provider_error,
+                        });
                     }
-                    attempts += 1;
-                    match fetch_article(client, &s.id, fetched, provider_errors).await {
-                        Ok(trail) => {
-                            let expected_off = (j as u64)
-                                .checked_mul(part)
-                                .and_then(|d| run_offset.checked_add(d));
-                            if Some(trail.offset) != expected_off
-                                || trail.file_size != body.file_size
-                                || trail.total != body.total
-                            {
-                                return Err(ProbeError::permanent(
-                                    "v1 segment run crosses an unknown volume boundary",
-                                ));
-                            }
-                            verified = true;
-                            break;
-                        }
-                        Err(err) => {
-                            trail_provider_error |= err.is_provider;
-                        }
+                    let (_, s) = run[j];
+                    let trail = fetch_article(client, &s.id, fetched, provider_errors)
+                        .await
+                        .map_err(|err| ProbeError {
+                            reason: "could not verify end of v1 segment run".to_owned(),
+                            provider_error: head_provider_error || err.is_provider,
+                        })?;
+                    let expected_off = (j as u64)
+                        .checked_mul(part)
+                        .and_then(|d| run_offset.checked_add(d));
+                    if Some(trail.offset) != expected_off
+                        || trail.file_size != body.file_size
+                        || trail.total != body.total
+                    {
+                        return Err(ProbeError::permanent(
+                            "v1 segment run crosses an unknown volume boundary",
+                        ));
                     }
-                }
-                if saw_non_placeholder && !verified {
-                    return Err(ProbeError {
-                        reason: "could not verify end of v1 segment run".to_owned(),
-                        provider_error: trail_provider_error,
-                    });
                 }
             }
             let last_size = if run.iter().all(|(_, s)| s.decoded) || last_seg.decoded {
@@ -1008,15 +1003,17 @@ async fn probe_multipart(
                 }
             } else {
                 if attempts >= MAX_PROBE_ATTEMPTS {
-                    return Err(ProbeError::permanent(
-                        "probe attempt limit reached before reading trailing segment",
-                    ));
+                    return Err(ProbeError {
+                        reason: "probe attempt limit reached before reading trailing segment"
+                            .to_owned(),
+                        provider_error: head_provider_error,
+                    });
                 }
                 let last_body = fetch_article(client, &last_seg.id, fetched, provider_errors)
                     .await
                     .map_err(|err| ProbeError {
                         reason: err.message,
-                        provider_error: err.is_provider,
+                        provider_error: head_provider_error || err.is_provider,
                     })?;
                 u64::try_from(last_body.data.len())
                     .map_err(|_| ProbeError::permanent("article too large"))?
@@ -1571,6 +1568,31 @@ mod tests {
         .unwrap_err();
         assert!(!err.provider_error);
         assert!(err.reason.contains("volume boundary"), "{}", err.reason);
+
+        // Unreadable trailing article (A0, A1, missing B0) must not fall back to A1 and
+        // accept an unverified trailing segment as trusted.
+        let unverified_tail = FileMetadata {
+            file_size: (3 * ART - 37) as i64,
+            segment_data: vec![
+                seg("v1a-0@loopback", 37, (ART - 1) as i64),
+                seg("v1a-1@loopback", 0, (ART - 1) as i64),
+                seg("missing-b0@loopback", 0, (ART - 1) as i64),
+            ],
+            ..FileMetadata::default()
+        };
+        let err = probe_convert(
+            Format::V1,
+            &unverified_tail,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.provider_error);
+        assert!(err.reason.contains("verify end"), "{}", err.reason);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1657,6 +1679,63 @@ mod tests {
         };
         assert_eq!(mp.parts[0].segments.missing, [2]);
         assert_eq!(mp.parts[0].segments.items[2].size, (ART - 25) as u32);
+
+        // A 6-article undecoded v3 run where the first 4 segments miss, the 5th returns
+        // a usable head article, and the 6th is a readable non-placeholder tail must stop
+        // at 5 attempts and never fetch the 6th article.
+        let vol6 = Corpus::generate(13, 6, ART).data[..6 * ART - 17].to_vec();
+        let all_posts = post("cap", "b.r00", &vol6, ART);
+        let server6 = LoopbackServer::start(vec![all_posts[4].clone(), all_posts[5].clone()])
+            .await
+            .unwrap();
+        let client6 = loopback_client(&server6);
+        let store6 = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..6)
+                    .map(|i| NzbSeg {
+                        id: format!("cap-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 4200,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed6 = zstd::bulk::compress(&store6.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed6).unwrap();
+        let meta6 = v3(
+            (0..6)
+                .map(|i| SegmentRef {
+                    store_index: i,
+                    start_offset: if i == 0 { 15 } else { 0 },
+                    end_offset: 4199,
+                    decoded_bytes: 0,
+                })
+                .collect(),
+            Vec::new(),
+            (6 * ART - 17 - 15) as i64,
+        );
+        let (mut fetched6, mut pe6) = (0, 0);
+        let err = probe_convert(
+            Format::V3,
+            &meta6,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client6,
+            &mut fetched6,
+            &mut pe6,
+        )
+        .await
+        .unwrap_err();
+        assert!(!err.provider_error);
+        assert!(err.reason.contains("attempt limit"), "{}", err.reason);
+        assert_eq!(fetched6, 5);
+        assert_eq!(server6.body_commands(), 5);
+        assert!(
+            !server6.body_counts().contains_key("cap-5@loopback"),
+            "{:?}",
+            server6.body_counts()
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

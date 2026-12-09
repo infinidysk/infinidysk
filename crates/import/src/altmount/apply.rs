@@ -63,9 +63,11 @@ pub struct InstallSettings {
     pub strm_key_hashes: Vec<String>,
 }
 
-/// Stable SHA-256 identity of a stopped altmount installation, independent of where its
-/// config folder is mounted locally. Used to bind an interrupted import to its original
-/// source so a restart cannot mix two installations into one database.
+/// Stable SHA-256 identity of a stopped altmount installation, derived from its SQLite
+/// database state and non-secret config layout rather than metadata directory traversal or
+/// the local mount path. Keeps remounting and queue-file repair working while rejecting a
+/// different installation on resume without letting one unreadable metadata folder block
+/// readable siblings.
 pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
     let config = read_config(dir)?;
     if config.postgres() {
@@ -75,10 +77,6 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
         dir: dir.to_owned(),
         seen_as: seen_as.to_owned(),
     };
-    let root = local(&paths, "metadata root", config.metadata_root())?;
-    if !root.is_dir() {
-        return Err(Error::NoMetadata(root));
-    }
     let db_path = local(&paths, "database", config.database_path())?;
     let mut source = SourceDb::open(&db_path).await?;
 
@@ -91,27 +89,40 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
         sqlx::query_as("SELECT id, user_id, CAST(created_at AS TEXT) FROM users ORDER BY id ASC")
             .fetch_all(&mut source.conn)
             .await?;
-    let history: Vec<(Option<String>, String)> =
-        sqlx::query_as("SELECT download_id, virtual_path FROM import_history ORDER BY id ASC")
+    let state: Vec<(String, String)> =
+        sqlx::query_as("SELECT key, value FROM system_state ORDER BY key ASC")
             .fetch_all(&mut source.conn)
             .await?;
-    let health: Vec<(String, String)> =
-        sqlx::query_as("SELECT file_path, status FROM file_health ORDER BY id ASC")
-            .fetch_all(&mut source.conn)
-            .await?;
-    let queue: Vec<(Option<String>, String)> =
-        sqlx::query_as("SELECT download_id, nzb_path FROM import_queue ORDER BY id ASC")
-            .fetch_all(&mut source.conn)
-            .await?;
+    let history: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT download_id, virtual_path, CAST(completed_at AS TEXT) \
+         FROM import_history ORDER BY id ASC",
+    )
+    .fetch_all(&mut source.conn)
+    .await?;
+    let health: Vec<(String, String, Option<String>)> = sqlx::query_as(
+        "SELECT file_path, status, CAST(last_checked AS TEXT) FROM file_health ORDER BY id ASC",
+    )
+    .fetch_all(&mut source.conn)
+    .await?;
+    let queue: Vec<(Option<String>, String, Option<String>)> = sqlx::query_as(
+        "SELECT download_id, nzb_path, CAST(created_at AS TEXT) FROM import_queue ORDER BY id ASC",
+    )
+    .fetch_all(&mut source.conn)
+    .await?;
     drop(source);
 
-    let root_for_err = root.clone();
-    let meta_entries = tokio::task::spawn_blocking(move || collect_meta_fingerprint(&root))
-        .await?
-        .map_err(|_| Error::NoMetadata(root_for_err))?;
-
     let mut hasher = Sha256::new();
-    hasher.update(b"altmount-source-v1\0");
+    hasher.update(b"altmount-source-v2\0");
+    for field in [
+        config.metadata_root(),
+        config.database_path(),
+        config.complete_dir_prefix().unwrap_or(""),
+        config.mount_dir(),
+    ] {
+        hasher.update(b"c\0");
+        hasher.update(field.as_bytes());
+        hasher.update(b"\0");
+    }
     for (ver, ts) in migrations {
         hasher.update(b"m\0");
         hasher.update(ver.to_le_bytes());
@@ -126,32 +137,39 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
         hasher.update(created.as_deref().unwrap_or("").as_bytes());
         hasher.update(b"\0");
     }
-    for (did, vpath) in history {
+    for (k, v) in state {
+        hasher.update(b"s\0");
+        hasher.update(k.as_bytes());
+        hasher.update(b"\0");
+        hasher.update(v.as_bytes());
+        hasher.update(b"\0");
+    }
+    for (did, vpath, ts) in history {
         hasher.update(b"h\0");
         hasher.update(did.as_deref().unwrap_or("").as_bytes());
         hasher.update(b"\0");
         hasher.update(vpath.as_bytes());
         hasher.update(b"\0");
+        hasher.update(ts.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
     }
-    for (fpath, status) in health {
+    for (fpath, status, checked) in health {
         hasher.update(b"f\0");
         hasher.update(fpath.as_bytes());
         hasher.update(b"\0");
         hasher.update(status.as_bytes());
         hasher.update(b"\0");
+        hasher.update(checked.as_deref().unwrap_or("").as_bytes());
+        hasher.update(b"\0");
     }
-    for (did, nzb) in queue {
+    for (did, nzb, created) in queue {
         hasher.update(b"q\0");
         hasher.update(did.as_deref().unwrap_or("").as_bytes());
         hasher.update(b"\0");
         hasher.update(nzb.as_bytes());
         hasher.update(b"\0");
-    }
-    for (rel, len) in meta_entries {
-        hasher.update(b"t\0");
-        hasher.update(rel.as_bytes());
+        hasher.update(created.as_deref().unwrap_or("").as_bytes());
         hasher.update(b"\0");
-        hasher.update(len.to_le_bytes());
     }
     let digest = hasher.finalize();
     let mut hex = String::with_capacity(64);
@@ -159,47 +177,6 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
         let _ = write!(hex, "{b:02x}");
     }
     Ok(hex)
-}
-
-fn collect_meta_fingerprint(root: &Path) -> std::io::Result<Vec<(String, u64)>> {
-    let mut entries = Vec::new();
-    let mut stack = vec![(root.to_owned(), String::new())];
-    while let Some((dir, prefix)) = stack.pop() {
-        for entry in std::fs::read_dir(&dir)? {
-            let entry = entry?;
-            let ft = entry.file_type()?;
-            if ft.is_symlink() {
-                continue;
-            }
-            let name = entry.file_name();
-            let Some(name) = name.to_str() else {
-                continue;
-            };
-            if ft.is_dir() {
-                if prefix.is_empty() && super::RESERVED.contains(&name) {
-                    continue;
-                }
-                let next = if prefix.is_empty() {
-                    name.to_owned()
-                } else {
-                    format!("{prefix}/{name}")
-                };
-                stack.push((entry.path(), next));
-            } else if ft.is_file()
-                && let Some(stem) = name.strip_suffix(".meta")
-            {
-                let rel = if prefix.is_empty() {
-                    stem.to_owned()
-                } else {
-                    format!("{prefix}/{stem}")
-                };
-                let len = entry.metadata()?.len();
-                entries.push((rel, len));
-            }
-        }
-    }
-    entries.sort_unstable();
-    Ok(entries)
 }
 
 /// Reads `config.yaml` and the admin API keys from the stopped altmount install in `dir`.
@@ -361,11 +338,13 @@ pub async fn apply_with_progress(
     let persisted = db.legacy_path_items().await?;
     let mut existing_legacy: HashSet<String> = HashSet::with_capacity(persisted.len());
     let mut dest_owner: HashMap<String, String> = HashMap::with_capacity(persisted.len());
+    let mut path_to_dest: HashMap<String, String> = HashMap::with_capacity(persisted.len());
     let mut item_owner: HashMap<ItemId, String> = HashMap::with_capacity(persisted.len());
     let mut path_to_nzb: HashMap<String, BlobId> = HashMap::new();
     for entry in persisted {
         existing_legacy.insert(entry.virtual_path.clone());
-        dest_owner.insert(entry.item_path, entry.virtual_path.clone());
+        dest_owner.insert(entry.item_path.clone(), entry.virtual_path.clone());
+        path_to_dest.insert(entry.virtual_path.clone(), entry.item_path);
         item_owner.insert(entry.item_id, entry.virtual_path.clone());
         if let Some(nzb) = entry.nzb_blob {
             path_to_nzb.insert(entry.virtual_path, nzb);
@@ -514,7 +493,8 @@ pub async fn apply_with_progress(
                 path_to_nzb.insert(file.path.clone(), nzb_id);
             }
             existing_legacy.insert(file.path.clone());
-            dest_owner.insert(item_path, file.path.clone());
+            dest_owner.insert(item_path.clone(), file.path.clone());
+            path_to_dest.insert(file.path.clone(), item_path);
             item_owner.insert(existing.id, file.path);
             continue;
         }
@@ -570,7 +550,8 @@ pub async fn apply_with_progress(
         item.release_date = release_date;
 
         existing_legacy.insert(file.path.clone());
-        dest_owner.insert(item_path, file.path.clone());
+        dest_owner.insert(item_path.clone(), file.path.clone());
+        path_to_dest.insert(file.path.clone(), item_path);
         item_owner.insert(item_id, file.path.clone());
         batch.push(
             item,
@@ -604,14 +585,8 @@ pub async fn apply_with_progress(
     // Defer history until any provider-blocked files can retry, so history rows keep
     // their download_dir and NZB references once those files land.
     if unresolved_provider_files == 0 {
-        done.history = import_history(
-            &mut source.conn,
-            db,
-            &path_to_nzb,
-            complete_prefix.as_deref(),
-            now,
-        )
-        .await?;
+        done.history =
+            import_history(&mut source.conn, db, &path_to_nzb, &path_to_dest, now).await?;
     }
     done.queued = import_queue(&mut source.conn, db, &paths, now, &mut done).await?;
     Ok(done)
@@ -823,7 +798,7 @@ async fn import_history(
     conn: &mut sqlx::SqliteConnection,
     db: &Db,
     path_to_nzb: &HashMap<String, BlobId>,
-    complete_prefix: Option<&str>,
+    path_to_dest: &HashMap<String, String>,
     now: i64,
 ) -> Result<u64, Error> {
     struct Group {
@@ -886,16 +861,19 @@ async fn import_history(
             continue;
         }
         let nzb_blob = group.paths.iter().find_map(|p| path_to_nzb.get(p).copied());
-        let mut parent_dirs: HashSet<String> = HashSet::new();
+        let mut parent_dirs: HashSet<&str> = HashSet::new();
         for p in &group.paths {
-            if let Some((dirs, _)) = split_content_path(p, complete_prefix) {
-                parent_dirs.insert(format!("/content/{}", dirs.join("/")));
+            if let Some(dest) = path_to_dest.get(p)
+                && let Some((dir, _)) = dest.rsplit_once('/')
+                && !dir.is_empty()
+            {
+                parent_dirs.insert(dir);
             }
         }
         let download_dir = if parent_dirs.len() == 1
             && let Some(dir_path) = parent_dirs.into_iter().next()
         {
-            db.item_by_path(&dir_path)
+            db.item_by_path(dir_path)
                 .await?
                 .filter(|item| item.kind == ItemKind::Directory)
                 .map(|item| item.id)
@@ -960,13 +938,24 @@ async fn import_queue(
         if queued.contains(&id) {
             continue;
         }
-        let Some(nzb_path) = paths.local(&row.nzb_path) else {
-            done.omit_queue(
-                row.nzb_path,
-                "queued NZB lies outside the altmount config folder".to_owned(),
-                false,
-            );
-            continue;
+        let nzb_path = match paths.resolve_local(&row.nzb_path) {
+            Ok(Some(path)) => path,
+            Ok(None) => {
+                done.omit_queue(
+                    row.nzb_path,
+                    "queued NZB lies outside the altmount config folder".to_owned(),
+                    false,
+                );
+                continue;
+            }
+            Err(err) => {
+                done.omit_queue(
+                    row.nzb_path,
+                    format!("queued NZB path could not be accessed: {err}"),
+                    true,
+                );
+                continue;
+            }
         };
         let raw = match read_limited(&nzb_path, MAX_NZB_BYTES) {
             Ok(raw) => raw,

@@ -10,8 +10,10 @@ mod meta;
 mod proto;
 mod survey;
 
-use std::fs::File as FsFile;
+use std::fs::{DirBuilder, File as FsFile};
 use std::io::Read as _;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use sqlx::ConnectOptions as _;
@@ -120,7 +122,12 @@ impl SourceDb {
         let snapshot = if wal_path.is_file() {
             let dir =
                 std::env::temp_dir().join(format!("infinidysk-altmount-db-{}", Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).map_err(|_| Error::NoDatabase(path.to_owned()))?;
+            let mut builder = DirBuilder::new();
+            #[cfg(unix)]
+            builder.mode(0o700);
+            builder
+                .create(&dir)
+                .map_err(|_| Error::NoDatabase(path.to_owned()))?;
             let guard = TempDir(dir);
             let name = path
                 .file_name()
@@ -175,35 +182,54 @@ impl Paths {
     /// A relative path is relative to the folder, where altmount's `config.yaml` is.
     #[must_use]
     pub fn local(&self, path: &str) -> Option<PathBuf> {
+        self.resolve_local(path).ok().flatten()
+    }
+
+    /// Like [`Self::local`], keeping I/O errors (such as `PermissionDenied`) distinct from
+    /// paths genuinely outside the folder so callers can retry temporary access errors.
+    pub(super) fn resolve_local(&self, path: &str) -> std::io::Result<Option<PathBuf>> {
         let path = Path::new(path);
         let rest = if path.is_absolute() {
-            path.strip_prefix(&self.seen_as).ok()?
+            let Ok(rest) = path.strip_prefix(&self.seen_as) else {
+                return Ok(None);
+            };
+            rest
         } else {
             path
         };
         if !rest.components().all(|c| matches!(c, Component::Normal(_))) {
-            return None;
+            return Ok(None);
         }
-        let root = std::fs::canonicalize(&self.dir).ok()?;
+        let root = std::fs::canonicalize(&self.dir)?;
         let candidate = self.dir.join(rest);
         match std::fs::canonicalize(&candidate) {
-            Ok(resolved) => resolved.starts_with(&root).then_some(resolved),
+            Ok(resolved) => Ok(resolved.starts_with(&root).then_some(resolved)),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
-                    return None;
+                match std::fs::symlink_metadata(&candidate) {
+                    Ok(meta) if meta.file_type().is_symlink() => return Ok(None),
+                    Ok(_) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(err),
                 }
-                let mut ancestor = candidate.parent()?;
+                let Some(mut ancestor) = candidate.parent() else {
+                    return Ok(None);
+                };
                 loop {
                     match std::fs::canonicalize(ancestor) {
-                        Ok(resolved) => return resolved.starts_with(&root).then_some(candidate),
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                            ancestor = ancestor.parent()?;
+                        Ok(resolved) => {
+                            return Ok(resolved.starts_with(&root).then_some(candidate));
                         }
-                        Err(_) => return None,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            let Some(parent) = ancestor.parent() else {
+                                return Ok(None);
+                            };
+                            ancestor = parent;
+                        }
+                        Err(err) => return Err(err),
                     }
                 }
             }
-            Err(_) => None,
+            Err(err) => Err(err),
         }
     }
 }
