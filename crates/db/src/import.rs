@@ -252,12 +252,12 @@ impl Db {
         &self,
         job_ids: &[JobId],
     ) -> Result<HashMap<JobId, String>, Error> {
-        if job_ids.is_empty() {
-            return Ok(HashMap::new());
-        }
         // Bounded `IN` lists keep a 10,000-job SAB history to a few queries and stay well
         // under SQLite's bound-parameter limit. `MIN` keeps the smallest alias per job.
         const BATCH: usize = 500;
+        if job_ids.is_empty() {
+            return Ok(HashMap::new());
+        }
         let mut out = HashMap::new();
         for chunk in job_ids.chunks(BATCH) {
             let mut sql = String::from(
