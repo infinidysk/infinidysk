@@ -802,7 +802,13 @@ fn altmount_settings_with_public_url(
         }];
     }
     let mut quota_used = Vec::new();
-    s.providers = providers(install.model_providers(), &mut quota_used, &mut notes);
+    let mut models = install.model_providers();
+    for (index, p) in models.iter_mut().enumerate() {
+        if p.provider_id.is_nil() {
+            p.provider_id = altmount_provider_id(index, p);
+        }
+    }
+    s.providers = providers(models, &mut quota_used, &mut notes);
     s.arr_instances = arr_instances(cfg.model_arr_instances(), &mut notes);
     if cfg.readarr_count() > 0 {
         notes.push(format!(
@@ -822,6 +828,19 @@ fn altmount_settings_with_public_url(
         quota_used,
         notes,
     }
+}
+
+/// altmount has no provider UUIDs. Derive one from the provider's place and endpoint,
+/// so a resumed import finds the quota counters an earlier attempt stored.
+fn altmount_provider_id(index: usize, p: &infinidysk_import::Provider) -> Uuid {
+    const NAMESPACE: Uuid = uuid::uuid!("6a5466b0-ecd4-4895-a6fd-113348ba3887");
+    let key = format!(
+        "{index}/{}/{}/{}",
+        p.host.to_ascii_lowercase(),
+        p.port,
+        p.user
+    );
+    Uuid::new_v5(&NAMESPACE, key.as_bytes())
 }
 
 /// The survey of the C# `/config` at `config` plus the settings it would become, as
@@ -1430,9 +1449,17 @@ async fn import_altmount_with_progress(
         &upgrade.settings.providers
     };
     let quotas = Quotas::load(db.clone()).await?;
+    // A resumed import stored these counters with the earlier attempts' probe usage on top
+    // of the source balance; seed only the counters no attempt stored yet.
+    let unseeded: Vec<(Uuid, u64)> = upgrade
+        .quota_used
+        .iter()
+        .filter(|(id, _)| !quotas.tracks(*id))
+        .copied()
+        .collect();
     quotas.configure(effective_providers);
     if !providers_overridden {
-        quotas.seed(&upgrade.quota_used).await;
+        quotas.seed(&unseeded).await;
     }
     let proxy = crate::app::provider_proxy(&supplied.network.provider_proxy)?;
     let client = Client::new(crate::app::providers(
@@ -3360,7 +3387,11 @@ providers:
         // Clear mount_path so ALTMOUNT_PATHS_KEY relies on persisted legacy_paths.
         let cfg_yaml = std::fs::read_to_string(src_a.join("config.yaml"))
             .unwrap()
-            .replace("mount_path: '/mnt/altmount'", "mount_path: ''");
+            .replace("mount_path: '/mnt/altmount'", "mount_path: ''")
+            .replace(
+                "    is_backup_provider: false",
+                "    is_backup_provider: false\n    quota_bytes: 100000000000",
+            );
         std::fs::write(src_a.join("config.yaml"), cfg_yaml).unwrap();
         let sql = std::fs::read_to_string(src_a.join("altmount.sql")).unwrap();
         let mut raw_db = SqliteConnectOptions::new()
@@ -3413,6 +3444,17 @@ providers:
         );
         assert!(cfg.contains_key(ALTMOUNT_SOURCE_KEY));
         assert!(db.has_legacy_paths().await.unwrap());
+        // Stand in for probe usage the first attempt stored; the resume must keep it.
+        let mut usage: HashMap<Uuid, serde_json::Value> =
+            serde_json::from_str(&cfg["provider_usage"]).unwrap();
+        let [provider_id] = usage.keys().copied().collect::<Vec<_>>()[..] else {
+            panic!("expected one provider counter: {usage:?}");
+        };
+        usage.get_mut(&provider_id).unwrap()["used"] = 1234.into();
+        let probed = serde_json::to_string(&usage).unwrap();
+        db.write_config(&[("provider_usage", &probed)], &[])
+            .await
+            .unwrap();
 
         // Attempting to resume with a different installation B must be rejected.
         let vars_b = vec![(
@@ -3455,6 +3497,15 @@ providers:
         assert!(
             cfg.contains_key(ALTMOUNT_PATHS_KEY),
             "ALTMOUNT_PATHS_KEY must be written from persisted legacy_paths"
+        );
+        let usage: HashMap<Uuid, serde_json::Value> =
+            serde_json::from_str(&cfg["provider_usage"]).unwrap();
+        assert!(
+            usage
+                .get(&provider_id)
+                .and_then(|u| u["used"].as_u64())
+                .is_some_and(|used| used >= 1234),
+            "{usage:?}"
         );
 
         std::fs::remove_dir_all(work).unwrap();

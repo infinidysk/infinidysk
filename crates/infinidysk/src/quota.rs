@@ -143,6 +143,11 @@ impl Quotas {
         )
     }
 
+    /// Whether a counter for provider `id` was stored or configured.
+    pub fn tracks(&self, id: Uuid) -> bool {
+        self.lock().contains_key(&id)
+    }
+
     /// Applies caps and reset days from the settings; forgets removed providers.
     pub fn configure(&self, providers: &[config::Provider]) {
         let mut tracked = self.lock();
