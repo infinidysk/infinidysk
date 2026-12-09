@@ -237,30 +237,34 @@ impl Paths {
 
     /// Resolves a queued NZB path against the config folder first, then (for altmount's
     /// default temp queue folder `<tmp>/.altmount-queue/<file>`) against an explicitly
-    /// mounted read-only `queue_dir`.
+    /// mounted read-only `queue_dir`. A file that exists in the config folder wins; when
+    /// it is missing there, the `queue_dir` copy is used.
     pub(super) fn resolve_queue_nzb(
         &self,
         queue_dir: Option<&Path>,
         path: &str,
     ) -> std::io::Result<Option<PathBuf>> {
-        if let Some(found) = self.resolve_local(path)? {
-            return Ok(Some(found));
+        let local = self.resolve_local(path)?;
+        if let Some(found) = &local
+            && found.try_exists()?
+        {
+            return Ok(local);
         }
         let Some(qdir) = queue_dir else {
-            return Ok(None);
+            return Ok(local);
         };
         let normalized = path.replace('\\', "/");
         let Some((_, rest)) = normalized.rsplit_once("/.altmount-queue/") else {
-            return Ok(None);
+            return Ok(local);
         };
         if rest.is_empty() {
-            return Ok(None);
+            return Ok(local);
         }
         let qpaths = Self {
             dir: qdir.to_owned(),
             seen_as: PathBuf::from("/.altmount-queue"),
         };
-        qpaths.resolve_local(rest)
+        Ok(qpaths.resolve_local(rest)?.or(local))
     }
 }
 
@@ -460,5 +464,28 @@ mod tests {
         let err = read_limited(&path, 15).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_queued_nzb_missing_from_the_config_copy_comes_from_the_queue_mount() {
+        let root = std::env::temp_dir().join(format!("infinidysk-altmount-q-{}", Uuid::new_v4()));
+        let config = root.join("config");
+        let queue = root.join("queue");
+        std::fs::create_dir_all(config.join(".altmount-queue")).unwrap();
+        std::fs::create_dir_all(&queue).unwrap();
+        std::fs::write(queue.join("3.nzb"), b"q").unwrap();
+        let paths = Paths {
+            dir: config.clone(),
+            seen_as: PathBuf::from("/tmp"),
+        };
+        let nzb = "/tmp/.altmount-queue/3.nzb";
+        let resolved = paths.resolve_queue_nzb(Some(&queue), nzb).unwrap().unwrap();
+        assert_eq!(std::fs::read(resolved).unwrap(), b"q");
+
+        // A copy in the config folder wins over the queue mount.
+        std::fs::write(config.join(".altmount-queue/3.nzb"), b"c").unwrap();
+        let resolved = paths.resolve_queue_nzb(Some(&queue), nzb).unwrap().unwrap();
+        assert_eq!(std::fs::read(resolved).unwrap(), b"c");
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
