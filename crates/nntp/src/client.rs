@@ -650,8 +650,8 @@ impl Client {
     /// answered that it lacks the article, or the id is empty (an article the NZB never
     /// listed); otherwise the last provider error, [`Error::Unavailable`] when a provider
     /// was skipped for a transient reason (open circuit, paused login, proxy fault or
-    /// slot timeout), or [`Error::QuotaExhausted`] when every provider has used up its
-    /// download quota and no remembered miss applies. A final corrupt copy becomes
+    /// slot timeout), or [`Error::QuotaExhausted`] when every provider that could still
+    /// have the article has used up its download quota. A final corrupt copy becomes
     /// [`Error::Unavailable`] when another provider was transiently skipped or failed.
     pub async fn body(
         &self,
@@ -980,7 +980,8 @@ impl Client {
                     first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
                     continue;
                 }
-                // Never forced: a used-up quota is the user's limit, not a fault.
+                // Never forced: a used-up quota is the user's limit, not a fault, so
+                // skipping it does not keep a miss or a corrupt copy inconclusive.
                 if entry.provider.pool.exhausted() {
                     quota_skipped = true;
                     continue;

@@ -72,7 +72,7 @@ pub enum Error {
     /// conclusive.
     #[error("provider unavailable")]
     Unavailable,
-    /// Every configured provider has used up its download quota.
+    /// Every provider that could still have the article has used up its download quota.
     #[error("all providers have used up their download quota")]
     QuotaExhausted,
     #[error("unexpected server response {code} {reply}")]
