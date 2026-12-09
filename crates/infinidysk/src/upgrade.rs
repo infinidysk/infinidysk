@@ -1454,6 +1454,8 @@ async fn import_altmount_with_progress(
     )
     .await?;
     drop(client);
+    // Probes downloaded articles; store those bytes, or startup reloads the seeded balance.
+    quotas.flush().await;
 
     if imported.retryable_failures > 0 {
         anyhow::bail!(

@@ -211,8 +211,9 @@ impl Quotas {
             .collect()
     }
 
+    /// Stores the current usage when it changed since the last store.
     #[allow(clippy::significant_drop_tightening)] // Held across the write so stores land in order.
-    async fn flush(&self) {
+    pub(crate) async fn flush(&self) {
         let json = {
             let stored: HashMap<Uuid, Stored> = self
                 .lock()
