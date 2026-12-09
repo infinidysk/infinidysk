@@ -992,13 +992,35 @@ async fn probe_multipart(
                 });
             }
             let part = probed_len;
+            // v3 keeps every decoded size altmount recorded; only unknown sizes take the
+            // probed article's size. v1 sizes are not decoded sizes, so they all take it.
+            let sizes: Vec<u64> = run[..run.len() - 1]
+                .iter()
+                .map(|(_, s)| {
+                    if has_store && s.decoded {
+                        u64::from(s.size)
+                    } else {
+                        part
+                    }
+                })
+                .collect();
+            if sizes[k] != part {
+                return Err(ProbeError::permanent(
+                    "probed article does not match its recorded decoded size",
+                ));
+            }
+            let before = |n: usize| {
+                sizes[..n]
+                    .iter()
+                    .try_fold(0u64, |sum, &size| sum.checked_add(size))
+                    .ok_or_else(|| ProbeError::permanent("volume span overflow"))
+            };
             let run_offset = body
                 .offset
-                .checked_sub((k as u64).saturating_mul(part))
+                .checked_sub(before(k)?)
                 .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
-            let last_offset = ((run.len() - 1) as u64)
-                .checked_mul(part)
-                .and_then(|d| run_offset.checked_add(d))
+            let last_offset = run_offset
+                .checked_add(before(sizes.len())?)
                 .ok_or_else(|| ProbeError::permanent("volume span overflow"))?;
             if !has_store {
                 // Verify the last non-placeholder segment in the run stays in the same
@@ -1083,20 +1105,16 @@ async fn probe_multipart(
                 }
                 last_size - last_seg.end - 1
             };
-            let part_u32 =
-                u32::try_from(part).map_err(|_| ProbeError::permanent("article too large"))?;
-            let last_u32 =
-                u32::try_from(last_size).map_err(|_| ProbeError::permanent("article too large"))?;
             let mut items: Vec<Segment> = run.iter().map(|(_, s)| segment(s)).collect();
-            for (i, item) in items.iter_mut().enumerate() {
-                item.size = if i + 1 == run.len() {
-                    last_u32
-                } else {
-                    part_u32
-                };
+            for (item, &size) in items
+                .iter_mut()
+                .zip(sizes.iter().chain(std::iter::once(&last_size)))
+            {
+                item.size =
+                    u32::try_from(size).map_err(|_| ProbeError::permanent("article too large"))?;
             }
-            let span = ((run.len() - 1) as u64)
-                .checked_mul(part)
+            let span = last_offset
+                .checked_sub(run_offset)
                 .and_then(|b| b.checked_add(last_size))
                 .ok_or_else(|| ProbeError::permanent("volume span overflow"))?;
             (run_offset, items, span, tail)
@@ -1745,6 +1763,65 @@ mod tests {
         assert_eq!(mp.parts[0].data.end, 8192);
         assert_eq!(mp.parts[0].segments.items[0].size, 4096);
         assert_eq!((mp.parts[1].data.start, mp.parts[1].data.end), (0, 100));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_v3_keeps_recorded_nonuniform_decoded_sizes() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, post};
+        const ART: usize = 4096;
+        let vol = Corpus::generate(16, 5, ART).data;
+        let server = LoopbackServer::start(post("nu", "a.r00", &vol, ART))
+            .await
+            .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..5)
+                    .map(|i| NzbSeg {
+                        id: format!("nu-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 6000,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+        let decoded = [4096i64, 3072, 5120, 4096];
+        let meta_in = v3(
+            decoded
+                .iter()
+                .enumerate()
+                .map(|(i, &d)| SegmentRef {
+                    store_index: i64::try_from(i).unwrap(),
+                    start_offset: 0,
+                    end_offset: d - 1,
+                    decoded_bytes: d,
+                })
+                .collect(),
+            Vec::new(),
+            decoded.iter().sum(),
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let meta = probe_convert(
+            Format::V3,
+            &meta_in,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap();
+        let FileMeta::Multipart(mp) = meta else {
+            panic!("expected multipart");
+        };
+        let sizes: Vec<u32> = mp.parts[0].segments.items.iter().map(|s| s.size).collect();
+        assert_eq!(sizes, [4096, 3072, 5120, 4096]);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
