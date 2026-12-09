@@ -17,7 +17,9 @@ use uuid::Uuid;
 
 use super::config::{Config, non_empty};
 use super::meta::{Stores, probe_convert, read_store_nzb_xml};
-use super::survey::{OLDEST_MIGRATION, count, local, patch_name, patch_names, read_config};
+use super::survey::{
+    OLDEST_MIGRATION, count, local, patch_folder, patch_name, patches_in, read_config,
+};
 use super::{Error, Outcome, Paths, SourceDb, Walk, read_limited};
 use crate::writer::{Imported, ItemBatch, Progress, Stage, cap_next_check, write_history};
 
@@ -375,7 +377,7 @@ pub async fn apply_with_queue_dir(
         return Err(Error::NoMetadata(root));
     }
     let db_path = local(&paths, "database", config.database_path())?;
-    let patch_dir = local(&paths, "patch folder", &config.patch_dir())?;
+    let patch_dir = patch_folder(&paths, &config.patch_dir())?;
 
     let mut source = SourceDb::open(&db_path).await?;
     let migration: Option<i64> =
@@ -404,7 +406,7 @@ pub async fn apply_with_queue_dir(
         let patch_c = patch_dir.clone();
         tokio::task::spawn_blocking(move || {
             let total = count(&root_c);
-            let (patches, incomplete) = patch_names(&patch_c);
+            let (patches, incomplete) = patches_in(patch_c.as_deref());
             (total, patches, incomplete)
         })
         .await?

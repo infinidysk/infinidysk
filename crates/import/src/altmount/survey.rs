@@ -226,6 +226,29 @@ pub(super) fn local(paths: &Paths, what: &'static str, path: &str) -> Result<Pat
         .ok_or_else(|| Error::Outside(what, path.to_owned(), paths.seen_as.clone()))
 }
 
+/// The patch folder, or `None` when an access error hides it: the import goes on and
+/// marks plain files for a health recheck, as for a patch folder read only in part. A
+/// path outside the altmount folder still fails.
+pub(super) fn patch_folder(paths: &Paths, path: &str) -> Result<Option<PathBuf>, Error> {
+    match paths.resolve_local(path) {
+        Ok(Some(dir)) => Ok(Some(dir)),
+        Ok(None) => Err(Error::Outside(
+            "patch folder",
+            path.to_owned(),
+            paths.seen_as.clone(),
+        )),
+        Err(error) => {
+            tracing::debug!(reason = %error, "altmount patch folder could not be reached");
+            Ok(None)
+        }
+    }
+}
+
+/// Repaired article names under `dir`, and whether any part could not be read.
+pub(super) fn patches_in(dir: Option<&Path>) -> (HashSet<String>, bool) {
+    dir.map_or_else(|| (HashSet::new(), true), patch_names)
+}
+
 /// Surveys the altmount folder `dir`, which altmount called `seen_as`.
 pub async fn survey(
     dir: &Path,
@@ -252,13 +275,13 @@ pub async fn survey(
     if !s.postgres {
         database(&mut s, &local(&paths, "database", config.database_path())?).await?;
     }
-    let patch_dir = local(&paths, "patch folder", &config.patch_dir())?;
+    let patch_dir = patch_folder(&paths, &config.patch_dir())?;
 
     let (tx, mut rx) = tokio::sync::watch::channel((0, None));
     let walk = tokio::task::spawn_blocking(move || {
         let total = count(&root);
         let _ = tx.send((0, Some(total)));
-        let (patches, patches_incomplete) = patch_names(&patch_dir);
+        let (patches, patches_incomplete) = patches_in(patch_dir.as_deref());
         let mut s = Survey {
             patches_incomplete,
             ..Survey::default()
@@ -460,5 +483,41 @@ impl fmt::Display for Survey {
             self.history_jobs, self.history_without_id
         )?;
         writeln!(f, "Health: {}", list(&self.health))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreachable_patch_folder_marks_patches_incomplete() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = std::env::temp_dir().join(format!(
+            "infinidysk-altmount-patch-{}",
+            uuid::Uuid::new_v4()
+        ));
+        let locked = dir.join("locked");
+        std::fs::create_dir_all(locked.join("patches")).unwrap();
+        let paths = Paths {
+            dir: dir.clone(),
+            seen_as: PathBuf::from("/config"),
+        };
+        assert!(matches!(
+            patch_folder(&paths, "/elsewhere/patches"),
+            Err(Error::Outside(..))
+        ));
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root ignores folder permissions; the check only holds for other users.
+        let root = std::fs::read_dir(&locked).is_ok();
+        let found = patch_folder(&paths, "/config/locked/patches");
+        std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if !root {
+            let found = found.unwrap();
+            assert_eq!(found, None);
+            assert_eq!(patches_in(found.as_deref()), (HashSet::new(), true));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
