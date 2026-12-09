@@ -26,6 +26,7 @@ tracing.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+aes.workspace = true
 axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 infinidysk-par2.workspace = true
 infinidysk-queue.workspace = true
