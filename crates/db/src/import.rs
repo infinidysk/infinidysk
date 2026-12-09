@@ -255,19 +255,30 @@ impl Db {
         if job_ids.is_empty() {
             return Ok(HashMap::new());
         }
-        let sql = "SELECT external_id FROM legacy_job_ids WHERE job_id = $1 ORDER BY external_id ASC LIMIT 1";
+        // Bounded `IN` lists keep a 10,000-job SAB history to a few queries and stay well
+        // under SQLite's bound-parameter limit. `MIN` keeps the smallest alias per job.
+        const BATCH: usize = 500;
         let mut out = HashMap::new();
-        on!(self, pool => {
-            for &id in job_ids {
-                if let Some(ext) = sqlx::query_scalar::<_, String>(sql)
-                    .bind(id.0)
-                    .fetch_optional(pool)
-                    .await?
-                {
-                    out.insert(id, ext);
+        for chunk in job_ids.chunks(BATCH) {
+            let mut sql = String::from(
+                "SELECT job_id, MIN(external_id) FROM legacy_job_ids WHERE job_id IN (",
+            );
+            for i in 1..=chunk.len() {
+                if i > 1 {
+                    sql.push_str(", ");
                 }
+                let _ = write!(sql, "${i}");
             }
-        });
+            sql.push_str(") GROUP BY job_id");
+            let rows: Vec<(Uuid, String)> = on!(self, pool => {
+                let mut query = sqlx::query_as(sqlx::AssertSqlSafe(sql)).persistent(false);
+                for id in chunk {
+                    query = query.bind(id.0);
+                }
+                query.fetch_all(pool).await?
+            });
+            out.extend(rows.into_iter().map(|(id, ext)| (JobId(id), ext)));
+        }
         Ok(out)
     }
 
