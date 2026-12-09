@@ -1355,6 +1355,21 @@ pub(crate) fn fresh(env: &[Override], default_cache_dir: &str) -> Result<Setting
     effective(&Map::new(), env, default_cache_dir)
 }
 
+/// The settings startup would use once `settings` is saved and `env` applies on top,
+/// checked as startup checks them. A one-time import runs it before it saves, so a
+/// variable that clashes with an imported setting fails before the import is done.
+pub(crate) fn check_saved_with(
+    settings: &Settings,
+    env: &[Override],
+    default_cache_dir: &str,
+) -> Result<Settings, Error> {
+    let stored = match serde_json::to_value(settings)? {
+        Value::Object(map) => map,
+        _ => Map::new(),
+    };
+    effective(&stored, env, default_cache_dir)
+}
+
 fn effective(
     stored: &Map<String, Value>,
     env: &[Override],

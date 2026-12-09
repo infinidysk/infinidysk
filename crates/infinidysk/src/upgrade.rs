@@ -1411,6 +1411,17 @@ async fn import_altmount_with_progress(
         .then_some(supplied.network.public_url.as_str());
     let upgrade =
         altmount_settings_with_public_url(&install, default_cache_dir, public_url_override);
+    // Startup applies the variables on top of the saved settings; check that pair now,
+    // before "done" makes the import skip on the next start.
+    if let Err(error) =
+        crate::config::check_saved_with(&upgrade.settings, &overrides, default_cache_dir)
+    {
+        anyhow::bail!(
+            "the settings carried over from altmount do not work with the INFINIDYSK__ \
+             variables that are set ({error}); change or remove that variable and restart \
+             to finish the import"
+        );
+    }
 
     let providers_overridden = crate::config::overrides_path(&overrides, &["providers"]);
     let effective_providers = if providers_overridden {
@@ -3149,6 +3160,24 @@ providers:
             format!("altmount:{}", src.display()),
         )];
         let cache = work.join("cache").to_string_lossy().into_owned();
+
+        // A mount variable that puts the imported library folder inside the mount fails
+        // before the import is done, so a start without it can still finish the import.
+        let mut clashing = vars.clone();
+        clashing.push(("INFINIDYSK__MOUNT__DIR".to_owned(), "/library".to_owned()));
+        let error = import_with_progress(&db, &config_dir, &clashing, &cache, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("is inside the mount"),
+            "{error:#}"
+        );
+        let cfg: HashMap<String, String> = db.config().await.unwrap().into_iter().collect();
+        assert_ne!(
+            cfg.get(ALTMOUNT_STATE_KEY).map(String::as_str),
+            Some("\"done\"")
+        );
+
         import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
             .await
             .unwrap();
