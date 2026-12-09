@@ -466,3 +466,79 @@ async fn shared_category_consent_follows_all_submitters_after_history_pruning() 
         assert_eq!(roots[0].unread_consent, consent);
     }
 }
+
+#[tokio::test]
+async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses() {
+    let (app, db) = setup().await;
+    let multipart = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"nzbfile\"; filename=\"job.nzb\"\r\n\r\n{NZB}\r\n--b--\r\n"
+    );
+    let req = Request::post("/api?mode=addfile&cat=tv&apikey=key")
+        .header(header::CONTENT_TYPE, "multipart/form-data; boundary=b")
+        .body(Body::from(multipart))
+        .unwrap();
+    let (_, body) = send(&app, req).await;
+    assert_eq!(body["status"], true, "{body}");
+    let job = db.queue().await.unwrap().remove(0);
+    let ext_id = "custom-arr-nzo-42";
+    db.import_legacy_job_ids(&[(ext_id.to_owned(), job.id)])
+        .await
+        .unwrap();
+
+    // Queue listing reports the preserved external nzo_id verbatim.
+    let (_, body) = send(&app, get("mode=queue&apikey=key")).await;
+    assert_eq!(body["queue"]["slots"][0]["nzo_id"], ext_id);
+
+    // Pausing by the external nzo_id succeeds and echoes it back.
+    let (_, body) = send(
+        &app,
+        get(&format!("mode=queue&name=pause&value={ext_id}&apikey=key")),
+    )
+    .await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(body["nzo_ids"], serde_json::json!([ext_id]));
+    assert!(db.queue().await.unwrap()[0].paused);
+
+    // Move the job to history and verify nzo_ids filter, response, and delete all work.
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let category = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let dir = Item::child(&category, "job", ItemKind::Directory).unwrap();
+    let history = HistoryEntry {
+        id: job.id,
+        category: job.category.clone(),
+        created_at: 1,
+        file_name: job.file_name.clone(),
+        job_name: job.job_name.clone(),
+        status: JobStatus::Completed,
+        total_bytes: 1,
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(dir.id),
+        nzb_blob: Some(job.nzb_blob),
+        storage: None,
+    };
+    assert!(
+        db.finish_job(&history, &[category, dir], &[], &[], &[])
+            .await
+            .unwrap()
+    );
+
+    let (code, body) = send(
+        &app,
+        get(&format!("mode=history&nzo_ids={ext_id}&apikey=key")),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{body}");
+    assert_eq!(body["history"]["slots"].as_array().unwrap().len(), 1);
+    assert_eq!(body["history"]["slots"][0]["nzo_id"], ext_id);
+
+    let (_, body) = send(
+        &app,
+        get(&format!(
+            "mode=history&name=delete&value={ext_id}&apikey=key"
+        )),
+    )
+    .await;
+    assert_eq!(body["status"], true, "{body}");
+    assert_eq!(db.history().await.unwrap().len(), 0);
+}

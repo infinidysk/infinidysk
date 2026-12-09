@@ -16,6 +16,7 @@ infinidysk-archive.workspace = true
 infinidysk-core.workspace = true
 infinidysk-db.workspace = true
 infinidysk-nntp.workspace = true
+infinidysk-queue.workspace = true
 jiff.workspace = true
 nix = { workspace = true, features = ["fs"] }
 prost.workspace = true
@@ -31,6 +32,7 @@ uuid.workspace = true
 zstd.workspace = true
 
 [dev-dependencies]
+flate2.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-vfs.workspace = true
 infinidysk-testkit.workspace = true

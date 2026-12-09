@@ -429,7 +429,7 @@ type Fallback = (&'static str, fn(&mut Settings));
 /// Saving invalid settings keeps none of them, so this leaves out the values C# accepted
 /// and we reject, one at a time, until the rest is valid.
 fn keep_valid(s: &mut Settings, notes: &mut Vec<String>, default_cache_dir: &str) {
-    let fallbacks: [Fallback; 4] = [
+    let fallbacks: [Fallback; 5] = [
         ("library folders", |s| s.imports.library_dirs.clear()),
         ("public URL", |s| s.network.public_url.clear()),
         ("STRM import strategy", |s| {
@@ -437,6 +437,9 @@ fn keep_valid(s: &mut Settings, notes: &mut Vec<String>, default_cache_dir: &str
         }),
         ("trusted proxies", |s| {
             s.network.trusted_proxies = Settings::default().network.trusted_proxies;
+        }),
+        ("mount directory", |s| {
+            s.mount.dir = Settings::default().mount.dir;
         }),
     ];
     let mut fallbacks = Vec::from(fallbacks);
@@ -737,33 +740,52 @@ fn altmount_settings_with_public_url(
         {
             dir.clone_into(&mut s.imports.strm_dir);
         }
-        match public_url_override.map(str::trim) {
-            Some(url) if !url.is_empty() => {
-                url.clone_into(&mut s.network.public_url);
-                s.imports.strategy = ImportStrategy::Strm;
-            }
-            Some(_) => {
+        // Never persist an environment-supplied INFINIDYSK__NETWORK__PUBLIC_URL into the
+        // database: keep `s.network.public_url` at the source-derived URL so removing the
+        // temporary variable later restores it cleanly.
+        let source_url = cfg.strm_public_url();
+        match (public_url_override.map(str::trim), source_url) {
+            (Some(""), Some(url)) => {
+                s.network.public_url = url;
                 notes.push(
                     "STRM import strategy not carried over: network.public_url is overridden to \
                      empty; set a public URL first, then switch Settings → Imports to STRM"
                         .to_owned(),
                 );
             }
-            None => {
-                if let Some(url) = cfg.strm_public_url() {
-                    notes.push(format!(
-                        "STRM public URL carried over as {url}; update Settings → Network → Public \
-                         URL if media servers reach infinidysk at a different address"
-                    ));
-                    s.network.public_url = url;
-                    s.imports.strategy = ImportStrategy::Strm;
-                } else {
-                    notes.push(
-                        "STRM import strategy not carried over: set Settings → Network → Public \
-                         URL first, then switch Settings → Imports to STRM"
-                            .to_owned(),
-                    );
-                }
+            (Some(""), None) => {
+                notes.push(
+                    "STRM import strategy not carried over: network.public_url is overridden to \
+                     empty; set a public URL first, then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+            (Some(_), Some(url)) => {
+                s.network.public_url = url;
+                s.imports.strategy = ImportStrategy::Strm;
+            }
+            (Some(_), None) => {
+                notes.push(
+                    "STRM import strategy not saved because public URL came only from \
+                     INFINIDYSK__NETWORK__PUBLIC_URL; save a public URL under Settings → Network \
+                     then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
+            }
+            (None, Some(url)) => {
+                notes.push(format!(
+                    "STRM public URL carried over as {url}; update Settings → Network → Public \
+                     URL if media servers reach infinidysk at a different address"
+                ));
+                s.network.public_url = url;
+                s.imports.strategy = ImportStrategy::Strm;
+            }
+            (None, None) => {
+                notes.push(
+                    "STRM import strategy not carried over: set Settings → Network → Public \
+                     URL first, then switch Settings → Imports to STRM"
+                        .to_owned(),
+                );
             }
         }
     }
@@ -780,7 +802,7 @@ fn altmount_settings_with_public_url(
         }];
     }
     let mut quota_used = Vec::new();
-    s.providers = providers(cfg.model_providers(), &mut quota_used, &mut notes);
+    s.providers = providers(install.model_providers(), &mut quota_used, &mut notes);
     s.arr_instances = arr_instances(cfg.model_arr_instances(), &mut notes);
     if cfg.readarr_count() > 0 {
         notes.push(format!(
@@ -883,6 +905,8 @@ const STATE_KEY: &str = "upgrade.state";
 pub const IMPORT_FROM_VAR: &str = "INFINIDYSK_IMPORT_FROM";
 /// Optional path altmount saw its config folder as (defaults to `/config`).
 pub const IMPORT_SEEN_AS_VAR: &str = "INFINIDYSK_IMPORT_SEEN_AS";
+/// Optional read-only mount of altmount's staged queue folder (normally `/tmp/.altmount-queue`).
+pub const IMPORT_QUEUE_DIR_VAR: &str = "INFINIDYSK_IMPORT_QUEUE_DIR";
 /// Config key: `"started"` while an altmount import runs, `"done"` once it finished.
 pub const ALTMOUNT_STATE_KEY: &str = "upgrade.altmount_state";
 /// Config key: stable source fingerprint recorded with `"started"` so a resumed import
@@ -1385,16 +1409,20 @@ async fn import_altmount_with_progress(
     supplied.network.provider_proxy.validate()?;
     let public_url_override = crate::config::overrides_path(&overrides, &["network", "public_url"])
         .then_some(supplied.network.public_url.as_str());
-    let mut upgrade =
+    let upgrade =
         altmount_settings_with_public_url(&install, default_cache_dir, public_url_override);
 
-    let effective_providers = if crate::config::overrides_path(&overrides, &["providers"]) {
+    let providers_overridden = crate::config::overrides_path(&overrides, &["providers"]);
+    let effective_providers = if providers_overridden {
         &supplied.providers
     } else {
         &upgrade.settings.providers
     };
     let quotas = Quotas::load(db.clone()).await?;
     quotas.configure(effective_providers);
+    if !providers_overridden {
+        quotas.seed(&upgrade.quota_used).await;
+    }
     let proxy = crate::app::provider_proxy(&supplied.network.provider_proxy)?;
     let client = Client::new(crate::app::providers(
         effective_providers,
@@ -1404,15 +1432,23 @@ async fn import_altmount_with_progress(
             &upgrade.settings,
         ))),
     )?);
-    let imported =
-        infinidysk_import::altmount::apply_with_progress(dir, seen_as, db, &client, progress)
-            .await?;
+    let queue_dir = env_var(vars, IMPORT_QUEUE_DIR_VAR).map(PathBuf::from);
+    let imported = infinidysk_import::altmount::apply_with_queue_dir(
+        dir,
+        seen_as,
+        queue_dir.as_deref(),
+        db,
+        &client,
+        progress,
+    )
+    .await?;
     drop(client);
 
     if imported.retryable_failures > 0 {
         anyhow::bail!(
-            "altmount import paused with {} retryable failure(s) (unreachable provider or \
-             unreadable queued NZB); {} file(s) already committed — fix the error and restart to resume",
+            "altmount import paused with {} retryable failure(s) (unreachable provider, \
+             unmounted .altmount-queue folder, or unreadable NZB); {} file(s) already committed — \
+             fix the error and restart to resume",
             imported.retryable_failures,
             imported.files
         );
@@ -1421,9 +1457,15 @@ async fn import_altmount_with_progress(
     let mut store =
         ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
     if let Err(error) = store.save(upgrade.settings.clone()).await {
-        upgrade.notes.push(format!(
-            "settings not carried over ({error}); set them up again"
-        ));
+        anyhow::bail!(
+            "saving the settings carried over from altmount failed ({error}); \
+             fix the configuration (for example, choose a config folder outside the mount path) \
+             and restart to finish the import"
+        );
+    }
+    if providers_overridden && !upgrade.quota_used.is_empty() {
+        quotas.configure(&upgrade.settings.providers);
+        quotas.seed(&upgrade.quota_used).await;
     }
     store.generate_missing_secrets().await?;
 
@@ -2997,6 +3039,7 @@ providers:
             config,
             sab_api_key: Some("sab-secret-key".to_owned()),
             strm_key_hashes: vec!["deadbeef".to_owned()],
+            provider_quota_used: Vec::new(),
         };
         let up = altmount_settings(&install, "/tmp/cache").unwrap();
         assert_eq!(
@@ -3160,10 +3203,29 @@ providers:
 
         let fixtures =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/altmount");
-        for (host, env_override, expect_strm) in [
-            ("", None, false),
-            ("media.local", None, true),
-            ("media.local", Some(""), false),
+        for (host, env_override, expect_strm, expect_saved_url, expect_effective_url) in [
+            ("", None, false, "", ""),
+            (
+                "media.local",
+                None,
+                true,
+                "http://media.local:8080",
+                "http://media.local:8080",
+            ),
+            (
+                "media.local",
+                Some(""),
+                false,
+                "http://media.local:8080",
+                "",
+            ),
+            (
+                "media.local",
+                Some("https://temp.example.com"),
+                true,
+                "http://media.local:8080",
+                "https://temp.example.com",
+            ),
         ] {
             let work = std::env::temp_dir().join(format!("infinidysk-am-strm-{}", Uuid::new_v4()));
             let src = work.join("altmount");
@@ -3208,6 +3270,16 @@ providers:
                 .await
                 .unwrap();
 
+            // Loading with env vars active must validate cleanly and apply the override.
+            let effective = ConfigStore::load_in(db.clone(), vars.clone(), cache.clone())
+                .await
+                .unwrap();
+            assert_eq!(
+                effective.settings().network.public_url,
+                expect_effective_url
+            );
+
+            // Loading after removing the temporary env var must restore the saved source URL.
             let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
                 .await
                 .unwrap();
@@ -3215,15 +3287,11 @@ providers:
             assert_eq!(store.settings().sab.api_key.0, "fixture-api-key");
             assert_eq!(store.settings().providers.len(), 1);
             assert_eq!(store.settings().imports.strm_dir, "/import");
+            assert_eq!(store.settings().network.public_url, expect_saved_url);
             if expect_strm {
                 assert_eq!(store.settings().imports.strategy, ImportStrategy::Strm);
-                assert_eq!(
-                    store.settings().network.public_url,
-                    "http://media.local:8080"
-                );
             } else {
                 assert_eq!(store.settings().imports.strategy, ImportStrategy::Symlinks);
-                assert_eq!(store.settings().network.public_url, "");
             }
 
             std::fs::remove_dir_all(work).unwrap();
@@ -3334,7 +3402,7 @@ providers:
         std::fs::remove_dir(src_a.join(".nzbs/tv/3.nzb")).unwrap();
         std::fs::write(
             src_a.join(".nzbs/tv/3.nzb"),
-            b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
+            b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"a\" date=\"1\" subject=\"1.bin\"><groups><group>alt.binaries.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">q-0@loopback</segment></segments></file></nzb>",
         )
         .unwrap();
         let src_a_remounted = work.join("altmount-a-remounted");
@@ -3470,6 +3538,128 @@ providers:
             store.settings().providers[0].hostname,
             "news.example.invalid"
         );
+
+        std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn altmount_settings_falls_back_when_mount_overlaps_config_dir() {
+        let yaml = "
+mount_path: /mnt
+providers:
+  - id: primary
+    host: news.newshosting.com
+    port: 563
+    username: u1
+    password: p1
+    max_connections: 20
+    tls: true
+    enabled: true
+    quota_bytes: 100000000000
+";
+        let config = infinidysk_import::altmount::Config::parse(yaml).unwrap();
+        let install = infinidysk_import::altmount::InstallSettings {
+            config,
+            sab_api_key: Some("kept-sab-key".to_owned()),
+            strm_key_hashes: Vec::new(),
+            provider_quota_used: vec![75_000_000_000],
+        };
+        let up = altmount_settings(&install, "/mnt/config/cache").unwrap();
+        assert_eq!(up.settings.mount.dir, Settings::default().mount.dir);
+        assert_eq!(up.settings.sab.api_key.0, "kept-sab-key");
+        assert_eq!(up.settings.providers.len(), 1);
+        assert_eq!(
+            up.quota_used,
+            [(up.settings.providers[0].id, 75_000_000_000)]
+        );
+        assert!(
+            up.notes
+                .iter()
+                .any(|n| n.contains("mount directory not carried over")),
+            "{:?}",
+            up.notes
+        );
+        let mut settings = up.settings;
+        assert!(settings.validate_in("/mnt/config/cache").is_ok());
+    }
+
+    #[tokio::test]
+    async fn altmount_startup_seeds_provider_quota_usage_into_db() {
+        use sqlx::ConnectOptions as _;
+        use sqlx::sqlite::SqliteConnectOptions;
+
+        let work = std::env::temp_dir().join(format!("infinidysk-am-quota-{}", Uuid::new_v4()));
+        let src = work.join("altmount");
+        let config_dir = work.join("config");
+        std::fs::create_dir_all(src.join("metadata")).unwrap();
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::write(
+            src.join("config.yaml"),
+            "import:
+  import_strategy: SYMLINK
+providers:
+  - id: primary
+    host: news.example.invalid
+    port: 563
+    username: u1
+    password: p1
+    max_connections: 10
+    tls: true
+    enabled: true
+    quota_bytes: 100000000000
+",
+        )
+        .unwrap();
+        let sql = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("../import/tests/fixtures/altmount/altmount.sql"),
+        )
+        .unwrap();
+        let mut raw_db = SqliteConnectOptions::new()
+            .filename(src.join("altmount.db"))
+            .create_if_missing(true)
+            .connect()
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(sql))
+            .execute(&mut raw_db)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "DELETE FROM import_queue;
+             DELETE FROM import_history;
+             INSERT OR REPLACE INTO system_stats (key, value) \
+             VALUES ('quota_used:primary', 100000000000);",
+        )
+        .execute(&mut raw_db)
+        .await
+        .unwrap();
+        drop(raw_db);
+
+        let db = Db::connect(&format!(
+            "sqlite:{}",
+            config_dir.join("infinidysk.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let cache = work.join("cache").to_string_lossy().into_owned();
+        let vars = vec![(
+            IMPORT_FROM_VAR.to_owned(),
+            format!("altmount:{}", src.display()),
+        )];
+        import_with_progress(&db, &config_dir, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+
+        let store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
+            .await
+            .unwrap();
+        let provider_id = store.settings().providers[0].id;
+        let reloaded = Quotas::load(db).await.unwrap();
+        reloaded.configure(&store.settings().providers);
+        let usage = reloaded.usage(provider_id);
+        assert_eq!(usage.used(), 100_000_000_000);
+        assert!(usage.exhausted());
 
         std::fs::remove_dir_all(work).unwrap();
     }

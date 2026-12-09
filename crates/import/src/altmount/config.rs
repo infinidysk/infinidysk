@@ -258,9 +258,17 @@ impl Config {
     /// Providers mapped into the source-neutral [`Provider`] model.
     #[must_use]
     pub fn model_providers(&self) -> Vec<Provider> {
+        self.model_providers_with_quota(&[])
+    }
+
+    /// Providers mapped into the source-neutral [`Provider`] model with per-provider
+    /// consumed quota bytes carried over from altmount's `system_stats` table.
+    #[must_use]
+    pub fn model_providers_with_quota(&self, quota_used: &[u64]) -> Vec<Provider> {
         self.providers
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(i, p)| {
                 let kind = if p.enabled == Some(false) {
                     ProviderKind::Disabled
                 } else if p.is_backup_provider == Some(true) {
@@ -285,11 +293,29 @@ impl Config {
                         .map(str::to_owned),
                     storage_group: p.storage_group.trim().to_owned(),
                     byte_limit: p.quota_bytes.filter(|&b| b > 0),
-                    quota_used: 0,
+                    quota_used: quota_used.get(i).copied().unwrap_or(0),
                     quota_period_hours: p.quota_period_hours.filter(|&h| h > 0),
                     proxy_url: non_empty(&p.proxy_url).map(str::to_owned),
                     retention_days: p.max_article_age_days.filter(|&d| d > 0),
                 }
+            })
+            .collect()
+    }
+
+    /// `(primary_pool_name, legacy_pool_name)` keys altmount writes in `system_stats`
+    /// under `quota_used:<name>` and `quota_reset_at:<name>`.
+    pub(super) fn provider_quota_keys(&self) -> Vec<(String, String)> {
+        self.providers
+            .iter()
+            .map(|p| {
+                let host_port = format!("{}:{}", p.host.trim(), p.port);
+                let legacy = if p.username.is_empty() {
+                    host_port
+                } else {
+                    format!("{host_port}+{}", p.username)
+                };
+                let primary = non_empty(&p.id).map_or_else(|| legacy.clone(), str::to_owned);
+                (primary, legacy)
             })
             .collect()
     }

@@ -21,7 +21,9 @@ use sqlx::SqliteConnection;
 use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
-pub use self::apply::{InstallSettings, apply, apply_with_progress, read_settings, source_id};
+pub use self::apply::{
+    InstallSettings, apply, apply_with_progress, apply_with_queue_dir, read_settings, source_id,
+};
 pub use self::config::Config;
 use self::meta::Stores;
 pub use self::meta::{Format, Outcome, Skip};
@@ -231,6 +233,34 @@ impl Paths {
             }
             Err(err) => Err(err),
         }
+    }
+
+    /// Resolves a queued NZB path against the config folder first, then (for altmount's
+    /// default temp queue folder `<tmp>/.altmount-queue/<file>`) against an explicitly
+    /// mounted read-only `queue_dir`.
+    pub(super) fn resolve_queue_nzb(
+        &self,
+        queue_dir: Option<&Path>,
+        path: &str,
+    ) -> std::io::Result<Option<PathBuf>> {
+        if let Some(found) = self.resolve_local(path)? {
+            return Ok(Some(found));
+        }
+        let Some(qdir) = queue_dir else {
+            return Ok(None);
+        };
+        let normalized = path.replace('\\', "/");
+        let Some((_, rest)) = normalized.rsplit_once("/.altmount-queue/") else {
+            return Ok(None);
+        };
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        let qpaths = Self {
+            dir: qdir.to_owned(),
+            seen_as: PathBuf::from("/.altmount-queue"),
+        };
+        qpaths.resolve_local(rest)
     }
 }
 

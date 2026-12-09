@@ -11,7 +11,8 @@ use std::time::Duration;
 use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, JobId, blob};
 use infinidysk_db::{Db, HealthState, Item, JobStatus, now_ms};
 use infinidysk_import::altmount::{
-    DEFAULT_SEEN_AS, File, Format, Outcome, Paths, Skip, Walk, apply, read_settings, survey,
+    DEFAULT_SEEN_AS, File, Format, Outcome, Paths, Skip, Walk, apply, apply_with_queue_dir,
+    read_settings, survey,
 };
 use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Budget, Cache};
@@ -22,6 +23,7 @@ use sqlx::sqlite::SqliteConnectOptions;
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 
 const ARTICLE: usize = 4096;
+const SAMPLE_NZB: &[u8] = b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"><file poster=\"a\" date=\"1\" subject=\"1.bin\"><groups><group>alt.binaries.test</group></groups><segments><segment bytes=\"4096\" number=\"1\">q-0@loopback</segment></segments></file></nzb>";
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/altmount")
@@ -417,11 +419,7 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
 
     // Add a readable pending NZB for queued job 3.
-    std::fs::write(
-        dir.join(".nzbs/tv/3.nzb"),
-        b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
-    )
-    .unwrap();
+    std::fs::write(dir.join(".nzbs/tv/3.nzb"), SAMPLE_NZB).unwrap();
 
     let db = Db::connect(&format!(
         "sqlite:{}",
@@ -483,7 +481,9 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
         "holed file next_check={next13} not in {before}..={after}"
     );
 
-    // History row preserves download_id as JobId and links to the shared release dir.
+    // History row preserves download_id as JobId; `/content/tv/1` also holds untracked
+    // sibling files (`3.mkv`, `5.mkv`, `6.mkv`), so `download_dir` stays `None` to avoid
+    // claiming a shared directory.
     let job_id: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
     let hist = db.history_ids(false).await.unwrap();
     assert_eq!(hist, [job_id]);
@@ -491,7 +491,7 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
     assert_eq!(entry.len(), 1);
     assert_eq!(entry[0].0.status, JobStatus::Completed);
     assert_eq!(entry[0].0.total_bytes, 20380 + 24496);
-    assert!(entry[0].0.download_dir.is_some());
+    assert_eq!(entry[0].0.download_dir, None);
 
     // Queued job 3 had altmount priority 1 (High) -> SAB priority 1, not paused.
     let queue = db.queue().await.unwrap();
@@ -814,18 +814,14 @@ async fn destination_collision_is_reported_without_mislinking_or_failing_batch()
     let a = db.legacy_path("complete/tv/1/1.mkv").await.unwrap();
     let b = db.legacy_path("tv/1/1.mkv").await.unwrap();
     assert_ne!(a.is_some(), b.is_some(), "a={a:?} b={b:?}");
-    // Only the job whose file landed owns the shared directory; the skipped colliding job
-    // keeps its history row with `download_dir == None`.
+    // Neither job exclusively owns `/content/tv/1` (either both jobs have files there, or
+    // untracked sibling files also sit in `/content/tv/1`), so neither claims `download_dir`.
     let hist = db.history().await.unwrap();
     assert_eq!(hist.len(), 2);
     let losing_entry = hist.iter().find(|(h, _)| h.id == losing_job).unwrap();
     let winning_entry = hist.iter().find(|(h, _)| h.id != losing_job).unwrap();
-    if a.is_some() {
-        assert!(losing_entry.0.download_dir.is_some());
-    } else {
-        assert_eq!(losing_entry.0.download_dir, None);
-        assert!(winning_entry.0.download_dir.is_some());
-    }
+    assert_eq!(losing_entry.0.download_dir, None);
+    assert_eq!(winning_entry.0.download_dir, None);
 
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -860,11 +856,7 @@ async fn resume_recovers_history_nzb_and_reports_unreadable_queued_nzb() {
     let job_id: JobId = "0190a6f2-0c3e-7d4b-8a1f-000000000001".parse().unwrap();
     db.delete_history(&[job_id]).await.unwrap();
     std::fs::remove_dir(dir.join(".nzbs/tv/3.nzb")).unwrap();
-    std::fs::write(
-        dir.join(".nzbs/tv/3.nzb"),
-        b"<?xml version=\"1.0\"?><nzb xmlns=\"http://www.newzbin.com/DTD/2003/nzb\"></nzb>",
-    )
-    .unwrap();
+    std::fs::write(dir.join(".nzbs/tv/3.nzb"), SAMPLE_NZB).unwrap();
 
     let second = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
@@ -963,6 +955,278 @@ async fn provider_error_keeps_probe_file_retryable_while_committing_independent_
     assert_eq!(second.files, 2);
     assert_eq!(second.retryable_failures, 0);
     assert_eq!(second.history, 1);
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn default_temp_queue_blocks_without_mount_and_imports_gzip_nzbs_with_queue_dir() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+
+    // Stage altmount's default `/tmp/.altmount-queue/3.nzb` as gzip-compressed XML,
+    // plus a second queued job colliding on the same non-UUID download_id.
+    let qdir = std::env::temp_dir().join(format!("infinidysk-am-qdir-{}", ItemId::new()));
+    std::fs::create_dir_all(&qdir).unwrap();
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(SAMPLE_NZB).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    assert_eq!(&gz_bytes[..2], &[0x1f, 0x8b]);
+    std::fs::write(qdir.join("3.nzb"), &gz_bytes).unwrap();
+    std::fs::write(qdir.join("4.nzb"), SAMPLE_NZB).unwrap();
+
+    let mut am_db = SqliteConnectOptions::new()
+        .filename(dir.join("altmount.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE import_queue SET nzb_path = '/tmp/.altmount-queue/3.nzb', \
+         download_id = 'custom-arr-queue-id' WHERE status = 'pending'",
+    )
+    .execute(&mut am_db)
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO import_queue (download_id, nzb_path, status, category, priority, file_size) \
+         VALUES ('custom-arr-queue-id', '/tmp/.altmount-queue/4.nzb', 'pending', 'tv', 2, 4096)",
+    )
+    .execute(&mut am_db)
+    .await
+    .unwrap();
+    drop(am_db);
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+
+    // Without queue_dir, pending jobs in `/tmp/.altmount-queue/` block completion with guidance.
+    let blocked = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(blocked.queued, 0);
+    assert_eq!(blocked.retryable_failures, 2);
+    assert!(
+        blocked
+            .queue_omitted
+            .iter()
+            .all(|(_, r)| r.contains("INFINIDYSK_IMPORT_QUEUE_DIR")),
+        "{:?}",
+        blocked.queue_omitted
+    );
+
+    // With queue_dir mounted, both jobs import cleanly; gzipped 3.nzb is stored as decoded XML
+    // and its non-UUID download_id is preserved in legacy_job_ids.
+    let resumed = apply_with_queue_dir(
+        &dir,
+        Path::new(DEFAULT_SEEN_AS),
+        Some(&qdir),
+        &db,
+        &client,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(resumed.queued, 2);
+    assert_eq!(resumed.retryable_failures, 0);
+    let queue = db.queue().await.unwrap();
+    assert_eq!(queue.len(), 2);
+    let job3 = queue.iter().find(|j| j.file_name == "3.nzb").unwrap();
+    let decoded = blob::decode_nzb(&db.blob(job3.nzb_blob).await.unwrap().unwrap()).unwrap();
+    assert_eq!(decoded, SAMPLE_NZB);
+    assert!(job3.content_hash.is_some());
+    assert_eq!(
+        db.legacy_job_id_by_external("custom-arr-queue-id")
+            .await
+            .unwrap(),
+        Some(job3.id)
+    );
+
+    // A third run is idempotent and skips both jobs cleanly without PK collision.
+    let third = apply_with_queue_dir(
+        &dir,
+        Path::new(DEFAULT_SEEN_AS),
+        Some(&qdir),
+        &db,
+        &client,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(third.queued, 0);
+    assert_eq!(third.retryable_failures, 0);
+
+    std::fs::remove_dir_all(qdir).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn history_exclusivity_canonical_grouping_and_quota_stats_hold() {
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write as _;
+
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let dir = install().await;
+    std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta")).unwrap();
+    std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta")).unwrap();
+    // Create a gzipped v1 source NZB at `/config/.nzbs/tv/1.nzb` (or verify source NZB decode)
+    // and add a readable queued NZB.
+    std::fs::write(dir.join(".nzbs/tv/3.nzb"), SAMPLE_NZB).unwrap();
+
+    // Put two separate jobs (`job-a`, `job-b`) whose files both live in `tv/1/` (`1.mkv` and
+    // `2.mkv`) AND add a `SABnzbd_nzo_`-prefixed duplicate of job 1's UUID to verify canonical
+    // grouping, plus active and expired provider quota counters in `system_stats`.
+    let mut am_db = SqliteConnectOptions::new()
+        .filename(dir.join("altmount.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM import_history")
+        .execute(&mut am_db)
+        .await
+        .unwrap();
+    let shared_uuid = "0190a6f2-0c3e-7d4b-8a1f-000000000010";
+    sqlx::query(
+        "INSERT INTO import_history (download_id, nzb_name, nzb_id, file_name, file_size, \
+         virtual_path, category, completed_at) VALUES \
+         ($1, 'a.nzb', 1, '1.mkv', 100, 'tv/1/1.mkv', 'tv', '2026-12-08 03:08:00'), \
+         ($2, 'a.nzb', 1, '5.mkv', 200, 'tv/1/5.mkv', 'tv', '2026-12-08 03:09:00'), \
+         ('non-uuid-job-b', 'b.nzb', 2, '2.mkv', 300, 'tv/1/2.mkv', 'tv', '2026-12-08 03:10:00')",
+    )
+    .bind(shared_uuid)
+    .bind(format!("SABnzbd_nzo_{shared_uuid}"))
+    .execute(&mut am_db)
+    .await
+    .unwrap();
+    let future_ns = i64::try_from(i128::from(now_ms() + 86_400_000) * 1_000_000).unwrap();
+    sqlx::query(
+        "INSERT OR REPLACE INTO system_stats (key, value) VALUES \
+         ('quota_used:1', 42000000000), ('quota_reset_at:1', $1)",
+    )
+    .bind(future_ns)
+    .execute(&mut am_db)
+    .await
+    .unwrap();
+    drop(am_db);
+
+    // Check read_settings carries over provider quota_used from system_stats.
+    let settings = read_settings(&dir, Path::new(DEFAULT_SEEN_AS))
+        .await
+        .unwrap();
+    assert_eq!(settings.provider_quota_used, [42_000_000_000]);
+    assert_eq!(settings.model_providers()[0].quota_used, 42_000_000_000);
+
+    // Check gzip decompression on a v1 source_nzb_path too (and unreadable source NZB deferral).
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(SAMPLE_NZB).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+    std::fs::create_dir_all(dir.join(".nzbs/v1")).unwrap();
+    std::fs::create_dir_all(dir.join(".nzbs/v1/src.nzb")).unwrap(); // EISDIR on first pass
+    // Build a v1 .meta pointing source_nzb_path (tag 2) at `/config/.nzbs/v1/src.nzb`.
+    let mut v1_meta = encode_v1_meta(
+        ARTICLE as u64,
+        &[("plain-0@loopback", ARTICLE as u64, 0, (ARTICLE - 1) as u64)],
+    );
+    let src_str = b"/config/.nzbs/v1/src.nzb";
+    v1_meta.push((2 << 3) | 2);
+    v1_meta.push(u8::try_from(src_str.len()).unwrap());
+    v1_meta.extend_from_slice(src_str);
+    std::fs::create_dir_all(dir.join("metadata/tv/v1src")).unwrap();
+    std::fs::write(dir.join("metadata/tv/v1src/9.mkv.meta"), &v1_meta).unwrap();
+
+    // Also give `/tv/v1src/9.mkv` its own exclusive release folder history row so we test
+    // both the positive (exclusive ownership) and negative (shared folder) cases.
+    let exclusive_uuid = "0190a6f2-0c3e-7d4b-8a1f-000000000099";
+    let mut am_db2 = SqliteConnectOptions::new()
+        .filename(dir.join("altmount.db"))
+        .connect()
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO import_history (download_id, nzb_name, nzb_id, file_name, file_size, \
+         virtual_path, category, completed_at) VALUES ($1, '9.nzb', NULL, '9.mkv', 4096, \
+         '/tv/v1src/9.mkv', 'tv', '2026-12-08 03:11:00')",
+    )
+    .bind(exclusive_uuid)
+    .execute(&mut am_db2)
+    .await
+    .unwrap();
+    drop(am_db2);
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    // Pass 1: unreadable v1 source NZB defers 9.mkv without committing it to legacy_paths.
+    let p1 = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(p1.retryable_failures, 1);
+    assert_eq!(db.legacy_path("tv/v1src/9.mkv").await.unwrap(), None);
+
+    // Pass 2: replace directory with gzipped NZB; 9.mkv commits with decoded XML NZB blob,
+    // canonical history rows merge cleanly, neither job claims shared `/content/tv/1`, and
+    // the exclusive job claims `/content/tv/v1src`.
+    std::fs::remove_dir(dir.join(".nzbs/v1/src.nzb")).unwrap();
+    std::fs::write(dir.join(".nzbs/v1/src.nzb"), &gz_bytes).unwrap();
+    let p2 = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(p2.retryable_failures, 0);
+    assert_eq!(p2.files, 1);
+    assert_eq!(p2.history, 3);
+
+    let item9 = db
+        .item_by_path("/content/tv/v1src/9.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    let dir9 = db.item_by_path("/content/tv/v1src").await.unwrap().unwrap();
+    let decoded9 =
+        blob::decode_nzb(&db.blob(item9.nzb_blob.unwrap()).await.unwrap().unwrap()).unwrap();
+    assert_eq!(decoded9, SAMPLE_NZB);
+
+    let hist = db.history().await.unwrap();
+    assert_eq!(hist.len(), 3);
+    let exclusive_id: JobId = exclusive_uuid.parse().unwrap();
+    let exclusive_row = hist.iter().find(|(h, _)| h.id == exclusive_id).unwrap();
+    assert_eq!(exclusive_row.0.download_dir, Some(dir9.id));
+    // Neither shared job exclusively owns `/content/tv/1`, so both have download_dir == None.
+    assert!(
+        hist.iter()
+            .filter(|(h, _)| h.id != exclusive_id)
+            .all(|(h, _)| h.download_dir.is_none()),
+        "{hist:?}"
+    );
+    let job_a: JobId = shared_uuid.parse().unwrap();
+    let row_a = hist.iter().find(|(h, _)| h.id == job_a).unwrap();
+    assert_eq!(row_a.0.total_bytes, 300);
+    assert_eq!(
+        db.legacy_job_id_by_external(&format!("SABnzbd_nzo_{shared_uuid}"))
+            .await
+            .unwrap(),
+        Some(job_a)
+    );
+    assert!(
+        db.legacy_job_id_by_external("non-uuid-job-b")
+            .await
+            .unwrap()
+            .is_some()
+    );
 
     std::fs::remove_dir_all(dir).unwrap();
 }

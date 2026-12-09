@@ -45,7 +45,11 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<i64> {
     let offset = parts.next();
     let iso = match offset {
         None => format!("{date}T{time}Z"),
-        Some(off) if off.len() == 5 && (off.starts_with('+') || off.starts_with('-')) => {
+        Some(off)
+            if off.len() == 5
+                && matches!(off.as_bytes()[0], b'+' | b'-')
+                && off.as_bytes()[1..].iter().all(u8::is_ascii_digit) =>
+        {
             format!("{date}T{time}{}:{}", &off[..3], &off[3..])
         }
         Some(off) => format!("{date}T{time}{off}"),
@@ -53,14 +57,27 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<i64> {
     iso.parse::<Timestamp>().ok().map(Timestamp::as_millisecond)
 }
 
-/// Settings and hashed STRM keys read from a stopped altmount install.
-/// No `Debug`: contains provider/WebDAV passwords and the SAB API key.
+/// Settings, hashed STRM keys, and persisted provider quota usage read from a stopped
+/// altmount install. No `Debug`: contains provider/WebDAV passwords and the SAB API key.
 pub struct InstallSettings {
     pub config: Config,
     /// Effective SABnzbd API key (`api.key_override`, else first admin user's key).
     pub sab_api_key: Option<String>,
     /// Lowercase hex SHA-256 hashes of every admin API key (for `upgrade.altmount_strm`).
     pub strm_key_hashes: Vec<String>,
+    /// Consumed quota bytes carried over from altmount's `system_stats` table, aligned
+    /// with `config.providers`.
+    pub provider_quota_used: Vec<u64>,
+}
+
+impl InstallSettings {
+    /// Providers mapped into the source-neutral [`crate::model::Provider`] list with
+    /// carried-over quota usage attached.
+    #[must_use]
+    pub fn model_providers(&self) -> Vec<crate::model::Provider> {
+        self.config
+            .model_providers_with_quota(&self.provider_quota_used)
+    }
 }
 
 /// Stable SHA-256 identity of a stopped altmount installation, derived from its SQLite
@@ -179,7 +196,8 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
     Ok(hex)
 }
 
-/// Reads `config.yaml` and the admin API keys from the stopped altmount install in `dir`.
+/// Reads `config.yaml`, admin API keys, and persisted provider quota usage from the
+/// stopped altmount install in `dir`.
 pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings, Error> {
     let config = read_config(dir)?;
     let paths = Paths {
@@ -187,6 +205,7 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
         seen_as: seen_as.to_owned(),
     };
     let mut admin_keys: Vec<String> = Vec::new();
+    let mut quota_stats: HashMap<String, i64> = HashMap::new();
     if !config.postgres() {
         let db_path = local(&paths, "database", config.database_path())?;
         if db_path.is_file() {
@@ -199,8 +218,16 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
             .fetch_all(&mut source.conn)
             .await?;
             admin_keys = rows;
+            let stats: Vec<(String, i64)> = sqlx::query_as(
+                "SELECT key, value FROM system_stats \
+                 WHERE key LIKE 'quota_used:%' OR key LIKE 'quota_reset_at:%'",
+            )
+            .fetch_all(&mut source.conn)
+            .await?;
+            quota_stats = stats.into_iter().collect();
         }
     }
+    let provider_quota_used = resolve_provider_quota_used(&config, &quota_stats, now_ms());
     let override_key = non_empty(&config.api.key_override).map(str::to_owned);
     let sab_api_key = override_key.clone().or_else(|| admin_keys.first().cloned());
     let mut strm_key_hashes = Vec::new();
@@ -214,7 +241,47 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
         config,
         sab_api_key,
         strm_key_hashes,
+        provider_quota_used,
     })
+}
+
+/// Resolves altmount's `quota_used:<name>` and `quota_reset_at:<name>` rows from
+/// `system_stats` to each provider in `config.providers`, matching altmount's own
+/// `injectQuotaState` lookup (primary `provider.id` with unique legacy `host:port[+user]`
+/// fallback, discarding usage whose reset timestamp has already passed).
+fn resolve_provider_quota_used(
+    config: &Config,
+    stats: &HashMap<String, i64>,
+    now_ms: i64,
+) -> Vec<u64> {
+    let keys = config.provider_quota_keys();
+    let mut legacy_counts: HashMap<&str, usize> = HashMap::new();
+    for (primary, legacy) in &keys {
+        if primary != legacy {
+            *legacy_counts.entry(legacy.as_str()).or_default() += 1;
+        }
+    }
+    let lookup = |prefix: &str, primary: &str, legacy: &str| -> Option<i64> {
+        if let Some(&v) = stats.get(&format!("{prefix}{primary}")) {
+            return Some(v);
+        }
+        if primary != legacy && legacy_counts.get(legacy).copied() == Some(1) {
+            return stats.get(&format!("{prefix}{legacy}")).copied();
+        }
+        None
+    };
+    let now_ns = i128::from(now_ms).saturating_mul(1_000_000);
+    keys.iter()
+        .map(|(primary, legacy)| {
+            let reset_ns = lookup("quota_reset_at:", primary, legacy).unwrap_or(0);
+            if reset_ns > 0 && i128::from(reset_ns) <= now_ns {
+                return 0;
+            }
+            lookup("quota_used:", primary, legacy)
+                .and_then(|v| u64::try_from(v).ok())
+                .unwrap_or(0)
+        })
+        .collect()
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -267,13 +334,26 @@ pub async fn apply(
 }
 
 /// Like [`apply`], reporting progress through each stage.
+pub async fn apply_with_progress(
+    dir: &Path,
+    seen_as: &Path,
+    db: &Db,
+    client: &Client,
+    progress: impl Fn(Progress) + Sync,
+) -> Result<Imported, Error> {
+    apply_with_queue_dir(dir, seen_as, None, db, client, progress).await
+}
+
+/// Like [`apply_with_progress`], also accepting an optional read-only mount of altmount's
+/// staged queue folder (normally `/tmp/.altmount-queue`).
 #[allow(
     clippy::too_many_lines,
     reason = "sequential import pipeline stages share state cleanly in one flow"
 )]
-pub async fn apply_with_progress(
+pub async fn apply_with_queue_dir(
     dir: &Path,
     seen_as: &Path,
+    queue_dir: Option<&Path>,
     db: &Db,
     client: &Client,
     progress: impl Fn(Progress) + Sync,
@@ -499,14 +579,22 @@ pub async fn apply_with_progress(
             continue;
         }
 
-        let nzb_blob = resolve_nzb_blob(
+        let nzb_blob = match resolve_nzb_blob(
             &file.store_ref,
             &file.source_nzb_path,
             &paths,
             &mut nzb_cache,
             &mut batch,
             &mut done.nzbs,
-        );
+        ) {
+            Ok(id) => id,
+            Err(reason) => {
+                unresolved_provider_files += 1;
+                done.retryable_failures += 1;
+                done.skip(file.path, reason);
+                continue;
+            }
+        };
         if let Some(nzb_id) = nzb_blob {
             path_to_nzb.insert(file.path.clone(), nzb_id);
         }
@@ -588,7 +676,7 @@ pub async fn apply_with_progress(
         done.history =
             import_history(&mut source.conn, db, &path_to_nzb, &path_to_dest, now).await?;
     }
-    done.queued = import_queue(&mut source.conn, db, &paths, now, &mut done).await?;
+    done.queued = import_queue(&mut source.conn, db, &paths, queue_dir, now, &mut done).await?;
     Ok(done)
 }
 
@@ -683,10 +771,10 @@ fn resolve_nzb_blob(
     cache: &mut HashMap<PathBuf, BlobId>,
     batch: &mut ItemBatch,
     nzb_count: &mut u64,
-) -> Option<BlobId> {
+) -> Result<Option<BlobId>, String> {
     if let Some(store_path) = non_empty(store_ref).and_then(|s| paths.local(s)) {
         if let Some(&id) = cache.get(&store_path) {
-            return Some(id);
+            return Ok(Some(id));
         }
         match read_store_nzb_xml(&store_path).and_then(|xml| {
             blob::encode_nzb(&xml).map_err(|_| "could not compress regenerated NZB")
@@ -696,37 +784,52 @@ fn resolve_nzb_blob(
                 batch.push_blob(id, encoded);
                 cache.insert(store_path, id);
                 *nzb_count += 1;
-                return Some(id);
+                return Ok(Some(id));
             }
             Err(reason) => {
                 tracing::warn!(reason, "altmount import: continuing without store NZB");
             }
         }
     }
-    if let Some(nzb_path) = non_empty(source_nzb_path).and_then(|s| paths.local(s)) {
+    if let Some(raw_path) = non_empty(source_nzb_path) {
+        let nzb_path = match paths.resolve_local(raw_path) {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                return Err(format!("source NZB path could not be accessed: {error}"));
+            }
+        };
         if let Some(&id) = cache.get(&nzb_path) {
-            return Some(id);
+            return Ok(Some(id));
         }
         match read_limited(&nzb_path, MAX_NZB_BYTES) {
-            Ok(raw) => match blob::encode_nzb(&raw) {
-                Ok(encoded) => {
-                    let id = BlobId::new();
-                    batch.push_blob(id, encoded);
-                    cache.insert(nzb_path, id);
-                    *nzb_count += 1;
-                    return Some(id);
-                }
+            Ok(raw) => match infinidysk_queue::nzb::decompress(&raw) {
+                Ok(xml) => match blob::encode_nzb(&xml) {
+                    Ok(encoded) => {
+                        let id = BlobId::new();
+                        batch.push_blob(id, encoded);
+                        cache.insert(nzb_path, id);
+                        *nzb_count += 1;
+                        return Ok(Some(id));
+                    }
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "altmount import: continuing without source NZB");
+                    }
+                },
                 Err(error) => {
-                    tracing::warn!(reason = %error, "altmount import: continuing without source NZB");
+                    tracing::warn!(reason = %error, "altmount import: continuing without compressed source NZB");
                 }
             },
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                tracing::warn!(reason = %error, "altmount import: continuing without oversized source NZB");
+            }
             Err(error) => {
-                tracing::warn!(reason = %error, "altmount import: continuing without source NZB");
+                return Err(format!("source NZB could not be read: {error}"));
             }
         }
     }
-    None
+    Ok(None)
 }
 
 fn file_health_status(
@@ -807,8 +910,10 @@ async fn import_history(
         completed_at: i64,
         total_bytes: u64,
         paths: Vec<String>,
+        external_ids: Vec<String>,
     }
     let finished: HashSet<JobId> = db.history_ids(false).await?.into_iter().collect();
+    let mut claimed_dirs: HashSet<ItemId> = db.claimed_history_dirs().await?;
     let rows: Vec<HistoryRow> = sqlx::query_as(
         "SELECT download_id, nzb_name, file_size, virtual_path, category, \
          CAST(completed_at AS TEXT) AS completed_at FROM import_history \
@@ -817,12 +922,14 @@ async fn import_history(
     .fetch_all(&mut *conn)
     .await?;
 
-    let mut groups: BTreeMap<String, Group> = BTreeMap::new();
+    // Group by canonical JobId so bare and `SABnzbd_nzo_`-prefixed forms merge into one row.
+    let mut groups: BTreeMap<Uuid, Group> = BTreeMap::new();
     for row in rows {
-        let key = row.download_id.trim().to_owned();
-        if key.is_empty() {
+        let raw_id = row.download_id.trim();
+        if raw_id.is_empty() {
             continue;
         }
+        let id = parse_job_id(raw_id);
         let bytes = row
             .file_size
             .and_then(|b| u64::try_from(b).ok())
@@ -833,12 +940,18 @@ async fn import_history(
             .as_deref()
             .and_then(parse_timestamp)
             .unwrap_or(now);
+        let external = (raw_id != id.to_string()).then(|| raw_id.to_owned());
         groups
-            .entry(key)
+            .entry(id.0)
             .and_modify(|g| {
                 g.total_bytes = g.total_bytes.saturating_add(bytes);
                 g.completed_at = g.completed_at.max(ts);
                 g.paths.push(vpath.clone());
+                if let Some(ext) = &external
+                    && !g.external_ids.contains(ext)
+                {
+                    g.external_ids.push(ext.clone());
+                }
             })
             .or_insert_with(|| Group {
                 nzb_name: row.nzb_name,
@@ -851,32 +964,81 @@ async fn import_history(
                 completed_at: ts,
                 total_bytes: bytes,
                 paths: vec![vpath],
+                external_ids: external.into_iter().collect(),
             });
     }
 
+    // Count how many mapped files sit directly inside each folder, and which folders
+    // contain subdirectories, so a download only claims a folder it owns exclusively.
+    let mut dir_file_counts: HashMap<&str, usize> = HashMap::new();
+    let mut dirs_with_subdirs: HashSet<&str> = HashSet::new();
+    for dest in path_to_dest.values() {
+        if let Some((parent, _)) = dest.rsplit_once('/')
+            && !parent.is_empty()
+        {
+            *dir_file_counts.entry(parent).or_default() += 1;
+            let mut cur = parent;
+            while let Some((anc, _)) = cur.rsplit_once('/') {
+                if anc.is_empty() {
+                    break;
+                }
+                dirs_with_subdirs.insert(anc);
+                cur = anc;
+            }
+        }
+    }
+    let mut dir_jobs: HashMap<&str, HashSet<Uuid>> = HashMap::new();
+    for (&uuid, group) in &groups {
+        for p in &group.paths {
+            if let Some(dest) = path_to_dest.get(p)
+                && let Some((dir, _)) = dest.rsplit_once('/')
+                && !dir.is_empty()
+            {
+                dir_jobs.entry(dir).or_default().insert(uuid);
+            }
+        }
+    }
+
     let mut entries = Vec::new();
-    for (download_id, group) in groups {
-        let id = parse_job_id(&download_id);
+    let mut legacy_ids = Vec::new();
+    for (uuid, group) in groups {
+        let id = JobId(uuid);
+        for ext in group.external_ids {
+            legacy_ids.push((ext, id));
+        }
         if finished.contains(&id) {
             continue;
         }
         let nzb_blob = group.paths.iter().find_map(|p| path_to_nzb.get(p).copied());
         let mut parent_dirs: HashSet<&str> = HashSet::new();
+        let mut mapped_dests: HashSet<&str> = HashSet::new();
         for p in &group.paths {
             if let Some(dest) = path_to_dest.get(p)
                 && let Some((dir, _)) = dest.rsplit_once('/')
                 && !dir.is_empty()
             {
                 parent_dirs.insert(dir);
+                mapped_dests.insert(dest.as_str());
             }
         }
         let download_dir = if parent_dirs.len() == 1
             && let Some(dir_path) = parent_dirs.into_iter().next()
+            && dir_path
+                .strip_prefix("/content/")
+                .is_some_and(|rest| rest.contains('/'))
+            && !dirs_with_subdirs.contains(dir_path)
+            && dir_jobs.get(dir_path).is_some_and(|jobs| jobs.len() == 1)
+            && dir_file_counts.get(dir_path).copied() == Some(mapped_dests.len())
         {
-            db.item_by_path(dir_path)
+            match db
+                .item_by_path(dir_path)
                 .await?
                 .filter(|item| item.kind == ItemKind::Directory)
                 .map(|item| item.id)
+            {
+                Some(dir_id) if claimed_dirs.insert(dir_id) => Some(dir_id),
+                _ => None,
+            }
         } else {
             None
         };
@@ -900,7 +1062,9 @@ async fn import_history(
             storage: None,
         });
     }
-    Ok(write_history(db, &entries).await?)
+    let written = write_history(db, &entries).await?;
+    db.import_legacy_job_ids(&legacy_ids).await?;
+    Ok(written)
 }
 
 /// Maps altmount `QueuePriority` (1=High, 2=Normal, 3=Low) to SABnzbd/infinidysk
@@ -917,10 +1081,11 @@ async fn import_queue(
     conn: &mut sqlx::SqliteConnection,
     db: &Db,
     paths: &Paths,
+    queue_dir: Option<&Path>,
     now: i64,
     done: &mut Imported,
 ) -> Result<u64, Error> {
-    let queued: HashSet<JobId> = db.queue().await?.into_iter().map(|q| q.id).collect();
+    let mut queued: HashSet<JobId> = db.queue().await?.into_iter().map(|q| q.id).collect();
     let rows: Vec<QueueRow> = sqlx::query_as(
         "SELECT download_id, nzb_path, status, category, priority, file_size, \
          CAST(created_at AS TEXT) AS created_at FROM import_queue \
@@ -929,22 +1094,43 @@ async fn import_queue(
     .fetch_all(&mut *conn)
     .await?;
 
+    let mut claimed_source_ids: HashSet<JobId> = HashSet::new();
+    let mut legacy_ids = Vec::new();
     let mut count = 0u64;
     for row in rows {
-        let id = row.download_id.as_deref().and_then(non_empty).map_or_else(
-            || JobId(deterministic_uuid("altmount:queue", &row.nzb_path)),
-            parse_job_id,
-        );
+        let raw_download_id = row.download_id.as_deref().and_then(non_empty);
+        let fallback_id = JobId(deterministic_uuid("altmount:queue", &row.nzb_path));
+        let (id, external_id) = if let Some(raw) = raw_download_id {
+            let candidate = parse_job_id(raw);
+            if claimed_source_ids.insert(candidate) {
+                let ext = (raw != candidate.to_string()).then(|| raw.to_owned());
+                (candidate, ext)
+            } else {
+                // Two distinct pending NZBs share a download_id; assign a stable
+                // per-path ID so the second job is neither dropped nor collides.
+                claimed_source_ids.insert(fallback_id);
+                (fallback_id, None)
+            }
+        } else {
+            claimed_source_ids.insert(fallback_id);
+            (fallback_id, None)
+        };
         if queued.contains(&id) {
+            if let Some(ext) = external_id {
+                legacy_ids.push((ext, id));
+            }
             continue;
         }
-        let nzb_path = match paths.resolve_local(&row.nzb_path) {
+        let nzb_path = match paths.resolve_queue_nzb(queue_dir, &row.nzb_path) {
             Ok(Some(path)) => path,
             Ok(None) => {
                 done.omit_queue(
                     row.nzb_path,
-                    "queued NZB lies outside the altmount config folder".to_owned(),
-                    false,
+                    "queued NZB is outside the altmount config folder; mount altmount's \
+                     .altmount-queue folder read-only with INFINIDYSK_IMPORT_QUEUE_DIR or \
+                     drain altmount's pending queue before retrying"
+                        .to_owned(),
+                    true,
                 );
                 continue;
             }
@@ -980,7 +1166,29 @@ async fn import_queue(
                 continue;
             }
         };
-        let encoded = blob::encode_nzb(&raw)?;
+        let xml = match infinidysk_queue::nzb::decompress(&raw) {
+            Ok(xml) => xml,
+            Err(err) => {
+                done.omit_queue(
+                    row.nzb_path,
+                    format!("queued NZB could not be decompressed: {err}"),
+                    false,
+                );
+                continue;
+            }
+        };
+        let parsed = match infinidysk_queue::nzb::parse(&xml) {
+            Ok(parsed) => parsed,
+            Err(err) => {
+                done.omit_queue(
+                    row.nzb_path,
+                    format!("queued NZB is not valid NZB XML: {err}"),
+                    false,
+                );
+                continue;
+            }
+        };
+        let encoded = blob::encode_nzb(&xml)?;
         let file_name = nzb_path
             .file_name()
             .and_then(|n| n.to_str())
@@ -990,6 +1198,16 @@ async fn import_queue(
             .strip_suffix(".nzb")
             .unwrap_or(&file_name)
             .to_owned();
+        let parsed_bytes: u64 = parsed
+            .files
+            .iter()
+            .map(infinidysk_queue::nzb::File::bytes)
+            .sum();
+        let total_bytes = row
+            .file_size
+            .and_then(|b| u64::try_from(b).ok())
+            .filter(|&b| b > 0)
+            .unwrap_or(parsed_bytes);
         let job = QueueEntry {
             id,
             created_at: row
@@ -1008,21 +1226,23 @@ async fn import_queue(
             priority: map_queue_priority(row.priority),
             post_processing: 0,
             nzb_blob: BlobId::new(),
-            nzb_size: raw.len() as u64,
-            total_bytes: row
-                .file_size
-                .and_then(|b| u64::try_from(b).ok())
-                .unwrap_or_default(),
+            nzb_size: xml.len() as u64,
+            total_bytes,
             paused: row.status.eq_ignore_ascii_case("paused"),
             retry_at: None,
             attempts: 0,
             stuck_count: 0,
             last_error: None,
-            content_hash: None,
+            content_hash: Some(parsed.content_hash()),
         };
         db.enqueue(&job, &encoded).await?;
+        if let Some(ext) = external_id {
+            legacy_ids.push((ext, id));
+        }
+        queued.insert(id);
         count += 1;
     }
+    db.import_legacy_job_ids(&legacy_ids).await?;
     Ok(count)
 }
 
@@ -1048,6 +1268,8 @@ mod tests {
             Some(expected)
         );
         assert_eq!(parse_timestamp(""), None);
+        // Non-ASCII 5-byte offset must return None instead of panicking on UTF-8 slice.
+        assert_eq!(parse_timestamp("2026-12-08 03:08:18 +1é2"), None);
     }
 
     #[test]

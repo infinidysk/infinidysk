@@ -645,7 +645,12 @@ async fn fetch_article(
         Err(error) => {
             let is_provider = !matches!(
                 error,
-                E::NotFound | E::Yenc(_) | E::CrcMismatch { .. } | E::TooLarge | E::Placement(_)
+                E::NotFound
+                    | E::Yenc(_)
+                    | E::CrcMismatch { .. }
+                    | E::TooLarge
+                    | E::Placement(_)
+                    | E::InvalidArgument(_)
             );
             if is_provider {
                 *provider_errors += 1;
