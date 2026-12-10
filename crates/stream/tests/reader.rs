@@ -1732,6 +1732,355 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
 }
 
 #[tokio::test]
+async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 4, SIZE);
+    let articles = corpus.articles.clone();
+    let seg0_id = corpus.articles[0].message_id.clone();
+    let seg0_requests = Arc::new(AtomicUsize::new(0));
+
+    // One provider with 2 connections: the first request for segment 0 trickles bytes
+    // every 50 ms (~2.5 s total, keeping `v.quiet` well below MIN_TRANSFER_STALL = 1 s),
+    // while later segments and the rescue hedge for segment 0 finish immediately.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn({
+        let seg0_id = seg0_id.clone();
+        let seg0_requests = Arc::clone(&seg0_requests);
+        async move {
+            let mut tasks = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let articles = articles.clone();
+                let seg0_id = seg0_id.clone();
+                let seg0_requests = Arc::clone(&seg0_requests);
+                tasks.push(tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let _ = write.write_all(b"200 ready\r\n").await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(article) =
+                            articles.iter().find(|a| line.contains(&a.message_id))
+                        {
+                            let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                            let _ = write.write_all(head.as_bytes()).await;
+                            let slow = article.message_id == seg0_id
+                                && seg0_requests.fetch_add(1, Ordering::SeqCst) == 0;
+                            if slow {
+                                // ~50 chunks * 50 ms = ~2.5 s total, with max silence ~50 ms.
+                                let chunk = (article.wire.len() / 50).max(1);
+                                for part in article.wire.chunks(chunk) {
+                                    if write.write_all(part).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = write.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            } else {
+                                let _ = write.write_all(&article.wire).await;
+                                let _ = write.flush().await;
+                            }
+                        }
+                    }
+                }));
+            }
+            drop(tasks);
+        }
+    });
+
+    let downloads = Downloads::new(16);
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        downloads,
+    )
+    .unwrap();
+    pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 4)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_millis(1500), reader.read_exact(&mut out))
+        .await
+        .expect("slow-trickling head should be hedged once later segments finish")
+        .unwrap();
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert!(
+        trace.summary().hedges >= 1,
+        "expected a rescue hedge once later segments finished"
+    );
+    assert!(
+        seg0_requests.load(Ordering::SeqCst) >= 2,
+        "expected segment 0 to be fetched a second time by the hedge"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
+async fn bandwidth_paced_head_is_not_hedged_as_slow_outlier() {
+    use infinidysk_nntp::Bandwidth;
+
+    // Exceeds the 128 KiB NNTP read buffer so `fill_timed()` enters `pay()` mid-body,
+    // holding segment 0 on the local bandwidth limiter past `MIN_HEDGE_DELAY` (500 ms).
+    const SIZE: usize = 200 * 1024;
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+
+    // 150 KB/s (burst 250 ms = ~37.5 KB) makes the 200 KiB head take ~1.1 s locally.
+    let bandwidth = Arc::new(Bandwidth::new(Some(150_000)));
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(6),
+    )
+    .unwrap()
+    .with_bandwidth(bandwidth);
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    // Pre-cache segment 1 so it finishes immediately (`later_finished == true`) while
+    // segment 0 is still locally paced by the bandwidth limiter.
+    let cache = Arc::new(Cache::new(true, (SIZE * 2) as u64));
+    cache.insert(
+        &corpus.articles[1].message_id,
+        &kept(0, bytes::Bytes::copy_from_slice(&corpus.data[SIZE..])),
+    );
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 2)
+        .with_prewarm(false)
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace));
+
+    let started = std::time::Instant::now();
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_secs(4), reader.read_exact(&mut out))
+        .await
+        .expect("locally paced head finishes within timeout")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(600),
+        "test must exceed MIN_HEDGE_DELAY (500 ms) so slow_outlier would fire without the pacing guard"
+    );
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert_eq!(
+        trace.summary().hedges,
+        0,
+        "locally bandwidth-paced head must not be hedged as a slow outlier"
+    );
+    assert_eq!(
+        server.body_commands(),
+        1,
+        "segment 0 should be fetched only once when slowed by the local limiter"
+    );
+}
+
+#[tokio::test]
+async fn local_admission_wait_does_not_trigger_immediate_slow_outlier_hedge() {
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    let articles = corpus.articles.clone();
+    let seg0_id = corpus.articles[0].message_id.clone();
+    let seg0_requests = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+    // Provider answers segment 0 in ~60 ms (well under MIN_HEDGE_DELAY = 500 ms), after
+    // sending the first chunk immediately so the reader polls `poll_head` during Transfer.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn({
+        let seg0_id = seg0_id.clone();
+        let seg0_requests = Arc::clone(&seg0_requests);
+        async move {
+            let mut tasks = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let articles = articles.clone();
+                let seg0_id = seg0_id.clone();
+                let seg0_requests = Arc::clone(&seg0_requests);
+                tasks.push(tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let _ = write.write_all(b"200 ready\r\n").await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(article) =
+                            articles.iter().find(|a| line.contains(&a.message_id))
+                        {
+                            if article.message_id == seg0_id {
+                                seg0_requests.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                            let _ = write.write_all(head.as_bytes()).await;
+                            let half = article.wire.len() / 2;
+                            let _ = write.write_all(&article.wire[..half]).await;
+                            let _ = write.flush().await;
+                            tokio::time::sleep(Duration::from_millis(60)).await;
+                            let _ = write.write_all(&article.wire[half..]).await;
+                            let _ = write.flush().await;
+                        }
+                    }
+                }));
+            }
+            drop(tasks);
+        }
+    });
+
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    // Pre-cache segment 1 so `later_finished == true` while segment 0 waits on local
+    // publication admission (`with_access`) for 600 ms (> MIN_HEDGE_DELAY).
+    let cache = Arc::new(Cache::new(true, (SIZE * 2) as u64));
+    cache.insert(
+        &corpus.articles[1].message_id,
+        &kept(0, bytes::Bytes::copy_from_slice(&corpus.data[SIZE..])),
+    );
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 2)
+        .with_prewarm(false)
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace))
+        .with_access(Arc::new({
+            let seg0_id = seg0_id.clone();
+            move |id| {
+                let hold = id == seg0_id;
+                Box::pin(async move {
+                    if hold {
+                        tokio::time::sleep(Duration::from_millis(600)).await;
+                    }
+                    Ok(())
+                })
+            }
+        }));
+
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_secs(4), reader.read_exact(&mut out))
+        .await
+        .expect("segment 0 finishes promptly once admitted")
+        .unwrap();
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert_eq!(
+        trace.summary().hedges,
+        0,
+        "local admission wait must not count toward slow_outlier provider wire time"
+    );
+    assert_eq!(
+        seg0_requests.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "segment 0 should be fetched once when only local admission was slow"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn head_failure_does_not_abort_active_rescue_hedge() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;

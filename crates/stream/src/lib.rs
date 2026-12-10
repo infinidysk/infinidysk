@@ -1278,6 +1278,7 @@ impl SegmentReader {
             )
         });
         let delay = self.hedge_delay();
+        let total_elapsed = now.saturating_duration_since(started);
         let raw_stalled_for = if ineligible {
             Duration::ZERO
         } else if let Some(v) = view
@@ -1291,10 +1292,10 @@ impl SegmentReader {
         };
         // Bound by tokio clock elapsed since fetch creation so paused-clock tests stay
         // deterministic regardless of host wall time.
-        let stalled_for = raw_stalled_for.min(now.saturating_duration_since(started));
+        let stalled_for = raw_stalled_for.min(total_elapsed);
         let cooling = self.hedge_after.is_some_and(|after| now < after);
         // A live provider sends a body in small, steady reads, so a body needs a longer
-        // silence than a reply before it is hedged.
+        // silence than a reply before it is hedged on spare capacity alone.
         let threshold = match view.map(|v| v.stage) {
             Some(Stage::Transfer) => delay.max(MIN_TRANSFER_STALL),
             _ => delay,
@@ -1302,15 +1303,28 @@ impl SegmentReader {
         let is_due = !ineligible && !cooling && stalled_for >= threshold;
         let can_use_spare = view
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
+        let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
+        let pacing = view.is_some_and(|v| v.pacing);
+        // Measure unpaced provider-wire time over the active provider attempt (`from`),
+        // excluding local gate/admission/budget/permit waits and local bandwidth pacing,
+        // while keeping paused-clock test determinism via `total_elapsed`.
+        let wire_elapsed = view
+            .map_or(Duration::ZERO, |v| v.wire_elapsed)
+            .min(total_elapsed);
+        // When a later segment in this window already finished on another connection, the
+        // provider is not uniformly slow: a head still on the wire past `delay` is a slow
+        // outlier, even if bytes are trickling in or it crossed multiple wire stages.
+        let slow_outlier =
+            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
         // With nothing behind the head (end of file) there is no later arrival to wait for.
-        let later =
-            self.pending.len() == 1 || self.pending.iter().skip(1).any(|f| f.task.is_finished());
-        if is_due
-            && (later
-                || (can_use_spare
-                    && self.client.can_hedge(
-                        u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
-                    )))
+        let later = self.pending.len() == 1 || later_finished;
+        if slow_outlier
+            || (is_due
+                && (later
+                    || (can_use_spare
+                        && self.client.can_hedge(
+                            u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
+                        ))))
         {
             let (client, layout, cache, hole, index) = (
                 Arc::clone(&self.client),
@@ -1360,7 +1374,14 @@ impl SegmentReader {
         } else if ineligible || is_due {
             now + HEDGE_RECHECK
         } else {
-            now + threshold.saturating_sub(stalled_for)
+            let wait_for = if later_finished && !pacing {
+                threshold
+                    .saturating_sub(stalled_for)
+                    .min(delay.saturating_sub(wire_elapsed))
+            } else {
+                threshold.saturating_sub(stalled_for)
+            };
+            now + wait_for
         };
         let recheck = self
             .recheck
