@@ -1062,7 +1062,7 @@ impl Metrics {
             allocator_overhead_bytes,
             subsystems: SubsystemMemory {
                 decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
-                article_budget_bytes: article_cap.saturating_sub(budget.available() as u64),
+                article_budget_bytes: budget.held() as u64,
                 article_budget_capacity_bytes: article_cap,
                 segment_cache_enabled: cache.memory_enabled,
                 segment_cache_bytes: cache.memory_bytes,
@@ -1526,7 +1526,7 @@ impl Metrics {
             requests_minute: minute.0,
             failures_minute: minute.1,
             read_minute: minute.2,
-            article_bytes: article_cap.saturating_sub(budget.available() as u64),
+            article_bytes: budget.held() as u64,
             article_cap,
             decoding_article_bytes: infinidysk_nntp::decoding_article_bytes(),
             vfs_meta_bytes: self.sources.vfs.meta_cache_stats().bytes,
@@ -2073,7 +2073,7 @@ impl Metrics {
         write_memory_prometheus(
             &mut out,
             &MemoryPrometheus {
-                article_budget_bytes: article_cap.saturating_sub(budget.available() as u64),
+                article_budget_bytes: budget.held() as u64,
                 article_budget_cap: article_cap,
                 decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
                 cache: &c,
@@ -2115,7 +2115,7 @@ fn write_memory_prometheus(out: &mut String, m: &MemoryPrometheus<'_>) {
     for (name, help, value) in [
         (
             "memory_article_budget_bytes",
-            "Read-ahead budget bytes currently leased by open readers.",
+            "Read-ahead budget bytes held by completed leases of open readers.",
             article_budget_bytes,
         ),
         (
