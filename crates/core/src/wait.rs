@@ -110,6 +110,10 @@ pub struct Wait {
     /// When its connection last made progress in this stage: a byte arrived, or the
     /// download limit let it go on. [`PACING`] while the limit holds it; 0 for never.
     progress: AtomicU64,
+    /// When the current local bandwidth-pacing pause began; 0 when not pacing.
+    pacing_since: AtomicU64,
+    /// Cumulative nanoseconds this fetch has spent waiting on the local download limit.
+    paced_ns: AtomicU64,
     provider: AtomicU16,
     connection: AtomicU32,
     /// The shared fetch this one started or joined; 0 for none.
@@ -125,6 +129,8 @@ impl Default for Wait {
             stage: AtomicU8::new(Stage::Budget as u8),
             since: AtomicU64::new(now_ns()),
             progress: AtomicU64::new(0),
+            pacing_since: AtomicU64::new(0),
+            paced_ns: AtomicU64::new(0),
             provider: AtomicU16::new(NONE16),
             connection: AtomicU32::new(NONE32),
             flight: AtomicU64::new(0),
@@ -155,21 +161,36 @@ impl Wait {
             Step::Queued | Step::Budgeted | Step::Bypassed | Step::DiskRead => {}
         }
         // Progress counts within a stage only; a new stage starts quiet at `since`.
+        let now = now_ns();
+        self.end_pacing(now);
         self.progress.store(0, Ordering::Relaxed);
-        self.since.store(now_ns(), Ordering::Relaxed);
+        self.since.store(now, Ordering::Relaxed);
         self.stage
             .store(Stage::after(step) as u8, Ordering::Relaxed);
+    }
+
+    fn end_pacing(&self, now: u64) {
+        let since = self.pacing_since.swap(0, Ordering::AcqRel);
+        if since != 0 {
+            self.paced_ns
+                .fetch_add(now.saturating_sub(since), Ordering::Release);
+        }
     }
 
     /// Its connection received bytes, or the download limit let it go on, at `now`, a
     /// [`now_ns`] stamp.
     pub fn progressed(&self, now: u64) {
+        self.end_pacing(now);
         self.progress.store(now, Ordering::Relaxed);
     }
 
     /// The download limit holds its connection: waiting on ourselves, not the provider.
     /// Ends with the next [`progressed`](Self::progressed) or step.
     pub fn pacing(&self) {
+        let now = now_ns();
+        let _ = self
+            .pacing_since
+            .compare_exchange(0, now, Ordering::AcqRel, Ordering::Relaxed);
         self.progress.store(PACING, Ordering::Relaxed);
     }
 
@@ -206,14 +227,23 @@ impl Wait {
             .get(usize::from(from.stage.load(Ordering::Relaxed)))
             .copied()
             .unwrap_or(Stage::Done);
+        let progress = from.progress.load(Ordering::Relaxed);
+        let pacing_since = from.pacing_since.load(Ordering::Acquire);
+        let mut paced_ns = from.paced_ns.load(Ordering::Acquire);
+        let pacing =
+            if pacing_since != 0 && from.pacing_since.load(Ordering::Acquire) == pacing_since {
+                paced_ns = paced_ns.saturating_add(now_ns().saturating_sub(pacing_since));
+                true
+            } else {
+                paced_ns = from.paced_ns.load(Ordering::Acquire);
+                progress == PACING
+            };
         WaitView {
             stage,
             elapsed: age(from.since.load(Ordering::Relaxed)).unwrap_or_default(),
-            quiet: age(from
-                .since
-                .load(Ordering::Relaxed)
-                .max(from.progress.load(Ordering::Relaxed)))
-            .unwrap_or_default(),
+            quiet: age(from.since.load(Ordering::Relaxed).max(progress)).unwrap_or_default(),
+            pacing,
+            paced: Duration::from_nanos(paced_ns),
             provider: Some(from.provider.load(Ordering::Relaxed)).filter(|p| *p != NONE16),
             connection: Some(from.connection.load(Ordering::Relaxed)).filter(|c| *c != NONE32),
             flight: (flight != 0).then_some(flight),
@@ -230,6 +260,10 @@ pub struct WaitView {
     /// How long it has been in `stage` without progress: no byte from its connection,
     /// and not held by the download limit.
     pub quiet: Duration,
+    /// Currently waiting on the local download-rate limiter rather than the provider.
+    pub pacing: bool,
+    /// Total time this fetch has spent waiting on the local download-rate limiter.
+    pub paced: Duration,
     pub provider: Option<u16>,
     pub connection: Option<u32>,
     pub flight: Option<u64>,
@@ -360,15 +394,25 @@ mod tests {
         wait.progressed(now_ns());
         assert!(wait.view().quiet < GAP);
 
-        // Held by the download limit: never quiet, however long it lasts.
+        // Held by the download limit: never quiet, however long it lasts, and reports pacing.
         wait.pacing();
         std::thread::sleep(GAP);
-        assert_eq!(wait.view().quiet, Duration::ZERO);
+        let during = wait.view();
+        assert_eq!(during.quiet, Duration::ZERO);
+        assert!(during.pacing);
+        assert!(during.paced >= GAP);
+
+        // Ending pacing clears `pacing` while retaining the accumulated `paced` time.
+        wait.progressed(now_ns());
+        let after = wait.view();
+        assert!(!after.pacing);
+        assert!(after.paced >= GAP);
 
         // A new stage starts quiet at its own start, pacing or not.
         wait.step(Step::Receiving { provider: 1 });
         std::thread::sleep(GAP);
         assert!(wait.view().quiet >= GAP);
+        assert!(!wait.view().pacing);
     }
 
     #[test]

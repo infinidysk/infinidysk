@@ -1855,6 +1855,97 @@ async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
 }
 
 #[tokio::test]
+async fn bandwidth_paced_head_is_not_hedged_as_slow_outlier() {
+    use infinidysk_nntp::Bandwidth;
+
+    // Exceeds the 128 KiB NNTP read buffer so `fill_timed()` enters `pay()` mid-body,
+    // holding segment 0 on the local bandwidth limiter past `MIN_HEDGE_DELAY` (500 ms).
+    const SIZE: usize = 200 * 1024;
+    let corpus = Corpus::generate(1025, 2, SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+
+    // 150 KB/s (burst 250 ms = ~37.5 KB) makes the 200 KiB head take ~1.1 s locally.
+    let bandwidth = Arc::new(Bandwidth::new(Some(150_000)));
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(6),
+    )
+    .unwrap()
+    .with_bandwidth(bandwidth);
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    // Pre-cache segment 1 so it finishes immediately (`later_finished == true`) while
+    // segment 0 is still locally paced by the bandwidth limiter.
+    let cache = Arc::new(Cache::new(true, (SIZE * 2) as u64));
+    cache.insert(
+        &corpus.articles[1].message_id,
+        &kept(0, bytes::Bytes::copy_from_slice(&corpus.data[SIZE..])),
+    );
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 2)
+        .with_prewarm(false)
+        .with_cache(cache)
+        .with_trace(Arc::clone(&trace));
+
+    let started = std::time::Instant::now();
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_secs(4), reader.read_exact(&mut out))
+        .await
+        .expect("locally paced head finishes within timeout")
+        .unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(600),
+        "test must exceed MIN_HEDGE_DELAY (500 ms) so slow_outlier would fire without the pacing guard"
+    );
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert_eq!(
+        trace.summary().hedges,
+        0,
+        "locally bandwidth-paced head must not be hedged as a slow outlier"
+    );
+    assert_eq!(
+        server.body_commands(),
+        1,
+        "segment 0 should be fetched only once when slowed by the local limiter"
+    );
+}
+
+#[tokio::test]
 async fn head_failure_does_not_abort_active_rescue_hedge() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
