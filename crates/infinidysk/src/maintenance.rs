@@ -212,6 +212,51 @@ pub struct MaintenanceReport {
     files: Vec<MaintenanceFile>,
 }
 
+impl MaintenanceReport {
+    /// Copies report metadata without cloning the file list.
+    fn header(&self) -> Self {
+        Self {
+            job: self.job,
+            dry_run: self.dry_run,
+            trigger: self.trigger,
+            at_ms: self.at_ms,
+            finished_ms: self.finished_ms,
+            outcome: self.outcome,
+            reason: self.reason.clone(),
+            warnings: self.warnings.clone(),
+            checked: self.checked,
+            unlinked: self.unlinked,
+            unlinked_bytes: self.unlinked_bytes,
+            newly_unlinked: self.newly_unlinked,
+            deferred: self.deferred,
+            removed: self.removed,
+            removed_bytes: self.removed_bytes,
+            skipped_open: self.skipped_open,
+            folders_removed: self.folders_removed,
+            databases: self.databases.clone(),
+            backup: self.backup.clone(),
+            files: Vec::new(),
+        }
+    }
+
+    /// Whether [`post_confirm`] can start a review run from this report.
+    const fn reviewable(&self) -> bool {
+        matches!(self.outcome, RunOutcome::Held)
+            || (self.dry_run && matches!(self.outcome, RunOutcome::Finished))
+    }
+
+    /// Releases duplicate filesystem `exact` paths once a report can no longer be confirmed,
+    /// keeping the display list intact for the UI.
+    fn compact(&mut self) {
+        if !self.reviewable() {
+            for file in &mut self.files {
+                file.exact = PathBuf::new();
+            }
+        }
+        self.files.shrink_to_fit();
+    }
+}
+
 #[derive(Clone, Serialize, ToSchema)]
 pub struct DatabaseCompaction {
     /// `library` or `metrics`.
@@ -574,6 +619,7 @@ impl Maintenance {
             deferred: report.deferred,
         };
         let outcome = report.outcome;
+        report.compact();
         let runs = {
             let mut state = self.lock();
             state.reports.insert(run.job, report);
@@ -862,9 +908,8 @@ pub async fn get_report(
         .cloned()
         .collect();
     let total = report.files.len();
-    let mut head = report.clone();
+    let head = report.header();
     drop(state);
-    head.files = Vec::new();
     Ok(Json(MaintenanceReportPage {
         report: head,
         files,
@@ -885,9 +930,7 @@ pub async fn post_confirm(
 ) -> Result<Json<MaintenanceView>, Fail> {
     let report = admin.maintenance.lock().reports.get(&job).cloned();
     let report = report.ok_or(Fail::NotFound)?;
-    let reviewable = report.outcome == RunOutcome::Held
-        || (report.dry_run && report.outcome == RunOutcome::Finished);
-    if report.at_ms != body.at_ms || !reviewable || report.files.is_empty() {
+    if report.at_ms != body.at_ms || !report.reviewable() || report.files.is_empty() {
         return Err(Fail::Conflict(
             "this report changed or has nothing to remove".to_owned(),
         ));
@@ -1002,5 +1045,56 @@ mod tests {
         assert_eq!(zone_label(&TimeZone::UTC, now), "UTC");
         assert_eq!(zone_label(&fixed(0), now), "UTC");
         assert_eq!(zone_label(&fixed(5 * 3600 + 1800), now), "UTC+05:30");
+    }
+
+    #[test]
+    fn report_header_omits_files_and_compact_clears_exact_only_when_not_reviewable() {
+        let make = |dry_run: bool, outcome: RunOutcome| MaintenanceReport {
+            job: MaintenanceJob::RemoveUnlinked,
+            dry_run,
+            trigger: RunTrigger::Window,
+            at_ms: 1,
+            finished_ms: 2,
+            outcome,
+            reason: None,
+            warnings: Vec::new(),
+            checked: 1,
+            unlinked: 1,
+            unlinked_bytes: 10,
+            newly_unlinked: 1,
+            deferred: 0,
+            removed: 1,
+            removed_bytes: 10,
+            skipped_open: 0,
+            folders_removed: 0,
+            databases: Vec::new(),
+            backup: None,
+            files: vec![MaintenanceFile {
+                id: Uuid::nil(),
+                path: "/content/tv/a.mkv".to_owned(),
+                exact: PathBuf::from("/content/tv/a.mkv"),
+                size_bytes: 10,
+                created_ms: 1,
+                removed: !dry_run,
+                removable_ms: None,
+                arrs: Vec::new(),
+            }],
+        };
+
+        let mut finished = make(false, RunOutcome::Finished);
+        assert!(finished.header().files.is_empty());
+        assert_eq!(finished.header().checked, 1);
+        finished.compact();
+        assert_eq!(finished.files.len(), 1);
+        assert_eq!(finished.files[0].path, "/content/tv/a.mkv");
+        assert!(finished.files[0].exact.as_os_str().is_empty());
+
+        let mut held = make(false, RunOutcome::Held);
+        held.compact();
+        assert_eq!(held.files[0].exact, PathBuf::from("/content/tv/a.mkv"));
+
+        let mut dry = make(true, RunOutcome::Finished);
+        dry.compact();
+        assert_eq!(dry.files[0].exact, PathBuf::from("/content/tv/a.mkv"));
     }
 }
