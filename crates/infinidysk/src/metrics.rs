@@ -187,8 +187,6 @@ pub struct LiveView {
     /// Decoded bytes readers hold now, and the most they may hold together.
     article_bytes: u64,
     article_cap: u64,
-    /// Physical backing heap bytes held by all live completed decoded article `Bytes`.
-    decoded_article_bytes: u64,
     /// Physical backing heap bytes held by in-flight yEnc decode buffers.
     decoding_article_bytes: u64,
     /// Estimated decoded metadata bytes held in the VFS metadata cache.
@@ -479,7 +477,6 @@ pub struct MemorySnapshot {
 
 #[derive(Serialize)]
 struct SubsystemMemory {
-    decoded_articles_bytes: u64,
     decoding_articles_bytes: u64,
     article_budget_bytes: u64,
     article_budget_capacity_bytes: u64,
@@ -507,12 +504,11 @@ struct TrimSummary {
 }
 
 const MEMORY_SNAPSHOT_NOTES: &str = "allocator.in_use_bytes = mallinfo2 uordblks + hblkhd \
-    (live heap across arenas and active mmap regions). allocator_overhead_bytes is \
+    (deduplicated live heap across arenas and active mmap regions). allocator_overhead_bytes is \
     (rss_anon_bytes + swap_bytes) - allocator.in_use_bytes and captures unreturned glibc \
     heaps, thread stacks and THP inflation. allocator.free_bytes (fordblks) includes pages \
     already returned to the kernel via MADV_DONTNEED and does not measure resident RSS. \
-    subsystems.decoded_articles_bytes counts each live decoded article buffer once via its \
-    backing Vec capacity even when shared across the segment cache, readers and responses.";
+    subsystems.decoding_articles_bytes tracks in-flight yEnc decode buffer capacity.";
 
 #[derive(Clone, Serialize, ToSchema)]
 struct LiveRead {
@@ -1065,7 +1061,6 @@ impl Metrics {
             allocator,
             allocator_overhead_bytes,
             subsystems: SubsystemMemory {
-                decoded_articles_bytes: infinidysk_nntp::live_article_bytes(),
                 decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
                 article_budget_bytes: article_cap.saturating_sub(budget.available() as u64),
                 article_budget_capacity_bytes: article_cap,
@@ -1533,7 +1528,6 @@ impl Metrics {
             read_minute: minute.2,
             article_bytes: article_cap.saturating_sub(budget.available() as u64),
             article_cap,
-            decoded_article_bytes: infinidysk_nntp::live_article_bytes(),
             decoding_article_bytes: infinidysk_nntp::decoding_article_bytes(),
             vfs_meta_bytes: self.sources.vfs.meta_cache_stats().bytes,
             budget_waiters,
@@ -2081,7 +2075,6 @@ impl Metrics {
             &MemoryPrometheus {
                 article_budget_bytes: article_cap.saturating_sub(budget.available() as u64),
                 article_budget_cap: article_cap,
-                decoded_articles_bytes: infinidysk_nntp::live_article_bytes(),
                 decoding_articles_bytes: infinidysk_nntp::decoding_article_bytes(),
                 cache: &c,
                 vfs_meta,
@@ -2098,7 +2091,6 @@ impl Metrics {
 struct MemoryPrometheus<'a> {
     article_budget_bytes: u64,
     article_budget_cap: u64,
-    decoded_articles_bytes: u64,
     decoding_articles_bytes: u64,
     cache: &'a CacheStats,
     vfs_meta: infinidysk_vfs::MetaCacheStats,
@@ -2112,7 +2104,6 @@ fn write_memory_prometheus(out: &mut String, m: &MemoryPrometheus<'_>) {
     let &MemoryPrometheus {
         article_budget_bytes,
         article_budget_cap,
-        decoded_articles_bytes,
         decoding_articles_bytes,
         cache,
         vfs_meta,
@@ -2131,11 +2122,6 @@ fn write_memory_prometheus(out: &mut String, m: &MemoryPrometheus<'_>) {
             "memory_article_budget_capacity_bytes",
             "Configured read-ahead budget across all open readers.",
             article_budget_cap,
-        ),
-        (
-            "memory_decoded_articles_bytes",
-            "Backing heap bytes of all completed decoded article buffers alive in the process.",
-            decoded_articles_bytes,
         ),
         (
             "memory_decoding_articles_bytes",
@@ -3591,7 +3577,6 @@ mod tests {
             &MemoryPrometheus {
                 article_budget_bytes: 10_000,
                 article_budget_cap: 600_000,
-                decoded_articles_bytes: 25_000,
                 decoding_articles_bytes: 1_500,
                 cache: &cache,
                 vfs_meta: infinidysk_vfs::MetaCacheStats {
@@ -3620,7 +3605,6 @@ mod tests {
         );
         for expected in [
             "infinidysk_memory_article_budget_bytes 10000",
-            "infinidysk_memory_decoded_articles_bytes 25000",
             "infinidysk_memory_decoding_articles_bytes 1500",
             "infinidysk_memory_segment_cache_bytes 20000",
             "infinidysk_memory_vfs_meta_bytes 4000",

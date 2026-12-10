@@ -6,16 +6,7 @@ use bytes::Bytes;
 /// Upper bound on one decoded article; real articles are around 1 MiB.
 pub const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
 
-static LIVE_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
 static DECODING_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
-
-/// Backing heap bytes held by all completed decoded article [`Bytes`] currently alive in
-/// the process, counted once per physical buffer regardless of how many caches, readers or
-/// responses hold clones.
-#[must_use]
-pub fn live_article_bytes() -> u64 {
-    LIVE_ARTICLE_BYTES.load(Ordering::Relaxed)
-}
 
 /// Backing heap bytes currently held by in-flight yEnc decode buffers before completion.
 #[must_use]
@@ -23,80 +14,15 @@ pub fn decoding_article_bytes() -> u64 {
     DECODING_ARTICLE_BYTES.load(Ordering::Relaxed)
 }
 
-#[cfg(test)]
-static TRACKED_CAPACITIES: std::sync::LazyLock<
-    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
-> = std::sync::LazyLock::new(Default::default);
-
-/// Returns the original `Vec::capacity()` of a buffer wrapped by [`track_article_bytes`].
-#[cfg(test)]
-pub(crate) fn tracked_capacity_of(bytes: &Bytes) -> Option<usize> {
-    TRACKED_CAPACITIES
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .get(&(bytes.as_ptr() as usize))
-        .copied()
-}
-
-struct TrackedArticle {
-    data: Vec<u8>,
-    bytes: u64,
-    counter: &'static AtomicU64,
-}
-
-impl AsRef<[u8]> for TrackedArticle {
-    fn as_ref(&self) -> &[u8] {
-        &self.data
-    }
-}
-
-impl Drop for TrackedArticle {
-    fn drop(&mut self) {
-        #[cfg(test)]
-        {
-            TRACKED_CAPACITIES
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&(self.data.as_ptr() as usize));
-        }
-        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
-    }
-}
-
-/// Wraps a decoded article buffer in [`Bytes`] so its backing heap capacity is counted once
-/// in [`live_article_bytes`] until the last clone or slice drops.
-#[must_use]
-pub fn track_article_bytes(data: Vec<u8>) -> Bytes {
-    track_into(data, &LIVE_ARTICLE_BYTES)
-}
-
-fn track_into(data: Vec<u8>, counter: &'static AtomicU64) -> Bytes {
-    let bytes = data.capacity() as u64;
-    if bytes == 0 {
-        return Bytes::new();
-    }
-    #[cfg(test)]
-    {
-        TRACKED_CAPACITIES
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(data.as_ptr() as usize, data.capacity());
-    }
-    counter.fetch_add(bytes, Ordering::Relaxed);
-    Bytes::from_owner(TrackedArticle {
-        data,
-        bytes,
-        counter,
-    })
-}
-
-/// In-flight decode buffer whose heap capacity is tracked in `counter` until dropped or
-/// transferred to a tracked [`Bytes`] via [`Self::take_bytes`].
+/// In-flight decode buffer whose heap capacity is tracked in `decoding` until dropped or
+/// handed off as a standard `Vec`-backed [`Bytes`] via [`Self::take_bytes`].
+///
+/// Handing off a plain `Vec`-backed [`Bytes`] (instead of `Bytes::from_owner`) preserves
+/// [`Bytes::is_unique`] and [`Bytes::try_into_mut`], which archive import trimming relies on.
 pub(crate) struct DecodingBuffer {
     data: Vec<u8>,
     tracked: u64,
     decoding: &'static AtomicU64,
-    live: &'static AtomicU64,
 }
 
 impl Default for DecodingBuffer {
@@ -105,26 +31,20 @@ impl Default for DecodingBuffer {
             data: Vec::new(),
             tracked: 0,
             decoding: &DECODING_ARTICLE_BYTES,
-            live: &LIVE_ARTICLE_BYTES,
         }
     }
 }
 
 impl DecodingBuffer {
     pub(crate) fn with_capacity(capacity: usize) -> Self {
-        Self::with_counters(capacity, &DECODING_ARTICLE_BYTES, &LIVE_ARTICLE_BYTES)
+        Self::with_counter(capacity, &DECODING_ARTICLE_BYTES)
     }
 
-    fn with_counters(
-        capacity: usize,
-        decoding: &'static AtomicU64,
-        live: &'static AtomicU64,
-    ) -> Self {
+    fn with_counter(capacity: usize, decoding: &'static AtomicU64) -> Self {
         let mut buf = Self {
             data: Vec::with_capacity(capacity),
             tracked: 0,
             decoding,
-            live,
         };
         buf.sync();
         buf
@@ -146,14 +66,14 @@ impl DecodingBuffer {
         f(&mut guard.0.data)
     }
 
-    /// Moves the decoded buffer into a tracked [`Bytes`] without double-counting.
+    /// Releases the in-flight count and returns the backing buffer as a standard [`Bytes`].
     pub(crate) fn take_bytes(&mut self) -> Bytes {
         let data = std::mem::take(&mut self.data);
         let tracked = std::mem::replace(&mut self.tracked, 0);
         if tracked != 0 {
             self.decoding.fetch_sub(tracked, Ordering::Relaxed);
         }
-        track_into(data, self.live)
+        Bytes::from(data)
     }
 
     fn sync(&mut self) {
@@ -383,38 +303,10 @@ mod tests {
     }
 
     #[test]
-    fn tracked_article_counts_backing_buffer_once_across_clones_and_slices() {
-        static LIVE: AtomicU64 = AtomicU64::new(0);
-        let buf = Vec::with_capacity(4096);
-        let expected = buf.capacity() as u64;
-        let mut buf = buf;
-        buf.extend_from_slice(b"hello world");
-
-        let body = track_into(buf, &LIVE);
-        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
-
-        let clone = body.clone();
-        let slice = body.slice(0..5);
-        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
-
-        drop(body);
-        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
-        drop(clone);
-        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
-        drop(slice);
-        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-
-        let empty = track_into(Vec::new(), &LIVE);
-        assert!(empty.is_empty());
-        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
-    }
-
-    #[test]
     fn decoding_buffer_tracks_growth_handoff_and_abandonment() {
         static DECODING: AtomicU64 = AtomicU64::new(0);
-        static LIVE: AtomicU64 = AtomicU64::new(0);
 
-        let mut buf = DecodingBuffer::with_counters(1024, &DECODING, &LIVE);
+        let mut buf = DecodingBuffer::with_counter(1024, &DECODING);
         let initial = DECODING.load(Ordering::Relaxed);
         assert!(initial >= 1024);
 
@@ -424,15 +316,14 @@ mod tests {
 
         let bytes = buf.take_bytes();
         assert_eq!(DECODING.load(Ordering::Relaxed), 0);
-        assert_eq!(LIVE.load(Ordering::Relaxed), grown);
+        assert!(bytes.is_unique(), "handoff must preserve Bytes::is_unique");
+        assert_eq!(bytes.try_into_mut().unwrap().capacity() as u64, grown);
         drop(buf);
         assert_eq!(DECODING.load(Ordering::Relaxed), 0);
-        drop(bytes);
-        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
 
         // Abandoned decode buffer releases its tracked capacity on drop.
         {
-            let mut abandoned = DecodingBuffer::with_counters(2048, &DECODING, &LIVE);
+            let mut abandoned = DecodingBuffer::with_counter(2048, &DECODING);
             abandoned.with(|v| v.extend_from_slice(&[1_u8; 4096]));
             assert!(DECODING.load(Ordering::Relaxed) >= 4096);
         }

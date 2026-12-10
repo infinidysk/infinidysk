@@ -1672,7 +1672,7 @@ async fn support_pack_holds_diagnostics_without_secrets() {
     assert_eq!(resources["sample_every_ms"], 2000);
     assert!(resources["samples"].is_array());
     let memory = json(&mut zip, "status/memory.json");
-    assert!(memory["subsystems"]["decoded_articles_bytes"].is_u64());
+    assert!(memory["subsystems"]["decoding_articles_bytes"].is_u64());
     assert!(memory["idle_trims"]["recent"].is_array());
     let ops = json(&mut zip, "traces/fuse-ops.json");
     assert_eq!(ops["min_took_us"], 1000);

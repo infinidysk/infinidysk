@@ -58,7 +58,7 @@ keeps no copy of it.
                          memory.current and limit, swap (read once a minute, at swap_at),
                          memory.events and memory pressure (PSI).
   status/memory.json     Point-in-time process memory, glibc allocator stats (in_use vs
-                         OS RSS), decoded article and cache bytes, THP state, thread
+                         OS RSS), in-flight decode and cache bytes, THP state, thread
                          counts by name and recent idle memory trims.
   status/malloc-info.xml Raw glibc per-arena allocator XML (Linux glibc only).
   logs/recent.jsonl      The last events kept in memory, one JSON object per line.
