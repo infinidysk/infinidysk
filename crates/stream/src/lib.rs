@@ -224,7 +224,7 @@ impl Layout {
 #[derive(Debug, Clone)]
 pub struct Budget {
     semaphore: Arc<Semaphore>,
-    bytes: u32,
+    bytes: usize,
     waiting: Arc<AtomicUsize>,
 }
 
@@ -233,10 +233,14 @@ impl Budget {
         let bytes = bytes.clamp(1, Semaphore::MAX_PERMITS);
         Self {
             semaphore: Arc::new(Semaphore::new(bytes)),
-            // A single lease is a u32; any real segment is far below that.
-            bytes: u32::try_from(bytes).unwrap_or(u32::MAX),
+            bytes,
             waiting: Arc::default(),
         }
+    }
+
+    /// Largest single lease: a lease is a u32, and any real segment is far below that.
+    fn max_lease(&self) -> u32 {
+        u32::try_from(self.bytes).unwrap_or(u32::MAX)
     }
 
     /// Bytes not held by any reader.
@@ -244,7 +248,8 @@ impl Budget {
         self.semaphore.available_permits()
     }
 
-    pub const fn capacity(&self) -> u32 {
+    /// All bytes the budget holds, held or not.
+    pub const fn capacity(&self) -> usize {
         self.bytes
     }
 
@@ -924,7 +929,7 @@ impl SegmentReader {
                         budget: budget.clone(),
                         bytes: u32::try_from(layout.segments[index].size)
                             .unwrap_or(u32::MAX)
-                            .min(budget.bytes),
+                            .min(budget.max_lease()),
                         previous: self.acquired.replace(next),
                         acquired,
                         urgent,
@@ -2120,6 +2125,15 @@ mod tests {
         assert!(is_transient(&wrap(Error::Tunnel(4))));
         assert!(is_transient(&wrap(Error::QuotaExhausted)));
         assert!(!is_transient(&wrap(Error::NotFound)));
+    }
+
+    #[test]
+    fn a_budget_above_4_gb_keeps_its_full_capacity_but_caps_one_lease() {
+        let budget = Budget::new(8_000_000_000);
+        assert_eq!(budget.capacity(), 8_000_000_000);
+        assert_eq!(budget.available(), 8_000_000_000);
+        assert_eq!(budget.max_lease(), u32::MAX);
+        assert_eq!(Budget::new(2_000_000_000).max_lease(), 2_000_000_000);
     }
 
     #[test]

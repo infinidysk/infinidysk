@@ -1041,7 +1041,7 @@ impl Metrics {
             .map(|(anon_plus_swap, a)| anon_plus_swap.saturating_sub(a.in_use_bytes));
 
         let budget = self.sources.vfs.budget();
-        let article_cap = u64::from(budget.capacity());
+        let article_cap = budget.capacity() as u64;
         let cache = self.sources.cache.stats();
         let vfs_meta = self.sources.vfs.meta_cache_stats();
         let idle_trims = {
@@ -1499,7 +1499,7 @@ impl Metrics {
             .iter()
             .fold((0, 0, 0), |(r, f, b), m| (r + m.0, f + m.1, b + m.2));
         let budget = self.sources.vfs.budget();
-        let article_cap = u64::from(budget.capacity());
+        let article_cap = budget.capacity() as u64;
         let budget_waiters = budget.waiters();
         let fuse = self.sources.mount.borrow().as_ref().ok().map(|k| LiveFuse {
             read_ahead_kb: k.read_ahead_kb,
@@ -2064,7 +2064,7 @@ impl Metrics {
 
         let live = self.live();
         let budget = self.sources.vfs.budget();
-        let article_cap = u64::from(budget.capacity());
+        let article_cap = budget.capacity() as u64;
         let vfs_meta = self.sources.vfs.meta_cache_stats();
         let (trim_count, trim_released_bytes) = {
             let state = self.state();
