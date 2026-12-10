@@ -1732,6 +1732,129 @@ async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
 }
 
 #[tokio::test]
+async fn slow_trickling_head_is_hedged_after_later_segment_finishes() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    use tokio::net::TcpListener;
+
+    const SIZE: usize = 64 * 1024;
+    let corpus = Corpus::generate(1025, 4, SIZE);
+    let articles = corpus.articles.clone();
+    let seg0_id = corpus.articles[0].message_id.clone();
+    let seg0_requests = Arc::new(AtomicUsize::new(0));
+
+    // One provider with 2 connections: the first request for segment 0 trickles bytes
+    // every 50 ms (~2.5 s total, keeping `v.quiet` well below MIN_TRANSFER_STALL = 1 s),
+    // while later segments and the rescue hedge for segment 0 finish immediately.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server_task = tokio::spawn({
+        let seg0_id = seg0_id.clone();
+        let seg0_requests = Arc::clone(&seg0_requests);
+        async move {
+            let mut tasks = Vec::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let articles = articles.clone();
+                let seg0_id = seg0_id.clone();
+                let seg0_requests = Arc::clone(&seg0_requests);
+                tasks.push(tokio::spawn(async move {
+                    let (read, mut write) = stream.into_split();
+                    let _ = write.write_all(b"200 ready\r\n").await;
+                    let mut lines = BufReader::new(read).lines();
+                    while let Ok(Some(line)) = lines.next_line().await {
+                        if let Some(article) =
+                            articles.iter().find(|a| line.contains(&a.message_id))
+                        {
+                            let head = format!("222 0 <{}> body follows\r\n", article.message_id);
+                            let _ = write.write_all(head.as_bytes()).await;
+                            let slow = article.message_id == seg0_id
+                                && seg0_requests.fetch_add(1, Ordering::SeqCst) == 0;
+                            if slow {
+                                // ~50 chunks * 50 ms = ~2.5 s total, with max silence ~50 ms.
+                                let chunk = (article.wire.len() / 50).max(1);
+                                for part in article.wire.chunks(chunk) {
+                                    if write.write_all(part).await.is_err() {
+                                        break;
+                                    }
+                                    let _ = write.flush().await;
+                                    tokio::time::sleep(Duration::from_millis(50)).await;
+                                }
+                            } else {
+                                let _ = write.write_all(&article.wire).await;
+                                let _ = write.flush().await;
+                            }
+                        }
+                    }
+                }));
+            }
+            drop(tasks);
+        }
+    });
+
+    let downloads = Downloads::new(16);
+    let pool = Pool::new(
+        Endpoint::new(
+            "127.0.0.1",
+            port,
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(6),
+        )
+        .unwrap(),
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(60),
+            min_connections: 0,
+        },
+        downloads,
+    )
+    .unwrap();
+    pool.prewarm(2).await;
+
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p0".into(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let layout = Arc::new(Layout::new(
+        corpus
+            .articles
+            .iter()
+            .map(|a| Segment {
+                message_id: a.message_id.clone(),
+                size: SIZE as u64,
+                expect: None,
+                trusted: false,
+            })
+            .collect(),
+    ));
+    let trace = Arc::new(Trace::new(2048));
+    let mut reader = SegmentReader::new(client, layout, 4)
+        .with_prewarm(false)
+        .with_trace(Arc::clone(&trace));
+
+    let mut out = vec![0u8; SIZE];
+    tokio::time::timeout(Duration::from_millis(1500), reader.read_exact(&mut out))
+        .await
+        .expect("slow-trickling head should be hedged once later segments finish")
+        .unwrap();
+    assert_eq!(out, corpus.data[..SIZE]);
+    assert!(
+        trace.summary().hedges >= 1,
+        "expected a rescue hedge once later segments finished"
+    );
+    assert!(
+        seg0_requests.load(Ordering::SeqCst) >= 2,
+        "expected segment 0 to be fetched a second time by the hedge"
+    );
+
+    server_task.abort();
+}
+
+#[tokio::test]
 async fn head_failure_does_not_abort_active_rescue_hedge() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
