@@ -1,28 +1,54 @@
 use std::io;
 use std::time::{Duration, Instant};
 
+use serde::Serialize;
 use tokio_util::sync::CancellationToken;
 
-use super::SAMPLE_EVERY;
+use super::{SAMPLE_EVERY, now_ms};
 
 const IDLE_FOR: Duration = Duration::from_mins(2);
 
-pub(super) async fn release(sampled_at: Instant, cancel: CancellationToken) -> bool {
+/// Outcome of one idle allocator trim, kept in recent history for support packs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub(super) struct TrimRecord {
+    /// Unix milliseconds when the trim finished.
+    pub(super) at: i64,
+    pub(super) released: bool,
+    pub(super) rss_before_bytes: Option<u64>,
+    pub(super) rss_after_bytes: Option<u64>,
+    pub(super) rss_drop_bytes: Option<u64>,
+    pub(super) elapsed_ms: u64,
+}
+
+pub(super) async fn release(sampled_at: Instant, cancel: CancellationToken) -> Option<TrimRecord> {
     tokio::task::spawn_blocking(move || {
         let before = rss_bytes();
         if cancel.is_cancelled() || sampled_at.elapsed() >= SAMPLE_EVERY {
-            return false;
+            return None;
         }
         let start = Instant::now();
         let released = infinidysk_allocator::trim();
         let elapsed_ms = super::ms(start.elapsed());
-        log_trim(released, elapsed_ms, before, rss_bytes());
-        true
+        let after = rss_bytes();
+        let rss_before_bytes = before.as_ref().ok().copied();
+        let rss_after_bytes = after.as_ref().ok().copied();
+        let rss_drop_bytes = rss_before_bytes
+            .zip(rss_after_bytes)
+            .map(|(b, a)| b.saturating_sub(a));
+        log_trim(released, elapsed_ms, before, after);
+        Some(TrimRecord {
+            at: now_ms(),
+            released,
+            rss_before_bytes,
+            rss_after_bytes,
+            rss_drop_bytes,
+            elapsed_ms,
+        })
     })
     .await
     .unwrap_or_else(|error| {
         tracing::warn!(reason = %error, "idle memory trim did not finish");
-        false
+        None
     })
 }
 
@@ -125,10 +151,10 @@ mod tests {
         let stale = Instant::now()
             .checked_sub(SAMPLE_EVERY)
             .expect("past sample");
-        assert!(!release(stale, cancel.clone()).await);
-        assert!(release(Instant::now(), cancel.clone()).await);
+        assert!(release(stale, cancel.clone()).await.is_none());
+        assert!(release(Instant::now(), cancel.clone()).await.is_some());
         cancel.cancel();
-        assert!(!release(Instant::now(), cancel).await);
+        assert!(release(Instant::now(), cancel).await.is_none());
     }
 
     fn quiet(timer: &mut IdleTrim, start: Instant, seconds: u32) -> Vec<u32> {

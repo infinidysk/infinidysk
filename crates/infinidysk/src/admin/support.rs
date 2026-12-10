@@ -25,8 +25,10 @@ use crate::{metrics, quota};
 
 /// Bumped when entries change meaning, so tooling can tell packs apart. 2: trace headers
 /// carry `clock`, `limits` and `coverage`; request events; `status/resources.json`;
-/// `traces/fuse-ops.json`; `generated_unix_ms`.
-const PACK_VERSION: u32 = 2;
+/// `traces/fuse-ops.json`; `generated_unix_ms`. 3: `status/memory.json` (process memory,
+/// glibc `mallinfo2`, tracked subsystems, THP state, thread names, recent idle trims) and
+/// `status/malloc-info.xml` on Linux glibc.
+const PACK_VERSION: u32 = 3;
 const MAX_NOTE_CHARS: usize = 10_000;
 const HISTORY: usize = 50;
 const WARNINGS: usize = 1000;
@@ -55,6 +57,10 @@ keeps no copy of it.
   status/resources.json  Memory evidence for the last 10 minutes, one sample per 2 s:
                          memory.current and limit, swap (read once a minute, at swap_at),
                          memory.events and memory pressure (PSI).
+  status/memory.json     Point-in-time process memory, glibc allocator stats (in_use vs
+                         OS RSS), decoded article and cache bytes, THP state, thread
+                         counts by name and recent idle memory trims.
+  status/malloc-info.xml Raw glibc per-arena allocator XML (Linux glibc only).
   logs/recent.jsonl      The last events kept in memory, one JSON object per line.
   logs/warnings.jsonl    The last warnings and errors from the log files on disk.
   import-report.txt      What the upgrade from C# carried over and left behind (on
@@ -297,6 +303,23 @@ async fn build(
         "status/resources.json",
         Ok(admin.metrics.resource_history()),
     );
+    if let Some(memory) = pack
+        .timed("status/memory.json", admin.metrics.memory_snapshot())
+        .await
+    {
+        pack.json("status/memory.json", Ok(memory));
+    }
+    if infinidysk_allocator::SUPPORTED {
+        let xml = tokio::task::spawn_blocking(infinidysk_allocator::info_xml);
+        match pack.timed("status/malloc-info.xml", xml).await {
+            Some(Ok(Some(body))) => pack.add("status/malloc-info.xml", body),
+            Some(Err(e)) => {
+                pack.failed
+                    .insert("status/malloc-info.xml".to_owned(), e.to_string());
+            }
+            Some(Ok(None)) | None => {}
+        }
+    }
     pack.section("status/performance.json", async {
         let query = Query(PerformanceQuery { dir: None });
         Ok(super::settings::get_performance(state(), query).await.0)
@@ -480,7 +503,7 @@ fn lines<T: Serialize>(items: &[T]) -> String {
 }
 
 /// Environment variables shown with their values; others under our prefix by name only.
-const SHOWN_ENV: [&str; 9] = [
+const SHOWN_ENV: [&str; 14] = [
     "INFINIDYSK_LISTEN",
     "INFINIDYSK_LOG_DIR",
     "INFINIDYSK_METRICS_PATH",
@@ -490,6 +513,11 @@ const SHOWN_ENV: [&str; 9] = [
     "PGID",
     "TZ",
     "RUST_LOG",
+    "GLIBC_TUNABLES",
+    "MALLOC_ARENA_MAX",
+    "MALLOC_MMAP_THRESHOLD_",
+    "MALLOC_TRIM_THRESHOLD_",
+    "TOKIO_WORKER_THREADS",
 ];
 
 fn system(admin: &Admin) -> Value {
