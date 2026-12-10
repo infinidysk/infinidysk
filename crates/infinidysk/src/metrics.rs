@@ -259,9 +259,15 @@ struct Resources {
     memory_limit_bytes: u64,
     /// Whether `memory_limit_bytes` is a cgroup limit rather than the host's memory.
     memory_limited: bool,
-    /// Raw finite `memory.max` from the cgroup, even when equal to or above host memory.
+    /// Raw finite `memory.max` from the cgroup (or a tighter visible ancestor), even when
+    /// equal to or above host memory.
     #[serde(skip)]
     cgroup_memory_max_bytes: Option<u64>,
+    /// Anonymous memory in the cgroup enforcing `memory_limit_bytes` (the leaf's own
+    /// `cgroup_anon_bytes`, or the enforcing ancestor's hierarchical `anon` when a parent
+    /// cgroup imposes a tighter `memory.max`).
+    #[serde(skip)]
+    cgroup_limit_anon_bytes: Option<u64>,
     /// Sum of the segment lengths the in-memory cache holds, not capped like
     /// `memory_segment_cache_bytes`. Logical bytes, not resident memory.
     segment_cache_logical_bytes: u64,
@@ -2943,12 +2949,10 @@ pub struct MemoryBudgetWarning {
 #[must_use]
 pub fn cgroup_memory_limit() -> Option<(u64, bool)> {
     let host_memory = host_memory_bytes()?;
-    let max = Cgroup::find().ok().and_then(|cgroup| {
-        fs::read_to_string(cgroup.dir.join("memory.max"))
-            .ok()
-            .as_deref()
-            .and_then(limit)
-    });
+    let max = Cgroup::find()
+        .ok()
+        .and_then(|cgroup| effective_memory_max(&cgroup.dir, &cgroup.root))
+        .map(|(_, limit)| limit);
     Some(memory_limit(host_memory, max))
 }
 
@@ -3049,7 +3053,7 @@ fn check_anon_pressure(
     if !resources.memory_limited || resources.memory_limit_bytes == 0 {
         return None;
     }
-    let anon = resources.cgroup_anon_bytes?;
+    let anon = resources.cgroup_limit_anon_bytes?;
     let threshold = (resources.memory_limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
     if anon <= threshold {
         return None;
@@ -3063,8 +3067,49 @@ fn check_anon_pressure(
     Some((anon, resources.memory_limit_bytes))
 }
 
-/// infinidysk's cgroup v2 directory and the host's memory.
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` and the cgroup directory enforcing it.
+fn effective_memory_max(dir: &Path, root: &Path) -> Option<(PathBuf, u64)> {
+    let leaf_max = fs::read_to_string(dir.join("memory.max"))
+        .ok()
+        .as_deref()
+        .and_then(limit);
+    effective_memory_max_from(dir, root, leaf_max)
+}
+
+fn effective_memory_max_from(
+    dir: &Path,
+    root: &Path,
+    leaf_max: Option<u64>,
+) -> Option<(PathBuf, u64)> {
+    let mut best = leaf_max.map(|m| (dir.to_path_buf(), m));
+    if dir == root {
+        return best;
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        // Tie-break (`<=`) toward the higher ancestor so shared slices enforcing an equal
+        // cap report their hierarchical usage (this service plus siblings).
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+            && best.as_ref().is_none_or(|(_, current)| max <= *current)
+        {
+            best = Some((ancestor.to_path_buf(), max));
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    best
+}
+
+/// infinidysk's cgroup v2 directory, the visible cgroup mount root, and the host's memory.
 struct Cgroup {
+    root: PathBuf,
     dir: PathBuf,
     host_memory: u64,
 }
@@ -3095,7 +3140,11 @@ impl Cgroup {
             .find(|d| d.join("memory.current").is_file())
             .ok_or("The cgroup memory controller is not available to this process.")?;
         let host_memory = host_memory_bytes().ok_or("/proc/meminfo has no MemTotal.")?;
-        Ok(Self { dir, host_memory })
+        Ok(Self {
+            root: root.to_owned(),
+            dir,
+            host_memory,
+        })
     }
 
     /// CPU time used so far in microseconds, and resources without `cpu_cores`, the segment
@@ -3111,7 +3160,20 @@ impl Cgroup {
             limit(&read("memory.current")?).ok_or("cgroup memory.current is not a number.")?;
         let stat = read("memory.stat")?;
         let cache = kernel_cache(&stat).min(current);
-        let max = limit(&read("memory.max")?);
+        let leaf_max = limit(&read("memory.max")?);
+        let effective_max = effective_memory_max_from(&self.dir, &self.root, leaf_max);
+        let max = effective_max.as_ref().map(|(_, bytes)| *bytes);
+        let leaf_anon = stat_field(&stat, "anon");
+        let cgroup_limit_anon_bytes = match &effective_max {
+            Some((enforcing_dir, _)) if enforcing_dir != &self.dir => {
+                fs::read_to_string(enforcing_dir.join("memory.stat"))
+                    .ok()
+                    .as_deref()
+                    .and_then(|s| stat_field(s, "anon"))
+                    .or(leaf_anon)
+            }
+            _ => leaf_anon,
+        };
         // cpu.max is missing when the cpu controller is not delegated.
         let quota = read("cpu.max").ok().as_deref().and_then(cpu_quota);
         let parallel = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -3134,9 +3196,10 @@ impl Cgroup {
                 memory_limit_bytes,
                 memory_limited,
                 cgroup_memory_max_bytes: max,
+                cgroup_limit_anon_bytes,
                 segment_cache_logical_bytes: 0,
                 segment_cache_capacity_bytes: 0,
-                cgroup_anon_bytes: stat_field(&stat, "anon"),
+                cgroup_anon_bytes: leaf_anon,
                 cgroup_file_bytes: stat_field(&stat, "file"),
                 cgroup_kernel_bytes: stat_field(&stat, "kernel"),
                 cgroup_sock_bytes: stat_field(&stat, "sock"),
@@ -3493,6 +3556,7 @@ mod tests {
              slab_reclaimable 512\nslab_unreclaimable 64\nsock 16\n",
         );
         let cgroup = Cgroup {
+            root: dir.clone(),
             dir: dir.clone(),
             host_memory: 1 << 40,
         };
@@ -3758,6 +3822,7 @@ mod tests {
 
         let host_memory = 4_000_000_000_u64;
         let cgroup = Cgroup {
+            root: dir.clone(),
             dir: dir.clone(),
             host_memory,
         };
@@ -4129,6 +4194,7 @@ mod tests {
             memory_limit_bytes: 1_000_000_000,
             memory_limited: false,
             cgroup_memory_max_bytes: None,
+            cgroup_limit_anon_bytes: Some(900_000_000),
             segment_cache_logical_bytes: 0,
             segment_cache_capacity_bytes: 0,
             cgroup_anon_bytes: Some(900_000_000),
@@ -4163,10 +4229,73 @@ mod tests {
         );
 
         // At or below 85% does not warn.
-        resources.cgroup_anon_bytes = Some(850_000_000);
+        resources.cgroup_limit_anon_bytes = Some(850_000_000);
         assert_eq!(
             check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(35)),
             None
         );
+    }
+
+    #[test]
+    fn parent_cgroup_memory_limit_drives_startup_budget_and_live_pressure() {
+        use crate::config::Preset;
+
+        let root = std::env::temp_dir().join(format!("infinidysk-cgparent-{}", Uuid::new_v4()));
+        let slice = root.join("system.slice");
+        let leaf = slice.join("infinidysk.service");
+        fs::create_dir_all(&leaf).expect("temp dir is writable");
+        fs::write(leaf.join("cpu.stat"), "usage_usec 10\n").expect("writable");
+        fs::write(leaf.join("memory.current"), "450000000\n").expect("writable");
+        fs::write(leaf.join("memory.stat"), "anon 400000000\nfile 50000000\n").expect("writable");
+        fs::write(leaf.join("memory.max"), "max\n").expect("writable");
+        // Parent slice enforces 1 GB with 900 MB total anonymous usage (self + siblings).
+        fs::write(slice.join("memory.max"), "1000000000\n").expect("writable");
+        fs::write(slice.join("memory.stat"), "anon 900000000\nfile 50000000\n").expect("writable");
+
+        // Startup budget path walks ancestors up to `root`.
+        let effective = effective_memory_max(&leaf, &root);
+        assert_eq!(effective, Some((slice, 1_000_000_000)));
+        let (limit_bytes, limited) = memory_limit(16_000_000_000, effective.map(|(_, b)| b));
+        assert_eq!((limit_bytes, limited), (1_000_000_000, true));
+        let budget_warn = check_memory_budget(
+            &Preset::Balanced.tuning(),
+            Preset::Balanced,
+            limit_bytes,
+            limited,
+        )
+        .expect("balanced exceeds 1 GB parent slice");
+        assert_eq!(budget_warn.recommended_preset, Some(Preset::LowResources));
+
+        // Live sampler uses the parent slice's limit and its hierarchical anon usage.
+        let cgroup = Cgroup {
+            root: root.clone(),
+            dir: leaf.clone(),
+            host_memory: 16_000_000_000,
+        };
+        let (_, resources) = cgroup.read().expect("read leaf + parent cgroup");
+        assert!(resources.memory_limited);
+        assert_eq!(resources.memory_limit_bytes, 1_000_000_000);
+        assert_eq!(resources.cgroup_memory_max_bytes, Some(1_000_000_000));
+        assert_eq!(resources.cgroup_anon_bytes, Some(400_000_000));
+        assert_eq!(resources.cgroup_limit_anon_bytes, Some(900_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, Instant::now()),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // A tighter leaf limit takes precedence over the parent slice and uses the leaf's anon.
+        fs::write(leaf.join("memory.max"), "500000000\n").expect("writable");
+        let (_, tight_leaf) = cgroup.read().expect("read tight leaf");
+        assert_eq!(tight_leaf.memory_limit_bytes, 500_000_000);
+        assert_eq!(tight_leaf.cgroup_limit_anon_bytes, Some(400_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&tight_leaf, &mut last_warn, Instant::now()),
+            None,
+            "400 MB / 500 MB (80%) is below the 85% threshold"
+        );
+
+        fs::remove_dir_all(&root).expect("temp dir is removable");
     }
 }

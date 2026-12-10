@@ -33,8 +33,11 @@ pub(crate) struct Posted {
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
-/// Maximum article bytes queued for the writer; more offers are skipped even when
-/// fewer than [`QUEUED_WRITES`] large articles are queued.
+/// Maximum article bytes queued for ordinary [`Disk::offer`] writes; additional offers are
+/// skipped even when fewer than [`QUEUED_WRITES`] large articles are queued.
+///
+/// Rare [`Disk::replace`] writes still wait rather than dropping (so a wrong on-disk copy is
+/// not left behind) and charge the same counter so ordinary offers back off while they drain.
 const QUEUED_WRITE_BYTES: usize = 64_000_000;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
 const EVICT_TO_PERCENT: u64 = 90;
@@ -314,7 +317,9 @@ impl Disk {
     /// The single writer orders it with offers for the same article: an offer queued
     /// before it is overwritten, and one queued after it finds the file and is dropped.
     /// When the writer is behind, the replacement waits for room instead of being
-    /// dropped. Removing the file here instead would race the writer.
+    /// dropped (bypassing [`QUEUED_WRITE_BYTES`], which gates ordinary offers only, while
+    /// charging the same counter so offers back off). Removing the file here instead would
+    /// race the writer.
     pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
         let queued = force_reserve_bytes(&self.queued_bytes, data.len());
         if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true, queued) {

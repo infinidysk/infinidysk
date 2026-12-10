@@ -38,43 +38,14 @@ pub(super) async fn release(
     min_overhead_bytes: u64,
 ) -> ReleaseOutcome {
     tokio::task::spawn_blocking(move || {
-        let status_before = std::fs::read_to_string("/proc/self/status");
-        if cancel.is_cancelled() || sampled_at.elapsed() >= SAMPLE_EVERY {
-            return ReleaseOutcome::Aborted;
-        }
-        let before = status_before.as_deref().map_or_else(
-            |e| Err(io::Error::new(e.kind(), e.to_string())),
-            parse_rss_bytes,
-        );
-        if min_overhead_bytes > 0 {
-            let overhead = status_before.ok().as_deref().and_then(|s| {
-                let anon = super::kb_field(s, "RssAnon")?;
-                let swap = super::kb_field(s, "VmSwap").unwrap_or(0);
-                let in_use = infinidysk_allocator::stats()?.in_use_bytes;
-                Some(anon.saturating_add(swap).saturating_sub(in_use))
-            });
-            if overhead.is_none_or(|bytes| bytes < min_overhead_bytes) {
-                return ReleaseOutcome::SkippedBelowThreshold;
-            }
-        }
-        let start = Instant::now();
-        let released = infinidysk_allocator::trim();
-        let elapsed_ms = super::ms(start.elapsed());
-        let after = rss_bytes();
-        let rss_before_bytes = before.as_ref().ok().copied();
-        let rss_after_bytes = after.as_ref().ok().copied();
-        let rss_drop_bytes = rss_before_bytes
-            .zip(rss_after_bytes)
-            .map(|(b, a)| b.saturating_sub(a));
-        log_trim(released, elapsed_ms, before, after);
-        ReleaseOutcome::Trimmed(TrimRecord {
-            at: now_ms(),
-            released,
-            rss_before_bytes,
-            rss_after_bytes,
-            rss_drop_bytes,
-            elapsed_ms,
-        })
+        release_with(
+            sampled_at,
+            &cancel,
+            min_overhead_bytes,
+            || std::fs::read_to_string("/proc/self/status"),
+            || infinidysk_allocator::stats().map(|s| s.in_use_bytes),
+            infinidysk_allocator::trim,
+        )
     })
     .await
     .unwrap_or_else(|error| {
@@ -83,14 +54,61 @@ pub(super) async fn release(
     })
 }
 
+fn release_with(
+    sampled_at: Instant,
+    cancel: &CancellationToken,
+    min_overhead_bytes: u64,
+    mut read_status: impl FnMut() -> io::Result<String>,
+    read_in_use: impl FnOnce() -> Option<u64>,
+    run_trim: impl FnOnce() -> bool,
+) -> ReleaseOutcome {
+    let status_before = read_status();
+    if cancel.is_cancelled() || sampled_at.elapsed() >= SAMPLE_EVERY {
+        return ReleaseOutcome::Aborted;
+    }
+    let before = status_before.as_deref().map_or_else(
+        |e| Err(io::Error::new(e.kind(), e.to_string())),
+        parse_rss_bytes,
+    );
+    if min_overhead_bytes > 0 {
+        let overhead = status_before.ok().as_deref().and_then(|s| {
+            let anon = super::kb_field(s, "RssAnon")?;
+            let swap = super::kb_field(s, "VmSwap").unwrap_or(0);
+            let in_use = read_in_use()?;
+            Some(anon.saturating_add(swap).saturating_sub(in_use))
+        });
+        if overhead.is_none_or(|bytes| bytes < min_overhead_bytes) {
+            return ReleaseOutcome::SkippedBelowThreshold;
+        }
+        // Recheck freshness after `mallinfo2` locks arenas, so playback or shutdown that
+        // started while waiting on an arena lock does not still trigger `malloc_trim(0)`.
+        if cancel.is_cancelled() || sampled_at.elapsed() >= SAMPLE_EVERY {
+            return ReleaseOutcome::Aborted;
+        }
+    }
+    let start = Instant::now();
+    let released = run_trim();
+    let elapsed_ms = super::ms(start.elapsed());
+    let after = read_status().and_then(|s| parse_rss_bytes(&s));
+    let rss_before_bytes = before.as_ref().ok().copied();
+    let rss_after_bytes = after.as_ref().ok().copied();
+    let rss_drop_bytes = rss_before_bytes
+        .zip(rss_after_bytes)
+        .map(|(b, a)| b.saturating_sub(a));
+    log_trim(released, elapsed_ms, before, after);
+    ReleaseOutcome::Trimmed(TrimRecord {
+        at: now_ms(),
+        released,
+        rss_before_bytes,
+        rss_after_bytes,
+        rss_drop_bytes,
+        elapsed_ms,
+    })
+}
+
 fn parse_rss_bytes(status: &str) -> io::Result<u64> {
     super::kb_field(status, "VmRSS")
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing or invalid VmRSS"))
-}
-
-fn rss_bytes() -> io::Result<u64> {
-    let status = std::fs::read_to_string("/proc/self/status")?;
-    parse_rss_bytes(&status)
 }
 
 fn log_trim(released: bool, elapsed_ms: u64, before: io::Result<u64>, after: io::Result<u64>) {
@@ -310,6 +328,31 @@ mod tests {
         assert_eq!(
             due,
             [u32::try_from(cooldown_left.as_secs()).expect("under 10 minutes")]
+        );
+    }
+
+    #[test]
+    fn release_aborts_if_cancelled_while_reading_allocator_stats() {
+        let cancel = CancellationToken::new();
+        let mut trimmed = false;
+        let outcome = release_with(
+            Instant::now(),
+            &cancel,
+            TRIM_OVERHEAD_THRESHOLD,
+            || Ok("VmRSS:\t  200000 kB\nRssAnon:\t  180000 kB\nVmSwap:\t       0 kB\n".to_owned()),
+            || {
+                cancel.cancel();
+                Some(10_000_000)
+            },
+            || {
+                trimmed = true;
+                true
+            },
+        );
+        assert_eq!(outcome, ReleaseOutcome::Aborted);
+        assert!(
+            !trimmed,
+            "trim must not run after cancellation during stats"
         );
     }
 }

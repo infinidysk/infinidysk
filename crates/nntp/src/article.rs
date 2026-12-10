@@ -7,6 +7,10 @@ use crate::Workload;
 
 /// Upper bound on one decoded article; real articles are around 1 MiB.
 pub const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
+/// Shrink a finished decode buffer before handoff when at least this many bytes are unused
+/// and less than half of the pre-allocated capacity was filled (for example an over-announced
+/// `=ypart` header), so readers and caches never retain a multi-megabyte buffer for a short body.
+const SHRINK_SLACK_BYTES: usize = 256 * 1024;
 
 /// Decode buffers of stream and queue requests.
 static DECODING_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
@@ -88,11 +92,20 @@ impl DecodingBuffer {
     }
 
     /// Releases the in-flight count and returns the backing buffer as a standard [`Bytes`].
+    ///
+    /// Shrinks drastically over-allocated buffers (when at least [`SHRINK_SLACK_BYTES`] are
+    /// unused and under half the capacity was written) so short bodies do not pin huge
+    /// allocations in readers, memory cache, or disk write-behind queues.
     pub(crate) fn take_bytes(&mut self) -> Bytes {
-        let data = std::mem::take(&mut self.data);
+        let mut data = std::mem::take(&mut self.data);
         let tracked = std::mem::replace(&mut self.tracked, 0);
         if tracked != 0 {
             self.decoding.fetch_sub(tracked, Ordering::Relaxed);
+        }
+        if data.capacity().saturating_sub(data.len()) >= SHRINK_SLACK_BYTES
+            && data.len() < data.capacity() / 2
+        {
+            data.shrink_to_fit();
         }
         Bytes::from(data)
     }
@@ -364,5 +377,34 @@ mod tests {
             assert!(DECODING.load(Ordering::Relaxed) >= 4096);
         }
         assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn decoding_buffer_shrinks_oversized_short_body_without_reallocating_normal_parts() {
+        static DECODING: AtomicU64 = AtomicU64::new(0);
+        const PART_LEN: usize = 786_432;
+        const SLACK: usize = 4096;
+
+        // Short body inside a 1 MiB pre-allocation shrinks before handoff.
+        let mut short = DecodingBuffer::with_counter(1024 * 1024, &DECODING);
+        short.with(|v| v.extend_from_slice(&[5_u8; 1024]));
+        let bytes = short.take_bytes();
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+        assert_eq!(bytes.len(), 1024);
+        assert!(bytes.is_unique(), "shrunk handoff must preserve is_unique");
+        let shrunk_cap = bytes.try_into_mut().unwrap().capacity();
+        assert!(
+            shrunk_cap < 64 * 1024,
+            "expected short body to release 1 MiB preallocation, got capacity {shrunk_cap}"
+        );
+
+        // Normal full-sized part with small slack keeps its exact allocation (no copy).
+        let mut normal = DecodingBuffer::with_counter(PART_LEN + SLACK, &DECODING);
+        normal.with(|v| v.resize(PART_LEN, 9));
+        let normal_bytes = normal.take_bytes();
+        assert_eq!(
+            normal_bytes.try_into_mut().unwrap().capacity(),
+            PART_LEN + SLACK
+        );
     }
 }
