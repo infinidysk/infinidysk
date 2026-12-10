@@ -23,7 +23,7 @@ use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
-use crate::article::{Body, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
+use crate::article::{Body, DecodingBuffer, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
 use crate::socks::{self, Proxy};
 use crate::{Bandwidth, Credentials, Error, Usage, resolve, tls};
 
@@ -604,7 +604,7 @@ pub struct Streamed(Mutex<Shared>);
 #[derive(Default)]
 struct Shared {
     /// The decode buffer until the article ends.
-    filling: Vec<u8>,
+    filling: DecodingBuffer,
     /// The whole body once the article ended; `filling` is then empty.
     done: Option<Bytes>,
     /// Leading bytes the reader may take.
@@ -625,7 +625,10 @@ impl Streamed {
     /// must be short.
     pub fn with<R>(&self, f: impl FnOnce(&[u8]) -> R) -> R {
         let shared = self.lock();
-        let data = shared.done.as_deref().unwrap_or(&shared.filling);
+        let data = shared
+            .done
+            .as_deref()
+            .unwrap_or_else(|| shared.filling.as_slice());
         f(&data[..shared.published.min(data.len())])
     }
 
@@ -644,7 +647,7 @@ impl std::fmt::Debug for Streamed {
 
 /// A body's decode buffer: owned until a reader wants it, then shared.
 enum Sink {
-    Owned(Vec<u8>),
+    Owned(DecodingBuffer),
     Shared(Arc<Streamed>),
 }
 
@@ -652,8 +655,8 @@ impl Sink {
     /// Runs `f` on the decode buffer, under the lock once shared. `f` must not wait.
     fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         match self {
-            Self::Owned(data) => f(data),
-            Self::Shared(streamed) => f(&mut streamed.lock().filling),
+            Self::Owned(data) => data.with(f),
+            Self::Shared(streamed) => streamed.lock().filling.with(f),
         }
     }
 
@@ -678,10 +681,10 @@ impl Sink {
     /// The whole body; a shared one stays readable as it was published.
     fn finish(self) -> Bytes {
         match self {
-            Self::Owned(data) => data.into(),
+            Self::Owned(mut data) => data.take_bytes(),
             Self::Shared(streamed) => {
                 let mut shared = streamed.lock();
-                let body = Bytes::from(std::mem::take(&mut shared.filling));
+                let body = shared.filling.take_bytes();
                 shared.done = Some(body.clone());
                 body
             }
@@ -1251,7 +1254,7 @@ impl Connection {
         } else {
             0
         };
-        let mut sink = Sink::Owned(Vec::with_capacity(initial_cap));
+        let mut sink = Sink::Owned(DecodingBuffer::with_capacity(initial_cap));
         // Decoded bytes kept, and of those, published to `progress`.
         let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();
