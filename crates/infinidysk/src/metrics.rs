@@ -259,15 +259,13 @@ struct Resources {
     memory_limit_bytes: u64,
     /// Whether `memory_limit_bytes` is a cgroup limit rather than the host's memory.
     memory_limited: bool,
-    /// Raw finite `memory.max` from the cgroup (or a tighter visible ancestor), even when
-    /// equal to or above host memory.
+    /// Raw finite `memory.max` from the leaf cgroup, even when equal to or above host memory.
     #[serde(skip)]
     cgroup_memory_max_bytes: Option<u64>,
-    /// Anonymous memory in the cgroup enforcing `memory_limit_bytes` (the leaf's own
-    /// `cgroup_anon_bytes`, or the enforcing ancestor's hierarchical `anon` when a parent
-    /// cgroup imposes a tighter `memory.max`).
+    /// Most pressured `(anon_bytes, limit_bytes)` pair across the leaf cgroup and any visible
+    /// ancestor enforcing a finite `memory.max` below host memory.
     #[serde(skip)]
-    cgroup_limit_anon_bytes: Option<u64>,
+    cgroup_limit_pressure: Option<(u64, u64)>,
     /// Sum of the segment lengths the in-memory cache holds, not capped like
     /// `memory_segment_cache_bytes`. Logical bytes, not resident memory.
     segment_cache_logical_bytes: u64,
@@ -2952,8 +2950,7 @@ pub fn cgroup_memory_limit() -> Option<(u64, bool)> {
     let host_memory = host_memory_bytes()?;
     let max = Cgroup::find()
         .ok()
-        .and_then(|cgroup| effective_memory_max(&cgroup.dir, &cgroup.root))
-        .map(|(_, limit)| limit);
+        .and_then(|cgroup| effective_memory_max(&cgroup.dir, &cgroup.root));
     Some(memory_limit(host_memory, max))
 }
 
@@ -3051,11 +3048,14 @@ fn check_anon_pressure(
     last_warn: &mut Option<Instant>,
     now: Instant,
 ) -> Option<(u64, u64)> {
-    if !resources.memory_limited || resources.memory_limit_bytes == 0 {
+    if !resources.memory_limited {
         return None;
     }
-    let anon = resources.cgroup_limit_anon_bytes?;
-    let threshold = (resources.memory_limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
+    let (anon, limit_bytes) = resources.cgroup_limit_pressure?;
+    if limit_bytes == 0 {
+        return None;
+    }
+    let threshold = (limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
     if anon <= threshold {
         return None;
     }
@@ -3065,47 +3065,88 @@ fn check_anon_pressure(
         return None;
     }
     *last_warn = Some(now);
-    Some((anon, resources.memory_limit_bytes))
+    Some((anon, limit_bytes))
 }
 
 /// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
-/// `memory.max` and the cgroup directory enforcing it.
-fn effective_memory_max(dir: &Path, root: &Path) -> Option<(PathBuf, u64)> {
-    let leaf_max = fs::read_to_string(dir.join("memory.max"))
-        .ok()
-        .as_deref()
-        .and_then(limit);
-    effective_memory_max_from(dir, root, leaf_max)
-}
-
-fn effective_memory_max_from(
-    dir: &Path,
-    root: &Path,
-    leaf_max: Option<u64>,
-) -> Option<(PathBuf, u64)> {
-    let mut best = leaf_max.map(|m| (dir.to_path_buf(), m));
-    if dir == root {
-        return best;
-    }
-    for ancestor in dir.ancestors().skip(1) {
+/// `memory.max` in bytes.
+fn effective_memory_max(dir: &Path, root: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for ancestor in dir.ancestors() {
         if !ancestor.starts_with(root) {
             break;
         }
-        // Tie-break (`<=`) toward the higher ancestor so shared slices enforcing an equal
-        // cap report their hierarchical usage (this service plus siblings).
         if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
             .ok()
             .as_deref()
             .and_then(limit)
-            && best.as_ref().is_none_or(|(_, current)| max <= *current)
         {
-            best = Some((ancestor.to_path_buf(), max));
+            best = Some(best.map_or(max, |cur| cur.min(max)));
         }
         if ancestor == root {
             break;
         }
     }
     best
+}
+
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` and the highest-pressure `(anon, limit)` pair among all visible cgroups
+/// enforcing a finite `memory.max` below `host_memory`.
+fn read_cgroup_limits(
+    dir: &Path,
+    root: &Path,
+    leaf_max: Option<u64>,
+    leaf_anon: Option<u64>,
+    host_memory: u64,
+) -> (Option<u64>, Option<(u64, u64)>) {
+    let mut tightest = leaf_max;
+    let mut worst: Option<(u64, u64)> = None;
+    let mut consider = |limit_bytes: u64, anon: Option<u64>| {
+        if limit_bytes == 0 || limit_bytes >= host_memory {
+            return;
+        }
+        let Some(anon) = anon else {
+            return;
+        };
+        let replace = worst.is_none_or(|(best_anon, best_limit)| {
+            u128::from(anon) * u128::from(best_limit)
+                > u128::from(best_anon) * u128::from(limit_bytes)
+        });
+        if replace {
+            worst = Some((anon, limit_bytes));
+        }
+    };
+    if let Some(max) = leaf_max {
+        consider(max, leaf_anon);
+    }
+    if dir == root {
+        return (tightest, worst);
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+        {
+            tightest = Some(tightest.map_or(max, |cur| cur.min(max)));
+            if max > 0 && max < host_memory {
+                let anon = fs::read_to_string(ancestor.join("memory.stat"))
+                    .ok()
+                    .as_deref()
+                    .and_then(|s| stat_field(s, "anon"))
+                    .or(leaf_anon);
+                consider(max, anon);
+            }
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    (tightest, worst)
 }
 
 /// infinidysk's cgroup v2 directory, the visible cgroup mount root, and the host's memory.
@@ -3162,19 +3203,9 @@ impl Cgroup {
         let stat = read("memory.stat")?;
         let cache = kernel_cache(&stat).min(current);
         let leaf_max = limit(&read("memory.max")?);
-        let effective_max = effective_memory_max_from(&self.dir, &self.root, leaf_max);
-        let max = effective_max.as_ref().map(|(_, bytes)| *bytes);
         let leaf_anon = stat_field(&stat, "anon");
-        let cgroup_limit_anon_bytes = match &effective_max {
-            Some((enforcing_dir, _)) if enforcing_dir != &self.dir => {
-                fs::read_to_string(enforcing_dir.join("memory.stat"))
-                    .ok()
-                    .as_deref()
-                    .and_then(|s| stat_field(s, "anon"))
-                    .or(leaf_anon)
-            }
-            _ => leaf_anon,
-        };
+        let (effective_max, cgroup_limit_pressure) =
+            read_cgroup_limits(&self.dir, &self.root, leaf_max, leaf_anon, self.host_memory);
         // cpu.max is missing when the cpu controller is not delegated.
         let quota = read("cpu.max").ok().as_deref().and_then(cpu_quota);
         let parallel = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -3184,7 +3215,7 @@ impl Cgroup {
             Some(q) if parallel >= q.floor().max(1.0) => q,
             _ => parallel,
         };
-        let (memory_limit_bytes, memory_limited) = memory_limit(self.host_memory, max);
+        let (memory_limit_bytes, memory_limited) = memory_limit(self.host_memory, effective_max);
         Ok((
             usec,
             Resources {
@@ -3196,8 +3227,8 @@ impl Cgroup {
                 memory_kernel_cache_bytes: cache,
                 memory_limit_bytes,
                 memory_limited,
-                cgroup_memory_max_bytes: max,
-                cgroup_limit_anon_bytes,
+                cgroup_memory_max_bytes: leaf_max,
+                cgroup_limit_pressure,
                 segment_cache_logical_bytes: 0,
                 segment_cache_capacity_bytes: 0,
                 cgroup_anon_bytes: leaf_anon,
@@ -4197,7 +4228,7 @@ mod tests {
             memory_limit_bytes: 1_000_000_000,
             memory_limited: false,
             cgroup_memory_max_bytes: None,
-            cgroup_limit_anon_bytes: Some(900_000_000),
+            cgroup_limit_pressure: Some((900_000_000, 1_000_000_000)),
             segment_cache_logical_bytes: 0,
             segment_cache_capacity_bytes: 0,
             cgroup_anon_bytes: Some(900_000_000),
@@ -4232,7 +4263,7 @@ mod tests {
         );
 
         // At or below 85% does not warn.
-        resources.cgroup_limit_anon_bytes = Some(850_000_000);
+        resources.cgroup_limit_pressure = Some((850_000_000, 1_000_000_000));
         assert_eq!(
             check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(35)),
             None
@@ -4257,8 +4288,8 @@ mod tests {
 
         // Startup budget path walks ancestors up to `root`.
         let effective = effective_memory_max(&leaf, &root);
-        assert_eq!(effective, Some((slice, 1_000_000_000)));
-        let (limit_bytes, limited) = memory_limit(16_000_000_000, effective.map(|(_, b)| b));
+        assert_eq!(effective, Some(1_000_000_000));
+        let (limit_bytes, limited) = memory_limit(16_000_000_000, effective);
         assert_eq!((limit_bytes, limited), (1_000_000_000, true));
         let budget_warn = check_memory_budget(
             &Preset::Balanced.tuning(),
@@ -4269,7 +4300,8 @@ mod tests {
         .expect("balanced exceeds 1 GB parent slice");
         assert_eq!(budget_warn.recommended_preset, Some(Preset::LowResources));
 
-        // Live sampler uses the parent slice's limit and its hierarchical anon usage.
+        // Live sampler uses the parent slice for effective limit and pressure, while keeping
+        // the raw leaf `memory.max` (`None`) separate for Prometheus.
         let cgroup = Cgroup {
             root: root.clone(),
             dir: leaf.clone(),
@@ -4278,25 +4310,34 @@ mod tests {
         let (_, resources) = cgroup.read().expect("read leaf + parent cgroup");
         assert!(resources.memory_limited);
         assert_eq!(resources.memory_limit_bytes, 1_000_000_000);
-        assert_eq!(resources.cgroup_memory_max_bytes, Some(1_000_000_000));
+        assert_eq!(resources.cgroup_memory_max_bytes, None);
         assert_eq!(resources.cgroup_anon_bytes, Some(400_000_000));
-        assert_eq!(resources.cgroup_limit_anon_bytes, Some(900_000_000));
         let mut last_warn = None;
         assert_eq!(
             check_anon_pressure(&resources, &mut last_warn, Instant::now()),
             Some((900_000_000, 1_000_000_000))
         );
 
-        // A tighter leaf limit takes precedence over the parent slice and uses the leaf's anon.
+        // Even with a tighter leaf limit at 80% (400 / 500 MB), live pressure still detects
+        // sibling pressure on the 1 GB parent slice at 90% (900 / 1,000 MB), while Prometheus
+        // exports the leaf's raw 500 MB limit.
         fs::write(leaf.join("memory.max"), "500000000\n").expect("writable");
         let (_, tight_leaf) = cgroup.read().expect("read tight leaf");
         assert_eq!(tight_leaf.memory_limit_bytes, 500_000_000);
-        assert_eq!(tight_leaf.cgroup_limit_anon_bytes, Some(400_000_000));
+        assert_eq!(tight_leaf.cgroup_memory_max_bytes, Some(500_000_000));
         let mut last_warn = None;
         assert_eq!(
             check_anon_pressure(&tight_leaf, &mut last_warn, Instant::now()),
-            None,
-            "400 MB / 500 MB (80%) is below the 85% threshold"
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // Once the parent slice is also under 85% (700 / 1,000 MB), neither cgroup warns.
+        fs::write(slice.join("memory.stat"), "anon 700000000\nfile 50000000\n").expect("writable");
+        let (_, calm) = cgroup.read().expect("read calm leaf + parent");
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&calm, &mut last_warn, Instant::now()),
+            None
         );
 
         fs::remove_dir_all(&root).expect("temp dir is removable");
