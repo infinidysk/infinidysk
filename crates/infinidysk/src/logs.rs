@@ -54,8 +54,8 @@ pub fn started_ms() -> i64 {
     *RUN
 }
 
-/// The FUSE library's request session. It warns whenever an interrupt reply lands after its
-/// request finished, a normal race, and opens an INFO span per request.
+/// The FUSE library's request session. It warns on locally rejected notifications (such as
+/// `ENOENT` for an already-evicted inode) and best-effort drop teardown on a busy mount.
 const FUSE_SESSION: &str = "infinidysk_fuse::raw::session";
 
 /// The log filter for a `RUST_LOG` value (`None` when unset): `info` when unset or invalid.
