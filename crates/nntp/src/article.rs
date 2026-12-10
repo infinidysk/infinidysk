@@ -1,9 +1,155 @@
 use std::str::FromStr;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 
 /// Upper bound on one decoded article; real articles are around 1 MiB.
 pub const MAX_DECODED_LEN: usize = 32 * 1024 * 1024;
+
+static LIVE_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
+static DECODING_ARTICLE_BYTES: AtomicU64 = AtomicU64::new(0);
+
+/// Backing heap bytes held by all completed decoded article [`Bytes`] currently alive in
+/// the process, counted once per physical buffer regardless of how many caches, readers or
+/// responses hold clones.
+#[must_use]
+pub fn live_article_bytes() -> u64 {
+    LIVE_ARTICLE_BYTES.load(Ordering::Relaxed)
+}
+
+/// Backing heap bytes currently held by in-flight yEnc decode buffers before completion.
+#[must_use]
+pub fn decoding_article_bytes() -> u64 {
+    DECODING_ARTICLE_BYTES.load(Ordering::Relaxed)
+}
+
+struct TrackedArticle {
+    data: Vec<u8>,
+    bytes: u64,
+    counter: &'static AtomicU64,
+}
+
+impl AsRef<[u8]> for TrackedArticle {
+    fn as_ref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for TrackedArticle {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+/// Wraps a decoded article buffer in [`Bytes`] so its backing heap capacity is counted once
+/// in [`live_article_bytes`] until the last clone or slice drops.
+#[must_use]
+pub fn track_article_bytes(data: Vec<u8>) -> Bytes {
+    track_into(data, &LIVE_ARTICLE_BYTES)
+}
+
+fn track_into(data: Vec<u8>, counter: &'static AtomicU64) -> Bytes {
+    let bytes = data.capacity() as u64;
+    if bytes == 0 {
+        return Bytes::new();
+    }
+    counter.fetch_add(bytes, Ordering::Relaxed);
+    Bytes::from_owner(TrackedArticle {
+        data,
+        bytes,
+        counter,
+    })
+}
+
+/// In-flight decode buffer whose heap capacity is tracked in `counter` until dropped or
+/// transferred to a tracked [`Bytes`] via [`Self::take_bytes`].
+pub(crate) struct DecodingBuffer {
+    data: Vec<u8>,
+    tracked: u64,
+    decoding: &'static AtomicU64,
+    live: &'static AtomicU64,
+}
+
+impl Default for DecodingBuffer {
+    fn default() -> Self {
+        Self {
+            data: Vec::new(),
+            tracked: 0,
+            decoding: &DECODING_ARTICLE_BYTES,
+            live: &LIVE_ARTICLE_BYTES,
+        }
+    }
+}
+
+impl DecodingBuffer {
+    pub(crate) fn with_capacity(capacity: usize) -> Self {
+        Self::with_counters(capacity, &DECODING_ARTICLE_BYTES, &LIVE_ARTICLE_BYTES)
+    }
+
+    fn with_counters(
+        capacity: usize,
+        decoding: &'static AtomicU64,
+        live: &'static AtomicU64,
+    ) -> Self {
+        let mut buf = Self {
+            data: Vec::with_capacity(capacity),
+            tracked: 0,
+            decoding,
+            live,
+        };
+        buf.sync();
+        buf
+    }
+
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Runs `f` on the backing `Vec`, keeping the counter synchronized even on unwind.
+    pub(crate) fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+        struct SyncOnDrop<'a>(&'a mut DecodingBuffer);
+        impl Drop for SyncOnDrop<'_> {
+            fn drop(&mut self) {
+                self.0.sync();
+            }
+        }
+        let guard = SyncOnDrop(self);
+        f(&mut guard.0.data)
+    }
+
+    /// Moves the decoded buffer into a tracked [`Bytes`] without double-counting.
+    pub(crate) fn take_bytes(&mut self) -> Bytes {
+        let data = std::mem::take(&mut self.data);
+        let tracked = std::mem::replace(&mut self.tracked, 0);
+        if tracked != 0 {
+            self.decoding.fetch_sub(tracked, Ordering::Relaxed);
+        }
+        track_into(data, self.live)
+    }
+
+    fn sync(&mut self) {
+        let now = self.data.capacity() as u64;
+        if now == self.tracked {
+            return;
+        }
+        if now > self.tracked {
+            self.decoding
+                .fetch_add(now - self.tracked, Ordering::Relaxed);
+        } else {
+            self.decoding
+                .fetch_sub(self.tracked - now, Ordering::Relaxed);
+        }
+        self.tracked = now;
+    }
+}
+
+impl Drop for DecodingBuffer {
+    fn drop(&mut self) {
+        if self.tracked != 0 {
+            self.decoding.fetch_sub(self.tracked, Ordering::Relaxed);
+        }
+    }
+}
 
 /// A decoded yEnc article body.
 #[derive(Debug, Clone)]
@@ -205,5 +351,62 @@ mod tests {
             Some(0xabc)
         );
         assert_eq!(crc_field(b"end size=5 pcrc32=0aBc\r\n", b"crc32"), None);
+    }
+
+    #[test]
+    fn tracked_article_counts_backing_buffer_once_across_clones_and_slices() {
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+        let buf = Vec::with_capacity(4096);
+        let expected = buf.capacity() as u64;
+        let mut buf = buf;
+        buf.extend_from_slice(b"hello world");
+
+        let body = track_into(buf, &LIVE);
+        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
+
+        let clone = body.clone();
+        let slice = body.slice(0..5);
+        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
+
+        drop(body);
+        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
+        drop(clone);
+        assert_eq!(LIVE.load(Ordering::Relaxed), expected);
+        drop(slice);
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+
+        let empty = track_into(Vec::new(), &LIVE);
+        assert!(empty.is_empty());
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn decoding_buffer_tracks_growth_handoff_and_abandonment() {
+        static DECODING: AtomicU64 = AtomicU64::new(0);
+        static LIVE: AtomicU64 = AtomicU64::new(0);
+
+        let mut buf = DecodingBuffer::with_counters(1024, &DECODING, &LIVE);
+        let initial = DECODING.load(Ordering::Relaxed);
+        assert!(initial >= 1024);
+
+        buf.with(|v| v.resize(8192, 7));
+        let grown = DECODING.load(Ordering::Relaxed);
+        assert!(grown >= 8192);
+
+        let bytes = buf.take_bytes();
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+        assert_eq!(LIVE.load(Ordering::Relaxed), grown);
+        drop(buf);
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
+        drop(bytes);
+        assert_eq!(LIVE.load(Ordering::Relaxed), 0);
+
+        // Abandoned decode buffer releases its tracked capacity on drop.
+        {
+            let mut abandoned = DecodingBuffer::with_counters(2048, &DECODING, &LIVE);
+            abandoned.with(|v| v.extend_from_slice(&[1_u8; 4096]));
+            assert!(DECODING.load(Ordering::Relaxed) >= 4096);
+        }
+        assert_eq!(DECODING.load(Ordering::Relaxed), 0);
     }
 }

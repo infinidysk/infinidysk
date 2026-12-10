@@ -275,6 +275,17 @@ impl quick_cache::Weighter<(BlobId, u64), (i64, Arc<FileMeta>)> for BySegments {
     }
 }
 
+/// Decoded file-metadata cache occupancy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MetaCacheStats {
+    /// Estimated decoded metadata bytes currently cached.
+    pub bytes: u64,
+    /// Maximum estimated metadata bytes the cache will hold.
+    pub capacity: u64,
+    /// Number of cached metadata entries.
+    pub items: u64,
+}
+
 impl Vfs {
     /// Readers fetch up to `read_ahead` bytes ahead and share `budget`.
     pub fn new(
@@ -323,6 +334,16 @@ impl Vfs {
     /// Whether a remover is installed (`client-delete` experiment is on).
     pub fn can_remove(&self) -> bool {
         self.remover.get().is_some()
+    }
+
+    /// Decoded file-metadata cache occupancy.
+    #[must_use]
+    pub fn meta_cache_stats(&self) -> MetaCacheStats {
+        MetaCacheStats {
+            bytes: self.metas.weight(),
+            capacity: self.metas.capacity(),
+            items: self.metas.len() as u64,
+        }
     }
 
     /// Deletes `node` for a client (`WebDAV` `DELETE` or FUSE `unlink`/`rmdir`): a download's

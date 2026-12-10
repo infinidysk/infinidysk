@@ -535,7 +535,10 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
         offset: u64_at(16),
         announced: u64_at(24),
     };
-    Ok((Bytes::from(file).slice(HEADER + id_len..), posted))
+    Ok((
+        infinidysk_nntp::track_article_bytes(file).slice(HEADER + id_len..),
+        posted,
+    ))
 }
 
 /// Indexes files left by earlier runs and removes their unfinished writes; `ours` is
