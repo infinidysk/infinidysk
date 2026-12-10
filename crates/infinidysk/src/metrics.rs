@@ -2939,17 +2939,35 @@ pub struct MemoryBudgetWarning {
 }
 
 /// Container or host memory limit in bytes, and whether a cgroup `memory.max` below host
-/// memory enforces it. Returns `None` outside Linux cgroup v2.
+/// memory enforces it. Without cgroup v2 (for example on cgroup v1) the host memory from
+/// `/proc/meminfo` is the limit. Returns `None` when host memory is unreadable (outside
+/// Linux).
 #[must_use]
 pub fn cgroup_memory_limit() -> Option<(u64, bool)> {
-    let cgroup = Cgroup::find().ok()?;
-    let max = fs::read_to_string(cgroup.dir.join("memory.max"))
+    let host_memory = host_memory_bytes()?;
+    let max = Cgroup::find().ok().and_then(|cgroup| {
+        fs::read_to_string(cgroup.dir.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+    });
+    Some(memory_limit(host_memory, max))
+}
+
+/// The tighter of host memory and a cgroup `memory.max`, and whether the cgroup limit is
+/// the tighter one.
+fn memory_limit(host_memory: u64, max: Option<u64>) -> (u64, bool) {
+    let limit_bytes = max.map_or(host_memory, |m| m.min(host_memory));
+    let container_limited = max.is_some_and(|m| m < host_memory);
+    (limit_bytes, container_limited)
+}
+
+/// `MemTotal` from `/proc/meminfo` in bytes.
+fn host_memory_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
         .ok()
         .as_deref()
-        .and_then(limit);
-    let limit_bytes = max.map_or(cgroup.host_memory, |m| m.min(cgroup.host_memory));
-    let container_limited = max.is_some_and(|m| m < cgroup.host_memory);
-    Some((limit_bytes, container_limited))
+        .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
 }
 
 fn estimated_working_set_bytes(
@@ -3078,11 +3096,7 @@ impl Cgroup {
             .into_iter()
             .find(|d| d.join("memory.current").is_file())
             .ok_or("The cgroup memory controller is not available to this process.")?;
-        let host_memory = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
-            .ok_or("/proc/meminfo has no MemTotal.")?;
+        let host_memory = host_memory_bytes().ok_or("/proc/meminfo has no MemTotal.")?;
         Ok(Self { dir, host_memory })
     }
 
@@ -3109,6 +3123,7 @@ impl Cgroup {
             Some(q) if parallel >= q.floor().max(1.0) => q,
             _ => parallel,
         };
+        let (memory_limit_bytes, memory_limited) = memory_limit(self.host_memory, max);
         Ok((
             usec,
             Resources {
@@ -3118,8 +3133,8 @@ impl Cgroup {
                 memory_segment_cache_bytes: 0,
                 memory_segment_cache_limit_bytes: 0,
                 memory_kernel_cache_bytes: cache,
-                memory_limit_bytes: max.map_or(self.host_memory, |m| m.min(self.host_memory)),
-                memory_limited: max.is_some_and(|m| m < self.host_memory),
+                memory_limit_bytes,
+                memory_limited,
                 segment_cache_logical_bytes: 0,
                 segment_cache_capacity_bytes: 0,
                 cgroup_anon_bytes: stat_field(&stat, "anon"),
@@ -3958,6 +3973,20 @@ mod tests {
         assert_eq!(
             slow_allocator_overhead(make(true, Some(200_000_000), None, None)),
             None
+        );
+    }
+
+    #[test]
+    fn memory_limit_uses_host_memory_without_a_tighter_cgroup_limit() {
+        // No cgroup v2 `memory.max` (cgroup v1 or `max`): host memory is the limit.
+        assert_eq!(memory_limit(1_000_000_000, None), (1_000_000_000, false));
+        assert_eq!(
+            memory_limit(4_000_000_000, Some(1_000_000_000)),
+            (1_000_000_000, true)
+        );
+        assert_eq!(
+            memory_limit(1_000_000_000, Some(4_000_000_000)),
+            (1_000_000_000, false)
         );
     }
 
