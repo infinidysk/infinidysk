@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, DecodingBuffer, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
 use crate::socks::{self, Proxy};
-use crate::{Bandwidth, Credentials, Error, Usage, resolve, tls};
+use crate::{Bandwidth, Credentials, Error, Usage, Workload, resolve, tls};
 
 /// Socket read buffer; large enough that one TLS record batch fits per fill.
 const READ_BUFFER_LEN: usize = 128 * 1024;
@@ -1172,6 +1172,19 @@ impl Connection {
         expect: Option<Expect>,
         replied: impl FnOnce(),
     ) -> Result<Body, Error> {
+        self.read_body_for(Workload::Stream, progress, expect, replied)
+            .await
+    }
+
+    /// [`read_body_with`](Self::read_body_with), counting the decode buffer under
+    /// `workload` so routine health checks stay apart from foreground decodes.
+    pub(crate) async fn read_body_for(
+        &mut self,
+        workload: Workload,
+        progress: Option<&Progress>,
+        expect: Option<Expect>,
+        replied: impl FnOnce(),
+    ) -> Result<Body, Error> {
         let requested = self.take_pending()?;
         self.timing = Timing::default();
         let reply_limit = self.reply_timeout();
@@ -1254,7 +1267,7 @@ impl Connection {
         } else {
             0
         };
-        let mut sink = Sink::Owned(DecodingBuffer::with_capacity(initial_cap));
+        let mut sink = Sink::Owned(DecodingBuffer::with_capacity(initial_cap, workload));
         // Decoded bytes kept, and of those, published to `progress`.
         let (mut len, mut sent) = (0, 0);
         let mut state = DecoderState::default();

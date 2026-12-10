@@ -1587,7 +1587,8 @@ impl Metrics {
                 || view.maintenance.is_some()
                 || view.article_bytes != 0
                 || view.budget_waiters != 0
-                || view.decoding_article_bytes != 0;
+                // Routine health check decodes do not reset the quiet timer.
+                || infinidysk_nntp::decoding_foreground_article_bytes() != 0;
             let overhead_high = slow
                 .and_then(slow_allocator_overhead)
                 .is_some_and(|bytes| bytes >= idle_trim::TRIM_OVERHEAD_THRESHOLD);

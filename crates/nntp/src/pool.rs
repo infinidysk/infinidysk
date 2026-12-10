@@ -2454,7 +2454,7 @@ async fn run(
             let read = async {
                 match command {
                     Command::Body => conn
-                        .read_body_with(tag.progress.as_ref(), tag.expect, || {
+                        .read_body_for(tag.workload, tag.progress.as_ref(), tag.expect, || {
                             replied = true;
                             tag.step(Step::Receiving { provider });
                         })
