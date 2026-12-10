@@ -153,7 +153,9 @@ impl IdleTrim {
             },
             Phase::Disarmed => Phase::Disarmed,
             Phase::Quiet { since, last } if now - last <= SAMPLE_EVERY * 2 => {
-                if now - since >= IDLE_FOR {
+                // The cooldown holds every path, not only high-overhead arming: a short
+                // busy period after a trim keeps the quiet start and waits it out.
+                if now - since >= IDLE_FOR && self.cooldown_elapsed(now) {
                     self.phase = Phase::Disarmed;
                     return true;
                 }
@@ -290,5 +292,24 @@ mod tests {
         // Once cooldown passes, persistent high overhead arms one more quiet window.
         let after_cooldown = trimmed_at + TRIM_COOLDOWN;
         assert_eq!(quiet(&mut timer, after_cooldown, 120, true), [120]);
+    }
+
+    #[test]
+    fn idle_trim_after_work_waits_for_cooldown() {
+        let mut timer = IdleTrim::default();
+        let start = Instant::now();
+        timer.mark_trimmed(start);
+        assert!(!timer.sample(start + SAMPLE_EVERY, true, false));
+        // Quiet for 2 minutes, but the trim at `start` is under 10 minutes old.
+        let quiet_from = start + SAMPLE_EVERY * 2;
+        let due = quiet(&mut timer, quiet_from, 600, false);
+        // The quiet window kept its start, so the trim is due as soon as the cooldown ends.
+        let cooldown_left = TRIM_COOLDOWN
+            .checked_sub(quiet_from - start)
+            .expect("the cooldown is longer than two samples");
+        assert_eq!(
+            due,
+            [u32::try_from(cooldown_left.as_secs()).expect("under 10 minutes")]
+        );
     }
 }
