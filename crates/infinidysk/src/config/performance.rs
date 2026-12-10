@@ -55,6 +55,25 @@ impl Preset {
     pub const ALL: [Self; 3] = [Self::Balanced, Self::MaxPlayback, Self::LowResources];
 
     #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Balanced => "balanced",
+            Self::MaxPlayback => "max_playback",
+            Self::LowResources => "low_resources",
+        }
+    }
+
+    /// Maximum estimated decoded metadata bytes held in the VFS metadata cache.
+    #[must_use]
+    pub const fn meta_cache_bytes(self) -> u64 {
+        match self {
+            Self::LowResources => 16_000_000,
+            Self::Balanced => 64_000_000,
+            Self::MaxPlayback => 128_000_000,
+        }
+    }
+
+    #[must_use]
     pub fn tuning(self) -> Tuning {
         // Read-ahead memory = read-ahead x streams at full depth (10, ~13, 5).
         let (read_ahead_mb, memory_cache_mb, read_ahead_memory_mb, fuse_kb, fuse_background) =

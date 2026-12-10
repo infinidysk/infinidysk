@@ -23,7 +23,9 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
-use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
+use infinidysk_core::{
+    BlobId, FileMeta, FilePart, ItemId, ItemKind, Par2Proof, Segment, Segments, Slice, blob,
+};
 use infinidysk_db::{Db, HealthState, Item, QueueEntry};
 use infinidysk_nntp::Client;
 use infinidysk_stream::{Budget, Cache, Fault, Gaps};
@@ -250,10 +252,12 @@ pub enum Removal {
     Busy,
 }
 
-// ponytail: a fixed 64 MB, about 570k segments; make it a setting if libraries outgrow it.
-const META_CACHE_BYTES: u64 = 64_000_000;
-/// Rough decoded size of one segment: its message id and fields.
-const SEGMENT_BYTES: u64 = 112;
+/// Default decoded metadata cache cap (64 MB, `Balanced` preset).
+const DEFAULT_META_CACHE_BYTES: u64 = 64_000_000;
+/// Fixed overhead per cached `FileMeta` entry (`Arc`, struct headers, cache node).
+const META_BASE_BYTES: u64 = 256;
+/// Allocator header and alignment overhead per non-empty heap-allocated string or vector.
+const HEAP_ALLOC_OVERHEAD: u64 = 16;
 
 /// One shard: each shard caps its entries at its share of the capacity, and one large
 /// file's metadata is several MB. Opens are too rare to contend on it.
@@ -270,9 +274,83 @@ struct BySegments;
 
 impl quick_cache::Weighter<(BlobId, u64), (i64, Arc<FileMeta>)> for BySegments {
     fn weight(&self, _: &(BlobId, u64), (_, meta): &(i64, Arc<FileMeta>)) -> u64 {
-        let segments: usize = meta.segment_lists().iter().map(|s| s.items.len()).sum();
-        (segments as u64 + 1) * SEGMENT_BYTES
+        meta_weight(meta)
     }
+}
+
+/// Deterministic heap-byte estimate for a decoded [`FileMeta`].
+fn meta_weight(meta: &FileMeta) -> u64 {
+    let body = match meta {
+        FileMeta::Nzb(f) => {
+            segments_weight(&f.segments).saturating_add(proof_weight(f.proof.as_ref()))
+        }
+        FileMeta::Multipart(f) => parts_weight(&f.parts),
+        FileMeta::Sliced(f) => {
+            let slices = (f.slices.len() as u64).saturating_mul(size_of::<Slice>() as u64);
+            let parts = f
+                .slices
+                .iter()
+                .fold(0_u64, |acc, s| acc.saturating_add(parts_weight(&s.parts)));
+            slices.saturating_add(parts)
+        }
+    };
+    META_BASE_BYTES.saturating_add(body)
+}
+
+fn parts_weight(parts: &[FilePart]) -> u64 {
+    let base = (parts.len() as u64).saturating_mul(size_of::<FilePart>() as u64);
+    parts.iter().fold(base, |acc, part| {
+        acc.saturating_add(segments_weight(&part.segments))
+            .saturating_add(proof_weight(part.proof.as_ref()))
+    })
+}
+
+fn segments_weight(segments: &Segments) -> u64 {
+    let items_base = (segments.items.len() as u64).saturating_mul(size_of::<Segment>() as u64);
+    let damage = (segments
+        .missing
+        .len()
+        .saturating_add(segments.corrupt.len()) as u64)
+        .saturating_mul(size_of::<u32>() as u64);
+    segments
+        .items
+        .iter()
+        .fold(items_base.saturating_add(damage), |acc, seg| {
+            let id = string_weight(&seg.id);
+            let fallbacks = if seg.fallbacks.is_empty() {
+                0
+            } else {
+                let vec_bytes = (seg.fallbacks.len() as u64)
+                    .saturating_mul(size_of::<String>() as u64)
+                    .saturating_add(HEAP_ALLOC_OVERHEAD);
+                seg.fallbacks
+                    .iter()
+                    .fold(vec_bytes, |sum, fb| sum.saturating_add(string_weight(fb)))
+            };
+            acc.saturating_add(id).saturating_add(fallbacks)
+        })
+}
+
+fn string_weight(s: &str) -> u64 {
+    if s.is_empty() {
+        0
+    } else {
+        (s.len() as u64).saturating_add(HEAP_ALLOC_OVERHEAD)
+    }
+}
+
+fn proof_weight(proof: Option<&Par2Proof>) -> u64 {
+    let Some(p) = proof else {
+        return 0;
+    };
+    let md5 = (p.slice_md5.len() as u64).saturating_mul(size_of::<[u8; 16]>() as u64);
+    let crc = (p.slice_crc32.len() as u64).saturating_mul(size_of::<u32>() as u64);
+    let vec_overhead = if p.slice_md5.is_empty() && p.slice_crc32.is_empty() {
+        0
+    } else {
+        HEAP_ALLOC_OVERHEAD * 2
+    };
+    md5.saturating_add(crc).saturating_add(vec_overhead)
 }
 
 /// Decoded file-metadata cache occupancy.
@@ -312,7 +390,7 @@ impl Vfs {
                 quick_cache::OptionsBuilder::new()
                     .shards(1)
                     .estimated_items_capacity(1024)
-                    .weight_capacity(META_CACHE_BYTES)
+                    .weight_capacity(DEFAULT_META_CACHE_BYTES)
                     .build()
                     .expect("both required options are set"),
                 BySegments,
@@ -334,6 +412,18 @@ impl Vfs {
     /// Whether a remover is installed (`client-delete` experiment is on).
     pub fn can_remove(&self) -> bool {
         self.remover.get().is_some()
+    }
+
+    /// Caps the decoded metadata cache at `bytes` (default 64 MB).
+    #[must_use]
+    pub fn with_meta_cache_bytes(self, bytes: u64) -> Self {
+        self.metas.set_capacity(bytes);
+        self
+    }
+
+    /// Updates the decoded metadata cache capacity live.
+    pub fn set_meta_cache_bytes(&self, bytes: u64) {
+        self.metas.set_capacity(bytes);
     }
 
     /// Decoded file-metadata cache occupancy.
@@ -948,5 +1038,88 @@ mod tests {
         assert!(is_at_or_below("/content/manual/job/a.mkv", job));
         assert!(!is_at_or_below("/content/manual/job2/a.mkv", job));
         assert!(!is_at_or_below("/content/manual", job));
+    }
+
+    #[test]
+    fn meta_weight_accounts_for_message_ids_fallbacks_and_par2_hashes() {
+        use infinidysk_core::NzbFile;
+
+        let plain = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id: "part1@example.test".to_owned(),
+                    size: 750_000,
+                    fallbacks: Vec::new(),
+                }],
+                sizes_trusted: true,
+                missing: Vec::new(),
+                corrupt: Vec::new(),
+            },
+            proof: None,
+        });
+        let with_extras = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id: "part1@example.test".to_owned(),
+                    size: 750_000,
+                    fallbacks: vec![
+                        "fallback1@example.test".to_owned(),
+                        "fallback2@example.test".to_owned(),
+                    ],
+                }],
+                sizes_trusted: true,
+                missing: vec![0],
+                corrupt: Vec::new(),
+            },
+            proof: Some(Par2Proof {
+                set_id: None,
+                file_length: 750_000,
+                slice_size: 750,
+                slice_md5: vec![[0_u8; 16]; 1000],
+                slice_crc32: vec![0_u32; 1000],
+                file_id: [0_u8; 16],
+                file_md5: [0_u8; 16],
+                md5_16k: [0_u8; 16],
+            }),
+        });
+
+        let w_plain = meta_weight(&plain);
+        let w_extras = meta_weight(&with_extras);
+        assert!(w_plain > META_BASE_BYTES);
+        // 1000 PAR2 slices alone add 20,000 bytes plus fallbacks.
+        assert!(
+            w_extras >= w_plain + 20_000,
+            "expected PAR2 + fallbacks to add >= 20 KB: plain={w_plain}, extras={w_extras}"
+        );
+
+        let capacity = (w_plain + w_extras) * 4;
+        let metas = Metas::with_options(
+            quick_cache::OptionsBuilder::new()
+                .shards(1)
+                .estimated_items_capacity(16)
+                .weight_capacity(capacity)
+                .build()
+                .expect("both required options are set"),
+            BySegments,
+            RandomState::new(),
+            quick_cache::sync::DefaultLifecycle::default(),
+        );
+        let k_plain = (BlobId(Uuid::from_u128(1)), 0);
+        let k_extras = (BlobId(Uuid::from_u128(2)), 0);
+        metas.insert(k_plain, (1, Arc::new(plain)));
+        metas.insert(k_extras, (1, Arc::new(with_extras)));
+        assert_eq!(metas.weight(), w_plain + w_extras);
+        let shrunk = w_plain * 2;
+        metas.set_capacity(shrunk);
+        assert_eq!(metas.capacity(), shrunk);
+        assert_eq!(metas.get(&k_extras), None);
+        assert_eq!(
+            metas.weight(),
+            if metas.get(&k_plain).is_some() {
+                w_plain
+            } else {
+                0
+            }
+        );
     }
 }
