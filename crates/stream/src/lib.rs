@@ -1305,14 +1305,17 @@ impl SegmentReader {
             .is_some_and(|v| matches!(v.stage, Stage::Pipeline | Stage::Reply | Stage::Transfer));
         let later_finished = self.pending.iter().skip(1).any(|f| f.task.is_finished());
         let pacing = view.is_some_and(|v| v.pacing);
-        let unpaced_elapsed =
-            total_elapsed.saturating_sub(view.map_or(Duration::ZERO, |v| v.paced));
+        // Measure unpaced provider-wire time over the active provider attempt (`from`),
+        // excluding local gate/admission/budget/permit waits and local bandwidth pacing,
+        // while keeping paused-clock test determinism via `total_elapsed`.
+        let wire_elapsed = view
+            .map_or(Duration::ZERO, |v| v.wire_elapsed)
+            .min(total_elapsed);
         // When a later segment in this window already finished on another connection, the
-        // provider is not uniformly slow: a head still in flight past `delay` (excluding
-        // local bandwidth pacing) is a slow outlier, even if bytes are trickling in or it
-        // crossed multiple stages.
+        // provider is not uniformly slow: a head still on the wire past `delay` is a slow
+        // outlier, even if bytes are trickling in or it crossed multiple wire stages.
         let slow_outlier =
-            later_finished && !ineligible && !cooling && !pacing && unpaced_elapsed >= delay;
+            later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
         // With nothing behind the head (end of file) there is no later arrival to wait for.
         let later = self.pending.len() == 1 || later_finished;
         if slow_outlier
@@ -1374,7 +1377,7 @@ impl SegmentReader {
             let wait_for = if later_finished && !pacing {
                 threshold
                     .saturating_sub(stalled_for)
-                    .min(delay.saturating_sub(unpaced_elapsed))
+                    .min(delay.saturating_sub(wire_elapsed))
             } else {
                 threshold.saturating_sub(stalled_for)
             };
