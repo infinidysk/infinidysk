@@ -708,10 +708,7 @@ impl Maintenance {
                     always_scheduled: job.always_scheduled(),
                     has_dry_run: job.has_dry_run(),
                     unavailable_reason,
-                    report: state.reports.get(&job).cloned().map(|mut r| {
-                        r.files = Vec::new();
-                        r
-                    }),
+                    report: state.reports.get(&job).map(MaintenanceReport::header),
                 }
             })
             .collect();
