@@ -37,7 +37,7 @@ use crate::admin::{Admin, Fail};
 
 mod idle_trim;
 pub(crate) mod unread;
-use idle_trim::{IdleTrim, TrimRecord};
+use idle_trim::{IdleTrim, ReleaseOutcome, TrimRecord};
 use unread::Unread;
 
 const SAMPLE_EVERY: Duration = Duration::from_secs(2);
@@ -64,6 +64,13 @@ const TOP_APPS: usize = 20;
 const STALL_WARN_MS: u64 = 30_000;
 /// Stalls logged one by one per sample; the rest are summed up.
 const STALL_DETAILS: usize = 3;
+/// Baseline non-cache process memory assumed when checking settings against a memory limit:
+/// binary, SQLite, provider connections, and allocator headroom.
+const MEMORY_BASELINE_BYTES: u64 = 150_000_000;
+/// Warn when configured working set or live anonymous memory exceeds this share of the limit.
+const MEMORY_WARN_PERCENT: u64 = 85;
+/// Minimum interval between live container anonymous memory pressure warnings.
+const MEMORY_PRESSURE_WARN_EVERY: Duration = Duration::from_mins(15);
 
 /// What the sampler reads.
 pub struct Sources {
@@ -129,6 +136,8 @@ struct Sampled {
     trim_released_bytes: u64,
     /// Most recent idle trims, oldest first, capped at [`MAX_TRIM_HISTORY`].
     trims: VecDeque<TrimRecord>,
+    /// When the last container anonymous memory pressure warning was logged.
+    last_anon_pressure_warn: Option<Instant>,
 }
 
 #[derive(Clone, Default)]
@@ -250,9 +259,13 @@ struct Resources {
     memory_limit_bytes: u64,
     /// Whether `memory_limit_bytes` is a cgroup limit rather than the host's memory.
     memory_limited: bool,
-    /// Raw finite `memory.max` from the cgroup, even when equal to or above host memory.
+    /// Raw finite `memory.max` from the leaf cgroup, even when equal to or above host memory.
     #[serde(skip)]
     cgroup_memory_max_bytes: Option<u64>,
+    /// Most pressured `(anon_bytes, limit_bytes)` pair across the leaf cgroup and any visible
+    /// ancestor enforcing a finite `memory.max` below host memory.
+    #[serde(skip)]
+    cgroup_limit_pressure: Option<(u64, u64)>,
     /// Sum of the segment lengths the in-memory cache holds, not capped like
     /// `memory_segment_cache_bytes`. Logical bytes, not resident memory.
     segment_cache_logical_bytes: u64,
@@ -1123,9 +1136,7 @@ impl Metrics {
         let mut minute = now_ms() / MINUTE_MS;
         self.state().pending_minute = minute * MINUTE_MS;
         let mut pruned = None;
-        let mut idle_trim = (infinidysk_allocator::SUPPORTED
-            && infinidysk_core::experiment(crate::config::IDLE_MEMORY_TRIM))
-        .then(IdleTrim::default);
+        let mut idle_trim = infinidysk_allocator::SUPPORTED.then(IdleTrim::default);
         loop {
             tokio::select! {
                 () = cancel.cancelled() => break,
@@ -1133,10 +1144,25 @@ impl Metrics {
             }
             self.refresh_slow(Instant::now()).await;
             if let Some(sampled_at) = self.sample(idle_trim.as_mut()) {
-                if let Some(record) = idle_trim::release(sampled_at, cancel.clone()).await {
-                    self.record_trim(record);
-                } else {
-                    idle_trim = Some(IdleTrim::AfterWork);
+                match idle_trim::release(
+                    sampled_at,
+                    cancel.clone(),
+                    idle_trim::TRIM_OVERHEAD_THRESHOLD,
+                )
+                .await
+                {
+                    ReleaseOutcome::Trimmed(record) => {
+                        self.record_trim(record);
+                        if let Some(idle) = &mut idle_trim {
+                            idle.mark_trimmed(Instant::now());
+                        }
+                    }
+                    ReleaseOutcome::SkippedBelowThreshold => {}
+                    ReleaseOutcome::Aborted => {
+                        if let Some(idle) = &mut idle_trim {
+                            idle.rearm();
+                        }
+                    }
                 }
             }
             let now = now_ms();
@@ -1271,6 +1297,16 @@ impl Metrics {
                 }
                 state.resources.push_back(ResourceSample::of(at, &r));
                 state.resources_unavailable = None;
+                if let Some((anon_bytes, limit_bytes)) =
+                    check_anon_pressure(&r, &mut state.last_anon_pressure_warn, now)
+                {
+                    warn!(
+                        anon_mb = anon_bytes / 1_000_000,
+                        limit_mb = limit_bytes / 1_000_000,
+                        reason = "container anonymous memory exceeded 85% of memory.max",
+                        "container memory pressure is high; lower read-ahead or memory cache settings or raise the container memory limit"
+                    );
+                }
                 (Some(r), None)
             }
             Err(reason) => {
@@ -1479,15 +1515,9 @@ impl Metrics {
             .iter()
             .map(|d| get(&format!("served.{}", d.label())))
             .sum();
-        // Only counters that moved bytes are work: an ended read that served and fetched
-        // nothing (a metadata probe the kernel page cache answered) is not, and neither
-        // is a health or queue counter ticking without a fetch.
-        let interval_work = idle_trim.is_some()
-            && deltas.keys().any(|k| {
-                k.starts_with("served.")
-                    || (k.starts_with("p.") && k.rsplit('.').next() == Some("bytes"))
-                    || matches!(*k, "cache.memory_hits" | "cache.disk_hits" | "cache.joined")
-            });
+        // Only playback, import and cache traffic count as foreground work; routine
+        // background health checks must not starve idle memory trimming.
+        let interval_work = idle_trim.is_some() && deltas.keys().any(|k| is_foreground_work_key(k));
         state.last = totals;
         if state.minute.len() == SAMPLES_PER_MINUTE {
             state.minute.pop_front();
@@ -1564,11 +1594,12 @@ impl Metrics {
                 || view.maintenance.is_some()
                 || view.article_bytes != 0
                 || view.budget_waiters != 0
-                || view
-                    .providers
-                    .iter()
-                    .any(|p| p.busy != 0 || p.connecting != 0);
-            idle.sample(now, busy)
+                // Routine health check decodes do not reset the quiet timer.
+                || infinidysk_nntp::decoding_foreground_article_bytes() != 0;
+            let overhead_high = slow
+                .and_then(slow_allocator_overhead)
+                .is_some_and(|bytes| bytes >= idle_trim::TRIM_OVERHEAD_THRESHOLD);
+            idle.sample(now, busy, overhead_high)
         });
         self.live.send_replace(Arc::new(view));
         trim_due.then_some(now)
@@ -2870,8 +2901,257 @@ pub async fn get_prometheus(State(admin): State<Arc<Admin>>) -> Response {
         .into_response()
 }
 
-/// infinidysk's cgroup v2 directory and the host's memory.
+/// Counter keys that count as foreground work for idle memory trimming.
+///
+/// Playback, imports and cache traffic reset the idle timer; routine background health
+/// checks (`p.<key>.health.bytes`) do not starve trimming.
+fn is_foreground_work_key(key: &str) -> bool {
+    key.starts_with("served.")
+        || (key.starts_with("p.")
+            && (key.ends_with(".stream.bytes") || key.ends_with(".queue.bytes")))
+        || matches!(
+            key,
+            "cache.memory_hits" | "cache.disk_hits" | "cache.joined"
+        )
+}
+
+/// Resident anonymous memory plus swap above glibc's live `in_use_bytes`.
+fn allocator_overhead_bytes(process: ProcessMemory, allocator: AllocatorMemory) -> Option<u64> {
+    let anon = process.rss_anon_bytes?;
+    let swap = process.swap_bytes.unwrap_or(0);
+    Some(
+        anon.saturating_add(swap)
+            .saturating_sub(allocator.in_use_bytes),
+    )
+}
+
+fn slow_allocator_overhead(slow: SlowRead) -> Option<u64> {
+    if !slow.process_readable {
+        return None;
+    }
+    allocator_overhead_bytes(slow.process, slow.allocator?)
+}
+
+/// Result of checking performance settings against the container or host memory limit.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MemoryBudgetWarning {
+    pub estimated_bytes: u64,
+    pub limit_bytes: u64,
+    pub container_limited: bool,
+    pub recommended_preset: Option<crate::config::Preset>,
+}
+
+/// Container or host memory limit in bytes, and whether a cgroup `memory.max` below host
+/// memory enforces it. Without cgroup v2 (for example on cgroup v1) the host memory from
+/// `/proc/meminfo` is the limit. Returns `None` when host memory is unreadable (outside
+/// Linux).
+#[must_use]
+pub fn cgroup_memory_limit() -> Option<(u64, bool)> {
+    let host_memory = host_memory_bytes()?;
+    let max = Cgroup::find()
+        .ok()
+        .and_then(|cgroup| effective_memory_max(&cgroup.dir, &cgroup.root));
+    Some(memory_limit(host_memory, max))
+}
+
+/// The tighter of host memory and a cgroup `memory.max`, and whether the cgroup limit is
+/// the tighter one.
+fn memory_limit(host_memory: u64, max: Option<u64>) -> (u64, bool) {
+    let limit_bytes = max.map_or(host_memory, |m| m.min(host_memory));
+    let container_limited = max.is_some_and(|m| m < host_memory);
+    (limit_bytes, container_limited)
+}
+
+/// `MemTotal` from `/proc/meminfo` in bytes.
+fn host_memory_bytes() -> Option<u64> {
+    fs::read_to_string("/proc/meminfo")
+        .ok()
+        .as_deref()
+        .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
+}
+
+fn estimated_working_set_bytes(
+    tuning: &crate::config::Tuning,
+    preset: crate::config::Preset,
+) -> u64 {
+    const MB: u64 = 1_000_000;
+    let read_ahead = u64::from(tuning.read_ahead_memory_mb).saturating_mul(MB);
+    let mem_cache = if tuning.memory_cache_enabled {
+        u64::from(tuning.memory_cache_mb).saturating_mul(MB)
+    } else {
+        0
+    };
+    read_ahead
+        .saturating_add(mem_cache)
+        .saturating_add(preset.meta_cache_bytes())
+        .saturating_add(MEMORY_BASELINE_BYTES)
+}
+
+/// Checks whether configured read-ahead, memory cache and metadata cache working set exceed
+/// 85% of `limit_bytes`, recommending the highest-performance preset that fits.
+#[must_use]
+pub fn check_memory_budget(
+    tuning: &crate::config::Tuning,
+    preset: crate::config::Preset,
+    limit_bytes: u64,
+    container_limited: bool,
+) -> Option<MemoryBudgetWarning> {
+    if limit_bytes == 0 {
+        return None;
+    }
+    let safe_bytes = (limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
+    let estimated_bytes = estimated_working_set_bytes(tuning, preset);
+    if estimated_bytes <= safe_bytes {
+        return None;
+    }
+    let recommended_preset = [
+        crate::config::Preset::MaxPlayback,
+        crate::config::Preset::Balanced,
+        crate::config::Preset::LowResources,
+    ]
+    .into_iter()
+    .find(|&candidate| estimated_working_set_bytes(&candidate.tuning(), candidate) <= safe_bytes);
+    Some(MemoryBudgetWarning {
+        estimated_bytes,
+        limit_bytes,
+        container_limited,
+        recommended_preset,
+    })
+}
+
+/// Logs one warning when performance settings exceed 85% of the detected memory limit.
+pub fn warn_memory_budget(tuning: &crate::config::Tuning, preset: crate::config::Preset) {
+    let Some((limit_bytes, container_limited)) = cgroup_memory_limit() else {
+        return;
+    };
+    let Some(warning) = check_memory_budget(tuning, preset, limit_bytes, container_limited) else {
+        return;
+    };
+    let reason = if warning.container_limited {
+        "configured memory settings exceed 85% of the container memory limit"
+    } else {
+        "configured memory settings exceed 85% of host memory"
+    };
+    warn!(
+        estimated_mb = warning.estimated_bytes / 1_000_000,
+        limit_mb = warning.limit_bytes / 1_000_000,
+        recommended_preset = warning.recommended_preset.map(crate::config::Preset::label),
+        reason,
+        "configured memory settings may cause out-of-memory kills; lower read-ahead or memory cache settings or raise the memory limit"
+    );
+}
+
+/// Checks whether container anonymous memory exceeds 85% of `memory.max`, rate-limited to
+/// one warning per [`MEMORY_PRESSURE_WARN_EVERY`].
+fn check_anon_pressure(
+    resources: &Resources,
+    last_warn: &mut Option<Instant>,
+    now: Instant,
+) -> Option<(u64, u64)> {
+    if !resources.memory_limited {
+        return None;
+    }
+    let (anon, limit_bytes) = resources.cgroup_limit_pressure?;
+    if limit_bytes == 0 {
+        return None;
+    }
+    let threshold = (limit_bytes / 100).saturating_mul(MEMORY_WARN_PERCENT);
+    if anon <= threshold {
+        return None;
+    }
+    if last_warn
+        .is_some_and(|prev| now.saturating_duration_since(prev) < MEMORY_PRESSURE_WARN_EVERY)
+    {
+        return None;
+    }
+    *last_warn = Some(now);
+    Some((anon, limit_bytes))
+}
+
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` in bytes.
+fn effective_memory_max(dir: &Path, root: &Path) -> Option<u64> {
+    let mut best: Option<u64> = None;
+    for ancestor in dir.ancestors() {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+        {
+            best = Some(best.map_or(max, |cur| cur.min(max)));
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    best
+}
+
+/// Walks `dir` and its visible ancestors up to `root`, returning the tightest finite
+/// `memory.max` and the highest-pressure `(anon, limit)` pair among all visible cgroups
+/// enforcing a finite `memory.max` below `host_memory`.
+fn read_cgroup_limits(
+    dir: &Path,
+    root: &Path,
+    leaf_max: Option<u64>,
+    leaf_anon: Option<u64>,
+    host_memory: u64,
+) -> (Option<u64>, Option<(u64, u64)>) {
+    let mut tightest = leaf_max;
+    let mut worst: Option<(u64, u64)> = None;
+    let mut consider = |limit_bytes: u64, anon: Option<u64>| {
+        if limit_bytes == 0 || limit_bytes >= host_memory {
+            return;
+        }
+        let Some(anon) = anon else {
+            return;
+        };
+        let replace = worst.is_none_or(|(best_anon, best_limit)| {
+            u128::from(anon) * u128::from(best_limit)
+                > u128::from(best_anon) * u128::from(limit_bytes)
+        });
+        if replace {
+            worst = Some((anon, limit_bytes));
+        }
+    };
+    if let Some(max) = leaf_max {
+        consider(max, leaf_anon);
+    }
+    if dir == root {
+        return (tightest, worst);
+    }
+    for ancestor in dir.ancestors().skip(1) {
+        if !ancestor.starts_with(root) {
+            break;
+        }
+        if let Some(max) = fs::read_to_string(ancestor.join("memory.max"))
+            .ok()
+            .as_deref()
+            .and_then(limit)
+        {
+            tightest = Some(tightest.map_or(max, |cur| cur.min(max)));
+            if max > 0 && max < host_memory {
+                let anon = fs::read_to_string(ancestor.join("memory.stat"))
+                    .ok()
+                    .as_deref()
+                    .and_then(|s| stat_field(s, "anon"))
+                    .or(leaf_anon);
+                consider(max, anon);
+            }
+        }
+        if ancestor == root {
+            break;
+        }
+    }
+    (tightest, worst)
+}
+
+/// infinidysk's cgroup v2 directory, the visible cgroup mount root, and the host's memory.
 struct Cgroup {
+    root: PathBuf,
     dir: PathBuf,
     host_memory: u64,
 }
@@ -2901,12 +3181,12 @@ impl Cgroup {
             .into_iter()
             .find(|d| d.join("memory.current").is_file())
             .ok_or("The cgroup memory controller is not available to this process.")?;
-        let host_memory = fs::read_to_string("/proc/meminfo")
-            .ok()
-            .as_deref()
-            .and_then(|meminfo| kb_field(meminfo, "MemTotal"))
-            .ok_or("/proc/meminfo has no MemTotal.")?;
-        Ok(Self { dir, host_memory })
+        let host_memory = host_memory_bytes().ok_or("/proc/meminfo has no MemTotal.")?;
+        Ok(Self {
+            root: root.to_owned(),
+            dir,
+            host_memory,
+        })
     }
 
     /// CPU time used so far in microseconds, and resources without `cpu_cores`, the segment
@@ -2922,7 +3202,10 @@ impl Cgroup {
             limit(&read("memory.current")?).ok_or("cgroup memory.current is not a number.")?;
         let stat = read("memory.stat")?;
         let cache = kernel_cache(&stat).min(current);
-        let max = limit(&read("memory.max")?);
+        let leaf_max = limit(&read("memory.max")?);
+        let leaf_anon = stat_field(&stat, "anon");
+        let (effective_max, cgroup_limit_pressure) =
+            read_cgroup_limits(&self.dir, &self.root, leaf_max, leaf_anon, self.host_memory);
         // cpu.max is missing when the cpu controller is not delegated.
         let quota = read("cpu.max").ok().as_deref().and_then(cpu_quota);
         let parallel = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
@@ -2932,6 +3215,7 @@ impl Cgroup {
             Some(q) if parallel >= q.floor().max(1.0) => q,
             _ => parallel,
         };
+        let (memory_limit_bytes, memory_limited) = memory_limit(self.host_memory, effective_max);
         Ok((
             usec,
             Resources {
@@ -2941,12 +3225,13 @@ impl Cgroup {
                 memory_segment_cache_bytes: 0,
                 memory_segment_cache_limit_bytes: 0,
                 memory_kernel_cache_bytes: cache,
-                memory_limit_bytes: max.map_or(self.host_memory, |m| m.min(self.host_memory)),
-                memory_limited: max.is_some_and(|m| m < self.host_memory),
-                cgroup_memory_max_bytes: max,
+                memory_limit_bytes,
+                memory_limited,
+                cgroup_memory_max_bytes: leaf_max,
+                cgroup_limit_pressure,
                 segment_cache_logical_bytes: 0,
                 segment_cache_capacity_bytes: 0,
-                cgroup_anon_bytes: stat_field(&stat, "anon"),
+                cgroup_anon_bytes: leaf_anon,
                 cgroup_file_bytes: stat_field(&stat, "file"),
                 cgroup_kernel_bytes: stat_field(&stat, "kernel"),
                 cgroup_sock_bytes: stat_field(&stat, "sock"),
@@ -3303,6 +3588,7 @@ mod tests {
              slab_reclaimable 512\nslab_unreclaimable 64\nsock 16\n",
         );
         let cgroup = Cgroup {
+            root: dir.clone(),
             dir: dir.clone(),
             host_memory: 1 << 40,
         };
@@ -3570,6 +3856,7 @@ mod tests {
 
         let host_memory = 4_000_000_000_u64;
         let cgroup = Cgroup {
+            root: dir.clone(),
             dir: dir.clone(),
             host_memory,
         };
@@ -3803,5 +4090,256 @@ mod tests {
                 ("health", 7, 0, 0)
             ]
         );
+    }
+
+    #[test]
+    fn foreground_work_keys_exclude_background_health_traffic() {
+        for key in [
+            "served.fuse",
+            "served.webdav",
+            "served.strm",
+            "p.news.stream.bytes",
+            "p.my.provider.queue.bytes",
+            "cache.memory_hits",
+            "cache.disk_hits",
+            "cache.joined",
+        ] {
+            assert!(is_foreground_work_key(key), "expected foreground: {key}");
+        }
+        for key in [
+            "p.news.health.bytes",
+            "p.my.provider.health.bytes",
+            "p.news.health.retrieved",
+            "p.news.trips",
+            "health.healthy",
+            "cache.misses",
+        ] {
+            assert!(!is_foreground_work_key(key), "expected background: {key}");
+        }
+    }
+
+    #[test]
+    fn slow_allocator_overhead_adds_swap_and_subtracts_live_heap() {
+        let now = Instant::now();
+        let make =
+            |readable: bool, anon: Option<u64>, swap: Option<u64>, in_use: Option<u64>| SlowRead {
+                at: now,
+                cgroup_swap_bytes: None,
+                process: ProcessMemory {
+                    rss_anon_bytes: anon,
+                    swap_bytes: swap,
+                    ..ProcessMemory::default()
+                },
+                process_readable: readable,
+                allocator: in_use.map(|in_use_bytes| AllocatorMemory {
+                    at: 1,
+                    in_use_bytes,
+                    arena_bytes: in_use_bytes,
+                    mmapped_bytes: 0,
+                    mmapped_blocks: 0,
+                    free_bytes: 0,
+                    sample_ms: 0,
+                }),
+            };
+        assert_eq!(
+            slow_allocator_overhead(make(
+                true,
+                Some(200_000_000),
+                Some(10_000_000),
+                Some(120_000_000)
+            )),
+            Some(90_000_000)
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(true, Some(50_000_000), None, Some(80_000_000))),
+            Some(0)
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(false, Some(200_000_000), None, Some(100_000_000))),
+            None
+        );
+        assert_eq!(
+            slow_allocator_overhead(make(true, Some(200_000_000), None, None)),
+            None
+        );
+    }
+
+    #[test]
+    fn memory_limit_uses_host_memory_without_a_tighter_cgroup_limit() {
+        // No cgroup v2 `memory.max` (cgroup v1 or `max`): host memory is the limit.
+        assert_eq!(memory_limit(1_000_000_000, None), (1_000_000_000, false));
+        assert_eq!(
+            memory_limit(4_000_000_000, Some(1_000_000_000)),
+            (1_000_000_000, true)
+        );
+        assert_eq!(
+            memory_limit(1_000_000_000, Some(4_000_000_000)),
+            (1_000_000_000, false)
+        );
+    }
+
+    #[test]
+    fn memory_budget_check_warns_above_85_percent_and_recommends_fitting_preset() {
+        use crate::config::Preset;
+
+        // Balanced default = 600 + 600 + 64 + 150 = 1,414 MB.
+        let balanced = Preset::Balanced.tuning();
+        assert_eq!(
+            check_memory_budget(&balanced, Preset::Balanced, 2_000_000_000, true),
+            None
+        );
+        let warn_1g = check_memory_budget(&balanced, Preset::Balanced, 1_000_000_000, true)
+            .expect("balanced exceeds 85% of 1 GB");
+        assert_eq!(warn_1g.estimated_bytes, 1_414_000_000);
+        assert_eq!(warn_1g.recommended_preset, Some(Preset::LowResources));
+
+        // Disabling memory cache brings Balanced down to 814 MB (<= 850 MB for 1 GB).
+        let mut no_mem_cache = balanced;
+        no_mem_cache.memory_cache_enabled = false;
+        assert_eq!(
+            check_memory_budget(&no_mem_cache, Preset::Balanced, 1_000_000_000, true),
+            None
+        );
+
+        // MaxPlayback default = 2000 + 1250 + 128 + 150 = 3,528 MB -> recommends Balanced on 3 GB.
+        let max_pb = Preset::MaxPlayback.tuning();
+        let warn_3g = check_memory_budget(&max_pb, Preset::MaxPlayback, 3_000_000_000, true)
+            .expect("max_playback exceeds 85% of 3 GB");
+        assert_eq!(warn_3g.recommended_preset, Some(Preset::Balanced));
+
+        // Very tight limit where even LowResources (416 MB) cannot fit.
+        let low = Preset::LowResources.tuning();
+        let warn_tiny = check_memory_budget(&low, Preset::LowResources, 400_000_000, true)
+            .expect("low_resources exceeds 85% of 400 MB");
+        assert_eq!(warn_tiny.recommended_preset, None);
+    }
+
+    #[test]
+    fn anon_pressure_warns_only_for_limited_containers_with_cooldown() {
+        let start = Instant::now();
+        let mut last_warn = None;
+        let mut resources = Resources {
+            cpu_cores: None,
+            cpu_limit_cores: 4.0,
+            memory_process_bytes: 0,
+            memory_segment_cache_bytes: 0,
+            memory_segment_cache_limit_bytes: 0,
+            memory_kernel_cache_bytes: 0,
+            memory_limit_bytes: 1_000_000_000,
+            memory_limited: false,
+            cgroup_memory_max_bytes: None,
+            cgroup_limit_pressure: Some((900_000_000, 1_000_000_000)),
+            segment_cache_logical_bytes: 0,
+            segment_cache_capacity_bytes: 0,
+            cgroup_anon_bytes: Some(900_000_000),
+            cgroup_file_bytes: None,
+            cgroup_kernel_bytes: None,
+            cgroup_sock_bytes: None,
+            cgroup_slab_bytes: None,
+            cgroup_slab_reclaimable_bytes: None,
+            cgroup_anon_thp_bytes: None,
+            cgroup_shmem_bytes: None,
+            cgroup_swap_bytes: None,
+            memory_events: None,
+            memory_pressure: None,
+            process_memory: ProcessMemory::default(),
+        };
+        // Unlimited host: no warning.
+        assert_eq!(check_anon_pressure(&resources, &mut last_warn, start), None);
+
+        // Limited container above 85% triggers once, then respects 15-minute cooldown.
+        resources.memory_limited = true;
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start),
+            Some((900_000_000, 1_000_000_000))
+        );
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(14)),
+            None
+        );
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(15)),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // At or below 85% does not warn.
+        resources.cgroup_limit_pressure = Some((850_000_000, 1_000_000_000));
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, start + Duration::from_mins(35)),
+            None
+        );
+    }
+
+    #[test]
+    fn parent_cgroup_memory_limit_drives_startup_budget_and_live_pressure() {
+        use crate::config::Preset;
+
+        let root = std::env::temp_dir().join(format!("infinidysk-cgparent-{}", Uuid::new_v4()));
+        let slice = root.join("system.slice");
+        let leaf = slice.join("infinidysk.service");
+        fs::create_dir_all(&leaf).expect("temp dir is writable");
+        fs::write(leaf.join("cpu.stat"), "usage_usec 10\n").expect("writable");
+        fs::write(leaf.join("memory.current"), "450000000\n").expect("writable");
+        fs::write(leaf.join("memory.stat"), "anon 400000000\nfile 50000000\n").expect("writable");
+        fs::write(leaf.join("memory.max"), "max\n").expect("writable");
+        // Parent slice enforces 1 GB with 900 MB total anonymous usage (self + siblings).
+        fs::write(slice.join("memory.max"), "1000000000\n").expect("writable");
+        fs::write(slice.join("memory.stat"), "anon 900000000\nfile 50000000\n").expect("writable");
+
+        // Startup budget path walks ancestors up to `root`.
+        let effective = effective_memory_max(&leaf, &root);
+        assert_eq!(effective, Some(1_000_000_000));
+        let (limit_bytes, limited) = memory_limit(16_000_000_000, effective);
+        assert_eq!((limit_bytes, limited), (1_000_000_000, true));
+        let budget_warn = check_memory_budget(
+            &Preset::Balanced.tuning(),
+            Preset::Balanced,
+            limit_bytes,
+            limited,
+        )
+        .expect("balanced exceeds 1 GB parent slice");
+        assert_eq!(budget_warn.recommended_preset, Some(Preset::LowResources));
+
+        // Live sampler uses the parent slice for effective limit and pressure, while keeping
+        // the raw leaf `memory.max` (`None`) separate for Prometheus.
+        let cgroup = Cgroup {
+            root: root.clone(),
+            dir: leaf.clone(),
+            host_memory: 16_000_000_000,
+        };
+        let (_, resources) = cgroup.read().expect("read leaf + parent cgroup");
+        assert!(resources.memory_limited);
+        assert_eq!(resources.memory_limit_bytes, 1_000_000_000);
+        assert_eq!(resources.cgroup_memory_max_bytes, None);
+        assert_eq!(resources.cgroup_anon_bytes, Some(400_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&resources, &mut last_warn, Instant::now()),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // Even with a tighter leaf limit at 80% (400 / 500 MB), live pressure still detects
+        // sibling pressure on the 1 GB parent slice at 90% (900 / 1,000 MB), while Prometheus
+        // exports the leaf's raw 500 MB limit.
+        fs::write(leaf.join("memory.max"), "500000000\n").expect("writable");
+        let (_, tight_leaf) = cgroup.read().expect("read tight leaf");
+        assert_eq!(tight_leaf.memory_limit_bytes, 500_000_000);
+        assert_eq!(tight_leaf.cgroup_memory_max_bytes, Some(500_000_000));
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&tight_leaf, &mut last_warn, Instant::now()),
+            Some((900_000_000, 1_000_000_000))
+        );
+
+        // Once the parent slice is also under 85% (700 / 1,000 MB), neither cgroup warns.
+        fs::write(slice.join("memory.stat"), "anon 700000000\nfile 50000000\n").expect("writable");
+        let (_, calm) = cgroup.read().expect("read calm leaf + parent");
+        let mut last_warn = None;
+        assert_eq!(
+            check_anon_pressure(&calm, &mut last_warn, Instant::now()),
+            None
+        );
+
+        fs::remove_dir_all(&root).expect("temp dir is removable");
     }
 }

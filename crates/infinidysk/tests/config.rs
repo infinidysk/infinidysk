@@ -976,19 +976,10 @@ fn path_and_proxy_errors_leave_the_value_out() {
 }
 
 #[test]
-fn idle_memory_trim_is_opt_in_and_survives_a_settings_round_trip() {
-    let enabled = |settings: &Settings| {
-        settings
-            .experiments
-            .iter()
-            .any(|name| name == "idle-memory-trim")
-    };
-    assert!(!enabled(&Settings::default()));
-    assert!(!enabled(&serde_json::from_str("{}").expect("old settings")));
+fn retired_idle_memory_trim_experiment_is_dropped_on_load() {
     let settings: Settings =
-        serde_json::from_str(r#"{"experiments":["idle-memory-trim"]}"#).expect("opt in");
-    let saved = serde_json::to_vec(&settings).expect("save");
-    assert!(enabled(&serde_json::from_slice(&saved).expect("reload")));
+        serde_json::from_str(r#"{"experiments":["idle-memory-trim"]}"#).expect("old settings");
+    assert_eq!(settings.experiments, Vec::<String>::new());
 }
 
 #[test]

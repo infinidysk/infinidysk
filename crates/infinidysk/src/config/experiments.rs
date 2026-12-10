@@ -11,14 +11,7 @@ pub struct Experiment {
     pub description: &'static str,
 }
 
-pub(crate) const IDLE_MEMORY_TRIM: &str = "idle-memory-trim";
-
-pub const EXPERIMENTS: [Experiment; 5] = [
-    Experiment {
-        name: IDLE_MEMORY_TRIM,
-        title: "Release unused memory when idle",
-        description: "On Linux, return unused memory to the OS after two minutes without playback or other work. The log shows the observed drop in process memory in MB. Keeps the segment cache. The next playback may take slightly longer to start.",
-    },
+pub const EXPERIMENTS: [Experiment; 4] = [
     Experiment {
         name: "par2-repair",
         title: "Repair original articles with PAR2",

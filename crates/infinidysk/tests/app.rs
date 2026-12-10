@@ -1360,7 +1360,7 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
     assert_eq!(code, "HTTP/1.1 200 OK");
     let mut view = serde_json::from_str::<Value>(&body).unwrap();
     assert!(
-        view["experiments"]
+        !view["experiments"]
             .as_array()
             .unwrap()
             .iter()
@@ -1415,9 +1415,9 @@ async fn serves_every_api_on_one_port_and_applies_settings_live() {
         }
     };
     let mut remote = settings.clone();
-    let mut trim = settings.clone();
-    trim["experiments"] = json!(["idle-memory-trim"]);
-    assert_eq!(restart_required(&trim).await, true);
+    let mut exp = settings.clone();
+    exp["experiments"] = json!(["win-floor"]);
+    assert_eq!(restart_required(&exp).await, true);
     assert_eq!(restart_required(&settings).await, false);
     remote["rclone_rc"] = json!({ "enabled": false, "url": format!("http://{rc}/") });
     assert_eq!(restart_required(&remote).await, false, "off stays off");

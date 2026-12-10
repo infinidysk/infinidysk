@@ -5,7 +5,7 @@ use std::collections::HashMap;
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,6 +33,12 @@ pub(crate) struct Posted {
 }
 /// Writes waiting for the writer; more are dropped, the cache is best effort.
 const QUEUED_WRITES: usize = 64;
+/// Maximum article bytes queued for ordinary [`Disk::offer`] writes; additional offers are
+/// skipped even when fewer than [`QUEUED_WRITES`] large articles are queued.
+///
+/// Rare [`Disk::replace`] writes still wait rather than dropping (so a wrong on-disk copy is
+/// not left behind) and charge the same counter so ordinary offers back off while they drain.
+const QUEUED_WRITE_BYTES: usize = 64_000_000;
 /// Eviction frees down to this share of the size limit, so it runs in batches.
 const EVICT_TO_PERCENT: u64 = 90;
 /// Left free on the volume no matter the size limit.
@@ -63,6 +69,8 @@ pub(crate) struct Disk {
     max_age_secs: AtomicU64,
     index: Mutex<Index>,
     writes: mpsc::Sender<Write>,
+    queued_bytes: Arc<AtomicUsize>,
+    max_queued_bytes: usize,
     /// Ends this run's unfinished writes, which the scan running alongside must keep.
     tmp_suffix: String,
     indexing: AtomicBool,
@@ -221,6 +229,8 @@ impl Disk {
                 max_age_secs: AtomicU64::new(max_age_secs),
                 index: Mutex::default(),
                 writes,
+                queued_bytes: Arc::new(AtomicUsize::new(0)),
+                max_queued_bytes: QUEUED_WRITE_BYTES,
                 tmp_suffix,
                 indexing: AtomicBool::new(true),
                 written: AtomicU64::new(0),
@@ -287,12 +297,17 @@ impl Disk {
     }
 
     /// Queues `data`, posted as `posted` says, for writing unless a file for the article
-    /// exists; dropped when the writer is behind.
+    /// exists; dropped when the writer is behind by count or queued bytes.
     pub(crate) fn offer(&self, message_id: &str, posted: Posted, data: Bytes) {
         if self.lock().entries.contains_key(&key(message_id)) {
             return;
         }
-        if self.queue(message_id, posted, data, false).is_err() {
+        let Some(queued) = try_reserve_bytes(&self.queued_bytes, data.len(), self.max_queued_bytes)
+        else {
+            self.skipped.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
+        if self.queue(message_id, posted, data, false, queued).is_err() {
             self.skipped.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -302,9 +317,12 @@ impl Disk {
     /// The single writer orders it with offers for the same article: an offer queued
     /// before it is overwritten, and one queued after it finds the file and is dropped.
     /// When the writer is behind, the replacement waits for room instead of being
-    /// dropped. Removing the file here instead would race the writer.
+    /// dropped (bypassing [`QUEUED_WRITE_BYTES`], which gates ordinary offers only, while
+    /// charging the same counter so offers back off). Removing the file here instead would
+    /// race the writer.
     pub(crate) fn replace(&self, message_id: &str, posted: Posted, data: Bytes) {
-        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true) {
+        let queued = force_reserve_bytes(&self.queued_bytes, data.len());
+        if let Err(TrySendError::Full(write)) = self.queue(message_id, posted, data, true, queued) {
             let writes = self.writes.clone();
             // ponytail: one task per replacement while the writer is behind; replacements
             // follow a passed-over copy, so they are rare.
@@ -318,12 +336,14 @@ impl Disk {
         posted: Posted,
         data: Bytes,
         replace: bool,
+        queued: QueuedBytes,
     ) -> Result<(), TrySendError<Write>> {
         let write = Write {
             message_id: message_id.into(),
             posted,
             data,
             replace,
+            _queued: queued,
         };
         self.writes.try_send(write)
     }
@@ -590,6 +610,49 @@ async fn scan(disk: Weak<Disk>, dir: PathBuf, ours: String) {
     }
 }
 
+/// Tracks article bytes queued in `Disk::writes` until the `Write` is processed or dropped.
+struct QueuedBytes {
+    bytes: usize,
+    counter: Arc<AtomicUsize>,
+}
+
+impl Drop for QueuedBytes {
+    fn drop(&mut self) {
+        self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
+    }
+}
+
+fn try_reserve_bytes(
+    counter: &Arc<AtomicUsize>,
+    bytes: usize,
+    limit: usize,
+) -> Option<QueuedBytes> {
+    let mut current = counter.load(Ordering::Relaxed);
+    loop {
+        let next = current.checked_add(bytes)?;
+        if next > limit {
+            return None;
+        }
+        match counter.compare_exchange_weak(current, next, Ordering::Relaxed, Ordering::Relaxed) {
+            Ok(_) => {
+                return Some(QueuedBytes {
+                    bytes,
+                    counter: Arc::clone(counter),
+                });
+            }
+            Err(actual) => current = actual,
+        }
+    }
+}
+
+fn force_reserve_bytes(counter: &Arc<AtomicUsize>, bytes: usize) -> QueuedBytes {
+    counter.fetch_add(bytes, Ordering::Relaxed);
+    QueuedBytes {
+        bytes,
+        counter: Arc::clone(counter),
+    }
+}
+
 /// A body queued for the writer.
 struct Write {
     message_id: Arc<str>,
@@ -597,6 +660,7 @@ struct Write {
     data: Bytes,
     /// Overwrites a file the article has; an offer never does.
     replace: bool,
+    _queued: QueuedBytes,
 }
 
 async fn write_behind(disk: Weak<Disk>, mut queue: mpsc::Receiver<Write>) {
@@ -963,6 +1027,55 @@ mod tests {
         disk.evict().await;
         let after = disk.stats();
         assert_eq!((after.items, after.evicted), (0, stats.written));
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn queued_write_bytes_enforces_cap_and_releases_on_drop() {
+        let counter = Arc::new(AtomicUsize::new(0));
+        let first = try_reserve_bytes(&counter, 40, 100).expect("fits");
+        let second = try_reserve_bytes(&counter, 60, 100).expect("fills cap");
+        assert_eq!(counter.load(Ordering::Relaxed), 100);
+        assert!(try_reserve_bytes(&counter, 1, 100).is_none());
+
+        // Replacements account for their bytes even above the offer cap so offers back off.
+        let forced = force_reserve_bytes(&counter, 25);
+        assert_eq!(counter.load(Ordering::Relaxed), 125);
+        drop(first);
+        assert_eq!(counter.load(Ordering::Relaxed), 85);
+        assert!(try_reserve_bytes(&counter, 20, 100).is_none());
+        drop(forced);
+        assert_eq!(counter.load(Ordering::Relaxed), 60);
+        let third = try_reserve_bytes(&counter, 40, 100).expect("room freed");
+        drop(second);
+        drop(third);
+        assert_eq!(counter.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn offer_skips_when_queued_bytes_cap_is_reached() {
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-bytecap-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        // Hold the full byte budget so offers must be skipped even while channel slots are free.
+        let hold = force_reserve_bytes(&disk.queued_bytes, QUEUED_WRITE_BYTES);
+        disk.offer(
+            "over@cap",
+            posted(0, 16),
+            Bytes::from_static(b"0123456789abcdef"),
+        );
+        assert_eq!(disk.stats().skipped, 1);
+        assert_eq!(
+            disk.queued_bytes.load(Ordering::Relaxed),
+            QUEUED_WRITE_BYTES
+        );
+
+        drop(hold);
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
+        disk.offer("under@cap", posted(0, 4), Bytes::from_static(b"body"));
+        until(|| disk.stats().items == 1).await;
+        assert_eq!(disk.queued_bytes.load(Ordering::Relaxed), 0);
         std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -485,6 +485,7 @@ pub async fn serve_with(
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
     let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
     let vfs = build_vfs(&db, &client, &cache, &tuning, &settings, fault_tx);
+    crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
         Arc::clone(&vfs),
         (boot.uid, boot.gid),
@@ -614,6 +615,7 @@ pub async fn serve_with(
             route: settings.network.provider_proxy.route().cloned(),
             proxy,
             generation: watch::Sender::new(0),
+            performance: settings.performance.clone(),
         })),
         quotas,
         bandwidth,
@@ -1096,6 +1098,7 @@ fn build_vfs(
         u64::from(tuning.read_ahead_mb) * MB,
         &settings.mount.dir,
     )
+    .with_meta_cache_bytes(settings.performance.preset.meta_cache_bytes())
     .with_cache(Arc::clone(cache))
     .with_report(Arc::new(move |id, version, index, fault| {
         // Fails only at shutdown, when nobody records damage anymore.
@@ -1400,7 +1403,7 @@ pub struct Live {
     handoff: Arc<crate::handoff::Writer>,
 }
 
-/// Provider settings in effect.
+/// Settings in effect, for detecting changes on live apply.
 struct Applied {
     providers: Vec<config::Provider>,
     /// The proxy settings while the proxy is on.
@@ -1409,6 +1412,7 @@ struct Applied {
     /// Counts route changes, so a measurement taken on an older route is never saved,
     /// even when the route changed back since.
     generation: watch::Sender<u64>,
+    performance: config::Performance,
 }
 
 impl Live {
@@ -1493,8 +1497,23 @@ impl Live {
             .set_read_ahead(u64::from(tuning.read_ahead_mb) * MB);
         self.dav
             .vfs
+            .set_meta_cache_bytes(settings.performance.preset.meta_cache_bytes());
+        self.dav
+            .vfs
             .set_gap_tolerance(settings.health.degraded_tolerance);
         self.cache.configure(&cache_config(&tuning)).await;
+        let performance_changed = {
+            let mut applied = self.applied.lock().unwrap_or_else(PoisonError::into_inner);
+            if applied.performance == settings.performance {
+                false
+            } else {
+                applied.performance.clone_from(&settings.performance);
+                true
+            }
+        };
+        if performance_changed {
+            crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
+        }
         Ok(())
     }
 

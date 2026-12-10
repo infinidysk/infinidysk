@@ -22,7 +22,10 @@ use std::pin::Pin;
 
 use bytes::Bytes;
 
-pub use article::{Body, Expect, MAX_DECODED_LEN, Placement, decoding_article_bytes};
+pub use article::{
+    Body, Expect, MAX_DECODED_LEN, Placement, decoding_article_bytes,
+    decoding_foreground_article_bytes,
+};
 pub use bandwidth::Bandwidth;
 pub use client::{BodySink, Client, Lease, Provider, ProviderBudget, RepairKey, RepairLookup};
 pub use connection::{

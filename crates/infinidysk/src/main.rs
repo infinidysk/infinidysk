@@ -15,8 +15,16 @@ use tokio_util::sync::CancellationToken;
 use tracing_subscriber::layer::SubscriberExt as _;
 use tracing_subscriber::util::SubscriberInitExt as _;
 
-#[tokio::main]
-async fn main() -> anyhow::Result<()> {
+fn main() -> anyhow::Result<()> {
+    // Tune glibc arenas and thresholds before Tokio spawns worker threads.
+    let allocator = infinidysk_allocator::configure();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run(allocator))
+}
+
+async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
     // Asked now: once an update or an admin replaces the file, the system no longer
     // knows this path.
     let exe = std::env::current_exe();
@@ -170,6 +178,14 @@ async fn main() -> anyhow::Result<()> {
         .with(capture)
         .init();
     tracing::info!(dir = %boot.home.display(), "using the config folder");
+    if infinidysk_allocator::SUPPORTED {
+        tracing::info!(
+            arena_max_applied = allocator.arena_max,
+            mmap_threshold_applied = allocator.mmap_threshold,
+            trim_threshold_applied = allocator.trim_threshold,
+            "configured glibc allocator defaults"
+        );
+    }
     if let Some(marker) = &settled {
         swap::log_settled(marker);
     }
