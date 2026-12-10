@@ -283,12 +283,12 @@ struct Held {
     permit: OwnedSemaphorePermit,
     bytes: u64,
     watch: Option<Arc<Watch>>,
-    budget_held: Arc<AtomicUsize>,
+    leased: Arc<AtomicUsize>,
 }
 
 impl Drop for Held {
     fn drop(&mut self) {
-        self.budget_held
+        self.leased
             .fetch_sub(self.permit.num_permits(), Ordering::Relaxed);
         if let Some(watch) = &self.watch {
             watch.release(self.bytes);
@@ -350,7 +350,7 @@ impl Lease {
                 permit,
                 bytes,
                 watch,
-                budget_held: budget.held,
+                leased: budget.held,
             }
         })
     }
