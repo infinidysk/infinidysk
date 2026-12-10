@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.7.4](https://github.com/infinidysk/infinidysk/compare/v1.7.3...v1.7.4) (2026-12-10)
+
+
+### Bug Fixes
+
+* **deps:** Bump the npm-patch group in /frontend with 3 updates ([#2167](https://github.com/infinidysk/infinidysk/issues/2167)) ([01006f8](https://github.com/infinidysk/infinidysk/commit/01006f8d4bbdc3055cc6148633ffc2bb71857726))
+
 ## [1.7.3](https://github.com/infinidysk/infinidysk/compare/v1.7.2...v1.7.3) (2026-12-02)
 
 
