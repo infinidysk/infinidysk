@@ -648,10 +648,21 @@ fn sweep(lane: &mut VecDeque<Waiter>) {
 struct AcquireCancel<'a> {
     downloads: &'a Arc<Downloads>,
     rx: Option<oneshot::Receiver<Permit>>,
+    queued: Option<(&'a Demand, u64)>,
 }
 
 impl Drop for AcquireCancel<'_> {
     fn drop(&mut self) {
+        if let Some((demand, id)) = self.queued.take() {
+            let mut state = demand.lock();
+            if state
+                .queued
+                .as_ref()
+                .is_some_and(|(w, qid)| *qid == id && w.as_ptr() == Arc::as_ptr(self.downloads))
+            {
+                state.queued = None;
+            }
+        }
         if let Some(rx) = self.rx.take() {
             drop(rx);
             if self.downloads.free_hint.load(Ordering::SeqCst) > 0 {
@@ -788,7 +799,7 @@ impl Downloads {
         request: Request<'_>,
         weight: usize,
     ) -> Option<Permit> {
-        let (rx, wake) = {
+        let (rx, wake, queued) = {
             let mut lanes = self.lock();
             lanes.prune_fronts();
             let mut lane = match request {
@@ -805,6 +816,7 @@ impl Downloads {
                 return Some(Permit(Some(Arc::clone(self)), weight));
             }
             let mut id = 0;
+            let mut queued = None;
             if let Request::Stream(demand) = request {
                 // Lock order is strictly `lanes` -> `demand.state`. `Demand::block` and
                 // `dec_blocker` drop `demand.state` before calling `Downloads::sync_lane`.
@@ -824,6 +836,7 @@ impl Downloads {
                 id = lanes.next_id;
                 lanes.next_id += 1;
                 state.queued = Some((Arc::downgrade(self), id));
+                queued = Some((demand, id));
                 drop(state);
             }
             let (tx, rx) = oneshot::channel();
@@ -832,7 +845,7 @@ impl Downloads {
             queue.push_back(Waiter { id, weight, tx });
             let wake = lanes.free() > 0 && lanes.can_dispatch_front();
             drop(lanes);
-            (rx, wake)
+            (rx, wake, queued)
         };
         if wake {
             Arc::clone(self).release(0);
@@ -840,6 +853,7 @@ impl Downloads {
         let mut cancel = AcquireCancel {
             downloads: self,
             rx: Some(rx),
+            queued,
         };
         let permit = cancel.rx.as_mut().expect("just set").await.ok();
         cancel.rx = None;
@@ -1616,5 +1630,53 @@ mod tests {
             .unwrap();
         assert_eq!(downloads.background_snapshot(), (4, true, 8));
         drop(stream);
+    }
+
+    #[tokio::test]
+    async fn queued_demand_is_cleared_after_permit_grant_and_cancel() {
+        let downloads = Downloads::new(1);
+        let held = downloads.acquire(Request::Blocking, 1).await.unwrap();
+
+        // Grant path: once a queued stream waiter gets its permit, `queued` is cleared.
+        let demand = Demand::read_ahead();
+        let waiter = tokio::spawn({
+            let downloads = Arc::clone(&downloads);
+            let demand = demand.clone();
+            async move { downloads.acquire(Request::Stream(&demand), 1).await }
+        });
+        tokio::time::timeout(std::time::Duration::from_millis(200), async {
+            while demand.lock().queued.is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("waiter queues while the sole permit is held");
+
+        drop(held);
+        let permit = tokio::time::timeout(std::time::Duration::from_millis(200), waiter)
+            .await
+            .expect("queued waiter receives the released permit")
+            .unwrap()
+            .expect("downloads stays open");
+        assert!(
+            demand.lock().queued.is_none(),
+            "DemandState::queued must be cleared once the permit is granted"
+        );
+
+        // Cancel path: dropping a queued acquire future also clears `queued`.
+        let cancelled_demand = Demand::read_ahead();
+        let mut cancel_fut = Box::pin(downloads.acquire(Request::Stream(&cancelled_demand), 1));
+        tokio::select! {
+            biased;
+            _ = &mut cancel_fut => panic!("permit is still held"),
+            () = tokio::task::yield_now() => {}
+        }
+        assert!(cancelled_demand.lock().queued.is_some());
+        drop(cancel_fut);
+        assert!(
+            cancelled_demand.lock().queued.is_none(),
+            "DemandState::queued must be cleared when a queued acquire is cancelled"
+        );
+        drop(permit);
     }
 }
