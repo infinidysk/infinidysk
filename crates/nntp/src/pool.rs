@@ -1618,6 +1618,7 @@ impl Pool {
                                 .any(|&avoid| avoid != Some(idle.link.id))
                         });
                 let start = state.next_pick;
+                let pick_now = infinidysk_core::wait::now_ns();
                 let best = state
                     .workers
                     .iter()
@@ -1626,9 +1627,17 @@ impl Pool {
                     .min_by_key(|&(i, w)| {
                         let load = w.load.load(Ordering::Relaxed);
                         let avoided = avoid_connection == Some(w.link.id);
-                        let stalled = w.link.is_suspected_stalled(stall_age);
+                        let stalled = w.link.is_suspected_stalled_at(pick_now, stall_age);
                         let yield_idle = reserve_for_fresh && load == 0;
-                        let tie = (i + n - (start % n)) % n;
+                        // Prefer the lowest-index healthy idle socket (matching v2.1.0) so
+                        // low-concurrency bursts reuse warm TCP congestion windows under
+                        // Linux tcp_slow_start_after_idle without favoring slow finishers;
+                        // rotate only when pipelining onto busy sockets (load > 0).
+                        let tie = if load == 0 {
+                            i
+                        } else {
+                            (i + n - (start % n)) % n
+                        };
                         (avoided, stalled, yield_idle, load, tie)
                     });
                 let reserved = match best {
@@ -1651,7 +1660,9 @@ impl Pool {
                             ahead,
                             w.link.id,
                         );
-                        state.next_pick = index.wrapping_add(1);
+                        if ahead > 0 {
+                            state.next_pick = index.wrapping_add(1);
+                        }
                         drop(state);
                         if let Some(demand) = budget.demand {
                             demand.mark_connected();
@@ -3492,6 +3503,28 @@ mod tests {
         let pool = Pool::new(endpoint, config, Downloads::new(6)).unwrap();
         pool.prewarm(3).await;
 
+        // Idle picks prefer the lowest-index healthy socket rather than rotating
+        // onto cold-CWND sockets.
+        let mut idle_picks = Vec::new();
+        for _ in 0..3 {
+            let Ok((_, load, _, id)) = pool.worker(true, None, None).await else {
+                panic!("worker should be selected");
+            };
+            idle_picks.push(id);
+            drop(load);
+        }
+        assert_eq!(idle_picks[0], idle_picks[1]);
+        assert_eq!(idle_picks[1], idle_picks[2]);
+
+        // Hold one request on every socket so all three are equally busy (load == 1), then
+        // verify pipelined picks rotate across all three sockets.
+        let mut held = Vec::new();
+        for _ in 0..3 {
+            let Ok((_, load, _, _)) = pool.worker(true, None, None).await else {
+                panic!("worker should be selected");
+            };
+            held.push(load);
+        }
         let mut picked = Vec::new();
         for _ in 0..6 {
             let Ok((_, load, _, id)) = pool.worker(true, None, None).await else {
@@ -3500,6 +3533,7 @@ mod tests {
             picked.push(id);
             drop(load);
         }
+        drop(held);
         assert_ne!(picked[0], picked[1]);
         assert_ne!(picked[1], picked[2]);
         assert_ne!(picked[0], picked[2]);

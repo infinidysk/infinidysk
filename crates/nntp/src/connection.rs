@@ -246,7 +246,7 @@ impl Metered {
             return Ok(());
         };
         let (buf_tcp, conn) = tls.get_mut();
-        while !buf_tcp.buffer().is_empty() {
+        while !buf_tcp.buffer().is_empty() && conn.wants_read() {
             let mut slice = buf_tcp.buffer();
             match conn.read_tls(&mut slice) {
                 // `slice` is an in-memory buffer, so `Err` here is rustls backpressure
@@ -254,8 +254,12 @@ impl Metered {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     Pin::new(&mut *buf_tcp).consume(n);
-                    conn.process_new_packets()
+                    let io_state = conn
+                        .process_new_packets()
                         .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+                    if io_state.plaintext_bytes_to_read() > 0 {
+                        break;
+                    }
                 }
             }
         }
@@ -526,6 +530,10 @@ impl Link {
     /// Whether this connection has been silent in `Reply`, `Transfer` or `Draining` for
     /// at least `threshold`. Excludes local bandwidth pacing.
     pub(crate) fn is_suspected_stalled(&self, threshold: Duration) -> bool {
+        self.is_suspected_stalled_at(now_ns(), threshold)
+    }
+
+    pub(crate) fn is_suspected_stalled_at(&self, now: u64, threshold: Duration) -> bool {
         match self.phase() {
             Phase::Idle | Phase::Bandwidth => false,
             // A status line arriving in fragments is activity too. `since` keeps bytes
@@ -536,7 +544,7 @@ impl Link {
                     .load(Ordering::Relaxed)
                     .max(self.last_byte.load(Ordering::Relaxed))
                     .max(self.resumed.load(Ordering::Relaxed));
-                age(stamp).is_some_and(|elapsed| elapsed >= threshold)
+                stamp != 0 && Duration::from_nanos(now.saturating_sub(stamp)) >= threshold
             }
         }
     }
@@ -1610,44 +1618,69 @@ async fn bounded<T>(
     read: impl Future<Output = io::Result<T>>,
 ) -> Result<T, Error> {
     let mut read = std::pin::pin!(read);
-    // Buffered bytes need no timer.
-    if let Poll::Ready(result) =
-        std::future::poll_fn(|cx| Poll::Ready(read.as_mut().poll(cx))).await
+    // Buffered bytes need no timer or Notify registration. On Pending, `read` has already
+    // registered the task's waker on the socket reactor, so we skip re-polling it until
+    // the next wakeup.
+    let mut already_polled = false;
+    if let Some(result) = std::future::poll_fn(|cx| {
+        if let Poll::Ready(result) = read.as_mut().poll(cx) {
+            return Poll::Ready(Some(result));
+        }
+        already_polled = true;
+        Poll::Ready(None)
+    })
+    .await
     {
         return Ok(result?);
     }
     let budget = tokio::time::Instant::now() + limit;
     let mut deadline = budget;
     let mut capped = false;
-    loop {
-        let leaving = link.leaving.notified();
-        let mut leaving = std::pin::pin!(leaving);
-        // Registered before `left` is checked, so a leave in between still wakes it.
-        leaving.as_mut().enable();
-        if !capped && link.left.load(Ordering::Relaxed) {
-            capped = true;
-            deadline = deadline.min(tokio::time::Instant::now() + DRAIN_STALL);
+    let mut sleep = std::pin::pin!(tokio::time::sleep_until(deadline));
+    let mut leaving = std::pin::pin!(link.leaving.notified());
+    // Registered before `left` is checked, so a leave in between still wakes it.
+    leaving.as_mut().enable();
+    if link.left.load(Ordering::Relaxed) {
+        capped = true;
+        deadline = deadline.min(tokio::time::Instant::now() + DRAIN_STALL);
+        sleep.as_mut().reset(deadline);
+    }
+    std::future::poll_fn(|cx| {
+        if already_polled {
+            already_polled = false;
+        } else if let Poll::Ready(result) = read.as_mut().poll(cx) {
+            return Poll::Ready(Ok(result?));
         }
-        tokio::select! {
-            biased;
-            result = &mut read => return Ok(result?),
-            () = tokio::time::sleep_until(deadline) => {
+        loop {
+            if !capped
+                && (leaving.as_mut().poll(cx).is_ready() || link.left.load(Ordering::Relaxed))
+            {
+                capped = true;
+                let next = budget.min(tokio::time::Instant::now() + DRAIN_STALL);
+                if next < deadline {
+                    deadline = next;
+                    sleep.as_mut().reset(deadline);
+                }
+            }
+            if sleep.as_mut().poll(cx).is_ready() {
                 // Silence counts from the last byte, not from the start of the read.
-                let quiet = age(link.last_byte.load(Ordering::Relaxed))
-                    .unwrap_or(DRAIN_STALL);
+                let quiet = age(link.last_byte.load(Ordering::Relaxed)).unwrap_or(DRAIN_STALL);
                 let now = tokio::time::Instant::now();
                 let next = budget.min(now + DRAIN_STALL.saturating_sub(quiet));
                 if !capped || quiet >= DRAIN_STALL || next <= deadline {
                     if capped && deadline < budget && now < budget {
                         link.drain_cut.store(true, Ordering::Relaxed);
                     }
-                    return Err(Error::Timeout);
+                    return Poll::Ready(Err(Error::Timeout));
                 }
                 deadline = next;
+                sleep.as_mut().reset(deadline);
+                continue;
             }
-            () = leaving, if !capped => {}
+            return Poll::Pending;
         }
-    }
+    })
+    .await
 }
 
 /// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
@@ -2956,6 +2989,88 @@ mod tests {
         assert!(
             link.is_suspected_stalled(threshold),
             "silence after resuming from bandwidth pacing is still detected"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_does_not_double_poll_pending_read() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingRead {
+            polls: Arc<AtomicUsize>,
+            rx: tokio::sync::oneshot::Receiver<io::Result<usize>>,
+        }
+
+        impl Future for CountingRead {
+            type Output = io::Result<usize>;
+
+            fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                match Pin::new(&mut self.rx).poll(cx) {
+                    Poll::Ready(Ok(res)) => Poll::Ready(res),
+                    Poll::Ready(Err(_)) => Poll::Ready(Err(io::Error::other("closed"))),
+                    Poll::Pending => Poll::Pending,
+                }
+            }
+        }
+
+        let link = Link::new();
+        let polls = Arc::new(AtomicUsize::new(0));
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let read = CountingRead {
+            polls: Arc::clone(&polls),
+            rx,
+        };
+        let mut fut = std::pin::pin!(bounded(&link, Duration::from_secs(5), read));
+        std::future::poll_fn(|cx| {
+            assert!(fut.as_mut().poll(cx).is_pending(), "read is still pending");
+            Poll::Ready(())
+        })
+        .await;
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "bounded must not poll a pending read a second time before yielding"
+        );
+
+        tx.send(Ok(42)).unwrap();
+        let got = tokio::time::timeout(Duration::from_secs(1), fut)
+            .await
+            .expect("bounded completes once the read becomes ready")
+            .unwrap();
+        assert_eq!(got, 42);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn decrypt_buffered_tls_stops_once_plaintext_is_ready() {
+        let (_server, mut conn, first) = tls_body_in_tcp_buffer().await;
+        let total_before = {
+            let Either::Right(tls) = &mut conn.stream.inner else {
+                unreachable!();
+            };
+            tls.get_mut().0.buffer().len()
+        };
+        assert!(total_before > first);
+
+        conn.stream.decrypt_buffered_tls().unwrap();
+
+        let (remaining, plaintext_len) = {
+            let Either::Right(tls) = &mut conn.stream.inner else {
+                unreachable!();
+            };
+            let (buf_tcp, rustls_conn) = tls.get_mut();
+            let remaining = buf_tcp.buffer().len();
+            let plaintext_len = io::BufRead::fill_buf(&mut rustls_conn.reader())
+                .unwrap()
+                .len();
+            (remaining, plaintext_len)
+        };
+        assert!(plaintext_len > 0);
+        let consumed = total_before - remaining;
+        assert!(
+            consumed < 16 * 1024 && plaintext_len < 16 * 1024,
+            "decrypt_buffered_tls should stop as soon as plaintext is ready (consumed={consumed}, plaintext={plaintext_len}) instead of filling rustls's 16 KiB plaintext buffer"
         );
     }
 }
