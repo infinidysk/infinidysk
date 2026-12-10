@@ -133,8 +133,10 @@ pub struct Stats {
     /// Count of active direct `mmap` regions (`hblks`).
     pub mmapped_blocks: u64,
     /// Free chunks in glibc arena bins and tops (`fordblks`). Includes pages already released
-    /// via `MADV_DONTNEED`, so this is not resident RSS; use `(RssAnon + VmSwap) - in_use_bytes`
-    /// for resident allocator overhead.
+    /// via `MADV_DONTNEED`, so this is not resident RSS. Comparing `RssAnon + VmSwap` against
+    /// `in_use_bytes` yields a signed delta that does not, by itself, identify the cause:
+    /// positive values mix unreturned heaps, thread stacks and THP inflation, while negative
+    /// values occur when allocated buffers reserve virtual capacity whose pages are untouched.
     pub free_bytes: u64,
 }
 

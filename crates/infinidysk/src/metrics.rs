@@ -526,12 +526,13 @@ struct TrimSummary {
 
 const MEMORY_SNAPSHOT_NOTES: &str = "allocator.in_use_bytes = mallinfo2 uordblks + hblkhd \
     (deduplicated live heap across arenas and active mmap regions). anon_minus_in_use_bytes is \
-    the signed difference (rss_anon_bytes + swap_bytes) - allocator.in_use_bytes: positive \
-    values reflect unreturned glibc heaps, thread stacks and THP inflation, while negative \
-    values occur when allocated buffers reserve virtual capacity whose pages have not been \
-    touched yet. allocator.free_bytes (fordblks) includes pages already returned to the kernel \
-    via MADV_DONTNEED and does not measure resident RSS. subsystems.decoding_articles_bytes \
-    tracks in-flight yEnc decode buffer capacity.";
+    the signed delta (rss_anon_bytes + swap_bytes) - allocator.in_use_bytes (omitted when either \
+    input is unavailable); it does not, by itself, identify the cause because positive values mix \
+    unreturned glibc heaps, thread stacks and THP inflation, while negative values occur when \
+    allocated buffers reserve virtual capacity whose pages have not been touched yet. \
+    allocator.free_bytes (fordblks) includes pages already returned to the kernel via \
+    MADV_DONTNEED and does not measure resident RSS. subsystems.decoding_articles_bytes tracks \
+    in-flight yEnc decode buffer capacity.";
 
 #[derive(Clone, Serialize, ToSchema)]
 struct LiveRead {
@@ -3297,10 +3298,10 @@ async fn refresh_slow_slot(
     }
 }
 
-/// Signed difference `(rss_anon_bytes + swap_bytes) - allocator.in_use_bytes`.
+/// Signed delta `(rss_anon_bytes + swap_bytes) - allocator.in_use_bytes`, or `None` when
+/// either `rss_anon_bytes` or `swap_bytes` was not reported.
 fn anon_minus_in_use_bytes(process: ProcessMemory, allocator: AllocatorMemory) -> Option<i64> {
-    let anon_plus_swap =
-        i128::from(process.rss_anon_bytes?) + i128::from(process.swap_bytes.unwrap_or(0));
+    let anon_plus_swap = i128::from(process.rss_anon_bytes?) + i128::from(process.swap_bytes?);
     i64::try_from(anon_plus_swap - i128::from(allocator.in_use_bytes)).ok()
 }
 
@@ -3808,7 +3809,9 @@ mod tests {
         assert_eq!(make(Some(100_000), Some(10_000), 60_000), Some(50_000));
         assert_eq!(make(Some(60_000), Some(0), 60_000), Some(0));
         // Reserved but untouched decode buffer capacity makes in_use exceed RssAnon.
-        assert_eq!(make(Some(20_000), None, 35_000), Some(-15_000));
+        assert_eq!(make(Some(20_000), Some(0), 35_000), Some(-15_000));
+        // Partial readings without RssAnon or VmSwap return None instead of assuming zero.
+        assert_eq!(make(Some(20_000), None, 35_000), None);
         assert_eq!(make(None, Some(10_000), 10_000), None);
     }
 
