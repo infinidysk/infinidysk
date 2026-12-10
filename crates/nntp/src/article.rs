@@ -23,6 +23,21 @@ pub fn decoding_article_bytes() -> u64 {
     DECODING_ARTICLE_BYTES.load(Ordering::Relaxed)
 }
 
+#[cfg(test)]
+static TRACKED_CAPACITIES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// Returns the original `Vec::capacity()` of a buffer wrapped by [`track_article_bytes`].
+#[cfg(test)]
+pub(crate) fn tracked_capacity_of(bytes: &Bytes) -> Option<usize> {
+    TRACKED_CAPACITIES
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .get(&(bytes.as_ptr() as usize))
+        .copied()
+}
+
 struct TrackedArticle {
     data: Vec<u8>,
     bytes: u64,
@@ -37,6 +52,13 @@ impl AsRef<[u8]> for TrackedArticle {
 
 impl Drop for TrackedArticle {
     fn drop(&mut self) {
+        #[cfg(test)]
+        {
+            TRACKED_CAPACITIES
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remove(&(self.data.as_ptr() as usize));
+        }
         self.counter.fetch_sub(self.bytes, Ordering::Relaxed);
     }
 }
@@ -52,6 +74,13 @@ fn track_into(data: Vec<u8>, counter: &'static AtomicU64) -> Bytes {
     let bytes = data.capacity() as u64;
     if bytes == 0 {
         return Bytes::new();
+    }
+    #[cfg(test)]
+    {
+        TRACKED_CAPACITIES
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(data.as_ptr() as usize, data.capacity());
     }
     counter.fetch_add(bytes, Ordering::Relaxed);
     Bytes::from_owner(TrackedArticle {

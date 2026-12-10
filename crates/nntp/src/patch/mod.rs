@@ -402,7 +402,7 @@ impl Store {
             let _ = file.set_modified(std::time::SystemTime::now());
         }
         Ok(Body {
-            data: data.into(),
+            data: crate::article::track_article_bytes(data),
             offset: patch.source.range.start,
             file_size: patch.source.file_length,
             part: patch.source.part,

@@ -2083,7 +2083,7 @@ mod tests {
         assert_eq!(body.offset, 0);
         assert_eq!(body.announced, PART_LEN as u64);
         // The buffer must be sized to the part (+ slack), neither 32 MiB nor geometrically grown.
-        let cap = body.data.try_into_mut().unwrap().capacity();
+        let cap = crate::article::tracked_capacity_of(&body.data).unwrap();
         assert_eq!(cap, PART_LEN + DECODE_SLACK);
         server.await.unwrap();
     }

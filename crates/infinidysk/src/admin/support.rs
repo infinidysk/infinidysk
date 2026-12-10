@@ -313,11 +313,17 @@ async fn build(
         let xml = tokio::task::spawn_blocking(infinidysk_allocator::info_xml);
         match pack.timed("status/malloc-info.xml", xml).await {
             Some(Ok(Some(body))) => pack.add("status/malloc-info.xml", body),
+            Some(Ok(None)) => {
+                pack.failed.insert(
+                    "status/malloc-info.xml".to_owned(),
+                    "could not be collected".to_owned(),
+                );
+            }
             Some(Err(e)) => {
                 pack.failed
                     .insert("status/malloc-info.xml".to_owned(), e.to_string());
             }
-            Some(Ok(None)) | None => {}
+            None => {}
         }
     }
     pack.section("status/performance.json", async {
