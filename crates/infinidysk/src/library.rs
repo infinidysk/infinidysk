@@ -3422,13 +3422,28 @@ pub async fn post_library_legacy_stop(
     Ok(Json(admin.library.view().await?))
 }
 
+/// Runs an altmount stop in its own task. A client that disconnects after the database
+/// queued the commit then cannot drop the runtime reconciliation that follows the commit,
+/// which would leave compatibility accepting requests without a saved flag.
+async fn uncancelled<F>(stop: F) -> Result<(), Fail>
+where
+    F: Future<Output = Result<(), infinidysk_db::Error>> + Send + 'static,
+{
+    match tokio::spawn(stop).await {
+        Ok(result) => result.map_err(Fail::from),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(Fail::Unavailable("infinidysk is shutting down".to_owned())),
+    }
+}
+
 /// Stops accepting altmount's path-based symlinks at once.
 #[utoipa::path(post, path = "/api/v1/library/altmount/paths/stop", tag = "library",
     responses((status = 200, body = LibraryView)))]
 pub async fn post_library_altmount_paths_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin.library.retire_altmount_paths().await?;
+    let library = Arc::clone(&admin.library);
+    uncancelled(async move { library.retire_altmount_paths().await }).await?;
     info!("stopped accepting altmount legacy symlink paths");
     Ok(Json(admin.library.view().await?))
 }
@@ -3439,7 +3454,8 @@ pub async fn post_library_altmount_paths_stop(
 pub async fn post_library_altmount_strm_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin.library.retire_altmount_strm().await?;
+    let library = Arc::clone(&admin.library);
+    uncancelled(async move { library.retire_altmount_strm().await }).await?;
     info!("stopped accepting altmount /api/files/stream STRM URLs");
     Ok(Json(admin.library.view().await?))
 }
