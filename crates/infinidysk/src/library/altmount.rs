@@ -1090,11 +1090,7 @@ impl Library {
                         if strm_state.clean_ms.is_some() {
                             strm_state.clean_ms = None;
                             if !self
-                                .save_altmount_strm_sweep(
-                                    &strm_state,
-                                    wake_gen,
-                                    SweepSave::Partial,
-                                )
+                                .save_altmount_strm_sweep(&strm_state, wake_gen, SweepSave::Partial)
                                 .await
                             {
                                 return;
