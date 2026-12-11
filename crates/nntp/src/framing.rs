@@ -22,6 +22,8 @@ pub(crate) const MAX_MESSAGE_ID_LEN: usize = 250;
 pub(crate) const MAX_REPLY_LEN: usize = 120;
 /// Extra decode capacity so `\r\n=yend` is reached without growing the body buffer.
 pub(crate) const DECODE_SLACK: usize = 64;
+/// Longest rest of a `=y…` control line after the decoder consumed its `=y`.
+const CONTROL_LINE_MAX: usize = MAX_LINE_LEN - 2;
 
 /// Which timeout/progress budget applies to the next read for [`BodyFramer`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,7 +510,9 @@ impl BodyFramer {
     }
 
     fn advance_control_line(&mut self, buf: &[u8]) -> Advance {
-        let (consumed, buffered) = match take_line(&mut self.line, buf) {
+        // The decoder already consumed the line's `=y`, so the wire line stays under
+        // the same limit as a `=ypart` line read whole after `=ybegin`.
+        let (consumed, buffered) = match take_line_max(&mut self.line, buf, CONTROL_LINE_MAX) {
             LineStep::Complete { consumed, buffered } => (consumed, buffered),
             LineStep::Partial(consumed) => return Advance::more(consumed),
             LineStep::TooLong => {
@@ -721,9 +725,14 @@ impl Advance {
 }
 
 fn take_line(line_buf: &mut Vec<u8>, buf: &[u8]) -> LineStep {
+    take_line_max(line_buf, buf, MAX_LINE_LEN)
+}
+
+/// [`take_line`] with a line limit of `max` bytes, including the `\n`.
+fn take_line_max(line_buf: &mut Vec<u8>, buf: &[u8], max: usize) -> LineStep {
     if line_buf.is_empty() {
         if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-            if nl + 1 > MAX_LINE_LEN {
+            if nl + 1 > max {
                 LineStep::TooLong
             } else {
                 LineStep::Complete {
@@ -731,14 +740,14 @@ fn take_line(line_buf: &mut Vec<u8>, buf: &[u8]) -> LineStep {
                     buffered: false,
                 }
             }
-        } else if buf.len() >= MAX_LINE_LEN {
+        } else if buf.len() >= max {
             LineStep::TooLong
         } else {
             line_buf.extend_from_slice(buf);
             LineStep::Partial(buf.len())
         }
     } else if let Some(nl) = buf.iter().position(|&b| b == b'\n') {
-        if line_buf.len() + nl + 1 > MAX_LINE_LEN {
+        if line_buf.len() + nl + 1 > max {
             LineStep::TooLong
         } else {
             line_buf.extend_from_slice(&buf[..=nl]);
@@ -747,7 +756,7 @@ fn take_line(line_buf: &mut Vec<u8>, buf: &[u8]) -> LineStep {
                 buffered: true,
             }
         }
-    } else if line_buf.len() + buf.len() >= MAX_LINE_LEN {
+    } else if line_buf.len() + buf.len() >= max {
         LineStep::TooLong
     } else {
         line_buf.extend_from_slice(buf);
@@ -990,6 +999,37 @@ mod tests {
         let (ok, used) = drive(&wire, wire.len(), None, 40);
         assert_eq!(ok.unwrap().data.as_ref(), payload.as_slice());
         assert_eq!(used, wire.len());
+    }
+
+    #[test]
+    fn ypart_line_limit_is_the_same_whole_and_split() {
+        let data = b"abcd";
+        for (total, kept) in [(MAX_LINE_LEN, true), (MAX_LINE_LEN + 1, false)] {
+            let mut line = b"=ypart begin=1 end=4 pad=".to_vec();
+            line.resize(total - 2, b'x');
+            line.extend_from_slice(b"\r\n");
+            let mut wire =
+                b"222 0 <req@test>\r\n=ybegin part=1 line=128 size=4 name=a\r\n".to_vec();
+            wire.extend_from_slice(&line);
+            wire.extend_from_slice(&simd_yenc::encode(data, 128));
+            wire.extend_from_slice(b"\r\n.\r\n");
+            // Whole, the peek sees `=ypart `; in two-byte reads the decoder takes `=y`.
+            for chunk in [wire.len(), 2] {
+                let (res, _) = drive(&wire, chunk, None, 1024);
+                if kept {
+                    assert_eq!(
+                        res.unwrap().data.as_ref(),
+                        data,
+                        "{total} bytes, chunk {chunk}"
+                    );
+                } else {
+                    assert!(
+                        matches!(res, Err(Error::Protocol)),
+                        "{total} bytes, chunk {chunk}: {res:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
