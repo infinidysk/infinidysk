@@ -1790,6 +1790,7 @@ async fn check_delivery(omitted: bool) {
             strm_key: None,
             previous_strm: vec![],
             legacy_strm: None,
+            altmount_strm: None,
             trusted_proxies: vec![],
         }),
     }));

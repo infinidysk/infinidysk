@@ -14,13 +14,13 @@ mod reader;
 mod scope;
 mod session;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::hash::RandomState;
 use std::io::Cursor;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Instant;
 
 use infinidysk_core::{
@@ -107,6 +107,10 @@ pub enum Node {
         item: Item,
         target: String,
     },
+    /// Synthetic intermediate directory resolved only by `lookup` for imported `legacy_paths`.
+    LegacyDir(String),
+    /// A file resolved by `lookup` through imported `legacy_paths`.
+    LegacyFile(Item),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -121,9 +125,11 @@ impl Node {
         match self {
             Self::Root => String::new(),
             Self::Readme => "README".to_owned(),
-            Self::Item(item) | Self::Links(Some(item)) | Self::Link { item, .. } => {
-                item.name.clone()
-            }
+            Self::Item(item)
+            | Self::Links(Some(item))
+            | Self::Link { item, .. }
+            | Self::LegacyFile(item) => item.name.clone(),
+            Self::LegacyDir(name) => name.clone(),
             Self::Shard(prefix) if prefix.is_empty() => ".ids".to_owned(),
             Self::Shard(prefix) => prefix[prefix.len() - 1..].to_owned(),
             Self::IdFile(item) => item.id.to_string(),
@@ -139,11 +145,16 @@ impl Node {
             Self::Item(item) | Self::Links(Some(item)) if item.kind == ItemKind::Directory => {
                 Kind::Dir
             }
-            Self::Root | Self::Shard(_) | Self::Nzbs | Self::NzbCategory(_) | Self::Links(_) => {
-                Kind::Dir
-            }
+            Self::Root
+            | Self::Shard(_)
+            | Self::Nzbs
+            | Self::NzbCategory(_)
+            | Self::Links(_)
+            | Self::LegacyDir(_) => Kind::Dir,
             Self::Link { .. } => Kind::Symlink,
-            Self::Readme | Self::Item(_) | Self::IdFile(_) | Self::Nzb(_) => Kind::File,
+            Self::Readme | Self::Item(_) | Self::IdFile(_) | Self::Nzb(_) | Self::LegacyFile(_) => {
+                Kind::File
+            }
         }
     }
 
@@ -151,7 +162,9 @@ impl Node {
     pub fn size(&self) -> u64 {
         match self {
             Self::Readme => README.len() as u64,
-            Self::Item(item) | Self::IdFile(item) => item.size.unwrap_or(0),
+            Self::Item(item) | Self::IdFile(item) | Self::LegacyFile(item) => {
+                item.size.unwrap_or(0)
+            }
             Self::Nzb(entry) => entry.nzb_size,
             Self::Link { target, .. } => target.len() as u64,
             _ => 0,
@@ -163,6 +176,7 @@ impl Node {
         let at = match self {
             Self::Item(item)
             | Self::IdFile(item)
+            | Self::LegacyFile(item)
             | Self::Links(Some(item))
             | Self::Link { item, .. } => item.created_at,
             Self::Nzb(entry) => entry.created_at,
@@ -195,6 +209,12 @@ struct Opening {
     _lease: Option<ReadLease>,
 }
 
+struct LegacyPaths {
+    uses: Arc<AtomicU64>,
+    dirs: Mutex<Option<(u64, Arc<HashSet<String>>)>>,
+    refresh: tokio::sync::Mutex<()>,
+}
+
 pub struct Vfs {
     db: Db,
     client: Arc<Client>,
@@ -219,6 +239,8 @@ pub struct Vfs {
     deleted: Arc<hide::Deleted>,
     /// Deletes a download for a client; set only while the `client-delete` experiment is on.
     remover: OnceLock<Remover>,
+    /// Flagged `lookup`-only fallback for imported `legacy_paths`, cleared once retired.
+    legacy_paths: RwLock<Option<Arc<LegacyPaths>>>,
 }
 
 /// Deletes a download a client asked to delete, after [`Vfs::remove`]'s own checks: the
@@ -399,6 +421,7 @@ impl Vfs {
             ),
             deleted: Arc::default(),
             remover: OnceLock::new(),
+            legacy_paths: RwLock::new(None),
         }
     }
 
@@ -412,6 +435,30 @@ impl Vfs {
     /// Whether a remover is installed (`client-delete` experiment is on).
     pub fn can_remove(&self) -> bool {
         self.remover.get().is_some()
+    }
+
+    /// Enables or disables the `lookup`-only fallback for imported `legacy_paths`.
+    /// When `Some(uses)`, each resolved legacy file increments `uses`.
+    pub fn set_legacy_paths(&self, uses: Option<Arc<AtomicU64>>) {
+        let state = uses.map(|uses| {
+            Arc::new(LegacyPaths {
+                uses,
+                dirs: Mutex::new(None),
+                refresh: tokio::sync::Mutex::new(()),
+            })
+        });
+        *self
+            .legacy_paths
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = state;
+    }
+
+    /// Whether `lookup`-only resolution of imported `legacy_paths` is active.
+    pub fn legacy_paths_enabled(&self) -> bool {
+        self.legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some()
     }
 
     /// Caps the decoded metadata cache at `bytes` (default 64 MB).
@@ -566,14 +613,17 @@ impl Vfs {
     /// The node at `path` (`/`-separated, decoded; leading and repeated `/` ignored).
     pub async fn lookup(&self, path: &str) -> Result<Option<Node>, Error> {
         let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
-        if parts.iter().any(|p| *p == "." || *p == "..") {
+        if parts
+            .iter()
+            .any(|p| *p == "." || *p == ".." || p.contains('\0'))
+        {
             return Ok(None);
         }
         let Some((top, rest)) = parts.split_first() else {
             return Ok(Some(Node::Root));
         };
         match *top {
-            "README" if rest.is_empty() => Ok(Some(Node::Readme)),
+            "README" => Ok(rest.is_empty().then_some(Node::Readme)),
             "content" => Ok(self
                 .db
                 .item_by_path(&content_path(rest))
@@ -583,8 +633,103 @@ impl Vfs {
             ".ids" => self.lookup_id(rest).await,
             "nzbs" => self.lookup_nzb(rest).await,
             "completed-symlinks" => self.lookup_link(rest).await,
-            _ => Ok(None),
+            _ => self.lookup_legacy(&parts).await,
         }
+    }
+
+    /// Resolves a file from `legacy_paths` for the flagged `/api/files/stream` endpoint
+    /// without requiring `legacy_paths` VFS lookup or incrementing its symlink counter.
+    pub async fn lookup_legacy_stream(&self, path: &str) -> Result<Option<Node>, Error> {
+        let parts: Vec<&str> = path.split('/').filter(|p| !p.is_empty()).collect();
+        if parts.is_empty()
+            || parts
+                .iter()
+                .any(|p| *p == "." || *p == ".." || p.contains('\0'))
+        {
+            return Ok(None);
+        }
+        let vpath = parts.join("/");
+        Ok(self.legacy_file_item(&vpath).await?.map(Node::LegacyFile))
+    }
+
+    async fn lookup_legacy(&self, parts: &[&str]) -> Result<Option<Node>, Error> {
+        let Some(legacy) = self
+            .legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+        else {
+            return Ok(None);
+        };
+        let Some(&name) = parts.last() else {
+            return Ok(None);
+        };
+        let vpath = parts.join("/");
+        if let Some(item) = self.legacy_file_item(&vpath).await? {
+            legacy.uses.fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(Node::LegacyFile(item)));
+        }
+        if self.legacy_dir_exists(&legacy, &vpath).await? {
+            return Ok(Some(Node::LegacyDir(name.to_owned())));
+        }
+        Ok(None)
+    }
+
+    async fn legacy_file_item(&self, vpath: &str) -> Result<Option<Item>, Error> {
+        let Some(id) = self.db.legacy_path(vpath).await? else {
+            return Ok(None);
+        };
+        Ok(self
+            .db
+            .item(id)
+            .await?
+            .filter(|i| i.kind != ItemKind::Directory && visible(i)))
+    }
+
+    async fn legacy_dir_exists(&self, legacy: &LegacyPaths, vpath: &str) -> Result<bool, Error> {
+        let epoch = self.db.legacy_epoch();
+        {
+            let cached = legacy
+                .dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_epoch, dirs)) = cached.as_ref()
+                && *cached_epoch == epoch
+            {
+                return Ok(dirs.contains(vpath));
+            }
+        }
+        let refresh = legacy.refresh.lock().await;
+        let epoch = self.db.legacy_epoch();
+        {
+            let cached = legacy
+                .dirs
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some((cached_epoch, dirs)) = cached.as_ref()
+                && *cached_epoch == epoch
+            {
+                return Ok(dirs.contains(vpath));
+            }
+        }
+        let paths = self.db.legacy_paths().await?;
+        let mut dirs = HashSet::new();
+        for path in paths {
+            let mut cur = path.as_str();
+            while let Some((parent, _)) = cur.rsplit_once('/') {
+                if parent.is_empty() || !dirs.insert(parent.to_owned()) {
+                    break;
+                }
+                cur = parent;
+            }
+        }
+        let found = dirs.contains(vpath);
+        *legacy
+            .dirs
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((epoch, Arc::new(dirs)));
+        drop(refresh);
+        Ok(found)
     }
 
     async fn lookup_id(&self, rest: &[&str]) -> Result<Option<Node>, Error> {
@@ -813,7 +958,9 @@ impl Vfs {
                     .ok_or(Error::Corrupt("NZB blob is missing"))?;
                 memory(blob::decode_nzb(&raw)?)
             }
-            Node::Item(item) | Node::IdFile(item) if item.kind != ItemKind::Directory => {
+            Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item)
+                if item.kind != ItemKind::Directory =>
+            {
                 let Opening {
                     item: current,
                     meta,

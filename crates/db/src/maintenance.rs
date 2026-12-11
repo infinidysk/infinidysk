@@ -301,6 +301,7 @@ impl Db {
             removed > 0
         });
         if deleted {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }
@@ -332,6 +333,7 @@ impl Db {
             removed
         });
         if removed > 0 {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }
@@ -468,6 +470,7 @@ impl Db {
             true
         });
         if deleted {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }

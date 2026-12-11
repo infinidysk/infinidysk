@@ -1316,7 +1316,7 @@ impl Fs {
     }
 
     fn attr(&self, ino: Inode, node: &Node) -> FileAttr {
-        if let Node::Item(item) | Node::IdFile(item) = node
+        if let Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) = node
             && node.kind() == Kind::File
             && let Some(fence) = self.vfs.coordinated_fence(item.id)
         {
@@ -1582,7 +1582,9 @@ impl Filesystem for Fs {
             }
             let attr = self.attr(inode, &node);
             let fence = match &node {
-                Node::Item(item) | Node::IdFile(item) => self.vfs.coordinated_fence(item.id),
+                Node::Item(item) | Node::IdFile(item) | Node::LegacyFile(item) => {
+                    self.vfs.coordinated_fence(item.id)
+                }
                 _ => None,
             };
             let origin = Origin {
@@ -1806,7 +1808,8 @@ const fn ttls(node: &Node) -> (Duration, Duration) {
 
 /// Unix milliseconds for `node`'s times; `epoch` zeroes media files and leaves the rest.
 fn modified(node: &Node, epoch: bool) -> i64 {
-    let media = matches!(node, Node::Item(_) | Node::IdFile(_)) && node.kind() == Kind::File;
+    let media = matches!(node, Node::Item(_) | Node::IdFile(_) | Node::LegacyFile(_))
+        && node.kind() == Kind::File;
     if epoch && media { 0 } else { node.modified() }
 }
 
@@ -2600,6 +2603,67 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(db.item(job_id).await.unwrap(), None);
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn fuse_lookup_resolves_legacy_dirs_and_files_as_readonly() {
+        use infinidysk_core::{ItemId, ItemKind};
+        use infinidysk_db::{HealthStatus, Item};
+
+        let fs = test_fs().await;
+        let db = fs.vfs.db().clone();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+        let mut media = Item::child(&tv, "1.mkv", ItemKind::NzbFile).unwrap();
+        media.size = Some(4096);
+        media.created_at = 1_700_000_000_000;
+        db.import_items_with_legacy_paths(
+            &[
+                (tv, HealthStatus::default()),
+                (media.clone(), HealthStatus::default()),
+            ],
+            &[],
+            &[("shows/season/1.mkv".to_owned(), media.id)],
+        )
+        .await
+        .unwrap();
+
+        let uses = Arc::new(AtomicU64::new(0));
+        fs.vfs.set_legacy_paths(Some(Arc::clone(&uses)));
+
+        // Step-by-step FUSE lookup walks synthetic intermediate directories to the legacy file.
+        let shows = fs
+            .lookup(Request::default(), ROOT, OsStr::new("shows"))
+            .await
+            .unwrap();
+        assert_eq!(shows.attr.kind, FileType::Directory);
+        assert_eq!(shows.attr.perm, 0o555);
+        let season = fs
+            .lookup(Request::default(), shows.attr.ino, OsStr::new("season"))
+            .await
+            .unwrap();
+        assert_eq!(season.attr.kind, FileType::Directory);
+        assert_eq!(uses.load(Ordering::Relaxed), 0);
+
+        let file = fs
+            .lookup(Request::default(), season.attr.ino, OsStr::new("1.mkv"))
+            .await
+            .unwrap();
+        assert_eq!(file.attr.kind, FileType::RegularFile);
+        assert_eq!(file.attr.size, 4096);
+        assert_eq!(uses.load(Ordering::Relaxed), 1);
+
+        // Legacy files respect `epoch_times` and stay read-only to FUSE unlink.
+        assert_eq!(modified(&Node::LegacyFile(media.clone()), true), 0);
+        assert_eq!(modified(&Node::LegacyFile(media), false), 1_700_000_000_000);
+        assert_eq!(
+            fs.unlink(Request::default(), season.attr.ino, OsStr::new("1.mkv"))
+                .await
+                .err()
+                .map(libc::c_int::from),
+            Some(-libc::EROFS)
+        );
         db.close().await;
     }
 }

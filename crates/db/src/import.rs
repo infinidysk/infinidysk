@@ -94,6 +94,9 @@ impl Db {
             tx.commit().await?;
         });
         self.items_changed(items.iter().map(|(item, _)| item));
+        if !legacy_paths.is_empty() {
+            self.legacy_paths_changed();
+        }
         Ok(())
     }
 
@@ -153,6 +156,7 @@ impl Db {
             }
             tx.commit().await?;
         });
+        self.legacy_paths_changed();
         Ok(())
     }
 
@@ -170,7 +174,8 @@ impl Db {
         Ok(id.map(ItemId))
     }
 
-    /// All recorded `virtual_path` values, for resuming an interrupted import.
+    /// All recorded `virtual_path` values, for resuming an interrupted import and
+    /// building the `lookup`-only synthetic directory cache.
     pub async fn legacy_paths(&self) -> Result<Vec<String>, Error> {
         let sql = "SELECT virtual_path FROM legacy_paths";
         on!(self, pool => {
@@ -226,6 +231,7 @@ impl Db {
             }
             tx.commit().await?;
         });
+        self.legacy_paths_changed();
         Ok(())
     }
 
@@ -307,6 +313,7 @@ mod tests {
         // Over 4 KB virtual path stays indexable via its 64-byte SHA-256 primary key.
         let long_path = format!("{}/1.mkv", "a/".repeat(2048));
 
+        let initial_epoch = db.legacy_epoch();
         db.import_items_with_legacy_paths(
             &[(file.clone(), HealthStatus::default())],
             &[(nzb_id, b"nzb")],
@@ -317,11 +324,14 @@ mod tests {
         )
         .await
         .unwrap();
+        let after_import = db.legacy_epoch();
+        assert!(after_import > initial_epoch);
         assert!(db.has_legacy_paths().await.unwrap());
         // Resuming with the same path keeps the original row.
         db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), ItemId::new())])
             .await
             .unwrap();
+        assert!(db.legacy_epoch() > after_import);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(file.id));
         assert_eq!(db.legacy_path(&long_path).await.unwrap(), Some(file.id));
         let items = db.legacy_path_items().await.unwrap();
@@ -331,6 +341,22 @@ mod tests {
             item_path: "/content/1.mkv".to_owned(),
             nzb_blob: Some(nzb_id),
         }));
+
+        // Health changes and listing notifications that do not alter `legacy_paths`
+        // must not bump `legacy_epoch` (so busy installs never thrash the folder cache).
+        let before_hide = db.legacy_epoch();
+        db.set_health(
+            file.id,
+            &HealthStatus {
+                state: crate::HealthState::Hidden,
+                last_check: Some(1),
+                ..HealthStatus::default()
+            },
+            crate::Recheck::None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(db.legacy_epoch(), before_hide);
 
         let job = JobId::new();
         db.import_legacy_job_ids(&[("SABnzbd_nzo_custom-42".to_owned(), job)])
@@ -351,7 +377,9 @@ mod tests {
             Some("SABnzbd_nzo_custom-42")
         );
 
+        let before_delete = db.legacy_epoch();
         db.delete_item(file.id).await.unwrap();
+        assert!(db.legacy_epoch() > before_delete);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), None);
         assert!(!db.has_legacy_paths().await.unwrap());
     }

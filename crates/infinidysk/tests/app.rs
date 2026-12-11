@@ -3143,3 +3143,229 @@ async fn whats_new_shows_once_after_an_upgrade() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+/// Flagged altmount read compatibility works end-to-end through the full HTTP router:
+/// off returns 404; on serves `/api/files/stream`, `WebDAV` `legacy_paths`, and preserved
+/// `/.ids` links, survives live settings saves, and flushes usage counters at shutdown.
+#[tokio::test]
+async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown() {
+    use std::fmt::Write as _;
+
+    use base64::Engine as _;
+    use infinidysk::upgrade::{
+        ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_VERSION, AltmountPaths, AltmountStrm,
+    };
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_db::HealthStatus;
+    use infinidysk_testkit::{Corpus, LoopbackServer, post};
+    use sha2::{Digest as _, Sha256};
+
+    const ARTICLE: usize = 4096;
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("infinidysk-{tag}-{}", ItemId::new()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let sha256_hex = |s: &str| {
+        let mut h = String::with_capacity(64);
+        for b in Sha256::digest(s.as_bytes()) {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
+
+    let data = Corpus::generate(1025, 2, ARTICLE).data;
+    let articles = post("am", "1.mkv", &data, ARTICLE);
+    let nntp = LoopbackServer::start(articles.clone()).await.unwrap();
+
+    // First verify a fresh non-altmount install returns 404 for `/api/files/stream`.
+    let fresh_home = TempDir::new("am-p3-fresh");
+    let (addr, cancel, server, _) =
+        launch_at(fresh_home.0.join("app.sqlite"), None, [], false).await;
+    let (code, _) = send(
+        addr,
+        "GET /api/files/stream?path=/tv/1/1.mkv&download_key=abc HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 404 Not Found");
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    drop(fresh_home);
+
+    // Seed a migrated altmount DB with one file, `legacy_paths`, and both compatibility flags.
+    let migrated_home = TempDir::new("am-p3-migrated");
+    let db_path = migrated_home.0.join("app.sqlite");
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let rel = Item::child(&tv, "1", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let blob_id = BlobId::new();
+    let meta_bytes = blob::encode_meta(&meta).unwrap();
+    let mut media = Item::child(&rel, "1.mkv", ItemKind::NzbFile).unwrap();
+    let preserved: ItemId = "0190a6f2-0c3e-7d4b-8a1f-abcdef012345".parse().unwrap();
+    media.id = preserved;
+    media.size = Some(meta.size());
+    media.meta_blob = Some(blob_id);
+
+    let download_key = sha256_hex("altmount-secret");
+    let key_verifier = sha256_hex(&download_key);
+    let paths_flag = serde_json::to_string(&AltmountPaths {
+        mount_dir: "/mnt/altmount".to_owned(),
+        uses: 0,
+        last_used_ms: None,
+    })
+    .unwrap();
+    let strm_flag = serde_json::to_string(&AltmountStrm {
+        version: ALTMOUNT_STRM_VERSION,
+        origin: "http://altmount:8080".to_owned(),
+        key_hashes: vec![key_verifier],
+        uses: 0,
+        last_used_ms: None,
+    })
+    .unwrap();
+    db.import_items_with_legacy_paths(
+        &[
+            (tv, HealthStatus::default()),
+            (rel, HealthStatus::default()),
+            (media, HealthStatus::default()),
+        ],
+        &[(blob_id, meta_bytes.as_slice())],
+        &[("tv/1/1.mkv".to_owned(), preserved)],
+    )
+    .await
+    .unwrap();
+    db.write_config(
+        &[
+            (ALTMOUNT_PATHS_KEY, &paths_flag),
+            (ALTMOUNT_STRM_KEY, &strm_flag),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    db.close().await;
+
+    let providers = json!([{
+        "id": uuid::Uuid::now_v7(),
+        "name": "loopback",
+        "hostname": "127.0.0.1",
+        "port": nntp.addr().port(),
+        "tls": false,
+        "username": "",
+        "password": "",
+        "max_connections": 2,
+        "pipeline_depth": 2,
+        "priority": 0,
+        "enabled": true
+    }])
+    .to_string();
+    let (addr, cancel, server, database_url) =
+        launch_at(db_path, None, [("INFINIDYSK__PROVIDERS", providers)], false).await;
+
+    // 1. Altmount STRM URL plays through `/api/files/stream` (wrong key fails with 401).
+    let (head, _) = exchange(
+        addr,
+        "GET /api/files/stream?path=/tv/1/1.mkv&download_key=wrong HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert!(head.starts_with("http/1.1 401 "), "{head}");
+    let (head, body) = exchange(
+        addr,
+        &format!(
+            "GET /api/files/stream?path=/tv/1/1.mkv&download_key={download_key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(body, data);
+
+    // 2. Live settings patch must keep `altmount_strm` active in WebDAV Access.
+    let (code, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let rev = serde_json::from_str::<Value>(&body).unwrap()["revision"].clone();
+    let (code, body) = send(
+        addr,
+        &admin_request(
+            "PATCH",
+            "/api/v1/settings",
+            &json!({"revision": rev, "changes": {"health": {"enabled": false}}}).to_string(),
+        ),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let (head, body) = exchange(
+        addr,
+        &format!(
+            "HEAD /api/files/stream?path=/tv/1/1.mkv&download_key={download_key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(body, b"");
+
+    // 3. Old path-based symlink path plays via WebDAV Basic auth past `ui::serve`, and
+    //    preserved `/.ids` path plays natively.
+    let basic = base64::engine::general_purpose::STANDARD.encode("admin:pw");
+    let (head, body) = exchange(
+        addr,
+        &format!(
+            "GET /tv/1/1.mkv HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n"
+        ),
+    )
+    .await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(body, data);
+
+    let (head, body) = exchange(
+        addr,
+        &format!(
+            "GET /{} HTTP/1.1\r\nHost: x\r\nAuthorization: Basic {basic}\r\nConnection: close\r\n\r\n",
+            preserved.ids_path()
+        ),
+    )
+    .await;
+    assert!(head.starts_with("http/1.1 200 "), "{head}");
+    assert_eq!(body, data);
+
+    // 4. Graceful shutdown flushes both altmount usage counters into `config`.
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let cfg: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    let saved_paths: AltmountPaths = serde_json::from_str(&cfg[ALTMOUNT_PATHS_KEY]).unwrap();
+    let saved_strm: AltmountStrm = serde_json::from_str(&cfg[ALTMOUNT_STRM_KEY]).unwrap();
+    assert_eq!(saved_paths.uses, 1);
+    assert!(saved_paths.last_used_ms.is_some());
+    assert_eq!(saved_strm.uses, 2);
+    assert!(saved_strm.last_used_ms.is_some());
+    db.close().await;
+    drop(migrated_home);
+}

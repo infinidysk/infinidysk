@@ -725,3 +725,135 @@ async fn deleted_completed_links_stay_hidden_until_their_history_goes() {
             .is_some()
     );
 }
+
+#[tokio::test]
+async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precedence() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    let data = Corpus::generate(1025, 2, ARTICLE).data;
+    let articles = post("legacy", "1.mkv", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(4),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let release = Item::child(&tv, "1", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: segments(&articles, data.len()),
+        proof: None,
+    });
+    let mut blobs = Vec::new();
+    let mut media = file(&release, "1.mkv", &meta, &mut blobs);
+    // Preserve an existing `.ids` UUID to verify native `/.ids` playback alongside legacy_paths.
+    let preserved: ItemId = "0190a6f2-0c3e-7d4b-8a1f-123456789abc".parse().unwrap();
+    media.id = preserved;
+
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.import_items_with_legacy_paths(
+        &[
+            (tv, HealthStatus::default()),
+            (release, HealthStatus::default()),
+            (media.clone(), HealthStatus::default()),
+        ],
+        &blob_refs,
+        &[
+            ("tv/1/inner/1.mkv".to_owned(), media.id),
+            // Root-colliding path: shadowed in VFS lookup by native `/content` and `/README`,
+            // still reachable via `lookup_legacy_stream` for `/api/files/stream`.
+            ("content/4/14.mkv".to_owned(), media.id),
+            ("README/1.mkv".to_owned(), media.id),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let vfs = Vfs::new(db.clone(), client, Budget::new(1 << 20), 1 << 20, "/mnt");
+
+    // Flag off: legacy paths and synthetic intermediate directories do not resolve.
+    assert!(!vfs.legacy_paths_enabled());
+    assert_eq!(vfs.lookup("/tv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv/1/inner/1.mkv").await.unwrap(), None);
+    // Preserved `.ids` symlink works natively even with the legacy flag off.
+    let ids_node = vfs
+        .lookup(&format!("/{}", preserved.ids_path()))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_all(&vfs, &ids_node).await, data);
+
+    // Enable the flagged `lookup`-only fallback.
+    let uses = Arc::new(AtomicU64::new(0));
+    vfs.set_legacy_paths(Some(Arc::clone(&uses)));
+    assert!(vfs.legacy_paths_enabled());
+
+    // Root listing stays unchanged (never lists legacy roots).
+    let root_names = names(&vfs, "/").await;
+    assert!(!root_names.contains(&"tv".to_owned()), "{root_names:?}");
+
+    // Intermediate synthetic directories resolve at arbitrary depth and list empty.
+    for (path, expected_name) in [("/tv", "tv"), ("/tv/1", "1"), ("/tv/1/inner", "inner")] {
+        let dir = vfs.lookup(path).await.unwrap().unwrap();
+        assert_eq!(dir, Node::LegacyDir(expected_name.to_owned()));
+        assert_eq!(dir.kind(), Kind::Dir);
+        assert_eq!(vfs.list(&dir).await.unwrap(), Vec::<Node>::new());
+    }
+    // Synthetic dir lookups do not count as file uses.
+    assert_eq!(uses.load(Ordering::Relaxed), 0);
+
+    // Leaf lookup resolves the file, increments uses, and streams exact bytes.
+    let leaf = vfs.lookup("/tv/1/inner/1.mkv").await.unwrap().unwrap();
+    assert!(matches!(leaf, Node::LegacyFile(_)));
+    assert_eq!(leaf.kind(), Kind::File);
+    assert_eq!(leaf.size(), data.len() as u64);
+    assert_eq!(uses.load(Ordering::Relaxed), 1);
+    assert_eq!(read_all(&vfs, &leaf).await, data);
+
+    // Native roots always shadow colliding legacy paths in Vfs::lookup.
+    assert_eq!(vfs.lookup("/content/4/14.mkv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/README").await.unwrap(), Some(Node::Readme));
+    assert_eq!(vfs.lookup("/README/1.mkv").await.unwrap(), None);
+    // Stream lookup resolves even root-colliding paths without touching the symlink counter.
+    let stream_node = vfs
+        .lookup_legacy_stream("/content/4/14.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read_all(&vfs, &stream_node).await, data);
+    assert_eq!(uses.load(Ordering::Relaxed), 1);
+
+    // Deleting the item cascades `legacy_paths`, bumps `legacy_epoch`, and drops synthetic dirs.
+    db.delete_item(media.id).await.unwrap();
+    assert_eq!(vfs.lookup("/tv/1/inner/1.mkv").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv/1/inner").await.unwrap(), None);
+    assert_eq!(vfs.lookup("/tv").await.unwrap(), None);
+
+    // Turning the flag off disables legacy lookup live.
+    vfs.set_legacy_paths(None);
+    assert!(!vfs.legacy_paths_enabled());
+}

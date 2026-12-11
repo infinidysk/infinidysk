@@ -297,6 +297,8 @@ pub struct Db {
     blob_epoch: Arc<AtomicU64>,
     /// See [`Db::repair_epoch`].
     repair_epoch: Arc<AtomicU64>,
+    /// See [`Db::legacy_epoch`].
+    legacy_epoch: Arc<AtomicU64>,
     repair_commits: Arc<RwLock<()>>,
     repair_present: Arc<AtomicBool>,
 }
@@ -781,6 +783,7 @@ impl Db {
             announcing: Arc::default(),
             blob_epoch: Arc::default(),
             repair_epoch: Arc::default(),
+            legacy_epoch: Arc::default(),
             repair_commits: Arc::default(),
             repair_present: Arc::new(AtomicBool::new(repair_present)),
         })
@@ -889,6 +892,11 @@ impl Db {
         }
     }
 
+    /// Marks `legacy_paths` as changed after a committed import or item deletion.
+    pub(crate) fn legacy_paths_changed(&self) {
+        self.legacy_epoch.fetch_add(1, Ordering::Release);
+    }
+
     /// Announces that `items` appeared, went or changed visibility.
     pub fn items_changed<'a, I>(&self, items: I)
     where
@@ -988,6 +996,11 @@ impl Db {
         self.repair_epoch.load(Ordering::Acquire)
     }
 
+    /// Changes after `legacy_paths` rows are imported or items are deleted in this process.
+    pub fn legacy_epoch(&self) -> u64 {
+        self.legacy_epoch.load(Ordering::Acquire)
+    }
+
     /// Keep an observed repair catalog stable, or decline while a writer is pending.
     pub fn repair_observation(&self, epoch: u64) -> Option<tokio::sync::RwLockReadGuard<'_, ()>> {
         let stable = self.repair_commits.try_read().ok()?;
@@ -1054,6 +1067,41 @@ impl Db {
             tx.commit().await?;
         });
         Ok(())
+    }
+
+    /// Reads and updates `key` in `config` inside one write transaction (`BEGIN IMMEDIATE`
+    /// on SQLite, `FOR UPDATE` on PostgreSQL) when the row still exists. Returns `false`
+    /// without inserting when `key` is absent or `update` declines to write.
+    pub async fn update_config_entry(
+        &self,
+        key: &str,
+        update: impl FnOnce(&str) -> Option<String>,
+    ) -> Result<bool, Error> {
+        let sql = if self.is_postgres() {
+            "SELECT value FROM config WHERE key = $1 FOR UPDATE"
+        } else {
+            "SELECT value FROM config WHERE key = $1"
+        };
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let current: Option<String> = sqlx::query_scalar(sql)
+                .bind(key)
+                .fetch_optional(&mut *tx)
+                .await?;
+            let Some(current) = current else {
+                return Ok(false);
+            };
+            let Some(next) = update(&current) else {
+                return Ok(false);
+            };
+            sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
+                .bind(key)
+                .bind(&next)
+                .execute(&mut *tx)
+                .await?;
+            tx.commit().await?;
+            Ok(true)
+        })
     }
 
     /// The admin login as `(username, password_hash)`.
