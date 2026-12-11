@@ -71,7 +71,7 @@ jobs:
           re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
-          re_fuzz='^(fuzz/|crates/(archive|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
+          re_fuzz='^(fuzz/|crates/(archive|nntp|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
 
           rust=false
           deps=false
