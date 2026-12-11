@@ -28,6 +28,7 @@ jobs:
       charts: ${{ steps.filter.outputs.charts }}
       scripts: ${{ steps.filter.outputs.scripts }}
       docker: ${{ steps.filter.outputs.docker }}
+      fuzz: ${{ steps.filter.outputs.fuzz }}
     steps:
       - if: github.event_name == 'pull_request'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -45,6 +46,7 @@ jobs:
               echo "charts=true"
               echo "scripts=true"
               echo "docker=false"
+              echo "fuzz=true"
             } >> "$GITHUB_OUTPUT"
           }
 
@@ -69,6 +71,7 @@ jobs:
           re_charts='^(charts/|crates/(infinidysk|db|core|nntp|webdav)/|providers/|\.github/scripts/test-helm\.py$|\.github/workflows/ci\.yml$)'
           re_scripts='^(\.github/scripts/|release-keys/|\.github/workflows/ci\.yml$)'
           re_docker='^(Dockerfile$|\.dockerignore$)'
+          re_fuzz='^(fuzz/|crates/(archive|par2|queue|core)/|vendor/|Cargo\.toml$|Cargo\.lock$|\.gitattributes$|\.github/workflows/ci\.yml$)'
 
           rust=false
           deps=false
@@ -76,6 +79,7 @@ jobs:
           charts=false
           scripts=false
           docker=false
+          fuzz=false
 
           while IFS= read -r -d '' path; do
             if [[ "$path" =~ $re_rust ]]; then rust=true; fi
@@ -84,6 +88,7 @@ jobs:
             if [[ "$path" =~ $re_charts ]]; then charts=true; fi
             if [[ "$path" =~ $re_scripts ]]; then scripts=true; fi
             if [[ "$path" =~ $re_docker ]]; then docker=true; fi
+            if [[ "$path" =~ $re_fuzz ]]; then fuzz=true; fi
           done < "$paths"
 
           {
@@ -93,8 +98,9 @@ jobs:
             echo "charts=$charts"
             echo "scripts=$scripts"
             echo "docker=$docker"
+            echo "fuzz=$fuzz"
           } >> "$GITHUB_OUTPUT"
-          echo "changes: rust=$rust deps=$deps ui=$ui charts=$charts scripts=$scripts docker=$docker"
+          echo "changes: rust=$rust deps=$deps ui=$ui charts=$charts scripts=$scripts docker=$docker fuzz=$fuzz"
 
   fmt:
     needs: changes
@@ -354,10 +360,48 @@ jobs:
           push: false
           cache-from: type=gha,scope=linux/amd64
 
+  fuzz-build:
+    needs: changes
+    if: needs.changes.outputs.fuzz == 'true'
+    runs-on: ubuntu-26.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Read pinned fuzz toolchain
+        run: |
+          set -euo pipefail
+          channel=$(sed -n 's/^channel *= *"\([^"]*\)".*/\1/p' fuzz/rust-toolchain.toml)
+          if [[ -z "$channel" ]]; then
+            echo "::error::Could not parse channel from fuzz/rust-toolchain.toml"
+            exit 1
+          fi
+          echo "RUSTUP_TOOLCHAIN=$channel" >> "$GITHUB_ENV"
+      - run: rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --component rustfmt
+      - uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        with:
+          tool: cargo-fuzz
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "fuzz -> target"
+          shared-key: fuzz-linux-x64
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Check fuzz target formatting
+        run: cargo fmt --manifest-path fuzz/Cargo.toml --check
+      - name: Build fuzz targets
+        run: cargo fuzz build --target x86_64-unknown-linux-gnu
+      - name: Replay committed seed corpora
+        run: |
+          set -euo pipefail
+          for target in $(cargo fuzz list); do
+            cargo fuzz run "$target" --target x86_64-unknown-linux-gnu -- -runs=0
+          done
+
   ci-gate:
     name: CI gate
     if: always()
-    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, deny, ui, helm, scripts, release-check, docker]
+    needs: [changes, fmt, clippy, test-linux, test-linux-arm64, macos-check, test-macos, deny, ui, helm, scripts, release-check, docker, fuzz-build]
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

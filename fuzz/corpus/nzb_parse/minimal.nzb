@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <file poster="p" date="1700000000" subject="data.bin (1/1)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments><segment bytes="1024" number="1">seg1@example</segment></segments>
+  </file>
+</nzb>

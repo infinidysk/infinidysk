@@ -15,6 +15,20 @@ updates:
         update-types: [minor, patch]
     open-pull-requests-limit: 10
 
+  - package-ecosystem: cargo
+    directory: /fuzz
+    labels: [dependencies, v2]
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 2
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      cargo-fuzz-minor-patch:
+        update-types: [minor, patch]
+    open-pull-requests-limit: 5
+
   - package-ecosystem: npm
     directory: /ui
     labels: [dependencies, javascript, v2]

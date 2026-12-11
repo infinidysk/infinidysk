@@ -1,0 +1,4 @@
+[toolchain]
+# Pin one dated nightly; bump when the root rust-toolchain.toml moves to a new stable release.
+channel = "nightly-2026-12-06"
+components = ["llvm-tools-preview"]

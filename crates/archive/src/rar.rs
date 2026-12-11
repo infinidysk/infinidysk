@@ -324,7 +324,10 @@ impl Scanner {
     fn rar5_block(&mut self, block: &[u8], disk: u64) -> Result<Parsed, Error> {
         let (_, size_len) = peek_vint(&block[4..]).ok_or_else(|| self.corrupt("header size"))?;
         let header = &block[4..];
-        if crc32(0, header) != u32::from_le_bytes([block[0], block[1], block[2], block[3]]) {
+        if !crate::crc_ok(
+            crc32(0, header),
+            u32::from_le_bytes([block[0], block[1], block[2], block[3]]),
+        ) {
             return Err(Error::HeaderCrc(self.pos));
         }
         let mut c = Cur::new(&header[size_len..], self);
@@ -446,8 +449,10 @@ impl Scanner {
     fn rar4_block(&mut self, header: &[u8], size: u64) -> Result<Parsed, Error> {
         let kind = header[2];
         let flags = u16::from_le_bytes([header[3], header[4]]);
-        if crc32(0, &header[2..]) & 0xffff != u32::from(u16::from_le_bytes([header[0], header[1]]))
-        {
+        if !crate::crc_ok(
+            crc32(0, &header[2..]) & 0xffff,
+            u32::from(u16::from_le_bytes([header[0], header[1]])),
+        ) {
             return Err(Error::HeaderCrc(self.pos));
         }
         let mut c = Cur::new(&header[7..], self);
