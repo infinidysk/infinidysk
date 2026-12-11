@@ -353,7 +353,7 @@ mod tests {
         assert_eq!(sanitize("CON   .txt").as_deref(), Some("_CON   .txt"));
         let reserved_max = sanitize(&format!("CON.{}.txt", "a".repeat(222))).unwrap();
         assert_eq!(reserved_max.len(), MAX_NAME);
-        assert!(reserved_max.starts_with("_CON.") && reserved_max.ends_with(".txt"));
+        assert_eq!(reserved_max, format!("_CON.{}.txt", "a".repeat(221)));
     }
 
     #[test]
