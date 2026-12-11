@@ -491,7 +491,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
       )}
       {v.altmount_paths && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
-          <span className="tabular-nums">
+          <span className="text-pretty tabular-nums">
             {v.altmount_paths.last_used_ms
               ? v.altmount_paths.retires_ms
                 ? t("library.altmount_paths.used_stops_on", {
@@ -528,7 +528,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
       )}
       {v.altmount_strm && (
         <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
-          <span className="tabular-nums">
+          <span className="text-pretty tabular-nums">
             {v.altmount_strm.last_used_ms
               ? v.altmount_strm.retires_ms
                 ? t("library.altmount_strm.used_stops_on", {
@@ -564,7 +564,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
         </div>
       )}
       {(v.altmount_paths || v.altmount_strm) && (
-        <p className="text-muted-foreground text-xs">{t("library.altmount_reminder")}</p>
+        <p className="text-muted-foreground text-xs text-pretty">{t("library.altmount_reminder")}</p>
       )}
       {failed && <Failure error={failed} />}
       <Details v={v} open={details} onOpenChange={setDetails} />
