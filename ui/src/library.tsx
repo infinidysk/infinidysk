@@ -31,12 +31,18 @@ export function useLibrary() {
   });
 }
 
+/** Counts started library actions, so only the newest one's view replaces the cache. */
+let actionsStarted = 0;
+
 function useAction(run: () => Promise<View>, done?: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: run,
-    onSuccess: (view) => {
-      client.setQueryData(libraryKey, view);
+    onMutate: () => ({ started: ++actionsStarted }),
+    onSuccess: (view, _vars, context) => {
+      // A view from an older action that answered late may predate a newer one: refetch instead.
+      if (context.started === actionsStarted) client.setQueryData(libraryKey, view);
+      else void client.invalidateQueries({ queryKey: libraryKey });
       void client.invalidateQueries({ queryKey: ["settings"] });
       if (done) toast.success(done);
     },
@@ -384,7 +390,10 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
     t("library.toast.altmount_strm_stopped"),
   );
   if (!v) return null;
-  const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopAltmountStrm].find((a) => a.isError)?.error;
+  // The newest failure shows, so an earlier failed action does not hide a later one.
+  const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopAltmountStrm]
+    .filter((a) => a.isError)
+    .sort((a, b) => b.submittedAt - a.submittedAt)[0]?.error;
   const active = v.state === "running" || v.state === "waiting";
   const p = v.progress;
   const key = v.previous_keys.at(-1);
