@@ -7,6 +7,7 @@ pub mod catalog;
 mod client;
 mod connection;
 mod downloads;
+pub mod framing;
 mod missing;
 pub mod patch;
 mod pool;

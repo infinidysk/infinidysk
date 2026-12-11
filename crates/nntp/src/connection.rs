@@ -9,7 +9,6 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use infinidysk_core::wait::{Wait, age, now_ns};
 use rustls::pki_types::ServerName;
-use simd_yenc::{DecodeEnd, DecoderState, crc32, decode_incremental};
 use socket2::{SockRef, TcpKeepalive};
 use tokio::io::{
     AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader,
@@ -23,20 +22,19 @@ use tokio_rustls::client::TlsStream;
 use tokio_util::either::Either;
 use tokio_util::sync::CancellationToken;
 
-use crate::article::{Body, DecodingBuffer, Expect, MAX_DECODED_LEN, Placement, crc_field, field};
+use crate::article::{Body, DecodingBuffer, Expect};
+#[cfg(test)]
+use crate::framing::DECODE_SLACK;
+pub(crate) use crate::framing::validate_message_id;
+use crate::framing::{
+    BodyFramer, FrameStep, MAX_LINE_LEN, Refusal, WaitKind, check_reply_id, clean_reply,
+    greeting_reply, login_reply, parse_status,
+};
 use crate::socks::{self, Proxy};
 use crate::{Bandwidth, Credentials, Error, Usage, Workload, resolve, tls};
 
 /// Socket read buffer; large enough that one TLS record batch fits per fill.
-const READ_BUFFER_LEN: usize = 128 * 1024;
-/// Longest header/status line accepted.
-const MAX_LINE_LEN: u64 = 64 * 1024;
-/// RFC 3977 caps message-ids at 250 octets.
-const MAX_MESSAGE_ID_LEN: usize = 250;
-/// Reply text kept on [`Error::Status`] and [`Error::AuthRejected`].
-const MAX_REPLY_LEN: usize = 120;
-/// Extra decode capacity so `\r\n=yend` is reached without growing the body buffer.
-const DECODE_SLACK: usize = 64;
+pub(crate) const READ_BUFFER_LEN: usize = 128 * 1024;
 /// Longest TCP connect to an address with another one after it; also at most half the
 /// time left, so a silent address cannot use up the connect deadline.
 const ADDRESS_WAIT: Duration = Duration::from_secs(5);
@@ -646,14 +644,14 @@ impl std::fmt::Debug for Streamed {
 }
 
 /// A body's decode buffer: owned until a reader wants it, then shared.
-enum Sink {
+pub(crate) enum Sink {
     Owned(DecodingBuffer),
     Shared(Arc<Streamed>),
 }
 
 impl Sink {
     /// Runs `f` on the decode buffer, under the lock once shared. `f` must not wait.
-    fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
+    pub(crate) fn with<R>(&mut self, f: impl FnOnce(&mut Vec<u8>) -> R) -> R {
         match self {
             Self::Owned(data) => data.with(f),
             Self::Shared(streamed) => streamed.lock().filling.with(f),
@@ -661,7 +659,7 @@ impl Sink {
     }
 
     /// Publishes the first `len` bytes and returns the shared body to send.
-    fn publish(&mut self, len: usize) -> Arc<Streamed> {
+    pub(crate) fn publish(&mut self, len: usize) -> Arc<Streamed> {
         let streamed = match self {
             Self::Shared(streamed) => Arc::clone(streamed),
             Self::Owned(data) => {
@@ -679,7 +677,7 @@ impl Sink {
     }
 
     /// The whole body; a shared one stays readable as it was published.
-    fn finish(self) -> Bytes {
+    pub(crate) fn finish(self) -> Bytes {
         match self {
             Self::Owned(mut data) => data.take_bytes(),
             Self::Shared(streamed) => {
@@ -1188,144 +1186,63 @@ impl Connection {
         let requested = self.take_pending()?;
         self.timing = Timing::default();
         let reply_limit = self.reply_timeout();
-        let code = self.read_status_timeout(reply_limit).await?;
-        replied();
-        let link = self.link();
-        if link.phase() == Phase::Reply {
-            link.set(Phase::Transfer);
-        }
-        match code {
-            // Before any line of the article is read, so nothing of another article is
-            // decoded, published or delivered.
-            222 => check_reply_id(&self.line, &requested)?,
-            // 451 is a provider-specific "article unavailable".
-            423 | 430 | 451 => return Err(Error::NotFound),
-            code => return Err(self.unexpected(code)),
-        }
-
-        let mut preamble_remaining = reply_limit;
-        let (file_size, part, total) = loop {
-            self.read_line_budget(&mut preamble_remaining).await?;
-            if is_terminator(&self.line) {
-                return Err(Error::Yenc("missing =ybegin"));
-            }
-            if self.line.starts_with(b"=ybegin ") {
-                break (
-                    field::<u64>(&self.line, b"size"),
-                    field::<u32>(&self.line, b"part"),
-                    field::<u32>(&self.line, b"total"),
-                );
-            }
-        };
-        let Some(file_size) = file_size else {
-            return self.fail_drained(Error::Yenc("missing =ybegin size")).await;
-        };
-
-        let wrong_offset = |offset| expect.is_some_and(|expect| expect.offset != offset);
-        let misplaced = |offset: u64, len: usize| {
-            expect.is_some_and(|expect| !expect.admits(offset, len as u64))
-        };
-        let placement = move |offset: u64, len: usize, decoded: Option<usize>| {
-            Error::Placement(Box::new(Placement {
-                offset,
-                len: len as u64,
-                decoded: decoded.map(|n| n as u64),
-                file_size,
-                part,
-                total,
-                provider: 0,
-                providers: 1,
-                agree: true,
-            }))
-        };
-        let mut offset = 0;
-        let mut expected = usize::try_from(file_size).unwrap_or(usize::MAX);
-        // Whether the placement was checked against `expect`; a `=ypart` line split across
-        // reads is only seen by the decoder, so the check waits for it or the first byte.
-        let mut checked = false;
-        if self
-            .fill_timeout(reply_limit)
-            .await?
-            .starts_with(b"=ypart ")
-        {
-            self.read_line_timeout(reply_limit).await?;
-            match parse_ypart(&self.line) {
-                Some((begin, len)) => (offset, expected) = (begin, len),
-                None => return self.fail_drained(Error::Yenc("invalid =ypart")).await,
-            }
-            if wrong_offset(offset) {
-                return self.fail_drained(placement(offset, expected, None)).await;
-            }
-            checked = true;
-        }
-
-        // Avoid pre-allocating `file_size` (up to 32 MiB) when a multipart `=ypart ` line
-        // was split across read boundaries; the control-line handler allocates `fits` once
-        // `=ypart` is parsed.
-        let initial_cap = if checked || part.is_none() {
-            expected.min(MAX_DECODED_LEN) + DECODE_SLACK
-        } else {
-            0
-        };
-        let mut sink = Sink::Owned(DecodingBuffer::with_capacity(initial_cap, workload));
-        // Decoded bytes kept, and of those, published to `progress`.
-        let (mut len, mut sent) = (0, 0);
-        let mut state = DecoderState::default();
-        let mut crc = 0;
-        // A misplaced article found mid-data: decoded to its end and discarded, so the
-        // connection stays in step without draining from inside an encoded line.
-        let mut wrong = false;
         let progress_grace = self.progress_grace();
         let trailer_allowance = progress_grace / 2;
+        let mut preamble_remaining = reply_limit;
+        let mut line_remaining = reply_limit;
         let mut window_wait = Duration::ZERO;
         let mut window_bytes: u64 = 0;
         let mut trailer_until: Option<Duration> = None;
+        let mut sent = 0;
+        let mut replied = Some(replied);
+        let mut framer = BodyFramer::new(requested, expect, workload);
+
         loop {
-            if len > MAX_DECODED_LEN {
-                return Err(Error::TooLarge);
+            let wait_kind = framer.wait_kind();
+            let buf = match wait_kind {
+                WaitKind::Reply { mid_line } => {
+                    if !mid_line {
+                        line_remaining = reply_limit;
+                    }
+                    self.fill_budget_opt(&mut line_remaining).await?
+                }
+                WaitKind::Preamble => self.fill_budget_opt(&mut preamble_remaining).await?,
+                WaitKind::Body => self.fill_timed_opt(&mut window_wait).await?,
+            };
+            if buf.is_empty() {
+                return Err(framer.eof());
             }
-            let buf = self.fill_timed(&mut window_wait).await?;
-            let started = Instant::now();
-            // A reader of a shared buffer waits for this decode, never for the socket.
-            let (used, end) = sink.with(|data| {
-                if data.capacity() == data.len() {
-                    let extra = if !checked && part.is_some() {
-                        DECODE_SLACK
-                    } else {
-                        READ_BUFFER_LEN
-                    };
-                    data.reserve(extra);
-                }
-                let decoded = data.len();
-                let (used, end) = decode_incremental(buf, data, &mut state);
-                crc = crc32(crc, &data[decoded..]);
-                if !checked && data.len() > decoded {
-                    checked = true;
-                    wrong = wrong_offset(offset);
-                }
-                // Before anything of it is published: `checked` is set by the first
-                // decoded byte, and nothing is published before that.
-                if wrong {
-                    data.clear();
-                }
-                len = data.len();
-                (used, end)
-            });
-            self.timing.decode += started.elapsed();
-            self.stream.consume(used);
-            window_bytes = window_bytes.saturating_add(used as u64);
-            if !wrong
-                && !misplaced(offset, expected)
-                && let Some(progress) = progress
-                && len > sent
-                && progress.wanted.load(Ordering::Relaxed)
-                && !progress.tx.is_closed()
-            {
-                let _ = progress.tx.send(sink.publish(len));
-                sent = len;
+            let started = (wait_kind == WaitKind::Body).then(Instant::now);
+            let outcome = framer.advance(buf);
+            if let Some(started) = started {
+                self.timing.decode += started.elapsed();
             }
-            match end {
-                DecodeEnd::None => {
+            self.stream.consume(outcome.consumed);
+            if outcome.replied {
+                if let Some(cb) = replied.take() {
+                    cb();
+                }
+                let link = self.link();
+                if link.phase() == Phase::Reply {
+                    link.set(Phase::Transfer);
+                }
+            }
+            if wait_kind == WaitKind::Body {
+                window_bytes = window_bytes.saturating_add(outcome.consumed as u64);
+                let available = framer.publishable_len();
+                if let Some(progress) = progress
+                    && available > sent
+                    && progress.wanted.load(Ordering::Relaxed)
+                    && !progress.tx.is_closed()
+                    && let Some(streamed) = framer.publish()
+                {
+                    let _ = progress.tx.send(streamed);
+                    sent = available;
+                }
+            }
+            match outcome.step {
+                FrameStep::Done(result) => return result,
+                FrameStep::More if outcome.body_more => {
                     // Check and reset per `progress_grace` window only while more body
                     // bytes remain, so completed small articles are never discarded and a
                     // fast initial burst cannot mask a later mid-body trickle. `None` also
@@ -1342,7 +1259,7 @@ impl Connection {
                         let slow = window_bytes.saturating_mul(1000)
                             < wait_ms.saturating_mul(MIN_BODY_BPS);
                         if slow {
-                            if wrong {
+                            if framer.is_wrong() {
                                 return Err(Error::Timeout);
                             }
                             let limit = *trailer_until
@@ -1357,81 +1274,9 @@ impl Connection {
                         }
                     }
                 }
-                DecodeEnd::Article => {
-                    if wrong || (!checked && wrong_offset(offset)) {
-                        return Err(placement(offset, expected, None));
-                    }
-                    // Without `=yend`, only the length shows the article is whole.
-                    if len < expected {
-                        return Err(Error::Yenc("article ended before its announced size"));
-                    }
-                    if misplaced(offset, len) {
-                        return Err(placement(offset, expected, Some(len)));
-                    }
-                    break;
-                }
-                DecodeEnd::Control => {
-                    // Rest of a `=y…` line; data resumes at a line start.
-                    self.read_line_timeout(reply_limit).await?;
-                    state = DecoderState::default();
-                    if wrong {
-                        if self.line.starts_with(b"end") {
-                            self.drain().await?;
-                            return Err(placement(offset, expected, None));
-                        }
-                    } else if self.line.starts_with(b"part ") {
-                        match parse_ypart(&self.line) {
-                            Some((begin, len)) if wrong_offset(begin) => {
-                                return self.fail_drained(placement(begin, len, None)).await;
-                            }
-                            Some((begin, len)) => {
-                                (offset, expected) = (begin, len);
-                                let fits = len.min(MAX_DECODED_LEN) + DECODE_SLACK;
-                                sink.with(|data| {
-                                    if data.is_empty() && data.capacity() != fits {
-                                        *data = Vec::with_capacity(fits);
-                                    }
-                                });
-                            }
-                            None if !checked => {
-                                return self.fail_drained(Error::Yenc("invalid =ypart")).await;
-                            }
-                            None => {}
-                        }
-                        checked = true;
-                    } else if self.line.starts_with(b"end") {
-                        let key: &[u8] = if part.is_some() { b"pcrc32" } else { b"crc32" };
-                        let posted = crc_field(&self.line, key);
-                        self.drain().await?;
-                        if !checked && wrong_offset(offset) {
-                            return Err(placement(offset, expected, None));
-                        }
-                        if let Some(expected) = posted
-                            && expected != crc
-                        {
-                            return Err(Error::CrcMismatch {
-                                expected,
-                                actual: crc,
-                            });
-                        }
-                        // SABnzbd keeps an article whose decoded length differs from its
-                        // headers; only a caller's layout makes that length wrong.
-                        if misplaced(offset, len) {
-                            return Err(placement(offset, expected, Some(len)));
-                        }
-                        break;
-                    }
-                }
+                FrameStep::More => {}
             }
         }
-        Ok(Body {
-            data: sink.finish(),
-            offset,
-            file_size,
-            part,
-            total,
-            announced: expected as u64,
-        })
     }
 
     async fn authenticate(&mut self, credentials: &Credentials) -> Result<(), Error> {
@@ -1462,37 +1307,39 @@ impl Connection {
         }
     }
 
-    /// Buffered bytes, reading more from the socket if none are buffered.
-    async fn fill_timeout(&mut self, limit: Duration) -> Result<&[u8], Error> {
-        if self.stream.is_buffer_empty() {
-            self.pay().await;
+    /// Buffered bytes, debiting active socket wait from `remaining` (strictly
+    /// excluding user-configured bandwidth pacing in [`pay`](Self::pay)). Returns an
+    /// empty slice on EOF so the caller can decide between `Closed` and `Protocol`.
+    async fn fill_budget_opt(&mut self, remaining: &mut Duration) -> Result<&[u8], Error> {
+        self.pay().await;
+        if remaining.is_zero() {
+            return Err(Error::Timeout);
         }
+        let empty = self.stream.is_buffer_empty();
+        let started = empty.then(Instant::now);
         let link = Arc::clone(self.link());
-        let buf = bounded(&link, limit, self.stream.fill_buf()).await?;
-        if buf.is_empty() {
-            return Err(Error::Closed);
+        let res = bounded(&link, *remaining, self.stream.fill_buf()).await;
+        if let Some(started) = started {
+            *remaining = remaining.saturating_sub(started.elapsed());
         }
-        Ok(buf)
+        res
     }
 
-    /// [`fill_timeout`](Self::fill_timeout) using the endpoint timeout, accumulating
-    /// active socket wait time (strictly excluding user-configured bandwidth pacing in
-    /// [`pay`](Self::pay)) into `wait_acc`.
-    async fn fill_timed(&mut self, wait_acc: &mut Duration) -> Result<&[u8], Error> {
+    /// Buffered bytes using the endpoint timeout, accumulating active socket wait time
+    /// (strictly excluding user-configured bandwidth pacing in [`pay`](Self::pay)) into
+    /// `wait_acc`. Returns an empty slice on EOF.
+    async fn fill_timed_opt(&mut self, wait_acc: &mut Duration) -> Result<&[u8], Error> {
         let empty = self.stream.is_buffer_empty();
         if empty {
             self.pay().await;
         }
         let started = empty.then(Instant::now);
         let link = Arc::clone(self.link());
-        let buf = bounded(&link, self.timeout, self.stream.fill_buf()).await?;
+        let res = bounded(&link, self.timeout, self.stream.fill_buf()).await;
         if let Some(started) = started {
             *wait_acc += started.elapsed();
         }
-        if buf.is_empty() {
-            return Err(Error::Closed);
-        }
-        Ok(buf)
+        res
     }
 
     /// Reads one full line, including its `\n`, into `self.line`, timing out after `limit`.
@@ -1511,7 +1358,7 @@ impl Connection {
         let started = Instant::now();
         self.line.clear();
         let link = Arc::clone(self.link());
-        let mut limited = (&mut self.stream).take(MAX_LINE_LEN);
+        let mut limited = (&mut self.stream).take(MAX_LINE_LEN as u64);
         let res = bounded(&link, *remaining, limited.read_until(b'\n', &mut self.line)).await;
         *remaining = remaining.saturating_sub(started.elapsed());
         let n = res?;
@@ -1564,15 +1411,7 @@ impl Connection {
 
     async fn read_status_timeout(&mut self, limit: Duration) -> Result<u16, Error> {
         self.read_line_timeout(limit).await?;
-        self.line
-            .get(..3)
-            .filter(|digits| digits.iter().all(u8::is_ascii_digit))
-            .map(|digits| {
-                digits
-                    .iter()
-                    .fold(0, |code, &d| code * 10 + u16::from(d - b'0'))
-            })
-            .ok_or(Error::Protocol)
+        parse_status(&self.line)
     }
 
     /// [`Error::Status`] with the text of the status line just read.
@@ -1606,22 +1445,6 @@ impl Connection {
         clean_reply(&String::from_utf8_lossy(
             self.line.get(3..).unwrap_or_default(),
         ))
-    }
-
-    /// Skips lines through the article terminator.
-    async fn drain(&mut self) -> Result<(), Error> {
-        let limit = self.reply_timeout();
-        while !is_terminator(&self.line) {
-            self.read_line_timeout(limit).await?;
-        }
-        Ok(())
-    }
-
-    /// Drains the rest of the article so the connection stays usable, then fails.
-    async fn fail_drained<T>(&mut self, error: Error) -> Result<T, Error> {
-        self.line.clear();
-        self.drain().await?;
-        Err(error)
     }
 }
 
@@ -1699,159 +1522,10 @@ async fn bounded<T>(
     .await
 }
 
-/// Reply text without control characters, trimmed and cut to [`MAX_REPLY_LEN`] bytes.
-fn clean_reply(text: &str) -> Box<str> {
-    let reply: String = text.chars().filter(|c| !c.is_control()).collect();
-    let reply = reply.trim();
-    let mut end = reply.len().min(MAX_REPLY_LEN);
-    while !reply.is_char_boundary(end) {
-        end -= 1;
-    }
-    reply[..end].into()
-}
-
-/// What a refused greeting or login says about the provider.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Refusal {
-    /// No free connection for this account; the login itself may be fine.
-    Limit,
-    /// The credentials or the account were refused.
-    Login,
-    /// Nothing definite: treated like any other failed connect.
-    Unexplained,
-}
-
-/// A greeting other than 200 or 201: only explicit connection-limit text is definite.
-fn greeting_reply(code: u16, reply: &str) -> Refusal {
-    if matches!(code, 400 | 481 | 482 | 502) && names_connection_limit(reply) {
-        Refusal::Limit
-    } else {
-        Refusal::Unexplained
-    }
-}
-
-/// A refused `AUTHINFO USER` or `AUTHINFO PASS`. Connection-limit text comes first:
-/// providers send it with 481 too (as SABnzbd and the C# client also treat it).
-fn login_reply(code: u16, reply: &str) -> Refusal {
-    match code {
-        400 | 481 | 482 | 502 if names_connection_limit(reply) => Refusal::Limit,
-        // RFC 4643 §2.3.2: 481 rejected, 482 out of sequence; RFC 2980: 452 rejected.
-        452 | 481 | 482 => Refusal::Login,
-        500 | 502 if names_login_problem(reply) => Refusal::Login,
-        _ => Refusal::Unexplained,
-    }
-}
-
-/// "Too many connections", "connection limit (8) reached", "maximum 20 connections".
-/// Byte and download quotas are account problems, not connection limits.
-fn names_connection_limit(reply: &str) -> bool {
-    let lower = reply.to_ascii_lowercase();
-    if ["quota", "byte", "download"]
-        .iter()
-        .any(|w| lower.contains(w))
-    {
-        return false;
-    }
-    let words: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .collect();
-    let connections = |w: &&str| matches!(*w, "connection" | "connections" | "sessions" | "logins");
-    words.iter().enumerate().any(|(i, word)| {
-        let ahead = |skip: usize, within: usize| words.iter().skip(i + skip).take(within);
-        match *word {
-            "connection" | "connections" => words.get(i + 1) == Some(&"limit"),
-            "too" if words.get(i + 1) == Some(&"many") => {
-                ahead(2, 3).any(|w| connections(w) || *w == "users")
-            }
-            "max" | "maximum" => ahead(1, 3).any(connections),
-            _ => false,
-        }
-    })
-}
-
-/// Words a 500 or 502 to AUTHINFO uses for refused credentials or a closed account.
-fn names_login_problem(reply: &str) -> bool {
-    let lower = reply.to_ascii_lowercase();
-    [
-        "username",
-        "password",
-        "authen",
-        "invalid",
-        "access denied",
-        "account",
-        "expired",
-        "suspended",
-        "disabled",
-        "credits",
-        "paym",
-        "quota",
-    ]
-    .iter()
-    .any(|w| lower.contains(w))
-}
-
-pub(crate) fn validate_message_id(message_id: &str) -> Result<(), Error> {
-    if !is_message_id(message_id.as_bytes()) {
-        return Err(Error::InvalidArgument("message-id"));
-    }
-    Ok(())
-}
-
-/// A message-id without its angle brackets that we would send.
-fn is_message_id(id: &[u8]) -> bool {
-    !id.is_empty()
-        && id.len() <= MAX_MESSAGE_ID_LEN
-        && id
-            .iter()
-            .all(|&b| b.is_ascii_graphic() && b != b'<' && b != b'>')
-}
-
-/// Checks the message-id a 222 or 223 status line names against the one requested.
-/// The id is the first word after the code, or the second when the first is the article
-/// number; later words are free text. A reply without one (`222 body follows`, `223 0`)
-/// passes. A named id must match byte for byte: two ids differing only in case are two
-/// articles. A word that starts like an id but is not one we could have sent (`<`, `<>`,
-/// `<a`, `<a><b>`) fails as [`Error::Protocol`], never as another article.
-fn check_reply_id(line: &[u8], requested: &str) -> Result<(), Error> {
-    let mut words = line
-        .get(3..)
-        .unwrap_or_default()
-        .split(u8::is_ascii_whitespace)
-        .filter(|word| !word.is_empty());
-    let mut word = words.next();
-    if word.is_some_and(|w| w.iter().all(u8::is_ascii_digit)) {
-        word = words.next();
-    }
-    let Some(word) = word.filter(|w| w.first() == Some(&b'<')) else {
-        return Ok(());
-    };
-    match word.strip_prefix(b"<").and_then(|w| w.strip_suffix(b">")) {
-        Some(id) if is_message_id(id) => {
-            if id == requested.as_bytes() {
-                Ok(())
-            } else {
-                Err(Error::WrongArticle)
-            }
-        }
-        _ => Err(Error::Protocol),
-    }
-}
-
-fn is_terminator(line: &[u8]) -> bool {
-    matches!(line, b".\r\n" | b".\n")
-}
-
-/// `(offset, len)` from `=ypart begin=… end=…` (one-based, inclusive).
-fn parse_ypart(line: &[u8]) -> Option<(u64, usize)> {
-    let begin = field::<u64>(line, b"begin")?;
-    let end = field::<u64>(line, b"end")?;
-    let len = end.checked_sub(begin)?.checked_add(1)?;
-    Some((begin.checked_sub(1)?, usize::try_from(len).ok()?))
-}
-
 #[cfg(test)]
 mod tests {
+    use simd_yenc::crc32;
+
     use super::*;
     use infinidysk_testkit::LoopbackServer;
 
