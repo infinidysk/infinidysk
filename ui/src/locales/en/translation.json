@@ -853,6 +853,35 @@
     }
   },
   "library": {
+    "altmount_paths": {
+      "plain_one": "altmount symlinks still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "plain_other": "altmount symlinks still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "stop_confirm": "Stop accepting",
+      "stop_label": "Stop accepting now",
+      "stop_message": "Play a migrated item first to verify playback. altmount symlinks that were not rewritten stop playing right away, and reverse rollback ends once both altmount options stop.",
+      "stop_title": "Stop accepting altmount symlinks?",
+      "stops_on_one": "altmount symlinks still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "stops_on_other": "altmount symlinks still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_one": "altmount symlinks still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_other": "altmount symlinks still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_stops_on_one": "altmount symlinks still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_stops_on_other": "altmount symlinks still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+    },
+    "altmount_reminder": "Verify playback of migrated items before stopping altmount compatibility or removing your altmount config backup.",
+    "altmount_strm": {
+      "plain_one": "altmount STRM links still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "plain_other": "altmount STRM links still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "stop_confirm": "Stop accepting",
+      "stop_label": "Stop accepting now",
+      "stop_message": "Play a migrated item first to verify playback. altmount STRM files that were not rewritten stop playing right away, and reverse rollback ends once both altmount options stop.",
+      "stop_title": "Stop accepting altmount STRM links?",
+      "stops_on_one": "altmount STRM links still play: {{count, number}} use; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "stops_on_other": "altmount STRM links still play: {{count, number}} uses; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_one": "altmount STRM links still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_other": "altmount STRM links still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop 7 days after a full sweep finds none left.",
+      "used_stops_on_one": "altmount STRM links still play: {{count, number}} use, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again.",
+      "used_stops_on_other": "altmount STRM links still play: {{count, number}} uses, last {{last}}; {{rewritten, number}} rewritten in the library. They stop on {{day}} unless used again."
+    },
     "banner": {
       "converting": {
         "strm": "Converting the library to STRM files",
@@ -975,6 +1004,8 @@
       "waiting_retry": "Waiting: retrying soon"
     },
     "toast": {
+      "altmount_paths_stopped": "altmount symlinks no longer play",
+      "altmount_strm_stopped": "altmount STRM links no longer play",
       "checking": "Checking the library",
       "legacy_stopped": "Earlier links no longer play",
       "revoked": "Previous keys revoked",

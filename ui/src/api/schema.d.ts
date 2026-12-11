@@ -879,6 +879,40 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/library/altmount/paths/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stops accepting altmount's path-based symlinks at once. */
+        post: operations["post_library_altmount_paths_stop"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/library/altmount/strm/stop": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** Stops accepting altmount's `/api/files/stream` STRM URLs at once. */
+        post: operations["post_library_altmount_strm_stop"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/library/cancel": {
         parameters: {
             query?: never;
@@ -1940,6 +1974,45 @@ export interface components {
             /** @description Files not attempted because a write failed; send them again to retry. */
             unfinished: string[];
         };
+        /** @description Linux glibc allocator counters from `mallinfo2`, sampled on a blocking thread. */
+        AllocatorMemory: {
+            /**
+             * Format: int64
+             * @description Bytes glibc obtained from the OS for arenas (`arena`).
+             */
+            arena_bytes: number;
+            /**
+             * Format: int64
+             * @description When it was read, Unix milliseconds.
+             */
+            at: number;
+            /**
+             * Format: int64
+             * @description Free chunks in glibc arena bins and tops (`fordblks`). Includes pages already
+             *     returned to the OS via `MADV_DONTNEED`, so it is not resident RSS.
+             */
+            free_bytes: number;
+            /**
+             * Format: int64
+             * @description Bytes allocated by the program across arenas and direct `mmap` blocks (`uordblks + hblkhd`).
+             */
+            in_use_bytes: number;
+            /**
+             * Format: int64
+             * @description Count of active direct `mmap` blocks (`hblks`).
+             */
+            mmapped_blocks: number;
+            /**
+             * Format: int64
+             * @description Bytes held in active direct `mmap` blocks (`hblkhd`).
+             */
+            mmapped_bytes: number;
+            /**
+             * Format: int64
+             * @description Wall time spent inside `mallinfo2`, in milliseconds.
+             */
+            sample_ms: number;
+        };
         /** @enum {string} */
         AnalysisOutcome: "discovered" | "no_streams" | "unsupported" | "inconclusive";
         /** @description Every API error body. */
@@ -2951,6 +3024,8 @@ export interface components {
             path: string;
         };
         LibraryView: {
+            altmount_paths?: components["schemas"]["LegacyView"] | null;
+            altmount_strm?: components["schemas"]["LegacyView"] | null;
             /** @description The saved settings are the confirmed form; otherwise a preview applies them. */
             form_current: boolean;
             legacy?: components["schemas"]["LegacyView"] | null;
@@ -3187,6 +3262,7 @@ export interface components {
         };
         /** @description The latest 2 s sample; also sent as the `live` server-sent event. */
         LiveView: {
+            allocator_memory?: components["schemas"]["AllocatorMemory"] | null;
             /**
              * Format: int64
              * @description Decoded bytes readers hold now, and the most they may hold together.
@@ -3201,6 +3277,11 @@ export interface components {
             at: number;
             /** @description Reads waiting for budget other reads hold. */
             budget_waiters: number;
+            /**
+             * Format: int64
+             * @description Physical backing heap bytes held by in-flight yEnc decode buffers.
+             */
+            decoding_article_bytes: number;
             /** Format: int64 */
             failures_minute: number;
             /**
@@ -3213,6 +3294,7 @@ export interface components {
             maintenance?: components["schemas"]["LiveMaintenance"] | null;
             /** @description Global download permits not in use. */
             permits_free?: number | null;
+            process_memory?: components["schemas"]["ProcessMemory"] | null;
             providers: components["schemas"]["LiveProvider"][];
             /**
              * Format: int64
@@ -3231,6 +3313,11 @@ export interface components {
             resources?: components["schemas"]["Resources"] | null;
             /** @description Why `resources` is missing. */
             resources_unavailable?: string | null;
+            /**
+             * Format: int64
+             * @description Estimated decoded metadata bytes held in the VFS metadata cache.
+             */
+            vfs_meta_bytes: number;
             /** @description Why history is not being saved. */
             writer_error?: string | null;
         };
@@ -4007,10 +4094,15 @@ export interface components {
             reason: string;
         };
         /**
-         * @description This process alone, from `/proc/self/status` once a minute; none for a line this kernel
-         *     does not report.
+         * @description This process alone, from `/proc/self/status` and `/proc/self/smaps_rollup` once a
+         *     minute; none for a line this kernel does not report.
          */
         ProcessMemory: {
+            /**
+             * Format: int64
+             * @description `AnonHugePages` from `/proc/self/smaps_rollup`: anonymous memory backed by THP.
+             */
+            anon_huge_pages_bytes?: number | null;
             /**
              * Format: int64
              * @description When it was read, Unix milliseconds.
@@ -4097,7 +4189,7 @@ export interface components {
             /**
              * Format: uuid
              * @description Stable across edits, so masked secrets can be matched back.
-             * @default 01a24e05-f069-7559-8215-3e97ed9292c0
+             * @default 01a26501-c9d3-772c-8ff8-7c78f14a93a3
              */
             id: string;
             /**
@@ -7117,6 +7209,44 @@ export interface operations {
         };
     };
     get_library: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryView"];
+                };
+            };
+        };
+    };
+    post_library_altmount_paths_stop: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["LibraryView"];
+                };
+            };
+        };
+    };
+    post_library_altmount_strm_stop: {
         parameters: {
             query?: never;
             header?: never;
