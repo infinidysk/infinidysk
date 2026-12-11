@@ -650,6 +650,11 @@ async fn client_fails_over_from_a_wrong_part() {
 
 /// Answers every BODY with `chunks`, written 100 ms apart so each arrives as its own read.
 async fn raw_body_server(chunks: Vec<Vec<u8>>) -> u16 {
+    raw_body_server_paced(chunks, Duration::from_millis(100)).await
+}
+
+/// [`raw_body_server`] waiting `pause` between chunks.
+async fn raw_body_server_paced(chunks: Vec<Vec<u8>>, pause: Duration) -> u16 {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let chunks = Arc::new(chunks);
@@ -668,7 +673,7 @@ async fn raw_body_server(chunks: Vec<Vec<u8>>) -> u16 {
                     }
                     for (index, chunk) in chunks.iter().enumerate() {
                         if index > 0 {
-                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            tokio::time::sleep(pause).await;
                         }
                         write.write_all(chunk).await.unwrap();
                         write.flush().await.unwrap();
@@ -704,6 +709,30 @@ async fn short_trailerless_body_fails_over() {
     let body = body(&client, "t-0@loopback").await.unwrap();
     assert_eq!(&*body.data, data);
     assert_eq!(downloads.available_permits(), 16);
+}
+
+#[tokio::test]
+async fn a_slow_part_header_gets_its_own_reply_budget() {
+    // The pause before `=ypart ` and the pause inside that line each fit the 300 ms
+    // reply budget, but together they do not.
+    let timeout = Duration::from_millis(300);
+    let first = [REPLY, b"=ybegin part=1 line=128 size=4 name=x\r\n"].concat();
+    let rest = trailerless(b"begin=1 end=4\r\n", b"abcd");
+    let port = raw_body_server_paced(vec![first, b"=ypart ".to_vec(), rest], timeout * 2 / 3).await;
+    let downloads = Downloads::new(16);
+    let endpoint = Endpoint::new("127.0.0.1", port, TlsMode::Plain, None, timeout).unwrap();
+    let config = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let client = Client::new([Provider {
+        pool: Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap(),
+        ..provider(port, 0, None, &downloads)
+    }]);
+    let body = body(&client, "a@test").await.unwrap();
+    assert_eq!(&*body.data, b"abcd");
 }
 
 #[tokio::test]

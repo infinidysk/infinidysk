@@ -33,6 +33,9 @@ pub enum WaitKind {
     Reply { mid_line: bool },
     /// Reading preamble lines before `=ybegin` under one shared reply budget.
     Preamble,
+    /// Peeking at the first line after `=ybegin` for `=ypart` under its own reply
+    /// budget. A `=ypart` line found there starts a fresh line budget.
+    Peek,
     /// Decoding yEnc body bytes under the body read timeout and stall guard.
     Body,
 }
@@ -147,9 +150,9 @@ impl BodyFramer {
     pub const fn wait_kind(&self) -> WaitKind {
         match self.state {
             State::Preamble => WaitKind::Preamble,
+            State::MaybeYpart { .. } => WaitKind::Peek,
             State::Body(_) => WaitKind::Body,
             State::Status
-            | State::MaybeYpart { .. }
             | State::YpartLine { .. }
             | State::ControlLine(_)
             | State::Drain { .. }

@@ -1207,6 +1207,10 @@ impl Connection {
                     self.fill_budget_opt(&mut line_remaining).await?
                 }
                 WaitKind::Preamble => self.fill_budget_opt(&mut preamble_remaining).await?,
+                WaitKind::Peek => {
+                    let mut peek_remaining = reply_limit;
+                    self.fill_budget_opt(&mut peek_remaining).await?
+                }
                 WaitKind::Body => self.fill_timed_opt(&mut window_wait).await?,
             };
             if buf.is_empty() {
@@ -1218,6 +1222,10 @@ impl Connection {
                 self.timing.decode += started.elapsed();
             }
             self.stream.consume(outcome.consumed);
+            if wait_kind == WaitKind::Peek {
+                // A `=ypart` line seen by the peek gets its own full line budget.
+                line_remaining = reply_limit;
+            }
             if outcome.replied {
                 if let Some(cb) = replied.take() {
                     cb();
