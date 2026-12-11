@@ -398,3 +398,101 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn assert_safe_component(s: &str) {
+        assert_ne!(s, "");
+        assert!(s.len() <= MAX_NAME, "exceeded MAX_NAME: {}", s.len());
+        assert!(s != "." && s != "..", "dot path: {s:?}");
+        assert!(
+            !s.starts_with(char::is_whitespace),
+            "leading whitespace: {s:?}"
+        );
+        assert!(
+            !s.ends_with(|c: char| c == '.' || c.is_whitespace()),
+            "trailing dot or whitespace: {s:?}"
+        );
+        assert!(
+            !s.chars().any(|c| matches!(
+                c,
+                '/' | '\\' | '<' | '>' | ':' | '"' | '|' | '?' | '*' | '\u{FFFE}' | '\u{FFFF}'
+            ) || c.is_control()),
+            "unsafe character in {s:?}"
+        );
+        let stem = s.split('.').next().unwrap_or_default().trim_end();
+        assert!(
+            !RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)),
+            "Windows reserved stem in {s:?}"
+        );
+        assert_eq!(sanitize(s).as_deref(), Some(s), "not idempotent: {s:?}");
+    }
+
+    fn adversarial_name() -> impl Strategy<Value = String> {
+        let stem = prop_oneof![
+            Just("CON".to_owned()),
+            Just("aux".to_owned()),
+            Just("Lpt9".to_owned()),
+            Just("..".to_owned()),
+            Just(".".to_owned()),
+            "\\PC{0,32}",
+        ];
+        let pad = prop_oneof![
+            Just(String::new()),
+            (0usize..280).prop_map(|n| " ".repeat(n)),
+            (0usize..280).prop_map(|n| ".".repeat(n)),
+            (0usize..120).prop_map(|n| "é".repeat(n)),
+        ];
+        let tail = prop_oneof![
+            Just(String::new()),
+            Just(".txt".to_owned()),
+            Just(".mkv".to_owned()),
+            Just("   .bin".to_owned()),
+            Just("x".to_owned()),
+            "\\PC{0,24}",
+        ];
+        (stem, pad, tail).prop_map(|(s, p, t)| format!("{s}{p}{t}"))
+    }
+
+    proptest! {
+        #[test]
+        fn sanitize_enforces_safety_invariants(raw in prop_oneof!["\\PC{0,300}", adversarial_name()]) {
+            if let Some(clean) = sanitize(&raw) {
+                assert_safe_component(&clean);
+            }
+        }
+
+        #[test]
+        fn job_name_and_password_helpers_stay_well_formed(raw in "\\PC{0,160}") {
+            let job = job_name(&raw);
+            assert_safe_component(&job);
+
+            if let Some(pw) = password(&raw) {
+                assert_ne!(pw, "");
+            }
+
+            let stripped = without_password(&raw);
+            assert!(stripped.strip_suffix(".nzb").is_some());
+            assert_eq!(password(&stripped), None);
+
+            let _ = classify(&raw);
+            let _ = is_obfuscated(&raw);
+        }
+
+        #[test]
+        fn glob_reflexive_and_case_insensitive(
+            pattern in "[a-zA-Z0-9*?. _-]{0,32}",
+            name in "[a-zA-Z0-9. _-]{0,64}",
+        ) {
+            prop_assert!(glob("*", &name));
+            prop_assert!(glob(&name, &name));
+            prop_assert_eq!(
+                glob(&pattern, &name),
+                glob(&pattern.to_ascii_uppercase(), &name.to_ascii_lowercase())
+            );
+        }
+    }
+}

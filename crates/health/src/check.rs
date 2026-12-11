@@ -566,3 +566,49 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    fn mp4_head() -> impl Strategy<Value = Vec<u8>> {
+        prop_oneof![
+            prop::collection::vec(any::<u8>(), 0..=128),
+            (prop::collection::vec(
+                (
+                    prop_oneof![Just(0u32), Just(1u32), 8u32..48u32],
+                    prop_oneof![
+                        Just(*b"ftyp"),
+                        Just(*b"free"),
+                        Just(*b"moov"),
+                        Just(*b"mdat")
+                    ],
+                    prop::collection::vec(any::<u8>(), 0..=32),
+                ),
+                1..=6
+            ),)
+                .prop_map(|(boxes,)| {
+                    let mut out = Vec::new();
+                    for (size, kind, body) in boxes {
+                        out.extend_from_slice(&size.to_be_bytes());
+                        out.extend_from_slice(&kind);
+                        out.extend_from_slice(&body);
+                    }
+                    out
+                }),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn mp4_index_returns_ordered_range_without_panicking(
+            head in mp4_head(),
+            len in any::<u64>(),
+        ) {
+            if let Some((start, end)) = mp4_index(&head, len) {
+                prop_assert!(start <= end);
+            }
+        }
+    }
+}

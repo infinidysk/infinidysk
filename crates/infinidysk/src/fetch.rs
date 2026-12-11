@@ -308,3 +308,42 @@ mod tests {
         assert_eq!(header_text(&utf8), "caf\u{e9}");
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn disposition_name_never_returns_empty(
+            raw in prop_oneof![
+                "\\PC{0,128}",
+                (
+                    prop_oneof![Just("filename"), Just("filename*"), Just("FILENAME*")],
+                    "\\PC{0,64}",
+                )
+                    .prop_map(|(k, v)| format!("attachment; {k}={v}")),
+            ]
+        ) {
+            if let Some(name) = disposition_name(&raw) {
+                prop_assert!(!name.is_empty());
+            }
+        }
+
+        #[test]
+        fn path_name_only_accepts_non_empty_nzb_stems(
+            segment in "[a-zA-Z0-9._%+-]{0,64}(.nzb|.NZB|.nzb.gz|.nzb.bz2|.txt)?",
+        ) {
+            if let Ok(url) = Url::parse(&format!("https://example.invalid/downloads/{segment}"))
+                && let Some(name) = path_name(&url)
+            {
+                let plain = strip_suffix(&name, ".gz")
+                    .or_else(|| strip_suffix(&name, ".bz2"))
+                    .unwrap_or(&name);
+                let stem = strip_suffix(plain, ".nzb");
+                prop_assert!(stem.is_some_and(|s| !s.is_empty()));
+            }
+        }
+    }
+}

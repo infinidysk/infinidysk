@@ -1421,3 +1421,29 @@ mod tests {
         assert_eq!(judge(None, &failed, 1, 500, 50), Verdict::Nothing);
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn mp4_step_makes_forward_progress_without_overflow(
+            header in prop::collection::vec(any::<u8>(), 0..=24),
+            len in any::<u64>(),
+            offset_frac in any::<u64>(),
+            first in any::<bool>(),
+        ) {
+            let pos = if len == 0 { 0 } else { offset_frac % (len.saturating_add(1).max(1)) }.min(len);
+            let outcome = step(&header, pos, len, first);
+            if header.len() < 8 {
+                prop_assert_eq!(outcome, Step::Unrecognized);
+            } else if first && &header[4..8] != b"ftyp" {
+                prop_assert_eq!(outcome, Step::Unrecognized);
+            } else if let Step::Next(next) = outcome {
+                prop_assert!(next > pos && next < len);
+            }
+        }
+    }
+}

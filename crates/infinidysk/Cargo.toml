@@ -61,6 +61,7 @@ ed25519-dalek.workspace = true
 infinidysk-par2.workspace = true
 http-body-util.workspace = true
 infinidysk-testkit.workspace = true
+proptest.workspace = true
 sqlx.workspace = true
 tokio = { workspace = true, features = ["io-util", "macros", "rt", "test-util"] }
 tower.workspace = true

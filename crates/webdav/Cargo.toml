@@ -32,6 +32,7 @@ infinidysk-core.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
 tower.workspace = true
 tracing-subscriber.workspace = true
