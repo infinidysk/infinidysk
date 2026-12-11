@@ -210,6 +210,36 @@ impl AltmountMatcher {
     }
 }
 
+/// Clears [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`] on drop unless [`Self::keep`] ran,
+/// so a failed save or a dropped request future restores hit admission.
+struct RetiredBit<'a> {
+    counter: &'a std::sync::atomic::AtomicU64,
+    keep: bool,
+}
+
+impl<'a> RetiredBit<'a> {
+    const fn new(counter: &'a std::sync::atomic::AtomicU64) -> Self {
+        Self {
+            counter,
+            keep: false,
+        }
+    }
+
+    /// The retirement is saved; the bit stays set.
+    fn keep(mut self) {
+        self.keep = true;
+    }
+}
+
+impl Drop for RetiredBit<'_> {
+    fn drop(&mut self) {
+        if !self.keep {
+            self.counter
+                .fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
+        }
+    }
+}
+
 /// Extracts the query string from an HTTP(S) URL whose path ends with `/api/files/stream`.
 /// Leaves non-HTTP URLs, empty authorities, and other endpoints untouched.
 fn altmount_stream_query(text: &str) -> Option<&str> {
@@ -222,7 +252,11 @@ fn altmount_stream_query(text: &str) -> Option<&str> {
         let rest = trimmed.get(scheme.len()..)?;
         (head.eq_ignore_ascii_case(scheme) && !rest.is_empty()).then_some(rest)
     })?;
-    let (before_query, query) = after_scheme.split_once('?')?;
+    // A raw `#` starts the fragment, which a client never sends; `%23` stays in the value.
+    let without_fragment = after_scheme
+        .split_once('#')
+        .map_or(after_scheme, |(url, _)| url);
+    let (before_query, query) = without_fragment.split_once('?')?;
     let (authority, path) = before_query.split_once('/')?;
     if authority.is_empty() {
         return None;
@@ -526,16 +560,17 @@ impl Library {
         &self,
         counter: &std::sync::atomic::AtomicU64,
     ) -> Result<(), infinidysk_db::Error> {
+        let retired = RetiredBit::new(counter);
         if let Err(error) = self
             .parts
             .db
             .write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_PATHS_SWEEP_KEY])
             .await
         {
-            counter.fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
             warn!(reason = %error, "could not save retired altmount symlink state");
             return Err(error);
         }
+        retired.keep();
         self.altmount_paths_sweep
             .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts.vfs.set_legacy_paths(None);
@@ -569,16 +604,17 @@ impl Library {
         &self,
         counter: &std::sync::atomic::AtomicU64,
     ) -> Result<(), infinidysk_db::Error> {
+        let retired = RetiredBit::new(counter);
         if let Err(error) = self
             .parts
             .db
             .write_config(&[], &[ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_SWEEP_KEY])
             .await
         {
-            counter.fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
             warn!(reason = %error, "could not save retired altmount STRM state");
             return Err(error);
         }
+        retired.keep();
         self.altmount_strm_sweep
             .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts
@@ -644,13 +680,15 @@ impl Library {
             .stored(ALTMOUNT_PATHS_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let unclean = self.altmount_paths_sweep.load(Ordering::Acquire) == SWEEP_UNCLEAN;
+        let guard_state = self.altmount_paths_sweep.load(Ordering::Acquire);
         let pending = self.parts.vfs.legacy_paths_uses().map_or(0, |u| {
             u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
         });
         drop(guard);
         drop(uses_lock);
-        let clean_ms = (!unclean).then_some(sweep.clean_ms).flatten();
+        let clean_ms = (guard_state != SWEEP_UNCLEAN)
+            .then_some(sweep.clean_ms)
+            .flatten();
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
             Some(now_ms())
@@ -662,7 +700,10 @@ impl Library {
             last_used_ms,
             rewritten: sweep.rewritten,
             clean_ms,
-            retires_ms: clean_ms.map(|clean| clean.max(last_used_ms.unwrap_or(0)) + GRACE_MS),
+            // Like `tick_altmount`, no date before this process has verified a clean sweep.
+            retires_ms: clean_ms
+                .filter(|_| guard_state == SWEEP_VERIFIED)
+                .map(|clean| clean.max(last_used_ms.unwrap_or(0)) + GRACE_MS),
         })
     }
 
@@ -679,13 +720,15 @@ impl Library {
             .stored(ALTMOUNT_STRM_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let unclean = self.altmount_strm_sweep.load(Ordering::Acquire) == SWEEP_UNCLEAN;
+        let guard_state = self.altmount_strm_sweep.load(Ordering::Acquire);
         let pending = self.altmount_strm_uses().map_or(0, |u| {
             u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
         });
         drop(guard);
         drop(uses_lock);
-        let clean_ms = (!unclean).then_some(sweep.clean_ms).flatten();
+        let clean_ms = (guard_state != SWEEP_UNCLEAN)
+            .then_some(sweep.clean_ms)
+            .flatten();
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
             Some(now_ms())
@@ -697,7 +740,10 @@ impl Library {
             last_used_ms,
             rewritten: sweep.rewritten,
             clean_ms,
-            retires_ms: clean_ms.map(|clean| clean.max(last_used_ms.unwrap_or(0)) + GRACE_MS),
+            // Like `tick_altmount`, no date before this process has verified a clean sweep.
+            retires_ms: clean_ms
+                .filter(|_| guard_state == SWEEP_VERIFIED)
+                .map(|clean| clean.max(last_used_ms.unwrap_or(0)) + GRACE_MS),
         })
     }
 
@@ -867,6 +913,31 @@ impl Library {
             }
         }
 
+        // Only the STRM pass needs the completed STRM folder: when it cannot be read, that
+        // pass waits an hour and the symlink pass goes on without it.
+        let mut strm_root = None;
+        if strm_due && !settings.imports.strm_dir.is_empty() {
+            match dir_exists(&self.gates, &settings.imports.strm_dir).await {
+                Ok(true) => strm_root = Some(settings.imports.strm_dir.clone()),
+                Ok(false) => {}
+                Err(_) => {
+                    strm_due = false;
+                    self.defer_altmount_sweeps(
+                        false,
+                        &mut paths_state,
+                        true,
+                        &mut strm_state,
+                        now + HOUR_MS,
+                        wake_gen,
+                    )
+                    .await;
+                    if !paths_due {
+                        return;
+                    }
+                }
+            }
+        }
+
         let matcher = AltmountMatcher::new(
             known_mounts,
             strm_cfg.map_or_else(Vec::new, |s| s.key_hashes),
@@ -898,23 +969,8 @@ impl Library {
                 }
             }
         }
-        if strm_due && !settings.imports.strm_dir.is_empty() {
-            match dir_exists(&self.gates, &settings.imports.strm_dir).await {
-                Ok(true) => roots.push((settings.imports.strm_dir.clone(), true)),
-                Ok(false) => {}
-                Err(_) => {
-                    self.defer_altmount_sweeps(
-                        paths_due,
-                        &mut paths_state,
-                        strm_due,
-                        &mut strm_state,
-                        now + HOUR_MS,
-                        wake_gen,
-                    )
-                    .await;
-                    return;
-                }
-            }
+        if let Some(dir) = strm_root {
+            roots.push((dir, true));
         }
 
         let can_rewrite_links = !target.mount_dir.is_empty()
@@ -1413,7 +1469,12 @@ pub struct RollbackReport {
     pub strms_restored: u64,
     pub skipped_ambiguous: u64,
     pub skipped_unmapped: u64,
+    /// Planned pointers that changed or went away after the scan; left untouched.
+    pub skipped_changed: u64,
     pub errors: u64,
+    /// `<path>: <reason>` for each pointer that could not be restored, so the CLI can name
+    /// them even when `RUST_LOG` hides the warnings. Not part of [`Display`](std::fmt::Display).
+    pub failures: Vec<String>,
 }
 
 impl std::fmt::Display for RollbackReport {
@@ -1442,6 +1503,13 @@ impl std::fmt::Display for RollbackReport {
                 f,
                 "  skipped (not imported from altmount): {}",
                 self.skipped_unmapped
+            )?;
+        }
+        if self.skipped_changed > 0 {
+            writeln!(
+                f,
+                "  skipped (changed or removed since the scan): {}",
+                self.skipped_changed
             )?;
         }
         if self.errors > 0 {
@@ -1683,10 +1751,20 @@ pub async fn rollback_altmount(
                     report.strms_restored += 1;
                 }
             }
-            Ok(false) => {}
+            Ok(false) => {
+                report.skipped_changed += 1;
+                warn!(
+                    path = %op.path.display(),
+                    reason = "the pointer changed or was removed after the scan",
+                    "leaving pointer untouched during altmount rollback"
+                );
+            }
             Err(error) => {
                 report.errors += 1;
                 warn!(path = %op.path.display(), reason = %error, "could not restore pointer during altmount rollback");
+                report
+                    .failures
+                    .push(format!("{}: {error}", op.path.display()));
             }
         }
     }
@@ -1704,7 +1782,8 @@ async fn resolve_rollback_download_key(
     strm_cfg: Option<&AltmountStrm>,
     opts: &RollbackOptions,
 ) -> anyhow::Result<Option<String>> {
-    let hashes = strm_cfg.map_or(&[][..], |s| s.key_hashes.as_slice());
+    let hashes = rollback_key_verifiers(strm_cfg);
+    let hashes = hashes.as_slice();
     if let Some(raw) = opts
         .altmount_key
         .as_deref()
@@ -1743,6 +1822,31 @@ async fn resolve_rollback_download_key(
         );
     }
     Ok(None)
+}
+
+/// The saved STRM key verifiers in the current form. Startup upgrades a versionless record,
+/// which holds `sha256(api_key)` instead of its verifier, but the offline rollback reads it
+/// directly, so it converts it in memory the same way.
+fn rollback_key_verifiers(strm_cfg: Option<&AltmountStrm>) -> Vec<String> {
+    let Some(cfg) = strm_cfg else {
+        return Vec::new();
+    };
+    if cfg.version >= crate::upgrade::ALTMOUNT_STRM_VERSION {
+        return cfg.key_hashes.clone();
+    }
+    let mut verifiers = Vec::with_capacity(cfg.key_hashes.len());
+    for verifier in cfg
+        .key_hashes
+        .iter()
+        .map(|h| h.trim())
+        .filter(|h| !h.is_empty())
+        .map(infinidysk_webdav::altmount_download_key_verifier)
+    {
+        if !verifiers.contains(&verifier) {
+            verifiers.push(verifier);
+        }
+    }
+    verifiers
 }
 
 /// Formats an altmount `/api/files/stream` URL for `virtual_path` (no leading slash).
@@ -1834,13 +1938,32 @@ fn collect_native_pointers(
 }
 
 /// The text of the `.strm` file at `path`, read with the [`MAX_STRM_BYTES`] limit applied
-/// before the bytes are buffered. Longer or non-UTF-8 files fail as `InvalidData`.
+/// before the bytes are buffered. Longer or non-UTF-8 files fail as `InvalidData`, and so
+/// does anything that is no longer a regular file when it is opened: the open neither
+/// follows a symlink nor waits for a FIFO writer.
 fn read_strm(path: &Path) -> io::Result<String> {
     use std::io::Read as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .custom_flags((nix::fcntl::OFlag::O_NONBLOCK | nix::fcntl::OFlag::O_NOFOLLOW).bits())
+        .open(path)
+        .map_err(|e| {
+            // A symlink that replaced the file since its metadata was read.
+            if e.raw_os_error() == Some(nix::libc::ELOOP) {
+                io::Error::new(io::ErrorKind::InvalidData, e)
+            } else {
+                e
+            }
+        })?;
+    if !file.metadata()?.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
     let mut text = String::new();
-    fs::File::open(path)?
-        .take(MAX_STRM_BYTES + 1)
-        .read_to_string(&mut text)?;
+    file.take(MAX_STRM_BYTES + 1).read_to_string(&mut text)?;
     if u64::try_from(text.len()).map_or(true, |len| len > MAX_STRM_BYTES) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1891,6 +2014,58 @@ mod tests {
         assert_eq!(
             altmount_stream_query("HTTP://h/api/files/stream?path=a"),
             Some("path=a")
+        );
+    }
+
+    #[test]
+    fn rollback_accepts_the_key_of_a_versionless_strm_record() {
+        let download_key = sha256_hex("api-key");
+        let v0 = AltmountStrm {
+            version: 0,
+            origin: "http://h".to_owned(),
+            key_hashes: vec![download_key.clone()],
+            uses: 0,
+            last_used_ms: None,
+        };
+        let verifiers = rollback_key_verifiers(Some(&v0));
+        assert!(infinidysk_webdav::verify_altmount_download_key(
+            &verifiers,
+            &download_key
+        ));
+        let current = AltmountStrm {
+            version: ALTMOUNT_STRM_VERSION,
+            key_hashes: verifiers.clone(),
+            ..v0
+        };
+        assert_eq!(rollback_key_verifiers(Some(&current)), verifiers);
+    }
+
+    #[test]
+    fn a_fifo_named_strm_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-fifo-{}", ItemId::new()));
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("a.strm");
+        nix::unistd::mkfifo(&fifo, nix::sys::stat::Mode::S_IRWXU).unwrap();
+        assert_eq!(
+            read_strm(&fifo).unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_strm_url_fragment_is_not_part_of_the_query() {
+        assert_eq!(
+            altmount_stream_query("http://h/api/files/stream?path=a&download_key=k#t=10"),
+            Some("path=a&download_key=k")
+        );
+        assert_eq!(
+            altmount_stream_query("http://h/api/files/stream?path=a%23b&download_key=k"),
+            Some("path=a%23b&download_key=k")
+        );
+        assert_eq!(
+            altmount_stream_query("http://h/api/files/stream#?path=a"),
+            None
         );
     }
 

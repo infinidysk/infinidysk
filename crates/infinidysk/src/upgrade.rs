@@ -921,8 +921,9 @@ pub async fn source_rollback(args: &[String]) -> anyhow::Result<String> {
     // A partial rollback fails the command, so a script sees it; the report still prints.
     anyhow::ensure!(
         report.errors == 0,
-        "{report}could not restore {} pointers; the warnings above name them",
-        report.errors
+        "{report}could not restore {} pointers:\n  {}",
+        report.errors,
+        report.failures.join("\n  ")
     );
     Ok(report.to_string())
 }
