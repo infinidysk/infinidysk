@@ -271,3 +271,133 @@ fn with_limit_bounds_headers_and_lzma_memory() {
         })
     ));
 }
+
+/// Builds a 7z archive whose encoded header pairs AES (`cycles = 0`) with a second coder.
+fn encrypted_encoded_header_archive(
+    coder_id: &[u8],
+    props: &[u8],
+    packed: &[u8],
+    unpack_size: u64,
+    crc: Option<u32>,
+) -> Vec<u8> {
+    let mut header = Vec::new();
+    header.push(0x17); // ENCODED_HEADER
+    header.push(0x06); // PACK_INFO
+    push_7z_num(&mut header, 0);
+    push_7z_num(&mut header, 1);
+    header.push(0x09); // SIZE
+    push_7z_num(&mut header, packed.len() as u64);
+    header.push(0x00); // END PACK_INFO
+    header.push(0x07); // UNPACK_INFO
+    header.push(0x0b); // FOLDER
+    push_7z_num(&mut header, 1); // 1 folder
+    header.push(0x00); // external = 0
+    push_7z_num(&mut header, 2); // 2 coders: inner coder (0), AES (1)
+    let flags = u8::try_from(coder_id.len()).expect("coder id fits")
+        | if props.is_empty() { 0 } else { 0x20 };
+    header.push(flags);
+    header.extend_from_slice(coder_id);
+    if !props.is_empty() {
+        push_7z_num(&mut header, props.len() as u64);
+        header.extend_from_slice(props);
+    }
+    // AES coder (id 06 f1 07 01, 1-byte props = 0x00 -> cycles = 0, no salt/IV).
+    header.push(4 | 0x20);
+    header.extend_from_slice(&[0x06, 0xf1, 0x07, 0x01]);
+    push_7z_num(&mut header, 1);
+    header.push(0x00);
+    // Bind pair: coder 0 consumes coder 1's output.
+    push_7z_num(&mut header, 0);
+    push_7z_num(&mut header, 1);
+    header.push(0x0c); // UNPACK_SIZE
+    push_7z_num(&mut header, unpack_size); // coder 0 (inner)
+    push_7z_num(&mut header, packed.len() as u64); // coder 1 (AES)
+    if let Some(crc) = crc {
+        header.push(0x0a); // CRC
+        header.push(0x01); // all_defined = 1
+        header.extend_from_slice(&crc.to_le_bytes());
+    }
+    header.push(0x00); // END UNPACK_INFO
+    header.push(0x00); // END ENCODED_HEADER
+
+    let mut tail = Vec::new();
+    tail.extend_from_slice(&(packed.len() as u64).to_le_bytes());
+    tail.extend_from_slice(&(header.len() as u64).to_le_bytes());
+    tail.extend_from_slice(&crc32(0, &header).to_le_bytes());
+
+    let mut archive = b"7z\xbc\xaf\x27\x1c\x00\x04".to_vec();
+    archive.extend_from_slice(&crc32(0, &tail).to_le_bytes());
+    archive.extend_from_slice(&tail);
+    archive.extend_from_slice(packed);
+    archive.extend_from_slice(&header);
+    archive
+}
+
+fn read_encrypted(archive: &[u8], limit: usize, password: &str) -> Result<Vec<Entry>, Error> {
+    let mut reader = Reader::with_limit(limit);
+    loop {
+        match reader.next(0, archive)? {
+            Step::Need { offset, len } => panic!("whole archive given: {offset}+{len}"),
+            Step::Key(kdf) => {
+                let derived = kdf.derive(password)?;
+                reader.add_key(kdf, derived);
+            }
+            Step::Done(entries) => return Ok(entries),
+        }
+    }
+}
+
+#[test]
+fn encrypted_header_limits_are_not_misreported_as_wrong_password() {
+    // Packed bytes (16) fit within 4096, but declared decoded size (8192) exceeds the limit.
+    let too_big = encrypted_encoded_header_archive(
+        &[0x03, 0x01, 0x01],
+        &[93, 0, 0, 16, 0],
+        &[0; 16],
+        8192,
+        None,
+    );
+    assert!(matches!(
+        read_encrypted(&too_big, 4096, "test"),
+        Err(Error::Corrupt {
+            reason: "header size",
+            ..
+        })
+    ));
+
+    // Packed bytes (16) and decoded size (16) fit, but LZMA props require ~6 MiB > 4 KiB limit.
+    let too_much_mem = encrypted_encoded_header_archive(
+        &[0x03, 0x01, 0x01],
+        &[224, 0, 0, 0, 0],
+        &[0; 16],
+        16,
+        None,
+    );
+    assert!(matches!(
+        read_encrypted(&too_much_mem, 4096, "test"),
+        Err(Error::Corrupt {
+            reason: "header memory limit",
+            ..
+        })
+    ));
+
+    // Real encrypted fixture still reports WrongPassword on a bad key.
+    assert_eq!(
+        read_encrypted(&fixture("aes-7he.7z"), 256 << 20, "nope"),
+        Err(Error::WrongPassword)
+    );
+    // Find a limit where the outer encoded header parses, a bad key still fails with
+    // WrongPassword, and the right key's CRC-verified inner header exceeds the index budget.
+    let aes_7he = fixture("aes-7he.7z");
+    assert_eq!(
+        read_encrypted(&aes_7he, 384, "nope"),
+        Err(Error::WrongPassword)
+    );
+    assert_eq!(
+        read_encrypted(&aes_7he, 384, "test"),
+        Err(Error::Corrupt {
+            offset: 9040,
+            reason: "header too large to index",
+        })
+    );
+}
