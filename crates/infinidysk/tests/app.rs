@@ -3159,12 +3159,35 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     use sha2::{Digest as _, Sha256};
 
     const ARTICLE: usize = 4096;
+    struct TempDir(std::path::PathBuf);
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            let dir = std::env::temp_dir().join(format!("infinidysk-{tag}-{}", ItemId::new()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Self(dir)
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let sha256_hex = |s: &str| {
+        let mut h = String::with_capacity(64);
+        for b in Sha256::digest(s.as_bytes()) {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
+
     let data = Corpus::generate(1025, 2, ARTICLE).data;
     let articles = post("am", "1.mkv", &data, ARTICLE);
     let nntp = LoopbackServer::start(articles.clone()).await.unwrap();
 
     // First verify a fresh non-altmount install returns 404 for `/api/files/stream`.
-    let (addr, cancel, server, _) = start().await;
+    let fresh_home = TempDir::new("am-p3-fresh");
+    let (addr, cancel, server, _) =
+        launch_at(fresh_home.0.join("app.sqlite"), None, [], false).await;
     let (code, _) = send(
         addr,
         "GET /api/files/stream?path=/tv/1/1.mkv&download_key=abc HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
@@ -3173,9 +3196,11 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     assert_eq!(code, "HTTP/1.1 404 Not Found");
     cancel.cancel();
     server.await.unwrap().unwrap();
+    drop(fresh_home);
 
     // Seed a migrated altmount DB with one file, `legacy_paths`, and both compatibility flags.
-    let db_path = std::env::temp_dir().join(format!("infinidysk-am-p3-{}.sqlite", ItemId::new()));
+    let migrated_home = TempDir::new("am-p3-migrated");
+    let db_path = migrated_home.0.join("app.sqlite");
     let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
         .await
         .unwrap();
@@ -3206,13 +3231,8 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     media.size = Some(meta.size());
     media.meta_blob = Some(blob_id);
 
-    let key_hash = {
-        let mut h = String::with_capacity(64);
-        for b in Sha256::digest(b"altmount-secret") {
-            let _ = write!(h, "{b:02x}");
-        }
-        h
-    };
+    let download_key = sha256_hex("altmount-secret");
+    let key_verifier = sha256_hex(&download_key);
     let paths_flag = serde_json::to_string(&AltmountPaths {
         mount_dir: "/mnt/altmount".to_owned(),
         uses: 0,
@@ -3221,7 +3241,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     .unwrap();
     let strm_flag = serde_json::to_string(&AltmountStrm {
         origin: "http://altmount:8080".to_owned(),
-        key_hashes: vec![key_hash.clone()],
+        key_hashes: vec![key_verifier],
         uses: 0,
         last_used_ms: None,
     })
@@ -3275,7 +3295,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     let (head, body) = exchange(
         addr,
         &format!(
-            "GET /api/files/stream?path=/tv/1/1.mkv&download_key={key_hash} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            "GET /api/files/stream?path=/tv/1/1.mkv&download_key={download_key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -3299,7 +3319,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     let (head, body) = exchange(
         addr,
         &format!(
-            "HEAD /api/files/stream?path=/tv/1/1.mkv&download_key={key_hash} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
+            "HEAD /api/files/stream?path=/tv/1/1.mkv&download_key={download_key} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n"
         ),
     )
     .await;
@@ -3344,4 +3364,5 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     assert_eq!(saved_strm.uses, 2);
     assert!(saved_strm.last_used_ms.is_some());
     db.close().await;
+    drop(migrated_home);
 }

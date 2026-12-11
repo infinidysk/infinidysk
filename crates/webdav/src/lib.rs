@@ -68,8 +68,9 @@ pub struct WebDav {
 }
 
 /// Flagged compatibility access for altmount's `/api/files/stream` STRM URLs.
-/// Holds only lowercase SHA-256 hex hashes of altmount API keys (never raw keys)
-/// and counts each served request so the route can retire once unused.
+/// Holds lowercase SHA-256 hex verifiers of altmount's `download_key`
+/// (`sha256(sha256(api_key))`) so the stored row cannot be replayed directly, and
+/// counts each served request so the route can retire once unused.
 #[derive(Clone, Debug)]
 pub struct AltmountStrm {
     pub key_hashes: Vec<String>,
@@ -289,9 +290,10 @@ async fn altmount_stream(
     };
     let params = parse_altmount_stream_query(uri.query().unwrap_or(""));
     let allowed = params.download_key.as_deref().is_some_and(|got| {
-        strm.key_hashes
-            .iter()
-            .fold(false, |ok, want| ok | same(want.as_bytes(), got.as_bytes()))
+        let hashed = hex(&Sha256::digest(got.as_bytes()));
+        strm.key_hashes.iter().fold(false, |ok, want| {
+            ok | same(want.as_bytes(), hashed.as_bytes())
+        })
     });
     if !allowed {
         return StatusCode::UNAUTHORIZED.into_response();
@@ -321,52 +323,59 @@ async fn altmount_stream(
 
 struct AltmountStreamParams {
     download_key: Option<String>,
-    /// Candidate decoded `path` values in preference order: form-decoded first (`+` -> `' '`),
-    /// then raw percent-decoded preserving literal `+` and unescaped `&` from altmount's
-    /// `ReplaceAll(" ", "%20")` STRM writer.
+    /// Candidate decoded `path` values in preference order: full literal percent-decoded
+    /// path first (preserving `+` and `&` from altmount's `ReplaceAll(" ", "%20")` writer),
+    /// then form-decoded (`+` -> `' '`), then `&`-split fallbacks for extra query params.
     paths: Vec<String>,
 }
 
 fn parse_altmount_stream_query(query: &str) -> AltmountStreamParams {
-    let mut download_key = None;
     let mut paths = Vec::new();
     let push_path = |out: &mut Vec<String>, candidate: String| {
         if !candidate.trim_matches('/').is_empty() && !out.contains(&candidate) {
             out.push(candidate);
         }
     };
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
-        match key {
-            "download_key" if download_key.is_none() => {
-                download_key = decode_form(value);
-            }
-            "path" if paths.is_empty() => {
-                if let Some(form) = decode_form(value) {
-                    push_path(&mut paths, form);
-                }
-                if let Some(raw) = decode(value) {
-                    push_path(&mut paths, raw);
-                }
-            }
-            _ => {}
+    let mut download_key = None;
+    let (before_path, after_path) = if let Some(rest) = query.strip_prefix("path=") {
+        ("", Some(rest))
+    } else if let Some((before, rest)) = query.split_once("&path=") {
+        (before, Some(rest))
+    } else {
+        (query, None)
+    };
+    // First look for `download_key` outside `path=` (before `&path=`, if present).
+    for pair in before_path.split('&') {
+        if let Some(("download_key", value)) = pair.split_once('=') {
+            download_key = decode_form(value);
         }
     }
-    // altmount's STRM writer only escapes spaces (`" " -> "%20"`), leaving `&` literal in
-    // `path=<path>&download_key=<hash>`. Recover that full path slice as a fallback.
-    if let Some(after_path) = query
-        .strip_prefix("path=")
-        .or_else(|| query.split_once("&path=").map(|(_, rest)| rest))
-    {
-        let raw_slice = after_path
-            .rsplit_once("&download_key=")
-            .map_or(after_path, |(prefix, _)| prefix);
-        if raw_slice.contains('&')
-            && let Some(raw) = decode(raw_slice)
+    if let Some(after_path) = after_path {
+        // When `download_key` was not before `path=`, extract the terminal `&download_key=`
+        // after `path=` so a filename containing `&download_key=` stays part of the path.
+        let raw_slice = if download_key.is_none()
+            && let Some((prefix, after_dk)) = after_path.rsplit_once("&download_key=")
         {
+            let key_raw = after_dk.split('&').next().unwrap_or("");
+            download_key = decode_form(key_raw);
+            prefix
+        } else {
+            after_path
+        };
+        if let Some(raw) = decode(raw_slice) {
             push_path(&mut paths, raw);
+        }
+        if let Some(form) = decode_form(raw_slice) {
+            push_path(&mut paths, form);
+        }
+        // Fallback if extra unrelated query parameters follow `path=` (e.g. `&foo=bar`).
+        if let Some((first_seg, _)) = raw_slice.split_once('&') {
+            if let Some(raw) = decode(first_seg) {
+                push_path(&mut paths, raw);
+            }
+            if let Some(form) = decode_form(first_seg) {
+                push_path(&mut paths, form);
+            }
         }
     }
     AltmountStreamParams {

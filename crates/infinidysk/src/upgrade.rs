@@ -947,7 +947,8 @@ pub struct AltmountPaths {
 }
 
 /// Saved compatibility state for altmount's `/api/files/stream` STRM URLs.
-/// Stores only SHA-256 hex hashes of admin API keys, never raw keys.
+/// Stores lowercase hex SHA-256 verifiers of altmount's `download_key`
+/// (`sha256(sha256(api_key))`), never raw API keys or replayable `download_key` tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AltmountStrm {
     pub origin: String,

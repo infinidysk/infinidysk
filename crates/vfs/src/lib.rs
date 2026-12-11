@@ -712,7 +712,7 @@ impl Vfs {
                 return Ok(dirs.contains(vpath));
             }
         }
-        let paths = self.db.visible_legacy_paths().await?;
+        let paths = self.db.legacy_paths().await?;
         let mut dirs = HashSet::new();
         for path in paths {
             let mut cur = path.as_str();

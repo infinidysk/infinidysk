@@ -154,6 +154,7 @@ impl Db {
             (UnownedDelete::from_code(code), forgot_history)
         });
         if outcome == UnownedDelete::Removed {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             if forgot_history {
                 self.listing_changed(|| ListingChange::Completed);

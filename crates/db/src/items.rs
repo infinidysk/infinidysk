@@ -130,6 +130,7 @@ impl Db {
             removed
         });
         if removed > 0 {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
         }
         // A job whose download directory is gone reports as failed.
@@ -173,6 +174,7 @@ impl Db {
             }
         });
         if done == Guarded::Applied {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             // A job whose download directory is gone reports as failed, and the file left
             // the list of its health state.
@@ -206,6 +208,7 @@ impl Db {
                 0
             };
             if removed > 0 {
+                self.legacy_paths_changed();
                 self.listing_changed(|| ListingChange::Tree);
             }
             holds.is_none()
@@ -247,6 +250,7 @@ impl Db {
             matches
         });
         if deleted {
+            self.legacy_paths_changed();
             self.listing_changed(|| ListingChange::Tree);
             self.notify(Change::History);
         }

@@ -714,6 +714,13 @@ async fn deep_propfind_outlives_the_history_row() {
 
 #[tokio::test]
 async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
+    let sha256_hex = |s: &str| {
+        let mut h = String::with_capacity(64);
+        for b in Sha256::digest(s.as_bytes()) {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
     let data: Vec<u8> = (0..10_000)
         .map(|i| u8::try_from(i % 251).unwrap())
         .collect();
@@ -724,13 +731,10 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
         .await
         .unwrap();
 
-    let key_hash = {
-        let mut h = String::with_capacity(64);
-        for b in Sha256::digest(b"altmount-admin-key") {
-            let _ = write!(h, "{b:02x}");
-        }
-        h
-    };
+    // altmount's STRM URL carries `download_key = sha256(api_key)`; infinidysk stores
+    // `sha256(download_key)` so the DB config row itself cannot be replayed.
+    let download_key = sha256_hex("altmount-admin-key");
+    let key_verifier = sha256_hex(&download_key);
     let strm_uses = Arc::new(AtomicU64::new(0));
     let path_uses = Arc::new(AtomicU64::new(0));
 
@@ -760,7 +764,7 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     let r = send(
         &app,
         "HEAD",
-        &format!("/api/files/stream?path=/tv/1.mkv&download_key={key_hash}"),
+        &format!("/api/files/stream?path=/tv/1.mkv&download_key={download_key}"),
         &[],
         Vec::new(),
     )
@@ -779,11 +783,12 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     // Turn on ONLY `altmount_strm` (keeping `legacy_paths` VFS flag OFF) to verify
     // `/api/files/stream` works independently and counts only STRM uses.
     dav.access.write().unwrap().altmount_strm = Some(AltmountStrm {
-        key_hashes: vec![key_hash.clone()],
+        key_hashes: vec![key_verifier.clone()],
         uses: Arc::clone(&strm_uses),
     });
 
-    // Missing or wrong key -> 401; valid key without path -> 400; missing / traversal -> 404.
+    // Missing, wrong, or replayed DB verifier -> 401; valid key without path -> 400;
+    // missing / traversal -> 404.
     let r = send(
         &app,
         "GET",
@@ -805,7 +810,20 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     let r = send(
         &app,
         "GET",
-        &format!("/api/files/stream?download_key={key_hash}"),
+        &format!("/api/files/stream?path=/tv/1.mkv&download_key={key_verifier}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(
+        r.status(),
+        StatusCode::UNAUTHORIZED,
+        "replaying the stored verifier must not authenticate"
+    );
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?download_key={download_key}"),
         &[],
         Vec::new(),
     )
@@ -814,7 +832,7 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     let r = send(
         &app,
         "GET",
-        &format!("/api/files/stream?path=/../etc/passwd&download_key={key_hash}"),
+        &format!("/api/files/stream?path=/../etc/passwd&download_key={download_key}"),
         &[],
         Vec::new(),
     )
@@ -824,7 +842,7 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
 
     // Exact altmount STRM encoding (`ReplaceAll(" ", "%20")`, leaving `+` and `&` literal!).
     let strm_uri = format!(
-        "/api/files/stream?path=/tv/Show%20[H.265+AAC]/1%20&%202.mkv&download_key={key_hash}"
+        "/api/files/stream?path=/tv/Show%20[H.265+AAC]/1%20&%202.mkv&download_key={download_key}"
     );
     let r = send(&app, "GET", &strm_uri, &[], Vec::new()).await;
     assert_eq!(r.status(), StatusCode::OK);
@@ -887,4 +905,178 @@ async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
     )
     .await;
     assert_eq!(r.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn altmount_stream_resolves_literal_plus_ampersand_and_embedded_key_collisions() {
+    let sha256_hex = |s: &str| {
+        let mut h = String::with_capacity(64);
+        for b in Sha256::digest(s.as_bytes()) {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
+    let bytes_plus = b"literal-plus-file".to_vec();
+    let bytes_space = b"space-named-file!".to_vec();
+    let bytes_amp = b"literal-ampersand".to_vec();
+    let bytes_prefix = b"shorter-prefix-id".to_vec();
+    let bytes_keyname = b"embedded-dk-bytes".to_vec();
+
+    let all_articles = [
+        post("plus", "a+b.mkv", &bytes_plus, ARTICLE),
+        post("space", "a b.mkv", &bytes_space, ARTICLE),
+        post("amp", "a&b.mkv", &bytes_amp, ARTICLE),
+        post("pref", "a", &bytes_prefix, ARTICLE),
+        post("keyname", "a&download_key=x.mkv", &bytes_keyname, ARTICLE),
+    ];
+    let server = LoopbackServer::start(all_articles.iter().flatten().cloned())
+        .await
+        .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(5),
+            min_connections: 0,
+        },
+        Downloads::new(4),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let mut items = vec![(tv.clone(), infinidysk_db::HealthStatus::default())];
+    let mut blobs = Vec::new();
+    let mut legacy = Vec::new();
+    for (vpath, name, bytes, articles) in [
+        ("tv/a+b.mkv", "a+b.mkv", &bytes_plus, &all_articles[0]),
+        ("tv/a b.mkv", "a b.mkv", &bytes_space, &all_articles[1]),
+        ("tv/a&b.mkv", "a&b.mkv", &bytes_amp, &all_articles[2]),
+        ("tv/a", "a", &bytes_prefix, &all_articles[3]),
+        (
+            "tv/a&download_key=x.mkv",
+            "a&download_key=x.mkv",
+            &bytes_keyname,
+            &all_articles[4],
+        ),
+    ] {
+        let meta = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: articles
+                    .iter()
+                    .map(|a| Segment {
+                        id: a.message_id.clone(),
+                        size: u32::try_from(bytes.len()).unwrap(),
+                        fallbacks: Vec::new(),
+                    })
+                    .collect(),
+                sizes_trusted: true,
+                ..Segments::default()
+            },
+            proof: None,
+        });
+        let blob_id = BlobId::new();
+        blobs.push((blob_id, blob::encode_meta(&meta).unwrap()));
+        let mut item = Item::child(&tv, name, ItemKind::NzbFile).unwrap();
+        item.size = Some(bytes.len() as u64);
+        item.meta_blob = Some(blob_id);
+        legacy.push((vpath.to_owned(), item.id));
+        items.push((item, infinidysk_db::HealthStatus::default()));
+    }
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.import_items_with_legacy_paths(&items, &blob_refs, &legacy)
+        .await
+        .unwrap();
+
+    let download_key = sha256_hex("altmount-collision-key");
+    let vfs = Arc::new(Vfs::new(
+        db.clone(),
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt",
+    ));
+    let dav = Arc::new(WebDav {
+        vfs,
+        queue: Arc::new(Queue::new(db, client)),
+        access: RwLock::new(Access {
+            auth: Auth::Disabled,
+            download_key: None,
+            link_key: None,
+            strm_key: None,
+            previous_strm: Vec::new(),
+            legacy_strm: None,
+            altmount_strm: Some(AltmountStrm {
+                key_hashes: vec![sha256_hex(&download_key)],
+                uses: Arc::new(AtomicU64::new(0)),
+            }),
+            trusted_proxies: Vec::new(),
+        }),
+    });
+    let app = router(dav);
+
+    // 1. Literal `+` beats form-decoded space when both `a+b.mkv` and `a b.mkv` exist.
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?path=/tv/a+b.mkv&download_key={download_key}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, bytes_plus);
+
+    // 2. Full `a&b.mkv` beats shorter `&`-split prefix `a` when both exist.
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?path=/tv/a&b.mkv&download_key={download_key}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, bytes_amp);
+
+    // 3. Embedded `&download_key=` inside the filename does not shadow the terminal key.
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?path=/tv/a&download_key=x.mkv&download_key={download_key}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, bytes_keyname);
+
+    // 4. Reversed parameter order (`download_key` first) also resolves cleanly.
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?download_key={download_key}&path=/tv/a&b.mkv"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, bytes_amp);
 }

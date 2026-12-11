@@ -887,10 +887,14 @@ impl Db {
 
     /// Announces a listing change; `make` runs only when someone listens.
     pub fn listing_changed(&self, make: impl FnOnce() -> ListingChange) {
-        self.legacy_epoch.fetch_add(1, Ordering::Release);
         if self.listings_heard() {
             let _ = self.listings.send(make());
         }
+    }
+
+    /// Marks `legacy_paths` as changed after a committed import or item deletion.
+    pub(crate) fn legacy_paths_changed(&self) {
+        self.legacy_epoch.fetch_add(1, Ordering::Release);
     }
 
     /// Announces that `items` appeared, went or changed visibility.
@@ -992,7 +996,7 @@ impl Db {
         self.repair_epoch.load(Ordering::Acquire)
     }
 
-    /// Changes after `legacy_paths` rows or item visibility/deletions commit in this process.
+    /// Changes after `legacy_paths` rows are imported or items are deleted in this process.
     pub fn legacy_epoch(&self) -> u64 {
         self.legacy_epoch.load(Ordering::Acquire)
     }

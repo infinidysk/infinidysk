@@ -65,7 +65,9 @@ pub struct InstallSettings {
     pub config: Config,
     /// Effective SABnzbd API key (`api.key_override`, else first admin user's key).
     pub sab_api_key: Option<String>,
-    /// Lowercase hex SHA-256 hashes of every admin API key (for `upgrade.altmount_strm`).
+    /// Lowercase hex SHA-256 of each altmount STRM `download_key`
+    /// (`sha256(sha256(api_key))`), for `upgrade.altmount_strm`. Hashing the
+    /// `download_key` ensures the stored config row cannot be replayed as a stream credential.
     pub strm_key_hashes: Vec<String>,
     /// Consumed quota bytes carried over from altmount's `system_stats` table, aligned
     /// with `config.providers`.
@@ -234,9 +236,12 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
     let sab_api_key = override_key.clone().or_else(|| admin_keys.first().cloned());
     let mut strm_key_hashes = Vec::new();
     for key in override_key.into_iter().chain(admin_keys) {
-        let hash = sha256_hex(key.trim());
-        if !strm_key_hashes.contains(&hash) {
-            strm_key_hashes.push(hash);
+        // altmount's STRM URLs carry `download_key = sha256(api_key)`. Hash that credential
+        // once more so the stored config entry is a one-way verifier and cannot be replayed.
+        let download_key = sha256_hex(key.trim());
+        let verifier = sha256_hex(&download_key);
+        if !strm_key_hashes.contains(&verifier) {
+            strm_key_hashes.push(verifier);
         }
     }
     Ok(InstallSettings {
