@@ -99,7 +99,7 @@ jobs:
           MAX_LEN: ${{ matrix.max_len }}
         run: |
           set -euo pipefail
-          if ! [[ "$DURATION_INPUT" =~ ^[1-9][0-9]*$ ]] || (( DURATION_INPUT > 1800 )); then
+          if ! [[ "$DURATION_INPUT" =~ ^[1-9][0-9]{0,3}$ ]] || (( DURATION_INPUT > 1800 )); then
             echo "::error::duration_seconds must be an integer between 1 and 1800"
             exit 1
           fi
@@ -107,7 +107,8 @@ jobs:
           mkdir -p "$cache_dir"
           cargo fuzz run "$TARGET" --target x86_64-unknown-linux-gnu \
             "$cache_dir" "fuzz/corpus/$TARGET" -- \
-            -fork=4 -max_total_time="$DURATION_INPUT" -timeout=5 \
+            -fork=4 -ignore_timeouts=0 -ignore_ooms=0 \
+            -max_total_time="$DURATION_INPUT" -timeout=5 \
             -rss_limit_mb=1024 -malloc_limit_mb=512 -max_len="$MAX_LEN"
       - if: failure() && steps.select.outputs.run == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
