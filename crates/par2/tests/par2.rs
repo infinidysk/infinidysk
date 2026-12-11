@@ -162,11 +162,13 @@ fn chunked_reader_matches_full_read_under_fake_header_burst() {
 
     let whole = read(&input);
     assert!(whole.set_id.is_some());
+    assert!(whole.rescan_limited);
     for piece in [64, 1024, 16_384] {
         let mut reader = Reader::default();
         for chunk in input.chunks(piece) {
             reader.push(chunk);
         }
+        assert_eq!(reader.rescan_limited(), whole.rescan_limited);
         assert_eq!(format!("{:?}", reader.index()), format!("{whole:?}"));
     }
 }
