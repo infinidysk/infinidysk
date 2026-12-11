@@ -22,6 +22,15 @@ const MAGIC: &[u8; 8] = b"PAR2\0PKT";
 const HEADER: usize = 64;
 /// Non-recovery packets larger than this are treated as damage.
 const MAX_PACKET: usize = 16 << 20;
+/// Candidate packets up to this size are always checksummed even after the large-packet
+/// failed-MD5 budget is exhausted. Because `PAR2\0PKT` + valid length headers cannot start
+/// closer than 16 bytes apart, checking every small candidate stays O(n).
+const SMALL_PACKET: usize = 256;
+/// Failed MD5 bytes hashed per byte of scanned input for packets larger than
+/// [`SMALL_PACKET`], keeping damage rescanning O(n).
+const FAILED_HASH_FACTOR: usize = 4;
+/// Base failed-MD5 allowance so small damaged prefixes can resync.
+const FAILED_HASH_SLACK: usize = 64 << 10;
 const MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
 const FILE_DESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
 const IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
@@ -41,6 +50,9 @@ pub struct Index {
     pub reached_recovery: bool,
     /// The buffer ended inside a packet; more bytes may yield more packets.
     pub truncated: bool,
+    /// Damage rescanning hit its failed-MD5 work budget and skipped at least one
+    /// candidate packet larger than 256 bytes.
+    pub rescan_limited: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -137,6 +149,38 @@ struct Found {
     body: Range<usize>,
 }
 
+/// Tracks large-packet failed-MD5 work so damage rescanning stays O(n).
+#[derive(Default)]
+struct RescanBudget {
+    /// Furthest packet end (`p + len`) whose large-packet MD5 was evaluated.
+    max_end: usize,
+    /// Cumulative bytes hashed by failed large-packet MD5 checks.
+    hashed_fail: usize,
+    /// At least one candidate packet was skipped due to the failed-MD5 budget.
+    limited: bool,
+}
+
+impl RescanBudget {
+    /// Admits a large candidate packet ending at `end` of length `len`, or records that
+    /// the budget was exhausted.
+    fn admit(&mut self, end: usize, len: usize) -> bool {
+        let candidate_max_end = self.max_end.max(end);
+        let budget = candidate_max_end
+            .saturating_mul(FAILED_HASH_FACTOR)
+            .saturating_add(FAILED_HASH_SLACK);
+        if self.hashed_fail.saturating_add(len) > budget {
+            self.limited = true;
+            return false;
+        }
+        self.max_end = candidate_max_end;
+        true
+    }
+
+    const fn record_failure(&mut self, len: usize) {
+        self.hashed_fail = self.hashed_fail.saturating_add(len);
+    }
+}
+
 /// Where scanning a growing buffer stopped, and what it accepted so far.
 #[derive(Default)]
 struct Scan {
@@ -146,6 +190,7 @@ struct Scan {
     truncated: bool,
     /// `pos` is a candidate packet that needs more bytes.
     waiting: bool,
+    budget: RescanBudget,
 }
 
 impl Scan {
@@ -169,7 +214,7 @@ impl Scan {
             let kind = &header[48..64];
             let recovery = kind == RECOVERY;
             if len < HEADER || len % 4 != 0 || (!recovery && len > MAX_PACKET) {
-                self.pos = p + 1;
+                self.pos = p + MAGIC.len();
                 continue;
             }
             if recovery {
@@ -179,15 +224,24 @@ impl Scan {
                 (self.pos, self.truncated, self.waiting) = (p, !recovery, true);
                 return;
             };
-            if <[u8; 16]>::from(Md5::digest(&packet[32..])) != header[16..32] {
-                self.pos = p + 1;
+            let end = p + len;
+            let large = len > SMALL_PACKET;
+            if large && !self.budget.admit(end, len) {
+                self.pos = p + MAGIC.len();
                 continue;
             }
-            self.pos = p + len;
+            if <[u8; 16]>::from(Md5::digest(&packet[32..])) != header[16..32] {
+                if large {
+                    self.budget.record_failure(len);
+                }
+                self.pos = p + MAGIC.len();
+                continue;
+            }
+            self.pos = end;
             self.found.push(Found {
                 set: header[32..48].try_into().expect("16-byte slice"),
                 kind: kind.try_into().expect("16-byte slice"),
-                body: p + HEADER..p + len,
+                body: p + HEADER..end,
             });
         }
         // Magic may straddle the end of `buf`.
@@ -198,6 +252,7 @@ impl Scan {
         let mut index = Index {
             reached_recovery: self.reached_recovery,
             truncated: self.truncated,
+            rescan_limited: self.budget.limited,
             ..Index::default()
         };
         let packets: Vec<Packet> = self
@@ -314,6 +369,10 @@ impl Reader {
 
     pub const fn reached_recovery(&self) -> bool {
         self.scan.reached_recovery
+    }
+
+    pub const fn rescan_limited(&self) -> bool {
+        self.scan.budget.limited
     }
 
     /// Equivalent to [`read`] on the concatenated input when no volume boundaries
@@ -435,5 +494,130 @@ fn build(index: &mut Index, packets: &[Packet]) {
         index
             .files
             .sort_by_key(|f| rank.get(&f.id).copied().unwrap_or(usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_packet(set: &Id, kind: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut rest = [set.as_slice(), kind, body].concat();
+        rest.resize(rest.len().next_multiple_of(4), 0);
+        let len = 32 + rest.len() as u64;
+        [
+            MAGIC.as_slice(),
+            &len.to_le_bytes(),
+            &Md5::digest(&rest),
+            &rest,
+        ]
+        .concat()
+    }
+
+    fn fake_header(len: u64) -> [u8; HEADER] {
+        let mut h = [0u8; HEADER];
+        h[..8].copy_from_slice(MAGIC);
+        h[8..16].copy_from_slice(&len.to_le_bytes());
+        h[48..64].copy_from_slice(MAIN);
+        h
+    }
+
+    #[test]
+    fn repeated_fake_headers_stay_linear_and_recover_trailing_packets() {
+        // 512 fake headers spaced 64 bytes apart, each claiming 64 KiB, over a 96 KiB region.
+        // Without the failed-MD5 budget this hashes 512 * 64 KiB = 32 MiB.
+        const FAKE_LEN: usize = 64 << 10;
+        let mut buf = Vec::with_capacity(100 << 10);
+        for _ in 0..512 {
+            buf.extend_from_slice(&fake_header(FAKE_LEN as u64));
+        }
+        buf.resize((96 << 10) + 64, 0);
+
+        let set = [7u8; 16];
+        let main = valid_packet(
+            &set,
+            MAIN,
+            &[4096u64.to_le_bytes().as_slice(), &[0; 4]].concat(),
+        );
+        buf.extend_from_slice(&main);
+
+        let mut scan = Scan::default();
+        scan.run(&buf);
+        let ceiling = buf
+            .len()
+            .saturating_mul(FAILED_HASH_FACTOR)
+            .saturating_add(FAILED_HASH_SLACK);
+        assert!(
+            scan.budget.hashed_fail <= ceiling,
+            "hashed {} bytes, above {ceiling}",
+            scan.budget.hashed_fail
+        );
+        // Must have skipped almost all 512 fake headers rather than hashing 32 MiB.
+        assert!(scan.budget.hashed_fail < 8 * FAKE_LEN);
+
+        let index = scan.index(&buf);
+        assert!(index.rescan_limited);
+        assert_eq!(index.set_id, Some(set));
+        assert_eq!(index.slice_size, 4096);
+    }
+
+    #[test]
+    fn exhausted_budget_recovers_small_main_and_flags_skipped_large_packets() {
+        // 65,536-byte buffer with five bad headers at offsets 0..=256 (lengths 65536 - offset)
+        // plus one 640-byte bad header at offset 320, consuming the exact 327,680-byte budget.
+        let mut base = vec![0u8; 65_536];
+        for i in 0..5usize {
+            let off = i * 64;
+            base[off..off + HEADER].copy_from_slice(&fake_header((65_536 - off) as u64));
+        }
+        base[320..320 + HEADER].copy_from_slice(&fake_header(640));
+
+        // A valid 76-byte Main packet at offset 384 (<= SMALL_PACKET) is still recovered.
+        let set = [5u8; 16];
+        let small_main = valid_packet(
+            &set,
+            MAIN,
+            &[4096u64.to_le_bytes().as_slice(), &[0; 4]].concat(),
+        );
+        assert_eq!(small_main.len(), 76);
+        let mut with_small = base.clone();
+        with_small[384..384 + small_main.len()].copy_from_slice(&small_main);
+        let index = read(&with_small);
+        assert_eq!(index.set_id, Some(set));
+        assert_eq!(index.slice_size, 4096);
+        assert!(!index.rescan_limited);
+
+        // A larger valid Main packet (> SMALL_PACKET) past the exhausted budget is skipped
+        // to preserve the O(n) bound, and rescan_limited explicitly flags the skip.
+        let ids: Vec<u8> = (0u8..20).flat_map(|i| [i; 16]).collect();
+        let large_main = valid_packet(
+            &set,
+            MAIN,
+            &[4096u64.to_le_bytes().as_slice(), &20u32.to_le_bytes(), &ids].concat(),
+        );
+        assert!(large_main.len() > SMALL_PACKET);
+        let mut with_large = base;
+        with_large[384..384 + large_main.len()].copy_from_slice(&large_main);
+        let index = read(&with_large);
+        assert!(index.rescan_limited);
+        assert_eq!(index.set_id, None);
+    }
+
+    #[test]
+    fn recovers_valid_packet_nested_inside_a_truncated_damaged_packet() {
+        // One damaged 128 KiB header followed immediately by a valid Main packet at offset 64.
+        let mut buf = fake_header(128 << 10).to_vec();
+        let set = [3u8; 16];
+        let main = valid_packet(
+            &set,
+            MAIN,
+            &[8192u64.to_le_bytes().as_slice(), &[0; 4]].concat(),
+        );
+        buf.extend_from_slice(&main);
+        buf.resize(128 << 10, 0);
+
+        let index = read(&buf);
+        assert_eq!(index.set_id, Some(set));
+        assert_eq!(index.slice_size, 8192);
     }
 }
