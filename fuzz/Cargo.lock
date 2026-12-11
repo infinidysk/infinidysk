@@ -781,6 +781,7 @@ version = "0.0.0"
 dependencies = [
  "arbitrary",
  "infinidysk-archive",
+ "infinidysk-nntp",
  "infinidysk-par2",
  "infinidysk-queue",
  "libfuzzer-sys",

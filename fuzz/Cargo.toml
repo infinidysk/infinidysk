@@ -12,6 +12,7 @@ cargo-fuzz = true
 [dependencies]
 arbitrary = { version = "1", features = ["derive"] }
 infinidysk-archive = { path = "../crates/archive" }
+infinidysk-nntp = { path = "../crates/nntp" }
 infinidysk-par2 = { path = "../crates/par2" }
 infinidysk-queue = { path = "../crates/queue" }
 libfuzzer-sys = "0.4"
@@ -45,6 +46,13 @@ bench = false
 [[bin]]
 name = "par2_packets"
 path = "fuzz_targets/par2_packets.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nntp_body"
+path = "fuzz_targets/nntp_body.rs"
 test = false
 doc = false
 bench = false
