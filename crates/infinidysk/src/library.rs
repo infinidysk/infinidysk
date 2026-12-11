@@ -557,6 +557,11 @@ pub struct Library {
     /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
     /// wake with a 24-hour `next_ms` delay.
     altmount_wake_gen: AtomicU64,
+    /// Set when clearing `clean_ms` on an altmount sweep could not be persisted to the
+    /// database; blocks automatic retirement and resets the quiet clock until a save
+    /// succeeds.
+    altmount_paths_unclean: std::sync::atomic::AtomicBool,
+    altmount_strm_unclean: std::sync::atomic::AtomicBool,
 }
 
 impl Library {
@@ -576,6 +581,8 @@ impl Library {
             altmount: tokio::sync::Mutex::new(()),
             altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
             altmount_wake_gen: AtomicU64::new(0),
+            altmount_paths_unclean: std::sync::atomic::AtomicBool::new(false),
+            altmount_strm_unclean: std::sync::atomic::AtomicBool::new(false),
         };
         if !library.altmount_paths_accepted()
             && !library.altmount_strm_accepted()
@@ -629,11 +636,20 @@ impl Library {
         stored(&self.parts.db, key).await
     }
 
-    async fn store<T: Serialize>(&self, key: &str, value: &T) {
-        let value = serde_json::to_string(value).unwrap_or_default();
+    async fn try_store<T: Serialize>(&self, key: &str, value: &T) -> bool {
+        let Ok(value) = serde_json::to_string(value) else {
+            warn!(key, "could not serialize library state");
+            return false;
+        };
         if let Err(error) = self.parts.db.write_config(&[(key, &value)], &[]).await {
             warn!(reason = %error, key, "could not save library state");
+            return false;
         }
+        true
+    }
+
+    async fn store<T: Serialize>(&self, key: &str, value: &T) {
+        let _ = self.try_store(key, value).await;
     }
 
     async fn forget(&self, key: &str) {
