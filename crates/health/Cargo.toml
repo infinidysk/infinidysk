@@ -31,6 +31,7 @@ axum = { workspace = true, features = ["http1", "json", "query", "tokio"] }
 infinidysk-par2.workspace = true
 infinidysk-queue.workspace = true
 infinidysk-testkit.workspace = true
+proptest.workspace = true
 tokio = { workspace = true, features = ["macros", "net", "rt-multi-thread"] }
 
 [lints]

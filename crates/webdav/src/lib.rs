@@ -970,3 +970,118 @@ mod tests {
         assert_eq!(client_ip(&h, proxy, &trusted), ip("192.168.1.5"));
     }
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+    use std::net::{Ipv4Addr, Ipv6Addr};
+
+    fn range_header() -> impl Strategy<Value = String> {
+        prop_oneof![
+            "[ -~]{0,48}",
+            (any::<u64>(), any::<u64>()).prop_map(|(a, b)| format!("bytes={a}-{b}")),
+            any::<u64>().prop_map(|a| format!("bytes={a}-")),
+            any::<u64>().prop_map(|b| format!("bytes=-{b}")),
+        ]
+    }
+
+    proptest! {
+        #[test]
+        fn range_results_stay_within_file_bounds(
+            spec in range_header(),
+            size in any::<u64>(),
+        ) {
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&spec) {
+                headers.insert(header::RANGE, val);
+            }
+            if let Ok(Some((start, end))) = range(&headers, size) {
+                prop_assert!(start < end && end <= size);
+            }
+        }
+
+        #[test]
+        fn normalize_is_canonical_and_idempotent(path in "\\PC{0,128}") {
+            let norm = normalize(&path);
+            prop_assert!(norm.starts_with('/'));
+            prop_assert!(!norm.contains("//"));
+            if norm.len() > 1 {
+                prop_assert!(!norm.ends_with('/'));
+            }
+            prop_assert_eq!(normalize(&norm), norm);
+        }
+
+        #[test]
+        fn decode_round_trips_percent_encoded_paths(path in "\\PC{0,96}") {
+            let norm = normalize(&path);
+            let encoded = encode(&norm);
+            prop_assert_eq!(decode(&encoded), Some(norm));
+            let _ = decode(&path);
+        }
+
+        #[test]
+        fn view_tokens_match_normalized_paths_and_expiry(
+            key in "\\PC{1,32}",
+            path in "[a-zA-Z0-9/_.-]{0,64}",
+            expires in any::<u64>(),
+            now in any::<u64>(),
+            bogus in "\\PC{0,64}",
+        ) {
+            let token = sign_view(&key, &path, expires);
+            prop_assert_eq!(verify_view(&key, &path, &token, now), now < expires);
+            prop_assert_eq!(
+                verify_view(&key, &format!("//{path}/"), &token, now),
+                now < expires
+            );
+            let _ = verify_view(&key, &path, &bogus, now);
+        }
+
+        #[test]
+        fn client_ip_rejects_untrusted_proxy_headers(
+            octets in any::<[u8; 4]>(),
+            header_name in prop_oneof![
+                Just("x-forwarded-for"),
+                Just("forwarded"),
+                Just("x-real-ip"),
+            ],
+            raw in "[ -~]{0,128}",
+        ) {
+            let peer = IpAddr::V4(Ipv4Addr::from(octets));
+            let mut headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&raw) {
+                headers.insert(header_name, val);
+                prop_assert_eq!(client_ip(&headers, peer, &[]), None);
+                let trusted = [IpNet::from(peer)];
+                let _ = forwarded(&headers, peer, &trusted);
+            }
+        }
+
+        #[test]
+        fn authorized_round_trips_basic_credentials(
+            user in "[^:\\x00-\\x1f]{0,32}",
+            password in "[^\\x00-\\x1f]{0,32}",
+            raw_header in "[ -~]{0,96}",
+            v6 in any::<[u8; 16]>(),
+        ) {
+            let auth = Auth::Basic {
+                user: user.clone(),
+                password: password.clone(),
+            };
+            let mut headers = HeaderMap::new();
+            let encoded = STANDARD.encode(format!("{user}:{password}"));
+            headers.insert(
+                header::AUTHORIZATION,
+                HeaderValue::from_str(&format!("Basic {encoded}")).unwrap(),
+            );
+            prop_assert!(authorized(&auth, &headers));
+
+            let mut fuzz_headers = HeaderMap::new();
+            if let Ok(val) = HeaderValue::from_str(&raw_header) {
+                fuzz_headers.insert(header::AUTHORIZATION, val);
+            }
+            let _ = authorized(&auth, &fuzz_headers);
+            let _ = client_ip(&HeaderMap::new(), IpAddr::V6(Ipv6Addr::from(v6)), &[]);
+        }
+    }
+}

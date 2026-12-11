@@ -883,3 +883,27 @@ async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
 async fn retry_one(state: &Sab, id: JobId) -> Result<JobId, Fail> {
     state.queue.retry(id).await.map_err(queue_failed)
 }
+
+#[cfg(test)]
+mod proptests {
+    use super::*;
+    use proptest::prelude::*;
+
+    proptest! {
+        #[test]
+        fn nzb_file_name_enforces_single_segment_and_idempotence(
+            raw in prop_oneof![
+                "\\PC{0,300}",
+                "[a-zA-Z0-9._/\\\\ -]{0,80}(.nzb|.NZB|.gz|.bz2|.nzb.gz|.nzb.bz2)?",
+            ]
+        ) {
+            if let Ok(name) = nzb_file_name(&raw) {
+                prop_assert!(name.len() <= MAX_NAME);
+                prop_assert!(name.len() >= 4 && name[name.len() - 4..].eq_ignore_ascii_case(".nzb"));
+                prop_assert!(!name.contains(['/', '\\', '\0']));
+                prop_assert!(name != "." && name != "..");
+                prop_assert_eq!(nzb_file_name(&name), Ok(name));
+            }
+        }
+    }
+}
