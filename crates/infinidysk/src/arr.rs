@@ -348,6 +348,7 @@ impl Discovery {
         }
         self.publish();
         let mut ok = true;
+        let mut checked = Vec::new();
         for arr in arrs {
             // Cleanup waits from here: the Arr may route new categories before `record`.
             if let Some(k) = self.lock().get_mut(&arr.id) {
@@ -369,13 +370,21 @@ impl Discovery {
             }
             self.publish();
             if check_ok {
-                let warnings = self.warnings(arr).await;
-                if let Some(k) = self.lock().get_mut(&arr.id) {
-                    k.warnings = merge_warnings(&k.warnings, warnings);
-                }
+                checked.push(arr);
             }
         }
         self.discovered.send_replace(true);
+        // Optional warnings come last, so a slow Arr does not hold back readiness.
+        for arr in checked {
+            let warnings = self.warnings(arr).await;
+            // A configuration replaced while its check ran keeps the new state.
+            if let Some(k) = self.lock().get_mut(&arr.id)
+                && k.arr == *arr
+                && k.sab_key == sab_key
+            {
+                k.warnings = merge_warnings(&k.warnings, warnings);
+            }
+        }
         ok
     }
 
