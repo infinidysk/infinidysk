@@ -3152,7 +3152,9 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     use std::fmt::Write as _;
 
     use base64::Engine as _;
-    use infinidysk::upgrade::{ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, AltmountPaths, AltmountStrm};
+    use infinidysk::upgrade::{
+        ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_VERSION, AltmountPaths, AltmountStrm,
+    };
     use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
     use infinidysk_db::HealthStatus;
     use infinidysk_testkit::{Corpus, LoopbackServer, post};
@@ -3240,6 +3242,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     })
     .unwrap();
     let strm_flag = serde_json::to_string(&AltmountStrm {
+        version: ALTMOUNT_STRM_VERSION,
         origin: "http://altmount:8080".to_owned(),
         key_hashes: vec![key_verifier],
         uses: 0,

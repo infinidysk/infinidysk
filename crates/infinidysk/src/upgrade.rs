@@ -946,11 +946,18 @@ pub struct AltmountPaths {
     pub last_used_ms: Option<i64>,
 }
 
+/// Schema version for [`AltmountStrm`]:
+/// - `0` (absent field): pre-Phase 3 builds storing single-hashed `sha256(api_key)`
+/// - `1`: stores `sha256(download_key)` (`sha256(sha256(api_key))`)
+pub const ALTMOUNT_STRM_VERSION: u8 = 1;
+
 /// Saved compatibility state for altmount's `/api/files/stream` STRM URLs.
 /// Stores lowercase hex SHA-256 verifiers of altmount's `download_key`
 /// (`sha256(sha256(api_key))`), never raw API keys or replayable `download_key` tokens.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AltmountStrm {
+    #[serde(default)]
+    pub version: u8,
     pub origin: String,
     pub key_hashes: Vec<String>,
     pub uses: u64,
@@ -1034,9 +1041,58 @@ pub async fn altmount_strm(db: &Db) -> Option<(infinidysk_webdav::AltmountStrm, 
             return None;
         }
     };
-    let state = stored_altmount_strm(config)?;
+    let mut state = stored_altmount_strm(config)?;
     if state.key_hashes.is_empty() {
         return None;
+    }
+    if state.version < ALTMOUNT_STRM_VERSION {
+        let mut upgraded = None;
+        let writing = db.write_permit().await;
+        let res = db
+            .update_config_entry(ALTMOUNT_STRM_KEY, |current| {
+                let mut stored = match serde_json::from_str::<AltmountStrm>(current) {
+                    Ok(s) => s,
+                    Err(error) => {
+                        tracing::warn!(reason = %error, "stored altmount STRM state is invalid");
+                        return None;
+                    }
+                };
+                if stored.version >= ALTMOUNT_STRM_VERSION {
+                    upgraded = Some(stored);
+                    return None;
+                }
+                let mut hashes = Vec::with_capacity(stored.key_hashes.len());
+                for h in &stored.key_hashes {
+                    let trimmed = h.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let verifier = sha256_hex(trimmed);
+                    if !hashes.contains(&verifier) {
+                        hashes.push(verifier);
+                    }
+                }
+                stored.key_hashes = hashes;
+                stored.version = ALTMOUNT_STRM_VERSION;
+                let json = serde_json::to_string(&stored).ok()?;
+                upgraded = Some(stored);
+                Some(json)
+            })
+            .await;
+        drop(writing);
+        match res {
+            Ok(_) => match upgraded {
+                Some(converted) => state = converted,
+                None => return None,
+            },
+            Err(error) => {
+                tracing::warn!(reason = %error, "upgrading altmount STRM key verifiers failed");
+                return None;
+            }
+        }
+        if state.key_hashes.is_empty() {
+            return None;
+        }
     }
     let (uses, saver) = spawn_use_saver(db, "altmount STRM", |db, counter| {
         Box::pin(async move { save_altmount_strm(&db, &counter).await })
@@ -1048,6 +1104,15 @@ pub async fn altmount_strm(db: &Db) -> Option<(infinidysk_webdav::AltmountStrm, 
         },
         saver,
     ))
+}
+
+fn sha256_hex(s: &str) -> String {
+    let digest = Sha256::digest(s.as_bytes());
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        let _ = write!(hex, "{b:02x}");
+    }
+    hex
 }
 
 fn spawn_use_saver<F>(db: &Db, what: &'static str, save: F) -> (Arc<AtomicU64>, LegacyStrmSaver)
@@ -1695,6 +1760,7 @@ async fn import_altmount_with_progress(
         set.push((
             ALTMOUNT_STRM_KEY,
             serde_json::to_string(&AltmountStrm {
+                version: ALTMOUNT_STRM_VERSION,
                 origin: install.config.strm_origin(),
                 key_hashes: install.strm_key_hashes.clone(),
                 uses: 0,
@@ -2573,6 +2639,7 @@ mod tests {
             last_used_ms: None,
         };
         let initial_strm = AltmountStrm {
+            version: ALTMOUNT_STRM_VERSION,
             origin: "http://altmount:8080".to_owned(),
             key_hashes: vec!["a".repeat(64)],
             uses: 1,
@@ -2629,6 +2696,34 @@ mod tests {
             .await
             .unwrap();
         assert!(altmount_strm(&db).await.is_none());
+
+        // Pre-Phase 3 v0 state (missing `version`, holding single-hashed `sha256(api_key)`)
+        // converts once atomically to v1 (`sha256(download_key)`), keeping metadata and uses.
+        let download_key = sha256_hex("legacy-api-key");
+        let expected_verifier = sha256_hex(&download_key);
+        let v0_json = serde_json::json!({
+            "origin": "http://altmount:8080",
+            "key_hashes": [download_key],
+            "uses": 7,
+            "last_used_ms": 123_456,
+        })
+        .to_string();
+        db.write_config(&[(ALTMOUNT_STRM_KEY, &v0_json)], &[])
+            .await
+            .unwrap();
+        let (converted, saver_v1) = altmount_strm(&db).await.unwrap();
+        assert_eq!(converted.key_hashes, [expected_verifier.as_str()]);
+        saver_v1.finish(Duration::from_secs(5)).await;
+        let stored_v1 = stored_altmount_strm(db.config().await.unwrap()).unwrap();
+        assert_eq!(stored_v1.version, ALTMOUNT_STRM_VERSION);
+        assert_eq!(stored_v1.origin, "http://altmount:8080");
+        assert_eq!(stored_v1.key_hashes, [expected_verifier.as_str()]);
+        assert_eq!(stored_v1.uses, 7);
+        assert_eq!(stored_v1.last_used_ms, Some(123_456));
+        // Second load sees v1 and does not hash again.
+        let (again, saver_again) = altmount_strm(&db).await.unwrap();
+        assert_eq!(again.key_hashes, [expected_verifier.as_str()]);
+        saver_again.finish(Duration::from_secs(5)).await;
         db.close().await;
     }
 
