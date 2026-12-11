@@ -146,3 +146,27 @@ fn reader_matches_a_full_parse_after_every_piece() {
         }
     }
 }
+
+#[test]
+fn chunked_reader_matches_full_read_under_fake_header_burst() {
+    let mut input = Vec::new();
+    for _ in 0..256 {
+        let mut h = [0u8; 64];
+        h[..8].copy_from_slice(b"PAR2\0PKT");
+        h[8..16].copy_from_slice(&65_536u64.to_le_bytes());
+        h[48..64].copy_from_slice(b"PAR 2.0\0Main\0\0\0\0");
+        input.extend_from_slice(&h);
+    }
+    input.resize(84_000, 0);
+    input.extend_from_slice(&fixture("set.par2"));
+
+    let whole = read(&input);
+    assert!(whole.set_id.is_some());
+    for piece in [64, 1024, 16_384] {
+        let mut reader = Reader::default();
+        for chunk in input.chunks(piece) {
+            reader.push(chunk);
+        }
+        assert_eq!(format!("{:?}", reader.index()), format!("{whole:?}"));
+    }
+}

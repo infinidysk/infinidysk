@@ -22,6 +22,10 @@ const MAGIC: &[u8; 8] = b"PAR2\0PKT";
 const HEADER: usize = 64;
 /// Non-recovery packets larger than this are treated as damage.
 const MAX_PACKET: usize = 16 << 20;
+/// Failed MD5 bytes hashed per byte of scanned input, keeping damage rescanning O(n).
+const FAILED_HASH_FACTOR: usize = 4;
+/// Base failed-MD5 allowance so small damaged prefixes can resync.
+const FAILED_HASH_SLACK: usize = 64 << 10;
 const MAIN: &[u8; 16] = b"PAR 2.0\0Main\0\0\0\0";
 const FILE_DESC: &[u8; 16] = b"PAR 2.0\0FileDesc";
 const IFSC: &[u8; 16] = b"PAR 2.0\0IFSC\0\0\0\0";
@@ -146,6 +150,10 @@ struct Scan {
     truncated: bool,
     /// `pos` is a candidate packet that needs more bytes.
     waiting: bool,
+    /// Furthest packet end (`p + len`) whose MD5 was evaluated.
+    max_end: usize,
+    /// Cumulative bytes hashed by failed packet MD5 checks.
+    hashed_fail: usize,
 }
 
 impl Scan {
@@ -169,7 +177,7 @@ impl Scan {
             let kind = &header[48..64];
             let recovery = kind == RECOVERY;
             if len < HEADER || len % 4 != 0 || (!recovery && len > MAX_PACKET) {
-                self.pos = p + 1;
+                self.pos = p + MAGIC.len();
                 continue;
             }
             if recovery {
@@ -179,15 +187,26 @@ impl Scan {
                 (self.pos, self.truncated, self.waiting) = (p, !recovery, true);
                 return;
             };
-            if <[u8; 16]>::from(Md5::digest(&packet[32..])) != header[16..32] {
-                self.pos = p + 1;
+            let end = p + len;
+            let candidate_max_end = self.max_end.max(end);
+            let budget = candidate_max_end
+                .saturating_mul(FAILED_HASH_FACTOR)
+                .saturating_add(FAILED_HASH_SLACK);
+            if self.hashed_fail.saturating_add(len) > budget {
+                self.pos = p + MAGIC.len();
                 continue;
             }
-            self.pos = p + len;
+            self.max_end = candidate_max_end;
+            if <[u8; 16]>::from(Md5::digest(&packet[32..])) != header[16..32] {
+                self.hashed_fail = self.hashed_fail.saturating_add(len);
+                self.pos = p + MAGIC.len();
+                continue;
+            }
+            self.pos = end;
             self.found.push(Found {
                 set: header[32..48].try_into().expect("16-byte slice"),
                 kind: kind.try_into().expect("16-byte slice"),
-                body: p + HEADER..p + len,
+                body: p + HEADER..end,
             });
         }
         // Magic may straddle the end of `buf`.
@@ -435,5 +454,87 @@ fn build(index: &mut Index, packets: &[Packet]) {
         index
             .files
             .sort_by_key(|f| rank.get(&f.id).copied().unwrap_or(usize::MAX));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn valid_packet(set: &Id, kind: &[u8; 16], body: &[u8]) -> Vec<u8> {
+        let mut rest = [set.as_slice(), kind, body].concat();
+        rest.resize(rest.len().next_multiple_of(4), 0);
+        let len = 32 + rest.len() as u64;
+        [
+            MAGIC.as_slice(),
+            &len.to_le_bytes(),
+            &Md5::digest(&rest),
+            &rest,
+        ]
+        .concat()
+    }
+
+    fn fake_header(len: u64) -> [u8; HEADER] {
+        let mut h = [0u8; HEADER];
+        h[..8].copy_from_slice(MAGIC);
+        h[8..16].copy_from_slice(&len.to_le_bytes());
+        h[48..64].copy_from_slice(MAIN);
+        h
+    }
+
+    #[test]
+    fn repeated_fake_headers_stay_linear_and_recover_trailing_packets() {
+        // 512 fake headers spaced 64 bytes apart, each claiming 64 KiB, over a 96 KiB region.
+        // Without the failed-MD5 budget this hashes 512 * 64 KiB = 32 MiB.
+        const FAKE_LEN: usize = 64 << 10;
+        let mut buf = Vec::with_capacity(100 << 10);
+        for _ in 0..512 {
+            buf.extend_from_slice(&fake_header(FAKE_LEN as u64));
+        }
+        buf.resize((96 << 10) + 64, 0);
+
+        let set = [7u8; 16];
+        let main = valid_packet(
+            &set,
+            MAIN,
+            &[4096u64.to_le_bytes().as_slice(), &[0; 4]].concat(),
+        );
+        buf.extend_from_slice(&main);
+
+        let mut scan = Scan::default();
+        scan.run(&buf);
+        let ceiling = buf
+            .len()
+            .saturating_mul(FAILED_HASH_FACTOR)
+            .saturating_add(FAILED_HASH_SLACK);
+        assert!(
+            scan.hashed_fail <= ceiling,
+            "hashed {} bytes, above {ceiling}",
+            scan.hashed_fail
+        );
+        // Must have skipped almost all 512 fake headers rather than hashing 32 MiB.
+        assert!(scan.hashed_fail < 8 * FAKE_LEN);
+
+        let index = scan.index(&buf);
+        assert_eq!(index.set_id, Some(set));
+        assert_eq!(index.slice_size, 4096);
+    }
+
+    #[test]
+    fn recovers_valid_packet_nested_inside_a_truncated_damaged_packet() {
+        // One damaged 128 KiB header followed immediately by a valid Main packet at offset 64.
+        let mut buf = fake_header(128 << 10).to_vec();
+        let set = [3u8; 16];
+        let main = valid_packet(
+            &set,
+            MAIN,
+            &[8192u64.to_le_bytes().as_slice(), &[0; 4]].concat(),
+        );
+        buf.extend_from_slice(&main);
+        buf.resize(128 << 10, 0);
+
+        let index = read(&buf);
+        assert_eq!(index.set_id, Some(set));
+        assert_eq!(index.slice_size, 8192);
     }
 }
