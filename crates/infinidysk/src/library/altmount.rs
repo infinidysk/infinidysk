@@ -1255,20 +1255,27 @@ pub async fn rollback_altmount(
     let mut needs_strm_key = false;
 
     for root in &roots {
-        anyhow::ensure!(
-            root.is_dir(),
-            "library folder {} does not exist or is not a directory",
-            root.display()
-        );
+        match fs::metadata(root) {
+            Ok(meta) if meta.is_dir() => {}
+            Ok(_) => anyhow::bail!("library folder {} is not a directory", root.display()),
+            Err(e) => anyhow::bail!("library folder {}: {e}", root.display()),
+        }
     }
     // The forward sweep rewrote STRM files in the completed STRM directory too. It is a
     // walk root of its own; a nested one is skipped by the library walk, so it is read once.
     let mut walks: Vec<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), false)).collect();
     if opts.library_dirs.is_empty() && !settings.imports.strm_dir.is_empty() {
         let strm_dir = PathBuf::from(&settings.imports.strm_dir);
-        if strm_dir.is_dir() {
-            roots.push(strm_dir.clone());
-            walks.push((strm_dir, true));
+        match fs::metadata(&strm_dir) {
+            Ok(meta) if meta.is_dir() => {
+                roots.push(strm_dir.clone());
+                walks.push((strm_dir, true));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                anyhow::bail!("completed STRM directory {}: {e}", strm_dir.display());
+            }
         }
     }
 
@@ -2171,5 +2178,61 @@ mod tests {
                 .clean_ms
                 .is_some()
         );
+    }
+
+    #[tokio::test]
+    async fn rollback_propagates_strm_dir_access_errors_and_skips_missing_strm_dir() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o755));
+            }
+        }
+
+        let h = Harness::new("http://infinidysk.local:3000", None, None).await;
+        h.add_item("4001.mkv", "complete/movies/4001/4001.mkv")
+            .await;
+
+        let mut settings = h.config.read().await.settings().clone();
+        // Missing completed STRM directory is allowed (nothing to roll back there).
+        settings.imports.strm_dir = h.tmp.path().join("absent-strm").display().to_string();
+        let report = rollback_altmount(
+            &h.db,
+            &settings,
+            &RollbackOptions {
+                dry_run: true,
+                ..RollbackOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(report.errors, 0);
+
+        // An inaccessible ancestor on strm_dir must fail rollback instead of silently omitting it.
+        let locked = h.tmp.path().join("locked");
+        let nested_strm = locked.join("strm");
+        fs::create_dir_all(&nested_strm).unwrap();
+        let _restore = RestoreMode(locked.clone());
+        fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
+        // Root bypasses mode 000; only assert when the OS actually denies metadata access.
+        if fs::metadata(&nested_strm).is_err() {
+            settings.imports.strm_dir = nested_strm.display().to_string();
+            let err = rollback_altmount(
+                &h.db,
+                &settings,
+                &RollbackOptions {
+                    dry_run: true,
+                    ..RollbackOptions::default()
+                },
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("completed STRM directory"),
+                "{err}"
+            );
+        }
     }
 }
