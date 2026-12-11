@@ -551,6 +551,9 @@ pub struct Library {
     /// sweep in flight never resurrects a retired flag and concurrent stops serialize
     /// `legacy_paths` cleanup. Taken after a write permit, never before one.
     altmount: tokio::sync::Mutex<()>,
+    /// Set when deleting `legacy_paths` after the last altmount flag retired failed; the
+    /// tick retries it.
+    altmount_cleanup: std::sync::atomic::AtomicBool,
 }
 
 impl Library {
@@ -568,6 +571,7 @@ impl Library {
             saving: tokio::sync::Mutex::new(()),
             keys: tokio::sync::Mutex::new(()),
             altmount: tokio::sync::Mutex::new(()),
+            altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
         };
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
@@ -3392,7 +3396,7 @@ pub async fn post_library_legacy_stop(
 pub async fn post_library_altmount_paths_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin.library.retire_altmount_paths().await;
+    admin.library.retire_altmount_paths().await?;
     info!("stopped accepting altmount legacy symlink paths");
     Ok(Json(admin.library.view().await?))
 }
@@ -3403,7 +3407,7 @@ pub async fn post_library_altmount_paths_stop(
 pub async fn post_library_altmount_strm_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
-    admin.library.retire_altmount_strm().await;
+    admin.library.retire_altmount_strm().await?;
     info!("stopped accepting altmount /api/files/stream STRM URLs");
     Ok(Json(admin.library.view().await?))
 }

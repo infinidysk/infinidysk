@@ -23,8 +23,8 @@ use crate::config::Settings;
 use crate::confined::Root;
 use crate::handoff::MAX_STRM_BYTES;
 use crate::upgrade::{
-    ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, AltmountPaths, AltmountStrm, flush_altmount_paths,
-    flush_altmount_strm,
+    ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_USES, AltmountPaths, AltmountStrm,
+    flush_altmount_paths, flush_altmount_strm,
 };
 
 /// Config key: the [`Sweep`] of altmount's path-based symlinks.
@@ -119,31 +119,42 @@ impl AltmountMatcher {
     /// or non-matching keys, `Some(Ok(item))` for an unambiguous `legacy_paths` match, and
     /// `Some(Err(()))` when multiple decoding candidates match different items.
     pub(crate) fn match_strm(&self, text: &str) -> Option<Result<ItemId, ()>> {
-        if !self.strm_enabled || self.strm_key_hashes.is_empty() || self.legacy_paths.is_empty() {
-            return None;
+        match self.match_strm_items(text).as_slice() {
+            [] => None,
+            [item] => Some(Ok(*item)),
+            _ => Some(Err(())),
         }
-        let query = altmount_stream_query(text)?;
+    }
+
+    /// Every distinct `legacy_paths` item the decoding candidates of an altmount
+    /// `/api/files/stream` STRM body name, in candidate order; empty for unknown URLs or
+    /// non-matching keys.
+    pub(crate) fn match_strm_items(&self, text: &str) -> Vec<ItemId> {
+        let mut matched = Vec::new();
+        if !self.strm_enabled || self.strm_key_hashes.is_empty() || self.legacy_paths.is_empty() {
+            return matched;
+        }
+        let Some(query) = altmount_stream_query(text) else {
+            return matched;
+        };
         let params = infinidysk_webdav::parse_altmount_stream_query(query);
         let key_ok = params.download_key.as_deref().is_some_and(|got| {
             infinidysk_webdav::verify_altmount_download_key(&self.strm_key_hashes, got)
         });
         if !key_ok {
-            return None;
+            return matched;
         }
-        let mut matched: Option<ItemId> = None;
         for candidate in &params.paths {
             let Some(vpath) = normalize_virtual_path(candidate) else {
                 continue;
             };
-            if let Some(&item) = self.legacy_paths.get(&vpath) {
-                match matched {
-                    None => matched = Some(item),
-                    Some(prev) if prev == item => {}
-                    Some(_) => return Some(Err(())),
-                }
+            if let Some(&item) = self.legacy_paths.get(&vpath)
+                && !matched.contains(&item)
+            {
+                matched.push(item);
             }
         }
-        matched.map(Ok)
+        matched
     }
 
     pub(crate) fn classify_entry(
@@ -172,7 +183,7 @@ impl AltmountMatcher {
         if !meta.is_file() || !is_strm || meta.len() > MAX_STRM_BYTES || !self.strm_enabled {
             return Ok(None);
         }
-        let text = match fs::read_to_string(path) {
+        let text = match read_strm(path) {
             Ok(text) => text,
             Err(e) if e.kind() == io::ErrorKind::InvalidData => return Ok(None),
             Err(e) => return Err(e),
@@ -192,13 +203,11 @@ fn altmount_stream_query(text: &str) -> Option<&str> {
     if trimmed.contains(['\n', '\r']) {
         return None;
     }
-    let after_scheme = if trimmed.len() > 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
-        &trimmed[7..]
-    } else if trimmed.len() > 8 && trimmed[..8].eq_ignore_ascii_case("https://") {
-        &trimmed[8..]
-    } else {
-        return None;
-    };
+    let after_scheme = ["http://", "https://"].iter().find_map(|scheme| {
+        let head = trimmed.get(..scheme.len())?;
+        let rest = trimmed.get(scheme.len()..)?;
+        (head.eq_ignore_ascii_case(scheme) && !rest.is_empty()).then_some(rest)
+    })?;
     let (before_query, query) = after_scheme.split_once('?')?;
     let (authority, path) = before_query.split_once('/')?;
     if authority.is_empty() {
@@ -295,12 +304,12 @@ impl PointerResolver {
     }
 
     /// Resolves an altmount STRM body directly (for maintenance walks that already read the
-    /// `.strm` file).
-    pub(crate) fn altmount_strm(&self, text: &str) -> Option<ItemId> {
-        match self.altmount.as_ref()?.match_strm(text) {
-            Some(Ok(item)) => Some(item),
-            _ => None,
-        }
+    /// `.strm` file). An ambiguous URL names every item it may play, so maintenance keeps
+    /// them all even though the sweep leaves that STRM unrewritten.
+    pub(crate) fn altmount_strm(&self, text: &str) -> Vec<ItemId> {
+        self.altmount
+            .as_ref()
+            .map_or_else(Vec::new, |m| m.match_strm_items(text))
     }
 }
 
@@ -388,8 +397,11 @@ impl Library {
 
     /// Flushes pending altmount compatibility hits and retires either flag once its
     /// library sweep has been clean and unused for 7 days (`GRACE_MS`). Read errors keep
-    /// the flag active so an unknown state never triggers premature retirement.
+    /// the flag active so an unknown state never triggers premature retirement. Holds
+    /// [`ALTMOUNT_USES`] throughout, so every hit is either in its counter or in the saved
+    /// state when the counter is read after the saved state.
     pub(super) async fn tick_altmount(&self, now: i64) {
+        let _uses = ALTMOUNT_USES.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
             flush_altmount_paths(&self.parts.db, &uses).await;
         }
@@ -406,55 +418,56 @@ impl Library {
             && sweep
                 .clean_ms
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
+            && self.retire_altmount_paths().await.is_ok()
         {
             info!(
                 "retired altmount legacy symlink paths: no library symlink and no playback used them for 7 days"
             );
-            self.retire_altmount_paths().await;
         }
-        let strm_uses = self
-            .parts
-            .dav
-            .access
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .altmount_strm
-            .as_ref()
-            .map(|s| std::sync::Arc::clone(&s.uses));
-        if let Some(uses) = strm_uses {
+        if let Some(uses) = self.altmount_strm_uses() {
             flush_altmount_strm(&self.parts.db, &uses).await;
         }
-        let strm_pending = self
-            .parts
-            .dav
-            .access
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .altmount_strm
-            .as_ref()
-            .map_or(0, |s| s.uses.load(Ordering::Relaxed));
         if self.altmount_strm_accepted()
-            && strm_pending == 0
             && let Ok(Some(state)) =
                 try_stored::<AltmountStrm>(&self.parts.db, ALTMOUNT_STRM_KEY).await
             && let Ok(Some(sweep)) =
                 try_stored::<Sweep>(&self.parts.db, ALTMOUNT_STRM_SWEEP_KEY).await
+            && self
+                .altmount_strm_uses()
+                .is_none_or(|u| u.load(Ordering::Relaxed) == 0)
             && sweep
                 .clean_ms
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
+            && self.retire_altmount_strm().await.is_ok()
         {
             info!(
                 "retired altmount /api/files/stream STRM support: no library STRM and no player used it for 7 days"
             );
-            self.retire_altmount_strm().await;
+        }
+        if self.altmount_cleanup.load(Ordering::Relaxed) {
+            let _guard = self.altmount.lock().await;
+            self.maybe_clear_legacy_paths().await;
         }
     }
 
-    /// Stops accepting altmount path-based symlinks immediately, removes the flag, and
-    /// clears `legacy_paths` if altmount STRM compatibility is already retired.
-    pub(super) async fn retire_altmount_paths(&self) {
+    /// The live hit counter of altmount STRM compatibility, while it is accepted.
+    fn altmount_strm_uses(&self) -> Option<std::sync::Arc<std::sync::atomic::AtomicU64>> {
+        self.parts
+            .dav
+            .access
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .altmount_strm
+            .as_ref()
+            .map(|s| std::sync::Arc::clone(&s.uses))
+    }
+
+    /// Removes the altmount symlink flag, then stops accepting path-based symlinks, and
+    /// clears `legacy_paths` if altmount STRM compatibility is already retired. A failed
+    /// save keeps the symlinks accepted, so a restart does not bring back a stop that was
+    /// reported done.
+    pub(super) async fn retire_altmount_paths(&self) -> Result<(), infinidysk_db::Error> {
         let _guard = self.altmount.lock().await;
-        self.parts.vfs.set_legacy_paths(None);
         if let Err(error) = self
             .parts
             .db
@@ -462,21 +475,19 @@ impl Library {
             .await
         {
             warn!(reason = %error, "could not save retired altmount symlink state");
-            return;
+            return Err(error);
         }
+        self.parts.vfs.set_legacy_paths(None);
         self.maybe_clear_legacy_paths().await;
+        Ok(())
     }
 
-    /// Stops accepting altmount `/api/files/stream` STRM URLs immediately, removes the
-    /// flag, and clears `legacy_paths` if altmount symlink compatibility is already retired.
-    pub(super) async fn retire_altmount_strm(&self) {
+    /// Removes the altmount STRM flag, then stops accepting `/api/files/stream` STRM URLs,
+    /// and clears `legacy_paths` if altmount symlink compatibility is already retired. A
+    /// failed save keeps the URLs accepted, so a restart does not bring back a stop that
+    /// was reported done.
+    pub(super) async fn retire_altmount_strm(&self) -> Result<(), infinidysk_db::Error> {
         let _guard = self.altmount.lock().await;
-        self.parts
-            .dav
-            .access
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .altmount_strm = None;
         if let Err(error) = self
             .parts
             .db
@@ -484,11 +495,20 @@ impl Library {
             .await
         {
             warn!(reason = %error, "could not save retired altmount STRM state");
-            return;
+            return Err(error);
         }
+        self.parts
+            .dav
+            .access
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .altmount_strm = None;
         self.maybe_clear_legacy_paths().await;
+        Ok(())
     }
 
+    /// Deletes `legacy_paths` once neither flag is saved. A failed check or delete sets
+    /// `altmount_cleanup`, so the next tick tries again.
     async fn maybe_clear_legacy_paths(&self) {
         if self.altmount_paths_accepted() || self.altmount_strm_accepted() {
             return;
@@ -500,21 +520,30 @@ impl Library {
                     .iter()
                     .any(|(k, _)| k == ALTMOUNT_PATHS_KEY || k == ALTMOUNT_STRM_KEY) =>
             {
+                self.altmount_cleanup.store(false, Ordering::Relaxed);
                 return;
             }
             Ok(_) => {}
             Err(error) => {
+                self.altmount_cleanup.store(true, Ordering::Relaxed);
                 warn!(reason = %error, "could not verify altmount flags before clearing legacy_paths");
                 return;
             }
         }
         match self.parts.db.clear_legacy_paths().await {
-            Ok(0) => {}
-            Ok(rows) => info!(
-                rows,
-                "cleared altmount legacy_paths after both compatibility flags retired"
-            ),
-            Err(error) => warn!(reason = %error, "could not clear altmount legacy_paths"),
+            Ok(rows) => {
+                self.altmount_cleanup.store(false, Ordering::Relaxed);
+                if rows > 0 {
+                    info!(
+                        rows,
+                        "cleared altmount legacy_paths after both compatibility flags retired"
+                    );
+                }
+            }
+            Err(error) => {
+                self.altmount_cleanup.store(true, Ordering::Relaxed);
+                warn!(reason = %error, "could not clear altmount legacy_paths");
+            }
         }
     }
 
@@ -522,6 +551,8 @@ impl Library {
         if !self.altmount_paths_accepted() {
             return None;
         }
+        // One snapshot: no flush moves hits from the counter to the state in between.
+        let uses_lock = ALTMOUNT_USES.lock().await;
         let state: AltmountPaths = self.stored(ALTMOUNT_PATHS_KEY).await.unwrap_or_default();
         let sweep: Sweep = self
             .stored(ALTMOUNT_PATHS_SWEEP_KEY)
@@ -532,6 +563,7 @@ impl Library {
             .vfs
             .legacy_paths_uses()
             .map_or(0, |u| u.load(Ordering::Relaxed));
+        drop(uses_lock);
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
             Some(now_ms())
@@ -553,20 +585,17 @@ impl Library {
         if !self.altmount_strm_accepted() {
             return None;
         }
+        // One snapshot: no flush moves hits from the counter to the state in between.
+        let uses_lock = ALTMOUNT_USES.lock().await;
         let state: AltmountStrm = self.stored(ALTMOUNT_STRM_KEY).await.unwrap_or_default();
         let sweep: Sweep = self
             .stored(ALTMOUNT_STRM_SWEEP_KEY)
             .await
             .unwrap_or_default();
         let pending = self
-            .parts
-            .dav
-            .access
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .altmount_strm
-            .as_ref()
-            .map_or(0, |s| s.uses.load(Ordering::Relaxed));
+            .altmount_strm_uses()
+            .map_or(0, |u| u.load(Ordering::Relaxed));
+        drop(uses_lock);
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
             Some(now_ms())
@@ -1180,7 +1209,7 @@ pub async fn rollback_altmount(
     known_mounts.sort();
     known_mounts.dedup();
 
-    let roots: Vec<PathBuf> = if opts.library_dirs.is_empty() {
+    let mut roots: Vec<PathBuf> = if opts.library_dirs.is_empty() {
         settings
             .imports
             .library_dirs
@@ -1231,8 +1260,21 @@ pub async fn rollback_altmount(
             "library folder {} does not exist or is not a directory",
             root.display()
         );
+    }
+    // The forward sweep rewrote STRM files in the completed STRM directory too. It is a
+    // walk root of its own; a nested one is skipped by the library walk, so it is read once.
+    let mut walks: Vec<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), false)).collect();
+    if opts.library_dirs.is_empty() && !settings.imports.strm_dir.is_empty() {
+        let strm_dir = PathBuf::from(&settings.imports.strm_dir);
+        if strm_dir.is_dir() {
+            roots.push(strm_dir.clone());
+            walks.push((strm_dir, true));
+        }
+    }
+
+    for (root, strm_only) in &walks {
         let mut files = Vec::new();
-        collect_native_pointers(root, &known, &mut files)?;
+        collect_native_pointers(root, &known, *strm_only, &mut files)?;
         for (path, pointer, item) in files {
             let Some(vpaths) = by_item.get(&item) else {
                 report.skipped_unmapped += 1;
@@ -1435,9 +1477,13 @@ fn pick_virtual_path<'a>(vpaths: &'a [String], pointer_path: &Path) -> Option<&'
     matching.next().is_none().then_some(first.as_str())
 }
 
+/// Collects native pointers below `dir`; STRM files only when `strm_only` (the completed
+/// STRM directory, whose symlinks the forward sweep never rewrote). A STRM that cannot be
+/// read fails the walk, so a plan never silently leaves it out.
 fn collect_native_pointers(
     dir: &Path,
     known: &super::Known,
+    strm_only: bool,
     out: &mut Vec<(PathBuf, Pointer, ItemId)>,
 ) -> io::Result<()> {
     let mut paths = Vec::new();
@@ -1455,8 +1501,11 @@ fn collect_native_pointers(
             Err(e) => return Err(e),
         };
         if meta.is_dir() {
-            collect_native_pointers(&path, known, out)?;
+            collect_native_pointers(&path, known, strm_only, out)?;
         } else if meta.file_type().is_symlink() {
+            if strm_only {
+                continue;
+            }
             let text = fs::read_link(&path)?.to_string_lossy().into_owned();
             if let Some(item) = link_item(&path, &text, known) {
                 out.push((path, Pointer::Link(text), item));
@@ -1466,13 +1515,42 @@ fn collect_native_pointers(
             && path
                 .extension()
                 .is_some_and(|e| e.eq_ignore_ascii_case("strm"))
-            && let Ok(text) = fs::read_to_string(&path)
-            && let Some((item, _, _)) = parse_strm(&text)
         {
-            out.push((path, Pointer::Strm(text), item));
+            let text = match read_strm(&path) {
+                Ok(text) => text,
+                // Too long or not UTF-8: not one of our pointers.
+                Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("could not read {}: {e}", path.display()),
+                    ));
+                }
+            };
+            if let Some((item, _, _)) = parse_strm(&text) {
+                out.push((path, Pointer::Strm(text), item));
+            }
         }
     }
     Ok(())
+}
+
+/// The text of the `.strm` file at `path`, read with the [`MAX_STRM_BYTES`] limit applied
+/// before the bytes are buffered. Longer or non-UTF-8 files fail as `InvalidData`.
+fn read_strm(path: &Path) -> io::Result<String> {
+    use std::io::Read as _;
+    let mut text = String::new();
+    fs::File::open(path)?
+        .take(MAX_STRM_BYTES + 1)
+        .read_to_string(&mut text)?;
+    if u64::try_from(text.len()).map_or(true, |len| len > MAX_STRM_BYTES) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is longer than {MAX_STRM_BYTES} bytes", path.display()),
+        ));
+    }
+    Ok(text)
 }
 
 fn sha256_hex(s: &str) -> String {
@@ -1505,6 +1583,38 @@ mod tests {
     use crate::config::{ConfigStore, LibraryDir, Secret, Settings};
     use crate::library::{Library, Parts};
     use crate::upgrade::ALTMOUNT_STRM_VERSION;
+
+    #[test]
+    fn a_non_ascii_strm_body_is_not_an_altmount_url() {
+        assert_eq!(altmount_stream_query("123456\u{e9}x"), None);
+        assert_eq!(
+            altmount_stream_query("https\u{e9}//h/api/files/stream?a"),
+            None
+        );
+        assert_eq!(
+            altmount_stream_query("HTTP://h/api/files/stream?path=a"),
+            Some("path=a")
+        );
+    }
+
+    #[test]
+    fn an_ambiguous_strm_names_every_item_it_may_play() {
+        let (plus, space) = (ItemId::new(), ItemId::new());
+        let matcher = AltmountMatcher::new(
+            Vec::new(),
+            vec![sha256_hex("dk")],
+            HashMap::from([("a+b.mkv".to_owned(), plus), ("a b.mkv".to_owned(), space)]),
+            false,
+            true,
+        );
+        let url = "http://h/api/files/stream?path=a+b.mkv&download_key=dk";
+        assert_eq!(matcher.match_strm(url), Some(Err(())));
+        let mut items = matcher.match_strm_items(url);
+        items.sort();
+        let mut want = vec![plus, space];
+        want.sort();
+        assert_eq!(items, want);
+    }
 
     struct TempDir(PathBuf);
 
@@ -1993,7 +2103,7 @@ mod tests {
 
         // Once altmount_paths is also retired (manual stop or 7 more quiet days),
         // legacy_paths is cleared and rollback refuses cleanly.
-        h.library.retire_altmount_paths().await;
+        h.library.retire_altmount_paths().await.unwrap();
         assert!(!h.vfs.legacy_paths_enabled());
         assert!(!h.db.has_legacy_paths().await.unwrap());
 

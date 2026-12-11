@@ -213,9 +213,7 @@ impl Walk<'_> {
             {
                 let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
                 let url = String::from_utf8_lossy(&bytes);
-                if let Some(id) = self.resolver.altmount_strm(&url) {
-                    self.pointers.ids.insert(id);
-                }
+                self.pointers.ids.extend(self.resolver.altmount_strm(&url));
                 self.pointers.add_url(url.trim());
             }
         }

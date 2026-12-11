@@ -918,6 +918,12 @@ pub async fn source_rollback(args: &[String]) -> anyhow::Result<String> {
     opts.owner = (boot.uid, boot.gid);
     let report = crate::library::rollback_altmount(&db, store.settings(), &opts).await?;
     db.close().await;
+    // A partial rollback fails the command, so a script sees it; the report still prints.
+    anyhow::ensure!(
+        report.errors == 0,
+        "{report}could not restore {} pointers; the warnings above name them",
+        report.errors
+    );
     Ok(report.to_string())
 }
 
@@ -1398,6 +1404,12 @@ async fn save_legacy_strm(db: &Db, counter: &AtomicU64) {
     drop(writing);
 }
 
+/// Held while an altmount use counter is flushed and by every reader that judges those
+/// uses (retirement, the library view). A flush takes the hits out of its counter before
+/// it commits them, so without this lock a reader could see them in neither place.
+/// Take it after `db.write_permit()`, never before.
+pub(crate) static ALTMOUNT_USES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Adds the uses in `counter` to [`ALTMOUNT_PATHS_KEY`] in one atomic write transaction;
 /// skips if the flag was retired and keeps the count in `counter` on database error.
 async fn save_altmount_paths(db: &Db, counter: &AtomicU64) {
@@ -1405,11 +1417,14 @@ async fn save_altmount_paths(db: &Db, counter: &AtomicU64) {
         return;
     }
     let writing = db.write_permit().await;
+    let uses = ALTMOUNT_USES.lock().await;
     flush_altmount_paths(db, counter).await;
+    drop(uses);
     drop(writing);
 }
 
-/// Like [`save_altmount_paths`], for callers that already hold `db.write_permit()`.
+/// Like [`save_altmount_paths`], for callers that already hold `db.write_permit()` and
+/// [`ALTMOUNT_USES`].
 pub(crate) async fn flush_altmount_paths(db: &Db, counter: &AtomicU64) {
     let n = counter.swap(0, Ordering::Relaxed);
     if n == 0 {
@@ -1445,11 +1460,14 @@ async fn save_altmount_strm(db: &Db, counter: &AtomicU64) {
         return;
     }
     let writing = db.write_permit().await;
+    let uses = ALTMOUNT_USES.lock().await;
     flush_altmount_strm(db, counter).await;
+    drop(uses);
     drop(writing);
 }
 
-/// Like [`save_altmount_strm`], for callers that already hold `db.write_permit()`.
+/// Like [`save_altmount_strm`], for callers that already hold `db.write_permit()` and
+/// [`ALTMOUNT_USES`].
 pub(crate) async fn flush_altmount_strm(db: &Db, counter: &AtomicU64) {
     let n = counter.swap(0, Ordering::Relaxed);
     if n == 0 {
