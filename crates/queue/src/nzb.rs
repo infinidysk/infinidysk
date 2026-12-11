@@ -104,18 +104,28 @@ impl File {
 /// Undoes gzip or bzip2 compression (detected by magic, like SABnzbd), capped at
 /// [`MAX_NZB`].
 pub fn decompress(raw: &[u8]) -> Result<Cow<'_, [u8]>, Error> {
+    decompress_limited(raw, MAX_NZB)
+}
+
+/// Like [`decompress`], capped at `limit` bytes (at most [`MAX_NZB`]).
+pub fn decompress_limited(raw: &[u8], limit: u64) -> Result<Cow<'_, [u8]>, Error> {
+    let limit = limit.min(MAX_NZB);
     match raw {
-        [0x1f, 0x8b, ..] => inflate(flate2::read::MultiGzDecoder::new(raw)),
-        [b'B', b'Z', b'h', b'1'..=b'9', ..] => inflate(bzip2::read::MultiBzDecoder::new(raw)),
-        _ if raw.len() as u64 > MAX_NZB => Err(Error::TooLarge),
+        [0x1f, 0x8b, ..] => inflate(flate2::read::MultiGzDecoder::new(raw), limit),
+        [b'B', b'Z', b'h', b'1'..=b'9', ..] => {
+            inflate(bzip2::read::MultiBzDecoder::new(raw), limit)
+        }
+        _ if raw.len() as u64 > limit => Err(Error::TooLarge),
         _ => Ok(Cow::Borrowed(raw)),
     }
 }
 
-fn inflate(decoder: impl Read) -> Result<Cow<'static, [u8]>, Error> {
+fn inflate(decoder: impl Read, limit: u64) -> Result<Cow<'static, [u8]>, Error> {
     let mut out = Vec::new();
-    decoder.take(MAX_NZB + 1).read_to_end(&mut out)?;
-    if out.len() as u64 > MAX_NZB {
+    decoder
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut out)?;
+    if out.len() as u64 > limit {
         return Err(Error::TooLarge);
     }
     Ok(Cow::Owned(out))
@@ -478,5 +488,29 @@ mod tests {
         assert_eq!(nzb(&[&["c@d"], &["a@b", "c@d"]]).content_hash(), hash);
         assert_ne!(nzb(&[&["a@bc@d"]]).content_hash(), hash);
         assert_ne!(nzb(&[&["A@b", "c@d"]]).content_hash(), hash);
+    }
+
+    #[test]
+    fn decompress_limited_enforces_custom_cap_for_raw_gzip_and_bzip2() {
+        use std::io::Write as _;
+
+        let payload = vec![b'x'; 256];
+        assert!(matches!(
+            decompress_limited(&payload, 100),
+            Err(Error::TooLarge)
+        ));
+        assert_eq!(decompress_limited(&payload, 256).unwrap().as_ref(), payload);
+
+        let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+        gz.write_all(&payload).unwrap();
+        let gz = gz.finish().unwrap();
+        assert!(matches!(decompress_limited(&gz, 100), Err(Error::TooLarge)));
+        assert_eq!(decompress_limited(&gz, 256).unwrap().as_ref(), payload);
+
+        let mut bz = bzip2::write::BzEncoder::new(Vec::new(), bzip2::Compression::fast());
+        bz.write_all(&payload).unwrap();
+        let bz = bz.finish().unwrap();
+        assert!(matches!(decompress_limited(&bz, 100), Err(Error::TooLarge)));
+        assert_eq!(decompress_limited(&bz, 256).unwrap().as_ref(), payload);
     }
 }

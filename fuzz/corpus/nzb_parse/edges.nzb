@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!DOCTYPE nzb PUBLIC "-//newzBin//DTD NZB 1.1//EN" "http://www.newzbin.com/DTD/nzb/nzb-1.1.dtd">
+<nzb xmlns="http://www.newzbin.com/DTD/2003/nzb">
+  <head>
+    <meta type="password">p&amp;w</meta>
+    <meta type="tag">a</meta>
+    <meta type="empty"></meta>
+  </head>
+  <file poster="x" date="1700000000" subject="[1/2] - &quot;sample.bin&quot; yEnc (1/4)">
+    <groups><group>alt.binaries.test</group></groups>
+    <segments>
+      <segment bytes="300" number="3"> &lt;c@x&gt; </segment>
+      <segment bytes="100" number="-1">neg@x</segment>
+      <segment bytes="100" number="1">a@x</segment>
+      <segment bytes="999" number="1">dup@x</segment>
+      <segment bytes="0" number="2">zero@x</segment>
+      <segment bytes="9000000" number="4">huge@x</segment>
+      <segment number="5">nobytes@x</segment>
+      <segment bytes="10" number="six">nan@x</segment>
+      <segment bytes="10" number="7"><![CDATA[<g@x>]]></segment>
+      <segment bytes="10" number="8">   </segment>
+    </segments>
+  </file>
+  <file subject="" date="bad"><segments><segment bytes="5" number="1">y@x</segment></segments></file>
+</nzb>

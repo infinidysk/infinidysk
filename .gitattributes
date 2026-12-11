@@ -1,0 +1,2 @@
+# Keep fuzz seed corpora byte-exact (preserves CRLF and binary fixtures on checkout).
+fuzz/corpus/** binary

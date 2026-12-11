@@ -1,8 +1,8 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-# Patched third-party crates; see vendor/README.md.
-exclude = ["vendor/*"]
+# Patched third-party crates (see vendor/README.md) and the nightly cargo-fuzz workspace.
+exclude = ["vendor/*", "fuzz"]
 
 [workspace.package]
 # ponytail: crate versions stay 0.0.0; release-please owns the product version in version.txt.
@@ -103,6 +103,7 @@ infinidysk-webdav = { path = "crates/webdav" }
 # A crate that needs `unsafe` (allocator, for glibc `malloc_trim`) opts back in with `#![allow(unsafe_code)]`.
 unsafe_code = "deny"
 unsafe_op_in_unsafe_fn = "deny"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(fuzzing)'] }
 
 [workspace.lints.clippy]
 correctness = { level = "deny", priority = -1 }

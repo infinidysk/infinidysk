@@ -129,7 +129,7 @@ impl Reader {
                     continue;
                 }
                 State::Header { crc, .. } => {
-                    if crc32(0, bytes) != crc {
+                    if !crate::crc_ok(crc32(0, bytes), crc) {
                         return Err(Error::HeaderCrc(offset));
                     }
                     (parse(bytes, offset, self.limit)?, false)
@@ -213,7 +213,10 @@ fn start_header(b: &[u8], limit: u64) -> Result<State, Error> {
         return Err(Error::Signature);
     }
     let u64_at = |i: usize| u64::from_le_bytes(b[i..i + 8].try_into().expect("8-byte slice"));
-    if crc32(0, &b[12..32]) != u32::from_le_bytes(b[8..12].try_into().expect("4-byte slice")) {
+    if !crate::crc_ok(
+        crc32(0, &b[12..32]),
+        u32::from_le_bytes(b[8..12].try_into().expect("4-byte slice")),
+    ) {
         return Err(Error::HeaderCrc(0));
     }
     let (offset, len) = (u64_at(12), u64_at(20));
@@ -436,7 +439,11 @@ fn run_decode(
             out
         }
     };
-    if out.len() as u64 != size || folder.crc.is_some_and(|crc| crc != crc32(0, &out)) {
+    if out.len() as u64 != size
+        || folder
+            .crc
+            .is_some_and(|crc| !crate::crc_ok(crc32(0, &out), crc))
+    {
         return Err(corrupt("decoded header mismatch"));
     }
     Ok(out)

@@ -1,0 +1,50 @@
+[package]
+name = "infinidysk-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+arbitrary = { version = "1", features = ["derive"] }
+infinidysk-archive = { path = "../crates/archive" }
+infinidysk-par2 = { path = "../crates/par2" }
+infinidysk-queue = { path = "../crates/queue" }
+libfuzzer-sys = "0.4"
+md-5 = "0.11.0"
+
+# Keep sqlx-sqlite aligned with the root workspace patch; see ../vendor/README.md.
+[patch.crates-io]
+sqlx-sqlite = { path = "../vendor/sqlx-sqlite" }
+
+[[bin]]
+name = "archive_headers"
+path = "fuzz_targets/archive_headers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "nzb_parse"
+path = "fuzz_targets/nzb_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "par2_scan"
+path = "fuzz_targets/par2_scan.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "par2_packets"
+path = "fuzz_targets/par2_packets.rs"
+test = false
+doc = false
+bench = false
