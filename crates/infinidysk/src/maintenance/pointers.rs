@@ -61,8 +61,9 @@ pub struct Pointers {
     ids: HashSet<ItemId>,
     /// `/content` paths; a file under one is kept.
     paths: HashSet<String>,
-    /// Extra candidate IDs added beyond the first for an ambiguous altmount STRM file, so
-    /// one file protects every candidate without inflating [`Self::len`].
+    /// Extra entries added beyond the first for a single pointer file (for example an
+    /// ambiguous altmount STRM or one whose URL also matches `/content/`), so one file
+    /// protects every candidate without inflating [`Self::len`].
     extra_candidates: usize,
 }
 
@@ -93,15 +94,13 @@ impl Pointers {
         }
     }
 
-    /// Records all candidate IDs of a single altmount STRM file while counting at most
-    /// one pointer toward [`Self::len`].
-    fn add_altmount_strm(&mut self, ids: Vec<ItemId>) {
-        let mut added = 0usize;
-        for id in ids {
-            if self.ids.insert(id) {
-                added += 1;
-            }
-        }
+    /// Records one STRM file's altmount candidate IDs and parsed URL while keeping every
+    /// candidate protected and counting at most one pointer toward [`Self::len`].
+    fn add_strm(&mut self, altmount_ids: Vec<ItemId>, url: &str) {
+        let before = self.ids.len() + self.paths.len();
+        self.ids.extend(altmount_ids);
+        self.add_url(url);
+        let added = (self.ids.len() + self.paths.len()) - before;
         if added > 1 {
             self.extra_candidates += added - 1;
         }
@@ -231,8 +230,7 @@ impl Walk<'_> {
                 let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
                 let url = String::from_utf8_lossy(&bytes);
                 self.pointers
-                    .add_altmount_strm(self.resolver.altmount_strm(&url));
-                self.pointers.add_url(url.trim());
+                    .add_strm(self.resolver.altmount_strm(&url), url.trim());
             }
         }
         Ok(())
@@ -477,10 +475,14 @@ mod tests {
         assert!(found.keep(strm_item.id, &strm_item.path));
         assert!(!found.keep(ItemId::new(), "/content/other/3.mkv"));
 
-        // An ambiguous altmount STRM protects every candidate but counts as one pointer.
+        // An ambiguous altmount STRM (even under a `/content/` proxy prefix) protects every
+        // candidate but counts as one pointer.
         let mut p = Pointers::default();
         let (a, b) = (ItemId::new(), ItemId::new());
-        p.add_altmount_strm(vec![a, b]);
+        p.add_strm(
+            vec![a, b],
+            "http://altmount:8080/content/proxy/api/files/stream?path=complete/movies/a+b.mkv&download_key=k",
+        );
         assert!(p.keep(a, "/content/a.mkv"));
         assert!(p.keep(b, "/content/b.mkv"));
         assert_eq!(p.len(), 1);
