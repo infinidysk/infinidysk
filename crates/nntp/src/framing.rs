@@ -429,7 +429,15 @@ impl BodyFramer {
                         .saturating_add(DECODE_SLACK);
                     READ_BUFFER_LEN.min(room)
                 };
-                data.reserve(extra);
+                // `reserve` may double past the limit; grow the same way, but never
+                // beyond the limit plus the slack that lets the trailer be recognized.
+                let needed = data.len().saturating_add(extra);
+                let target = data
+                    .capacity()
+                    .saturating_mul(2)
+                    .min(max_decoded_len.saturating_add(DECODE_SLACK))
+                    .max(needed);
+                data.reserve_exact(target - data.len());
             }
             let decoded = data.len();
             let (used, end) = decode_incremental(buf, data, &mut body.decoder);
@@ -1030,6 +1038,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn body_buffer_never_grows_past_the_limit_and_slack() {
+        const LIMIT: usize = 1024;
+        let payload = vec![b'A'; 2 * LIMIT];
+        let mut wire = format!(
+            "222 0 <req@test>\r\n=ybegin line=128 size={} name=a\r\n",
+            LIMIT - DECODE_SLACK
+        )
+        .into_bytes();
+        wire.extend_from_slice(&simd_yenc::encode(&payload, 128));
+        wire.extend_from_slice(b"\r\n=yend size=2048\r\n.\r\n");
+        let mut framer = BodyFramer::with_limit("req@test".to_owned(), None, LIMIT);
+        let mut pos = 0;
+        let res = loop {
+            let end = (pos + 100).min(wire.len());
+            let adv = framer.advance(&wire[pos..end]);
+            pos += adv.consumed;
+            if let State::Body(body) = &mut framer.state {
+                let cap = body.sink.with(|data| data.capacity());
+                assert!(cap <= LIMIT + DECODE_SLACK, "capacity {cap}");
+            }
+            if let FrameStep::Done(res) = adv.step {
+                break res;
+            }
+        };
+        assert!(matches!(res, Err(Error::TooLarge)), "got {res:?}");
     }
 
     #[test]
