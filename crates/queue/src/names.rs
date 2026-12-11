@@ -184,23 +184,30 @@ pub fn sanitize(component: &str) -> Option<String> {
         })
         .collect();
     let mut clean = trim(&clean).to_owned();
-    let stem = clean.split('.').next().unwrap_or_default();
+    if clean.len() > MAX_NAME {
+        clean = truncate(&clean);
+    }
+    let stem = clean.split('.').next().unwrap_or_default().trim_end();
     if RESERVED.iter().any(|r| r.eq_ignore_ascii_case(stem)) {
         clean.insert(0, '_');
-    }
-    if clean.len() > MAX_NAME {
-        let ext = clean
-            .rfind('.')
-            .map(|at| &clean[at..])
-            .filter(|ext| ext.len() <= 16)
-            .unwrap_or_default();
-        let mut cut = MAX_NAME - ext.len();
-        while !clean.is_char_boundary(cut) {
-            cut -= 1;
+        if clean.len() > MAX_NAME {
+            clean = truncate(&clean);
         }
-        clean = format!("{}{ext}", trim(&clean[..cut]));
     }
     (!clean.is_empty()).then_some(clean)
+}
+
+fn truncate(clean: &str) -> String {
+    let ext = clean
+        .rfind('.')
+        .map(|at| &clean[at..])
+        .filter(|ext| ext.len() <= 16)
+        .unwrap_or_default();
+    let mut cut = MAX_NAME - ext.len();
+    while !clean.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}{ext}", trim(&clean[..cut]))
 }
 
 /// Windows drops trailing dots and spaces, so names never end in one.
@@ -333,6 +340,20 @@ mod tests {
         let long = sanitize(&format!("a{}.mkv", "é".repeat(200))).unwrap();
         assert!(long.len() <= MAX_NAME && long.ends_with("é.mkv"), "{long}");
         assert_eq!(sanitize(". ."), None);
+
+        // Truncating long padded names must not expose a Windows reserved stem or exceed MAX_NAME.
+        assert_eq!(
+            sanitize(&format!("AUX{}.txt", " ".repeat(300))).as_deref(),
+            Some("_AUX.txt")
+        );
+        assert_eq!(
+            sanitize(&format!("CON{}x", " ".repeat(300))).as_deref(),
+            Some("_CON")
+        );
+        assert_eq!(sanitize("CON   .txt").as_deref(), Some("_CON   .txt"));
+        let reserved_max = sanitize(&format!("CON.{}.txt", "a".repeat(222))).unwrap();
+        assert_eq!(reserved_max.len(), MAX_NAME);
+        assert!(reserved_max.starts_with("_CON.") && reserved_max.ends_with(".txt"));
     }
 
     #[test]
