@@ -1194,6 +1194,8 @@ impl Connection {
         let mut window_bytes: u64 = 0;
         let mut trailer_until: Option<Duration> = None;
         let mut sent = 0;
+        // The response last sent to `progress`, for publishing its terminal bytes.
+        let mut streamed: Option<Arc<Streamed>> = None;
         let mut replied = Some(replied);
         let mut framer = BodyFramer::new(requested, expect, workload);
 
@@ -1242,14 +1244,36 @@ impl Connection {
                     && available > sent
                     && progress.wanted.load(Ordering::Relaxed)
                     && !progress.tx.is_closed()
-                    && let Some(streamed) = framer.publish()
+                    && let Some(published) = framer.publish()
                 {
-                    let _ = progress.tx.send(streamed);
+                    let _ = progress.tx.send(Arc::clone(&published));
+                    streamed = Some(published);
                     sent = available;
                 }
             }
             match outcome.step {
-                FrameStep::Done(result) => return result,
+                FrameStep::Done(result) => {
+                    // The terminator ended the body in this read, so the framer finished
+                    // before progress saw its last bytes. Only a kept article reaches
+                    // here, so wrong, misplaced and oversized bodies stay unpublished.
+                    if wait_kind == WaitKind::Body
+                        && let Ok(body) = &result
+                        && let Some(progress) = progress
+                        && body.data.len() > sent
+                        && expect.is_none_or(|e| e.admits(body.offset, body.announced))
+                        && progress.wanted.load(Ordering::Relaxed)
+                        && !progress.tx.is_closed()
+                    {
+                        let published = streamed.unwrap_or_default();
+                        {
+                            let mut shared = published.lock();
+                            shared.done.get_or_insert_with(|| body.data.clone());
+                            shared.published = body.data.len();
+                        }
+                        let _ = progress.tx.send(published);
+                    }
+                    return result;
+                }
                 FrameStep::More if outcome.body_more => {
                     // Check and reset per `progress_grace` window only while more body
                     // bytes remain, so completed small articles are never discarded and a

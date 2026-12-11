@@ -736,6 +736,31 @@ async fn a_slow_part_header_gets_its_own_reply_budget() {
 }
 
 #[tokio::test]
+async fn a_body_ended_by_the_terminator_in_one_read_streams_its_last_bytes() {
+    let data = b"abcdefgh";
+    let head = [REPLY, b"=ybegin line=128 size=8 name=x\r\n"].concat();
+    let port = raw_body_server(vec![trailerless(&head, data)]).await;
+    let client = Client::new([provider(port, 0, None, &Downloads::new(16))]);
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let progress = Progress {
+        tx,
+        wanted: Arc::new(AtomicBool::new(true)),
+    };
+    let body = client
+        .body_with("a@test", Workload::Stream, None, Some(&progress), None)
+        .await
+        .unwrap();
+    assert_eq!(&*body.data, data);
+    let mut last = None;
+    while let Ok(streamed) = rx.try_recv() {
+        last = Some(streamed);
+    }
+    let streamed = last.expect("the terminal bytes reach progress");
+    assert_eq!(streamed.len(), data.len());
+    streamed.with(|bytes| assert_eq!(bytes, data));
+}
+
+#[tokio::test]
 async fn a_complete_trailerless_part_with_a_split_header_is_kept() {
     let first = [REPLY, b"=ybegin part=1 line=128 size=100 name=x\r\n=yp"].concat();
     let rest = trailerless(b"art begin=1 end=4\r\n", b"abcd");
