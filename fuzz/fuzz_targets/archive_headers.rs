@@ -30,7 +30,10 @@ enum RarOutcome {
 fn scan_rar(data: &[u8], windowed: bool) -> RarOutcome {
     let mut scanner = rar::Scanner::new();
     let mut entries = Vec::new();
-    let max_steps = data.len() / 7 + 16;
+    // Every block advances at least 7 bytes and costs at most four calls (two
+    // `Need` refills, a `Key`, and an `Entry`), so one call per byte stays linear
+    // while leaving room for windowed refills.
+    let max_steps = data.len() + 16;
     let total = data.len() as u64;
     let (mut at, mut buf): (u64, &[u8]) = if windowed { (0, &data[..0]) } else { (0, data) };
 
