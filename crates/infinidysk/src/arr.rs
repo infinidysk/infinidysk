@@ -434,20 +434,33 @@ impl Discovery {
         Ok((version, clients))
     }
 
-    /// Settings of `arr` that work against us; read only, never changed. `None` when the
+    /// Settings of `arr` that work against us; read only, never changed. `None` when a
     /// read failed, keeping the previous warnings.
     async fn warnings(&self, arr: &Arr) -> Option<Vec<String>> {
+        let mut out = Vec::new();
         match arr::writes_audio_tags(&self.http, arr).await {
-            Ok(false) => Some(Vec::new()),
-            Ok(true) => Some(vec![
+            Ok(false) => {}
+            Ok(true) => out.push(
                 "It writes metadata into audio files, which cannot change here. Set Write Metadata to Audio Files to Never in its metadata settings."
                     .to_owned(),
-            ]),
+            ),
             Err(error) => {
                 tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr's metadata settings failed");
-                None
+                return None;
             }
         }
+        match arr::webhook::has_altmount_webhook(&self.http, arr).await {
+            Ok(false) => {}
+            Ok(true) => out.push(
+                "An enabled altmount webhook (/api/arrs/webhook) is still configured. Remove or disable it in this Arr's Connect settings so it stops logging webhook errors."
+                    .to_owned(),
+            ),
+            Err(error) => {
+                tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr's webhooks failed");
+                return None;
+            }
+        }
+        Some(out)
     }
 
     async fn probe(&self, arr: &Arr, id: i64) -> ArrBinding {
