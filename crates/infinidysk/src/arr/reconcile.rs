@@ -408,8 +408,7 @@ impl Discovery {
             return Ok(0);
         }
         let db = self.queue.db();
-        let resolver = library::PointerResolver::load(db, &settings).await?;
-        let dirs = settings.imports.library_dirs;
+        let dirs = settings.imports.library_dirs.clone();
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let owned_files: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
         let owned_paths: HashSet<&str> = owners.iter().map(|o| o.path.as_str()).collect();
@@ -423,6 +422,8 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(0);
         }
+        // Loaded only with candidates: it reads the legacy pointer index.
+        let resolver = library::PointerResolver::load(db, &settings).await?;
         let linked = tokio::task::spawn_blocking(move || {
             for d in &dirs {
                 let mut entries = std::fs::read_dir(&d.path)
