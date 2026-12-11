@@ -17,7 +17,8 @@ use tracing::{info, warn};
 use super::gate::{Gated, Gates, folder_of};
 use super::{
     GRACE_MS, HOUR_MS, LegacyView, Library, Pointer, SWEEP_PACE, Sweep, Target, dir_exists,
-    folders, holds, link_item, mount_dirs, normalize, parse_strm, put, stored, try_stored,
+    folders, holds, link_item, mount_dirs, mount_up, normalize, parse_strm, put, stored,
+    try_stored,
 };
 use crate::config::Settings;
 use crate::confined::Root;
@@ -398,10 +399,12 @@ impl Library {
     /// Flushes pending altmount compatibility hits and retires either flag once its
     /// library sweep has been clean and unused for 7 days (`GRACE_MS`). Read errors keep
     /// the flag active so an unknown state never triggers premature retirement. Holds
-    /// [`ALTMOUNT_USES`] throughout, so every hit is either in its counter or in the saved
-    /// state when the counter is read after the saved state.
+    /// [`ALTMOUNT_USES`] and `self.altmount` and claims [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`]
+    /// via CAS before writing to the database, so no concurrent or in-flight hit can slip
+    /// past automatic retirement.
     pub(super) async fn tick_altmount(&self, now: i64) {
         let _uses = ALTMOUNT_USES.lock().await;
+        let _guard = self.altmount.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
             flush_altmount_paths(&self.parts.db, &uses).await;
         }
@@ -410,19 +413,29 @@ impl Library {
                 try_stored::<AltmountPaths>(&self.parts.db, ALTMOUNT_PATHS_KEY).await
             && let Ok(Some(sweep)) =
                 try_stored::<Sweep>(&self.parts.db, ALTMOUNT_PATHS_SWEEP_KEY).await
-            && self
-                .parts
-                .vfs
-                .legacy_paths_uses()
-                .is_none_or(|u| u.load(Ordering::Relaxed) == 0)
             && sweep
                 .clean_ms
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
-            && self.retire_altmount_paths().await.is_ok()
+            && let Some(counter) = self.parts.vfs.legacy_paths_uses()
         {
-            info!(
-                "retired altmount legacy symlink paths: no library symlink and no playback used them for 7 days"
-            );
+            if counter
+                .compare_exchange(
+                    0,
+                    infinidysk_webdav::ALTMOUNT_RETIRED_BIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                if self.finish_retire_altmount_paths(&counter).await.is_ok() {
+                    info!(
+                        "retired altmount legacy symlink paths: no library symlink and no playback used them for 7 days"
+                    );
+                }
+            } else {
+                // A hit was admitted concurrently; flush it so last_used_ms resets the clock.
+                flush_altmount_paths(&self.parts.db, &counter).await;
+            }
         }
         if let Some(uses) = self.altmount_strm_uses() {
             flush_altmount_strm(&self.parts.db, &uses).await;
@@ -432,20 +445,30 @@ impl Library {
                 try_stored::<AltmountStrm>(&self.parts.db, ALTMOUNT_STRM_KEY).await
             && let Ok(Some(sweep)) =
                 try_stored::<Sweep>(&self.parts.db, ALTMOUNT_STRM_SWEEP_KEY).await
-            && self
-                .altmount_strm_uses()
-                .is_none_or(|u| u.load(Ordering::Relaxed) == 0)
             && sweep
                 .clean_ms
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
-            && self.retire_altmount_strm().await.is_ok()
+            && let Some(counter) = self.altmount_strm_uses()
         {
-            info!(
-                "retired altmount /api/files/stream STRM support: no library STRM and no player used it for 7 days"
-            );
+            if counter
+                .compare_exchange(
+                    0,
+                    infinidysk_webdav::ALTMOUNT_RETIRED_BIT,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                )
+                .is_ok()
+            {
+                if self.finish_retire_altmount_strm(&counter).await.is_ok() {
+                    info!(
+                        "retired altmount /api/files/stream STRM support: no library STRM and no player used it for 7 days"
+                    );
+                }
+            } else {
+                flush_altmount_strm(&self.parts.db, &counter).await;
+            }
         }
         if self.altmount_cleanup.load(Ordering::Relaxed) {
-            let _guard = self.altmount.lock().await;
             self.maybe_clear_legacy_paths().await;
         }
     }
@@ -464,16 +487,37 @@ impl Library {
 
     /// Removes the altmount symlink flag, then stops accepting path-based symlinks, and
     /// clears `legacy_paths` if altmount STRM compatibility is already retired. A failed
-    /// save keeps the symlinks accepted, so a restart does not bring back a stop that was
-    /// reported done.
+    /// save restores hit admission so a restart does not bring back a stop reported done.
     pub(super) async fn retire_altmount_paths(&self) -> Result<(), infinidysk_db::Error> {
+        let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
+        let counter = self.parts.vfs.legacy_paths_uses();
+        if let Some(c) = &counter {
+            c.fetch_or(infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::AcqRel);
+        }
+        if let Some(c) = counter {
+            self.finish_retire_altmount_paths(&c).await
+        } else {
+            self.parts
+                .db
+                .write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_PATHS_SWEEP_KEY])
+                .await?;
+            self.maybe_clear_legacy_paths().await;
+            Ok(())
+        }
+    }
+
+    async fn finish_retire_altmount_paths(
+        &self,
+        counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<(), infinidysk_db::Error> {
         if let Err(error) = self
             .parts
             .db
             .write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_PATHS_SWEEP_KEY])
             .await
         {
+            counter.fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
             warn!(reason = %error, "could not save retired altmount symlink state");
             return Err(error);
         }
@@ -484,16 +528,37 @@ impl Library {
 
     /// Removes the altmount STRM flag, then stops accepting `/api/files/stream` STRM URLs,
     /// and clears `legacy_paths` if altmount symlink compatibility is already retired. A
-    /// failed save keeps the URLs accepted, so a restart does not bring back a stop that
-    /// was reported done.
+    /// failed save restores hit admission so a restart does not bring back a stop reported done.
     pub(super) async fn retire_altmount_strm(&self) -> Result<(), infinidysk_db::Error> {
+        let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
+        let counter = self.altmount_strm_uses();
+        if let Some(c) = &counter {
+            c.fetch_or(infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::AcqRel);
+        }
+        if let Some(c) = counter {
+            self.finish_retire_altmount_strm(&c).await
+        } else {
+            self.parts
+                .db
+                .write_config(&[], &[ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_SWEEP_KEY])
+                .await?;
+            self.maybe_clear_legacy_paths().await;
+            Ok(())
+        }
+    }
+
+    async fn finish_retire_altmount_strm(
+        &self,
+        counter: &std::sync::atomic::AtomicU64,
+    ) -> Result<(), infinidysk_db::Error> {
         if let Err(error) = self
             .parts
             .db
             .write_config(&[], &[ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_SWEEP_KEY])
             .await
         {
+            counter.fetch_and(!infinidysk_webdav::ALTMOUNT_RETIRED_BIT, Ordering::Release);
             warn!(reason = %error, "could not save retired altmount STRM state");
             return Err(error);
         }
@@ -548,21 +613,22 @@ impl Library {
     }
 
     pub(super) async fn altmount_paths_view(&self) -> Option<LegacyView> {
+        // One snapshot covering acceptance, flush, and retirement so a view never returns
+        // defaults for a mode that just retired or stopped.
+        let uses_lock = ALTMOUNT_USES.lock().await;
+        let guard = self.altmount.lock().await;
         if !self.altmount_paths_accepted() {
             return None;
         }
-        // One snapshot: no flush moves hits from the counter to the state in between.
-        let uses_lock = ALTMOUNT_USES.lock().await;
         let state: AltmountPaths = self.stored(ALTMOUNT_PATHS_KEY).await.unwrap_or_default();
         let sweep: Sweep = self
             .stored(ALTMOUNT_PATHS_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let pending = self
-            .parts
-            .vfs
-            .legacy_paths_uses()
-            .map_or(0, |u| u.load(Ordering::Relaxed));
+        let pending = self.parts.vfs.legacy_paths_uses().map_or(0, |u| {
+            u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
+        });
+        drop(guard);
         drop(uses_lock);
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
@@ -582,19 +648,22 @@ impl Library {
     }
 
     pub(super) async fn altmount_strm_view(&self) -> Option<LegacyView> {
+        // One snapshot covering acceptance, flush, and retirement so a view never returns
+        // defaults for a mode that just retired or stopped.
+        let uses_lock = ALTMOUNT_USES.lock().await;
+        let guard = self.altmount.lock().await;
         if !self.altmount_strm_accepted() {
             return None;
         }
-        // One snapshot: no flush moves hits from the counter to the state in between.
-        let uses_lock = ALTMOUNT_USES.lock().await;
         let state: AltmountStrm = self.stored(ALTMOUNT_STRM_KEY).await.unwrap_or_default();
         let sweep: Sweep = self
             .stored(ALTMOUNT_STRM_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let pending = self
-            .altmount_strm_uses()
-            .map_or(0, |u| u.load(Ordering::Relaxed));
+        let pending = self.altmount_strm_uses().map_or(0, |u| {
+            u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
+        });
+        drop(guard);
         drop(uses_lock);
         let uses = state.uses.saturating_add(pending);
         let last_used_ms = if pending > 0 {
@@ -615,10 +684,12 @@ impl Library {
 
     /// Resets `next_ms` on active altmount sweeps so a manual library check runs them right
     /// away without waiting 24 hours. Uses atomic `update_config_entry` so retired sweep
-    /// keys are never resurrected.
+    /// keys are never resurrected, and bumps `altmount_wake_gen` so an in-flight sweep
+    /// preserves this request when it finishes.
     pub(super) async fn wake_altmount_sweeps(&self) {
         let _writing = self.parts.db.write_permit().await;
         let _guard = self.altmount.lock().await;
+        self.altmount_wake_gen.fetch_add(1, Ordering::AcqRel);
         for (active, key) in [
             (self.altmount_paths_accepted(), ALTMOUNT_PATHS_SWEEP_KEY),
             (self.altmount_strm_accepted(), ALTMOUNT_STRM_SWEEP_KEY),
@@ -650,6 +721,7 @@ impl Library {
         if (!paths_on && !strm_on) || (self.parts.busy)() {
             return;
         }
+        let wake_gen = self.altmount_wake_gen.load(Ordering::Acquire);
         let now = now_ms();
         let mut paths_state: Sweep = if paths_on {
             self.stored(ALTMOUNT_PATHS_SWEEP_KEY)
@@ -665,8 +737,8 @@ impl Library {
         } else {
             Sweep::default()
         };
-        let paths_due = paths_on && now >= paths_state.next_ms;
-        let strm_due = strm_on && now >= strm_state.next_ms;
+        let mut paths_due = paths_on && now >= paths_state.next_ms;
+        let mut strm_due = strm_on && now >= strm_state.next_ms;
         if !paths_due && !strm_due {
             return;
         }
@@ -674,15 +746,59 @@ impl Library {
         let settings = self.settings().await;
         let target = Target::of(&settings);
         let paths_cfg: Option<AltmountPaths> = if paths_due {
-            self.stored(ALTMOUNT_PATHS_KEY).await
+            match try_stored::<AltmountPaths>(&self.parts.db, ALTMOUNT_PATHS_KEY).await {
+                Ok(Some(cfg)) => Some(cfg),
+                Ok(None) => {
+                    // Retired concurrently or missing while runtime is active: do not mark clean.
+                    paths_due = false;
+                    None
+                }
+                Err(reason) => {
+                    warn!(%reason, "could not read altmount symlink config; deferring symlink sweep");
+                    paths_due = false;
+                    self.defer_altmount_sweeps(
+                        true,
+                        &mut paths_state,
+                        false,
+                        &mut strm_state,
+                        now + HOUR_MS,
+                        wake_gen,
+                    )
+                    .await;
+                    None
+                }
+            }
         } else {
             None
         };
         let strm_cfg: Option<AltmountStrm> = if strm_due {
-            self.stored(ALTMOUNT_STRM_KEY).await
+            match try_stored::<AltmountStrm>(&self.parts.db, ALTMOUNT_STRM_KEY).await {
+                Ok(Some(cfg)) if !cfg.key_hashes.is_empty() => Some(cfg),
+                Ok(_) => {
+                    strm_due = false;
+                    None
+                }
+                Err(reason) => {
+                    warn!(%reason, "could not read altmount STRM config; deferring STRM sweep");
+                    strm_due = false;
+                    self.defer_altmount_sweeps(
+                        false,
+                        &mut paths_state,
+                        true,
+                        &mut strm_state,
+                        now + HOUR_MS,
+                        wake_gen,
+                    )
+                    .await;
+                    None
+                }
+            }
         } else {
             None
         };
+        if !paths_due && !strm_due {
+            return;
+        }
 
         let legacy_map: HashMap<String, ItemId> = match self.parts.db.legacy_path_entries().await {
             Ok(entries) => entries.into_iter().collect(),
@@ -740,6 +856,7 @@ impl Library {
                         strm_due,
                         &mut strm_state,
                         now + HOUR_MS,
+                        wake_gen,
                     )
                     .await;
                     return;
@@ -757,6 +874,7 @@ impl Library {
                         strm_due,
                         &mut strm_state,
                         now + HOUR_MS,
+                        wake_gen,
                     )
                     .await;
                     return;
@@ -765,7 +883,8 @@ impl Library {
         }
 
         let can_rewrite_links = !target.mount_dir.is_empty()
-            && target.mount_dir == self.parts.mount_dir.trim_end_matches('/');
+            && target.mount_dir == self.parts.mount_dir.trim_end_matches('/')
+            && matches!(mount_up(&self.gates, &target.mount_dir).await, Ok(true));
         let can_rewrite_strms =
             !target.public_url.trim().is_empty() && !target.key.trim().is_empty();
         let mut warned_missing_public_url = false;
@@ -783,6 +902,7 @@ impl Library {
                     strm_due,
                     &mut strm_state,
                     now + HOUR_MS,
+                    wake_gen,
                 )
                 .await;
                 return;
@@ -816,6 +936,7 @@ impl Library {
                                 &paths_state,
                                 strm_due,
                                 &strm_state,
+                                wake_gen,
                             )
                             .await;
                             return;
@@ -824,8 +945,8 @@ impl Library {
                         if !can_rewrite_links {
                             if !warned_mount_pending {
                                 warn!(
-                                    reason = "restart required to apply mount directory change",
-                                    "deferring altmount symlink rewrites until restart"
+                                    reason = "destination mount is not ready",
+                                    "deferring altmount symlink rewrites until the mount is up"
                                 );
                                 warned_mount_pending = true;
                             }
@@ -864,6 +985,7 @@ impl Library {
                                     strm_due,
                                     &mut strm_state,
                                     now + HOUR_MS,
+                                    wake_gen,
                                 )
                                 .await;
                                 return;
@@ -899,6 +1021,7 @@ impl Library {
                                 &paths_state,
                                 strm_due,
                                 &strm_state,
+                                wake_gen,
                             )
                             .await;
                             return;
@@ -955,6 +1078,7 @@ impl Library {
                                     strm_due,
                                     &mut strm_state,
                                     now + HOUR_MS,
+                                    wake_gen,
                                 )
                                 .await;
                                 return;
@@ -1014,7 +1138,7 @@ impl Library {
                 },
             );
         }
-        self.save_altmount_sweeps(paths_due, &paths_state, strm_due, &strm_state)
+        self.save_altmount_sweeps(paths_due, &paths_state, strm_due, &strm_state, wake_gen)
             .await;
     }
 
@@ -1025,6 +1149,7 @@ impl Library {
         strm_due: bool,
         strm_state: &mut Sweep,
         next_ms: i64,
+        wake_gen: u64,
     ) {
         if paths_due {
             paths_state.clean_ms = None;
@@ -1034,7 +1159,7 @@ impl Library {
             strm_state.clean_ms = None;
             strm_state.next_ms = next_ms;
         }
-        self.save_altmount_sweeps(paths_due, paths_state, strm_due, strm_state)
+        self.save_altmount_sweeps(paths_due, paths_state, strm_due, strm_state, wake_gen)
             .await;
     }
 
@@ -1044,14 +1169,24 @@ impl Library {
         paths_state: &Sweep,
         strm_due: bool,
         strm_state: &Sweep,
+        wake_gen: u64,
     ) {
         let _writing = self.parts.db.write_permit().await;
         let _guard = self.altmount.lock().await;
+        let woken = self.altmount_wake_gen.load(Ordering::Acquire) != wake_gen;
         if paths_due && self.altmount_paths_accepted() {
-            self.store(ALTMOUNT_PATHS_SWEEP_KEY, paths_state).await;
+            let mut state = paths_state.clone();
+            if woken {
+                state.next_ms = 0;
+            }
+            self.store(ALTMOUNT_PATHS_SWEEP_KEY, &state).await;
         }
         if strm_due && self.altmount_strm_accepted() {
-            self.store(ALTMOUNT_STRM_SWEEP_KEY, strm_state).await;
+            let mut state = strm_state.clone();
+            if woken {
+                state.next_ms = 0;
+            }
+            self.store(ALTMOUNT_STRM_SWEEP_KEY, &state).await;
         }
     }
 }
@@ -1194,16 +1329,14 @@ pub async fn rollback_altmount(
     let paths_cfg: Option<AltmountPaths> = stored(db, ALTMOUNT_PATHS_KEY).await;
     let strm_cfg: Option<AltmountStrm> = stored(db, ALTMOUNT_STRM_KEY).await;
 
-    let old_mount_dir = paths_cfg
+    let old_mount_dir: Option<String> = paths_cfg
         .as_ref()
-        .map(|p| p.mount_dir.trim_end_matches('/'))
-        .filter(|m| !m.is_empty())
-        .unwrap_or_else(|| settings.mount.dir.trim_end_matches('/'))
-        .to_owned();
+        .map(|p| p.mount_dir.trim_end_matches('/').to_owned())
+        .filter(|m| !m.is_empty());
 
     let mut known_mounts = mount_dirs(db, settings).await;
-    if !old_mount_dir.is_empty() {
-        known_mounts.push(old_mount_dir.clone());
+    if let Some(m) = &old_mount_dir {
+        known_mounts.push(m.clone());
     }
     known_mounts.retain(|d| !d.is_empty());
     known_mounts.sort();
@@ -1219,10 +1352,6 @@ pub async fn rollback_altmount(
     } else {
         opts.library_dirs.clone()
     };
-    anyhow::ensure!(
-        !roots.is_empty(),
-        "no library folders are configured; pass --library-dir <folder>"
-    );
 
     // Resolve and validate the altmount STRM download_key if provided up front.
     let download_key = resolve_rollback_download_key(strm_cfg.as_ref(), opts).await?;
@@ -1252,6 +1381,7 @@ pub async fn rollback_altmount(
         dry_run: opts.dry_run,
         ..RollbackReport::default()
     };
+    let mut needs_old_mount = false;
     let mut needs_strm_key = false;
 
     for root in &roots {
@@ -1278,6 +1408,10 @@ pub async fn rollback_altmount(
             }
         }
     }
+    anyhow::ensure!(
+        !walks.is_empty(),
+        "no library folders or completed STRM directory are configured; pass --library-dir <folder>"
+    );
 
     for (root, strm_only) in &walks {
         let mut files = Vec::new();
@@ -1298,11 +1432,11 @@ pub async fn rollback_altmount(
             };
             match pointer {
                 Pointer::Link(old_text) => {
-                    anyhow::ensure!(
-                        !old_mount_dir.is_empty(),
-                        "cannot restore symlinks: no altmount mount directory is recorded"
-                    );
-                    let target = format!("{old_mount_dir}/{vpath}");
+                    needs_old_mount = true;
+                    let Some(old_mount) = &old_mount_dir else {
+                        continue;
+                    };
+                    let target = format!("{old_mount}/{vpath}");
                     if old_text == target {
                         continue;
                     }
@@ -1337,6 +1471,12 @@ pub async fn rollback_altmount(
         }
     }
 
+    if needs_old_mount {
+        anyhow::ensure!(
+            old_mount_dir.is_some(),
+            "library contains symlinks to restore, but upgrade.altmount_paths is already retired (original altmount mount directory is unknown)"
+        );
+    }
     if needs_strm_key {
         let Some(strm) = &strm_cfg else {
             anyhow::bail!(
@@ -1437,14 +1577,12 @@ async fn resolve_rollback_download_key(
             .seen_as
             .as_deref()
             .unwrap_or_else(|| Path::new(infinidysk_import::altmount::DEFAULT_SEEN_AS));
-        let keys = infinidysk_import::altmount::read_strm_download_keys(dir, seen_as).await?;
-        if hashes.is_empty() {
-            return Ok(keys.into_iter().next());
-        }
-        if let Some(found) = keys
-            .into_iter()
-            .find(|dk| infinidysk_webdav::verify_altmount_download_key(hashes, dk))
-        {
+        let found =
+            infinidysk_import::altmount::read_matching_strm_download_key(dir, seen_as, |dk| {
+                hashes.is_empty() || infinidysk_webdav::verify_altmount_download_key(hashes, dk)
+            })
+            .await?;
+        if let Some(found) = found {
             return Ok(Some(found));
         }
         anyhow::bail!(
@@ -2234,5 +2372,132 @@ mod tests {
                 "{err}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn rollback_rejects_symlink_when_paths_flag_retired_and_allows_strm_dir_only() {
+        let api_key = "override-only-key";
+        let download_key = sha256_hex(api_key);
+        let verifier = infinidysk_webdav::altmount_download_key_verifier(&download_key);
+        let h = Harness::new("http://infinidysk.local:3000", None, None).await;
+        let item = h
+            .add_item("5001.mkv", "complete/movies/5001/5001.mkv")
+            .await;
+
+        // Only ALTMOUNT_STRM_KEY exists (ALTMOUNT_PATHS_KEY retired).
+        let strm_json = serde_json::to_string(&AltmountStrm {
+            version: ALTMOUNT_STRM_VERSION,
+            origin: "http://altmount.local:8080".to_owned(),
+            key_hashes: vec![verifier],
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        h.db.write_config(&[(ALTMOUNT_STRM_KEY, &strm_json)], &[])
+            .await
+            .unwrap();
+
+        let mut settings = h.config.read().await.settings().clone();
+        // A native symlink in library_dirs cannot be rolled back without ALTMOUNT_PATHS_KEY.
+        let link = h.lib_dir.join("5001.mkv");
+        symlink(
+            format!("{}/{}", h.mount_dir.display(), item.id.ids_path()),
+            &link,
+        )
+        .unwrap();
+        let err = rollback_altmount(
+            &h.db,
+            &settings,
+            &RollbackOptions {
+                dry_run: true,
+                altmount_key: Some(api_key.to_owned()),
+                ..RollbackOptions::default()
+            },
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("upgrade.altmount_paths is already retired"),
+            "{err}"
+        );
+
+        // With library_dirs empty and only completed strm_dir containing a native STRM,
+        // default rollback succeeds and restores the completed STRM file.
+        settings.imports.library_dirs.clear();
+        let strm_file = PathBuf::from(&settings.imports.strm_dir).join("5001.strm");
+        fs::write(
+            &strm_file,
+            crate::handoff::strm_url(
+                "http://infinidysk.local:3000",
+                "native-strm-secret",
+                item.id,
+                "mkv",
+            ),
+        )
+        .unwrap();
+        let applied = rollback_altmount(
+            &h.db,
+            &settings,
+            &RollbackOptions {
+                dry_run: false,
+                altmount_key: Some(api_key.to_owned()),
+                ..RollbackOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(applied.strms_restored, 1);
+        assert_eq!(applied.symlinks_restored, 0);
+        assert_eq!(
+            fs::read_to_string(&strm_file).unwrap(),
+            format_altmount_strm_url(
+                "http://altmount.local:8080",
+                "complete/movies/5001/5001.mkv",
+                &download_key
+            )
+        );
+    }
+
+    #[tokio::test]
+    async fn symlink_sweep_defers_when_destination_mount_is_not_up() {
+        let h = Harness::new(
+            "http://infinidysk.local:3000",
+            Some(Arc::new(AtomicU64::new(0))),
+            None,
+        )
+        .await;
+        let paths_json = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        h.db.write_config(&[(ALTMOUNT_PATHS_KEY, &paths_json)], &[])
+            .await
+            .unwrap();
+        h.add_item("6001.mkv", "complete/movies/6001/6001.mkv")
+            .await;
+
+        let old_target = format!(
+            "{}/complete/movies/6001/6001.mkv",
+            h.old_mount_dir.display()
+        );
+        let link = h.lib_dir.join("6001.mkv");
+        symlink(&old_target, &link).unwrap();
+
+        // Simulate FUSE mount not yet up by removing `.ids`.
+        fs::remove_dir(h.mount_dir.join(".ids")).unwrap();
+        let cancel = CancellationToken::new();
+        h.library.sweep_altmount(&cancel).await;
+        assert_eq!(
+            fs::read_link(&link).unwrap().to_string_lossy(),
+            old_target,
+            "legacy symlink must stay intact while destination mount is down"
+        );
+        assert_eq!(
+            h.library.altmount_paths_view().await.unwrap().clean_ms,
+            None
+        );
     }
 }

@@ -1410,10 +1410,37 @@ async fn save_legacy_strm(db: &Db, counter: &AtomicU64) {
 /// Take it after `db.write_permit()`, never before.
 pub(crate) static ALTMOUNT_USES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Extracts and zeroes the lower-63-bit pending hit count without disturbing
+/// [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`].
+fn take_altmount_uses(counter: &AtomicU64) -> u64 {
+    let mut taken = 0;
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        let count = v & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT;
+        if count == 0 {
+            return None;
+        }
+        taken = count;
+        Some(v & infinidysk_webdav::ALTMOUNT_RETIRED_BIT)
+    });
+    taken
+}
+
+/// Returns pending hits to the lower-63-bit counter after a failed DB flush, preserving
+/// [`infinidysk_webdav::ALTMOUNT_RETIRED_BIT`].
+fn restore_altmount_uses(counter: &AtomicU64, n: u64) {
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        let retired = v & infinidysk_webdav::ALTMOUNT_RETIRED_BIT;
+        let count = (v & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT)
+            .saturating_add(n)
+            .min(infinidysk_webdav::ALTMOUNT_RETIRED_BIT - 1);
+        Some(retired | count)
+    });
+}
+
 /// Adds the uses in `counter` to [`ALTMOUNT_PATHS_KEY`] in one atomic write transaction;
 /// skips if the flag was retired and keeps the count in `counter` on database error.
 async fn save_altmount_paths(db: &Db, counter: &AtomicU64) {
-    if counter.load(Ordering::Relaxed) == 0 {
+    if counter.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT == 0 {
         return;
     }
     let writing = db.write_permit().await;
@@ -1426,7 +1453,7 @@ async fn save_altmount_paths(db: &Db, counter: &AtomicU64) {
 /// Like [`save_altmount_paths`], for callers that already hold `db.write_permit()` and
 /// [`ALTMOUNT_USES`].
 pub(crate) async fn flush_altmount_paths(db: &Db, counter: &AtomicU64) {
-    let n = counter.swap(0, Ordering::Relaxed);
+    let n = take_altmount_uses(counter);
     if n == 0 {
         return;
     }
@@ -1448,7 +1475,7 @@ pub(crate) async fn flush_altmount_paths(db: &Db, counter: &AtomicU64) {
         })
         .await;
     if let Err(error) = saved {
-        counter.fetch_add(n, Ordering::Relaxed);
+        restore_altmount_uses(counter, n);
         tracing::warn!(reason = %error, "could not save altmount legacy path use");
     }
 }
@@ -1456,7 +1483,7 @@ pub(crate) async fn flush_altmount_paths(db: &Db, counter: &AtomicU64) {
 /// Adds the uses in `counter` to [`ALTMOUNT_STRM_KEY`] in one atomic write transaction;
 /// skips if the flag was retired and keeps the count in `counter` on database error.
 async fn save_altmount_strm(db: &Db, counter: &AtomicU64) {
-    if counter.load(Ordering::Relaxed) == 0 {
+    if counter.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT == 0 {
         return;
     }
     let writing = db.write_permit().await;
@@ -1469,7 +1496,7 @@ async fn save_altmount_strm(db: &Db, counter: &AtomicU64) {
 /// Like [`save_altmount_strm`], for callers that already hold `db.write_permit()` and
 /// [`ALTMOUNT_USES`].
 pub(crate) async fn flush_altmount_strm(db: &Db, counter: &AtomicU64) {
-    let n = counter.swap(0, Ordering::Relaxed);
+    let n = take_altmount_uses(counter);
     if n == 0 {
         return;
     }
@@ -1488,7 +1515,7 @@ pub(crate) async fn flush_altmount_strm(db: &Db, counter: &AtomicU64) {
         })
         .await;
     if let Err(error) = saved {
-        counter.fetch_add(n, Ordering::Relaxed);
+        restore_altmount_uses(counter, n);
         tracing::warn!(reason = %error, "could not save altmount STRM use");
     }
 }

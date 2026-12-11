@@ -354,19 +354,13 @@ impl Discovery {
                 k.checking = true;
             }
             let found = self.check(arr, &sab_key).await;
+            let check_ok = found.is_ok();
             let hook = match &found {
                 Ok((_, clients)) => Some(self.register(arr, clients, &sab_key).await),
                 Err(_) => None,
             };
-            let warnings = match &found {
-                Ok(_) => Some(self.warnings(arr).await),
-                Err(_) => None,
-            };
-            ok &= found.is_ok() && !matches!(hook, Some(Err(_)));
+            ok &= check_ok && !matches!(hook, Some(Err(_)));
             self.record(arr, found);
-            if let (Some(warnings), Some(k)) = (warnings, self.lock().get_mut(&arr.id)) {
-                k.warnings = merge_warnings(&k.warnings, warnings);
-            }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
                 (k.webhook_url, k.webhook_error) = match hook {
                     Ok(url) => (url, None),
@@ -374,6 +368,12 @@ impl Discovery {
                 };
             }
             self.publish();
+            if check_ok {
+                let warnings = self.warnings(arr).await;
+                if let Some(k) = self.lock().get_mut(&arr.id) {
+                    k.warnings = merge_warnings(&k.warnings, warnings);
+                }
+            }
         }
         self.discovered.send_replace(true);
         ok

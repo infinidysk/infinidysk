@@ -73,6 +73,10 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
         return Ok(());
     }
     if std::env::args().nth(1).as_deref() == Some("import-rollback") {
+        let _stderr = tracing_subscriber::registry()
+            .with(logs::filter(std::env::var("RUST_LOG").ok().as_deref()))
+            .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+            .set_default();
         let args: Vec<String> = std::env::args().skip(2).collect();
         print!("{}", infinidysk::upgrade::source_rollback(&args).await?);
         return Ok(());

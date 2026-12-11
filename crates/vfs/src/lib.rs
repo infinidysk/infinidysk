@@ -113,6 +113,18 @@ pub enum Node {
     LegacyFile(Item),
 }
 
+/// High bit set on a compatibility use counter while retirement is committing or done;
+/// hit admission refuses when set so no use can slip past an automatic retirement check.
+const RETIRED_BIT: u64 = 1 << 63;
+
+fn admit_legacy_use(counter: &AtomicU64) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & RETIRED_BIT == 0 && v < RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dir,
@@ -675,10 +687,15 @@ impl Vfs {
         };
         let vpath = parts.join("/");
         if let Some(item) = self.legacy_file_item(&vpath).await? {
-            legacy.uses.fetch_add(1, Ordering::Relaxed);
+            if !admit_legacy_use(&legacy.uses) {
+                return Ok(None);
+            }
             return Ok(Some(Node::LegacyFile(item)));
         }
         if self.legacy_dir_exists(&legacy, &vpath).await? {
+            if legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0 {
+                return Ok(None);
+            }
             return Ok(Some(Node::LegacyDir(name.to_owned())));
         }
         Ok(None)

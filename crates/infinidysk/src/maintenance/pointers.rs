@@ -61,6 +61,9 @@ pub struct Pointers {
     ids: HashSet<ItemId>,
     /// `/content` paths; a file under one is kept.
     paths: HashSet<String>,
+    /// Extra candidate IDs added beyond the first for an ambiguous altmount STRM file, so
+    /// one file protects every candidate without inflating [`Self::len`].
+    extra_candidates: usize,
 }
 
 impl Pointers {
@@ -90,8 +93,22 @@ impl Pointers {
         }
     }
 
+    /// Records all candidate IDs of a single altmount STRM file while counting at most
+    /// one pointer toward [`Self::len`].
+    fn add_altmount_strm(&mut self, ids: Vec<ItemId>) {
+        let mut added = 0usize;
+        for id in ids {
+            if self.ids.insert(id) {
+                added += 1;
+            }
+        }
+        if added > 1 {
+            self.extra_candidates += added - 1;
+        }
+    }
+
     pub(super) fn len(&self) -> usize {
-        self.ids.len() + self.paths.len()
+        (self.ids.len() + self.paths.len()).saturating_sub(self.extra_candidates)
     }
 
     pub fn keep(&self, id: ItemId, path: &str) -> bool {
@@ -213,7 +230,8 @@ impl Walk<'_> {
             {
                 let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
                 let url = String::from_utf8_lossy(&bytes);
-                self.pointers.ids.extend(self.resolver.altmount_strm(&url));
+                self.pointers
+                    .add_altmount_strm(self.resolver.altmount_strm(&url));
                 self.pointers.add_url(url.trim());
             }
         }
@@ -458,6 +476,14 @@ mod tests {
         assert!(found.keep(link_item.id, &link_item.path));
         assert!(found.keep(strm_item.id, &strm_item.path));
         assert!(!found.keep(ItemId::new(), "/content/other/3.mkv"));
+
+        // An ambiguous altmount STRM protects every candidate but counts as one pointer.
+        let mut p = Pointers::default();
+        let (a, b) = (ItemId::new(), ItemId::new());
+        p.add_altmount_strm(vec![a, b]);
+        assert!(p.keep(a, "/content/a.mkv"));
+        assert!(p.keep(b, "/content/b.mkv"));
+        assert_eq!(p.len(), 1);
         let _ = fs::remove_dir_all(root);
     }
 }

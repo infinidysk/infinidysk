@@ -22,8 +22,8 @@ use sqlx::sqlite::SqliteConnectOptions;
 use uuid::Uuid;
 
 pub use self::apply::{
-    InstallSettings, apply, apply_with_progress, apply_with_queue_dir, read_settings,
-    read_strm_download_keys, source_id,
+    InstallSettings, apply, apply_with_progress, apply_with_queue_dir,
+    read_matching_strm_download_key, read_settings, read_strm_download_keys, source_id,
 };
 pub use self::config::Config;
 use self::meta::Stores;

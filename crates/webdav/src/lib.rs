@@ -67,6 +67,10 @@ pub struct WebDav {
     pub access: RwLock<Access>,
 }
 
+/// High bit set on an altmount compatibility use counter while retirement is committing
+/// or finished; hit admission refuses when set so no request can slip past retirement.
+pub const ALTMOUNT_RETIRED_BIT: u64 = 1 << 63;
+
 /// Flagged compatibility access for altmount's `/api/files/stream` STRM URLs.
 /// Holds lowercase SHA-256 hex verifiers of altmount's `download_key`
 /// (`sha256(sha256(api_key))`) so the stored row cannot be replayed directly, and
@@ -329,7 +333,15 @@ async fn altmount_stream(
     let Some(node) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    strm.uses.fetch_add(1, Ordering::Relaxed);
+    let admitted = strm
+        .uses
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & ALTMOUNT_RETIRED_BIT == 0 && v < ALTMOUNT_RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok();
+    if !admitted {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
     let head = method == Method::HEAD;
     get(&dav.vfs, &node, &headers, head, None, client).await

@@ -551,9 +551,12 @@ pub struct Library {
     /// sweep in flight never resurrects a retired flag and concurrent stops serialize
     /// `legacy_paths` cleanup. Taken after a write permit, never before one.
     altmount: tokio::sync::Mutex<()>,
-    /// Set when deleting `legacy_paths` after the last altmount flag retired failed; the
-    /// tick retries it.
+    /// Set when deleting `legacy_paths` after the last altmount flag retired failed or was
+    /// interrupted by a restart; the tick retries it.
     altmount_cleanup: std::sync::atomic::AtomicBool,
+    /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
+    /// wake with a 24-hour `next_ms` delay.
+    altmount_wake_gen: AtomicU64,
 }
 
 impl Library {
@@ -572,7 +575,14 @@ impl Library {
             keys: tokio::sync::Mutex::new(()),
             altmount: tokio::sync::Mutex::new(()),
             altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
+            altmount_wake_gen: AtomicU64::new(0),
         };
+        if !library.altmount_paths_accepted()
+            && !library.altmount_strm_accepted()
+            && library.parts.db.has_legacy_paths().await.unwrap_or(true)
+        {
+            library.altmount_cleanup.store(true, Ordering::Relaxed);
+        }
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
         let mut mount_dirs = confirmed.mount_dirs.clone();
@@ -803,6 +813,10 @@ impl Library {
             };
             if next == Next::Idle {
                 self.sweep(&cancel).await;
+            } else if next == Next::Later && self.lock().state != ConversionState::Running {
+                // Even when a conversion waits on the mount or an Arr, an altmount STRM
+                // sweep does not need the mount and should not stall behind it.
+                self.sweep_altmount(&cancel).await;
             }
             if next != Next::Again || cancel.is_cancelled() {
                 tokio::select! {
