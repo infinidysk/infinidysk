@@ -41,9 +41,14 @@ impl Maintenance {
             skip.push((PathBuf::from(&settings.imports.strm_dir), "the STRM folder"));
             PathBuf::new()
         };
+        let resolver = library::PointerResolver::load(&self.parts.db, settings)
+            .await
+            .map_err(Stop::Reason)?;
         let (cancel, live) = (cancel.clone(), Arc::clone(&self.parts.live));
         tokio::task::spawn_blocking(move || {
-            read_folders(&roots, &strm_dir, &skip, &cancel, &|n| live.done(n))
+            read_folders(&roots, &strm_dir, &skip, &resolver, &cancel, &|n| {
+                live.done(n);
+            })
         })
         .await
         .map_err(|e| Stop::Reason(format!("reading the library folders failed: {e}")))?
@@ -113,6 +118,7 @@ fn read_folders(
     roots: &[PathBuf],
     strm_dir: &Path,
     skip: &[(PathBuf, &str)],
+    resolver: &library::PointerResolver,
     cancel: &CancellationToken,
     tick: &dyn Fn(u64),
 ) -> Result<Pointers, Stop> {
@@ -133,6 +139,7 @@ fn read_folders(
             .map(|m| (m.dev(), m.ino()))
             .collect(),
         pointers: Pointers::default(),
+        resolver,
         seen: 0,
         cancel,
         tick,
@@ -165,6 +172,7 @@ struct Walk<'a> {
     /// `(device, inode)` of folders not to enter.
     skip: Vec<(u64, u64)>,
     pointers: Pointers,
+    resolver: &'a library::PointerResolver,
     seen: u64,
     cancel: &'a CancellationToken,
     tick: &'a dyn Fn(u64),
@@ -187,6 +195,10 @@ impl Walk<'_> {
             }
             if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
+                let target_str = target.to_string_lossy();
+                if let Some(id) = self.resolver.altmount_link(&path, &target_str) {
+                    self.pointers.ids.insert(id);
+                }
                 self.pointers
                     .add_path(&library::normalize(&dir.join(target)).to_string_lossy());
             } else if meta.is_dir() {
@@ -201,6 +213,9 @@ impl Walk<'_> {
             {
                 let bytes = fs::read(&path).map_err(|e| failed(e, &path))?;
                 let url = String::from_utf8_lossy(&bytes);
+                if let Some(id) = self.resolver.altmount_strm(&url) {
+                    self.pointers.ids.insert(id);
+                }
                 self.pointers.add_url(url.trim());
             }
         }
@@ -227,12 +242,14 @@ mod tests {
         fs::write(handoff.join("a.strm"), &strm).unwrap();
         let path = "/content/movies/job/a.mkv";
         let cancel = CancellationToken::new();
+        let resolver = library::PointerResolver::default();
         // As remove unread downloads reads: the handoff folder is skipped, even nested.
         let unread = || {
             read_folders(
                 std::slice::from_ref(&library),
                 Path::new(""),
                 &[(handoff.clone(), "the STRM folder")],
+                &resolver,
                 &cancel,
                 &|_| {},
             )
@@ -246,6 +263,7 @@ mod tests {
             std::slice::from_ref(&library),
             &handoff,
             &[],
+            &resolver,
             &cancel,
             &|_| {},
         ) else {
@@ -265,6 +283,7 @@ mod tests {
             &[into],
             Path::new(""),
             &[(handoff.clone(), "the STRM folder")],
+            &resolver,
             &cancel,
             &|_| {},
         );
@@ -327,11 +346,13 @@ mod tests {
         symlink(format!("/mnt/x/.ids/{}", inside.0), mount.join("f")).unwrap();
 
         let cancel = CancellationToken::new();
+        let resolver = library::PointerResolver::default();
         let read = |roots: &[PathBuf]| {
             read_folders(
                 roots,
                 Path::new(""),
                 &[(mount.clone(), "the mount")],
+                &resolver,
                 &cancel,
                 &|_| {},
             )
@@ -356,5 +377,89 @@ mod tests {
             matches!(read(std::slice::from_ref(&mount)), Err(Stop::Reason(r)) if r.contains("mount"))
         );
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn active_altmount_pointers_protect_items_from_unlinked_cleanup() {
+        use infinidysk_core::ItemKind;
+        use infinidysk_db::{Db, HealthStatus, Item};
+
+        let root =
+            std::env::temp_dir().join(format!("infinidysk-altmount-maint-{}", Uuid::new_v4()));
+        let library = root.join("library");
+        fs::create_dir_all(library.join("100")).unwrap();
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let link_item = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
+        let strm_item = Item::child(&content, "2.mkv", ItemKind::NzbFile).unwrap();
+        db.import_items_with_legacy_paths(
+            &[
+                (link_item.clone(), HealthStatus::default()),
+                (strm_item.clone(), HealthStatus::default()),
+            ],
+            &[],
+            &[
+                ("complete/movies/100/1.mkv".to_owned(), link_item.id),
+                ("complete/movies/100/2.mkv".to_owned(), strm_item.id),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let download_key = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let verifier = infinidysk_webdav::altmount_download_key_verifier(download_key);
+        let paths_json = serde_json::to_string(&crate::upgrade::AltmountPaths {
+            mount_dir: "/mnt/altmount".to_owned(),
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        let strm_json = serde_json::to_string(&crate::upgrade::AltmountStrm {
+            version: crate::upgrade::ALTMOUNT_STRM_VERSION,
+            origin: "http://altmount:8080".to_owned(),
+            key_hashes: vec![verifier],
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        db.write_config(
+            &[
+                (crate::upgrade::ALTMOUNT_PATHS_KEY, &paths_json),
+                (crate::upgrade::ALTMOUNT_STRM_KEY, &strm_json),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        symlink(
+            "/mnt/altmount/complete/movies/100/1.mkv",
+            library.join("100/1.mkv"),
+        )
+        .unwrap();
+        fs::write(
+            library.join("100/2.strm"),
+            format!("http://altmount:8080/api/files/stream?path=/complete/movies/100/2.mkv&download_key={download_key}"),
+        )
+        .unwrap();
+
+        let resolver = library::PointerResolver::load(&db, &Settings::default())
+            .await
+            .unwrap();
+        let cancel = CancellationToken::new();
+        let Ok(found) = read_folders(
+            std::slice::from_ref(&library),
+            Path::new(""),
+            &[],
+            &resolver,
+            &cancel,
+            &|_| {},
+        ) else {
+            panic!("walk stopped");
+        };
+        assert!(found.keep(link_item.id, &link_item.path));
+        assert!(found.keep(strm_item.id, &strm_item.path));
+        assert!(!found.keep(ItemId::new(), "/content/other/3.mkv"));
+        let _ = fs::remove_dir_all(root);
     }
 }

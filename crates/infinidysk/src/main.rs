@@ -72,6 +72,11 @@ async fn run(allocator: infinidysk_allocator::Applied) -> anyhow::Result<()> {
         print!("{report}");
         return Ok(());
     }
+    if std::env::args().nth(1).as_deref() == Some("import-rollback") {
+        let args: Vec<String> = std::env::args().skip(2).collect();
+        print!("{}", infinidysk::upgrade::source_rollback(&args).await?);
+        return Ok(());
+    }
     if std::env::args().nth(1).as_deref() == Some("healthcheck") {
         let listen = infinidysk::app::listen_from_env()?;
         match infinidysk::healthcheck::probe(listen).await {

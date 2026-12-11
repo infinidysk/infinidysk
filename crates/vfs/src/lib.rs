@@ -461,6 +461,15 @@ impl Vfs {
             .is_some()
     }
 
+    /// The in-memory usage counter for `lookup`-only `legacy_paths`, when active.
+    pub fn legacy_paths_uses(&self) -> Option<Arc<AtomicU64>> {
+        self.legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|l| Arc::clone(&l.uses))
+    }
+
     /// Caps the decoded metadata cache at `bytes` (default 64 MB).
     #[must_use]
     pub fn with_meta_cache_bytes(self, bytes: u64) -> Self {
