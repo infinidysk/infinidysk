@@ -557,11 +557,13 @@ pub struct Library {
     /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
     /// wake with a 24-hour `next_ms` delay.
     altmount_wake_gen: AtomicU64,
-    /// Set when clearing `clean_ms` on an altmount sweep could not be persisted to the
-    /// database; blocks automatic retirement and resets the quiet clock until a save
-    /// succeeds.
-    altmount_paths_unclean: std::sync::atomic::AtomicBool,
-    altmount_strm_unclean: std::sync::atomic::AtomicBool,
+    /// Per-mode verification state of altmount sweep retirement in this process:
+    /// `0` = unverified since boot (blocks retirement until a fresh complete sweep
+    /// succeeds), `1` = verified clean and saved, `2` = clearing `clean_ms` failed to
+    /// save (blocks retirement, hides stale `clean_ms` in views, and forces a fresh
+    /// quiet clock on the next sweep).
+    altmount_paths_sweep: std::sync::atomic::AtomicU8,
+    altmount_strm_sweep: std::sync::atomic::AtomicU8,
 }
 
 impl Library {
@@ -581,8 +583,8 @@ impl Library {
             altmount: tokio::sync::Mutex::new(()),
             altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
             altmount_wake_gen: AtomicU64::new(0),
-            altmount_paths_unclean: std::sync::atomic::AtomicBool::new(false),
-            altmount_strm_unclean: std::sync::atomic::AtomicBool::new(false),
+            altmount_paths_sweep: std::sync::atomic::AtomicU8::new(0),
+            altmount_strm_sweep: std::sync::atomic::AtomicU8::new(0),
         };
         if !library.altmount_paths_accepted()
             && !library.altmount_strm_accepted()

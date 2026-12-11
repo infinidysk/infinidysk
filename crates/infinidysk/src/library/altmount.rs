@@ -33,6 +33,19 @@ pub(super) const ALTMOUNT_PATHS_SWEEP_KEY: &str = "library.altmount_paths_sweep"
 /// Config key: the [`Sweep`] of altmount's `/api/files/stream` STRM files.
 pub(super) const ALTMOUNT_STRM_SWEEP_KEY: &str = "library.altmount_strm_sweep";
 
+/// Sweep retirement guard: no complete clean sweep has been persisted since boot.
+const SWEEP_UNVERIFIED: u8 = 0;
+/// Sweep retirement guard: a complete clean sweep was persisted in this process.
+const SWEEP_VERIFIED: u8 = 1;
+/// Sweep retirement guard: clearing `clean_ms` failed to persist in this process.
+const SWEEP_UNCLEAN: u8 = 2;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SweepSave {
+    Partial,
+    Completed,
+}
+
 /// Characters kept literal in an altmount STRM `path=` query value on rollback.
 const ALTMOUNT_QUERY_PATH: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
@@ -409,7 +422,7 @@ impl Library {
             flush_altmount_paths(&self.parts.db, &uses).await;
         }
         if self.altmount_paths_accepted()
-            && !self.altmount_paths_unclean.load(Ordering::Acquire)
+            && self.altmount_paths_sweep.load(Ordering::Acquire) == SWEEP_VERIFIED
             && let Ok(Some(state)) =
                 try_stored::<AltmountPaths>(&self.parts.db, ALTMOUNT_PATHS_KEY).await
             && let Ok(Some(sweep)) =
@@ -442,7 +455,7 @@ impl Library {
             flush_altmount_strm(&self.parts.db, &uses).await;
         }
         if self.altmount_strm_accepted()
-            && !self.altmount_strm_unclean.load(Ordering::Acquire)
+            && self.altmount_strm_sweep.load(Ordering::Acquire) == SWEEP_VERIFIED
             && let Ok(Some(state)) =
                 try_stored::<AltmountStrm>(&self.parts.db, ALTMOUNT_STRM_KEY).await
             && let Ok(Some(sweep)) =
@@ -523,7 +536,8 @@ impl Library {
             warn!(reason = %error, "could not save retired altmount symlink state");
             return Err(error);
         }
-        self.altmount_paths_unclean.store(false, Ordering::Release);
+        self.altmount_paths_sweep
+            .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts.vfs.set_legacy_paths(None);
         self.maybe_clear_legacy_paths().await;
         Ok(())
@@ -565,7 +579,8 @@ impl Library {
             warn!(reason = %error, "could not save retired altmount STRM state");
             return Err(error);
         }
-        self.altmount_strm_unclean.store(false, Ordering::Release);
+        self.altmount_strm_sweep
+            .store(SWEEP_UNVERIFIED, Ordering::Release);
         self.parts
             .dav
             .access
@@ -629,7 +644,7 @@ impl Library {
             .stored(ALTMOUNT_PATHS_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let unclean = self.altmount_paths_unclean.load(Ordering::Acquire);
+        let unclean = self.altmount_paths_sweep.load(Ordering::Acquire) == SWEEP_UNCLEAN;
         let pending = self.parts.vfs.legacy_paths_uses().map_or(0, |u| {
             u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
         });
@@ -664,7 +679,7 @@ impl Library {
             .stored(ALTMOUNT_STRM_SWEEP_KEY)
             .await
             .unwrap_or_default();
-        let unclean = self.altmount_strm_unclean.load(Ordering::Acquire);
+        let unclean = self.altmount_strm_sweep.load(Ordering::Acquire) == SWEEP_UNCLEAN;
         let pending = self.altmount_strm_uses().map_or(0, |u| {
             u.load(Ordering::Acquire) & !infinidysk_webdav::ALTMOUNT_RETIRED_BIT
         });
@@ -727,8 +742,8 @@ impl Library {
         }
         let wake_gen = self.altmount_wake_gen.load(Ordering::Acquire);
         let now = now_ms();
-        let paths_unclean = self.altmount_paths_unclean.load(Ordering::Acquire);
-        let strm_unclean = self.altmount_strm_unclean.load(Ordering::Acquire);
+        let paths_guard = self.altmount_paths_sweep.load(Ordering::Acquire);
+        let strm_guard = self.altmount_strm_sweep.load(Ordering::Acquire);
         let mut paths_state: Sweep = if paths_on {
             self.stored(ALTMOUNT_PATHS_SWEEP_KEY)
                 .await
@@ -736,7 +751,7 @@ impl Library {
         } else {
             Sweep::default()
         };
-        if paths_unclean {
+        if paths_guard == SWEEP_UNCLEAN {
             paths_state.clean_ms = None;
         }
         let mut strm_state: Sweep = if strm_on {
@@ -746,11 +761,19 @@ impl Library {
         } else {
             Sweep::default()
         };
-        if strm_unclean {
+        if strm_guard == SWEEP_UNCLEAN {
             strm_state.clean_ms = None;
         }
-        let mut paths_due = paths_on && (now >= paths_state.next_ms || paths_unclean);
-        let mut strm_due = strm_on && (now >= strm_state.next_ms || strm_unclean);
+        let mut paths_due = paths_on
+            && (now >= paths_state.next_ms
+                || paths_guard == SWEEP_UNCLEAN
+                || (paths_guard == SWEEP_UNVERIFIED
+                    && paths_state.clean_ms.is_some_and(|c| c + GRACE_MS <= now)));
+        let mut strm_due = strm_on
+            && (now >= strm_state.next_ms
+                || strm_guard == SWEEP_UNCLEAN
+                || (strm_guard == SWEEP_UNVERIFIED
+                    && strm_state.clean_ms.is_some_and(|c| c + GRACE_MS <= now)));
         if !paths_due && !strm_due {
             return;
         }
@@ -949,6 +972,7 @@ impl Library {
                                 strm_due,
                                 &strm_state,
                                 wake_gen,
+                                SweepSave::Partial,
                             )
                             .await;
                             return;
@@ -963,6 +987,19 @@ impl Library {
                                 warned_mount_pending = true;
                             }
                             continue;
+                        }
+                        if paths_state.clean_ms.is_some() {
+                            paths_state.clean_ms = None;
+                            if !self
+                                .save_altmount_paths_sweep(
+                                    &paths_state,
+                                    wake_gen,
+                                    SweepSave::Partial,
+                                )
+                                .await
+                            {
+                                return;
+                            }
                         }
                         match self.parts.db.item(item).await {
                             Ok(Some(_)) => {}
@@ -1034,6 +1071,7 @@ impl Library {
                                 strm_due,
                                 &strm_state,
                                 wake_gen,
+                                SweepSave::Partial,
                             )
                             .await;
                             return;
@@ -1048,6 +1086,19 @@ impl Library {
                                 warned_missing_public_url = true;
                             }
                             continue;
+                        }
+                        if strm_state.clean_ms.is_some() {
+                            strm_state.clean_ms = None;
+                            if !self
+                                .save_altmount_strm_sweep(
+                                    &strm_state,
+                                    wake_gen,
+                                    SweepSave::Partial,
+                                )
+                                .await
+                            {
+                                return;
+                            }
                         }
                         let db_item = match self.parts.db.item(item).await {
                             Ok(Some(it)) => it,
@@ -1150,8 +1201,15 @@ impl Library {
                 },
             );
         }
-        self.save_altmount_sweeps(paths_due, &paths_state, strm_due, &strm_state, wake_gen)
-            .await;
+        self.save_altmount_sweeps(
+            paths_due,
+            &paths_state,
+            strm_due,
+            &strm_state,
+            wake_gen,
+            SweepSave::Completed,
+        )
+        .await;
     }
 
     async fn defer_altmount_sweeps(
@@ -1171,8 +1229,59 @@ impl Library {
             strm_state.clean_ms = None;
             strm_state.next_ms = next_ms;
         }
-        self.save_altmount_sweeps(paths_due, paths_state, strm_due, strm_state, wake_gen)
-            .await;
+        self.save_altmount_sweeps(
+            paths_due,
+            paths_state,
+            strm_due,
+            strm_state,
+            wake_gen,
+            SweepSave::Partial,
+        )
+        .await;
+    }
+
+    async fn save_altmount_paths_sweep(
+        &self,
+        paths_state: &Sweep,
+        wake_gen: u64,
+        kind: SweepSave,
+    ) -> bool {
+        let _writing = self.parts.db.write_permit().await;
+        let _guard = self.altmount.lock().await;
+        let woken = self.altmount_wake_gen.load(Ordering::Acquire) != wake_gen;
+        if !self.altmount_paths_accepted() {
+            return false;
+        }
+        self.persist_altmount_sweep(
+            ALTMOUNT_PATHS_SWEEP_KEY,
+            paths_state,
+            &self.altmount_paths_sweep,
+            woken,
+            kind,
+        )
+        .await
+    }
+
+    async fn save_altmount_strm_sweep(
+        &self,
+        strm_state: &Sweep,
+        wake_gen: u64,
+        kind: SweepSave,
+    ) -> bool {
+        let _writing = self.parts.db.write_permit().await;
+        let _guard = self.altmount.lock().await;
+        let woken = self.altmount_wake_gen.load(Ordering::Acquire) != wake_gen;
+        if !self.altmount_strm_accepted() {
+            return false;
+        }
+        self.persist_altmount_sweep(
+            ALTMOUNT_STRM_SWEEP_KEY,
+            strm_state,
+            &self.altmount_strm_sweep,
+            woken,
+            kind,
+        )
+        .await
     }
 
     async fn save_altmount_sweeps(
@@ -1182,31 +1291,58 @@ impl Library {
         strm_due: bool,
         strm_state: &Sweep,
         wake_gen: u64,
+        kind: SweepSave,
     ) {
         let _writing = self.parts.db.write_permit().await;
         let _guard = self.altmount.lock().await;
         let woken = self.altmount_wake_gen.load(Ordering::Acquire) != wake_gen;
         if paths_due && self.altmount_paths_accepted() {
-            let mut state = paths_state.clone();
-            if woken {
-                state.next_ms = 0;
-            }
-            if self.try_store(ALTMOUNT_PATHS_SWEEP_KEY, &state).await {
-                self.altmount_paths_unclean.store(false, Ordering::Release);
-            } else if state.clean_ms.is_none() {
-                self.altmount_paths_unclean.store(true, Ordering::Release);
-            }
+            self.persist_altmount_sweep(
+                ALTMOUNT_PATHS_SWEEP_KEY,
+                paths_state,
+                &self.altmount_paths_sweep,
+                woken,
+                kind,
+            )
+            .await;
         }
         if strm_due && self.altmount_strm_accepted() {
-            let mut state = strm_state.clone();
-            if woken {
-                state.next_ms = 0;
+            self.persist_altmount_sweep(
+                ALTMOUNT_STRM_SWEEP_KEY,
+                strm_state,
+                &self.altmount_strm_sweep,
+                woken,
+                kind,
+            )
+            .await;
+        }
+    }
+
+    async fn persist_altmount_sweep(
+        &self,
+        key: &str,
+        sweep: &Sweep,
+        guard: &std::sync::atomic::AtomicU8,
+        woken: bool,
+        kind: SweepSave,
+    ) -> bool {
+        let mut state = sweep.clone();
+        if woken {
+            state.next_ms = 0;
+        }
+        if self.try_store(key, &state).await {
+            let next = if kind == SweepSave::Completed && state.clean_ms.is_some() {
+                SWEEP_VERIFIED
+            } else {
+                SWEEP_UNVERIFIED
+            };
+            guard.store(next, Ordering::Release);
+            true
+        } else {
+            if state.clean_ms.is_none() {
+                guard.store(SWEEP_UNCLEAN, Ordering::Release);
             }
-            if self.try_store(ALTMOUNT_STRM_SWEEP_KEY, &state).await {
-                self.altmount_strm_unclean.store(false, Ordering::Release);
-            } else if state.clean_ms.is_none() {
-                self.altmount_strm_unclean.store(true, Ordering::Release);
-            }
+            false
         }
     }
 }
@@ -2248,9 +2384,18 @@ mod tests {
         .await
         .unwrap();
 
-        // A recent in-memory symlink hit resets the 7-day clock so paths stays active,
-        // while STRM (0 hits, clean 8 days ago) retires immediately.
+        // First tick after boot must not retire before a fresh complete sweep verifies the
+        // library (protects against an unpersisted invalidation before a restart).
         paths_uses.fetch_add(1, Ordering::Relaxed);
+        h.library.tick_altmount(now).await;
+        assert!(
+            h.library.altmount_strm_accepted(),
+            "first tick after restart must wait for a fresh sweep before retiring"
+        );
+
+        // Once a fresh sweep verifies the empty library, the recent symlink hit still
+        // keeps paths active, while STRM (0 hits, clean 8 days ago) retires immediately.
+        h.library.sweep_altmount(&CancellationToken::new()).await;
         h.library.tick_altmount(now).await;
 
         assert!(
@@ -2554,8 +2699,8 @@ mod tests {
 
         // Simulate a failed invalidation save: DB still holds the expired `old_clean`.
         h.library
-            .altmount_paths_unclean
-            .store(true, Ordering::Release);
+            .altmount_paths_sweep
+            .store(SWEEP_UNCLEAN, Ordering::Release);
 
         // View hides the stale clean timestamp, and tick_altmount does not retire.
         let view = h.library.altmount_paths_view().await.unwrap();
@@ -2568,10 +2713,13 @@ mod tests {
         );
 
         // A fresh complete sweep resets clean_ms to the new timestamp instead of reusing
-        // `old_clean`, clears the unclean flag, and does not retire until the new grace elapses.
+        // `old_clean`, marks the sweep verified, and does not retire until the new grace elapses.
         let cancel = CancellationToken::new();
         h.library.sweep_altmount(&cancel).await;
-        assert!(!h.library.altmount_paths_unclean.load(Ordering::Acquire));
+        assert_eq!(
+            h.library.altmount_paths_sweep.load(Ordering::Acquire),
+            SWEEP_VERIFIED
+        );
         let refreshed = h.library.altmount_paths_view().await.unwrap();
         let new_clean = refreshed.clean_ms.expect("fresh clean sweep sets clean_ms");
         assert!(new_clean > old_clean);
@@ -2579,5 +2727,67 @@ mod tests {
         assert!(h.library.altmount_paths_accepted());
         h.library.tick_altmount(new_clean + GRACE_MS + 1).await;
         assert!(!h.library.altmount_paths_accepted());
+    }
+
+    #[tokio::test]
+    async fn restart_blocks_retirement_until_fresh_sweep_verifies_library() {
+        let h = Harness::new(
+            "http://infinidysk.local:3000",
+            Some(Arc::new(AtomicU64::new(0))),
+            None,
+        )
+        .await;
+        let paths_json = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        let now = now_ms();
+        let eight_days_ago = now - 8 * 24 * HOUR_MS;
+        let stale_clean = serde_json::to_string(&Sweep {
+            clean_ms: Some(eight_days_ago),
+            next_ms: now + 12 * HOUR_MS,
+            ..Sweep::default()
+        })
+        .unwrap();
+        h.db.write_config(
+            &[
+                (ALTMOUNT_PATHS_KEY, &paths_json),
+                (ALTMOUNT_PATHS_SWEEP_KEY, &stale_clean),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+        h.add_item("7001.mkv", "complete/movies/7001/7001.mkv")
+            .await;
+
+        // A legacy symlink is still present on disk while DB holds an expired `clean_ms`
+        // (as if an invalidation save failed right before restart).
+        let old_target = format!(
+            "{}/complete/movies/7001/7001.mkv",
+            h.old_mount_dir.display()
+        );
+        let link = h.lib_dir.join("7001.mkv");
+        symlink(&old_target, &link).unwrap();
+
+        // Freshly loaded Library starts SWEEP_UNVERIFIED: first tick must NOT retire.
+        h.library.tick_altmount(now).await;
+        assert!(
+            h.library.altmount_paths_accepted(),
+            "first tick after restart must not retire on stale DB clean_ms"
+        );
+
+        // Next sweep runs immediately despite future next_ms, rewrites the symlink, and
+        // invalidates clean_ms so compatibility stays active.
+        let cancel = CancellationToken::new();
+        h.library.sweep_altmount(&cancel).await;
+        assert_eq!(
+            h.library.altmount_paths_view().await.unwrap().clean_ms,
+            None
+        );
+        h.library.tick_altmount(now).await;
+        assert!(h.library.altmount_paths_accepted());
     }
 }
