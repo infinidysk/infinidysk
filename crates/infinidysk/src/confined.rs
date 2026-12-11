@@ -120,11 +120,12 @@ impl Root {
         let written = (|| {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
-            if let Some(prev) = after {
-                let want = prev + Duration::from_secs(1);
-                if SystemTime::now() <= want {
-                    file.set_modified(want)?;
-                }
+            // The written file's own mtime decides: the clock may have moved past
+            // `after` while the filesystem stored a timestamp in its second.
+            if let Some(prev) = after
+                && file.metadata()?.modified()? <= prev
+            {
+                file.set_modified(prev + Duration::from_secs(1))?;
             }
             file.sync_all()?;
             own(&file, owner)?;
