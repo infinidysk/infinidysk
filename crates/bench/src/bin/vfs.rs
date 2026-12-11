@@ -388,6 +388,7 @@ async fn seed(port: u16, metas: &[(&str, FileMeta)]) -> Result<(Arc<Vfs>, Router
             strm_key: None,
             previous_strm: Vec::new(),
             legacy_strm: None,
+            altmount_strm: None,
             trusted_proxies: Vec::new(),
         }),
     };

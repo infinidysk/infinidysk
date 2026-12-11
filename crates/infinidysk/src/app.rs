@@ -533,6 +533,11 @@ pub async fn serve_with(
             discovery: Arc::clone(&discovery),
         }));
     }
+    // Installed before FUSE mounts so the first legacy symlink lookup resolves cleanly.
+    let (altmount_paths, altmount_paths_saver) = crate::upgrade::altmount_paths(&db).await.unzip();
+    if let Some(uses) = altmount_paths {
+        vfs.set_legacy_paths(Some(uses));
+    }
     let fuse = fuse_enabled(settings.mount.fuse);
     // Just before the first delivery path that serves reads: FUSE here, else `WebDAV`
     // below. A start that stops earlier read nothing, so its recording marker must not
@@ -594,11 +599,13 @@ pub async fn serve_with(
     };
 
     let (legacy_strm, legacy_strm_saver) = crate::upgrade::legacy_strm(&db).await.unzip();
+    let (altmount_strm, altmount_strm_saver) = crate::upgrade::altmount_strm(&db).await.unzip();
     let dav = Arc::new(WebDav {
         vfs: Arc::clone(&vfs),
         queue: Arc::clone(&queue),
         access: std::sync::RwLock::new(Access {
             legacy_strm,
+            altmount_strm,
             ..access(&settings)
         }),
     });
@@ -804,8 +811,11 @@ pub async fn serve_with(
     warm_task.abort();
     optimize_task.abort();
     database.stop().await;
-    // The server has stopped, so no request counts another use.
+    // The HTTP server has stopped, so no HTTP request counts another STRM use.
     if let Some(saver) = legacy_strm_saver {
+        saver.finish(DRAIN).await;
+    }
+    if let Some(saver) = altmount_strm_saver {
         saver.finish(DRAIN).await;
     }
     let _ = metrics_task.await;
@@ -814,7 +824,11 @@ pub async fn serve_with(
     if let Some(mount) = mount {
         let _ = mount.await;
     }
-    // Nothing reads files anymore: save the last read times before the database closes.
+    // Nothing reads files anymore (HTTP and FUSE stopped): save legacy path uses and last
+    // read times before the database closes.
+    if let Some(saver) = altmount_paths_saver {
+        saver.finish(DRAIN).await;
+    }
     unread_saver.finish(DRAIN, drained).await;
     client.close(DRAIN).await;
     db.close().await;
@@ -1474,6 +1488,7 @@ impl Live {
             *current = Access {
                 previous_strm: std::mem::take(&mut current.previous_strm),
                 legacy_strm: current.legacy_strm.take(),
+                altmount_strm: current.altmount_strm.take(),
                 ..access(settings)
             };
         }
@@ -1625,6 +1640,7 @@ pub(crate) fn access(settings: &Settings) -> Access {
         strm_key: Some(settings.imports.strm_key.0.clone()).filter(|k| !k.is_empty()),
         previous_strm: Vec::new(),
         legacy_strm: None,
+        altmount_strm: None,
         trusted_proxies: settings
             .network
             .trusted_proxies

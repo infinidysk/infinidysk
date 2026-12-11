@@ -20,7 +20,7 @@ use infinidysk_queue::Queue;
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Node, Origin, Removal, Vfs};
-use infinidysk_webdav::{Access, Auth, WebDav, router, sign_view, strm_key};
+use infinidysk_webdav::{Access, AltmountStrm, Auth, WebDav, router, sign_view, strm_key};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
 use tracing::Level;
@@ -153,6 +153,7 @@ async fn setup_published(
             strm_key: Some("strm".into()),
             previous_strm: vec![("old".into(), Arc::clone(&previous))],
             legacy_strm: Some(Arc::clone(&legacy)),
+            altmount_strm: None,
             trusted_proxies: Vec::new(),
         }),
     };
@@ -709,4 +710,181 @@ async fn deep_propfind_outlives_the_history_row() {
         xml.contains("<D:href>/content/tv/my%20job/nested/a%20%26%20b</D:href>"),
         "{xml}"
     );
+}
+
+#[tokio::test]
+async fn altmount_stream_and_legacy_paths_enforce_flags_keys_and_counters() {
+    let data: Vec<u8> = (0..10_000)
+        .map(|i| u8::try_from(i % 251).unwrap())
+        .collect();
+    let (_server, _app, file, _, vfs) = setup(&data).await;
+    let db = vfs.db().clone();
+    let legacy_path = "tv/Show [H.265+AAC]/1 & 2.mkv";
+    db.import_legacy_paths(&[(legacy_path.to_owned(), file.id)])
+        .await
+        .unwrap();
+
+    let key_hash = {
+        let mut h = String::with_capacity(64);
+        for b in Sha256::digest(b"altmount-admin-key") {
+            let _ = write!(h, "{b:02x}");
+        }
+        h
+    };
+    let strm_uses = Arc::new(AtomicU64::new(0));
+    let path_uses = Arc::new(AtomicU64::new(0));
+
+    let dav = Arc::new(WebDav {
+        vfs: Arc::clone(&vfs),
+        queue: Arc::new(Queue::new(db, Arc::new(Client::new([])))),
+        access: RwLock::new(Access {
+            auth: Auth::Basic {
+                user: "user".into(),
+                password: "pass".into(),
+            },
+            download_key: Some("key".into()),
+            link_key: None,
+            strm_key: None,
+            previous_strm: Vec::new(),
+            legacy_strm: None,
+            altmount_strm: None,
+            trusted_proxies: Vec::new(),
+        }),
+    });
+    let app = router(Arc::clone(&dav));
+
+    // Flag off: `/api/files/stream` returns 404 (even without query parameters) and
+    // legacy WebDAV paths return 404.
+    let r = send(&app, "GET", "/api/files/stream", &[], Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = send(
+        &app,
+        "HEAD",
+        &format!("/api/files/stream?path=/tv/1.mkv&download_key={key_hash}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    let r = send(
+        &app,
+        "GET",
+        "/tv/Show%20%5BH.265%2BAAC%5D/1%20%26%202.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+
+    // Turn on ONLY `altmount_strm` (keeping `legacy_paths` VFS flag OFF) to verify
+    // `/api/files/stream` works independently and counts only STRM uses.
+    dav.access.write().unwrap().altmount_strm = Some(AltmountStrm {
+        key_hashes: vec![key_hash.clone()],
+        uses: Arc::clone(&strm_uses),
+    });
+
+    // Missing or wrong key -> 401; valid key without path -> 400; missing / traversal -> 404.
+    let r = send(
+        &app,
+        "GET",
+        "/api/files/stream?path=/tv/1.mkv",
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = send(
+        &app,
+        "GET",
+        "/api/files/stream?path=/tv/1.mkv&download_key=deadbeef",
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?download_key={key_hash}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::BAD_REQUEST);
+    let r = send(
+        &app,
+        "GET",
+        &format!("/api/files/stream?path=/../etc/passwd&download_key={key_hash}"),
+        &[],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::NOT_FOUND);
+    assert_eq!(strm_uses.load(Ordering::Relaxed), 0);
+
+    // Exact altmount STRM encoding (`ReplaceAll(" ", "%20")`, leaving `+` and `&` literal!).
+    let strm_uri = format!(
+        "/api/files/stream?path=/tv/Show%20[H.265+AAC]/1%20&%202.mkv&download_key={key_hash}"
+    );
+    let r = send(&app, "GET", &strm_uri, &[], Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_TYPE], "video/x-matroska");
+    assert_eq!(r.headers()[header::ACCEPT_RANGES], "bytes");
+    assert_eq!(body(r).await, data);
+    assert_eq!(strm_uses.load(Ordering::Relaxed), 1);
+
+    // Range request and HEAD work and bump the STRM counter.
+    let r = send(
+        &app,
+        "GET",
+        &strm_uri,
+        &[("range", "bytes=100-199")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::PARTIAL_CONTENT);
+    assert_eq!(body(r).await, data[100..200]);
+    let r = send(&app, "HEAD", &strm_uri, &[], Vec::new()).await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(r.headers()[header::CONTENT_LENGTH], data.len().to_string());
+    assert_eq!(body(r).await, b"");
+    assert_eq!(strm_uses.load(Ordering::Relaxed), 3);
+
+    // Enable `legacy_paths` VFS lookup: WebDAV GET/PROPFIND resolve legacy paths, DELETE is
+    // forbidden, root PROPFIND stays clean, and only WebDAV legacy lookups bump `path_uses`.
+    vfs.set_legacy_paths(Some(Arc::clone(&path_uses)));
+    let r = send(
+        &app,
+        "GET",
+        "/tv/Show%20%5BH.265%2BAAC%5D/1%20%26%202.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    assert_eq!(body(r).await, data);
+    assert_eq!(path_uses.load(Ordering::Relaxed), 1);
+    assert_eq!(strm_uses.load(Ordering::Relaxed), 3);
+
+    let r = send(
+        &app,
+        "PROPFIND",
+        "/",
+        &[("authorization", BASIC), ("depth", "1")],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::MULTI_STATUS);
+    let xml = String::from_utf8(body(r).await).unwrap();
+    assert!(!xml.contains("<D:href>/tv</D:href>"), "{xml}");
+
+    let r = send(
+        &app,
+        "DELETE",
+        "/tv/Show%20%5BH.265%2BAAC%5D/1%20%26%202.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::FORBIDDEN);
 }

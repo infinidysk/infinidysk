@@ -4,7 +4,9 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
-use infinidysk_core::{BlobId, ItemId, JobId, name::fold};
+use std::sync::atomic::Ordering;
+
+use infinidysk_core::{BlobId, ItemId, ItemKind, JobId, name::fold};
 use sha2::{Digest as _, Sha256};
 use uuid::Uuid;
 
@@ -18,7 +20,7 @@ fn sha256_hex(s: &str) -> String {
 }
 
 use crate::{
-    Change, Db, Error, HealthStatus, HistoryEntry, Item, ListingChange, Pool,
+    Change, Db, Error, HealthState, HealthStatus, HistoryEntry, Item, ListingChange, Pool,
     history::insert_history_row, insert_rows, on,
 };
 
@@ -94,6 +96,9 @@ impl Db {
             tx.commit().await?;
         });
         self.items_changed(items.iter().map(|(item, _)| item));
+        if !legacy_paths.is_empty() {
+            self.legacy_epoch.fetch_add(1, Ordering::Release);
+        }
         Ok(())
     }
 
@@ -153,6 +158,7 @@ impl Db {
             }
             tx.commit().await?;
         });
+        self.legacy_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -175,6 +181,21 @@ impl Db {
         let sql = "SELECT virtual_path FROM legacy_paths";
         on!(self, pool => {
             Ok(sqlx::query_scalar(sql).fetch_all(pool).await?)
+        })
+    }
+
+    /// Recorded `virtual_path` values whose target item is a visible file, used to build
+    /// the `lookup`-only synthetic directory index for imported legacy symlinks.
+    pub async fn visible_legacy_paths(&self) -> Result<Vec<String>, Error> {
+        let sql = "SELECT l.virtual_path FROM legacy_paths l \
+                   JOIN items i ON i.id = l.item_id \
+                   WHERE i.kind <> $1 AND i.health_state <> $2";
+        on!(self, pool => {
+            Ok(sqlx::query_scalar(sql)
+                .bind(ItemKind::Directory as i16)
+                .bind(HealthState::Hidden as i16)
+                .fetch_all(pool)
+                .await?)
         })
     }
 
@@ -226,6 +247,7 @@ impl Db {
             }
             tx.commit().await?;
         });
+        self.legacy_epoch.fetch_add(1, Ordering::Release);
         Ok(())
     }
 
@@ -307,6 +329,7 @@ mod tests {
         // Over 4 KB virtual path stays indexable via its 64-byte SHA-256 primary key.
         let long_path = format!("{}/1.mkv", "a/".repeat(2048));
 
+        let initial_epoch = db.legacy_epoch();
         db.import_items_with_legacy_paths(
             &[(file.clone(), HealthStatus::default())],
             &[(nzb_id, b"nzb")],
@@ -317,11 +340,17 @@ mod tests {
         )
         .await
         .unwrap();
+        let after_import = db.legacy_epoch();
+        assert!(after_import > initial_epoch);
         assert!(db.has_legacy_paths().await.unwrap());
+        let visible = db.visible_legacy_paths().await.unwrap();
+        assert!(visible.contains(&"tv/1/1.mkv".to_owned()));
+        assert!(visible.contains(&long_path));
         // Resuming with the same path keeps the original row.
         db.import_legacy_paths(&[("tv/1/1.mkv".to_owned(), ItemId::new())])
             .await
             .unwrap();
+        assert!(db.legacy_epoch() > after_import);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(file.id));
         assert_eq!(db.legacy_path(&long_path).await.unwrap(), Some(file.id));
         let items = db.legacy_path_items().await.unwrap();
@@ -331,6 +360,25 @@ mod tests {
             item_path: "/content/1.mkv".to_owned(),
             nzb_blob: Some(nzb_id),
         }));
+
+        // Hiding the target item removes it from visible_legacy_paths and bumps legacy_epoch.
+        let before_hide = db.legacy_epoch();
+        db.set_health(
+            file.id,
+            &HealthStatus {
+                state: crate::HealthState::Hidden,
+                last_check: Some(1),
+                ..HealthStatus::default()
+            },
+            crate::Recheck::None,
+        )
+        .await
+        .unwrap();
+        assert!(db.legacy_epoch() > before_hide);
+        assert_eq!(
+            db.visible_legacy_paths().await.unwrap(),
+            Vec::<String>::new()
+        );
 
         let job = JobId::new();
         db.import_legacy_job_ids(&[("SABnzbd_nzo_custom-42".to_owned(), job)])
@@ -351,7 +399,9 @@ mod tests {
             Some("SABnzbd_nzo_custom-42")
         );
 
+        let before_delete = db.legacy_epoch();
         db.delete_item(file.id).await.unwrap();
+        assert!(db.legacy_epoch() > before_delete);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), None);
         assert!(!db.has_legacy_paths().await.unwrap());
     }

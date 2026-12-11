@@ -998,6 +998,63 @@ pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
         }
     };
     stored_legacy_strm(config)?;
+    Some(spawn_use_saver(db, "C# STRM key", |db, counter| {
+        Box::pin(async move { save_legacy_strm(&db, &counter).await })
+    }))
+}
+
+/// On an install imported from altmount, the counter `Vfs::lookup` bumps for each file
+/// resolved through `legacy_paths`, flushed to [`ALTMOUNT_PATHS_KEY`] every minute and
+/// once more at shutdown.
+pub async fn altmount_paths(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
+    let config = match db.config().await {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(reason = %error, "reading the altmount legacy path state failed");
+            return None;
+        }
+    };
+    stored_altmount_paths(config)?;
+    Some(spawn_use_saver(
+        db,
+        "altmount legacy path",
+        |db, counter| Box::pin(async move { save_altmount_paths(&db, &counter).await }),
+    ))
+}
+
+/// On an install imported from altmount with STRM key hashes, the access state and usage
+/// saver for `/api/files/stream`, flushed to [`ALTMOUNT_STRM_KEY`] every minute and once
+/// more at shutdown.
+pub async fn altmount_strm(db: &Db) -> Option<(infinidysk_webdav::AltmountStrm, LegacyStrmSaver)> {
+    let config = match db.config().await {
+        Ok(config) => config,
+        Err(error) => {
+            tracing::warn!(reason = %error, "reading the altmount STRM state failed");
+            return None;
+        }
+    };
+    let state = stored_altmount_strm(config)?;
+    if state.key_hashes.is_empty() {
+        return None;
+    }
+    let (uses, saver) = spawn_use_saver(db, "altmount STRM", |db, counter| {
+        Box::pin(async move { save_altmount_strm(&db, &counter).await })
+    });
+    Some((
+        infinidysk_webdav::AltmountStrm {
+            key_hashes: state.key_hashes,
+            uses,
+        },
+        saver,
+    ))
+}
+
+fn spawn_use_saver<F>(db: &Db, what: &'static str, save: F) -> (Arc<AtomicU64>, LegacyStrmSaver)
+where
+    F: Fn(Db, Arc<AtomicU64>) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+        + Send
+        + 'static,
+{
     let uses = Arc::new(AtomicU64::new(0));
     let stop = CancellationToken::new();
     let task = {
@@ -1008,19 +1065,20 @@ pub async fn legacy_strm(db: &Db) -> Option<(Arc<AtomicU64>, LegacyStrmSaver)> {
             loop {
                 tokio::select! {
                     () = stop.cancelled() => break,
-                    _ = tick.tick() => save_legacy_strm(&db, &counter).await,
+                    _ = tick.tick() => save(db.clone(), Arc::clone(&counter)).await,
                 }
             }
-            save_legacy_strm(&db, &counter).await;
+            save(db, counter).await;
         })
     };
-    Some((uses, LegacyStrmSaver { stop, task }))
+    (uses, LegacyStrmSaver { what, stop, task })
 }
 
-/// The task that saves the uses of C#'s earlier STRM key form. Dropping it without
-/// [`finish`](Self::finish) (an early return during startup) aborts the task without a
-/// final save, so the task never outlives its owner.
+/// The task that periodically flushes a legacy-compatibility usage counter to `config`.
+/// Dropping it without [`finish`](Self::finish) (an early return during startup) aborts
+/// the task without a final save, so the task never outlives its owner.
 pub struct LegacyStrmSaver {
+    what: &'static str,
     stop: CancellationToken,
     task: tokio::task::JoinHandle<()>,
 }
@@ -1034,8 +1092,9 @@ impl LegacyStrmSaver {
         if tokio::time::timeout(within, &mut self.task).await.is_err() {
             // `Drop` aborts the task.
             tracing::warn!(
+                what = self.what,
                 reason = "the database did not answer in time",
-                "C# STRM key uses since the last save are not saved"
+                "legacy compatibility uses since the last save are not saved"
             );
         }
     }
@@ -1055,23 +1114,116 @@ fn stored_legacy_strm(config: Vec<(String, String)>) -> Option<LegacyStrm> {
         .map(|(_, v)| serde_json::from_str::<LegacyStrm>(&v).unwrap_or_default())
 }
 
-/// Adds the uses in `counter` to [`LEGACY_STRM_KEY`]; on failure they stay in `counter`.
+/// The saved [`AltmountPaths`] state in `config`; `None` when absent or corrupt.
+fn stored_altmount_paths(config: Vec<(String, String)>) -> Option<AltmountPaths> {
+    let (_, v) = config.into_iter().find(|(k, _)| k == ALTMOUNT_PATHS_KEY)?;
+    match serde_json::from_str::<AltmountPaths>(&v) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            tracing::warn!(
+                reason = %error,
+                "stored altmount legacy path state is invalid"
+            );
+            None
+        }
+    }
+}
+
+/// The saved [`AltmountStrm`] state in `config`; `None` when absent or corrupt.
+fn stored_altmount_strm(config: Vec<(String, String)>) -> Option<AltmountStrm> {
+    let (_, v) = config.into_iter().find(|(k, _)| k == ALTMOUNT_STRM_KEY)?;
+    match serde_json::from_str::<AltmountStrm>(&v) {
+        Ok(state) => Some(state),
+        Err(error) => {
+            tracing::warn!(
+                reason = %error,
+                "stored altmount STRM state is invalid"
+            );
+            None
+        }
+    }
+}
+
+/// Adds the uses in `counter` to [`LEGACY_STRM_KEY`] in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
 async fn save_legacy_strm(db: &Db, counter: &AtomicU64) {
     let n = counter.swap(0, Ordering::Relaxed);
     if n == 0 {
         return;
     }
     let writing = db.write_permit().await;
-    let saved = async {
-        let mut state = stored_legacy_strm(db.config().await?).unwrap_or_default();
-        state.uses += n;
-        state.last_used_ms = Some(infinidysk_db::now_ms());
-        let value = serde_json::to_string(&state).unwrap_or_default();
-        db.write_config(&[(LEGACY_STRM_KEY, &value)], &[]).await
-    };
-    if let Err(error) = saved.await {
+    let saved = db
+        .update_config_entry(LEGACY_STRM_KEY, |current| {
+            let mut state = serde_json::from_str::<LegacyStrm>(current).unwrap_or_default();
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
         counter.fetch_add(n, Ordering::Relaxed);
         tracing::warn!(reason = %error, "could not save C# STRM key use");
+    }
+    drop(writing);
+}
+
+/// Adds the uses in `counter` to [`ALTMOUNT_PATHS_KEY`] in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
+async fn save_altmount_paths(db: &Db, counter: &AtomicU64) {
+    let n = counter.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let saved = db
+        .update_config_entry(ALTMOUNT_PATHS_KEY, |current| {
+            let mut state = match serde_json::from_str::<AltmountPaths>(current) {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(
+                        reason = %error,
+                        "stored altmount legacy path state is invalid"
+                    );
+                    return None;
+                }
+            };
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
+        counter.fetch_add(n, Ordering::Relaxed);
+        tracing::warn!(reason = %error, "could not save altmount legacy path use");
+    }
+    drop(writing);
+}
+
+/// Adds the uses in `counter` to [`ALTMOUNT_STRM_KEY`] in one atomic write transaction;
+/// skips if the flag was retired and keeps the count in `counter` on database error.
+async fn save_altmount_strm(db: &Db, counter: &AtomicU64) {
+    let n = counter.swap(0, Ordering::Relaxed);
+    if n == 0 {
+        return;
+    }
+    let writing = db.write_permit().await;
+    let saved = db
+        .update_config_entry(ALTMOUNT_STRM_KEY, |current| {
+            let mut state = match serde_json::from_str::<AltmountStrm>(current) {
+                Ok(state) => state,
+                Err(error) => {
+                    tracing::warn!(reason = %error, "stored altmount STRM state is invalid");
+                    return None;
+                }
+            };
+            state.uses = state.uses.saturating_add(n);
+            state.last_used_ms = Some(infinidysk_db::now_ms());
+            serde_json::to_string(&state).ok()
+        })
+        .await;
+    if let Err(error) = saved {
+        counter.fetch_add(n, Ordering::Relaxed);
+        tracing::warn!(reason = %error, "could not save altmount STRM use");
     }
     drop(writing);
 }
@@ -2406,6 +2558,76 @@ mod tests {
     async fn legacy_strm_is_not_counted_on_installs_not_imported() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         assert!(legacy_strm(&db).await.is_none());
+        assert!(altmount_paths(&db).await.is_none());
+        assert!(altmount_strm(&db).await.is_none());
+        db.close().await;
+    }
+
+    #[tokio::test]
+    async fn altmount_use_savers_flush_metadata_intact_and_do_not_resurrect_retired_keys() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let initial_paths = AltmountPaths {
+            mount_dir: "/mnt/altmount".to_owned(),
+            uses: 2,
+            last_used_ms: None,
+        };
+        let initial_strm = AltmountStrm {
+            origin: "http://altmount:8080".to_owned(),
+            key_hashes: vec!["a".repeat(64)],
+            uses: 1,
+            last_used_ms: None,
+        };
+        let paths_json = serde_json::to_string(&initial_paths).unwrap();
+        let strm_json = serde_json::to_string(&initial_strm).unwrap();
+        db.write_config(
+            &[
+                (ALTMOUNT_PATHS_KEY, &paths_json),
+                (ALTMOUNT_STRM_KEY, &strm_json),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let (path_uses, path_saver) = altmount_paths(&db).await.unwrap();
+        let (strm_access, strm_saver) = altmount_strm(&db).await.unwrap();
+        assert_eq!(strm_access.key_hashes, ["a".repeat(64)]);
+        path_uses.fetch_add(4, Ordering::Relaxed);
+        strm_access.uses.fetch_add(3, Ordering::Relaxed);
+        path_saver.finish(Duration::from_secs(5)).await;
+        strm_saver.finish(Duration::from_secs(5)).await;
+
+        let cfg = db.config().await.unwrap();
+        let saved_paths = stored_altmount_paths(cfg.clone()).unwrap();
+        assert_eq!(saved_paths.mount_dir, "/mnt/altmount");
+        assert_eq!(saved_paths.uses, 6);
+        assert!(saved_paths.last_used_ms.is_some());
+        let saved_strm = stored_altmount_strm(cfg).unwrap();
+        assert_eq!(saved_strm.origin, "http://altmount:8080");
+        assert_eq!(saved_strm.key_hashes, ["a".repeat(64)]);
+        assert_eq!(saved_strm.uses, 4);
+        assert!(saved_strm.last_used_ms.is_some());
+
+        // Retiring (deleting) the keys before a flush must NOT recreate them on shutdown.
+        let (path_uses2, path_saver2) = altmount_paths(&db).await.unwrap();
+        let (strm_access2, strm_saver2) = altmount_strm(&db).await.unwrap();
+        path_uses2.fetch_add(1, Ordering::Relaxed);
+        strm_access2.uses.fetch_add(1, Ordering::Relaxed);
+        db.write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY])
+            .await
+            .unwrap();
+        path_saver2.finish(Duration::from_secs(5)).await;
+        strm_saver2.finish(Duration::from_secs(5)).await;
+        let cfg = db.config().await.unwrap();
+        assert!(stored_altmount_paths(cfg.clone()).is_none());
+        assert!(stored_altmount_strm(cfg).is_none());
+
+        // Empty `key_hashes` keeps `/api/files/stream` disabled.
+        let empty_strm = serde_json::to_string(&AltmountStrm::default()).unwrap();
+        db.write_config(&[(ALTMOUNT_STRM_KEY, &empty_strm)], &[])
+            .await
+            .unwrap();
+        assert!(altmount_strm(&db).await.is_none());
         db.close().await;
     }
 
