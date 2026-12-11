@@ -7,7 +7,9 @@
 use std::io::Read;
 use std::ops::Range;
 
-use lzma_rs::decompress::{Options, UnpackedSize};
+use lzma_rust2::{
+    DICT_SIZE_MIN, Lzma2Reader, LzmaReader, lzma_get_memory_usage_by_props, lzma2_get_memory_usage,
+};
 use simd_yenc::crc32;
 
 use crate::Error;
@@ -51,10 +53,17 @@ pub enum Step {
     Done(Vec<Entry>),
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Reader {
     state: State,
     keys: Vec<(Kdf, Derived)>,
+    limit: usize,
+}
+
+impl Default for Reader {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -76,7 +85,17 @@ enum State {
 
 impl Reader {
     pub fn new() -> Self {
-        Self::default()
+        Self::with_limit(MAX_INDEX)
+    }
+
+    /// Creates a reader with a custom byte ceiling for header bytes, decoded headers,
+    /// and parsed index structures (default: 256 MiB).
+    pub fn with_limit(limit: usize) -> Self {
+        Self {
+            state: State::default(),
+            keys: Vec::new(),
+            limit,
+        }
     }
 
     /// Supplies the key a [`Step::Key`] asked for.
@@ -106,16 +125,19 @@ impl Reader {
             };
             let (header, packed) = match std::mem::take(&mut self.state) {
                 State::Start => {
-                    self.state = start_header(bytes)?;
+                    self.state = start_header(bytes, self.limit as u64)?;
                     continue;
                 }
                 State::Header { crc, .. } => {
                     if crc32(0, bytes) != crc {
                         return Err(Error::HeaderCrc(offset));
                     }
-                    (parse(bytes, offset, MAX_INDEX)?, false)
+                    (parse(bytes, offset, self.limit)?, false)
                 }
                 State::Packed { folder, .. } => {
+                    // Validate unencrypted outer-header metadata and resource limits before
+                    // asking for a key or decrypting, so they never turn into WrongPassword.
+                    let plan = prepare_decode(&folder, bytes.len(), offset, self.limit)?;
                     let key = match aes(&folder, offset)? {
                         None => None,
                         Some(crypt) => {
@@ -131,11 +153,20 @@ impl Reader {
                             Some((crypt, derived))
                         }
                     };
-                    let parsed = decode(&folder, bytes, offset, key.as_ref())
-                        .and_then(|decoded| parse(&decoded, offset, MAX_INDEX));
-                    let header = match parsed {
+                    let decoded = match run_decode(&plan, &folder, bytes, offset, key.as_ref()) {
                         // A wrong key decrypts to garbage.
                         Err(Error::Corrupt { .. } | Error::HeaderCrc(_)) if key.is_some() => {
+                            return Err(Error::WrongPassword);
+                        }
+                        decoded => decoded?,
+                    };
+                    let header = match parse(&decoded, offset, self.limit) {
+                        // Without a folder CRC, a wrong key on an uncompressed header only
+                        // surfaces during parse. When folder.crc already matched, the key
+                        // is verified and parse/index-limit errors stand on their own.
+                        Err(Error::Corrupt { .. } | Error::HeaderCrc(_))
+                            if key.is_some() && folder.crc.is_none() =>
+                        {
                             return Err(Error::WrongPassword);
                         }
                         parsed => parsed?,
@@ -177,7 +208,7 @@ fn window(at: u64, buf: &[u8], offset: u64, len: u64) -> Option<&[u8]> {
     buf.get(start..start.checked_add(usize::try_from(len).ok()?)?)
 }
 
-fn start_header(b: &[u8]) -> Result<State, Error> {
+fn start_header(b: &[u8], limit: u64) -> Result<State, Error> {
     if !b.starts_with(SIGNATURE) {
         return Err(Error::Signature);
     }
@@ -189,7 +220,7 @@ fn start_header(b: &[u8]) -> Result<State, Error> {
     if len == 0 {
         return Ok(State::Done);
     }
-    if len > MAX_HEADER {
+    if len > limit.min(MAX_HEADER) {
         return Err(Error::Corrupt {
             offset: 0,
             reason: "header size",
@@ -232,7 +263,132 @@ fn aes(folder: &Folder, offset: u64) -> Result<Option<Encryption>, Error> {
     }))
 }
 
-fn decode(
+/// Dictionary size from a 7z LZMA2 1-byte property (`0..=40`).
+fn lzma2_dict_size(props: &[u8]) -> Option<u32> {
+    let &[prop] = props else {
+        return None;
+    };
+    match prop {
+        0..=39 => Some((2 | u32::from(prop & 1)) << (u32::from(prop / 2) + 11)),
+        40 => Some(u32::MAX),
+        _ => None,
+    }
+}
+
+enum DecodePlan {
+    Copy {
+        aes_index: Option<usize>,
+        size: u64,
+    },
+    Lzma {
+        aes_index: Option<usize>,
+        props: u8,
+        dict: u32,
+        size: u64,
+        initial_cap: usize,
+    },
+    Lzma2 {
+        aes_index: Option<usize>,
+        dict: u32,
+        size: u64,
+        initial_cap: usize,
+        mem_limit_kb: u32,
+    },
+}
+
+impl DecodePlan {
+    const fn aes_index(&self) -> Option<usize> {
+        match *self {
+            Self::Copy { aes_index, .. }
+            | Self::Lzma { aes_index, .. }
+            | Self::Lzma2 { aes_index, .. } => aes_index,
+        }
+    }
+
+    const fn size(&self) -> u64 {
+        match *self {
+            Self::Copy { size, .. } | Self::Lzma { size, .. } | Self::Lzma2 { size, .. } => size,
+        }
+    }
+}
+
+fn prepare_decode(
+    folder: &Folder,
+    packed_len: usize,
+    offset: u64,
+    limit: usize,
+) -> Result<DecodePlan, Error> {
+    let corrupt = |reason| Error::Corrupt { offset, reason };
+    let mut coders: Vec<&Coder> = folder.coders.iter().collect();
+    let aes_index = coders.iter().position(|c| c.id == AES);
+    if let Some(i) = aes_index {
+        if !packed_len.is_multiple_of(BLOCK) {
+            return Err(corrupt("encrypted header size"));
+        }
+        coders.remove(i);
+    }
+    let limit_u64 = (limit as u64).min(MAX_HEADER);
+    let size = folder.unpack_size();
+    if size > limit_u64 {
+        return Err(corrupt("header size"));
+    }
+    // Decoder memory allowance in KiB: `limit` plus 1 MiB for LZMA/LZMA2 state tables.
+    let mem_limit_kb = u32::try_from(limit / 1024)
+        .unwrap_or(u32::MAX)
+        .saturating_add(1024);
+    let initial_cap = usize::try_from(size)
+        .unwrap_or(0)
+        .min(packed_len.saturating_mul(8))
+        .min(1 << 20);
+    match coders.as_slice() {
+        [] => Ok(DecodePlan::Copy { aes_index, size }),
+        [coder] => match coder.id.as_slice() {
+            COPY => Ok(DecodePlan::Copy { aes_index, size }),
+            LZMA => {
+                let &[props, d0, d1, d2, d3] = <&[u8; 5]>::try_from(coder.props.as_slice())
+                    .map_err(|_| corrupt("LZMA properties"))?;
+                let raw_dict = u32::from_le_bytes([d0, d1, d2, d3]);
+                let dict = raw_dict
+                    .min(u32::try_from(size).unwrap_or(u32::MAX))
+                    .max(DICT_SIZE_MIN);
+                let needed_kb = lzma_get_memory_usage_by_props(dict, props)
+                    .map_err(|_| corrupt("LZMA properties"))?;
+                if needed_kb > mem_limit_kb {
+                    return Err(corrupt("header memory limit"));
+                }
+                Ok(DecodePlan::Lzma {
+                    aes_index,
+                    props,
+                    dict,
+                    size,
+                    initial_cap,
+                })
+            }
+            LZMA2 => {
+                let raw_dict =
+                    lzma2_dict_size(&coder.props).ok_or_else(|| corrupt("LZMA2 properties"))?;
+                let dict = raw_dict
+                    .min(u32::try_from(size).unwrap_or(u32::MAX))
+                    .max(DICT_SIZE_MIN);
+                if lzma2_get_memory_usage(dict) > mem_limit_kb {
+                    return Err(corrupt("header memory limit"));
+                }
+                Ok(DecodePlan::Lzma2 {
+                    aes_index,
+                    dict,
+                    size,
+                    initial_cap,
+                    mem_limit_kb,
+                })
+            }
+            _ => Err(corrupt("unsupported header coder")),
+        },
+        _ => Err(corrupt("unsupported header coders")),
+    }
+}
+
+fn run_decode(
+    plan: &DecodePlan,
     folder: &Folder,
     packed: &[u8],
     offset: u64,
@@ -240,49 +396,46 @@ fn decode(
 ) -> Result<Vec<u8>, Error> {
     let corrupt = |reason| Error::Corrupt { offset, reason };
     let mut packed = packed.to_vec();
-    let mut coders: Vec<&Coder> = folder.coders.iter().collect();
-    if let Some(i) = coders.iter().position(|c| c.id == AES) {
+    if let Some(i) = plan.aes_index() {
         let (crypt, derived) = key.ok_or_else(|| corrupt("missing header key"))?;
-        if !packed.len().is_multiple_of(BLOCK) {
-            return Err(corrupt("encrypted header size"));
-        }
         Cipher::new(&derived.key).decrypt(&mut crypt.iv(derived), &mut packed);
         let size = folder.unpack_sizes.get(i).copied().unwrap_or(u64::MAX);
         packed.truncate(usize::try_from(size).unwrap_or(usize::MAX));
-        coders.remove(i);
     }
-    let size = folder.unpack_size();
-    if size > MAX_HEADER {
-        return Err(corrupt("header size"));
-    }
-    let mut out = Vec::with_capacity(usize::try_from(size).unwrap_or_default());
-    let decoded = match coders.as_slice() {
-        [] => {
-            out = packed;
-            Ok(())
+    let size = plan.size();
+    let out = match *plan {
+        DecodePlan::Copy { .. } => packed,
+        DecodePlan::Lzma {
+            props,
+            dict,
+            initial_cap,
+            ..
+        } => {
+            let reader = LzmaReader::new_with_props(packed.as_slice(), size, props, dict, None)
+                .map_err(|_| corrupt("header does not decode"))?;
+            let mut out = Vec::with_capacity(initial_cap);
+            reader
+                .take(size.saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|_| corrupt("header does not decode"))?;
+            out
         }
-        [coder] => match coder.id.as_slice() {
-            COPY => {
-                out = packed;
-                Ok(())
-            }
-            LZMA => {
-                let options = Options {
-                    unpacked_size: UnpackedSize::UseProvided(Some(size)),
-                    ..Options::default()
-                };
-                lzma_rs::lzma_decompress_with_options(
-                    &mut coder.props.as_slice().chain(&packed[..]),
-                    &mut out,
-                    &options,
-                )
-            }
-            LZMA2 => lzma_rs::lzma2_decompress(&mut &packed[..], &mut out),
-            _ => return Err(corrupt("unsupported header coder")),
-        },
-        _ => return Err(corrupt("unsupported header coders")),
+        DecodePlan::Lzma2 {
+            dict,
+            initial_cap,
+            mem_limit_kb,
+            ..
+        } => {
+            let reader = Lzma2Reader::new_mem_limit(packed.as_slice(), dict, mem_limit_kb, None)
+                .map_err(|_| corrupt("header does not decode"))?;
+            let mut out = Vec::with_capacity(initial_cap);
+            reader
+                .take(size.saturating_add(1))
+                .read_to_end(&mut out)
+                .map_err(|_| corrupt("header does not decode"))?;
+            out
+        }
     };
-    decoded.map_err(|_| corrupt("header does not decode"))?;
     if out.len() as u64 != size || folder.crc.is_some_and(|crc| crc != crc32(0, &out)) {
         return Err(corrupt("decoded header mismatch"));
     }
@@ -391,7 +544,7 @@ fn parse(b: &[u8], offset: u64, budget: usize) -> Result<Header, Error> {
             let offset = START_HEADER
                 .checked_add(streams.pack_pos)
                 .ok_or_else(|| c.corrupt("encoded header offset"))?;
-            if len > MAX_HEADER {
+            if len > (budget as u64).min(MAX_HEADER) {
                 return Err(c.corrupt("encoded header size"));
             }
             return Ok(Header::Encoded {

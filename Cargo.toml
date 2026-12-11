@@ -33,7 +33,7 @@ httpdate = "1.0.3"
 infinidysk-fuse = { version = "0.13.0", features = ["tokio-runtime", "unprivileged"] }
 ipnet = "2.12.2"
 jiff = { version = "1.0.1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-always"] }
-lzma-rs = { version = "0.3.0", default-features = false }
+lzma-rust2 = { version = "0.26.0", default-features = false, features = ["std"] }
 md-5 = "0.11.0"
 minisign-verify = "0.3.0"
 nix = { version = "0.32.0", default-features = false, features = ["mount", "user"] }
