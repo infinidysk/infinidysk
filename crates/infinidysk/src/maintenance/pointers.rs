@@ -1,6 +1,6 @@
 //! The library walk the jobs share: what the library's symlinks and STRM files lead to.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt as _;
@@ -58,70 +58,128 @@ impl Maintenance {
 /// What the library's symlinks and STRM files lead to.
 #[derive(Default)]
 pub struct Pointers {
-    ids: HashSet<ItemId>,
-    /// `/content` paths; a file under one is kept.
-    paths: HashSet<String>,
-    /// Extra entries added beyond the first for a single pointer file (for example an
-    /// ambiguous altmount STRM or one whose URL also matches `/content/`), so one file
-    /// protects every candidate without inflating [`Self::len`].
-    extra_candidates: usize,
+    /// Ids a pointer names; `true` when one pointer file named only this entry.
+    ids: HashMap<ItemId, bool>,
+    /// `/content` paths; a file under one is kept. `true` as for `ids`.
+    paths: HashMap<String, bool>,
+    /// The entries of each pointer file that named several (an ambiguous altmount STRM,
+    /// or an altmount symlink whose target is also under `/content/`). Every entry is
+    /// protected, but each file counts at most once toward [`Self::len`].
+    groups: HashSet<Vec<Entry>>,
+}
+
+/// One thing a pointer file names.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+enum Entry {
+    Id(ItemId),
+    Path(String),
 }
 
 impl Pointers {
-    /// Records what a STRM URL names. Its query and fragment are cut off before the path
-    /// is decoded, so an encoded `#` stays part of a name.
+    /// Records one STRM URL. Its query and fragment are cut off before the path is
+    /// decoded, so an encoded `#` stays part of a name.
+    #[cfg(test)]
     fn add_url(&mut self, url: &str) {
-        let path = url.split(['?', '#']).next().unwrap_or_default();
-        self.add_path(&percent_decode_str(path).decode_utf8_lossy());
+        self.add_strm(Vec::new(), url);
     }
 
-    /// Records what a symlink target names, as it is: `#` and `?` are part of a name. An
-    /// id under `/.ids/`, and paths under `/content/` or `/completed-symlinks/`.
+    /// Records one symlink target, as it is: `#` and `?` are part of a name.
+    #[cfg(test)]
     fn add_path(&mut self, target: &str) {
-        if let Some((_, rest)) = target.rsplit_once("/.ids/")
-            && let Some(name) = Path::new(rest).file_stem().and_then(|name| name.to_str())
-            && let Ok(id) = name.parse()
-        {
-            self.ids.insert(id);
+        self.add_link(None, target);
+    }
+
+    /// Records one symlink: the item its altmount target maps to, if any, and what the
+    /// target names.
+    fn add_link(&mut self, altmount_id: Option<ItemId>, target: &str) {
+        let mut found: Vec<Entry> = altmount_id.into_iter().map(Entry::Id).collect();
+        path_entries(target, &mut found);
+        self.add(found);
+    }
+
+    /// Records one STRM file: its altmount candidate ids and what its URL names.
+    fn add_strm(&mut self, altmount_ids: Vec<ItemId>, url: &str) {
+        let mut found: Vec<Entry> = altmount_ids.into_iter().map(Entry::Id).collect();
+        let path = url.split(['?', '#']).next().unwrap_or_default();
+        path_entries(&percent_decode_str(path).decode_utf8_lossy(), &mut found);
+        self.add(found);
+    }
+
+    /// Protects every entry one pointer file names. A file naming one entry is evidence
+    /// for that entry; a file naming several is kept as a group, so the count does not
+    /// depend on the order the walk meets the files in.
+    fn add(&mut self, mut found: Vec<Entry>) {
+        found.sort();
+        found.dedup();
+        if let [only] = found.as_slice() {
+            match only.clone() {
+                Entry::Id(id) => *self.ids.entry(id).or_default() = true,
+                Entry::Path(path) => *self.paths.entry(path).or_default() = true,
+            }
+            return;
         }
-        for root in ["/content/", "/completed-symlinks/"] {
-            for (at, _) in target.match_indices(root) {
-                let rest = target[at + root.len()..].trim_end_matches('/');
-                if !rest.is_empty() {
-                    self.paths.insert(format!("/content/{rest}"));
+        for entry in &found {
+            match entry {
+                Entry::Id(id) => {
+                    self.ids.entry(*id).or_default();
+                }
+                Entry::Path(path) => {
+                    self.paths.entry(path.clone()).or_default();
                 }
             }
         }
-    }
-
-    /// Records one STRM file's altmount candidate IDs and parsed URL while keeping every
-    /// candidate protected and counting at most one pointer toward [`Self::len`].
-    fn add_strm(&mut self, altmount_ids: Vec<ItemId>, url: &str) {
-        let before = self.ids.len() + self.paths.len();
-        self.ids.extend(altmount_ids);
-        self.add_url(url);
-        let added = (self.ids.len() + self.paths.len()) - before;
-        if added > 1 {
-            self.extra_candidates += added - 1;
+        if found.len() > 1 {
+            self.groups.insert(found);
         }
     }
 
+    /// How many distinct pointers the walk saw: each entry a file named alone, plus each
+    /// group of entries none of which another file named alone.
     pub(super) fn len(&self) -> usize {
-        (self.ids.len() + self.paths.len()).saturating_sub(self.extra_candidates)
+        let alone = |entry: &Entry| match entry {
+            Entry::Id(id) => self.ids.get(id).copied().unwrap_or(false),
+            Entry::Path(path) => self.paths.get(path).copied().unwrap_or(false),
+        };
+        self.ids.values().filter(|alone| **alone).count()
+            + self.paths.values().filter(|alone| **alone).count()
+            + self
+                .groups
+                .iter()
+                .filter(|group| !group.iter().any(alone))
+                .count()
     }
 
     pub fn keep(&self, id: ItemId, path: &str) -> bool {
-        if self.ids.contains(&id) {
+        if self.ids.contains_key(&id) {
             return true;
         }
         let mut path = path;
         loop {
-            if self.paths.contains(path) {
+            if self.paths.contains_key(path) {
                 return true;
             }
             match path.rfind('/') {
                 Some(at) if at > 0 => path = &path[..at],
                 _ => return false,
+            }
+        }
+    }
+}
+
+/// What a symlink target or decoded STRM path names: an id under `/.ids/`, and paths
+/// under `/content/` or `/completed-symlinks/`.
+fn path_entries(target: &str, out: &mut Vec<Entry>) {
+    if let Some((_, rest)) = target.rsplit_once("/.ids/")
+        && let Some(name) = Path::new(rest).file_stem().and_then(|name| name.to_str())
+        && let Ok(id) = name.parse()
+    {
+        out.push(Entry::Id(id));
+    }
+    for root in ["/content/", "/completed-symlinks/"] {
+        for (at, _) in target.match_indices(root) {
+            let rest = target[at + root.len()..].trim_end_matches('/');
+            if !rest.is_empty() {
+                out.push(Entry::Path(format!("/content/{rest}")));
             }
         }
     }
@@ -212,11 +270,11 @@ impl Walk<'_> {
             if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
                 let target_str = target.to_string_lossy();
-                if let Some(id) = self.resolver.altmount_link(&path, &target_str) {
-                    self.pointers.ids.insert(id);
-                }
-                self.pointers
-                    .add_path(&library::normalize(&dir.join(target)).to_string_lossy());
+                let altmount = self.resolver.altmount_link(&path, &target_str);
+                self.pointers.add_link(
+                    altmount,
+                    &library::normalize(&dir.join(target)).to_string_lossy(),
+                );
             } else if meta.is_dir() {
                 if !self.skip.contains(&(meta.dev(), meta.ino())) {
                     self.dir(&path)?;
@@ -487,5 +545,33 @@ mod tests {
         assert!(p.keep(b, "/content/b.mkv"));
         assert_eq!(p.len(), 1);
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_pointer_count_does_not_depend_on_walk_order() {
+        let ids: Vec<ItemId> = (0..5).map(|_| ItemId::new()).collect();
+        let links = |p: &mut Pointers| {
+            for id in &ids {
+                p.add_path(&format!("/mnt/x/.ids/a/b/c/d/e/{}.mkv", id.0));
+            }
+        };
+        let ambiguous = "http://h/api/files/stream?path=a&download_key=k";
+        let mut strm_first = Pointers::default();
+        strm_first.add_strm(vec![ids[0], ids[1]], ambiguous);
+        links(&mut strm_first);
+        let mut links_first = Pointers::default();
+        links(&mut links_first);
+        links_first.add_strm(vec![ids[0], ids[1]], ambiguous);
+        assert_eq!(strm_first.len(), 5);
+        assert_eq!(links_first.len(), 5);
+
+        // An altmount symlink that maps to an id and also names a `/content/` path is
+        // one pointer, and both entries stay protected.
+        let mut p = Pointers::default();
+        let item = ItemId::new();
+        p.add_link(Some(item), "/old/mount/content/movies/a.mkv");
+        assert_eq!(p.len(), 1);
+        assert!(p.keep(item, "/content/other.mkv"));
+        assert!(p.keep(ItemId::new(), "/content/movies/a.mkv"));
     }
 }
