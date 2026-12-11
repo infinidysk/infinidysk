@@ -16,6 +16,7 @@ on:
           - nzb_parse
           - par2_scan
           - par2_packets
+          - nntp_body
       duration_seconds:
         description: "Seconds to fuzz each target (1-1800, default 600)"
         type: string
@@ -42,6 +43,8 @@ jobs:
           - target: par2_scan
             max_len: 262144
           - target: par2_packets
+            max_len: 262144
+          - target: nntp_body
             max_len: 262144
     runs-on: ubuntu-26.04
     timeout-minutes: 45
