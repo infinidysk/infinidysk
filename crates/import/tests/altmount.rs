@@ -89,17 +89,12 @@ async fn the_survey_counts_what_an_import_carries_over() {
     assert_eq!(s.migration, Some(66));
     assert!(s.supported());
     assert_eq!((s.v1, s.v3), (5, 9));
-    assert_eq!((s.plain, s.members, s.probe), (7, 1, 2));
+    assert_eq!((s.plain, s.members, s.probe), (7, 3, 2));
     assert_eq!((s.untrusted, s.damaged, s.patched), (0, 2, 0));
     assert_eq!((s.ids, s.duplicate_ids, s.bad_ids), (1, 0, 0));
     assert_eq!(
         s.skipped.into_iter().collect::<Vec<_>>(),
-        [
-            (Skip::RcloneCrypt, 1),
-            (Skip::Aes, 1),
-            (Skip::Nested, 1),
-            (Skip::Clips, 1)
-        ]
+        [(Skip::RcloneCrypt, 1), (Skip::Clips, 1)]
     );
     assert!(s.failures.is_empty(), "{:?}", s.failures);
     assert_eq!(s.collisions, ["content"]);
@@ -119,7 +114,7 @@ async fn the_survey_counts_what_an_import_carries_over() {
     assert_eq!(s.patched, 7);
     let report = s.to_string();
     assert!(
-        report.contains("7 plain files, 1 archive members"),
+        report.contains("7 plain files, 3 archive members"),
         "{report}"
     );
     std::fs::remove_dir_all(dir).unwrap();
@@ -439,8 +434,8 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
         "offline apply must fetch 0 articles"
     );
     assert_eq!(imported.fetched, 0);
-    assert_eq!(imported.files, 8);
-    assert_eq!(imported.skipped_count, 4);
+    assert_eq!(imported.files, 10);
+    assert_eq!(imported.skipped_count, 2);
     assert_eq!(imported.nzbs, 1);
     assert_eq!(imported.history, 1);
     assert_eq!(imported.queued, 1);
@@ -522,6 +517,7 @@ async fn apply_imports_offline_files_with_zero_nntp_calls_and_resumes_cleanly() 
         ("/content/tv/1/1.mkv", &plain),
         ("/content/tv/1/2.mkv", &member),
         ("/content/tv/1/5.mkv", &plain),
+        ("/content/tv/2/10.mkv", &vol1[10..110].to_vec()),
     ] {
         let node = vfs.lookup(path).await.unwrap().unwrap();
         let got = read_from(&vfs, &node, 0).await;
@@ -574,8 +570,8 @@ async fn apply_probes_v1_members_and_marks_patched_files_due_now() {
         .await
         .unwrap();
     let after = now_ms();
-    // All 10 eligible files (8 offline + 2 probed: v1 member 4.mkv and raw-NZB 11.mkv) succeed.
-    assert_eq!(imported.files, 10);
+    // All 12 eligible files (10 offline + 2 probed: v1 member 4.mkv and raw-NZB 11.mkv) succeed.
+    assert_eq!(imported.files, 12);
     assert!(imported.fetched > 0);
     // Absent queued NZB 3.nzb is reported as a permanent queue omission, not retryable.
     assert_eq!(imported.queue_omitted.len(), 1);
@@ -803,7 +799,7 @@ async fn destination_collision_is_reported_without_mislinking_or_failing_batch()
     let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
         .unwrap();
-    assert_eq!(imported.files, 8);
+    assert_eq!(imported.files, 10);
     assert!(
         imported
             .skipped
@@ -848,7 +844,7 @@ async fn resume_recovers_history_nzb_and_reports_unreadable_queued_nzb() {
     let first = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
         .await
         .unwrap();
-    assert_eq!(first.files, 8);
+    assert_eq!(first.files, 10);
     assert_eq!(first.queued, 0);
     assert_eq!(first.retryable_failures, 1);
     assert_eq!(first.queue_omitted.len(), 1);
@@ -977,7 +973,7 @@ async fn provider_error_keeps_probe_file_retryable_while_committing_independent_
     // Independent offline files committed; the 2 probe files failed at the provider and
     // stayed retryable (with history deferred until they can land).
     drop_task.abort();
-    assert_eq!(first.files, 8);
+    assert_eq!(first.files, 10);
     assert_eq!(first.retryable_failures, 2);
     assert_eq!(first.history, 0);
 
@@ -1273,4 +1269,615 @@ async fn history_exclusivity_canonical_grouping_and_quota_stats_hold() {
     );
 
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// Encrypts `plain` with AES-CBC (128- or 256-bit key) using zero padding to a 16-byte
+/// block boundary, matching RAR4/RAR5/7z stored encrypted archive members.
+fn aes_cbc_encrypt(key: &[u8], iv: &[u8; 16], plain: &[u8]) -> Vec<u8> {
+    use aes::cipher::{Array, BlockCipherEncrypt as _, KeyInit as _};
+
+    let padded_len = plain.len().next_multiple_of(16);
+    let mut data = vec![0u8; padded_len];
+    data[..plain.len()].copy_from_slice(plain);
+    let mut prev = *iv;
+    for chunk in data.chunks_mut(16) {
+        for (x, p) in chunk.iter_mut().zip(prev) {
+            *x ^= p;
+        }
+        let block: &mut Array<u8, aes::cipher::consts::U16> = chunk.try_into().unwrap();
+        match key.len() {
+            16 => {
+                let k: [u8; 16] = key.try_into().unwrap();
+                aes::Aes128::new(&Array(k)).encrypt_block(block);
+            }
+            32 => {
+                let k: [u8; 32] = key.try_into().unwrap();
+                aes::Aes256::new(&Array(k)).encrypt_block(block);
+            }
+            n => panic!("unexpected key length {n}"),
+        }
+        prev.copy_from_slice(chunk);
+    }
+    data
+}
+
+/// Minimal protobuf encoder helpers for synthetic Phase 5 `.meta` and `.nzbz` test files.
+mod pb {
+    pub fn varint(out: &mut Vec<u8>, mut v: u64) {
+        while v >= 0x80 {
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
+            v >>= 7;
+        }
+        out.push(u8::try_from(v).unwrap());
+    }
+
+    pub fn field_varint(out: &mut Vec<u8>, tag: u32, v: u64) {
+        if v != 0 {
+            varint(out, u64::from(tag << 3));
+            varint(out, v);
+        }
+    }
+
+    pub fn field_bytes(out: &mut Vec<u8>, tag: u32, bytes: &[u8]) {
+        if !bytes.is_empty() {
+            varint(out, u64::from((tag << 3) | 2));
+            varint(out, bytes.len() as u64);
+            out.extend_from_slice(bytes);
+        }
+    }
+
+    pub fn seg_data(id: &str, size: u64, start: u64, end: u64) -> Vec<u8> {
+        let mut s = Vec::new();
+        field_varint(&mut s, 1, size);
+        field_varint(&mut s, 3, start);
+        field_varint(&mut s, 4, end);
+        field_bytes(&mut s, 5, id.as_bytes());
+        s
+    }
+
+    pub fn seg_ref(store_index: u64, start: u64, end: u64, decoded_bytes: u64) -> Vec<u8> {
+        let mut r = Vec::new();
+        field_varint(&mut r, 1, store_index);
+        field_varint(&mut r, 2, start);
+        field_varint(&mut r, 3, end);
+        field_varint(&mut r, 4, decoded_bytes);
+        r
+    }
+
+    pub fn nzb_store(files: &[(&str, &[(String, u64)])]) -> Vec<u8> {
+        let mut store = Vec::new();
+        for &(subject, segs) in files {
+            let mut f = Vec::new();
+            field_bytes(&mut f, 1, subject.as_bytes());
+            field_bytes(&mut f, 2, b"p");
+            field_varint(&mut f, 3, 1);
+            field_bytes(&mut f, 4, b"alt.binaries.test");
+            for (n, (id, bytes)) in segs.iter().enumerate() {
+                let mut s = Vec::new();
+                field_bytes(&mut s, 1, id.as_bytes());
+                field_varint(&mut s, 2, (n + 1) as u64);
+                field_varint(&mut s, 3, *bytes + 128);
+                field_bytes(&mut f, 5, &s);
+            }
+            field_bytes(&mut store, 1, &f);
+        }
+        zstd::stream::encode_all(store.as_slice(), 1).unwrap()
+    }
+
+    pub fn v3_wrap(proto: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + proto.len());
+        out.extend_from_slice(&[0, b'A', b'M', b'3', 1]);
+        out.extend_from_slice(proto);
+        out
+    }
+}
+
+#[tokio::test]
+async fn aes_archive_members_and_nested_aes_read_byte_for_byte_through_vfs() {
+    let key256 = [0x42u8; 32];
+    let key128 = [0x24u8; 16];
+    let iv_a = [0x11u8; 16];
+    let iv_b = [0x22u8; 16];
+
+    // 1. Plaintext for an AES-256 archive member spanning two volumes (non-block-aligned length).
+    let plain_member = Corpus::generate(51, 3, ARTICLE).data[..2 * ARTICLE + 503].to_vec();
+    let cipher_member = aes_cbc_encrypt(&key256, &iv_a, &plain_member);
+    let split = cipher_member.len() / 2;
+    let vol_a = [
+        vec![0xAA; 37],
+        cipher_member[..split].to_vec(),
+        vec![0xBB; 13],
+    ]
+    .concat();
+    let vol_b = [
+        vec![0xCC; ARTICLE + 19],
+        cipher_member[split..].to_vec(),
+        vec![0xDD; 7],
+    ]
+    .concat();
+
+    // 2. Plaintext for an outer AES-128 volume holding a nested archive:
+    //    - Slice 0: inner_offset = 5 (block_start == 0, offline!), inner_length = 300
+    //    - Slice 1: inner_offset = 4096 + 7 (mid-chain, IV straddles seam [4080..4096) in seg 0,
+    //               first ciphertext block [4096..4112) in seg 1), inner_length = 600
+    //    - Slice 2: inner_offset = 2 * ARTICLE + 11 (mid-chain, IV block [8176..8192) inside
+    //               seg 1, plus slice crosses seg 2), inner_length = 700
+    //    - Slice 3: inner_offset = 4096 - 6 (4090) -> block_start = 4080, IV at [4064..4080),
+    //               and another slice with inner_offset = 4100 -> block_start = 4096.
+    //    Let's also test an IV block that literally straddles a segment boundary:
+    //    If outer starts at offset 5 inside seg 0 (usable len 4091), then byte 4080..4096 of the
+    //    outer stream is [4080..4091) of seg 0 (11 bytes) + [0..5) of seg 1 (5 bytes)!
+    let outer_plain = Corpus::generate(52, 4, ARTICLE).data[..3 * ARTICLE + 500].to_vec();
+    let outer_cipher = aes_cbc_encrypt(&key128, &iv_b, &outer_plain);
+    // Prefix 5 header bytes before outer_cipher so outer seg 0 has start_offset = 5, making
+    // outer byte offset 4091 land right at the end of seg 0!
+    let outer_vol = [vec![0xEE; 5], outer_cipher.clone()].concat();
+
+    let server = LoopbackServer::start(
+        [
+            post("aesa", "a.bin", &vol_a, ARTICLE),
+            post("aesb", "b.bin", &vol_b, ARTICLE),
+            post("nest", "n.bin", &outer_vol, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let client = loopback_client(&server);
+
+    let dir = install().await;
+    std::fs::remove_dir_all(dir.join("metadata")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata/tv/aes")).unwrap();
+
+    // Build shared v3 store covering vol_a, vol_b, and outer_vol.
+    let make_segs = |prefix: &str, total: usize| -> Vec<(String, u64)> {
+        let count = total.div_ceil(ARTICLE);
+        (0..count)
+            .map(|i| {
+                let len = if i + 1 == count {
+                    total - i * ARTICLE
+                } else {
+                    ARTICLE
+                };
+                (format!("{prefix}-{i}@loopback"), len as u64)
+            })
+            .collect()
+    };
+    let segs_a = make_segs("aesa", vol_a.len());
+    let segs_b = make_segs("aesb", vol_b.len());
+    let segs_n = make_segs("nest", outer_vol.len());
+    let store_bytes = pb::nzb_store(&[("aesa", &segs_a), ("aesb", &segs_b), ("nest", &segs_n)]);
+    let store_ref = "/config/.nzbs/tv/5-5.nzbz";
+    std::fs::write(dir.join(".nzbs/tv/5-5.nzbz"), &store_bytes).unwrap();
+
+    let base_a = 0u64;
+    let base_b = segs_a.len() as u64;
+    let base_n = base_b + segs_b.len() as u64;
+
+    let slice_refs =
+        |base: u64, segs: &[(String, u64)], start: usize, end: usize| -> Vec<Vec<u8>> {
+            let mut refs = Vec::new();
+            for (i, (_, sz)) in segs.iter().enumerate() {
+                let seg_lo = i * ARTICLE;
+                let seg_hi = seg_lo + usize::try_from(*sz).unwrap();
+                if seg_hi > start && seg_lo < end {
+                    let s = start.saturating_sub(seg_lo) as u64;
+                    let e = (end.min(seg_hi) - seg_lo - 1) as u64;
+                    refs.push(pb::seg_ref(base + i as u64, s, e, *sz));
+                }
+            }
+            refs
+        };
+    let slice_inline = |segs: &[(String, u64)], start: usize, end: usize| -> Vec<Vec<u8>> {
+        let mut out = Vec::new();
+        for (i, (id, sz)) in segs.iter().enumerate() {
+            let seg_lo = i * ARTICLE;
+            let seg_hi = seg_lo + usize::try_from(*sz).unwrap();
+            if seg_hi > start && seg_lo < end {
+                let s = start.saturating_sub(seg_lo) as u64;
+                let e = (end.min(seg_hi) - seg_lo - 1) as u64;
+                out.push(pb::seg_data(id, *sz, s, e));
+            }
+        }
+        out
+    };
+
+    // File 1: v3 AES-256 archive member (0 NNTP calls at import).
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, plain_member.len() as u64);
+        pb::field_varint(&mut m, 8, 3); // ENCRYPTION_AES
+        pb::field_bytes(&mut m, 10, &key256);
+        pb::field_bytes(&mut m, 11, &iv_a);
+        pb::field_bytes(&mut m, 18, store_ref.as_bytes());
+        for r in slice_refs(base_a, &segs_a, 37, 37 + split) {
+            pb::field_bytes(&mut m, 19, &r);
+        }
+        for r in slice_refs(
+            base_b,
+            &segs_b,
+            ARTICLE + 19,
+            ARTICLE + 19 + (cipher_member.len() - split),
+        ) {
+            pb::field_bytes(&mut m, 19, &r);
+        }
+        std::fs::write(dir.join("metadata/tv/aes/1.mkv.meta"), pb::v3_wrap(&m)).unwrap();
+    }
+
+    // File 2: v3 nested AES with block_start == 0 (0 NNTP calls at import, blob v5).
+    let expected_nested_offline = outer_plain[5..305].to_vec();
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, expected_nested_offline.len() as u64);
+        pb::field_bytes(&mut m, 18, store_ref.as_bytes());
+        let mut ns = Vec::new();
+        pb::field_bytes(&mut ns, 2, &key128);
+        pb::field_bytes(&mut ns, 3, &iv_b);
+        pb::field_varint(&mut ns, 4, 5);
+        pb::field_varint(&mut ns, 5, 300);
+        pb::field_varint(&mut ns, 6, outer_plain.len() as u64);
+        for r in slice_refs(base_n, &segs_n, 5, outer_vol.len()) {
+            pb::field_bytes(&mut ns, 8, &r);
+        }
+        pb::field_bytes(&mut m, 15, &ns);
+        std::fs::write(dir.join("metadata/tv/aes/2.mkv.meta"), pb::v3_wrap(&m)).unwrap();
+    }
+
+    // File 3: v3 nested AES with shared_outer_sources + 2 mid-chain slices:
+    //   - slice 0: inner_offset = 4096 + 7 (block_start = 4096, IV at [4080..4096) which
+    //     straddles seg 0 [4080..4091) and seg 1 [0..5)!), inner_length = 600
+    //   - slice 1: inner_offset = 2 * ARTICLE + 11 (block_start = 8192, IV at [8176..8192)
+    //     inside seg 1), inner_length = 700
+    let expected_nested_probed = [
+        &outer_plain[4096 + 7..4096 + 7 + 600],
+        &outer_plain[2 * ARTICLE + 11..2 * ARTICLE + 11 + 700],
+    ]
+    .concat();
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, expected_nested_probed.len() as u64);
+        pb::field_bytes(&mut m, 18, store_ref.as_bytes());
+        let mut shared = Vec::new();
+        pb::field_bytes(&mut shared, 2, &key128);
+        pb::field_bytes(&mut shared, 3, &iv_b);
+        pb::field_varint(&mut shared, 6, outer_plain.len() as u64);
+        for r in slice_refs(base_n, &segs_n, 5, outer_vol.len()) {
+            pb::field_bytes(&mut shared, 8, &r);
+        }
+        pb::field_bytes(&mut m, 16, &shared);
+        for (off, len) in [(4096u64 + 7, 600u64), (2 * ARTICLE as u64 + 11, 700u64)] {
+            let mut ns = Vec::new();
+            pb::field_varint(&mut ns, 4, off);
+            pb::field_varint(&mut ns, 5, len);
+            pb::field_varint(&mut ns, 7, 1); // 1-based shared_outer_source_index
+            pb::field_bytes(&mut m, 15, &ns);
+        }
+        std::fs::write(dir.join("metadata/tv/aes/3.mkv.meta"), pb::v3_wrap(&m)).unwrap();
+    }
+
+    // File 4: v1 nested AES with inline segments + mid-chain offset (probed).
+    let expected_v1_nested = outer_plain[100..650].to_vec();
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, expected_v1_nested.len() as u64);
+        let mut ns = Vec::new();
+        for s in slice_inline(&segs_n, 5, outer_vol.len()) {
+            pb::field_bytes(&mut ns, 1, &s);
+        }
+        pb::field_bytes(&mut ns, 2, &key128);
+        pb::field_bytes(&mut ns, 3, &iv_b);
+        pb::field_varint(&mut ns, 4, 100);
+        pb::field_varint(&mut ns, 5, 550);
+        pb::field_varint(&mut ns, 6, outer_plain.len() as u64);
+        pb::field_bytes(&mut m, 15, &ns);
+        std::fs::write(dir.join("metadata/tv/aes/4.mkv.meta"), &m).unwrap();
+    }
+
+    // File 5: mixed plain + encrypted nested sources -> must be skipped as MixedNested.
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, 200);
+        let mut plain_ns = Vec::new();
+        for s in slice_inline(&segs_n, 5, outer_vol.len()) {
+            pb::field_bytes(&mut plain_ns, 1, &s);
+        }
+        pb::field_varint(&mut plain_ns, 4, 0);
+        pb::field_varint(&mut plain_ns, 5, 100);
+        let mut enc_ns = Vec::new();
+        for s in slice_inline(&segs_n, 5, outer_vol.len()) {
+            pb::field_bytes(&mut enc_ns, 1, &s);
+        }
+        pb::field_bytes(&mut enc_ns, 2, &key128);
+        pb::field_bytes(&mut enc_ns, 3, &iv_b);
+        pb::field_varint(&mut enc_ns, 4, 100);
+        pb::field_varint(&mut enc_ns, 5, 100);
+        pb::field_bytes(&mut m, 15, &plain_ns);
+        pb::field_bytes(&mut m, 15, &enc_ns);
+        std::fs::write(dir.join("metadata/tv/aes/5.mkv.meta"), &m).unwrap();
+    }
+
+    // File 6: hostile AES file (invalid 24-byte key) -> Outcome::Failed, never breaks siblings.
+    {
+        let mut m = Vec::new();
+        pb::field_varint(&mut m, 1, 64);
+        pb::field_varint(&mut m, 8, 3);
+        pb::field_bytes(&mut m, 10, &[9u8; 24]);
+        pb::field_bytes(&mut m, 11, &iv_a);
+        for s in slice_inline(&segs_a, 0, 64) {
+            pb::field_bytes(&mut m, 9, &s);
+        }
+        std::fs::write(dir.join("metadata/tv/aes/6.mkv.meta"), &m).unwrap();
+    }
+
+    // Verify survey counts before applying: 2 offline ready (1.mkv, 2.mkv), 2 probe (3.mkv, 4.mkv),
+    // 1 skipped (MixedNested), 1 failed (bad key size).
+    let s = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
+        .await
+        .unwrap();
+    assert_eq!((s.plain, s.members, s.probe), (0, 2, 2));
+    assert_eq!(
+        s.skipped.into_iter().collect::<Vec<_>>(),
+        [(Skip::MixedNested, 1)]
+    );
+    assert_eq!(s.failures.get("unsupported AES key size"), Some(&1));
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.files, 4);
+    assert_eq!(imported.skipped_count, 2);
+    // File 1 & File 2 fetched 0 articles; File 3 fetched nest-0, nest-1, and nest-2 once
+    // each (both mid-chain IV blocks straddle a segment seam because outer_vol has 5 prefix
+    // bytes, deduplicated via per-file cache); File 4 fetched nest-0 once (reused for both
+    // IV and v1 run offset). Total = 4 fetches!
+    assert_eq!(imported.fetched, 4, "fetched={}", imported.fetched);
+    assert_eq!(server.body_commands(), 4);
+
+    // Every imported file reads back byte-for-byte across seams and seeks through Vfs.
+    let vfs = Vfs::new(
+        db,
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt/dysk/",
+    )
+    .with_cache(Arc::new(Cache::new(true, 1 << 20)));
+    for (path, expected) in [
+        ("/content/tv/aes/1.mkv", &plain_member),
+        ("/content/tv/aes/2.mkv", &expected_nested_offline),
+        ("/content/tv/aes/3.mkv", &expected_nested_probed),
+        ("/content/tv/aes/4.mkv", &expected_v1_nested),
+    ] {
+        let node = vfs.lookup(path).await.unwrap().unwrap();
+        for start in [0, 1, 15, 16, 17, expected.len() / 2, expected.len() - 1] {
+            let got = read_from(&vfs, &node, start).await;
+            assert!(got == expected[start..], "{path} from {start}");
+        }
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn plain_nested_sources_from_different_volumes_probe_separately() {
+    // Each source takes the first whole article of its own three-article volume. The two
+    // articles look adjacent, but they belong to different volumes.
+    let vol1 = Corpus::generate(61, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+    let vol2 = Corpus::generate(62, 3, ARTICLE).data[..3 * ARTICLE - 20].to_vec();
+    let expected = [&vol1[..ARTICLE], &vol2[..ARTICLE]].concat();
+    let server = LoopbackServer::start(
+        [
+            post("nv1", "a.bin", &vol1, ARTICLE),
+            post("nv2", "b.bin", &vol2, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let client = loopback_client(&server);
+
+    let dir = install().await;
+    std::fs::remove_dir_all(dir.join("metadata")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata/tv/nested")).unwrap();
+    let mut m = Vec::new();
+    pb::field_varint(&mut m, 1, expected.len() as u64);
+    for (prefix, vol) in [("nv1", &vol1), ("nv2", &vol2)] {
+        let mut ns = Vec::new();
+        for i in 0..3 {
+            let len = (vol.len() - i * ARTICLE).min(ARTICLE) as u64;
+            let seg = pb::seg_data(&format!("{prefix}-{i}@loopback"), len, 0, len - 1);
+            pb::field_bytes(&mut ns, 1, &seg);
+        }
+        pb::field_varint(&mut ns, 5, ARTICLE as u64);
+        pb::field_bytes(&mut m, 15, &ns);
+    }
+    std::fs::write(dir.join("metadata/tv/nested/1.mkv.meta"), &m).unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.files, 1);
+
+    let vfs = Vfs::new(
+        db,
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt/dysk/",
+    )
+    .with_cache(Arc::new(Cache::new(true, 1 << 20)));
+    let node = vfs
+        .lookup("/content/tv/nested/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    for start in [0, ARTICLE - 1, ARTICLE, expected.len() - 1] {
+        let got = read_from(&vfs, &node, start).await;
+        assert!(got == expected[start..], "from {start}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
+async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
+    let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let name = format!("altmount_pg_{}", ItemId::new().0.simple());
+    let admin = sqlx::PgPool::connect(&base).await.unwrap();
+    sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+        .execute(&admin)
+        .await
+        .unwrap();
+    let dsn = match base.rsplit_once('/') {
+        Some((prefix, rest)) => match rest.split_once('?') {
+            Some((_, query)) => format!("{prefix}/{name}?{query}"),
+            None => format!("{prefix}/{name}"),
+        },
+        None => format!("{base}/{name}"),
+    };
+    // On its own task, so a failed assertion still drops the database below.
+    let outcome = tokio::spawn(postgres_install_imports(dsn)).await;
+    let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await;
+    admin.close().await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+    dropped.expect("drop the test database");
+}
+
+async fn postgres_install_imports(dsn: String) {
+    let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+    // Place all altmount tables in a non-public schema so this test exercises `search_path`
+    // end-to-end across survey, staging, apply, and rollback key lookup.
+    sqlx::raw_sql(
+        "CREATE SCHEMA altmount_custom;
+         CREATE TABLE altmount_custom.goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL, tstamp TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.goose_db_version (version_id, is_applied) VALUES (66, TRUE);
+         CREATE TABLE altmount_custom.users (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE, api_key TEXT, created_at TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.users (user_id, is_admin, api_key) VALUES ('admin', TRUE, 'pg-fixture-api-key');
+         CREATE TABLE altmount_custom.system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO altmount_custom.system_state (key, value) VALUES ('k', 'v');
+         CREATE TABLE altmount_custom.system_stats (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
+         INSERT INTO altmount_custom.system_stats (key, value) VALUES ('quota_used:p1', 12345);
+         CREATE TABLE altmount_custom.import_history (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_name TEXT NOT NULL, file_size BIGINT, virtual_path TEXT NOT NULL, category TEXT, completed_at TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.import_history (download_id, nzb_name, file_size, virtual_path, category, completed_at) VALUES ('0190a6f2-0c3e-7d4b-8a1f-000000000001', '1.nzb', 20380, 'tv/1/1.mkv', 'tv', '2026-12-08 03:09:00+00');
+         CREATE TABLE altmount_custom.file_health (id BIGSERIAL PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL, last_checked TIMESTAMPTZ, scheduled_check_at TIMESTAMPTZ);
+         INSERT INTO altmount_custom.file_health (file_path, status, last_checked) VALUES ('tv/1/1.mkv', 'healthy', '2026-12-08 03:09:00+00');
+         CREATE TABLE altmount_custom.import_queue (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_path TEXT NOT NULL, status TEXT NOT NULL, category TEXT, priority BIGINT NOT NULL DEFAULT 2, file_size BIGINT, created_at TIMESTAMPTZ DEFAULT NOW());",
+    )
+    .execute(&pg)
+    .await
+    .unwrap();
+    pg.close().await;
+
+    let dsn = if dsn.contains('?') {
+        format!("{dsn}&search_path=altmount_custom")
+    } else {
+        format!("{dsn}?search_path=altmount_custom")
+    };
+
+    let dir = install().await;
+    // Switch config.yaml to PostgreSQL, then remove the SQLite database file.
+    let sqlite = "database:\n  path: '/config/altmount.db'\n";
+    let cfg = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+    assert!(
+        cfg.contains(sqlite),
+        "the fixture's database section changed"
+    );
+    let cfg = cfg.replace(
+        sqlite,
+        &format!("database:\n  type: postgres\n  dsn: '{dsn}'\n"),
+    );
+    std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+    assert_eq!(
+        infinidysk_import::altmount::postgres_dsn(&dir)
+            .unwrap()
+            .as_deref(),
+        Some(dsn.as_str())
+    );
+    std::fs::remove_file(dir.join("altmount.db")).unwrap();
+    let _ = std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta"));
+    let _ = std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta"));
+
+    let s = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
+        .await
+        .unwrap();
+    assert!(s.postgres);
+    assert_eq!(s.migration, Some(66));
+    assert!(s.supported());
+    assert_eq!(s.history_jobs, 1);
+    assert_eq!(s.health["healthy"], 1);
+    assert!(
+        s.to_string()
+            .contains("altmount PostgreSQL database migration 66: supported")
+    );
+
+    let stage_dir = std::env::temp_dir().join(format!("infinidysk-am-pg-stage-{}", ItemId::new()));
+    std::fs::create_dir_all(&stage_dir).unwrap();
+    infinidysk_import::altmount::postgres::stage(&stage_dir, &dsn, &|_| {})
+        .await
+        .unwrap();
+    let staged_path = stage_dir.join(infinidysk_import::altmount::postgres::STAGED);
+    assert!(staged_path.is_file());
+
+    let settings = infinidysk_import::altmount::read_settings_with_staged(
+        &dir,
+        Path::new(DEFAULT_SEEN_AS),
+        Some(&staged_path),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settings.sab_api_key.as_deref(), Some("pg-fixture-api-key"));
+    let keys =
+        infinidysk_import::altmount::read_strm_download_keys(&dir, Path::new(DEFAULT_SEEN_AS))
+            .await
+            .unwrap();
+    assert_eq!(keys, [sha256_hex("pg-fixture-api-key")]);
+
+    let server = LoopbackServer::start(Vec::new()).await.unwrap();
+    let client = loopback_client(&server);
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        stage_dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = infinidysk_import::altmount::apply_with_queue_dir_and_staged(
+        &dir,
+        Path::new(DEFAULT_SEEN_AS),
+        None,
+        Some(&staged_path),
+        &db,
+        &client,
+        |_| {},
+    )
+    .await
+    .unwrap();
+    assert_eq!(imported.files, 10);
+    assert_eq!(imported.history, 1);
+
+    infinidysk_import::altmount::postgres::remove_staged(&stage_dir).unwrap();
+    assert!(!staged_path.exists());
+
+    let _ = std::fs::remove_dir_all(&stage_dir);
+    let _ = std::fs::remove_dir_all(&dir);
 }

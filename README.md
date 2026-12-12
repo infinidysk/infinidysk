@@ -107,7 +107,7 @@ Next steps in the docs:
 - Backup and restore for SQLite, [scheduled maintenance jobs](https://www.infinidysk.com/v2/operate/maintenance/) (including unread download cleanup) and Prometheus metrics
 - Read traces and support packs for playback problems
 - Updates from the System page for installs that run the release archive: a signed download, and the previous version comes back when the new one does not start
-- A one-time import of your 1.x config, library and history
+- One-time importers for your 1.x config, library and history, and for an existing altmount install (SQLite or PostgreSQL)
 
 **Not in 2.x yet**
 

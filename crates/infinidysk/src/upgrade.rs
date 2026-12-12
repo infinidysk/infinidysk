@@ -1672,6 +1672,7 @@ async fn import_with_progress(
         ImportPlan::Altmount { dir, seen_as } => {
             return Box::pin(import_altmount_with_progress(
                 db,
+                config,
                 &dir,
                 &seen_as,
                 vars,
@@ -1816,8 +1817,40 @@ async fn import_with_progress(
     Ok(())
 }
 
+/// Removes the temporary copy of altmount's PostgreSQL database from `/config` on error,
+/// panic, or task cancellation. Call [`Self::remove`] before writing `"done"` so I/O errors
+/// propagate on the normal path.
+struct StagedAltmountGuard<'a>(Option<&'a Path>);
+
+impl<'a> StagedAltmountGuard<'a> {
+    const fn new(config: &'a Path) -> Self {
+        Self(Some(config))
+    }
+
+    fn remove(mut self) -> Result<(), infinidysk_import::altmount::Error> {
+        if let Some(config) = self.0.take() {
+            infinidysk_import::altmount::postgres::remove_staged(config)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for StagedAltmountGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(config) = self.0.take()
+            && let Err(error) = infinidysk_import::altmount::postgres::remove_staged(config)
+        {
+            tracing::warn!(
+                reason = %error,
+                "could not remove the temporary copy of the altmount PostgreSQL database"
+            );
+        }
+    }
+}
+
 async fn import_altmount_with_progress(
     db: &Db,
+    config: &Path,
     dir: &Path,
     seen_as: &Path,
     vars: &[(String, String)],
@@ -1825,11 +1858,27 @@ async fn import_altmount_with_progress(
     progress: impl Fn(infinidysk_import::Progress) + Sync,
 ) -> anyhow::Result<()> {
     tracing::info!(dir = %dir.display(), "importing or resuming the altmount install");
-    let survey = infinidysk_import::altmount::survey(dir, seen_as, &progress).await?;
-    anyhow::ensure!(
-        !survey.postgres,
-        "altmount PostgreSQL installs are not supported yet"
-    );
+    let (staged, staged_guard) = if let Some(dsn) = infinidysk_import::altmount::postgres_dsn(dir)?
+    {
+        let guard = StagedAltmountGuard::new(config);
+        Box::pin(copy_altmount_postgres(
+            config,
+            &dsn,
+            crate::database::LIMITS.stall,
+            &progress,
+        ))
+        .await?;
+        (
+            Some(config.join(infinidysk_import::altmount::postgres::STAGED)),
+            Some(guard),
+        )
+    } else {
+        infinidysk_import::altmount::postgres::remove_staged(config)?;
+        (None, None)
+    };
+    let survey =
+        infinidysk_import::altmount::survey_with_staged(dir, seen_as, staged.as_deref(), &progress)
+            .await?;
     anyhow::ensure!(
         survey.supported(),
         "the altmount database is too old to import; upgrade altmount to migration {} or later first",
@@ -1839,8 +1888,11 @@ async fn import_altmount_with_progress(
         !survey.strategy.eq_ignore_ascii_case("NONE"),
         "altmount import strategy NONE is not supported; switch altmount to SYMLINK or STRM first"
     );
-    let install = infinidysk_import::altmount::read_settings(dir, seen_as).await?;
-    let source_id = infinidysk_import::altmount::source_id(dir, seen_as).await?;
+    let install =
+        infinidysk_import::altmount::read_settings_with_staged(dir, seen_as, staged.as_deref())
+            .await?;
+    let source_id =
+        infinidysk_import::altmount::source_id_with_staged(dir, seen_as, staged.as_deref()).await?;
     let existing_cfg = db.config().await?;
     let resuming = existing_cfg
         .iter()
@@ -1916,10 +1968,11 @@ async fn import_altmount_with_progress(
         ))),
     )?);
     let queue_dir = env_var(vars, IMPORT_QUEUE_DIR_VAR).map(PathBuf::from);
-    let imported = infinidysk_import::altmount::apply_with_queue_dir(
+    let imported = infinidysk_import::altmount::apply_with_queue_dir_and_staged(
         dir,
         seen_as,
         queue_dir.as_deref(),
+        staged.as_deref(),
         db,
         &client,
         progress,
@@ -1998,7 +2051,17 @@ async fn import_altmount_with_progress(
     if imported.skipped_count > 0 {
         set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
     }
+    if survey.postgres && !db.is_postgres() {
+        tracing::info!(
+            "imported altmount's PostgreSQL database into infinidysk's SQLite database; \
+             move to PostgreSQL under Settings -> System -> Database if you want PostgreSQL here"
+        );
+    }
     let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // Before "done": a later import never runs again to remove it.
+    if let Some(guard) = staged_guard {
+        guard.remove()?;
+    }
     db.write_config(&set, &[ALTMOUNT_SOURCE_KEY]).await?;
     tracing::info!(
         files = imported.files,
@@ -2007,6 +2070,22 @@ async fn import_altmount_with_progress(
         "imported the altmount install"
     );
     Ok(())
+}
+
+/// Copies the altmount PostgreSQL tables; fails when no progress is reported for `stall`.
+async fn copy_altmount_postgres(
+    config: &Path,
+    dsn: &str,
+    stall: Duration,
+    progress: &(impl Fn(infinidysk_import::Progress) + Sync),
+) -> anyhow::Result<()> {
+    let beat = crate::database::Beat::new();
+    let report = |p| {
+        beat.touch();
+        progress(p);
+    };
+    let copy = infinidysk_import::altmount::postgres::stage(config, dsn, &report);
+    crate::database::watchdog(stall, &beat, async { Ok(copy.await?) }).await
 }
 
 /// Copies the 1.x PostgreSQL tables; fails when no progress is reported for `stall`.
@@ -4291,5 +4370,122 @@ providers:
         assert!(usage.exhausted());
 
         std::fs::remove_dir_all(work).unwrap();
+    }
+
+    #[test]
+    fn staged_altmount_guard_removes_snapshot_on_drop_and_explicit_remove() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-pg-guard-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let staged = dir.join(infinidysk_import::altmount::postgres::STAGED);
+        let tmp = dir.join("altmount-postgres-import.sqlite.tmp");
+
+        // Simulates an error, panic, or cancellation after staging: Drop deletes the snapshot.
+        {
+            let _guard = StagedAltmountGuard::new(&dir);
+            std::fs::write(&staged, b"secret-snapshot").unwrap();
+            std::fs::write(&tmp, b"partial").unwrap();
+        }
+        assert!(!staged.exists());
+        assert!(!tmp.exists());
+
+        // Normal completion calls remove() explicitly before writing "done".
+        let guard = StagedAltmountGuard::new(&dir);
+        std::fs::write(&staged, b"secret-snapshot").unwrap();
+        guard.remove().unwrap();
+        assert!(!staged.exists());
+
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn altmount_postgres_failed_import_removes_staged_snapshot() {
+        let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+            eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
+            return;
+        };
+        let name = format!("altmount_pg_fail_{}", Uuid::new_v4().simple());
+        let admin = sqlx::PgPool::connect(&base).await.unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
+            .execute(&admin)
+            .await
+            .unwrap();
+        let dsn = match base.rsplit_once('/') {
+            Some((prefix, rest)) => match rest.split_once('?') {
+                Some((_, query)) => format!("{prefix}/{name}?{query}"),
+                None => format!("{prefix}/{name}"),
+            },
+            None => format!("{base}/{name}"),
+        };
+        let outcome = tokio::spawn(async move {
+            let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+            sqlx::raw_sql(
+                "CREATE TABLE goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL);
+                 INSERT INTO goose_db_version (version_id, is_applied) VALUES (66, TRUE);
+                 CREATE TABLE users (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE, api_key TEXT);
+                 INSERT INTO users (user_id, is_admin, api_key) VALUES ('admin', TRUE, 'secret-key');
+                 CREATE TABLE system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                 CREATE TABLE system_stats (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
+                 CREATE TABLE import_history (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_name TEXT NOT NULL, file_size BIGINT, virtual_path TEXT NOT NULL, category TEXT, completed_at TIMESTAMPTZ);
+                 CREATE TABLE file_health (id BIGSERIAL PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL, last_checked TIMESTAMPTZ, scheduled_check_at TIMESTAMPTZ);
+                 CREATE TABLE import_queue (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_path TEXT NOT NULL, status TEXT NOT NULL, category TEXT, priority BIGINT NOT NULL DEFAULT 2, file_size BIGINT, created_at TIMESTAMPTZ);",
+            )
+            .execute(&pg)
+            .await
+            .unwrap();
+            pg.close().await;
+
+            let work = std::env::temp_dir().join(format!("infinidysk-am-pg-fail-{}", Uuid::new_v4()));
+            let src = work.join("altmount");
+            let config_dir = work.join("config");
+            std::fs::create_dir_all(src.join("metadata")).unwrap();
+            std::fs::create_dir_all(&config_dir).unwrap();
+            std::fs::write(
+                src.join("config.yaml"),
+                format!(
+                    "database:\n  type: postgres\n  dsn: '{dsn}'\n\
+                     metadata:\n  root_path: '/config/metadata'\n\
+                     import:\n  import_strategy: 'NONE'\n"
+                ),
+            )
+            .unwrap();
+
+            let db = Db::connect(&format!(
+                "sqlite:{}",
+                config_dir.join("infinidysk.sqlite").display()
+            ))
+            .await
+            .unwrap();
+            let cache = work.join("cache").to_string_lossy().into_owned();
+            let err = import_altmount_with_progress(
+                &db,
+                &config_dir,
+                &src,
+                Path::new("/config"),
+                &[],
+                &cache,
+                |_| {},
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("NONE is not supported"), "{err}");
+            assert!(
+                !config_dir
+                    .join(infinidysk_import::altmount::postgres::STAGED)
+                    .exists(),
+                "staged PostgreSQL snapshot must be deleted when import fails after copying"
+            );
+            std::fs::remove_dir_all(work).unwrap();
+        })
+        .await;
+        let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+            "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+        )))
+        .execute(&admin)
+        .await;
+        admin.close().await;
+        if let Err(error) = outcome {
+            std::panic::resume_unwind(error.into_panic());
+        }
+        dropped.expect("drop the test database");
     }
 }

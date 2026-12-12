@@ -6,20 +6,15 @@
 //! `Debug`-printed: they hold the password.
 
 use std::collections::HashMap;
-use std::fs::OpenOptions;
 use std::io;
-use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::time::Duration;
 
-use futures_util::TryStreamExt as _;
 use infinidysk_db::ConnectFailure;
-use sqlx::postgres::{PgArguments, PgConnectOptions, PgConnection, PgSslMode};
-use sqlx::query::Query;
-use sqlx::sqlite::{SqliteArguments, SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
-use sqlx::{AssertSqlSafe, ConnectOptions as _, Connection as _, Postgres, Row as _, Sqlite};
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+use sqlx::{ConnectOptions as _, Connection as _};
 
+use crate::pg_copy::{CopyError, CopyOptions, copy_tables_to_sqlite, remove_if_present};
 use crate::{Error, Progress, Stage};
 
 /// The copy, inside the C# `/config`. While it exists, the importer reads it in place of
@@ -38,21 +33,6 @@ const TABLES: [&str; 7] = [
 ];
 /// Npgsql's default `Timeout`; covers every connect attempt together.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
-const PROGRESS_ROWS: u64 = 1000;
-/// Copied text between progress reports, so large NZB rows still give a heartbeat.
-const PROGRESS_BYTES: usize = 16_000_000;
-/// The relation an unqualified name resolves to through `search_path`, fully qualified.
-const RELATION: &str = "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) \
-                        FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace \
-                        WHERE c.oid = to_regclass(quote_ident($1))";
-const COLUMNS: &str = "SELECT a.attname::text, format_type(a.atttypid, NULL) \
-                       FROM pg_attribute a WHERE a.attrelid = to_regclass(quote_ident($1)) \
-                       AND a.attnum > 0 AND NOT a.attisdropped ORDER BY a.attnum";
-/// The planner's row estimate for a table: instant, where `count(*)` scans the whole
-/// table and can outlast the stall watchdog. 0 when never analyzed; progress then
-/// grows the total with the rows copied.
-const ESTIMATE: &str = "SELECT greatest(c.reltuples, 0)::bigint FROM pg_class c \
-                        WHERE c.oid = to_regclass(quote_ident($1))";
 
 /// Why `DATABASE_CONNECTION_STRING` cannot be used. Never carries a value from it.
 #[derive(Debug, thiserror::Error)]
@@ -672,45 +652,6 @@ async fn connect(target: &Target) -> Result<PgConnection, Error> {
     }
 }
 
-/// How a column is read from PostgreSQL and stored in the copy.
-#[derive(Clone, Copy)]
-enum Kind {
-    Int,
-    Text,
-}
-
-/// The select expression, the SQLite type and the cell kind EF on SQLite uses.
-fn column(name: &str, data_type: &str) -> (String, &'static str, Kind) {
-    let c = ident(name);
-    match data_type {
-        "uuid" => (format!("upper({c}::text)"), "TEXT", Kind::Text),
-        "boolean" => (format!("{c}::int::int8"), "INTEGER", Kind::Int),
-        "smallint" | "integer" | "bigint" => (format!("{c}::int8"), "INTEGER", Kind::Int),
-        // `timestamp`: with sqlx's `DateStyle=ISO` this is EF's `yyyy-MM-dd HH:mm:ss.FFFFFFF`.
-        _ => (format!("{c}::text"), "TEXT", Kind::Text),
-    }
-}
-
-/// A quoted identifier, `"` doubled. Names come only from `TABLES` and the 1.x catalog.
-fn ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-fn dynamic_pg(sql: String) -> Query<'static, Postgres, PgArguments> {
-    sqlx::query(AssertSqlSafe(sql)).persistent(false)
-}
-
-fn dynamic_sqlite(sql: Arc<str>) -> Query<'static, Sqlite, SqliteArguments> {
-    sqlx::query(AssertSqlSafe(sql))
-}
-
-/// One table to copy: its qualified name and its columns.
-struct Table {
-    name: &'static str,
-    relation: String,
-    columns: Vec<(String, String)>,
-}
-
 /// Copies `TABLES` from the 1.x database into `config/STAGED` in one read-only snapshot,
 /// replacing an earlier copy. Reports [`Stage::Copying`] by rows.
 ///
@@ -741,119 +682,32 @@ pub async fn stage(
             .await?;
     }
 
-    let mut tables = Vec::with_capacity(TABLES.len());
-    let mut total: u64 = 0;
-    for name in TABLES {
-        progress(Progress::counting(Stage::Copying));
-        let relation: Option<String> = sqlx::query_scalar(RELATION)
-            .bind(name)
-            .fetch_optional(&mut pg)
-            .await?;
-        let relation = relation.ok_or(Error::MissingTable(name))?;
-        let columns: Vec<(String, String)> = sqlx::query_as(COLUMNS)
-            .bind(name)
-            .fetch_all(&mut pg)
-            .await?;
-        let rows: i64 = sqlx::query_scalar(ESTIMATE)
-            .bind(name)
-            .fetch_one(&mut pg)
-            .await?;
-        total += u64::try_from(rows).unwrap_or_default();
-        tables.push(Table {
-            name,
-            relation,
-            columns,
-        });
-    }
-    progress(Progress::at(Stage::Copying, 0, total));
-
-    let tmp = config.join(STAGED_TMP);
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(&tmp)
-        .map_err(Error::Stage)?;
-    let mut copy = SqliteConnectOptions::new()
-        .filename(&tmp)
-        .journal_mode(SqliteJournalMode::Off)
-        .synchronous(SqliteSynchronous::Off)
-        .connect()
-        .await?;
-    sqlx::raw_sql("BEGIN").execute(&mut copy).await?;
-
-    let mut done: u64 = 0;
-    let mut bytes: usize = 0;
-    for table in &tables {
-        let mapped: Vec<_> = table
-            .columns
-            .iter()
-            .map(|(name, data_type)| (name, column(name, data_type)))
-            .collect();
-        let definition = mapped
-            .iter()
-            .map(|(name, (_, sqlite_type, _))| format!("{} {sqlite_type}", ident(name)))
-            .collect::<Vec<_>>()
-            .join(", ");
-        sqlx::raw_sql(AssertSqlSafe(format!(
-            "CREATE TABLE {} ({definition})",
-            ident(table.name)
-        )))
-        .execute(&mut copy)
-        .await?;
-        let placeholders = (1..=mapped.len())
-            .map(|i| format!("${i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let insert: Arc<str> =
-            format!("INSERT INTO {} VALUES ({placeholders})", ident(table.name)).into();
-        let kinds: Vec<Kind> = mapped.iter().map(|(_, (_, _, kind))| *kind).collect();
-        let select = mapped
-            .iter()
-            .map(|(_, (expr, _, _))| expr.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let select = dynamic_pg(format!("SELECT {select} FROM {}", table.relation));
-        let mut rows = select.fetch(&mut pg);
-        while let Some(row) = rows.try_next().await? {
-            let mut insert = dynamic_sqlite(Arc::clone(&insert));
-            for (i, kind) in kinds.iter().enumerate() {
-                insert = match kind {
-                    Kind::Int => insert.bind(row.try_get::<Option<i64>, _>(i)?),
-                    Kind::Text => {
-                        let text: Option<String> = row.try_get(i)?;
-                        bytes += text.as_ref().map_or(0, String::len);
-                        insert.bind(text)
-                    }
-                };
-            }
-            insert.execute(&mut copy).await?;
-            done += 1;
-            if done.is_multiple_of(PROGRESS_ROWS) || bytes >= PROGRESS_BYTES {
-                bytes = 0;
-                progress(Progress::at(Stage::Copying, done, total.max(done)));
-            }
-        }
-    }
-
-    sqlx::raw_sql("COMMIT").execute(&mut copy).await?;
-    copy.close().await?;
-    pg.close().await?;
-    std::fs::rename(&tmp, config.join(STAGED)).map_err(Error::Stage)?;
-    progress(Progress::at(Stage::Copying, done, total.max(done)));
-    tracing::info!(rows = done, "C# import: 1.x PostgreSQL tables copied");
+    let copied = copy_tables_to_sqlite(
+        &mut pg,
+        &config.join(STAGED),
+        &config.join(STAGED_TMP),
+        CopyOptions {
+            tables: &TABLES,
+            uuid_uppercase: true,
+            log_label: "C# import: 1.x PostgreSQL tables copied",
+        },
+        progress,
+    )
+    .await
+    .map_err(|err| match err {
+        CopyError::MissingTable(name) => Error::MissingTable(name),
+        CopyError::Db(error) => Error::Db(error),
+        CopyError::Stage(error) => Error::Stage(error),
+    });
+    let _ = pg.close().await;
+    copied?;
     Ok(())
 }
 
 /// Deletes the copy and a partial one; nothing when absent.
 pub fn remove_staged(config: &Path) -> Result<(), Error> {
     for name in [STAGED, STAGED_TMP] {
-        match std::fs::remove_file(config.join(name)) {
-            Err(error) if error.kind() != io::ErrorKind::NotFound => {
-                return Err(Error::Stage(error));
-            }
-            _ => {}
-        }
+        remove_if_present(&config.join(name)).map_err(Error::Stage)?;
     }
     Ok(())
 }
@@ -861,7 +715,7 @@ pub fn remove_staged(config: &Path) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use std::process::Command;
-    use std::sync::Mutex;
+    use std::sync::{Arc, Mutex};
 
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
     use tokio::net::{TcpListener, TcpStream};

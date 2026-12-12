@@ -48,13 +48,15 @@ pub struct Api {
     pub key_override: String,
 }
 
-#[derive(Debug, Default, Deserialize)]
+/// No `Debug`: `dsn` holds PostgreSQL credentials.
+#[derive(Default, Deserialize)]
 #[serde(default)]
 pub struct Database {
     /// `sqlite` (also when empty) or `postgres`.
     #[serde(rename = "type")]
     pub kind: String,
     pub path: String,
+    pub dsn: String,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -172,6 +174,11 @@ impl Config {
     #[must_use]
     pub fn database_path(&self) -> &str {
         non_empty(&self.database.path).unwrap_or(DEFAULT_DATABASE)
+    }
+
+    #[must_use]
+    pub fn database_dsn(&self) -> Option<&str> {
+        non_empty(&self.database.dsn)
     }
 
     #[must_use]

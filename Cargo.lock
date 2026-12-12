@@ -1641,6 +1641,7 @@ dependencies = [
 name = "infinidysk-import"
 version = "0.0.0"
 dependencies = [
+ "aes",
  "base64 0.23.1",
  "flate2",
  "futures-util",
@@ -1655,6 +1656,7 @@ dependencies = [
  "infinidysk-vfs",
  "jiff 1.1.1",
  "nix",
+ "percent-encoding",
  "prost",
  "serde",
  "serde-saphyr",
