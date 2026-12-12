@@ -12,6 +12,7 @@ use std::str::FromStr as _;
 use std::time::Duration;
 
 use infinidysk_db::ConnectFailure;
+use percent_encoding::percent_decode_str;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
 use sqlx::{ConnectOptions as _, Connection as _};
 use uuid::Uuid;
@@ -91,7 +92,13 @@ fn filter_url_params(url: &str) -> Result<(String, bool), Error> {
     let mut kept = Vec::new();
     let mut root_cert = false;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
-        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        // `SQLx` reads form-urlencoded names, so `application%5Fname` is `application_name`.
+        let raw = pair
+            .split_once('=')
+            .map_or(pair, |(k, _)| k)
+            .replace('+', " ");
+        let key = percent_decode_str(&raw).decode_utf8_lossy();
+        let key = key.as_ref();
         if IGNORED_KEYS.contains(&key) {
             continue;
         }
@@ -411,6 +418,20 @@ mod tests {
         .unwrap();
         assert_eq!(opts.get_application_name(), Some("importer"));
         assert!(matches!(opts.get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn url_parameter_names_are_checked_after_decoding() {
+        let opts =
+            parse_dsn("postgres://u@localhost/altmount?application%5Fname=importer").unwrap();
+        assert_eq!(opts.get_application_name(), Some("importer"));
+        let mode = parse_dsn("postgres://u@localhost/a?sslmode=require&ssl%72ootcert=/ca.pem")
+            .unwrap()
+            .get_ssl_mode();
+        assert!(matches!(mode, PgSslMode::VerifyCa));
+        assert!(parse_dsn("postgres://u@localhost/a?connect%5Ftimeout=5").is_ok());
+        let err = parse_dsn("postgres://u@localhost/a?ssl%70assword=hunter2").unwrap_err();
+        assert!(matches!(err, Error::PostgresDsn));
     }
 
     #[test]

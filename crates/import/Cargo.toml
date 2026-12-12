@@ -19,6 +19,7 @@ infinidysk-nntp.workspace = true
 infinidysk-queue.workspace = true
 jiff.workspace = true
 nix = { workspace = true, features = ["fs"] }
+percent-encoding.workspace = true
 prost.workspace = true
 serde.workspace = true
 serde-saphyr.workspace = true
