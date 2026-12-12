@@ -1308,7 +1308,10 @@ async fn probe_nested(
     }
     let mut cache = HashMap::new();
     if !any_aes {
-        let mut all_segs = Vec::new();
+        // Probe each source on its own: two sources can pick articles from different
+        // volumes that look adjacent, and one probe run would treat them as one volume.
+        let mut parts: Vec<FilePart> = Vec::new();
+        let mut total_data = 0u64;
         for src in &sources {
             let end = src
                 .inner_offset
@@ -1316,26 +1319,25 @@ async fn probe_nested(
                 .ok_or_else(|| ProbeError::permanent("nested source offset overflow"))?;
             let sliced =
                 slice_segs(&src.outer, src.inner_offset, end).map_err(ProbeError::permanent)?;
-            if all_segs
-                .len()
-                .checked_add(sliced.len())
-                .is_none_or(|n| n > MAX_SEGMENTS)
-            {
-                return Err(ProbeError::permanent("the file has too many segments"));
+            let missing = placeholder_missing(&sliced);
+            let (src_parts, src_data) = probe_multipart_parts(
+                &sliced,
+                flat.is_some(),
+                &missing,
+                client,
+                &mut cache,
+                fetched,
+                provider_errors,
+            )
+            .await?;
+            if let Some(last) = parts.last_mut() {
+                last.split_after = true;
             }
-            all_segs.extend(sliced);
+            parts.extend(src_parts);
+            total_data = total_data
+                .checked_add(src_data)
+                .ok_or_else(|| ProbeError::permanent("file size overflow"))?;
         }
-        let missing = placeholder_missing(&all_segs);
-        let (parts, total_data) = probe_multipart_parts(
-            &all_segs,
-            flat.is_some(),
-            &missing,
-            client,
-            &mut cache,
-            fetched,
-            provider_errors,
-        )
-        .await?;
         if total_data != file_size {
             return Err(ProbeError::permanent(
                 "probed slices do not add up to the file size",

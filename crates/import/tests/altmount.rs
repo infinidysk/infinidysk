@@ -1665,6 +1665,73 @@ async fn aes_archive_members_and_nested_aes_read_byte_for_byte_through_vfs() {
 }
 
 #[tokio::test]
+async fn plain_nested_sources_from_different_volumes_probe_separately() {
+    // Each source takes the first whole article of its own three-article volume. The two
+    // articles look adjacent, but they belong to different volumes.
+    let vol1 = Corpus::generate(61, 3, ARTICLE).data[..3 * ARTICLE - 10].to_vec();
+    let vol2 = Corpus::generate(62, 3, ARTICLE).data[..3 * ARTICLE - 20].to_vec();
+    let expected = [&vol1[..ARTICLE], &vol2[..ARTICLE]].concat();
+    let server = LoopbackServer::start(
+        [
+            post("nv1", "a.bin", &vol1, ARTICLE),
+            post("nv2", "b.bin", &vol2, ARTICLE),
+        ]
+        .concat(),
+    )
+    .await
+    .unwrap();
+    let client = loopback_client(&server);
+
+    let dir = install().await;
+    std::fs::remove_dir_all(dir.join("metadata")).unwrap();
+    std::fs::create_dir_all(dir.join("metadata/tv/nested")).unwrap();
+    let mut m = Vec::new();
+    pb::field_varint(&mut m, 1, expected.len() as u64);
+    for (prefix, vol) in [("nv1", &vol1), ("nv2", &vol2)] {
+        let mut ns = Vec::new();
+        for i in 0..3 {
+            let len = (vol.len() - i * ARTICLE).min(ARTICLE) as u64;
+            let seg = pb::seg_data(&format!("{prefix}-{i}@loopback"), len, 0, len - 1);
+            pb::field_bytes(&mut ns, 1, &seg);
+        }
+        pb::field_varint(&mut ns, 5, ARTICLE as u64);
+        pb::field_bytes(&mut m, 15, &ns);
+    }
+    std::fs::write(dir.join("metadata/tv/nested/1.mkv.meta"), &m).unwrap();
+
+    let db = Db::connect(&format!(
+        "sqlite:{}",
+        dir.join("infinidysk.sqlite").display()
+    ))
+    .await
+    .unwrap();
+    let imported = apply(&dir, Path::new(DEFAULT_SEEN_AS), &db, &client)
+        .await
+        .unwrap();
+    assert_eq!(imported.files, 1);
+
+    let vfs = Vfs::new(
+        db,
+        Arc::clone(&client),
+        Budget::new(1 << 20),
+        1 << 20,
+        "/mnt/dysk/",
+    )
+    .with_cache(Arc::new(Cache::new(true, 1 << 20)));
+    let node = vfs
+        .lookup("/content/tv/nested/1.mkv")
+        .await
+        .unwrap()
+        .unwrap();
+    for start in [0, ARTICLE - 1, ARTICLE, expected.len() - 1] {
+        let got = read_from(&vfs, &node, start).await;
+        assert!(got == expected[start..], "from {start}");
+    }
+
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[tokio::test]
 async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
     let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
         eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
