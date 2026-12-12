@@ -111,7 +111,9 @@ async fn open_source_db(
     progress: &(dyn Fn(Progress) + Sync),
 ) -> Result<SourceDb, Error> {
     if config.postgres() {
-        if let Some(staged_path) = staged.filter(|p| p.is_file()) {
+        // A supplied snapshot is the one the caller validated: never fall back to live
+        // data when it is gone (`SourceDb::open` fails on a missing file).
+        if let Some(staged_path) = staged {
             SourceDb::open(staged_path).await
         } else {
             let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;

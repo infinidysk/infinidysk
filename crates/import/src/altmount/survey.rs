@@ -283,7 +283,7 @@ pub async fn survey_with_staged(
         ..Survey::default()
     };
     if s.postgres {
-        if let Some(staged_path) = staged.filter(|p| p.is_file()) {
+        if let Some(staged_path) = staged {
             database(&mut s, staged_path).await?;
         } else {
             let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;
