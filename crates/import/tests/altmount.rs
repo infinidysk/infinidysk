@@ -1753,12 +1753,16 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
     .await;
     admin.close().await;
     if let Err(error) = outcome {
+        if let Err(drop_error) = &dropped {
+            eprintln!("could not drop the test database {name}: {drop_error}");
+        }
         std::panic::resume_unwind(error.into_panic());
     }
     dropped.expect("drop the test database");
 }
 
-/// `url` with its database path set to `name`; the query string (which may hold a `/`) is
+/// `url` with its database path set to `name`. A `dbname` or `database` query option is
+/// dropped (`SQLx` applies it after the path); other options (which may hold a `/`) are
 /// kept as is.
 fn with_database(url: &str, name: &str) -> String {
     let (base, query) = url
@@ -1768,7 +1772,20 @@ fn with_database(url: &str, name: &str) -> String {
     let prefix = base[authority..]
         .find('/')
         .map_or(base, |i| &base[..authority + i]);
-    match query {
+    let query = query.map(|query| {
+        query
+            .split('&')
+            .filter(|pair| {
+                let raw = pair.split_once('=').map_or(*pair, |(k, _)| k);
+                let key = percent_encoding::percent_decode_str(&raw.replace('+', " "))
+                    .decode_utf8_lossy()
+                    .into_owned();
+                key != "dbname" && key != "database"
+            })
+            .collect::<Vec<_>>()
+            .join("&")
+    });
+    match query.filter(|q| !q.is_empty()) {
         Some(query) => format!("{prefix}/{name}?{query}"),
         None => format!("{prefix}/{name}"),
     }
@@ -1785,6 +1802,17 @@ fn with_database_replaces_only_the_path() {
         "postgres://u@h:5432/t"
     );
     assert_eq!(with_database("postgres://u@h/", "t"), "postgres://u@h/t");
+    assert_eq!(
+        with_database(
+            "postgres://u@h/postgres?dbname=postgres&application_name=a&d%61tabase=x",
+            "t"
+        ),
+        "postgres://u@h/t?application_name=a"
+    );
+    assert_eq!(
+        with_database("postgres://u@h/postgres?dbname=postgres", "t"),
+        "postgres://u@h/t"
+    );
 }
 
 /// Removes a test directory when the test ends, also when an assertion unwinds, so the
@@ -1845,16 +1873,30 @@ async fn postgres_install_imports(dsn: String, name: String) {
         cfg.contains(sqlite),
         "the fixture's database section changed"
     );
+    // A single-quoted YAML scalar doubles each apostrophe.
+    let yaml_dsn = dsn.replace('\'', "''");
     let cfg = cfg.replace(
         sqlite,
-        &format!("database:\n  type: postgres\n  dsn: '{dsn}'\n"),
+        &format!("database:\n  type: postgres\n  dsn: '{yaml_dsn}'\n"),
     );
+    // Only this user may read the config before it holds the DSN's credentials.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(
+            dir.join("config.yaml"),
+            std::fs::Permissions::from_mode(0o600),
+        )
+        .unwrap();
+    }
     std::fs::write(dir.join("config.yaml"), cfg).unwrap();
-    assert_eq!(
+    // No `assert_eq!`: its message would print the DSN's password.
+    assert!(
         infinidysk_import::altmount::postgres_dsn(&dir)
             .unwrap()
-            .as_deref(),
-        Some(dsn.as_str())
+            .as_deref()
+            == Some(dsn.as_str()),
+        "the DSN must read back unchanged from config.yaml"
     );
     std::fs::remove_file(dir.join("altmount.db")).unwrap();
     let _ = std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta"));
