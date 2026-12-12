@@ -1743,15 +1743,9 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
         .execute(&admin)
         .await
         .unwrap();
-    let dsn = match base.rsplit_once('/') {
-        Some((prefix, rest)) => match rest.split_once('?') {
-            Some((_, query)) => format!("{prefix}/{name}?{query}"),
-            None => format!("{prefix}/{name}"),
-        },
-        None => format!("{base}/{name}"),
-    };
+    let dsn = with_database(&base, &name);
     // On its own task, so a failed assertion still drops the database below.
-    let outcome = tokio::spawn(postgres_install_imports(dsn)).await;
+    let outcome = tokio::spawn(postgres_install_imports(dsn, name.clone())).await;
     let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
         "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
     )))
@@ -1764,8 +1758,55 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
     dropped.expect("drop the test database");
 }
 
-async fn postgres_install_imports(dsn: String) {
+/// `url` with its database path set to `name`; the query string (which may hold a `/`) is
+/// kept as is.
+fn with_database(url: &str, name: &str) -> String {
+    let (base, query) = url
+        .split_once('?')
+        .map_or((url, None), |(b, q)| (b, Some(q)));
+    let authority = base.find("://").map_or(0, |i| i + 3);
+    let prefix = base[authority..]
+        .find('/')
+        .map_or(base, |i| &base[..authority + i]);
+    match query {
+        Some(query) => format!("{prefix}/{name}?{query}"),
+        None => format!("{prefix}/{name}"),
+    }
+}
+
+#[test]
+fn with_database_replaces_only_the_path() {
+    assert_eq!(
+        with_database("postgres://u@h/postgres?application_name=a/b", "t"),
+        "postgres://u@h/t?application_name=a/b"
+    );
+    assert_eq!(
+        with_database("postgres://u@h:5432", "t"),
+        "postgres://u@h:5432/t"
+    );
+    assert_eq!(with_database("postgres://u@h/", "t"), "postgres://u@h/t");
+}
+
+/// Removes a test directory when the test ends, also when an assertion unwinds, so the
+/// `config.yaml` holding the DSN does not stay behind.
+struct RemoveDirOnDrop(PathBuf);
+
+impl Drop for RemoveDirOnDrop {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn postgres_install_imports(dsn: String, name: String) {
     let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+    let current: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pg)
+        .await
+        .unwrap();
+    assert_eq!(
+        current, name,
+        "the fixture must not write to the base database"
+    );
     // Place all altmount tables in a non-public schema so this test exercises `search_path`
     // end-to-end across survey, staging, apply, and rollback key lookup.
     sqlx::raw_sql(
@@ -1796,6 +1837,7 @@ async fn postgres_install_imports(dsn: String) {
     };
 
     let dir = install().await;
+    let _dir_guard = RemoveDirOnDrop(dir.clone());
     // Switch config.yaml to PostgreSQL, then remove the SQLite database file.
     let sqlite = "database:\n  path: '/config/altmount.db'\n";
     let cfg = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
@@ -1832,6 +1874,7 @@ async fn postgres_install_imports(dsn: String) {
     );
 
     let stage_dir = std::env::temp_dir().join(format!("infinidysk-am-pg-stage-{}", ItemId::new()));
+    let _stage_guard = RemoveDirOnDrop(stage_dir.clone());
     std::fs::create_dir_all(&stage_dir).unwrap();
     infinidysk_import::altmount::postgres::stage(&stage_dir, &dsn, &|_| {})
         .await
@@ -1877,7 +1920,4 @@ async fn postgres_install_imports(dsn: String) {
 
     infinidysk_import::altmount::postgres::remove_staged(&stage_dir).unwrap();
     assert!(!staged_path.exists());
-
-    let _ = std::fs::remove_dir_all(&stage_dir);
-    let _ = std::fs::remove_dir_all(&dir);
 }
