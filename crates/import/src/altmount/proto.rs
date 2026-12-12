@@ -32,10 +32,20 @@ pub struct NestedSegmentSource {
     pub segments: Vec<SegmentData>,
     #[prost(bytes = "vec", tag = "2")]
     pub aes_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub aes_iv: Vec<u8>,
     #[prost(int64, tag = "4")]
     pub inner_offset: i64,
     #[prost(int64, tag = "5")]
     pub inner_length: i64,
+    #[prost(int64, tag = "6")]
+    pub inner_volume_size: i64,
+    /// 1-based index into `FileMetadata::shared_outer_sources`; 0 means inline.
+    #[prost(int32, tag = "7")]
+    pub shared_outer_source_index: i32,
+    /// v3 segment refs against the shared [`NzbStore`].
+    #[prost(message, repeated, tag = "8")]
+    pub segment_refs: Vec<SegmentRef>,
 }
 
 #[derive(Clone, PartialEq, Eq, Message)]
@@ -69,6 +79,10 @@ pub struct FileMetadata {
     /// v1: the segments, inline.
     #[prost(message, repeated, tag = "9")]
     pub segment_data: Vec<SegmentData>,
+    #[prost(bytes = "vec", tag = "10")]
+    pub aes_key: Vec<u8>,
+    #[prost(bytes = "vec", tag = "11")]
+    pub aes_iv: Vec<u8>,
     #[prost(int64, tag = "12")]
     pub release_date: i64,
     /// An id kept from an nzbdav install; a `.meta.id` sidecar overrides it.
@@ -76,6 +90,9 @@ pub struct FileMetadata {
     pub nzbdav_id: String,
     #[prost(message, repeated, tag = "15")]
     pub nested_sources: Vec<NestedSegmentSource>,
+    /// Deduplicated outer sources referenced by 1-based `shared_outer_source_index`.
+    #[prost(message, repeated, tag = "16")]
+    pub shared_outer_sources: Vec<NestedSegmentSource>,
     #[prost(message, repeated, tag = "17")]
     pub clip_boundaries: Vec<ClipBoundary>,
     /// v3: the shared [`NzbStore`] the refs and runs index.

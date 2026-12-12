@@ -5,19 +5,22 @@
 //! file's segments in order, each with the inclusive range of its decoded bytes the
 //! file uses.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
+use infinidysk_core::crypt::{BLOCK, ChainError, Chains, Crypt, Key};
+use infinidysk_core::{
+    ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments, Slice, SlicedFile,
+};
 use infinidysk_nntp::{Body, Client, Workload};
 use prost::Message as _;
 
 use super::proto::{
-    ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata, NzbStore,
-    SegmentData, SegmentRef, SegmentRun,
+    ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata,
+    NestedSegmentSource, NzbStore, SegmentData, SegmentRef, SegmentRun,
 };
 use super::{MAX_FILE, Paths, read_limited};
 
@@ -35,10 +38,12 @@ const MAX_PROTO_FIELDS: usize = MAX_SEGMENTS + 4096;
 const MAX_ID_BYTES: usize = 64 << 20;
 /// Maximum article probe attempts per segment run before treating a dead file as unreadable.
 const MAX_PROBE_ATTEMPTS: usize = 5;
+/// Maximum decoded article bodies cached during a single file's probe pass.
+const MAX_BODY_CACHE: usize = 8;
 
-/// Counts fields in a protobuf wire buffer (and optionally one nested level of a given
-/// length-delimited tag) without allocating, rejecting inputs past `MAX_PROTO_FIELDS`.
-fn check_proto_budget(mut buf: &[u8], nested_tag: Option<u32>) -> Result<(), &'static str> {
+/// Counts fields in a protobuf wire buffer (and optionally one nested level of given
+/// length-delimited tags) without allocating, rejecting inputs past `MAX_PROTO_FIELDS`.
+fn check_proto_budget(mut buf: &[u8], nested_tags: &[u32]) -> Result<(), &'static str> {
     let mut fields = 0usize;
     let ctx = prost::encoding::DecodeContext::default();
     while !buf.is_empty() {
@@ -48,7 +53,7 @@ fn check_proto_budget(mut buf: &[u8], nested_tag: Option<u32>) -> Result<(), &'s
         if fields > MAX_PROTO_FIELDS {
             return Err("the file has too many segments");
         }
-        if nested_tag == Some(tag) && wire_type == prost::encoding::WireType::LengthDelimited {
+        if nested_tags.contains(&tag) && wire_type == prost::encoding::WireType::LengthDelimited {
             let len = prost::encoding::decode_varint(&mut buf)
                 .ok()
                 .and_then(|n| usize::try_from(n).ok())
@@ -80,13 +85,12 @@ pub enum Format {
     V3,
 }
 
-/// Why a file is not carried over yet.
+/// Why a file is not carried over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Skip {
     RcloneCrypt,
     HeaderEncryption,
-    Aes,
-    Nested,
+    MixedNested,
     Clips,
 }
 
@@ -96,8 +100,7 @@ impl Skip {
         match self {
             Self::RcloneCrypt => "rclone crypt",
             Self::HeaderEncryption => "header encryption",
-            Self::Aes => "AES-encrypted archive member (not yet supported)",
-            Self::Nested => "archive inside an archive (not yet supported)",
+            Self::MixedNested => "archive mixing encrypted and unencrypted nested sources",
             Self::Clips => "disc image joined from several clips",
         }
     }
@@ -295,7 +298,7 @@ impl Stores {
         }
         let compressed = read_limited(path, MAX_FILE).map_err(|e| store_io(&e, MISSING))?;
         let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
-        check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
+        check_proto_budget(&raw, &[1]).map_err(|_| "the shared store is too large")?;
         let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
         let flat = Arc::new(Flat::new(store)?);
         self.last = Some((path.to_owned(), Arc::clone(&flat)));
@@ -322,26 +325,465 @@ pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
         Some(body) => (Format::V3, body),
         None => (Format::V1, bytes.as_slice()),
     };
-    check_proto_budget(body, None)?;
+    check_proto_budget(body, &[15, 16])?;
     let meta = FileMetadata::decode(body).map_err(|_| BAD)?;
     Ok((format, meta))
+}
+
+fn parse_aes_key(bytes: &[u8]) -> Result<Key, &'static str> {
+    match bytes.len() {
+        16 => Ok(Key::Aes128(bytes.try_into().expect("length checked == 16"))),
+        32 => Ok(Key::Aes256(bytes.try_into().expect("length checked == 32"))),
+        _ => Err("unsupported AES key size"),
+    }
+}
+
+fn parse_aes_iv(bytes: &[u8]) -> Result<[u8; BLOCK], &'static str> {
+    bytes
+        .try_into()
+        .map_err(|_| "invalid AES initialization vector size")
+}
+
+/// One resolved `NestedSegmentSource` after expanding `shared_outer_sources` and
+/// mapping v1 inline segments or v3 `segment_refs` into [`Seg`]s.
+struct ResolvedNested {
+    outer: Vec<Seg>,
+    aes_key: Vec<u8>,
+    aes_iv: Vec<u8>,
+    inner_offset: u64,
+    inner_length: u64,
+}
+
+fn load_store(
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+) -> Result<Arc<Flat>, StoreError> {
+    const OUTSIDE: &str = "its shared store is outside the altmount folder";
+    let path = paths
+        .resolve_local(&meta.store_ref)
+        .map_err(|e| store_io(&e, "its shared store could not be read"))?
+        .ok_or(OUTSIDE)?;
+    stores.get(&path)
+}
+
+/// Expands `meta.nested_sources` (resolving any 1-based `shared_outer_source_index`),
+/// validates byte bounds against `meta.file_size` and `inner_volume_size`, and resolves
+/// each source's outer segments within the shared segment and id-byte budgets.
+fn expand_nested_sources(
+    format: Format,
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+) -> Result<(Vec<ResolvedNested>, Option<Arc<Flat>>), StoreError> {
+    const SIZE: &str = "nested source ranges do not add up to the file size";
+    const OUTER: &str = "nested source references missing shared outer source";
+    let file_size = u64::try_from(meta.file_size).map_err(|_| SIZE)?;
+
+    let needs_store = format == Format::V3
+        && !meta.store_ref.is_empty()
+        && (meta
+            .nested_sources
+            .iter()
+            .any(|ns| !ns.segment_refs.is_empty())
+            || meta
+                .shared_outer_sources
+                .iter()
+                .any(|ns| !ns.segment_refs.is_empty()));
+    let flat = if needs_store {
+        Some(load_store(meta, stores, paths)?)
+    } else {
+        None
+    };
+
+    let mut total_segs = 0usize;
+    let mut id_bytes = 0usize;
+    let mut total_len = 0u64;
+    let mut out = Vec::with_capacity(meta.nested_sources.len());
+
+    for ns in &meta.nested_sources {
+        let inner_offset = u64::try_from(ns.inner_offset).map_err(|_| SIZE)?;
+        let inner_length = u64::try_from(ns.inner_length).map_err(|_| SIZE)?;
+        if inner_length == 0 {
+            continue;
+        }
+        let shared: Option<&NestedSegmentSource> = if ns.shared_outer_source_index == 0 {
+            None
+        } else {
+            let idx = usize::try_from(ns.shared_outer_source_index - 1)
+                .ok()
+                .filter(|&i| i < meta.shared_outer_sources.len())
+                .ok_or(OUTER)?;
+            Some(&meta.shared_outer_sources[idx])
+        };
+        let (raw_segs, raw_refs, aes_key, aes_iv, vol_size_raw) = match shared {
+            Some(s) => (
+                &s.segments,
+                &s.segment_refs,
+                &s.aes_key,
+                &s.aes_iv,
+                if ns.inner_volume_size == 0 {
+                    s.inner_volume_size
+                } else {
+                    ns.inner_volume_size
+                },
+            ),
+            None => (
+                &ns.segments,
+                &ns.segment_refs,
+                &ns.aes_key,
+                &ns.aes_iv,
+                ns.inner_volume_size,
+            ),
+        };
+        let plain_end = inner_offset.checked_add(inner_length).ok_or(SIZE)?;
+        if vol_size_raw < 0 {
+            return Err(SIZE.into());
+        }
+        if vol_size_raw > 0 {
+            let vol_size = u64::try_from(vol_size_raw).map_err(|_| SIZE)?;
+            if plain_end > vol_size {
+                return Err(SIZE.into());
+            }
+        }
+        let outer = if raw_refs.is_empty() {
+            total_segs = total_segs
+                .checked_add(raw_segs.len())
+                .filter(|&n| n <= MAX_SEGMENTS)
+                .ok_or("the file has too many segments")?;
+            inline_with_budget(raw_segs, &mut id_bytes)?
+        } else {
+            let flat_ref = flat
+                .as_deref()
+                .ok_or("nested segment refs require a shared store")?;
+            total_segs = total_segs
+                .checked_add(raw_refs.len())
+                .filter(|&n| n <= MAX_SEGMENTS)
+                .ok_or("the file has too many segments")?;
+            let mut segs = Vec::with_capacity(raw_refs.len());
+            for r in raw_refs {
+                segs.push(flat_ref.by_ref(r, &mut id_bytes)?);
+            }
+            segs
+        };
+        if outer.is_empty() {
+            return Err("the file has no segments".into());
+        }
+        total_len = total_len.checked_add(inner_length).ok_or(SIZE)?;
+        out.push(ResolvedNested {
+            outer,
+            aes_key: aes_key.clone(),
+            aes_iv: aes_iv.clone(),
+            inner_offset,
+            inner_length,
+        });
+    }
+    if out.is_empty() {
+        return Err("the file has no segments".into());
+    }
+    if total_len != file_size {
+        return Err(SIZE.into());
+    }
+    Ok((out, flat))
+}
+
+/// Slices a segment list to the half-open byte range `[start..end)` of its concatenated
+/// usable bytes.
+fn slice_segs(segs: &[Seg], start: u64, end: u64) -> Result<Vec<Seg>, &'static str> {
+    const BOUNDS: &str = "nested source range exceeds outer segments";
+    if start >= end {
+        return Err(BOUNDS);
+    }
+    let mut out = Vec::new();
+    let mut pos = 0u64;
+    for s in segs {
+        let len = s.len();
+        let next = pos.checked_add(len).ok_or(BOUNDS)?;
+        if next > start && pos < end {
+            let lo = start.saturating_sub(pos);
+            let hi = (end - pos).min(len);
+            let mut cut = s.clone();
+            cut.start = s.start + lo;
+            cut.end = s.start + hi - 1;
+            out.push(cut);
+        }
+        pos = next;
+        if pos >= end {
+            break;
+        }
+    }
+    if pos < end || out.is_empty() {
+        return Err(BOUNDS);
+    }
+    Ok(out)
+}
+
+enum V3Part {
+    Uniform(u32),
+    TrailingOnly,
+    Probe,
+}
+
+impl V3Part {
+    const fn hint(self) -> Option<u32> {
+        match self {
+            Self::Uniform(p) => Some(p),
+            Self::TrailingOnly | Self::Probe => None,
+        }
+    }
+}
+
+/// Uniform article size of `segs` against `flat` (all non-last segments equal `part`, all
+/// last segments `<= part`), or [`V3Part::Probe`] if probing is needed.
+fn uniform_v3_part(segs: &[Seg], flat: &Flat) -> V3Part {
+    if !segs.iter().all(|s| s.decoded && s.at.is_some()) {
+        return V3Part::Probe;
+    }
+    let last = |s: &Seg| {
+        s.at.is_some_and(|(e, i)| usize::try_from(i).is_ok_and(|i| i + 1 == flat.entry_len(e)))
+    };
+    let mut parts_sizes = segs.iter().filter(|s| !last(s)).map(|s| s.size);
+    let part = parts_sizes.next();
+    if part.is_some_and(|p| parts_sizes.any(|s| s != p))
+        || segs
+            .iter()
+            .any(|s| last(s) && part.is_some_and(|p| s.size > p))
+    {
+        return V3Part::Probe;
+    }
+    match part {
+        Some(p) => V3Part::Uniform(p),
+        None => V3Part::TrailingOnly,
+    }
+}
+
+/// Builds offline v3 [`FilePart`]s when every segment has a known decoded size and
+/// uniform volume article size (`part_hint` supplies the article size when a slice lies
+/// solely in a volume's final segment). Returns `None` when probing is required.
+fn build_v3_parts(
+    segs: &[Seg],
+    flat: &Flat,
+    missing: &[u32],
+    part_hint: Option<u32>,
+) -> Option<Vec<FilePart>> {
+    let part = match uniform_v3_part(segs, flat) {
+        V3Part::Uniform(p) => Some(p),
+        V3Part::TrailingOnly => part_hint,
+        V3Part::Probe => return None,
+    };
+    let mut runs: Vec<Vec<(usize, &Seg)>> = Vec::new();
+    for (i, s) in segs.iter().enumerate() {
+        let joins = runs.last().and_then(|r| r.last()).is_some_and(|(_, prev)| {
+            s.start == 0
+                && prev.end + 1 == u64::from(prev.size)
+                && matches!((prev.at, s.at), (Some((pe, pi)), Some((e, si))) if pe == e && pi + 1 == si)
+        });
+        match runs.last_mut() {
+            Some(run) if joins => run.push((i, s)),
+            _ => runs.push(vec![(i, s)]),
+        }
+    }
+    let count = runs.len();
+    let mut parts = Vec::with_capacity(count);
+    let mut missing_cursor = 0usize;
+    for (n, run) in runs.into_iter().enumerate() {
+        let (first_index, first) = run[0];
+        let at = first.at.map_or(0, |a| a.1);
+        let offset = match part {
+            Some(p) => u64::from(at) * u64::from(p),
+            None if at == 0 => 0,
+            None => return None,
+        };
+        let span: u64 = run.iter().map(|(_, s)| u64::from(s.size)).sum();
+        let tail = run.last().map_or(0, |(_, s)| u64::from(s.size) - s.end - 1);
+        let run_end = first_index + run.len();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < first_index)
+        {
+            missing_cursor += 1;
+        }
+        let mut run_missing = Vec::new();
+        while missing_cursor < missing.len()
+            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < run_end)
+        {
+            if let Ok(idx) = usize::try_from(missing[missing_cursor])
+                && let Ok(local) = u32::try_from(idx - first_index)
+            {
+                run_missing.push(local);
+            }
+            missing_cursor += 1;
+        }
+        parts.push(FilePart {
+            segments: Segments {
+                items: run.iter().map(|(_, s)| segment(s)).collect(),
+                sizes_trusted: true,
+                missing: run_missing,
+                corrupt: Vec::new(),
+            },
+            offset,
+            data: ByteRange {
+                start: offset + first.start,
+                end: offset + span - tail,
+            },
+            split_after: n + 1 < count,
+            proof: None,
+        });
+    }
+    Some(parts)
+}
+
+fn placeholder_missing(segs: &[Seg]) -> Vec<u32> {
+    segs.iter()
+        .enumerate()
+        .filter(|(_, s)| s.id.starts_with(PLACEHOLDER))
+        .filter_map(|(i, _)| u32::try_from(i).ok())
+        .collect()
+}
+
+/// Offline conversion of a `.meta` with `nested_sources`.
+fn convert_nested(
+    format: Format,
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+) -> Outcome {
+    let (sources, flat) = match expand_nested_sources(format, meta, stores, paths) {
+        Ok(res) => res,
+        Err(StoreError::Io(reason)) => return Outcome::Unavailable(reason),
+        Err(StoreError::Bad(reason)) => return Outcome::Failed(reason),
+    };
+    let any_aes = sources.iter().any(|s| !s.aes_key.is_empty());
+    let all_aes = sources.iter().all(|s| !s.aes_key.is_empty());
+    if any_aes && !all_aes {
+        return Outcome::Skipped(Skip::MixedNested);
+    }
+    if !any_aes {
+        let mut all_segs = Vec::new();
+        let mut part_hint = None;
+        for src in &sources {
+            if let Some(f) = flat.as_deref()
+                && part_hint.is_none()
+            {
+                part_hint = uniform_v3_part(&src.outer, f).hint();
+            }
+            let Ok(end) = src.inner_offset.checked_add(src.inner_length).ok_or(()) else {
+                return Outcome::Failed("nested source ranges do not add up to the file size");
+            };
+            let sliced = match slice_segs(&src.outer, src.inner_offset, end) {
+                Ok(s) => s,
+                Err(reason) => return Outcome::Failed(reason),
+            };
+            if all_segs
+                .len()
+                .checked_add(sliced.len())
+                .is_none_or(|n| n > MAX_SEGMENTS)
+            {
+                return Outcome::Failed("the file has too many segments");
+            }
+            all_segs.extend(sliced);
+        }
+        let missing = placeholder_missing(&all_segs);
+        let Some(flat) = flat.as_deref() else {
+            return Outcome::Probe;
+        };
+        let Some(parts) = build_v3_parts(&all_segs, flat, &missing, part_hint) else {
+            return Outcome::Probe;
+        };
+        return Outcome::File(FileMeta::Multipart(MultipartFile { parts, crypt: None }));
+    }
+
+    // All-AES nested archive: FileMeta::Sliced (blob v5).
+    let block = BLOCK as u64;
+    let mut slices = Vec::with_capacity(sources.len());
+    let mut needs_probe = false;
+    for src in &sources {
+        let key = match parse_aes_key(&src.aes_key) {
+            Ok(k) => k,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+        let iv = match parse_aes_iv(&src.aes_iv) {
+            Ok(iv) => iv,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+        let block_start = (src.inner_offset / block) * block;
+        let skip = u8::try_from(src.inner_offset % block).expect("mod 16 fits u8");
+        let Some(plain_end) = src.inner_offset.checked_add(src.inner_length) else {
+            return Outcome::Failed("nested source ranges do not add up to the file size");
+        };
+        let Some(slice_plain_size) = u64::from(skip).checked_add(src.inner_length) else {
+            return Outcome::Failed("nested source ranges do not add up to the file size");
+        };
+        let Some(cipher_end) = plain_end.checked_next_multiple_of(block) else {
+            return Outcome::Failed("nested source ranges do not add up to the file size");
+        };
+        let sliced = match slice_segs(&src.outer, block_start, cipher_end) {
+            Ok(s) => s,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+        if block_start > 0 {
+            // Mid-chain CBC slice needs one article fetch for the preceding ciphertext block.
+            needs_probe = true;
+            continue;
+        }
+        let Some(flat_ref) = flat.as_deref() else {
+            needs_probe = true;
+            continue;
+        };
+        let part_hint = uniform_v3_part(&src.outer, flat_ref).hint();
+        let slice_missing = placeholder_missing(&sliced);
+        let Some(parts) = build_v3_parts(&sliced, flat_ref, &slice_missing, part_hint) else {
+            needs_probe = true;
+            continue;
+        };
+        slices.push(Slice {
+            parts,
+            crypt: Crypt {
+                key,
+                iv,
+                size: slice_plain_size,
+            },
+            skip,
+        });
+    }
+    if needs_probe {
+        return Outcome::Probe;
+    }
+    if let Err(err) = Chains::from_slices(&slices) {
+        return Outcome::Failed(err.reason());
+    }
+    Outcome::File(FileMeta::Sliced(SlicedFile { slices }))
 }
 
 /// What `meta` becomes; `stores` and `paths` resolve a v3 store.
 pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: &Paths) -> Outcome {
     match meta.encryption {
-        ENCRYPTION_NONE => {}
+        ENCRYPTION_NONE | ENCRYPTION_AES => {}
         ENCRYPTION_RCLONE => return Outcome::Skipped(Skip::RcloneCrypt),
         ENCRYPTION_HEADERS => return Outcome::Skipped(Skip::HeaderEncryption),
-        ENCRYPTION_AES => return Outcome::Skipped(Skip::Aes),
         _ => return Outcome::Failed("unknown encryption"),
-    }
-    if !meta.nested_sources.is_empty() {
-        return Outcome::Skipped(Skip::Nested);
     }
     if meta.clip_boundaries.len() > 1 {
         return Outcome::Skipped(Skip::Clips);
     }
+    if !meta.nested_sources.is_empty() {
+        return convert_nested(format, meta, stores, paths);
+    }
+    let crypt = if meta.encryption == ENCRYPTION_AES {
+        let Ok(size) = u64::try_from(meta.file_size) else {
+            return Outcome::Failed("the segment ranges do not add up to the file size");
+        };
+        let key = match parse_aes_key(&meta.aes_key) {
+            Ok(k) => k,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+        let iv = match parse_aes_iv(&meta.aes_iv) {
+            Ok(iv) => iv,
+            Err(reason) => return Outcome::Failed(reason),
+        };
+        Some(Crypt { key, iv, size })
+    } else {
+        None
+    };
     let resolved = match format {
         Format::V1 => inline(&meta.segment_data).map(|s| (s, None)),
         Format::V3 => match resolve(meta, stores, paths) {
@@ -350,7 +792,7 @@ pub fn convert(format: Format, meta: &FileMetadata, stores: &mut Stores, paths: 
             Err(StoreError::Bad(reason)) => Err(reason),
         },
     };
-    match resolved.and_then(|(segs, flat)| layout(meta, &segs, flat.as_deref())) {
+    match resolved.and_then(|(segs, flat)| layout(meta, &segs, flat.as_deref(), crypt)) {
         Ok(outcome) => outcome,
         Err(reason) => Outcome::Failed(reason),
     }
@@ -361,10 +803,17 @@ fn inline(segments: &[SegmentData]) -> Result<Vec<Seg>, &'static str> {
         return Err("the file has too many segments");
     }
     let mut id_bytes = 0usize;
+    inline_with_budget(segments, &mut id_bytes)
+}
+
+fn inline_with_budget(
+    segments: &[SegmentData],
+    id_bytes: &mut usize,
+) -> Result<Vec<Seg>, &'static str> {
     segments
         .iter()
         .map(|s| {
-            id_bytes = id_bytes
+            *id_bytes = id_bytes
                 .checked_add(s.id.len())
                 .filter(|&n| n <= MAX_ID_BYTES)
                 .ok_or("the file has too many segments")?;
@@ -457,7 +906,12 @@ fn segment(s: &Seg) -> Segment {
     }
 }
 
-fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outcome, &'static str> {
+fn layout(
+    meta: &FileMetadata,
+    segs: &[Seg],
+    flat: Option<&Flat>,
+    crypt: Option<Crypt>,
+) -> Result<Outcome, &'static str> {
     const SIZE: &str = "the segment ranges do not add up to the file size";
     let size = u64::try_from(meta.file_size).map_err(|_| SIZE)?;
     if segs.is_empty() {
@@ -479,7 +933,7 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
         }
         None => true,
     };
-    if whole_entry && segs.iter().all(Seg::whole) {
+    if crypt.is_none() && whole_entry && segs.iter().all(Seg::whole) {
         if used != size || !segs.iter().all(|s| s.decoded) {
             return Ok(Outcome::Probe);
         }
@@ -495,95 +949,33 @@ fn layout(meta: &FileMetadata, segs: &[Seg], flat: Option<&Flat>) -> Result<Outc
             proof: None,
         })));
     }
-    // An archive member: split where a segment is cut or the volume changes.
-    let Some(flat) = flat else {
-        if used != size {
-            return Err(SIZE);
+    let size_ok = |used: u64| -> Result<(), &'static str> {
+        if let Some(c) = &crypt {
+            Chains::single(c, used)
+                .map(|_| ())
+                .map_err(ChainError::reason)
+        } else if used == size {
+            Ok(())
+        } else {
+            Err(SIZE)
         }
+    };
+    // An archive member (plain or AES): split where a segment is cut or the volume changes.
+    let Some(flat) = flat else {
+        size_ok(used)?;
         // v1 never recorded where a run starts in its volume.
         return Ok(Outcome::Probe);
     };
     if !segs.iter().all(|s| s.decoded) {
         return Ok(Outcome::Probe);
     }
-    if used != size {
-        return Err(SIZE);
-    }
-    // altmount posts every article of a release at one size; the last of each volume
-    // may be shorter.
-    let last = |s: &Seg| {
-        s.at.is_some_and(|(e, i)| usize::try_from(i).is_ok_and(|i| i + 1 == flat.entry_len(e)))
-    };
-    let mut parts_sizes = segs.iter().filter(|s| !last(s)).map(|s| s.size);
-    let part = parts_sizes.next();
-    if part.is_some_and(|p| parts_sizes.any(|s| s != p))
-        || segs
-            .iter()
-            .any(|s| last(s) && part.is_some_and(|p| s.size > p))
-    {
+    size_ok(used)?;
+    let Some(parts) = build_v3_parts(segs, flat, &missing, None) else {
         return Ok(Outcome::Probe);
-    }
-    let mut runs: Vec<Vec<(usize, &Seg)>> = Vec::new();
-    for (i, s) in segs.iter().enumerate() {
-        let joins = runs.last().and_then(|r| r.last()).is_some_and(|(_, prev)| {
-            s.start == 0
-                && prev.end + 1 == u64::from(prev.size)
-                && matches!((prev.at, s.at), (Some((pe, pi)), Some((e, si))) if pe == e && pi + 1 == si)
-        });
-        match runs.last_mut() {
-            Some(run) if joins => run.push((i, s)),
-            _ => runs.push(vec![(i, s)]),
-        }
-    }
-    let count = runs.len();
-    let mut parts = Vec::with_capacity(count);
-    let mut missing_cursor = 0usize;
-    for (n, run) in runs.into_iter().enumerate() {
-        let (first_index, first) = run[0];
-        let at = first.at.map_or(0, |a| a.1);
-        let offset = match part {
-            Some(p) => u64::from(at) * u64::from(p),
-            None if at == 0 => 0,
-            None => return Ok(Outcome::Probe),
-        };
-        let span: u64 = run.iter().map(|(_, s)| u64::from(s.size)).sum();
-        let tail = run.last().map_or(0, |(_, s)| u64::from(s.size) - s.end - 1);
-        let run_end = first_index + run.len();
-        while missing_cursor < missing.len()
-            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < first_index)
-        {
-            missing_cursor += 1;
-        }
-        let mut run_missing = Vec::new();
-        while missing_cursor < missing.len()
-            && usize::try_from(missing[missing_cursor]).is_ok_and(|i| i < run_end)
-        {
-            if let Ok(idx) = usize::try_from(missing[missing_cursor])
-                && let Ok(local) = u32::try_from(idx - first_index)
-            {
-                run_missing.push(local);
-            }
-            missing_cursor += 1;
-        }
-        parts.push(FilePart {
-            segments: Segments {
-                items: run.iter().map(|(_, s)| segment(s)).collect(),
-                sizes_trusted: true,
-                missing: run_missing,
-                corrupt: Vec::new(),
-            },
-            offset,
-            data: ByteRange {
-                start: offset + first.start,
-                end: offset + span - tail,
-            },
-            split_after: n + 1 < count,
-            proof: None,
-        });
-    }
+    };
     Ok(Outcome::File(FileMeta::Multipart(MultipartFile {
         parts,
-        crypt: None,
+        crypt,
     })))
 }
 
@@ -593,7 +985,7 @@ pub(super) fn read_store_nzb_xml(path: &Path) -> Result<Vec<u8>, &'static str> {
     const MISSING: &str = "its shared store is missing or unreadable";
     let compressed = read_limited(path, MAX_FILE).map_err(|_| MISSING)?;
     let raw = decompress(&compressed, MAX_STORE).ok_or(MISSING)?;
-    check_proto_budget(&raw, Some(1)).map_err(|_| "the shared store is too large")?;
+    check_proto_budget(&raw, &[1]).map_err(|_| "the shared store is too large")?;
     let store = NzbStore::decode(raw.as_slice()).map_err(|_| MISSING)?;
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n\
@@ -695,8 +1087,95 @@ async fn fetch_article(
     }
 }
 
+/// Fetches `id` once per file, reusing `cache` when the same article supplies both a
+/// nested-AES IV block and a run's probed volume offset.
+async fn fetch_article_cached<'a>(
+    client: &Client,
+    id: &str,
+    cache: &'a mut HashMap<String, Body>,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<&'a Body, FetchError> {
+    if !cache.contains_key(id) {
+        let body = fetch_article(client, id, fetched, provider_errors).await?;
+        if cache.len() >= MAX_BODY_CACHE {
+            cache.clear();
+        }
+        cache.insert(id.to_owned(), body);
+    }
+    Ok(cache
+        .get(id)
+        .expect("body was just inserted or already present"))
+}
+
+/// Fetches the 16-byte ciphertext block starting at `byte_pos` in `outer` (1 article, or
+/// 2 adjacent articles if the block straddles a segment seam), validating that every
+/// fetched article's decoded length matches its recorded segment size.
+async fn fetch_ciphertext_block(
+    outer: &[Seg],
+    byte_pos: u64,
+    client: &Client,
+    cache: &mut HashMap<String, Body>,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<[u8; BLOCK], ProbeError> {
+    let end_pos = byte_pos
+        .checked_add(BLOCK as u64)
+        .ok_or_else(|| ProbeError::permanent("ciphertext IV offset overflow"))?;
+    let mut iv = [0u8; BLOCK];
+    let mut filled = 0usize;
+    let mut pos = 0u64;
+    for s in outer {
+        let len = s.len();
+        let next = pos
+            .checked_add(len)
+            .ok_or_else(|| ProbeError::permanent("outer segment span overflow"))?;
+        if next > byte_pos && pos < end_pos {
+            if s.id.starts_with(PLACEHOLDER) {
+                return Err(ProbeError::permanent(
+                    "nested AES IV block lies in a missing placeholder segment",
+                ));
+            }
+            let body = fetch_article_cached(client, &s.id, cache, fetched, provider_errors)
+                .await
+                .map_err(|err| ProbeError {
+                    reason: err.message,
+                    provider_error: err.is_provider,
+                })?;
+            if body.data.len() as u64 != u64::from(s.size) {
+                return Err(ProbeError::permanent(
+                    "probed article size does not match recorded segment size",
+                ));
+            }
+            let lo = byte_pos.saturating_sub(pos);
+            let hi = (end_pos - pos).min(len);
+            let from = usize::try_from(s.start + lo)
+                .map_err(|_| ProbeError::permanent("ciphertext IV slice out of range"))?;
+            let to = usize::try_from(s.start + hi)
+                .map_err(|_| ProbeError::permanent("ciphertext IV slice out of range"))?;
+            let chunk = body
+                .data
+                .get(from..to)
+                .ok_or_else(|| ProbeError::permanent("ciphertext IV slice out of range"))?;
+            iv[filled..filled + chunk.len()].copy_from_slice(chunk);
+            filled += chunk.len();
+        }
+        pos = next;
+        if pos >= end_pos {
+            break;
+        }
+    }
+    if filled != BLOCK {
+        return Err(ProbeError::permanent(
+            "outer segments do not cover nested AES IV block",
+        ));
+    }
+    Ok(iv)
+}
+
 /// Resolves a file whose offline conversion returned [`Outcome::Probe`] by reading one
-/// article header per segment run to learn its true decoded article size and volume offset.
+/// article header per segment run (and, for mid-chain nested AES slices, the single
+/// preceding ciphertext block as IV).
 pub(super) async fn probe_convert(
     format: Format,
     meta: &FileMetadata,
@@ -706,6 +1185,27 @@ pub(super) async fn probe_convert(
     fetched: &mut u64,
     provider_errors: &mut u64,
 ) -> Result<FileMeta, ProbeError> {
+    if !meta.nested_sources.is_empty() {
+        return probe_nested(
+            format,
+            meta,
+            stores,
+            paths,
+            client,
+            fetched,
+            provider_errors,
+        )
+        .await;
+    }
+    let crypt = if meta.encryption == ENCRYPTION_AES {
+        let size = u64::try_from(meta.file_size)
+            .map_err(|_| ProbeError::permanent("the file size is out of bounds"))?;
+        let key = parse_aes_key(&meta.aes_key).map_err(ProbeError::permanent)?;
+        let iv = parse_aes_iv(&meta.aes_iv).map_err(ProbeError::permanent)?;
+        Some(Crypt { key, iv, size })
+    } else {
+        None
+    };
     let (segs, flat) = match format {
         Format::V1 => inline(&meta.segment_data)
             .map(|s| (s, None))
@@ -740,19 +1240,172 @@ pub(super) async fn probe_convert(
         }
         None => true,
     };
-    if whole_entry && segs.iter().all(Seg::whole) {
+    if crypt.is_none() && whole_entry && segs.iter().all(Seg::whole) {
         return probe_plain(&segs, file_size, missing, client, fetched, provider_errors).await;
     }
-    probe_multipart(
+    let mut cache = HashMap::new();
+    let (parts, total_data) = probe_multipart_parts(
         &segs,
         flat.is_some(),
-        file_size,
         &missing,
         client,
+        &mut cache,
         fetched,
         provider_errors,
     )
-    .await
+    .await?;
+    if let Some(c) = crypt {
+        Chains::single(&c, total_data).map_err(|e| ProbeError::permanent(e.reason()))?;
+        Ok(FileMeta::Multipart(MultipartFile {
+            parts,
+            crypt: Some(c),
+        }))
+    } else {
+        if total_data != file_size {
+            return Err(ProbeError::permanent(
+                "probed slices do not add up to the file size",
+            ));
+        }
+        Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
+    }
+}
+
+async fn probe_nested(
+    format: Format,
+    meta: &FileMetadata,
+    stores: &mut Stores,
+    paths: &Paths,
+    client: &Client,
+    fetched: &mut u64,
+    provider_errors: &mut u64,
+) -> Result<FileMeta, ProbeError> {
+    let (sources, flat) = match expand_nested_sources(format, meta, stores, paths) {
+        Ok(res) => res,
+        Err(StoreError::Bad(reason)) => return Err(ProbeError::permanent(reason)),
+        Err(StoreError::Io(reason)) => {
+            return Err(ProbeError {
+                reason: reason.to_owned(),
+                provider_error: true,
+            });
+        }
+    };
+    let file_size = u64::try_from(meta.file_size)
+        .map_err(|_| ProbeError::permanent("the file size is out of bounds"))?;
+    let any_aes = sources.iter().any(|s| !s.aes_key.is_empty());
+    let all_aes = sources.iter().all(|s| !s.aes_key.is_empty());
+    if any_aes && !all_aes {
+        return Err(ProbeError::permanent(Skip::MixedNested.reason()));
+    }
+    let mut cache = HashMap::new();
+    if !any_aes {
+        let mut all_segs = Vec::new();
+        for src in &sources {
+            let end = src
+                .inner_offset
+                .checked_add(src.inner_length)
+                .ok_or_else(|| ProbeError::permanent("nested source offset overflow"))?;
+            let sliced =
+                slice_segs(&src.outer, src.inner_offset, end).map_err(ProbeError::permanent)?;
+            if all_segs
+                .len()
+                .checked_add(sliced.len())
+                .is_none_or(|n| n > MAX_SEGMENTS)
+            {
+                return Err(ProbeError::permanent("the file has too many segments"));
+            }
+            all_segs.extend(sliced);
+        }
+        let missing = placeholder_missing(&all_segs);
+        let (parts, total_data) = probe_multipart_parts(
+            &all_segs,
+            flat.is_some(),
+            &missing,
+            client,
+            &mut cache,
+            fetched,
+            provider_errors,
+        )
+        .await?;
+        if total_data != file_size {
+            return Err(ProbeError::permanent(
+                "probed slices do not add up to the file size",
+            ));
+        }
+        return Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }));
+    }
+
+    let block = BLOCK as u64;
+    let mut slices = Vec::with_capacity(sources.len());
+    for src in &sources {
+        let key = parse_aes_key(&src.aes_key).map_err(ProbeError::permanent)?;
+        let orig_iv = parse_aes_iv(&src.aes_iv).map_err(ProbeError::permanent)?;
+        let block_start = (src.inner_offset / block) * block;
+        let skip = u8::try_from(src.inner_offset % block).expect("mod 16 fits u8");
+        let plain_end = src
+            .inner_offset
+            .checked_add(src.inner_length)
+            .ok_or_else(|| ProbeError::permanent("nested source offset overflow"))?;
+        let slice_plain_size = u64::from(skip)
+            .checked_add(src.inner_length)
+            .ok_or_else(|| ProbeError::permanent("nested source size overflow"))?;
+        let cipher_end = plain_end
+            .checked_next_multiple_of(block)
+            .ok_or_else(|| ProbeError::permanent("nested source size overflow"))?;
+        let iv = if block_start == 0 {
+            orig_iv
+        } else {
+            fetch_ciphertext_block(
+                &src.outer,
+                block_start - block,
+                client,
+                &mut cache,
+                fetched,
+                provider_errors,
+            )
+            .await?
+        };
+        let sliced =
+            slice_segs(&src.outer, block_start, cipher_end).map_err(ProbeError::permanent)?;
+        let slice_missing = placeholder_missing(&sliced);
+        let parts = if let Some(flat_ref) = flat.as_deref()
+            && let Some(parts) = build_v3_parts(
+                &sliced,
+                flat_ref,
+                &slice_missing,
+                uniform_v3_part(&src.outer, flat_ref).hint(),
+            ) {
+            parts
+        } else {
+            let has_store = flat.is_some() && sliced.iter().all(|s| s.at.is_some());
+            probe_multipart_parts(
+                &sliced,
+                has_store,
+                &slice_missing,
+                client,
+                &mut cache,
+                fetched,
+                provider_errors,
+            )
+            .await?
+            .0
+        };
+        slices.push(Slice {
+            parts,
+            crypt: Crypt {
+                key,
+                iv,
+                size: slice_plain_size,
+            },
+            skip,
+        });
+    }
+    let chains = Chains::from_slices(&slices).map_err(|e| ProbeError::permanent(e.reason()))?;
+    if chains.size != file_size {
+        return Err(ProbeError::permanent(
+            "probed slices do not add up to the file size",
+        ));
+    }
+    Ok(FileMeta::Sliced(SlicedFile { slices }))
 }
 
 async fn probe_plain(
@@ -859,15 +1512,15 @@ async fn probe_plain(
     clippy::too_many_lines,
     reason = "multipart run probing keeps volume-boundary splits and probe-cap accounting together"
 )]
-async fn probe_multipart(
+async fn probe_multipart_parts(
     segs: &[Seg],
     has_store: bool,
-    file_size: u64,
     missing: &[u32],
     client: &Client,
+    cache: &mut HashMap<String, Body>,
     fetched: &mut u64,
     provider_errors: &mut u64,
-) -> Result<FileMeta, ProbeError> {
+) -> Result<(Vec<FilePart>, u64), ProbeError> {
     let mut initial: Vec<Vec<(usize, &Seg)>> = Vec::new();
     for (i, s) in segs.iter().enumerate() {
         let joins = initial
@@ -906,9 +1559,9 @@ async fn probe_multipart(
                 break;
             }
             attempts += 1;
-            match fetch_article(client, &s.id, fetched, provider_errors).await {
+            match fetch_article_cached(client, &s.id, cache, fetched, provider_errors).await {
                 Ok(body) => {
-                    probed = Some((k, body));
+                    probed = Some((k, body.data.len(), body.offset, body.file_size, body.total));
                     break;
                 }
                 Err(err) => {
@@ -916,14 +1569,14 @@ async fn probe_multipart(
                 }
             }
         }
-        let Some((k, body)) = probed else {
+        let Some((k, body_len, body_offset, body_file_size, body_total)) = probed else {
             return Err(ProbeError {
                 reason: "no readable article found to learn volume offset".to_owned(),
                 provider_error: head_provider_error,
             });
         };
-        let probed_len = u64::try_from(body.data.len())
-            .map_err(|_| ProbeError::permanent("article too large"))?;
+        let probed_len =
+            u64::try_from(body_len).map_err(|_| ProbeError::permanent("article too large"))?;
         if probed_len == 0 {
             return Err(ProbeError::permanent("probed article is empty"));
         }
@@ -937,13 +1590,11 @@ async fn probe_multipart(
                 });
             }
             let part = probed_len;
-            let run_offset = body
-                .offset
+            let run_offset = body_offset
                 .checked_sub((k as u64).saturating_mul(part))
                 .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
-            if body.file_size > 0 {
-                let vol_rem = body
-                    .file_size
+            if body_file_size > 0 {
+                let vol_rem = body_file_size
                     .checked_sub(run_offset)
                     .filter(|&r| r > 0)
                     .ok_or_else(|| {
@@ -983,7 +1634,7 @@ async fn probe_multipart(
             };
             let mut item = segment(first);
             item.size = size;
-            (body.offset, vec![item], probed_len, tail)
+            (body_offset, vec![item], probed_len, tail)
         } else {
             if k + 1 == run.len() {
                 return Err(ProbeError {
@@ -1015,8 +1666,7 @@ async fn probe_multipart(
                     .try_fold(0u64, |sum, &size| sum.checked_add(size))
                     .ok_or_else(|| ProbeError::permanent("volume span overflow"))
             };
-            let run_offset = body
-                .offset
+            let run_offset = body_offset
                 .checked_sub(before(k)?)
                 .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
             let last_offset = run_offset
@@ -1038,18 +1688,19 @@ async fn probe_multipart(
                         });
                     }
                     let (_, s) = run[j];
-                    let trail = fetch_article(client, &s.id, fetched, provider_errors)
-                        .await
-                        .map_err(|err| ProbeError {
-                            reason: "could not verify end of v1 segment run".to_owned(),
-                            provider_error: head_provider_error || err.is_provider,
-                        })?;
+                    let trail =
+                        fetch_article_cached(client, &s.id, cache, fetched, provider_errors)
+                            .await
+                            .map_err(|err| ProbeError {
+                                reason: "could not verify end of v1 segment run".to_owned(),
+                                provider_error: head_provider_error || err.is_provider,
+                            })?;
                     let expected_off = (j as u64)
                         .checked_mul(part)
                         .and_then(|d| run_offset.checked_add(d));
                     if Some(trail.offset) != expected_off
-                        || trail.file_size != body.file_size
-                        || trail.total != body.total
+                        || trail.file_size != body_file_size
+                        || trail.total != body_total
                     {
                         return Err(ProbeError::permanent(
                             "v1 segment run crosses an unknown volume boundary",
@@ -1060,8 +1711,8 @@ async fn probe_multipart(
             let last_size = if run.iter().all(|(_, s)| s.decoded) || last_seg.decoded {
                 u64::from(last_seg.size)
             } else if last_seg.id.starts_with(PLACEHOLDER) {
-                if body.file_size > 0 {
-                    body.file_size
+                if body_file_size > 0 {
+                    body_file_size
                         .checked_sub(last_offset)
                         .filter(|&r| r > 0)
                         .map(|r| r.min(part))
@@ -1081,12 +1732,13 @@ async fn probe_multipart(
                         provider_error: head_provider_error,
                     });
                 }
-                let last_body = fetch_article(client, &last_seg.id, fetched, provider_errors)
-                    .await
-                    .map_err(|err| ProbeError {
-                        reason: err.message,
-                        provider_error: head_provider_error || err.is_provider,
-                    })?;
+                let last_body =
+                    fetch_article_cached(client, &last_seg.id, cache, fetched, provider_errors)
+                        .await
+                        .map_err(|err| ProbeError {
+                            reason: err.message,
+                            provider_error: head_provider_error || err.is_provider,
+                        })?;
                 u64::try_from(last_body.data.len())
                     .map_err(|_| ProbeError::permanent("article too large"))?
             };
@@ -1165,12 +1817,7 @@ async fn probe_multipart(
             proof: None,
         });
     }
-    if total_data != file_size {
-        return Err(ProbeError::permanent(
-            "probed slices do not add up to the file size",
-        ));
-    }
-    Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
+    Ok((parts, total_data))
 }
 
 #[cfg(test)]
@@ -1525,7 +2172,7 @@ mod tests {
             wire.extend_from_slice(&[0x4a, 0x00]);
         }
         assert_eq!(
-            check_proto_budget(&wire, None),
+            check_proto_budget(&wire, &[]),
             Err("the file has too many segments")
         );
 
