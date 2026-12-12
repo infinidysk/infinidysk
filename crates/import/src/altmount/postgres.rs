@@ -45,9 +45,88 @@ fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
         return Err(Error::PostgresDsn);
     }
     if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
-        return PgConnectOptions::from_str(trimmed).map_err(|_| Error::PostgresDsn);
+        let (url, root_cert) = filter_url_params(trimmed)?;
+        let opts = PgConnectOptions::from_str(&url).map_err(|_| Error::PostgresDsn)?;
+        return Ok(match_pgx_ssl(opts, root_cert));
     }
     parse_libpq_kv(trimmed)
+}
+
+/// URL query keys `SQLx` reads.
+const URL_KEYS: [&str; 18] = [
+    "sslmode",
+    "ssl-mode",
+    "sslrootcert",
+    "ssl-root-cert",
+    "ssl-ca",
+    "sslcert",
+    "ssl-cert",
+    "sslkey",
+    "ssl-key",
+    "statement-cache-capacity",
+    "host",
+    "hostaddr",
+    "port",
+    "dbname",
+    "user",
+    "password",
+    "application_name",
+    "options",
+];
+/// `pgx` keys that do not apply to one read-only connection, dropped before parsing.
+const IGNORED_KEYS: [&str; 3] = ["connect_timeout", "timezone", "TimeZone"];
+const ROOT_CERT_KEYS: [&str; 3] = ["sslrootcert", "ssl-root-cert", "ssl-ca"];
+
+/// Checks a `postgres://` URL's query keys before `SQLx` parses it. `SQLx` logs the key and
+/// value of every query parameter it does not know (for example `sslpassword`), so an
+/// unknown key fails here without naming it. Returns the URL without ignored `pgx` keys
+/// and whether it names a root certificate.
+fn filter_url_params(url: &str) -> Result<(String, bool), Error> {
+    let (base, fragment) = url
+        .split_once('#')
+        .map_or((url, None), |(b, f)| (b, Some(f)));
+    let Some((head, query)) = base.split_once('?') else {
+        return Ok((url.to_owned(), false));
+    };
+    let mut kept = Vec::new();
+    let mut root_cert = false;
+    for pair in query.split('&').filter(|p| !p.is_empty()) {
+        let key = pair.split_once('=').map_or(pair, |(k, _)| k);
+        if IGNORED_KEYS.contains(&key) {
+            continue;
+        }
+        let known = URL_KEYS.contains(&key)
+            || key
+                .strip_prefix("options[")
+                .is_some_and(|k| k.ends_with(']'));
+        if !known {
+            return Err(Error::PostgresDsn);
+        }
+        root_cert |= ROOT_CERT_KEYS.contains(&key);
+        kept.push(pair);
+    }
+    let mut out = head.to_owned();
+    if !kept.is_empty() {
+        out.push('?');
+        out.push_str(&kept.join("&"));
+    }
+    if let Some(fragment) = fragment {
+        out.push('#');
+        out.push_str(fragment);
+    }
+    Ok((out, root_cert))
+}
+
+/// Maps `sslmode` to what `pgx` does where `SQLx` differs. `pgx` verifies the server
+/// against `sslrootcert` even with `require`, which `SQLx` does not, so that becomes
+/// `verify-ca`. `SQLx` treats `allow` as `disable` and never retries with TLS; `prefer`
+/// reaches every server `allow` reaches, TLS-only ones included.
+fn match_pgx_ssl(opts: PgConnectOptions, root_cert: bool) -> PgConnectOptions {
+    match opts.get_ssl_mode() {
+        PgSslMode::Require if root_cert => opts.ssl_mode(PgSslMode::VerifyCa),
+        PgSslMode::Allow => opts.ssl_mode(PgSslMode::Prefer),
+        _ => opts,
+    }
 }
 
 /// Parses a libpq `key=value` connection string (the other format `pgx` accepts beside
@@ -55,6 +134,7 @@ fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
 fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     let mut opts = PgConnectOptions::new_without_pgpass();
     let mut saw_any = false;
+    let mut root_cert = false;
     let mut rest = input.trim();
     while !rest.is_empty() {
         let eq = rest.find('=').ok_or(Error::PostgresDsn)?;
@@ -109,7 +189,10 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
                 };
                 opts = opts.ssl_mode(mode);
             }
-            "sslrootcert" => opts = opts.ssl_root_cert(&value),
+            "sslrootcert" => {
+                root_cert = true;
+                opts = opts.ssl_root_cert(&value);
+            }
             "sslcert" => opts = opts.ssl_client_cert(&value),
             "sslkey" => opts = opts.ssl_client_key(&value),
             "application_name" => opts = opts.application_name(&value),
@@ -121,7 +204,7 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     if !saw_any {
         return Err(Error::PostgresDsn);
     }
-    Ok(opts)
+    Ok(match_pgx_ssl(opts, root_cert))
 }
 
 async fn connect_readonly(dsn: &str) -> Result<PgConnection, Error> {
@@ -312,5 +395,44 @@ mod tests {
             parse_dsn("host=localhost port=5432 user=altmount password=secret dbname=altmount")
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn unknown_url_parameters_fail_before_sqlx_can_log_them() {
+        let err =
+            parse_dsn("postgres://u:p@localhost/altmount?sslmode=require&sslpassword=hunter2")
+                .unwrap_err();
+        assert!(matches!(err, Error::PostgresDsn));
+        assert!(!err.to_string().contains("hunter2"));
+        let opts = parse_dsn(
+            "postgres://u:p@localhost/altmount?sslmode=disable&connect_timeout=5\
+             &application_name=importer&options[search_path]=public",
+        )
+        .unwrap();
+        assert_eq!(opts.get_application_name(), Some("importer"));
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::Disable));
+    }
+
+    #[test]
+    fn ssl_modes_follow_pgx() {
+        let mode = |dsn: &str| parse_dsn(dsn).unwrap().get_ssl_mode();
+        for dsn in [
+            "postgres://u@localhost/a?sslmode=require&sslrootcert=/ca.pem",
+            "host=localhost sslmode=require sslrootcert=/ca.pem",
+        ] {
+            assert!(matches!(mode(dsn), PgSslMode::VerifyCa), "{dsn}");
+        }
+        for dsn in [
+            "postgres://u@localhost/a?sslmode=require",
+            "host=localhost sslmode=require",
+        ] {
+            assert!(matches!(mode(dsn), PgSslMode::Require), "{dsn}");
+        }
+        for dsn in [
+            "postgres://u@localhost/a?sslmode=allow",
+            "host=localhost sslmode=allow",
+        ] {
+            assert!(matches!(mode(dsn), PgSslMode::Prefer), "{dsn}");
+        }
     }
 }
