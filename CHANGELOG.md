@@ -1,5 +1,57 @@
 # Changelog
 
+## [2.2.0](https://github.com/infinidysk/infinidysk/compare/v2.1.0...v2.2.0) (2026-12-12)
+
+
+### Features
+
+* **api:** expose memory breakdown in Prometheus metrics and support packs ([#2164](https://github.com/infinidysk/infinidysk/issues/2164)) ([9812d44](https://github.com/infinidysk/infinidysk/commit/9812d44679539939c3595f2936f58b36498da610))
+* **import:** import altmount libraries, history, and settings into a fresh config ([#2159](https://github.com/infinidysk/infinidysk/issues/2159)) ([b280faf](https://github.com/infinidysk/infinidysk/commit/b280faf68ea49b74a497c8cc2aee6d565eecad94))
+* **import:** keep existing altmount symlinks and STRM links playing after migration ([#2171](https://github.com/infinidysk/infinidysk/issues/2171)) ([9c70554](https://github.com/infinidysk/infinidysk/commit/9c705546c7138908569e470d2cc403b45d126382))
+* **import:** preview what an altmount install would carry over with import-report ([#2145](https://github.com/infinidysk/infinidysk/issues/2145)) ([53db81e](https://github.com/infinidysk/infinidysk/commit/53db81e386abc57ae8ae35d1b60a6bb39ae59c92))
+* **import:** rewrite migrated altmount links in place, retire compatibility automatically, and warn on old Arr webhooks ([#2186](https://github.com/infinidysk/infinidysk/issues/2186)) ([f1e0572](https://github.com/infinidysk/infinidysk/commit/f1e0572a2553121366f766cf9bf0d6d71909a24f))
+* **mount:** let FUSE clients delete downloads in categories no Arr uses (experiment) ([#2155](https://github.com/infinidysk/infinidysk/issues/2155)) ([5c8cfa3](https://github.com/infinidysk/infinidysk/commit/5c8cfa3d7e10e79e8f9a3b9773be0b692363baac))
+* **sab:** answer the SAB API at /sabnzbd/api too ([#2143](https://github.com/infinidysk/infinidysk/issues/2143)) ([23ba5a6](https://github.com/infinidysk/infinidysk/commit/23ba5a62f3c45132f761d6c78ea08603a012dba8))
+* **ui:** show what is new after an upgrade ([#2122](https://github.com/infinidysk/infinidysk/issues/2122)) ([faa3ba8](https://github.com/infinidysk/infinidysk/commit/faa3ba8f99fce9dce8d9addf32c613989be5dae6))
+* **webdav:** delete downloads in categories no Arr uses from a file manager (experiment) ([#2144](https://github.com/infinidysk/infinidysk/issues/2144)) ([a9c4709](https://github.com/infinidysk/infinidysk/commit/a9c4709436ef17a580b92c6e99bf2b507d51e7f0))
+
+
+### Bug Fixes
+
+* **archive:** malformed 7z headers can no longer allocate unbounded memory ([#2173](https://github.com/infinidysk/infinidysk/issues/2173)) ([c9ce74c](https://github.com/infinidysk/infinidysk/commit/c9ce74ccfd19ed7f62cdd12252f9e20c5d59f6dc))
+* **archive:** stop 7-byte 7z integers from shifting past u8 width ([#2177](https://github.com/infinidysk/infinidysk/issues/2177)) ([38edc13](https://github.com/infinidysk/infinidysk/commit/38edc1345c4ed25bea1abba7a797791b24b8010a))
+* **deps:** Bump rcgen ([#2129](https://github.com/infinidysk/infinidysk/issues/2129)) ([484fb9b](https://github.com/infinidysk/infinidysk/commit/484fb9b479fd80184fbd0f7d738efe5db0e72fa4))
+* **deps:** Bump serde_json ([#2161](https://github.com/infinidysk/infinidysk/issues/2161)) ([4047749](https://github.com/infinidysk/infinidysk/commit/4047749eea8709bb75f0137015421baa421555f0))
+* **deps:** Bump the cargo-minor-patch group with 3 updates ([#2180](https://github.com/infinidysk/infinidysk/issues/2180)) ([2ec5abe](https://github.com/infinidysk/infinidysk/commit/2ec5abe8cbc14e8039ef5dfb7ab779ad6d731975))
+* **deps:** Bump the npm-minor-patch group in /ui with 4 updates ([#2128](https://github.com/infinidysk/infinidysk/issues/2128)) ([a5fb4db](https://github.com/infinidysk/infinidysk/commit/a5fb4db8aa8caeba2b0fec8be4bff1eb81b1b2b7))
+* **deps:** Bump the npm-minor-patch group in /ui with 4 updates ([#2160](https://github.com/infinidysk/infinidysk/issues/2160)) ([3f0da05](https://github.com/infinidysk/infinidysk/commit/3f0da057a861b9eba7f75294b16b909efad47df4))
+* **deps:** Bump the npm-minor-patch group in /ui with 4 updates ([#2169](https://github.com/infinidysk/infinidysk/issues/2169)) ([5b67453](https://github.com/infinidysk/infinidysk/commit/5b6745392d0e6b63e6f768c2859c513bdeda9cbc))
+* **health:** check MP4 container structure for files stored in encrypted archive slices ([#2157](https://github.com/infinidysk/infinidysk/issues/2157)) ([750515b](https://github.com/infinidysk/infinidysk/commit/750515bc1dd6ea7d2954636a4621e8d7f5c489a2))
+* **import:** reassigning a file in Sonarr or Radarr no longer breaks its symlink ([#2125](https://github.com/infinidysk/infinidysk/issues/2125)) ([9501845](https://github.com/infinidysk/infinidysk/commit/9501845cacbc8a650853f50700077a64e727b9a5))
+* **mount:** update infinidysk-fuse to 0.13.0 and retry busy unmounts ([#2170](https://github.com/infinidysk/infinidysk/issues/2170)) ([8638eee](https://github.com/infinidysk/infinidysk/commit/8638eeeeff37d73e8c172546d984184b8489ce38)), closes [#2156](https://github.com/infinidysk/infinidysk/issues/2156)
+* **nntp:** fail over faster when a provider stops answering ([#2132](https://github.com/infinidysk/infinidysk/issues/2132)) ([5ab8127](https://github.com/infinidysk/infinidysk/commit/5ab8127bc629eb2d3acc96b3fc7769dc93b40f89))
+* **nntp:** hitting one provider's quota no longer stalls missing articles on other providers ([#2158](https://github.com/infinidysk/infinidysk/issues/2158)) ([5d0f4ce](https://github.com/infinidysk/infinidysk/commit/5d0f4cea05da7c8d89d1d26bfadb1dcc6be2e326))
+* **par2:** malformed PAR2 files can no longer cause quadratic CPU spikes ([#2174](https://github.com/infinidysk/infinidysk/issues/2174)) ([73c18dc](https://github.com/infinidysk/infinidysk/commit/73c18dc0865aa1534194906c66e73c80165c9cae))
+* **queue:** long filenames that truncate to Windows reserved names are prefixed safely ([#2172](https://github.com/infinidysk/infinidysk/issues/2172)) ([a8cfeb8](https://github.com/infinidysk/infinidysk/commit/a8cfeb89d22dc4450a60d63ed86a49fc221173f7))
+* **stream:** recover quickly when a provider goes silent mid-article ([#2140](https://github.com/infinidysk/infinidysk/issues/2140)) ([57ada31](https://github.com/infinidysk/infinidysk/commit/57ada318415bedb5b5fe078680546ad91bbf6197))
+* **stream:** seeks and new streams no longer wait behind another stream's read-ahead ([#2138](https://github.com/infinidysk/infinidysk/issues/2138)) ([d0a19e7](https://github.com/infinidysk/infinidysk/commit/d0a19e7a83c4ffa9f837e554e230860c5c56a6de))
+
+
+### Performance Improvements
+
+* **nntp:** keep playback smooth when one provider connection stalls or hangs ([#2137](https://github.com/infinidysk/infinidysk/issues/2137)) ([6a61164](https://github.com/infinidysk/infinidysk/commit/6a611643bb15ef32527e612bf5e17426f91a8e60))
+* **nntp:** reduce TLS download CPU and speed up first-chunk reads ([#2136](https://github.com/infinidysk/infinidysk/issues/2136)) ([f051789](https://github.com/infinidysk/infinidysk/commit/f051789b20561458e679670fae73803ab5627b91))
+* reduce idle memory retention and warn when memory limits are too tight ([#2165](https://github.com/infinidysk/infinidysk/issues/2165)) ([c2b4b93](https://github.com/infinidysk/infinidysk/commit/c2b4b936b1e0635d0b9c02a85d8f5d12f9a5a1fe))
+* **stream:** recover playback startup latency and lower CPU usage on real Usenet providers ([#2163](https://github.com/infinidysk/infinidysk/issues/2163)) ([507c356](https://github.com/infinidysk/infinidysk/commit/507c356459349fb026b35ba6b09e5c83d3923dd7))
+* **stream:** rescue stalled playback faster without wasting duplicate downloads on slow providers ([#2139](https://github.com/infinidysk/infinidysk/issues/2139)) ([eaa3ca0](https://github.com/infinidysk/infinidysk/commit/eaa3ca05ca8963b69644d77ab77c2c658e02086b))
+* **stream:** speed up playback seeks and startup under prefetch load ([#2141](https://github.com/infinidysk/infinidysk/issues/2141)) ([6d873df](https://github.com/infinidysk/infinidysk/commit/6d873dfbfffa7bb703aff3c77dbd2a90b43bf218))
+* **webdav:** reduce CPU usage when streaming archives and encrypted files ([#2135](https://github.com/infinidysk/infinidysk/issues/2135)) ([a6bd6a0](https://github.com/infinidysk/infinidysk/commit/a6bd6a0e326d74ec2d9ae2b4423de686eb871b24))
+
+
+### Build System
+
+* **yenc:** replace rapidyenc with simd-yenc and remove CMake ([#1976](https://github.com/infinidysk/infinidysk/issues/1976)) ([d3c1035](https://github.com/infinidysk/infinidysk/commit/d3c10356b333e8b24cda7dec44220ef2020ac2e2))
+
 ## [2.1.0](https://github.com/infinidysk/infinidysk/compare/v2.0.0...v2.1.0) (2026-12-06)
 
 
