@@ -11,6 +11,8 @@ use std::path::Path;
 use std::str::FromStr as _;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use infinidysk_db::ConnectFailure;
 use percent_encoding::percent_decode_str;
 use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
@@ -194,21 +196,51 @@ fn inherit_root_cert(from_dsn: Option<RootCert>, env: Option<&str>) -> RootCert 
 }
 
 /// Resolves the root setting and applies it. Unless it resolves to a file, the root
-/// certificate input `SQLx` read from `PGSSLROOTCERT` is cleared (an empty PEM adds no
-/// roots), so an explicit empty or `system` setting, or an inherited `system`, does not
-/// verify against that file.
+/// certificate input `SQLx` read from `PGSSLROOTCERT` is replaced, so an explicit empty or
+/// `system` setting, or an inherited `system`, does not verify against that file. Empty
+/// adds no roots. `system` adds the OS trust store, which `pgx` verifies against and
+/// `SQLx`'s bundled `webpki-roots` lack (a private CA installed on the host).
 fn apply_root_cert(
     opts: PgConnectOptions,
     from_dsn: Option<RootCert>,
     env: Option<&str>,
 ) -> PgConnectOptions {
     let root_cert = inherit_root_cert(from_dsn, env);
-    let opts = if root_cert == RootCert::File {
-        opts
-    } else {
-        opts.ssl_root_cert_from_pem(Vec::new())
+    let opts = match root_cert {
+        RootCert::File => opts,
+        RootCert::System => opts.ssl_root_cert_from_pem(native_roots_pem()),
+        RootCert::None => opts.ssl_root_cert_from_pem(Vec::new()),
     };
     match_pgx_ssl(opts, root_cert)
+}
+
+/// The OS trust store as one PEM bundle. Certificates the store fails to load are logged
+/// and skipped, like `SQLx`'s own native-roots backend does.
+fn native_roots_pem() -> Vec<u8> {
+    let loaded = rustls_native_certs::load_native_certs();
+    if !loaded.errors.is_empty() {
+        tracing::warn!(
+            errors = loaded.errors.len(),
+            reason = "some system trust roots could not be loaded",
+            "altmount PostgreSQL import verifies against the system roots that loaded"
+        );
+    }
+    pem_bundle(&loaded.certs)
+}
+
+/// Encodes DER certificates as one PEM bundle.
+fn pem_bundle<C: AsRef<[u8]>>(certs: &[C]) -> Vec<u8> {
+    let mut pem = Vec::new();
+    for cert in certs {
+        pem.extend_from_slice(b"-----BEGIN CERTIFICATE-----\n");
+        let encoded = STANDARD.encode(cert.as_ref());
+        for line in encoded.as_bytes().chunks(64) {
+            pem.extend_from_slice(line);
+            pem.push(b'\n');
+        }
+        pem.extend_from_slice(b"-----END CERTIFICATE-----\n");
+    }
+    pem
 }
 
 /// Maps `sslmode` to what `pgx` does where `SQLx` differs. `pgx` treats `sslrootcert=system`
@@ -693,6 +725,35 @@ mod tests {
         let kept = apply_root_cert(inherited, None, env);
         assert!(matches!(kept.get_ssl_mode(), PgSslMode::VerifyCa));
         assert!(format!("{kept:?}").contains("env-ca.pem"));
+    }
+
+    #[test]
+    fn system_root_cert_replaces_the_inherited_file_with_os_roots() {
+        let env = Some("/env-ca.pem");
+        let inherited = PgConnectOptions::new_without_pgpass()
+            .ssl_mode(PgSslMode::Require)
+            .ssl_root_cert("/env-ca.pem");
+        let system = apply_root_cert(inherited, Some(RootCert::System), env);
+        assert!(matches!(system.get_ssl_mode(), PgSslMode::VerifyFull));
+        assert!(!format!("{system:?}").contains("env-ca.pem"));
+    }
+
+    #[test]
+    fn pem_bundle_round_trips_every_certificate() {
+        // Deterministic stand-ins for DER certificates, one longer than a 64-column line.
+        let certs: Vec<Vec<u8>> = vec![(0..=255).collect(), vec![1, 2, 3]];
+        let pem = String::from_utf8(pem_bundle(&certs)).unwrap();
+        assert!(pem.lines().all(|line| line.len() <= 64));
+        let decoded: Vec<Vec<u8>> = pem
+            .split("-----BEGIN CERTIFICATE-----\n")
+            .skip(1)
+            .map(|block| {
+                let body = block.split("-----END CERTIFICATE-----").next().unwrap();
+                STANDARD.decode(body.replace('\n', "")).unwrap()
+            })
+            .collect();
+        assert_eq!(decoded, certs);
+        assert_eq!(pem_bundle::<Vec<u8>>(&[]), Vec::<u8>::new());
     }
 
     #[test]

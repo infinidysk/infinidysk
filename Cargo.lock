@@ -1658,6 +1658,7 @@ dependencies = [
  "nix",
  "percent-encoding",
  "prost",
+ "rustls-native-certs",
  "serde",
  "serde-saphyr",
  "serde_json",
