@@ -7,6 +7,7 @@ use std::io;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use futures_util::TryStreamExt as _;
 use sqlx::postgres::{PgArguments, PgConnection};
@@ -19,6 +20,9 @@ use crate::{Progress, Stage};
 const PROGRESS_ROWS: u64 = 1000;
 /// Copied text between progress reports, so large NZB rows still give a heartbeat.
 const PROGRESS_BYTES: usize = 16_000_000;
+/// Longest gap between progress reports while rows arrive, well below the stall
+/// watchdog, so a slow source that stays under both limits above still gives a heartbeat.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(5);
 
 /// The relation an unqualified name resolves to through `search_path`, fully qualified.
 const RELATION: &str = "SELECT quote_ident(n.nspname) || '.' || quote_ident(c.relname) \
@@ -154,6 +158,7 @@ pub(crate) async fn copy_tables_to_sqlite(
 
     let mut done: u64 = 0;
     let mut bytes: usize = 0;
+    let mut reported = Instant::now();
     for table in &tables {
         let mapped: Vec<_> = table
             .columns
@@ -199,8 +204,12 @@ pub(crate) async fn copy_tables_to_sqlite(
             }
             insert.execute(&mut copy).await?;
             done += 1;
-            if done.is_multiple_of(PROGRESS_ROWS) || bytes >= PROGRESS_BYTES {
+            if done.is_multiple_of(PROGRESS_ROWS)
+                || bytes >= PROGRESS_BYTES
+                || reported.elapsed() >= PROGRESS_INTERVAL
+            {
                 bytes = 0;
+                reported = Instant::now();
                 progress(Progress::at(Stage::Copying, done, total.max(done)));
             }
         }
