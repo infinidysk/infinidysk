@@ -441,6 +441,9 @@ fn decode_meta(body: &[u8]) -> Result<FileMetadata, &'static str> {
     // values.
     let mut entries: Vec<DedupEntry<'_>> = Vec::new();
     let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    // An explicit index must point into the table as written, never at an entry appended
+    // below for another extent's inline outer source.
+    let written_shared = meta.shared_outer_sources.len();
     meta.nested_sources.reserve(nested_raw.len());
 
     for raw_ns in nested_raw {
@@ -475,7 +478,16 @@ fn decode_meta(body: &[u8]) -> Result<FileMetadata, &'static str> {
             offset = field_end;
         }
 
-        if ns.shared_outer_source_index != 0 || seg_fields == 0 {
+        if ns.shared_outer_source_index != 0 {
+            if !usize::try_from(ns.shared_outer_source_index)
+                .is_ok_and(|i| (1..=written_shared).contains(&i))
+            {
+                return Err("nested source references missing shared outer source");
+            }
+            meta.nested_sources.push(ns);
+            continue;
+        }
+        if seg_fields == 0 {
             meta.nested_sources.push(ns);
             continue;
         }
@@ -756,16 +768,23 @@ fn expand_nested_sources(
     const OUTER: &str = "nested source references missing shared outer source";
     let file_size = u64::try_from(meta.file_size).map_err(|_| SIZE)?;
 
+    // Only extents with bytes resolve segments, so only their sources decide whether the
+    // store is needed; an unused shared source must not make an inline-only file depend on it.
     let needs_store = format == Format::V3
         && !meta.store_ref.is_empty()
-        && (meta
-            .nested_sources
-            .iter()
-            .any(|ns| !ns.segment_refs.is_empty())
-            || meta
-                .shared_outer_sources
-                .iter()
-                .any(|ns| !ns.segment_refs.is_empty()));
+        && meta.nested_sources.iter().any(|ns| {
+            if ns.inner_length <= 0 {
+                return false;
+            }
+            match ns.shared_outer_source_index {
+                0 => !ns.segment_refs.is_empty(),
+                i => usize::try_from(i)
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .and_then(|i| meta.shared_outer_sources.get(i))
+                    .is_some_and(|s| !s.segment_refs.is_empty()),
+            }
+        });
     let flat = if needs_store {
         Some(load_store(meta, stores, paths)?)
     } else {
@@ -3504,6 +3523,77 @@ mod tests {
         assert_eq!(
             read(&distinct_path).unwrap_err(),
             "the file has too many segments"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn explicit_shared_index_cannot_reach_a_deduplicated_inline_source() {
+        // No shared table on the wire: index 1 is invalid, even though the inline extent
+        // after it is appended to the table in slot 1 on read.
+        let mut wire = MAGIC_V3.to_vec();
+        let header = FileMetadata {
+            file_size: 2048,
+            store_ref: "/config/.nzbs/1.nzbz".to_owned(),
+            ..FileMetadata::default()
+        };
+        wire.extend_from_slice(&header.encode_to_vec());
+        let explicit = NestedSegmentSource {
+            shared_outer_source_index: 1,
+            inner_length: 1024,
+            ..NestedSegmentSource::default()
+        };
+        let inline = NestedSegmentSource {
+            inner_length: 1024,
+            segment_refs: vec![SegmentRef {
+                store_index: 0,
+                start_offset: 0,
+                end_offset: 4095,
+                decoded_bytes: 4096,
+            }],
+            ..NestedSegmentSource::default()
+        };
+        for ns in [explicit, inline] {
+            prost::encoding::bytes::encode(15, &ns.encode_to_vec(), &mut wire);
+        }
+        assert_eq!(
+            decode_meta(&wire[MAGIC_V3.len()..]).unwrap_err(),
+            "nested source references missing shared outer source"
+        );
+    }
+
+    #[test]
+    fn inline_only_nested_file_does_not_need_an_unused_shared_store() {
+        let dir = dir();
+        // The store file does not exist; only the unused shared source refers to it.
+        let meta = FileMetadata {
+            file_size: 1024,
+            store_ref: "/config/.nzbs/missing.nzbz".to_owned(),
+            shared_outer_sources: vec![NestedSegmentSource {
+                segment_refs: vec![SegmentRef {
+                    store_index: 0,
+                    start_offset: 0,
+                    end_offset: 4095,
+                    decoded_bytes: 4096,
+                }],
+                ..NestedSegmentSource::default()
+            }],
+            nested_sources: vec![NestedSegmentSource {
+                segments: vec![SegmentData {
+                    segment_size: 4096,
+                    start_offset: 0,
+                    end_offset: 4095,
+                    id: "inline-0@test".to_owned(),
+                }],
+                inner_length: 1024,
+                ..NestedSegmentSource::default()
+            }],
+            ..FileMetadata::default()
+        };
+        let outcome = convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir));
+        assert!(
+            matches!(outcome, Outcome::Probe),
+            "an inline-only file must not load the store, got {outcome:?}"
         );
         std::fs::remove_dir_all(dir).unwrap();
     }
