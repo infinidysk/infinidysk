@@ -174,6 +174,27 @@ impl Db {
         Ok(id.map(ItemId))
     }
 
+    /// All recorded `(virtual_path, item_id)` rows, for the library sweep, Arr adoption,
+    /// maintenance protection, and post-sweep rollback.
+    pub async fn legacy_path_entries(&self) -> Result<Vec<(String, ItemId)>, Error> {
+        let sql = "SELECT virtual_path, item_id FROM legacy_paths";
+        let rows: Vec<(String, Uuid)> = on!(self, pool => {
+            sqlx::query_as(sql).fetch_all(pool).await?
+        });
+        Ok(rows.into_iter().map(|(p, id)| (p, ItemId(id))).collect())
+    }
+
+    /// Removes every row from `legacy_paths`, called once both altmount compatibility
+    /// flags have retired. Returns how many rows were deleted.
+    pub async fn clear_legacy_paths(&self) -> Result<u64, Error> {
+        let sql = "DELETE FROM legacy_paths";
+        let deleted = on!(self, pool => sqlx::query(sql).execute(pool).await?.rows_affected());
+        if deleted > 0 {
+            self.legacy_paths_changed();
+        }
+        Ok(deleted)
+    }
+
     /// All recorded `virtual_path` values, for resuming an interrupted import and
     /// building the `lookup`-only synthetic directory cache.
     pub async fn legacy_paths(&self) -> Result<Vec<String>, Error> {
@@ -334,6 +355,9 @@ mod tests {
         assert!(db.legacy_epoch() > after_import);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), Some(file.id));
         assert_eq!(db.legacy_path(&long_path).await.unwrap(), Some(file.id));
+        let entries = db.legacy_path_entries().await.unwrap();
+        assert!(entries.contains(&("tv/1/1.mkv".to_owned(), file.id)));
+        assert!(entries.contains(&(long_path.clone(), file.id)));
         let items = db.legacy_path_items().await.unwrap();
         assert!(items.contains(&LegacyPathItem {
             virtual_path: "tv/1/1.mkv".to_owned(),
@@ -382,5 +406,23 @@ mod tests {
         assert!(db.legacy_epoch() > before_delete);
         assert_eq!(db.legacy_path("tv/1/1.mkv").await.unwrap(), None);
         assert!(!db.has_legacy_paths().await.unwrap());
+
+        // Clearing legacy_paths deletes rows and bumps legacy_epoch only when non-empty.
+        let mut file2 = Item::child(&content, "2.mkv", ItemKind::NzbFile).unwrap();
+        file2.nzb_blob = Some(nzb_id);
+        db.import_items_with_legacy_paths(
+            &[(file2.clone(), HealthStatus::default())],
+            &[],
+            &[("tv/2/2.mkv".to_owned(), file2.id)],
+        )
+        .await
+        .unwrap();
+        let before_clear = db.legacy_epoch();
+        assert_eq!(db.clear_legacy_paths().await.unwrap(), 1);
+        assert!(db.legacy_epoch() > before_clear);
+        assert!(!db.has_legacy_paths().await.unwrap());
+        let after_clear = db.legacy_epoch();
+        assert_eq!(db.clear_legacy_paths().await.unwrap(), 0);
+        assert_eq!(db.legacy_epoch(), after_clear);
     }
 }

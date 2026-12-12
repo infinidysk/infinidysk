@@ -67,6 +67,10 @@ pub struct WebDav {
     pub access: RwLock<Access>,
 }
 
+/// High bit set on an altmount compatibility use counter while retirement is committing
+/// or finished; hit admission refuses when set so no request can slip past retirement.
+pub const ALTMOUNT_RETIRED_BIT: u64 = 1 << 63;
+
 /// Flagged compatibility access for altmount's `/api/files/stream` STRM URLs.
 /// Holds lowercase SHA-256 hex verifiers of altmount's `download_key`
 /// (`sha256(sha256(api_key))`) so the stored row cannot be replayed directly, and
@@ -276,6 +280,22 @@ async fn view(
     }
 }
 
+/// SHA-256 hex verifier stored for an altmount STRM `download_key`
+/// (`sha256(download_key) = sha256(sha256(api_key))`).
+#[must_use]
+pub fn altmount_download_key_verifier(download_key: &str) -> String {
+    hex(&Sha256::digest(download_key.as_bytes()))
+}
+
+/// Whether `download_key` matches any stored altmount STRM verifier in constant time.
+#[must_use]
+pub fn verify_altmount_download_key(key_hashes: &[String], download_key: &str) -> bool {
+    let hashed = altmount_download_key_verifier(download_key);
+    key_hashes.iter().fold(false, |ok, want| {
+        ok | same(want.as_bytes(), hashed.as_bytes())
+    })
+}
+
 /// Serves altmount's `/api/files/stream?path=<path>&download_key=<sha256>` STRM URLs
 /// while `upgrade.altmount_strm` is active; returns 404 when the flag is off.
 async fn altmount_stream(
@@ -289,12 +309,10 @@ async fn altmount_stream(
         return StatusCode::NOT_FOUND.into_response();
     };
     let params = parse_altmount_stream_query(uri.query().unwrap_or(""));
-    let allowed = params.download_key.as_deref().is_some_and(|got| {
-        let hashed = hex(&Sha256::digest(got.as_bytes()));
-        strm.key_hashes.iter().fold(false, |ok, want| {
-            ok | same(want.as_bytes(), hashed.as_bytes())
-        })
-    });
+    let allowed = params
+        .download_key
+        .as_deref()
+        .is_some_and(|got| verify_altmount_download_key(&strm.key_hashes, got));
     if !allowed {
         return StatusCode::UNAUTHORIZED.into_response();
     }
@@ -315,21 +333,33 @@ async fn altmount_stream(
     let Some(node) = resolved else {
         return StatusCode::NOT_FOUND.into_response();
     };
-    strm.uses.fetch_add(1, Ordering::Relaxed);
+    let admitted = strm
+        .uses
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & ALTMOUNT_RETIRED_BIT == 0 && v < ALTMOUNT_RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok();
+    if !admitted {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
     let head = method == Method::HEAD;
     get(&dav.vfs, &node, &headers, head, None, client).await
 }
 
-struct AltmountStreamParams {
-    download_key: Option<String>,
+/// Parsed query parameters from an altmount `/api/files/stream` STRM URL.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AltmountStreamQuery {
+    pub download_key: Option<String>,
     /// Candidate decoded `path` values in preference order: full literal percent-decoded
     /// path first (preserving `+` and `&` from altmount's `ReplaceAll(" ", "%20")` writer),
     /// then form-decoded (`+` -> `' '`), then `&`-split fallbacks for extra query params.
-    paths: Vec<String>,
+    pub paths: Vec<String>,
 }
 
-fn parse_altmount_stream_query(query: &str) -> AltmountStreamParams {
+/// Parses the query string of an altmount `/api/files/stream` URL.
+#[must_use]
+pub fn parse_altmount_stream_query(query: &str) -> AltmountStreamQuery {
     let mut paths = Vec::new();
     let push_path = |out: &mut Vec<String>, candidate: String| {
         if !candidate.trim_matches('/').is_empty() && !out.contains(&candidate) {
@@ -378,7 +408,7 @@ fn parse_altmount_stream_query(query: &str) -> AltmountStreamParams {
             }
         }
     }
-    AltmountStreamParams {
+    AltmountStreamQuery {
         download_key,
         paths,
     }

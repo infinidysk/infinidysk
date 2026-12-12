@@ -263,6 +263,91 @@ pub async fn register(http: &reqwest::Client, arr: &Arr, hook: &Hook<'_>) -> Res
     send(request.json(&body)).await
 }
 
+/// Whether `arr` still holds an enabled webhook pointing at altmount's `/api/arrs/webhook`.
+pub async fn has_altmount_webhook(http: &reqwest::Client, arr: &Arr) -> Result<bool, Error> {
+    let s = Session::open(http, arr).await?;
+    let list = match s.api {
+        Api::Classic => "notification",
+        Api::V5 => "connection",
+    };
+    let existing: Vec<Value> = fetch(s.call(Method::GET, list)).await?;
+    Ok(existing
+        .iter()
+        .any(|n| is_enabled_altmount_webhook(n, arr.profile)))
+}
+
+fn is_enabled_altmount_webhook(n: &Value, profile: Profile) -> bool {
+    let is_webhook = n["implementation"]
+        .as_str()
+        .is_some_and(|i| i.eq_ignore_ascii_case("webhook"));
+    if !is_webhook {
+        return false;
+    }
+    if profile == Profile::Sportarr {
+        if n["enabled"].as_bool() != Some(true) {
+            return false;
+        }
+        let Some(cfg) = n["configJson"]
+            .as_str()
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            return false;
+        };
+        let has_on_flags = cfg.as_object().is_some_and(|obj| {
+            obj.iter()
+                .any(|(k, v)| k.starts_with("on") && v.is_boolean())
+        });
+        let any_on = cfg.as_object().is_some_and(|obj| {
+            obj.iter()
+                .any(|(k, v)| k.starts_with("on") && v.as_bool() == Some(true))
+        });
+        if has_on_flags && !any_on {
+            return false;
+        }
+        let url = cfg["webhook"].as_str().or_else(|| cfg["url"].as_str());
+        return url.is_some_and(is_altmount_webhook_url);
+    }
+    if n["enable"].as_bool() == Some(false) || n["enabled"].as_bool() == Some(false) {
+        return false;
+    }
+    let Some(obj) = n.as_object() else {
+        return false;
+    };
+    let has_on_flags = obj
+        .iter()
+        .any(|(k, v)| k.starts_with("on") && v.is_boolean());
+    let enabled = if has_on_flags {
+        obj.iter()
+            .any(|(k, v)| k.starts_with("on") && v.as_bool() == Some(true))
+    } else {
+        n["enable"].as_bool() == Some(true) || n["enabled"].as_bool() == Some(true)
+    };
+    if !enabled {
+        return false;
+    }
+    let url = n["fields"].as_array().and_then(|fields| {
+        fields
+            .iter()
+            .find(|f| {
+                f["name"]
+                    .as_str()
+                    .is_some_and(|name| name.eq_ignore_ascii_case("url"))
+            })
+            .and_then(|f| f["value"].as_str())
+    });
+    url.is_some_and(is_altmount_webhook_url)
+}
+
+fn is_altmount_webhook_url(url: &str) -> bool {
+    let clean = url
+        .trim()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/');
+    clean.to_ascii_lowercase().ends_with("/api/arrs/webhook")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -438,5 +523,66 @@ mod tests {
             })),
             Event::Ignored
         );
+    }
+
+    #[test]
+    fn detects_enabled_altmount_webhooks_and_ignores_disabled_or_other_urls() {
+        let servarr = |url: &str, on_download: bool| {
+            json!({
+                "id": 1,
+                "name": "AltMount",
+                "implementation": "Webhook",
+                "onDownload": on_download,
+                "onUpgrade": false,
+                "fields": [
+                    { "name": "url", "value": url },
+                    { "name": "method", "value": 1 },
+                ],
+            })
+        };
+        assert!(is_enabled_altmount_webhook(
+            &servarr("http://altmount:8080/api/arrs/webhook", true),
+            Profile::Sonarr
+        ));
+        assert!(is_enabled_altmount_webhook(
+            &servarr("https://host/prefix/api/arrs/webhook/?x=1", true),
+            Profile::Radarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &servarr("http://altmount:8080/api/arrs/webhook", false),
+            Profile::Sonarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &servarr("http://infinidysk:3000/api/v1/arr/1/webhook", true),
+            Profile::Sonarr
+        ));
+        let non_webhook = json!({
+            "implementation": "Discord",
+            "onDownload": true,
+            "fields": [{ "name": "url", "value": "http://altmount:8080/api/arrs/webhook" }],
+        });
+        assert!(!is_enabled_altmount_webhook(&non_webhook, Profile::Sonarr));
+
+        let sportarr = |enabled: bool, on_download: bool, url: &str| {
+            json!({
+                "id": 2,
+                "name": "AltMount",
+                "implementation": "Webhook",
+                "enabled": enabled,
+                "configJson": json!({ "webhook": url, "onDownload": on_download }).to_string(),
+            })
+        };
+        assert!(is_enabled_altmount_webhook(
+            &sportarr(true, true, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &sportarr(false, true, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
+        assert!(!is_enabled_altmount_webhook(
+            &sportarr(true, false, "http://altmount:8080/api/arrs/webhook"),
+            Profile::Sportarr
+        ));
     }
 }

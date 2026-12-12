@@ -31,12 +31,18 @@ export function useLibrary() {
   });
 }
 
+/** Counts started library actions, so only the newest one's view replaces the cache. */
+let actionsStarted = 0;
+
 function useAction(run: () => Promise<View>, done?: string) {
   const client = useQueryClient();
   return useMutation({
     mutationFn: run,
-    onSuccess: (view) => {
-      client.setQueryData(libraryKey, view);
+    onMutate: () => ({ started: ++actionsStarted }),
+    onSuccess: (view, _vars, context) => {
+      // A view from an older action that answered late may predate a newer one: refetch instead.
+      if (context.started === actionsStarted) client.setQueryData(libraryKey, view);
+      else void client.invalidateQueries({ queryKey: libraryKey });
       void client.invalidateQueries({ queryKey: ["settings"] });
       if (done) toast.success(done);
     },
@@ -375,8 +381,19 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   const check = useAction(() => body(api.POST("/api/v1/library/check")), t("library.toast.checking"));
   const revoke = useAction(() => body(api.POST("/api/v1/library/keys/revoke")), t("library.toast.revoked"));
   const stop = useAction(() => body(api.POST("/api/v1/library/legacy/stop")), t("library.toast.legacy_stopped"));
+  const stopAltmountPaths = useAction(
+    () => body(api.POST("/api/v1/library/altmount/paths/stop")),
+    t("library.toast.altmount_paths_stopped"),
+  );
+  const stopAltmountStrm = useAction(
+    () => body(api.POST("/api/v1/library/altmount/strm/stop")),
+    t("library.toast.altmount_strm_stopped"),
+  );
   if (!v) return null;
-  const failed = [cancel, check, revoke, stop].find((a) => a.isError)?.error;
+  // The newest failure shows, so an earlier failed action does not hide a later one.
+  const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopAltmountStrm]
+    .filter((a) => a.isError)
+    .sort((a, b) => b.submittedAt - a.submittedAt)[0]?.error;
   const active = v.state === "running" || v.state === "waiting";
   const p = v.progress;
   const key = v.previous_keys.at(-1);
@@ -480,6 +497,83 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
             onConfirm={() => stop.mutate()}
           />
         </div>
+      )}
+      {v.altmount_paths && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
+          <span className="text-pretty tabular-nums">
+            {v.altmount_paths.last_used_ms
+              ? v.altmount_paths.retires_ms
+                ? t("library.altmount_paths.used_stops_on", {
+                    count: v.altmount_paths.uses,
+                    last: ago(v.altmount_paths.last_used_ms),
+                    rewritten: v.altmount_paths.rewritten,
+                    day: day(v.altmount_paths.retires_ms),
+                  })
+                : t("library.altmount_paths.used", {
+                    count: v.altmount_paths.uses,
+                    last: ago(v.altmount_paths.last_used_ms),
+                    rewritten: v.altmount_paths.rewritten,
+                  })
+              : v.altmount_paths.retires_ms
+                ? t("library.altmount_paths.stops_on", {
+                    count: v.altmount_paths.uses,
+                    rewritten: v.altmount_paths.rewritten,
+                    day: day(v.altmount_paths.retires_ms),
+                  })
+                : t("library.altmount_paths.plain", {
+                    count: v.altmount_paths.uses,
+                    rewritten: v.altmount_paths.rewritten,
+                  })}
+          </span>
+          <ConfirmButton
+            variant="outline"
+            label={t("library.altmount_paths.stop_label")}
+            title={t("library.altmount_paths.stop_title")}
+            message={t("library.altmount_paths.stop_message")}
+            confirm={t("library.altmount_paths.stop_confirm")}
+            onConfirm={() => stopAltmountPaths.mutate()}
+          />
+        </div>
+      )}
+      {v.altmount_strm && (
+        <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs">
+          <span className="text-pretty tabular-nums">
+            {v.altmount_strm.last_used_ms
+              ? v.altmount_strm.retires_ms
+                ? t("library.altmount_strm.used_stops_on", {
+                    count: v.altmount_strm.uses,
+                    last: ago(v.altmount_strm.last_used_ms),
+                    rewritten: v.altmount_strm.rewritten,
+                    day: day(v.altmount_strm.retires_ms),
+                  })
+                : t("library.altmount_strm.used", {
+                    count: v.altmount_strm.uses,
+                    last: ago(v.altmount_strm.last_used_ms),
+                    rewritten: v.altmount_strm.rewritten,
+                  })
+              : v.altmount_strm.retires_ms
+                ? t("library.altmount_strm.stops_on", {
+                    count: v.altmount_strm.uses,
+                    rewritten: v.altmount_strm.rewritten,
+                    day: day(v.altmount_strm.retires_ms),
+                  })
+                : t("library.altmount_strm.plain", {
+                    count: v.altmount_strm.uses,
+                    rewritten: v.altmount_strm.rewritten,
+                  })}
+          </span>
+          <ConfirmButton
+            variant="outline"
+            label={t("library.altmount_strm.stop_label")}
+            title={t("library.altmount_strm.stop_title")}
+            message={t("library.altmount_strm.stop_message")}
+            confirm={t("library.altmount_strm.stop_confirm")}
+            onConfirm={() => stopAltmountStrm.mutate()}
+          />
+        </div>
+      )}
+      {(v.altmount_paths || v.altmount_strm) && (
+        <p className="text-muted-foreground text-xs text-pretty">{t("library.altmount_reminder")}</p>
       )}
       {failed && <Failure error={failed} />}
       <Details v={v} open={details} onOpenChange={setDetails} />

@@ -37,9 +37,12 @@ use crate::handoff::{self, MAX_STRM_BYTES, MAX_SUBTITLE_BYTES};
 use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm};
 use gate::{Gated, Gates, folder_of};
 
+mod altmount;
 mod gate;
 #[cfg(test)]
 mod stall;
+
+pub(crate) use altmount::{PointerResolver, RollbackOptions, rollback_altmount};
 
 /// Config key: the [`Confirmed`] form.
 const FORM_KEY: &str = "library.form";
@@ -450,6 +453,10 @@ pub struct LibraryView {
     pub previous_keys: Vec<KeyView>,
     /// On installs imported from C#, while its earlier STRM key form is accepted.
     pub legacy: Option<LegacyView>,
+    /// On installs imported from altmount, while its old path-based symlinks are accepted.
+    pub altmount_paths: Option<LegacyView>,
+    /// On installs imported from altmount, while its `/api/files/stream` STRM URLs are accepted.
+    pub altmount_strm: Option<LegacyView>,
 }
 
 #[derive(Default)]
@@ -540,6 +547,23 @@ pub struct Library {
     /// save over another: keys revoked meanwhile stay revoked. Taken after a write
     /// permit, never before one, so revoking does not wait behind a write pause.
     keys: tokio::sync::Mutex<()>,
+    /// Held while altmount compatibility flags or sweep states are retired or saved, so a
+    /// sweep in flight never resurrects a retired flag and concurrent stops serialize
+    /// `legacy_paths` cleanup. Taken after a write permit, never before one.
+    altmount: tokio::sync::Mutex<()>,
+    /// Set when deleting `legacy_paths` after the last altmount flag retired failed or was
+    /// interrupted by a restart; the tick retries it.
+    altmount_cleanup: std::sync::atomic::AtomicBool,
+    /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
+    /// wake with a 24-hour `next_ms` delay.
+    altmount_wake_gen: AtomicU64,
+    /// Per-mode verification state of altmount sweep retirement in this process:
+    /// `0` = unverified since boot (blocks retirement until a fresh complete sweep
+    /// succeeds), `1` = verified clean and saved, `2` = clearing `clean_ms` failed to
+    /// save (blocks retirement, hides stale `clean_ms` in views, and forces a fresh
+    /// quiet clock on the next sweep).
+    altmount_paths_sweep: std::sync::atomic::AtomicU8,
+    altmount_strm_sweep: std::sync::atomic::AtomicU8,
 }
 
 impl Library {
@@ -556,7 +580,18 @@ impl Library {
             wrote: Arc::default(),
             saving: tokio::sync::Mutex::new(()),
             keys: tokio::sync::Mutex::new(()),
+            altmount: tokio::sync::Mutex::new(()),
+            altmount_cleanup: std::sync::atomic::AtomicBool::new(false),
+            altmount_wake_gen: AtomicU64::new(0),
+            altmount_paths_sweep: std::sync::atomic::AtomicU8::new(0),
+            altmount_strm_sweep: std::sync::atomic::AtomicU8::new(0),
         };
+        if !library.altmount_paths_accepted()
+            && !library.altmount_strm_accepted()
+            && library.parts.db.has_legacy_paths().await.unwrap_or(true)
+        {
+            library.altmount_cleanup.store(true, Ordering::Relaxed);
+        }
         let mut confirmed: Confirmed = library.stored(FORM_KEY).await.unwrap_or_default();
         let settings = library.settings().await;
         let mut mount_dirs = confirmed.mount_dirs.clone();
@@ -603,11 +638,20 @@ impl Library {
         stored(&self.parts.db, key).await
     }
 
-    async fn store<T: Serialize>(&self, key: &str, value: &T) {
-        let value = serde_json::to_string(value).unwrap_or_default();
+    async fn try_store<T: Serialize>(&self, key: &str, value: &T) -> bool {
+        let Ok(value) = serde_json::to_string(value) else {
+            warn!(key, "could not serialize library state");
+            return false;
+        };
         if let Err(error) = self.parts.db.write_config(&[(key, &value)], &[]).await {
             warn!(reason = %error, key, "could not save library state");
+            return false;
         }
+        true
+    }
+
+    async fn store<T: Serialize>(&self, key: &str, value: &T) {
+        let _ = self.try_store(key, value).await;
     }
 
     async fn forget(&self, key: &str) {
@@ -787,6 +831,10 @@ impl Library {
             };
             if next == Next::Idle {
                 self.sweep(&cancel).await;
+            } else if next == Next::Later && self.lock().state != ConversionState::Running {
+                // Even when a conversion waits on the mount or an Arr, an altmount STRM
+                // sweep does not need the mount and should not stall behind it.
+                self.sweep_altmount(&cancel).await;
             }
             if next != Next::Again || cancel.is_cancelled() {
                 tokio::select! {
@@ -874,6 +922,7 @@ impl Library {
             );
             self.retire_legacy().await;
         }
+        self.tick_altmount(now).await;
     }
 
     async fn retire_legacy(&self) {
@@ -917,6 +966,8 @@ impl Library {
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let pending_remaps = self.parts.db.remap_pending(None).await?;
         let legacy = self.legacy_view().await;
+        let altmount_paths = self.altmount_paths_view().await;
+        let altmount_strm = self.altmount_strm_view().await;
         let job = self.lock();
         Ok(LibraryView {
             state: job.state,
@@ -940,6 +991,8 @@ impl Library {
                 })
                 .collect(),
             legacy,
+            altmount_paths,
+            altmount_strm,
         })
     }
 
@@ -2312,9 +2365,14 @@ impl Library {
         (p, complete)
     }
 
-    /// Rewrites STRMs in C#'s earlier key form in place, a few at a time while nothing
-    /// streams or imports, with a saved position per folder (§5).
+    /// Rewrites STRMs in C#'s earlier key form and altmount legacy pointers in place, a few
+    /// at a time while nothing streams or imports, with a saved position per folder (§5).
     async fn sweep(&self, cancel: &CancellationToken) {
+        self.sweep_legacy_strm(cancel).await;
+        self.sweep_altmount(cancel).await;
+    }
+
+    async fn sweep_legacy_strm(&self, cancel: &CancellationToken) {
         if !self.legacy_accepted() || (self.parts.busy)() {
             return;
         }
@@ -3337,6 +3395,7 @@ pub async fn post_library_check(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
     admin.library.lock().remapped_ms = 0;
+    admin.library.wake_altmount_sweeps().await;
     admin.library.start(Run::default()).await;
     Ok(Json(admin.library.view().await?))
 }
@@ -3360,6 +3419,44 @@ pub async fn post_library_legacy_stop(
 ) -> Result<Json<LibraryView>, Fail> {
     admin.library.retire_legacy().await;
     info!("stopped accepting C#'s earlier STRM key form");
+    Ok(Json(admin.library.view().await?))
+}
+
+/// Runs an altmount stop in its own task. A client that disconnects after the database
+/// queued the commit then cannot drop the runtime reconciliation that follows the commit,
+/// which would leave compatibility accepting requests without a saved flag.
+async fn uncancelled<F>(stop: F) -> Result<(), Fail>
+where
+    F: Future<Output = Result<(), infinidysk_db::Error>> + Send + 'static,
+{
+    match tokio::spawn(stop).await {
+        Ok(result) => result.map_err(Fail::from),
+        Err(error) if error.is_panic() => std::panic::resume_unwind(error.into_panic()),
+        Err(_) => Err(Fail::Unavailable("infinidysk is shutting down".to_owned())),
+    }
+}
+
+/// Stops accepting altmount's path-based symlinks at once.
+#[utoipa::path(post, path = "/api/v1/library/altmount/paths/stop", tag = "library",
+    responses((status = 200, body = LibraryView)))]
+pub async fn post_library_altmount_paths_stop(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<LibraryView>, Fail> {
+    let library = Arc::clone(&admin.library);
+    uncancelled(async move { library.retire_altmount_paths().await }).await?;
+    info!("stopped accepting altmount legacy symlink paths");
+    Ok(Json(admin.library.view().await?))
+}
+
+/// Stops accepting altmount's `/api/files/stream` STRM URLs at once.
+#[utoipa::path(post, path = "/api/v1/library/altmount/strm/stop", tag = "library",
+    responses((status = 200, body = LibraryView)))]
+pub async fn post_library_altmount_strm_stop(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<LibraryView>, Fail> {
+    let library = Arc::clone(&admin.library);
+    uncancelled(async move { library.retire_altmount_strm().await }).await?;
+    info!("stopped accepting altmount /api/files/stream STRM URLs");
     Ok(Json(admin.library.view().await?))
 }
 

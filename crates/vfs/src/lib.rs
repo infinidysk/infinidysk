@@ -113,6 +113,18 @@ pub enum Node {
     LegacyFile(Item),
 }
 
+/// High bit set on a compatibility use counter while retirement is committing or done;
+/// hit admission refuses when set so no use can slip past an automatic retirement check.
+const RETIRED_BIT: u64 = 1 << 63;
+
+fn admit_legacy_use(counter: &AtomicU64) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            (v & RETIRED_BIT == 0 && v < RETIRED_BIT - 1).then_some(v + 1)
+        })
+        .is_ok()
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     Dir,
@@ -461,6 +473,15 @@ impl Vfs {
             .is_some()
     }
 
+    /// The in-memory usage counter for `lookup`-only `legacy_paths`, when active.
+    pub fn legacy_paths_uses(&self) -> Option<Arc<AtomicU64>> {
+        self.legacy_paths
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|l| Arc::clone(&l.uses))
+    }
+
     /// Caps the decoded metadata cache at `bytes` (default 64 MB).
     #[must_use]
     pub fn with_meta_cache_bytes(self, bytes: u64) -> Self {
@@ -666,10 +687,15 @@ impl Vfs {
         };
         let vpath = parts.join("/");
         if let Some(item) = self.legacy_file_item(&vpath).await? {
-            legacy.uses.fetch_add(1, Ordering::Relaxed);
+            if !admit_legacy_use(&legacy.uses) {
+                return Ok(None);
+            }
             return Ok(Some(Node::LegacyFile(item)));
         }
         if self.legacy_dir_exists(&legacy, &vpath).await? {
+            if legacy.uses.load(Ordering::Acquire) & RETIRED_BIT != 0 {
+                return Ok(None);
+            }
             return Ok(Some(Node::LegacyDir(name.to_owned())));
         }
         Ok(None)

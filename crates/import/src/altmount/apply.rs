@@ -252,6 +252,82 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
     })
 }
 
+/// Reads altmount STRM `download_key` values (`sha256(api_key)`) from a stopped altmount
+/// install in `dir`, for post-sweep rollback (`import-rollback --to altmount`).
+/// Never returns raw API keys.
+pub async fn read_strm_download_keys(dir: &Path, seen_as: &Path) -> Result<Vec<String>, Error> {
+    let config = read_config(dir)?;
+    let paths = Paths {
+        dir: dir.to_owned(),
+        seen_as: seen_as.to_owned(),
+    };
+    let mut admin_keys: Vec<String> = Vec::new();
+    if !config.postgres() {
+        let db_path = local(&paths, "database", config.database_path())?;
+        if db_path.is_file() {
+            let mut source = SourceDb::open(&db_path).await?;
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT api_key FROM users \
+                 WHERE is_admin = 1 AND api_key IS NOT NULL AND api_key != '' \
+                 ORDER BY id ASC",
+            )
+            .fetch_all(&mut source.conn)
+            .await?;
+            admin_keys = rows;
+        }
+    }
+    let override_key = non_empty(&config.api.key_override).map(str::to_owned);
+    let mut out = Vec::new();
+    for key in override_key.into_iter().chain(admin_keys) {
+        let download_key = sha256_hex(key.trim());
+        if !out.contains(&download_key) {
+            out.push(download_key);
+        }
+    }
+    Ok(out)
+}
+
+/// Finds the first altmount STRM `download_key` (`sha256(api_key)`) in `dir` satisfying
+/// `matches`. Checks `config.yaml`'s `api.key_override` before opening SQLite, so a
+/// matching override still succeeds even if altmount's SQLite database is unavailable.
+pub async fn read_matching_strm_download_key(
+    dir: &Path,
+    seen_as: &Path,
+    matches: impl Fn(&str) -> bool,
+) -> Result<Option<String>, Error> {
+    let config = read_config(dir)?;
+    if let Some(override_key) = non_empty(&config.api.key_override) {
+        let download_key = sha256_hex(override_key.trim());
+        if matches(&download_key) {
+            return Ok(Some(download_key));
+        }
+    }
+    let paths = Paths {
+        dir: dir.to_owned(),
+        seen_as: seen_as.to_owned(),
+    };
+    if !config.postgres() {
+        let db_path = local(&paths, "database", config.database_path())?;
+        if db_path.is_file() {
+            let mut source = SourceDb::open(&db_path).await?;
+            let rows: Vec<String> = sqlx::query_scalar(
+                "SELECT api_key FROM users \
+                 WHERE is_admin = 1 AND api_key IS NOT NULL AND api_key != '' \
+                 ORDER BY id ASC",
+            )
+            .fetch_all(&mut source.conn)
+            .await?;
+            for key in rows {
+                let download_key = sha256_hex(key.trim());
+                if matches(&download_key) {
+                    return Ok(Some(download_key));
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
 /// Resolves altmount's `quota_used:<name>` and `quota_reset_at:<name>` rows from
 /// `system_stats` to each provider in `config.providers`, matching altmount's own
 /// `injectQuotaState` lookup (primary `provider.id` with unique legacy `host:port[+user]`

@@ -348,25 +348,20 @@ impl Discovery {
         }
         self.publish();
         let mut ok = true;
+        let mut checked = Vec::new();
         for arr in arrs {
             // Cleanup waits from here: the Arr may route new categories before `record`.
             if let Some(k) = self.lock().get_mut(&arr.id) {
                 k.checking = true;
             }
             let found = self.check(arr, &sab_key).await;
+            let check_ok = found.is_ok();
             let hook = match &found {
                 Ok((_, clients)) => Some(self.register(arr, clients, &sab_key).await),
                 Err(_) => None,
             };
-            let warnings = match &found {
-                Ok(_) => self.warnings(arr).await,
-                Err(_) => None,
-            };
-            ok &= found.is_ok() && !matches!(hook, Some(Err(_)));
+            ok &= check_ok && !matches!(hook, Some(Err(_)));
             self.record(arr, found);
-            if let (Some(warnings), Some(k)) = (warnings, self.lock().get_mut(&arr.id)) {
-                k.warnings = warnings;
-            }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
                 (k.webhook_url, k.webhook_error) = match hook {
                     Ok(url) => (url, None),
@@ -374,8 +369,22 @@ impl Discovery {
                 };
             }
             self.publish();
+            if check_ok {
+                checked.push(arr);
+            }
         }
         self.discovered.send_replace(true);
+        // Optional warnings come last, so a slow Arr does not hold back readiness.
+        for arr in checked {
+            let warnings = self.warnings(arr).await;
+            // A configuration replaced while its check ran keeps the new state.
+            if let Some(k) = self.lock().get_mut(&arr.id)
+                && k.arr == *arr
+                && k.sab_key == sab_key
+            {
+                k.warnings = merge_warnings(&k.warnings, warnings);
+            }
+        }
         ok
     }
 
@@ -434,20 +443,27 @@ impl Discovery {
         Ok((version, clients))
     }
 
-    /// Settings of `arr` that work against us; read only, never changed. `None` when the
-    /// read failed, keeping the previous warnings.
-    async fn warnings(&self, arr: &Arr) -> Option<Vec<String>> {
-        match arr::writes_audio_tags(&self.http, arr).await {
-            Ok(false) => Some(Vec::new()),
-            Ok(true) => Some(vec![
-                "It writes metadata into audio files, which cannot change here. Set Write Metadata to Audio Files to Never in its metadata settings."
-                    .to_owned(),
-            ]),
+    /// Settings of `arr` that work against us; read only, never changed. Each check
+    /// reports `None` when its read failed, so that warning keeps its previous state.
+    async fn warnings(&self, arr: &Arr) -> [(&'static str, Option<bool>); 2] {
+        let audio_tags = match arr::writes_audio_tags(&self.http, arr).await {
+            Ok(on) => Some(on),
             Err(error) => {
                 tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr's metadata settings failed");
                 None
             }
-        }
+        };
+        let webhook = match arr::webhook::has_altmount_webhook(&self.http, arr).await {
+            Ok(on) => Some(on),
+            Err(error) => {
+                tracing::debug!(arr = %arr.name, reason = %error, "reading the Arr's webhooks failed");
+                None
+            }
+        };
+        [
+            (AUDIO_TAGS_WARNING, audio_tags),
+            (ALTMOUNT_WEBHOOK_WARNING, webhook),
+        ]
     }
 
     async fn probe(&self, arr: &Arr, id: i64) -> ArrBinding {
@@ -805,9 +821,62 @@ async fn item_at(db: &Db, path: &str) -> Result<Option<Item>, infinidysk_db::Err
     })
 }
 
+/// Warning shown when a Lidarr writes tags into audio files.
+const AUDIO_TAGS_WARNING: &str = "It writes metadata into audio files, which cannot change here. Set Write Metadata to Audio Files to Never in its metadata settings.";
+/// Warning shown when an Arr still holds an enabled altmount webhook.
+const ALTMOUNT_WEBHOOK_WARNING: &str = "An enabled altmount webhook (/api/arrs/webhook) is still configured. Remove or disable it in this Arr's Connect settings so it stops logging webhook errors.";
+
+/// The warnings to show after one check: a check that read its setting decides its
+/// warning, and a check whose read failed keeps what `previous` showed for it.
+fn merge_warnings(previous: &[String], found: [(&'static str, Option<bool>); 2]) -> Vec<String> {
+    found
+        .into_iter()
+        .filter(|(text, on)| on.unwrap_or_else(|| previous.iter().any(|p| p == text)))
+        .map(|(text, _)| text.to_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_warning_read_keeps_only_its_own_previous_state() {
+        let audio = AUDIO_TAGS_WARNING.to_owned();
+        let webhook = ALTMOUNT_WEBHOOK_WARNING.to_owned();
+        // First check: tags read, webhook read failed with nothing shown before.
+        assert_eq!(
+            merge_warnings(
+                &[],
+                [
+                    (AUDIO_TAGS_WARNING, Some(true)),
+                    (ALTMOUNT_WEBHOOK_WARNING, None)
+                ]
+            ),
+            vec![audio.clone()]
+        );
+        // A failed tag read keeps the old tag warning; a read webhook decides its own.
+        assert_eq!(
+            merge_warnings(
+                std::slice::from_ref(&audio),
+                [
+                    (AUDIO_TAGS_WARNING, None),
+                    (ALTMOUNT_WEBHOOK_WARNING, Some(true))
+                ]
+            ),
+            vec![audio.clone(), webhook.clone()]
+        );
+        assert_eq!(
+            merge_warnings(
+                &[audio, webhook.clone()],
+                [
+                    (AUDIO_TAGS_WARNING, Some(false)),
+                    (ALTMOUNT_WEBHOOK_WARNING, None)
+                ]
+            ),
+            vec![webhook]
+        );
+    }
 
     fn arr(profile: Profile) -> Arr {
         Arr {

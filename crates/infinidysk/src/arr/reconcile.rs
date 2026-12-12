@@ -408,8 +408,7 @@ impl Discovery {
             return Ok(0);
         }
         let db = self.queue.db();
-        let mount_dirs = library::mount_dirs(db, &settings).await;
-        let dirs = settings.imports.library_dirs;
+        let dirs = settings.imports.library_dirs.clone();
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let owned_files: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
         let owned_paths: HashSet<&str> = owners.iter().map(|o| o.path.as_str()).collect();
@@ -423,6 +422,8 @@ impl Discovery {
         if candidates.is_empty() {
             return Ok(0);
         }
+        // Loaded only with candidates: it reads the legacy pointer index.
+        let resolver = library::PointerResolver::load(db, &settings).await?;
         let linked = tokio::task::spawn_blocking(move || {
             for d in &dirs {
                 let mut entries = std::fs::read_dir(&d.path)
@@ -433,7 +434,7 @@ impl Discovery {
             }
             Ok(candidates
                 .into_iter()
-                .filter_map(|(i, local)| Some((i, library::pointed(&local, &mount_dirs)?)))
+                .filter_map(|(i, local)| Some((i, resolver.pointed(&local)?)))
                 .collect::<Vec<_>>())
         })
         .await
@@ -845,5 +846,161 @@ mod tests {
             [],
             "no job folder"
         );
+    }
+
+    #[tokio::test]
+    async fn adopt_linked_claims_pre_sweep_and_post_sweep_altmount_pointers_with_no_deletions() {
+        use std::os::unix::fs::symlink;
+        use std::sync::Arc;
+
+        use infinidysk_arr::Profile;
+        use infinidysk_db::{HealthStatus, Item};
+        use infinidysk_nntp::Client;
+        use infinidysk_queue::Queue;
+        use tokio::sync::RwLock;
+
+        use crate::arr::Probes;
+        use crate::config::{ConfigStore, LibraryDir, Settings};
+        use crate::upgrade::{
+            ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_STRM_VERSION, AltmountPaths,
+            AltmountStrm,
+        };
+
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let tmp = TempDir(
+            std::env::temp_dir().join(format!("infinidysk-reconcile-am-{}", ItemId::new())),
+        );
+        let lib = tmp.0.join("lib");
+        let mount = tmp.0.join("mnt");
+        let old_mount = tmp.0.join("old-mnt");
+        std::fs::create_dir_all(lib.join("100")).unwrap();
+        std::fs::create_dir_all(mount.join(".ids")).unwrap();
+        std::fs::create_dir_all(&old_mount).unwrap();
+
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let pre_link = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
+        let pre_strm = Item::child(&content, "2.mkv", ItemKind::NzbFile).unwrap();
+        let post_link = Item::child(&content, "3.mkv", ItemKind::NzbFile).unwrap();
+        db.import_items_with_legacy_paths(
+            &[
+                (pre_link.clone(), HealthStatus::default()),
+                (pre_strm.clone(), HealthStatus::default()),
+                (post_link.clone(), HealthStatus::default()),
+            ],
+            &[],
+            &[
+                ("complete/tv/100/1.mkv".to_owned(), pre_link.id),
+                ("complete/tv/100/2.mkv".to_owned(), pre_strm.id),
+                ("complete/tv/100/3.mkv".to_owned(), post_link.id),
+            ],
+        )
+        .await
+        .unwrap();
+
+        let download_key = "1111111111111111111111111111111111111111111111111111111111111111";
+        let verifier = infinidysk_webdav::altmount_download_key_verifier(download_key);
+        let paths_json = serde_json::to_string(&AltmountPaths {
+            mount_dir: old_mount.display().to_string(),
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        let strm_json = serde_json::to_string(&AltmountStrm {
+            version: ALTMOUNT_STRM_VERSION,
+            origin: "http://altmount:8080".to_owned(),
+            key_hashes: vec![verifier],
+            uses: 0,
+            last_used_ms: None,
+        })
+        .unwrap();
+        db.write_config(
+            &[
+                (ALTMOUNT_PATHS_KEY, &paths_json),
+                (ALTMOUNT_STRM_KEY, &strm_json),
+            ],
+            &[],
+        )
+        .await
+        .unwrap();
+
+        let mut store = ConfigStore::load_in(
+            db.clone(),
+            std::iter::empty(),
+            tmp.0.join("cache").display().to_string(),
+        )
+        .await
+        .unwrap();
+        let mut settings = Settings::default();
+        settings.mount.dir = mount.display().to_string();
+        settings.imports.library_dirs = vec![LibraryDir {
+            path: lib.display().to_string(),
+            arr_path: "/tv".to_owned(),
+        }];
+        store.save(settings).await.unwrap();
+
+        symlink(
+            format!("{}/complete/tv/100/1.mkv", old_mount.display()),
+            lib.join("100/1.mkv"),
+        )
+        .unwrap();
+        std::fs::write(
+            lib.join("100/2.strm"),
+            format!(
+                "http://altmount:8080/api/files/stream?path=/complete/tv/100/2.mkv&download_key={download_key}"
+            ),
+        )
+        .unwrap();
+        symlink(
+            format!("{}/{}", mount.display(), post_link.id.ids_path()),
+            lib.join("100/3.mkv"),
+        )
+        .unwrap();
+
+        let client = Arc::new(Client::new(Vec::new()));
+        let queue = Arc::new(Queue::new(db.clone(), client));
+        let discovery = Discovery::new(
+            Arc::new(RwLock::new(store)),
+            Arc::new(Probes::default()),
+            queue,
+        )
+        .unwrap();
+        let arr = Arr {
+            id: Uuid::now_v7(),
+            name: "Sonarr".to_owned(),
+            profile: Profile::Sonarr,
+            url: "http://127.0.0.1:8989".to_owned(),
+            api_key: "key".to_owned(),
+        };
+        let files = vec![
+            LibraryFile {
+                id: 11,
+                path: "/tv/100/1.mkv".to_owned(),
+            },
+            LibraryFile {
+                id: 12,
+                path: "/tv/100/2.strm".to_owned(),
+            },
+            LibraryFile {
+                id: 13,
+                path: "/tv/100/3.mkv".to_owned(),
+            },
+        ];
+
+        let adopted = discovery.adopt_linked(&arr, &files).await.unwrap();
+        assert_eq!(adopted, 3);
+        let owners = db.owners(arr.id).await.unwrap();
+        assert_eq!(owners.len(), 3);
+        // Every item still exists (zero deletions).
+        for id in [pre_link.id, pre_strm.id, post_link.id] {
+            assert!(db.item(id).await.unwrap().is_some());
+            assert!(owners.iter().any(|o| o.item == id));
+        }
     }
 }

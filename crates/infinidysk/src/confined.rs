@@ -8,6 +8,7 @@ use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use infinidysk_core::ItemId;
 use nix::errno::Errno;
@@ -93,6 +94,19 @@ impl Root {
     /// Writes `bytes` to `path` through a private temporary file, durably, creating its
     /// folders.
     pub fn write(&self, path: &Path, bytes: &[u8], owner: (u32, u32)) -> io::Result<()> {
+        self.write_fresher(path, bytes, owner, None)
+    }
+
+    /// Like [`Self::write`], and when `after` is set guarantees the replacement file's
+    /// modification time is strictly newer than `after` (so media servers re-read `.strm`
+    /// files even on 1-second timestamp filesystems).
+    pub fn write_fresher(
+        &self,
+        path: &Path,
+        bytes: &[u8],
+        owner: (u32, u32),
+        after: Option<SystemTime>,
+    ) -> io::Result<()> {
         let (dirs, name) = self.split(path)?;
         let chain = self.dirs(&dirs, Some(owner))?;
         let dir = last(&chain);
@@ -106,6 +120,13 @@ impl Root {
         let written = (|| {
             let mut file = File::from(fd);
             file.write_all(bytes)?;
+            // The written file's own mtime decides: the clock may have moved past
+            // `after` while the filesystem stored a timestamp in its second.
+            if let Some(prev) = after
+                && file.metadata()?.modified()? <= prev
+            {
+                file.set_modified(prev + Duration::from_secs(1))?;
+            }
             file.sync_all()?;
             own(&file, owner)?;
             renameat(dir, tmp.as_os_str(), dir, name)?;
