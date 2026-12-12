@@ -5,8 +5,10 @@
 //! file's segments in order, each with the inclusive range of its decoded bytes the
 //! file uses.
 
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
+use std::hash::{Hash as _, Hasher as _};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,8 +21,8 @@ use infinidysk_nntp::{Body, Client, Workload};
 use prost::Message as _;
 
 use super::proto::{
-    ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata, NzbStore,
-    SegmentData, SegmentRef, SegmentRun,
+    ENCRYPTION_AES, ENCRYPTION_HEADERS, ENCRYPTION_NONE, ENCRYPTION_RCLONE, FileMetadata,
+    NestedSegmentSource, NzbStore, SegmentData, SegmentRef, SegmentRun,
 };
 use super::{MAX_FILE, Paths, read_limited};
 
@@ -317,6 +319,216 @@ fn decompress(compressed: &[u8], limit: usize) -> Option<Vec<u8>> {
     (raw.len() <= limit).then_some(raw)
 }
 
+fn slices_eq(a: &[&[u8]], b: &[&[u8]]) -> bool {
+    let a_len: usize = a.iter().map(|s| s.len()).sum();
+    let b_len: usize = b.iter().map(|s| s.len()).sum();
+    if a_len != b_len {
+        return false;
+    }
+    let (mut ai, mut ao) = (0usize, 0usize);
+    let (mut bi, mut bo) = (0usize, 0usize);
+    while ai < a.len() && bi < b.len() {
+        if ao == a[ai].len() {
+            ai += 1;
+            ao = 0;
+            continue;
+        }
+        if bo == b[bi].len() {
+            bi += 1;
+            bo = 0;
+            continue;
+        }
+        let sa = &a[ai][ao..];
+        let sb = &b[bi][bo..];
+        let n = sa.len().min(sb.len());
+        if sa[..n] != sb[..n] {
+            return false;
+        }
+        ao += n;
+        bo += n;
+    }
+    true
+}
+
+fn hash_outer_key(seg_slices: &[&[u8]], aes_key: &[u8], aes_iv: &[u8]) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    let total_len: usize = seg_slices.iter().map(|s| s.len()).sum();
+    total_len.hash(&mut hasher);
+    for s in seg_slices {
+        hasher.write(s);
+    }
+    aes_key.hash(&mut hasher);
+    aes_iv.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Decodes a `FileMetadata` protobuf body while enforcing `MAX_PROTO_FIELDS` on unique
+/// fields and deduplicating repeated inline `segments` (tag 1) / `segment_refs` (tag 8)
+/// lists across `nested_sources` (tag 15) into `shared_outer_sources` (tag 16).
+///
+/// altmount's v3 writer explicitly dissolves `shared_outer_sources` and repeats the full
+/// outer `segment_refs` list on every encrypted extent; deduplicating at wire level avoids
+/// both blowing `MAX_PROTO_FIELDS` and allocating repeated copies of the same segment list.
+fn decode_meta(body: &[u8]) -> Result<FileMetadata, &'static str> {
+    const BAD: &str = "unreadable metadata";
+    const TOO_MANY: &str = "the file has too many segments";
+    struct DedupEntry<'a> {
+        seg_slices: Vec<&'a [u8]>,
+        /// 0-based index into `meta.shared_outer_sources`.
+        shared_idx: usize,
+    }
+
+    let mut fields = 0usize;
+    let mut meta = FileMetadata::default();
+    let mut nested_raw: Vec<&[u8]> = Vec::new();
+    let ctx = prost::encoding::DecodeContext::default();
+
+    let mut buf = body;
+    let mut merge_start = body;
+    while !buf.is_empty() {
+        let field_start = buf;
+        let (tag, wire_type) = prost::encoding::decode_key(&mut buf).map_err(|_| BAD)?;
+        fields += 1;
+        if fields > MAX_PROTO_FIELDS {
+            return Err(TOO_MANY);
+        }
+        if tag == 15 && wire_type == prost::encoding::WireType::LengthDelimited {
+            let chunk_len = merge_start.len() - field_start.len();
+            if chunk_len > 0 {
+                meta.merge(&merge_start[..chunk_len]).map_err(|_| BAD)?;
+            }
+            let len = prost::encoding::decode_varint(&mut buf)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= buf.len())
+                .ok_or(BAD)?;
+            let (inner, rest) = buf.split_at(len);
+            buf = rest;
+            merge_start = rest;
+            nested_raw.push(inner);
+        } else if tag == 16 && wire_type == prost::encoding::WireType::LengthDelimited {
+            let len = prost::encoding::decode_varint(&mut buf)
+                .ok()
+                .and_then(|n| usize::try_from(n).ok())
+                .filter(|&n| n <= buf.len())
+                .ok_or(BAD)?;
+            let (mut inner, rest) = buf.split_at(len);
+            buf = rest;
+            while !inner.is_empty() {
+                let (inner_tag, inner_wt) =
+                    prost::encoding::decode_key(&mut inner).map_err(|_| BAD)?;
+                fields += 1;
+                if fields > MAX_PROTO_FIELDS {
+                    return Err(TOO_MANY);
+                }
+                prost::encoding::skip_field(inner_wt, inner_tag, &mut inner, ctx.clone())
+                    .map_err(|_| BAD)?;
+            }
+        } else {
+            prost::encoding::skip_field(wire_type, tag, &mut buf, ctx.clone()).map_err(|_| BAD)?;
+        }
+    }
+    if !merge_start.is_empty() {
+        meta.merge(merge_start).map_err(|_| BAD)?;
+    }
+
+    if nested_raw.is_empty() {
+        return Ok(meta);
+    }
+
+    // All existing `shared_outer_sources` (tag 16) are already decoded above, so appending
+    // deduplicated inline outers preserves all existing 1-based `shared_outer_source_index`
+    // values.
+    let mut entries: Vec<DedupEntry<'_>> = Vec::new();
+    let mut buckets: HashMap<u64, Vec<usize>> = HashMap::new();
+    meta.nested_sources.reserve(nested_raw.len());
+
+    for raw_ns in nested_raw {
+        let mut ns = NestedSegmentSource::default();
+        let mut seg_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut seg_fields = 0usize;
+        let mut inner = raw_ns;
+        let mut offset = 0usize;
+        while !inner.is_empty() {
+            let field_start = inner;
+            let (tag, wire_type) = prost::encoding::decode_key(&mut inner).map_err(|_| BAD)?;
+            prost::encoding::skip_field(wire_type, tag, &mut inner, ctx.clone())
+                .map_err(|_| BAD)?;
+            let field_len = field_start.len() - inner.len();
+            let field_end = offset + field_len;
+            if (tag == 1 || tag == 8) && wire_type == prost::encoding::WireType::LengthDelimited {
+                seg_fields += 1;
+                if let Some(last) = seg_ranges.last_mut()
+                    && last.1 == offset
+                {
+                    last.1 = field_end;
+                } else {
+                    seg_ranges.push((offset, field_end));
+                }
+            } else {
+                fields += 1;
+                if fields > MAX_PROTO_FIELDS {
+                    return Err(TOO_MANY);
+                }
+                ns.merge(&raw_ns[offset..field_end]).map_err(|_| BAD)?;
+            }
+            offset = field_end;
+        }
+
+        if ns.shared_outer_source_index != 0 || seg_fields == 0 {
+            meta.nested_sources.push(ns);
+            continue;
+        }
+
+        let seg_slices: Vec<&[u8]> = seg_ranges.iter().map(|&(s, e)| &raw_ns[s..e]).collect();
+        let key_hash = hash_outer_key(&seg_slices, &ns.aes_key, &ns.aes_iv);
+        let found = buckets.get(&key_hash).and_then(|idxs| {
+            idxs.iter().find_map(|&entry_idx| {
+                let entry = &entries[entry_idx];
+                let shared = &meta.shared_outer_sources[entry.shared_idx];
+                (shared.aes_key == ns.aes_key
+                    && shared.aes_iv == ns.aes_iv
+                    && slices_eq(&entry.seg_slices, &seg_slices))
+                .then_some(entry.shared_idx)
+            })
+        });
+
+        let shared_idx = if let Some(idx) = found {
+            ns.aes_key.clear();
+            ns.aes_iv.clear();
+            idx
+        } else {
+            fields = fields
+                .checked_add(seg_fields)
+                .filter(|&n| n <= MAX_PROTO_FIELDS)
+                .ok_or(TOO_MANY)?;
+            let mut outer = NestedSegmentSource {
+                aes_key: std::mem::take(&mut ns.aes_key),
+                aes_iv: std::mem::take(&mut ns.aes_iv),
+                ..NestedSegmentSource::default()
+            };
+            for slice in &seg_slices {
+                outer.merge(*slice).map_err(|_| BAD)?;
+            }
+            let idx = meta.shared_outer_sources.len();
+            meta.shared_outer_sources.push(outer);
+            let entry_idx = entries.len();
+            entries.push(DedupEntry {
+                seg_slices,
+                shared_idx: idx,
+            });
+            buckets.entry(key_hash).or_default().push(entry_idx);
+            idx
+        };
+
+        ns.shared_outer_source_index =
+            i32::try_from(shared_idx.saturating_add(1)).map_err(|_| TOO_MANY)?;
+        meta.nested_sources.push(ns);
+    }
+
+    Ok(meta)
+}
+
 /// Reads a `.meta` file.
 pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
     const BAD: &str = "unreadable metadata";
@@ -325,8 +537,7 @@ pub fn read(path: &Path) -> Result<(Format, FileMetadata), &'static str> {
         Some(body) => (Format::V3, body),
         None => (Format::V1, bytes.as_slice()),
     };
-    check_proto_budget(body, &[15, 16])?;
-    let meta = FileMetadata::decode(body).map_err(|_| BAD)?;
+    let meta = decode_meta(body)?;
     Ok((format, meta))
 }
 
@@ -353,6 +564,11 @@ struct OuterSource {
     /// Uniformity of the full outer segment list against the v3 store, computed before any
     /// per-extent slicing so nonuniform outer volumes cannot look uniform on a smaller slice.
     v3_part: V3Part,
+    /// Per store file entry, length of the contiguous decoded non-placeholder prefix starting
+    /// at article index 0 present in `segs`. A nested run starting at `(entry, at)` with
+    /// `at > 0` can only derive its offset offline when all preceding articles `0..at` are
+    /// present here (pre-sliced extents omit earlier articles and must probe).
+    contiguous_from_zero: HashMap<u32, u32>,
 }
 
 impl OuterSource {
@@ -362,10 +578,20 @@ impl OuterSource {
             return Err("the file has no segments");
         }
         let mut prefix_ends = Vec::with_capacity(segs.len());
+        let mut contiguous_from_zero: HashMap<u32, u32> = HashMap::new();
         let mut pos = 0u64;
         for s in &segs {
             pos = pos.checked_add(s.len()).ok_or(BOUNDS)?;
             prefix_ends.push(pos);
+            if s.decoded
+                && !s.id.starts_with(PLACEHOLDER)
+                && let Some((entry, idx)) = s.at
+            {
+                let next = contiguous_from_zero.entry(entry).or_insert(0);
+                if idx == *next {
+                    *next = next.saturating_add(1);
+                }
+            }
         }
         let v3_part = match flat {
             Some(flat) => uniform_v3_part(&segs, flat),
@@ -375,6 +601,7 @@ impl OuterSource {
             segs,
             prefix_ends,
             v3_part,
+            contiguous_from_zero,
         })
     }
 
@@ -680,8 +907,16 @@ fn uniform_v3_part(segs: &[Seg], flat: &Flat) -> V3Part {
 }
 
 /// Builds offline v3 [`FilePart`]s from `segs` using the precomputed outer-volume
-/// uniformity `v3_part`. Returns `None` when probing is required.
-fn build_v3_parts(segs: &[Seg], missing: &[u32], v3_part: V3Part) -> Option<Vec<FilePart>> {
+/// uniformity `v3_part`. When `complete_prefix` is supplied (nested sources), a run starting
+/// at `(entry, at)` with `at > 0` also requires that all preceding articles `0..at` of
+/// `entry` were observed as decoded non-placeholder segments in the outer source.
+/// Returns `None` when probing is required.
+fn build_v3_parts(
+    segs: &[Seg],
+    missing: &[u32],
+    v3_part: V3Part,
+    complete_prefix: Option<&HashMap<u32, u32>>,
+) -> Option<Vec<FilePart>> {
     let part = match v3_part {
         V3Part::Uniform(p) => Some(p),
         V3Part::TrailingOnly => None,
@@ -704,7 +939,13 @@ fn build_v3_parts(segs: &[Seg], missing: &[u32], v3_part: V3Part) -> Option<Vec<
     let mut missing_cursor = 0usize;
     for (n, run) in runs.into_iter().enumerate() {
         let (first_index, first) = run[0];
-        let (_, at) = first.at?;
+        let (entry, at) = first.at?;
+        if at > 0
+            && let Some(prefixes) = complete_prefix
+            && prefixes.get(&entry).copied().unwrap_or(0) < at
+        {
+            return None;
+        }
         let offset = match part {
             Some(p) => u64::from(at) * u64::from(p),
             None if at == 0 => 0,
@@ -802,7 +1043,12 @@ fn convert_nested(
                 Err(reason) => return Outcome::Failed(reason),
             };
             let missing = placeholder_missing(&sliced);
-            let Some(src_parts) = build_v3_parts(&sliced, &missing, outer.v3_part) else {
+            let Some(src_parts) = build_v3_parts(
+                &sliced,
+                &missing,
+                outer.v3_part,
+                Some(&outer.contiguous_from_zero),
+            ) else {
                 needs_probe = true;
                 continue;
             };
@@ -862,7 +1108,12 @@ fn convert_nested(
             Err(reason) => return Outcome::Failed(reason),
         };
         let slice_missing = placeholder_missing(&sliced);
-        let Some(parts) = build_v3_parts(&sliced, &slice_missing, outer.v3_part) else {
+        let Some(parts) = build_v3_parts(
+            &sliced,
+            &slice_missing,
+            outer.v3_part,
+            Some(&outer.contiguous_from_zero),
+        ) else {
             needs_probe = true;
             continue;
         };
@@ -1102,7 +1353,7 @@ fn layout(
     }
     size_ok(used)?;
     let v3_part = uniform_v3_part(segs, flat);
-    let Some(parts) = build_v3_parts(segs, &missing, v3_part) else {
+    let Some(parts) = build_v3_parts(segs, &missing, v3_part, None) else {
         return Ok(Outcome::Probe);
     };
     Ok(Outcome::File(FileMeta::Multipart(MultipartFile {
@@ -1451,9 +1702,12 @@ async fn probe_nested(
                 .slice_with_budget(src.inner_offset, end, &mut out_segs, &mut out_id_bytes)
                 .map_err(ProbeError::permanent)?;
             let slice_missing = placeholder_missing(&sliced);
-            let (src_parts, src_data) = if let Some(parts) =
-                build_v3_parts(&sliced, &slice_missing, outer.v3_part)
-            {
+            let (src_parts, src_data) = if let Some(parts) = build_v3_parts(
+                &sliced,
+                &slice_missing,
+                outer.v3_part,
+                Some(&outer.contiguous_from_zero),
+            ) {
                 (parts, src.inner_length)
             } else {
                 let has_store = expanded.flat.is_some() && sliced.iter().all(|s| s.at.is_some());
@@ -1525,7 +1779,12 @@ async fn probe_nested(
             .await?
         };
         let slice_missing = placeholder_missing(&sliced);
-        let parts = if let Some(parts) = build_v3_parts(&sliced, &slice_missing, outer.v3_part) {
+        let parts = if let Some(parts) = build_v3_parts(
+            &sliced,
+            &slice_missing,
+            outer.v3_part,
+            Some(&outer.contiguous_from_zero),
+        ) {
             parts
         } else {
             let has_store = expanded.flat.is_some() && sliced.iter().all(|s| s.at.is_some());
@@ -1975,7 +2234,7 @@ async fn probe_multipart_parts(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::altmount::proto::{HoleRun, NestedSegmentSource, NzbFileEntry, NzbSeg};
+    use crate::altmount::proto::{HoleRun, NzbFileEntry, NzbSeg};
 
     fn dir() -> PathBuf {
         let dir =
@@ -3141,6 +3400,203 @@ mod tests {
         assert!(!mp.parts[1].split_after);
         assert_eq!(mp.parts[0].segments.items[0].id, "v1a-0@loopback");
         assert_eq!(mp.parts[1].segments.items[0].id, "v1b-0@loopback");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn v3_repeated_nested_segment_refs_deduplicate_on_read() {
+        const OUTER_SEGS: usize = 10_000;
+        const EXTENTS: usize = 101;
+        const ART: i64 = 4096;
+
+        let dir = dir();
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..OUTER_SEGS)
+                    .map(|i| NzbSeg {
+                        id: format!("rep-{i}@test"),
+                        number: i32::try_from(i + 1).unwrap(),
+                        bytes: 4200,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+
+        // Build the exact on-disk v3 layout altmount's WriteFileMetadataV3 writes:
+        // shared_outer_sources dissolved, so every extent repeats all 10,000 segment_refs.
+        let refs_proto: Vec<u8> = {
+            let ns = NestedSegmentSource {
+                segment_refs: (0..OUTER_SEGS)
+                    .map(|i| SegmentRef {
+                        store_index: i64::try_from(i).unwrap(),
+                        start_offset: 0,
+                        end_offset: ART - 1,
+                        decoded_bytes: ART,
+                    })
+                    .collect(),
+                aes_key: (0u8..16).collect(),
+                aes_iv: (16u8..32).collect(),
+                inner_volume_size: i64::try_from(OUTER_SEGS).unwrap() * ART,
+                ..NestedSegmentSource::default()
+            };
+            ns.encode_to_vec()
+        };
+        let mut wire = MAGIC_V3.to_vec();
+        let header = FileMetadata {
+            file_size: i64::try_from(EXTENTS).unwrap() * 1024,
+            store_ref: "/config/.nzbs/1.nzbz".to_owned(),
+            ..FileMetadata::default()
+        };
+        wire.extend_from_slice(&header.encode_to_vec());
+        for i in 0..EXTENTS {
+            let mut extent_bytes = NestedSegmentSource {
+                inner_offset: i64::try_from(i).unwrap() * 2 * ART + 32,
+                inner_length: 1024,
+                ..NestedSegmentSource::default()
+            }
+            .encode_to_vec();
+            extent_bytes.extend_from_slice(&refs_proto);
+            prost::encoding::bytes::encode(15, &extent_bytes, &mut wire);
+        }
+        let meta_path = dir.join("repeated.meta");
+        std::fs::write(&meta_path, &wire).unwrap();
+
+        let (format, meta) = read(&meta_path).expect("repeated v3 refs must deduplicate on read");
+        assert_eq!(format, Format::V3);
+        assert_eq!(meta.shared_outer_sources.len(), 1);
+        assert_eq!(meta.shared_outer_sources[0].segment_refs.len(), OUTER_SEGS);
+        assert_eq!(meta.nested_sources.len(), EXTENTS);
+        assert!(
+            meta.nested_sources
+                .iter()
+                .all(|ns| ns.shared_outer_source_index == 1 && ns.segment_refs.is_empty())
+        );
+        let outcome = convert(Format::V3, &meta, &mut Stores::default(), &paths(&dir));
+        assert!(
+            matches!(outcome, Outcome::Probe),
+            "deduplicated repeated v3 extents must reach Probe, got {outcome:?}"
+        );
+
+        // Distinct non-identical segment_refs lists must still be capped by MAX_PROTO_FIELDS.
+        let mut distinct_wire = MAGIC_V3.to_vec();
+        distinct_wire.extend_from_slice(&header.encode_to_vec());
+        for i in 0..EXTENTS {
+            // Put refs_proto first so the trailing per-extent aes_key overrides the shared
+            // key and forces each extent to be a distinct 10,000-ref entry.
+            let mut ns_bytes = refs_proto.clone();
+            ns_bytes.extend_from_slice(
+                &NestedSegmentSource {
+                    inner_offset: 0,
+                    inner_length: 1024,
+                    aes_key: vec![u8::try_from(i).unwrap(); 16],
+                    aes_iv: (16u8..32).collect(),
+                    ..NestedSegmentSource::default()
+                }
+                .encode_to_vec(),
+            );
+            prost::encoding::bytes::encode(15, &ns_bytes, &mut distinct_wire);
+        }
+        let distinct_path = dir.join("distinct.meta");
+        std::fs::write(&distinct_path, &distinct_wire).unwrap();
+        assert_eq!(
+            read(&distinct_path).unwrap_err(),
+            "the file has too many segments"
+        );
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn presliced_plain_nested_extent_starting_mid_volume_probes_real_offset() {
+        use infinidysk_testkit::{Corpus, LoopbackServer, placed};
+
+        // Volume has nonuniform article sizes [4096, 2048, 4096] at real offsets [0, 4096, 6144].
+        // AltMount pre-slices unencrypted ISO extents so nested_sources[0] contains ONLY article 1
+        // (omitting article 0). Without article 0's size, offline offset inference cannot prove
+        // offset = 1 * 2048 and must probe article 1 to learn its real offset 4096.
+        let decoded = [4096usize, 2048, 4096];
+        let total: usize = decoded.iter().sum();
+        let vol = Corpus::generate(23, 4, 4096).data[..total].to_vec();
+        let server = LoopbackServer::start(vec![
+            placed("pre-0@loopback", 1, 3, total, 0, &vol[0..4096]),
+            placed("pre-1@loopback", 2, 3, total, 4096, &vol[4096..6144]),
+            placed("pre-2@loopback", 3, 3, total, 6144, &vol[6144..10240]),
+        ])
+        .await
+        .unwrap();
+        let client = loopback_client(&server);
+        let dir = dir();
+
+        let store = NzbStore {
+            files: vec![NzbFileEntry {
+                segments: (0..3)
+                    .map(|i| NzbSeg {
+                        id: format!("pre-{i}@loopback"),
+                        number: i + 1,
+                        bytes: 6000,
+                    })
+                    .collect(),
+                ..NzbFileEntry::default()
+            }],
+        };
+        let compressed = zstd::bulk::compress(&store.encode_to_vec(), 1).unwrap();
+        std::fs::write(dir.join(".nzbs/1.nzbz"), compressed).unwrap();
+
+        let presliced_meta = FileMetadata {
+            file_size: 1000,
+            store_ref: "/config/.nzbs/1.nzbz".to_owned(),
+            nested_sources: vec![NestedSegmentSource {
+                segment_refs: vec![SegmentRef {
+                    store_index: 1,
+                    start_offset: 0,
+                    end_offset: 999,
+                    decoded_bytes: 2048,
+                }],
+                inner_offset: 0,
+                inner_length: 1000,
+                inner_volume_size: 1000,
+                ..NestedSegmentSource::default()
+            }],
+            ..FileMetadata::default()
+        };
+        assert!(
+            matches!(
+                convert(
+                    Format::V3,
+                    &presliced_meta,
+                    &mut Stores::default(),
+                    &paths(&dir)
+                ),
+                Outcome::Probe
+            ),
+            "pre-sliced extent omitting preceding articles must require probing"
+        );
+        let (mut fetched, mut pe) = (0, 0);
+        let FileMeta::Multipart(mp) = probe_convert(
+            Format::V3,
+            &presliced_meta,
+            &mut Stores::default(),
+            &paths(&dir),
+            &client,
+            &mut fetched,
+            &mut pe,
+        )
+        .await
+        .unwrap() else {
+            panic!("expected multipart");
+        };
+        assert_eq!(fetched, 1);
+        assert_eq!(mp.parts.len(), 1);
+        assert_eq!(mp.parts[0].offset, 4096);
+        assert_eq!(
+            mp.parts[0].data,
+            ByteRange {
+                start: 4096,
+                end: 5096
+            }
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 }
