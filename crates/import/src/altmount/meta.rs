@@ -410,11 +410,12 @@ fn expand_nested_sources(
         let shared: Option<&NestedSegmentSource> = if ns.shared_outer_source_index == 0 {
             None
         } else {
-            let idx = usize::try_from(ns.shared_outer_source_index - 1)
+            let source = usize::try_from(ns.shared_outer_source_index)
                 .ok()
-                .filter(|&i| i < meta.shared_outer_sources.len())
+                .and_then(|i| i.checked_sub(1))
+                .and_then(|i| meta.shared_outer_sources.get(i))
                 .ok_or(OUTER)?;
-            Some(&meta.shared_outer_sources[idx])
+            Some(source)
         };
         let (raw_segs, raw_refs, aes_key, aes_iv, vol_size_raw) = match shared {
             Some(s) => (
@@ -435,6 +436,15 @@ fn expand_nested_sources(
                 &ns.aes_iv,
                 ns.inner_volume_size,
             ),
+        };
+        // Check the key and IV sizes before copying them: many sources can share one
+        // oversized pair. An empty key marks a plain source; its IV is not used.
+        let (aes_key, aes_iv) = if aes_key.is_empty() {
+            (Vec::new(), Vec::new())
+        } else {
+            parse_aes_key(aes_key)?;
+            parse_aes_iv(aes_iv)?;
+            (aes_key.clone(), aes_iv.clone())
         };
         let plain_end = inner_offset.checked_add(inner_length).ok_or(SIZE)?;
         if vol_size_raw < 0 {
@@ -472,8 +482,8 @@ fn expand_nested_sources(
         total_len = total_len.checked_add(inner_length).ok_or(SIZE)?;
         out.push(ResolvedNested {
             outer,
-            aes_key: aes_key.clone(),
-            aes_iv: aes_iv.clone(),
+            aes_key,
+            aes_iv,
             inner_offset,
             inner_length,
         });
