@@ -2,7 +2,6 @@
 
 use infinidysk_par2::{Reader, Slice, Verifier, read};
 use libfuzzer_sys::fuzz_target;
-use md5::{Digest, Md5};
 
 fuzz_target!(|data: &[u8]| {
     if data.len() < 4 {
@@ -66,7 +65,9 @@ fuzz_target!(|data: &[u8]| {
         .chunks(slice_size as usize)
         .map(|chunk| Slice::checksum(slice_size, chunk).expect("chunk fits slice_size"))
         .collect();
-    let hash: [u8; 16] = Md5::digest(sample).into();
+    let hash = Slice::checksum(sample.len() as u64, sample)
+        .expect("sample length equals slice_size")
+        .md5;
     if let Ok(mut verifier) = Verifier::new(sample.len() as u64, hash, slice_size, &slices) {
         let feed_chunk = (split_byte % 64).max(1);
         for chunk in sample.chunks(feed_chunk) {

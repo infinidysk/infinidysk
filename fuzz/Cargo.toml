@@ -19,7 +19,6 @@ infinidysk-nntp = { path = "../crates/nntp" }
 infinidysk-par2 = { path = "../crates/par2" }
 infinidysk-queue = { path = "../crates/queue" }
 libfuzzer-sys = "0.4"
-md-5 = "0.11.0"
 
 # Keep sqlx-sqlite aligned with the root workspace patch; see ../vendor/README.md.
 [patch.crates-io]
