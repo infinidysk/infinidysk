@@ -176,9 +176,12 @@ impl Config {
         non_empty(&self.database.path).unwrap_or(DEFAULT_DATABASE)
     }
 
+    /// The DSN as written: trimming only detects a blank value, because a keyword DSN's
+    /// last value may end in an escaped space (`password=p\ `).
     #[must_use]
     pub fn database_dsn(&self) -> Option<&str> {
-        non_empty(&self.database.dsn)
+        let dsn = self.database.dsn.as_str();
+        (!dsn.trim().is_empty()).then_some(dsn)
     }
 
     #[must_use]
@@ -386,6 +389,21 @@ fn format_http_origin(host: &str, port: u16) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn database_dsn_keeps_an_escaped_trailing_space() {
+        let dsn = |yaml: &str| {
+            Config::parse(yaml)
+                .unwrap()
+                .database_dsn()
+                .map(str::to_owned)
+        };
+        assert_eq!(
+            dsn("database:\n  dsn: 'host=h password=p\\ '\n").as_deref(),
+            Some("host=h password=p\\ ")
+        );
+        assert_eq!(dsn("database:\n  dsn: '  '\n"), None);
+    }
 
     #[test]
     fn strm_public_url_brackets_bare_ipv6_and_rejects_unspecified_binds() {

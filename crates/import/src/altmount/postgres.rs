@@ -41,17 +41,18 @@ const TABLES: [&str; 7] = [
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
-    let trimmed = dsn.trim();
-    if trimmed.is_empty() {
+    let url = dsn.trim();
+    if url.is_empty() {
         return Err(Error::PostgresDsn);
     }
-    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
-        let (url, root_cert) = filter_url_params(trimmed)?;
+    if url.starts_with("postgres://") || url.starts_with("postgresql://") {
+        let (url, root_cert) = filter_url_params(url)?;
         let opts = PgConnectOptions::from_str(&url).map_err(|_| Error::PostgresDsn)?;
         let root_cert = inherit_root_cert(root_cert, env_root_cert().as_deref());
         return Ok(match_pgx_ssl(opts, root_cert));
     }
-    parse_libpq_kv(trimmed)
+    // Untrimmed at the end: the last value may end in an escaped space.
+    parse_libpq_kv(dsn)
 }
 
 /// URL query keys `SQLx` reads.
@@ -257,7 +258,7 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     let mut saw_any = false;
     let mut root_cert = RootCert::None;
     let mut root_cert_path: Option<String> = None;
-    let mut rest = input.trim();
+    let mut rest = input.trim_start();
     while !rest.is_empty() {
         let eq = rest.find('=').ok_or(Error::PostgresDsn)?;
         let key = rest[..eq].trim();
@@ -703,6 +704,11 @@ mod tests {
             Some(Path::new("/var/run/postgresql"))
         );
         assert_eq!(escaped_space.get_database(), Some("my\\db"));
+        // An escaped space at the very end is part of the value; plain trailing space is not.
+        let trailing = parse_dsn("  host=localhost user=a\\ ").unwrap();
+        assert_eq!(trailing.get_username(), "a\\ ");
+        let padded = parse_dsn("host=localhost user=a \n").unwrap();
+        assert_eq!(padded.get_username(), "a");
 
         let quoted =
             parse_dsn("user='jack\\'s' password='a\\ b' dbname='abc\\\\' host=localhost").unwrap();
