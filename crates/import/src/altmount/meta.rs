@@ -2020,9 +2020,14 @@ async fn probe_multipart_parts(
                 });
             }
             let part = probed_len;
+            // When an earlier article failed with a provider error, the probed one may sit
+            // in the next volume; the offset cannot be inferred, but a retry can read it.
             let run_offset = body_offset
                 .checked_sub((k as u64).saturating_mul(part))
-                .ok_or_else(|| ProbeError::permanent("probed volume offset underflow"))?;
+                .ok_or_else(|| ProbeError {
+                    reason: "probed volume offset underflow".to_owned(),
+                    provider_error: head_provider_error,
+                })?;
             if body_file_size > 0 {
                 let vol_rem = body_file_size
                     .checked_sub(run_offset)
@@ -2035,9 +2040,10 @@ async fn probe_multipart_parts(
                     && split < run.len()
                 {
                     if split == 0 || k >= split {
-                        return Err(ProbeError::permanent(
-                            "v1 segment run crosses a volume boundary",
-                        ));
+                        return Err(ProbeError {
+                            reason: "v1 segment run crosses a volume boundary".to_owned(),
+                            provider_error: head_provider_error,
+                        });
                     }
                     let rest = run.split_off(split);
                     runs.push_front(rest);
