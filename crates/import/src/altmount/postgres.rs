@@ -48,6 +48,7 @@ fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
     if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
         let (url, root_cert) = filter_url_params(trimmed)?;
         let opts = PgConnectOptions::from_str(&url).map_err(|_| Error::PostgresDsn)?;
+        let root_cert = inherit_root_cert(root_cert, env_root_cert().as_deref());
         return Ok(match_pgx_ssl(opts, root_cert));
     }
     parse_libpq_kv(trimmed)
@@ -160,6 +161,22 @@ fn filter_url_params(url: &str) -> Result<(String, RootCert), Error> {
         out.push_str(fragment);
     }
     Ok((out, root_cert))
+}
+
+fn env_root_cert() -> Option<String> {
+    std::env::var("PGSSLROOTCERT").ok()
+}
+
+/// The root setting `SQLx` connects with: the DSN's own, or else the `PGSSLROOTCERT` value
+/// `SQLx` inherits from the environment, so an inherited `system` or file still gets the
+/// verification `pgx` gives it.
+fn inherit_root_cert(from_dsn: RootCert, env: Option<&str>) -> RootCert {
+    match (from_dsn, env) {
+        (RootCert::File | RootCert::System, _) => from_dsn,
+        (RootCert::None, Some("system")) => RootCert::System,
+        (RootCert::None, Some(path)) if !path.is_empty() => RootCert::File,
+        (RootCert::None, _) => RootCert::None,
+    }
 }
 
 /// Maps `sslmode` to what `pgx` does where `SQLx` differs. `pgx` treats `sslrootcert=system`
@@ -319,6 +336,7 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     if let Some(path) = root_cert_path {
         opts = opts.ssl_root_cert(&path);
     }
+    let root_cert = inherit_root_cert(root_cert, env_root_cert().as_deref());
     Ok(match_pgx_ssl(opts, root_cert))
 }
 
@@ -600,6 +618,33 @@ mod tests {
             mode("host=localhost sslmode=require sslrootcert=''"),
             PgSslMode::Require
         ));
+    }
+
+    #[test]
+    fn inherited_root_cert_gets_pgx_verification() {
+        // `PGSSLROOTCERT=system` with `require` must become `verify-full`, not stay unverified.
+        let inherited = inherit_root_cert(RootCert::None, Some("system"));
+        assert_eq!(inherited, RootCert::System);
+        let opts = PgConnectOptions::new_without_pgpass().ssl_mode(PgSslMode::Require);
+        assert!(matches!(
+            match_pgx_ssl(opts, inherited).get_ssl_mode(),
+            PgSslMode::VerifyFull
+        ));
+        assert_eq!(
+            inherit_root_cert(RootCert::None, Some("/ca.pem")),
+            RootCert::File
+        );
+        assert_eq!(inherit_root_cert(RootCert::None, Some("")), RootCert::None);
+        assert_eq!(inherit_root_cert(RootCert::None, None), RootCert::None);
+        // The DSN's own setting wins over the environment.
+        assert_eq!(
+            inherit_root_cert(RootCert::File, Some("system")),
+            RootCert::File
+        );
+        assert_eq!(
+            inherit_root_cert(RootCert::System, Some("/ca.pem")),
+            RootCert::System
+        );
     }
 
     #[test]
