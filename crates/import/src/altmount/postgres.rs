@@ -48,8 +48,7 @@ fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
     if url.starts_with("postgres://") || url.starts_with("postgresql://") {
         let (url, root_cert) = filter_url_params(url)?;
         let opts = PgConnectOptions::from_str(&url).map_err(|_| Error::PostgresDsn)?;
-        let root_cert = inherit_root_cert(root_cert, env_root_cert().as_deref());
-        return Ok(match_pgx_ssl(opts, root_cert));
+        return Ok(apply_root_cert(opts, root_cert, env_root_cert().as_deref()));
     }
     // Untrimmed at the end: the last value may end in an escaped space.
     parse_libpq_kv(dsn)
@@ -87,20 +86,36 @@ enum RootCert {
     System,
 }
 
+/// The setting a URL query key names, so `SQLx`'s aliases (`ssl-mode`, `ssl-ca`, ...) and
+/// `pgx`'s `database` count as one key when a URL repeats it.
+fn canonical_url_key(key: &str) -> &str {
+    match key {
+        "ssl-mode" => "sslmode",
+        "ssl-root-cert" | "ssl-ca" => "sslrootcert",
+        "ssl-cert" => "sslcert",
+        "ssl-key" => "sslkey",
+        "database" => "dbname",
+        other => other,
+    }
+}
+
 /// Checks a `postgres://` URL's query keys before `SQLx` parses it. `SQLx` logs the key and
 /// value of every query parameter it does not know (for example `sslpassword`), so an
-/// unknown key fails here without naming it. Returns the URL without ignored `pgx` keys
-/// (and without `sslrootcert=system`, which `pgx` maps to the system trust store +
-/// `verify-full` instead of a literal filename) and the resolved [`RootCert`] mode.
-fn filter_url_params(url: &str) -> Result<(String, RootCert), Error> {
+/// unknown key fails here without naming it. A repeated key keeps its first value, as in
+/// `pgx` (`SQLx` would apply the last one, so `sslmode=verify-full&sslmode=disable` would
+/// connect in plaintext). Returns the URL without ignored `pgx` keys (and without
+/// `sslrootcert=system`, which `pgx` maps to the system trust store + `verify-full` instead
+/// of a literal filename) and the root setting the URL gives, `None` when it gives none.
+fn filter_url_params(url: &str) -> Result<(String, Option<RootCert>), Error> {
     let (base, fragment) = url
         .split_once('#')
         .map_or((url, None), |(b, f)| (b, Some(f)));
     let Some((head, query)) = base.split_once('?') else {
-        return Ok((url.to_owned(), RootCert::None));
+        return Ok((url.to_owned(), None));
     };
-    let mut kept: Vec<(bool, String)> = Vec::new();
-    let mut root_cert = RootCert::None;
+    let mut kept: Vec<String> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    let mut root_cert = None;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         // `SQLx` reads form-urlencoded names, so `application%5Fname` is `application_name`.
         let (raw_key, value) = pair
@@ -112,18 +127,8 @@ fn filter_url_params(url: &str) -> Result<(String, RootCert), Error> {
         if IGNORED_KEYS.contains(&key) {
             continue;
         }
-        if key == "search_path" {
-            kept.push((
-                false,
-                format!("options[search_path]={}", value.unwrap_or("")),
-            ));
-            continue;
-        }
-        if key == "database" {
-            kept.push((false, format!("dbname={}", value.unwrap_or(""))));
-            continue;
-        }
         let known = URL_KEYS.contains(&key)
+            || matches!(key, "search_path" | "database")
             || key
                 .strip_prefix("options[")
                 .and_then(|k| k.strip_suffix(']'))
@@ -131,31 +136,38 @@ fn filter_url_params(url: &str) -> Result<(String, RootCert), Error> {
         if !known {
             return Err(Error::PostgresDsn);
         }
-        if ROOT_CERT_KEYS.contains(&key) {
-            kept.retain(|(is_rc, _)| !*is_rc);
-            let raw_val = value.unwrap_or("").replace('+', " ");
-            let decoded = percent_decode_str(&raw_val).decode_utf8_lossy();
-            match decoded.as_ref() {
-                "" => root_cert = RootCert::None,
-                "system" => root_cert = RootCert::System,
-                _ => {
-                    root_cert = RootCert::File;
-                    kept.push((true, pair.to_owned()));
-                }
-            }
+        let canonical = canonical_url_key(key);
+        if seen.iter().any(|k| k == canonical) {
             continue;
         }
-        kept.push((false, pair.to_owned()));
+        seen.push(canonical.to_owned());
+        if key == "search_path" {
+            kept.push(format!("options[search_path]={}", value.unwrap_or("")));
+            continue;
+        }
+        if key == "database" {
+            kept.push(format!("dbname={}", value.unwrap_or("")));
+            continue;
+        }
+        if ROOT_CERT_KEYS.contains(&key) {
+            let raw_val = value.unwrap_or("").replace('+', " ");
+            let decoded = percent_decode_str(&raw_val).decode_utf8_lossy();
+            root_cert = Some(match decoded.as_ref() {
+                "" => RootCert::None,
+                "system" => RootCert::System,
+                _ => {
+                    kept.push(pair.to_owned());
+                    RootCert::File
+                }
+            });
+            continue;
+        }
+        kept.push(pair.to_owned());
     }
     let mut out = head.to_owned();
     if !kept.is_empty() {
         out.push('?');
-        for (i, (_, pair)) in kept.iter().enumerate() {
-            if i > 0 {
-                out.push('&');
-            }
-            out.push_str(pair);
-        }
+        out.push_str(&kept.join("&"));
     }
     if let Some(fragment) = fragment {
         out.push('#');
@@ -168,16 +180,35 @@ fn env_root_cert() -> Option<String> {
     std::env::var("PGSSLROOTCERT").ok()
 }
 
-/// The root setting `SQLx` connects with: the DSN's own, or else the `PGSSLROOTCERT` value
-/// `SQLx` inherits from the environment, so an inherited `system` or file still gets the
-/// verification `pgx` gives it.
-fn inherit_root_cert(from_dsn: RootCert, env: Option<&str>) -> RootCert {
+/// The root setting `SQLx` connects with: the DSN's own when it gives one (an explicit
+/// empty value included, which overrides the environment in `pgx`), or else the
+/// `PGSSLROOTCERT` value `SQLx` inherits from the environment, so an inherited `system` or
+/// file still gets the verification `pgx` gives it.
+fn inherit_root_cert(from_dsn: Option<RootCert>, env: Option<&str>) -> RootCert {
     match (from_dsn, env) {
-        (RootCert::File | RootCert::System, _) => from_dsn,
-        (RootCert::None, Some("system")) => RootCert::System,
-        (RootCert::None, Some(path)) if !path.is_empty() => RootCert::File,
-        (RootCert::None, _) => RootCert::None,
+        (Some(root_cert), _) => root_cert,
+        (None, Some("system")) => RootCert::System,
+        (None, Some(path)) if !path.is_empty() => RootCert::File,
+        (None, _) => RootCert::None,
     }
+}
+
+/// Resolves the root setting and applies it. Unless it resolves to a file, the root
+/// certificate input `SQLx` read from `PGSSLROOTCERT` is cleared (an empty PEM adds no
+/// roots), so an explicit empty or `system` setting, or an inherited `system`, does not
+/// verify against that file.
+fn apply_root_cert(
+    opts: PgConnectOptions,
+    from_dsn: Option<RootCert>,
+    env: Option<&str>,
+) -> PgConnectOptions {
+    let root_cert = inherit_root_cert(from_dsn, env);
+    let opts = if root_cert == RootCert::File {
+        opts
+    } else {
+        opts.ssl_root_cert_from_pem(Vec::new())
+    };
+    match_pgx_ssl(opts, root_cert)
 }
 
 /// Maps `sslmode` to what `pgx` does where `SQLx` differs. `pgx` treats `sslrootcert=system`
@@ -256,7 +287,7 @@ fn take_pgx_value(rest: &str) -> Result<(String, &str), Error> {
 fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     let mut opts = PgConnectOptions::new_without_pgpass();
     let mut saw_any = false;
-    let mut root_cert = RootCert::None;
+    let mut root_cert = None;
     let mut root_cert_path: Option<String> = None;
     let mut rest = input.trim_start();
     while !rest.is_empty() {
@@ -311,15 +342,15 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
             }
             "sslrootcert" => match value.as_str() {
                 "" => {
-                    root_cert = RootCert::None;
+                    root_cert = Some(RootCert::None);
                     root_cert_path = None;
                 }
                 "system" => {
-                    root_cert = RootCert::System;
+                    root_cert = Some(RootCert::System);
                     root_cert_path = None;
                 }
                 _ => {
-                    root_cert = RootCert::File;
+                    root_cert = Some(RootCert::File);
                     root_cert_path = Some(value);
                 }
             },
@@ -337,8 +368,7 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     if let Some(path) = root_cert_path {
         opts = opts.ssl_root_cert(&path);
     }
-    let root_cert = inherit_root_cert(root_cert, env_root_cert().as_deref());
-    Ok(match_pgx_ssl(opts, root_cert))
+    Ok(apply_root_cert(opts, root_cert, env_root_cert().as_deref()))
 }
 
 async fn connect_readonly(dsn: &str) -> Result<PgConnection, Error> {
@@ -588,7 +618,7 @@ mod tests {
             "postgres://u@localhost/a?sslrootcert=system",
             "postgres://u@localhost/a?sslmode=prefer&sslrootcert=system",
             "postgres://u@localhost/a?sslmode=disable&sslrootcert=system",
-            "postgres://u@localhost/a?sslrootcert=/ca.pem&sslrootcert=system",
+            "postgres://u@localhost/a?sslrootcert=system&sslrootcert=/ca.pem",
             "postgres://u@localhost/a?ssl-root-cert=system",
             "host=localhost sslrootcert=system",
             "host=localhost sslmode=prefer sslrootcert=system",
@@ -608,7 +638,7 @@ mod tests {
             filter_url_params("postgres://u@localhost/a?sslmode=prefer&sslrootcert=system")
                 .unwrap();
         assert_eq!(filtered, "postgres://u@localhost/a?sslmode=prefer");
-        assert_eq!(root_cert, RootCert::System);
+        assert_eq!(root_cert, Some(RootCert::System));
 
         // An empty `sslrootcert=` clears the root cert requirement.
         assert!(matches!(
@@ -624,27 +654,74 @@ mod tests {
     #[test]
     fn inherited_root_cert_gets_pgx_verification() {
         // `PGSSLROOTCERT=system` with `require` must become `verify-full`, not stay unverified.
-        let inherited = inherit_root_cert(RootCert::None, Some("system"));
+        let inherited = inherit_root_cert(None, Some("system"));
         assert_eq!(inherited, RootCert::System);
         let opts = PgConnectOptions::new_without_pgpass().ssl_mode(PgSslMode::Require);
         assert!(matches!(
             match_pgx_ssl(opts, inherited).get_ssl_mode(),
             PgSslMode::VerifyFull
         ));
+        assert_eq!(inherit_root_cert(None, Some("/ca.pem")), RootCert::File);
+        assert_eq!(inherit_root_cert(None, Some("")), RootCert::None);
+        assert_eq!(inherit_root_cert(None, None), RootCert::None);
+        // The DSN's own setting wins over the environment, an explicit empty one included.
         assert_eq!(
-            inherit_root_cert(RootCert::None, Some("/ca.pem")),
-            RootCert::File
-        );
-        assert_eq!(inherit_root_cert(RootCert::None, Some("")), RootCert::None);
-        assert_eq!(inherit_root_cert(RootCert::None, None), RootCert::None);
-        // The DSN's own setting wins over the environment.
-        assert_eq!(
-            inherit_root_cert(RootCert::File, Some("system")),
+            inherit_root_cert(Some(RootCert::File), Some("system")),
             RootCert::File
         );
         assert_eq!(
-            inherit_root_cert(RootCert::System, Some("/ca.pem")),
+            inherit_root_cert(Some(RootCert::System), Some("/ca.pem")),
             RootCert::System
+        );
+        assert_eq!(
+            inherit_root_cert(Some(RootCert::None), Some("/ca.pem")),
+            RootCert::None
+        );
+    }
+
+    #[test]
+    fn explicit_empty_root_cert_overrides_the_environment() {
+        let env = Some("/env-ca.pem");
+        let inherited = PgConnectOptions::new_without_pgpass()
+            .ssl_mode(PgSslMode::Require)
+            .ssl_root_cert("/env-ca.pem");
+        // `sslrootcert=''` in the DSN: no verification, and the inherited file is cleared.
+        let cleared = apply_root_cert(inherited.clone(), Some(RootCert::None), env);
+        assert!(matches!(cleared.get_ssl_mode(), PgSslMode::Require));
+        assert!(!format!("{cleared:?}").contains("env-ca.pem"));
+        // No `sslrootcert` in the DSN: the inherited file still means `verify-ca`.
+        let kept = apply_root_cert(inherited, None, env);
+        assert!(matches!(kept.get_ssl_mode(), PgSslMode::VerifyCa));
+        assert!(format!("{kept:?}").contains("env-ca.pem"));
+    }
+
+    #[test]
+    fn repeated_url_keys_keep_the_first_value() {
+        let mode = |dsn: &str| parse_dsn(dsn).unwrap().get_ssl_mode();
+        assert!(matches!(
+            mode("postgres://u@localhost/a?sslmode=verify-full&sslmode=disable"),
+            PgSslMode::VerifyFull
+        ));
+        assert!(matches!(
+            mode("postgres://u@localhost/a?ssl-mode=verify-ca&sslmode=disable"),
+            PgSslMode::VerifyCa
+        ));
+        let (filtered, root_cert) = filter_url_params(
+            "postgres://u@localhost/a?sslrootcert=/a.pem&ssl-ca=/b.pem&sslrootcert=system",
+        )
+        .unwrap();
+        assert_eq!(filtered, "postgres://u@localhost/a?sslrootcert=/a.pem");
+        assert_eq!(root_cert, Some(RootCert::File));
+        let (filtered, root_cert) =
+            filter_url_params("postgres://u@localhost/a?sslrootcert=&sslrootcert=/b.pem").unwrap();
+        assert_eq!(filtered, "postgres://u@localhost/a");
+        assert_eq!(root_cert, Some(RootCert::None));
+        let (filtered, _) =
+            filter_url_params("postgres://u@localhost/a?database=x&dbname=y&sslmode=require")
+                .unwrap();
+        assert_eq!(
+            filtered,
+            "postgres://u@localhost/a?dbname=x&sslmode=require"
         );
     }
 
