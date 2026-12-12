@@ -1,0 +1,316 @@
+//! An altmount install on PostgreSQL: connects read-only using `database.dsn` from
+//! `config.yaml` and copies the tables the importer reads into a private (`0o600`) SQLite
+//! file inside infinidysk's own config folder (never writing to altmount's read-only mount).
+//!
+//! `database.dsn` is never logged or included in error messages because it holds credentials.
+
+use std::fs::DirBuilder;
+#[cfg(unix)]
+use std::os::unix::fs::DirBuilderExt as _;
+use std::path::Path;
+use std::str::FromStr as _;
+use std::time::Duration;
+
+use infinidysk_db::ConnectFailure;
+use sqlx::postgres::{PgConnectOptions, PgConnection, PgSslMode};
+use sqlx::{ConnectOptions as _, Connection as _};
+use uuid::Uuid;
+
+use super::survey::{OLDEST_MIGRATION, Survey};
+use super::{Error, SourceDb, TempDir};
+use crate::pg_copy::{CopyError, CopyOptions, copy_tables_to_sqlite, remove_if_present};
+use crate::{Progress, Stage};
+
+/// The staged SQLite copy inside infinidysk's own `/config`, present only while an
+/// altmount PostgreSQL import is running.
+pub const STAGED: &str = "altmount-postgres-import.sqlite";
+const STAGED_TMP: &str = "altmount-postgres-import.sqlite.tmp";
+
+/// Tables read by the altmount importer.
+const TABLES: [&str; 7] = [
+    "goose_db_version",
+    "users",
+    "system_state",
+    "system_stats",
+    "import_history",
+    "file_health",
+    "import_queue",
+];
+
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
+
+fn parse_dsn(dsn: &str) -> Result<PgConnectOptions, Error> {
+    let trimmed = dsn.trim();
+    if trimmed.is_empty() {
+        return Err(Error::PostgresDsn);
+    }
+    if trimmed.starts_with("postgres://") || trimmed.starts_with("postgresql://") {
+        return PgConnectOptions::from_str(trimmed).map_err(|_| Error::PostgresDsn);
+    }
+    parse_libpq_kv(trimmed)
+}
+
+/// Parses a libpq `key=value` connection string (the other format `pgx` accepts beside
+/// `postgres://` URLs), supporting single-quoted values with `\'` and `\\` escapes.
+fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
+    let mut opts = PgConnectOptions::new_without_pgpass();
+    let mut saw_any = false;
+    let mut rest = input.trim();
+    while !rest.is_empty() {
+        let eq = rest.find('=').ok_or(Error::PostgresDsn)?;
+        let key = rest[..eq].trim();
+        if key.is_empty() || key.chars().any(char::is_whitespace) {
+            return Err(Error::PostgresDsn);
+        }
+        rest = rest[eq + 1..].trim_start();
+        let (value, tail) = if let Some(after_quote) = rest.strip_prefix('\'') {
+            let mut val = String::new();
+            let mut chars = after_quote.char_indices();
+            let mut closed_at = None;
+            while let Some((i, ch)) = chars.next() {
+                if ch == '\\' {
+                    let (_, escaped) = chars.next().ok_or(Error::PostgresDsn)?;
+                    val.push(escaped);
+                } else if ch == '\'' {
+                    closed_at = Some(i + 1);
+                    break;
+                } else {
+                    val.push(ch);
+                }
+            }
+            let end = closed_at.ok_or(Error::PostgresDsn)?;
+            (val, &after_quote[end..])
+        } else {
+            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            (rest[..end].to_owned(), &rest[end..])
+        };
+        saw_any = true;
+        match key {
+            "host" | "hostaddr" => opts = opts.host(&value),
+            "port" => {
+                let port: u16 = value.parse().map_err(|_| Error::PostgresDsn)?;
+                if port == 0 {
+                    return Err(Error::PostgresDsn);
+                }
+                opts = opts.port(port);
+            }
+            "user" => opts = opts.username(&value),
+            "password" => opts = opts.password(&value),
+            "dbname" => opts = opts.database(&value),
+            "sslmode" => {
+                let mode = match value.as_str() {
+                    "disable" => PgSslMode::Disable,
+                    "allow" => PgSslMode::Allow,
+                    "prefer" => PgSslMode::Prefer,
+                    "require" => PgSslMode::Require,
+                    "verify-ca" => PgSslMode::VerifyCa,
+                    "verify-full" => PgSslMode::VerifyFull,
+                    _ => return Err(Error::PostgresDsn),
+                };
+                opts = opts.ssl_mode(mode);
+            }
+            "sslrootcert" => opts = opts.ssl_root_cert(&value),
+            "sslcert" => opts = opts.ssl_client_cert(&value),
+            "sslkey" => opts = opts.ssl_client_key(&value),
+            "application_name" => opts = opts.application_name(&value),
+            "connect_timeout" | "timezone" | "TimeZone" => {}
+            _ => return Err(Error::PostgresDsn),
+        }
+        rest = tail.trim_start();
+    }
+    if !saw_any {
+        return Err(Error::PostgresDsn);
+    }
+    Ok(opts)
+}
+
+async fn connect_readonly(dsn: &str) -> Result<PgConnection, Error> {
+    let options = parse_dsn(dsn)?;
+    let mut pg = tokio::time::timeout(CONNECT_TIMEOUT, options.connect())
+        .await
+        .map_err(|_| Error::ConnectTimeout)?
+        .map_err(|error| Error::Connect(ConnectFailure::from(&error)))?;
+    sqlx::raw_sql("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
+        .execute(&mut pg)
+        .await?;
+    sqlx::query("SELECT set_config('lock_timeout', '30s', true)")
+        .execute(&mut pg)
+        .await?;
+    Ok(pg)
+}
+
+/// Copies `TABLES` from altmount's PostgreSQL database into `config/STAGED` in one
+/// read-only snapshot, replacing any earlier copy. Reports [`Stage::Copying`] by rows.
+pub async fn stage(
+    config: &Path,
+    dsn: &str,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<(), Error> {
+    progress(Progress::counting(Stage::Copying));
+    remove_staged(config)?;
+    let mut pg = connect_readonly(dsn).await?;
+    let res = copy_snapshot(
+        &mut pg,
+        &config.join(STAGED),
+        &config.join(STAGED_TMP),
+        progress,
+    )
+    .await;
+    let _ = pg.close().await;
+    res
+}
+
+async fn copy_snapshot(
+    pg: &mut PgConnection,
+    dest: &Path,
+    tmp: &Path,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<(), Error> {
+    let has_goose: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('goose_db_version')::text")
+            .fetch_one(&mut *pg)
+            .await?;
+    if has_goose.is_none() {
+        return Err(Error::MissingTable("goose_db_version"));
+    }
+    let migration: Option<i64> =
+        sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")
+            .fetch_one(&mut *pg)
+            .await?;
+    let version = migration.unwrap_or(0);
+    if version < OLDEST_MIGRATION {
+        return Err(Error::TooOld(version));
+    }
+
+    copy_tables_to_sqlite(
+        pg,
+        dest,
+        tmp,
+        CopyOptions {
+            tables: &TABLES,
+            uuid_uppercase: false,
+            log_label: "altmount import: PostgreSQL tables copied",
+        },
+        progress,
+    )
+    .await
+    .map_err(|err| match err {
+        CopyError::MissingTable(name) => Error::MissingTable(name),
+        CopyError::Db(error) => Error::Db(error),
+        CopyError::Stage(error) => Error::Stage(error),
+    })?;
+    Ok(())
+}
+
+/// Stages altmount's PostgreSQL tables into a drop-cleaned `0o700` temporary directory
+/// and opens them as a [`SourceDb`]. Used by standalone library callers that did not
+/// pre-stage into infinidysk's config folder.
+pub(super) async fn stage_temp(
+    dsn: &str,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<SourceDb, Error> {
+    let dir = std::env::temp_dir().join(format!("infinidysk-altmount-pg-{}", Uuid::new_v4()));
+    let mut builder = DirBuilder::new();
+    #[cfg(unix)]
+    builder.mode(0o700);
+    builder.create(&dir).map_err(Error::Stage)?;
+    let guard = TempDir(dir);
+    let dest = guard.0.join(STAGED);
+    let tmp = guard.0.join(STAGED_TMP);
+    let mut pg = connect_readonly(dsn).await?;
+    let copied = copy_snapshot(&mut pg, &dest, &tmp, progress).await;
+    let _ = pg.close().await;
+    copied?;
+    SourceDb::open_with_guard(&dest, guard).await
+}
+
+/// Reads the lightweight aggregate counts for [`Survey`] directly from PostgreSQL without
+/// staging full tables.
+pub(super) async fn read_survey_counts(s: &mut Survey, dsn: &str) -> Result<(), Error> {
+    let mut pg = connect_readonly(dsn).await?;
+    let res = read_survey_counts_on(&mut pg, s).await;
+    let _ = pg.close().await;
+    res
+}
+
+async fn read_survey_counts_on(pg: &mut PgConnection, s: &mut Survey) -> Result<(), Error> {
+    let count = |n: i64| u64::try_from(n).unwrap_or_default();
+    let has_goose: Option<String> =
+        sqlx::query_scalar("SELECT to_regclass('goose_db_version')::text")
+            .fetch_one(&mut *pg)
+            .await?;
+    if has_goose.is_none() {
+        return Err(Error::MissingTable("goose_db_version"));
+    }
+    s.migration =
+        sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")
+            .fetch_one(&mut *pg)
+            .await?;
+    if !s.supported() {
+        return Ok(());
+    }
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, COUNT(*) FROM import_queue GROUP BY status")
+            .fetch_all(&mut *pg)
+            .await?;
+    s.queue = rows.into_iter().map(|(k, n)| (k, count(n))).collect();
+    let rows: Vec<(String, i64)> =
+        sqlx::query_as("SELECT status, COUNT(*) FROM file_health GROUP BY status")
+            .fetch_all(&mut *pg)
+            .await?;
+    s.health = rows.into_iter().map(|(k, n)| (k, count(n))).collect();
+    let (jobs, without): (i64, i64) = sqlx::query_as(
+        "SELECT COUNT(DISTINCT download_id), \
+                COALESCE(SUM(CASE WHEN download_id IS NULL THEN 1 ELSE 0 END), 0) \
+         FROM import_history",
+    )
+    .fetch_one(&mut *pg)
+    .await?;
+    s.history_jobs = count(jobs);
+    s.history_without_id = count(without);
+    Ok(())
+}
+
+/// Reads admin API keys directly from PostgreSQL for post-sweep rollback without staging
+/// the full database.
+pub(super) async fn read_admin_api_keys(dsn: &str) -> Result<Vec<String>, Error> {
+    let mut pg = connect_readonly(dsn).await?;
+    let rows: Result<Vec<String>, sqlx::Error> = sqlx::query_scalar(
+        "SELECT api_key FROM users \
+         WHERE is_admin AND api_key IS NOT NULL AND api_key != '' \
+         ORDER BY id ASC",
+    )
+    .fetch_all(&mut pg)
+    .await;
+    let _ = pg.close().await;
+    Ok(rows?)
+}
+
+/// Deletes the staged copy and any partial `.tmp` file under `config`; nothing when absent.
+pub fn remove_staged(config: &Path) -> Result<(), Error> {
+    for name in [STAGED, STAGED_TMP] {
+        remove_if_present(&config.join(name)).map_err(Error::Stage)?;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rejects_empty_and_malformed_dsn_without_leaking_credentials() {
+        for bad in ["", "   ", "not-a-valid-dsn://[:::"] {
+            let err = parse_dsn(bad).unwrap_err();
+            assert!(matches!(err, Error::PostgresDsn));
+            assert!(!err.to_string().contains(":::"));
+        }
+        assert!(
+            parse_dsn("postgres://user:secret@localhost:5432/altmount?sslmode=disable").is_ok()
+        );
+        assert!(
+            parse_dsn("host=localhost port=5432 user=altmount password=secret dbname=altmount")
+                .is_ok()
+        );
+    }
+}

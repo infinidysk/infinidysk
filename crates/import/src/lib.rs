@@ -4,6 +4,7 @@
 pub mod altmount;
 pub mod csharp;
 pub mod model;
+mod pg_copy;
 pub mod writer;
 
 pub use crate::csharp::{

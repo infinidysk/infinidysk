@@ -255,6 +255,16 @@ pub async fn survey(
     seen_as: &Path,
     progress: impl Fn(Progress),
 ) -> Result<Survey, Error> {
+    survey_with_staged(dir, seen_as, None, progress).await
+}
+
+/// Like [`survey`], reusing a pre-staged PostgreSQL SQLite snapshot when provided.
+pub async fn survey_with_staged(
+    dir: &Path,
+    seen_as: &Path,
+    staged: Option<&Path>,
+    progress: impl Fn(Progress),
+) -> Result<Survey, Error> {
     progress(Progress::counting(Stage::Checking));
     let config = read_config(dir)?;
     let paths = Paths {
@@ -272,7 +282,14 @@ pub async fn survey(
         providers: u64::try_from(config.providers.len()).unwrap_or(u64::MAX),
         ..Survey::default()
     };
-    if !s.postgres {
+    if s.postgres {
+        if let Some(staged_path) = staged.filter(|p| p.is_file()) {
+            database(&mut s, staged_path).await?;
+        } else {
+            let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;
+            super::postgres::read_survey_counts(&mut s, dsn).await?;
+        }
+    } else {
         database(&mut s, &local(&paths, "database", config.database_path())?).await?;
     }
     let patch_dir = patch_folder(&paths, &config.patch_dir())?;
@@ -360,7 +377,8 @@ async fn read_database_counts(s: &mut Survey, db: &mut SqliteConnection) -> Resu
             .await?;
     s.health = rows.into_iter().map(|(k, n)| (k, count(n))).collect();
     let (jobs, without): (i64, i64) = sqlx::query_as(
-        "SELECT COUNT(DISTINCT download_id), COALESCE(SUM(download_id IS NULL), 0) \
+        "SELECT COUNT(DISTINCT download_id), \
+                COALESCE(SUM(CASE WHEN download_id IS NULL THEN 1 ELSE 0 END), 0) \
          FROM import_history",
     )
     .fetch_one(&mut *db)
@@ -375,14 +393,19 @@ impl fmt::Display for Survey {
         let migration = self
             .migration
             .map_or_else(|| "unknown".to_owned(), |m| m.to_string());
-        let verdict = if self.postgres {
-            "PostgreSQL is not supported yet"
-        } else if self.supported() {
+        let verdict = if self.supported() {
             "supported"
         } else {
             "too old; upgrade altmount first"
         };
-        writeln!(f, "altmount database migration {migration}: {verdict}")?;
+        if self.postgres {
+            writeln!(
+                f,
+                "altmount PostgreSQL database migration {migration}: {verdict}"
+            )?;
+        } else {
+            writeln!(f, "altmount database migration {migration}: {verdict}")?;
+        }
         writeln!(
             f,
             "Import strategy {}; mount path {}; {} providers",

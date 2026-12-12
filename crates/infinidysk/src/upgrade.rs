@@ -1672,6 +1672,7 @@ async fn import_with_progress(
         ImportPlan::Altmount { dir, seen_as } => {
             return Box::pin(import_altmount_with_progress(
                 db,
+                config,
                 &dir,
                 &seen_as,
                 vars,
@@ -1818,6 +1819,7 @@ async fn import_with_progress(
 
 async fn import_altmount_with_progress(
     db: &Db,
+    config: &Path,
     dir: &Path,
     seen_as: &Path,
     vars: &[(String, String)],
@@ -1825,11 +1827,28 @@ async fn import_altmount_with_progress(
     progress: impl Fn(infinidysk_import::Progress) + Sync,
 ) -> anyhow::Result<()> {
     tracing::info!(dir = %dir.display(), "importing or resuming the altmount install");
-    let survey = infinidysk_import::altmount::survey(dir, seen_as, &progress).await?;
-    anyhow::ensure!(
-        !survey.postgres,
-        "altmount PostgreSQL installs are not supported yet"
-    );
+    let staged = if let Some(dsn) = infinidysk_import::altmount::postgres_dsn(dir)? {
+        let copied = Box::pin(copy_altmount_postgres(
+            config,
+            &dsn,
+            crate::database::LIMITS.stall,
+            &progress,
+        ))
+        .await;
+        if let Err(error) = copied {
+            if let Err(rm_err) = infinidysk_import::altmount::postgres::remove_staged(config) {
+                tracing::warn!(reason = %rm_err, "could not remove a partial copy of the altmount PostgreSQL database");
+            }
+            return Err(error);
+        }
+        Some(config.join(infinidysk_import::altmount::postgres::STAGED))
+    } else {
+        infinidysk_import::altmount::postgres::remove_staged(config)?;
+        None
+    };
+    let survey =
+        infinidysk_import::altmount::survey_with_staged(dir, seen_as, staged.as_deref(), &progress)
+            .await?;
     anyhow::ensure!(
         survey.supported(),
         "the altmount database is too old to import; upgrade altmount to migration {} or later first",
@@ -1839,8 +1858,11 @@ async fn import_altmount_with_progress(
         !survey.strategy.eq_ignore_ascii_case("NONE"),
         "altmount import strategy NONE is not supported; switch altmount to SYMLINK or STRM first"
     );
-    let install = infinidysk_import::altmount::read_settings(dir, seen_as).await?;
-    let source_id = infinidysk_import::altmount::source_id(dir, seen_as).await?;
+    let install =
+        infinidysk_import::altmount::read_settings_with_staged(dir, seen_as, staged.as_deref())
+            .await?;
+    let source_id =
+        infinidysk_import::altmount::source_id_with_staged(dir, seen_as, staged.as_deref()).await?;
     let existing_cfg = db.config().await?;
     let resuming = existing_cfg
         .iter()
@@ -1916,10 +1938,11 @@ async fn import_altmount_with_progress(
         ))),
     )?);
     let queue_dir = env_var(vars, IMPORT_QUEUE_DIR_VAR).map(PathBuf::from);
-    let imported = infinidysk_import::altmount::apply_with_queue_dir(
+    let imported = infinidysk_import::altmount::apply_with_queue_dir_and_staged(
         dir,
         seen_as,
         queue_dir.as_deref(),
+        staged.as_deref(),
         db,
         &client,
         progress,
@@ -1998,7 +2021,15 @@ async fn import_altmount_with_progress(
     if imported.skipped_count > 0 {
         set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
     }
+    if survey.postgres && !db.is_postgres() {
+        tracing::info!(
+            "imported altmount's PostgreSQL database into infinidysk's SQLite database; \
+             move to PostgreSQL under Settings -> System -> Database if you want PostgreSQL here"
+        );
+    }
     let set: Vec<(&str, &str)> = set.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    // Before "done": a later import never runs again to remove it.
+    infinidysk_import::altmount::postgres::remove_staged(config)?;
     db.write_config(&set, &[ALTMOUNT_SOURCE_KEY]).await?;
     tracing::info!(
         files = imported.files,
@@ -2007,6 +2038,22 @@ async fn import_altmount_with_progress(
         "imported the altmount install"
     );
     Ok(())
+}
+
+/// Copies the altmount PostgreSQL tables; fails when no progress is reported for `stall`.
+async fn copy_altmount_postgres(
+    config: &Path,
+    dsn: &str,
+    stall: Duration,
+    progress: &(impl Fn(infinidysk_import::Progress) + Sync),
+) -> anyhow::Result<()> {
+    let beat = crate::database::Beat::new();
+    let report = |p| {
+        beat.touch();
+        progress(p);
+    };
+    let copy = infinidysk_import::altmount::postgres::stage(config, dsn, &report);
+    crate::database::watchdog(stall, &beat, async { Ok(copy.await?) }).await
 }
 
 /// Copies the 1.x PostgreSQL tables; fails when no progress is reported for `stall`.

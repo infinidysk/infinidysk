@@ -30,8 +30,9 @@ const MAX_NZB_BYTES: u64 = 256 << 20;
 /// Bounded channel between the blocking `.meta` walker and the async DB writer.
 const WALK_CHANNEL: usize = 64;
 
-/// Parses timestamps written by SQLite (`YYYY-MM-DD HH:MM:SS`) or Go's `mattn/go-sqlite3`
-/// driver (`YYYY-MM-DD HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]` or `... +0000 UTC`).
+/// Parses timestamps written by SQLite (`YYYY-MM-DD HH:MM:SS`), PostgreSQL
+/// (`YYYY-MM-DD HH:MM:SS[.ffffff]+00`), or Go's `mattn/go-sqlite3` driver
+/// (`YYYY-MM-DD HH:MM:SS[.fff][Z|+HH:MM|-HH:MM]` or `... +0000 UTC`).
 pub(super) fn parse_timestamp(raw: &str) -> Option<i64> {
     let s = raw.trim();
     if s.is_empty() {
@@ -46,13 +47,32 @@ pub(super) fn parse_timestamp(raw: &str) -> Option<i64> {
     let time = parts.next()?;
     let offset = parts.next();
     let iso = match offset {
-        None => format!("{date}T{time}Z"),
+        None => {
+            // PostgreSQL `TIMESTAMPTZ::text` attaches `±HH` or `±HH:MM` directly to `time`.
+            if let Some(sign_pos) = time.rfind(['+', '-']) {
+                let tail = &time[sign_pos..];
+                if tail.len() == 3 && tail[1..].bytes().all(|b| b.is_ascii_digit()) {
+                    format!("{date}T{time}:00")
+                } else {
+                    format!("{date}T{time}")
+                }
+            } else {
+                format!("{date}T{time}Z")
+            }
+        }
         Some(off)
             if off.len() == 5
                 && matches!(off.as_bytes()[0], b'+' | b'-')
                 && off.as_bytes()[1..].iter().all(u8::is_ascii_digit) =>
         {
             format!("{date}T{time}{}:{}", &off[..3], &off[3..])
+        }
+        Some(off)
+            if off.len() == 3
+                && matches!(off.as_bytes()[0], b'+' | b'-')
+                && off.as_bytes()[1..].iter().all(u8::is_ascii_digit) =>
+        {
+            format!("{date}T{time}{off}:00")
         }
         Some(off) => format!("{date}T{time}{off}"),
     };
@@ -84,22 +104,46 @@ impl InstallSettings {
     }
 }
 
-/// Stable SHA-256 identity of a stopped altmount installation, derived from its SQLite
-/// database state and non-secret config layout rather than metadata directory traversal or
-/// the local mount path. Keeps remounting and queue-file repair working while rejecting a
+async fn open_source_db(
+    config: &Config,
+    paths: &Paths,
+    staged: Option<&Path>,
+    progress: &(dyn Fn(Progress) + Sync),
+) -> Result<SourceDb, Error> {
+    if config.postgres() {
+        if let Some(staged_path) = staged.filter(|p| p.is_file()) {
+            SourceDb::open(staged_path).await
+        } else {
+            let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;
+            super::postgres::stage_temp(dsn, progress).await
+        }
+    } else {
+        let db_path = local(paths, "database", config.database_path())?;
+        SourceDb::open(&db_path).await
+    }
+}
+
+/// Stable SHA-256 identity of a stopped altmount installation, derived from its database
+/// state and non-secret config layout rather than metadata directory traversal or the
+/// local mount path. Keeps remounting and queue-file repair working while rejecting a
 /// different installation on resume without letting one unreadable metadata folder block
 /// readable siblings.
 pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
+    source_id_with_staged(dir, seen_as, None).await
+}
+
+/// Like [`source_id`], reusing a pre-staged PostgreSQL SQLite snapshot when provided.
+pub async fn source_id_with_staged(
+    dir: &Path,
+    seen_as: &Path,
+    staged: Option<&Path>,
+) -> Result<String, Error> {
     let config = read_config(dir)?;
-    if config.postgres() {
-        return Err(Error::PostgresNotSupported);
-    }
     let paths = Paths {
         dir: dir.to_owned(),
         seen_as: seen_as.to_owned(),
     };
-    let db_path = local(&paths, "database", config.database_path())?;
-    let mut source = SourceDb::open(&db_path).await?;
+    let mut source = open_source_db(&config, &paths, staged, &|_| {}).await?;
 
     let migrations: Vec<(i64, Option<String>)> = sqlx::query_as(
         "SELECT version_id, CAST(tstamp AS TEXT) FROM goose_db_version ORDER BY id ASC",
@@ -132,11 +176,16 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
     .await?;
     drop(source);
 
+    let db_ident = if config.postgres() {
+        "postgres"
+    } else {
+        config.database_path()
+    };
     let mut hasher = Sha256::new();
     hasher.update(b"altmount-source-v2\0");
     for field in [
         config.metadata_root(),
-        config.database_path(),
+        db_ident,
         config.complete_dir_prefix().unwrap_or(""),
         config.mount_dir(),
     ] {
@@ -203,6 +252,15 @@ pub async fn source_id(dir: &Path, seen_as: &Path) -> Result<String, Error> {
 /// Reads `config.yaml`, admin API keys, and persisted provider quota usage from the
 /// stopped altmount install in `dir`.
 pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings, Error> {
+    read_settings_with_staged(dir, seen_as, None).await
+}
+
+/// Like [`read_settings`], reusing a pre-staged PostgreSQL SQLite snapshot when provided.
+pub async fn read_settings_with_staged(
+    dir: &Path,
+    seen_as: &Path,
+    staged: Option<&Path>,
+) -> Result<InstallSettings, Error> {
     let config = read_config(dir)?;
     let paths = Paths {
         dir: dir.to_owned(),
@@ -210,26 +268,32 @@ pub async fn read_settings(dir: &Path, seen_as: &Path) -> Result<InstallSettings
     };
     let mut admin_keys: Vec<String> = Vec::new();
     let mut quota_stats: HashMap<String, i64> = HashMap::new();
-    if !config.postgres() {
+    let maybe_source = if config.postgres() {
+        Some(open_source_db(&config, &paths, staged, &|_| {}).await?)
+    } else {
         let db_path = local(&paths, "database", config.database_path())?;
         if db_path.is_file() {
-            let mut source = SourceDb::open(&db_path).await?;
-            let rows: Vec<String> = sqlx::query_scalar(
-                "SELECT api_key FROM users \
-                 WHERE is_admin = 1 AND api_key IS NOT NULL AND api_key != '' \
-                 ORDER BY id ASC",
-            )
-            .fetch_all(&mut source.conn)
-            .await?;
-            admin_keys = rows;
-            let stats: Vec<(String, i64)> = sqlx::query_as(
-                "SELECT key, value FROM system_stats \
-                 WHERE key LIKE 'quota_used:%' OR key LIKE 'quota_reset_at:%'",
-            )
-            .fetch_all(&mut source.conn)
-            .await?;
-            quota_stats = stats.into_iter().collect();
+            Some(SourceDb::open(&db_path).await?)
+        } else {
+            None
         }
+    };
+    if let Some(mut source) = maybe_source {
+        let rows: Vec<String> = sqlx::query_scalar(
+            "SELECT api_key FROM users \
+             WHERE is_admin = 1 AND api_key IS NOT NULL AND api_key != '' \
+             ORDER BY id ASC",
+        )
+        .fetch_all(&mut source.conn)
+        .await?;
+        admin_keys = rows;
+        let stats: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, value FROM system_stats \
+             WHERE key LIKE 'quota_used:%' OR key LIKE 'quota_reset_at:%'",
+        )
+        .fetch_all(&mut source.conn)
+        .await?;
+        quota_stats = stats.into_iter().collect();
     }
     let provider_quota_used = resolve_provider_quota_used(&config, &quota_stats, now_ms());
     let override_key = non_empty(&config.api.key_override).map(str::to_owned);
@@ -262,7 +326,10 @@ pub async fn read_strm_download_keys(dir: &Path, seen_as: &Path) -> Result<Vec<S
         seen_as: seen_as.to_owned(),
     };
     let mut admin_keys: Vec<String> = Vec::new();
-    if !config.postgres() {
+    if config.postgres() {
+        let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;
+        admin_keys = super::postgres::read_admin_api_keys(dsn).await?;
+    } else {
         let db_path = local(&paths, "database", config.database_path())?;
         if db_path.is_file() {
             let mut source = SourceDb::open(&db_path).await?;
@@ -306,7 +373,15 @@ pub async fn read_matching_strm_download_key(
         dir: dir.to_owned(),
         seen_as: seen_as.to_owned(),
     };
-    if !config.postgres() {
+    if config.postgres() {
+        let dsn = config.database_dsn().ok_or(Error::PostgresDsn)?;
+        for key in super::postgres::read_admin_api_keys(dsn).await? {
+            let download_key = sha256_hex(key.trim());
+            if matches(&download_key) {
+                return Ok(Some(download_key));
+            }
+        }
+    } else {
         let db_path = local(&paths, "database", config.database_path())?;
         if db_path.is_file() {
             let mut source = SourceDb::open(&db_path).await?;
@@ -429,10 +504,6 @@ pub async fn apply_with_progress(
 
 /// Like [`apply_with_progress`], also accepting an optional read-only mount of altmount's
 /// staged queue folder (normally `/tmp/.altmount-queue`).
-#[allow(
-    clippy::too_many_lines,
-    reason = "sequential import pipeline stages share state cleanly in one flow"
-)]
 pub async fn apply_with_queue_dir(
     dir: &Path,
     seen_as: &Path,
@@ -441,11 +512,26 @@ pub async fn apply_with_queue_dir(
     client: &Client,
     progress: impl Fn(Progress) + Sync,
 ) -> Result<Imported, Error> {
+    apply_with_queue_dir_and_staged(dir, seen_as, queue_dir, None, db, client, progress).await
+}
+
+/// Like [`apply_with_queue_dir`], reusing a pre-staged PostgreSQL SQLite snapshot when
+/// provided.
+#[allow(
+    clippy::too_many_lines,
+    reason = "sequential import pipeline stages share state cleanly in one flow"
+)]
+pub async fn apply_with_queue_dir_and_staged(
+    dir: &Path,
+    seen_as: &Path,
+    queue_dir: Option<&Path>,
+    staged: Option<&Path>,
+    db: &Db,
+    client: &Client,
+    progress: impl Fn(Progress) + Sync,
+) -> Result<Imported, Error> {
     progress(Progress::counting(Stage::Checking));
     let config = read_config(dir)?;
-    if config.postgres() {
-        return Err(Error::PostgresNotSupported);
-    }
     if config.strategy().eq_ignore_ascii_case("NONE") {
         return Err(Error::UnsupportedStrategy);
     }
@@ -457,10 +543,9 @@ pub async fn apply_with_queue_dir(
     if !root.is_dir() {
         return Err(Error::NoMetadata(root));
     }
-    let db_path = local(&paths, "database", config.database_path())?;
     let patch_dir = patch_folder(&paths, &config.patch_dir())?;
 
-    let mut source = SourceDb::open(&db_path).await?;
+    let mut source = open_source_db(&config, &paths, staged, &progress).await?;
     let migration: Option<i64> =
         sqlx::query_scalar("SELECT MAX(version_id) FROM goose_db_version WHERE is_applied")
             .fetch_one(&mut source.conn)
@@ -1371,6 +1456,13 @@ mod tests {
             Some(expected)
         );
         assert_eq!(parse_timestamp("2026-12-07 20:08:18-07:00"), Some(expected));
+        // PostgreSQL TIMESTAMPTZ::text two-digit hour offsets.
+        assert_eq!(parse_timestamp("2026-12-08 03:08:18+00"), Some(expected));
+        assert_eq!(
+            parse_timestamp("2026-12-08 03:08:18.000000+00"),
+            Some(expected)
+        );
+        assert_eq!(parse_timestamp("2026-12-07 20:08:18-07"), Some(expected));
         assert_eq!(
             parse_timestamp("2026-12-08 03:08:18 +0000 UTC m=+1.234"),
             Some(expected)
