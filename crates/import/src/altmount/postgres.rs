@@ -93,24 +93,33 @@ fn filter_url_params(url: &str) -> Result<(String, bool), Error> {
     let mut root_cert = false;
     for pair in query.split('&').filter(|p| !p.is_empty()) {
         // `SQLx` reads form-urlencoded names, so `application%5Fname` is `application_name`.
-        let raw = pair
+        let (raw_key, value) = pair
             .split_once('=')
-            .map_or(pair, |(k, _)| k)
-            .replace('+', " ");
+            .map_or((pair, None), |(k, v)| (k, Some(v)));
+        let raw = raw_key.replace('+', " ");
         let key = percent_decode_str(&raw).decode_utf8_lossy();
         let key = key.as_ref();
         if IGNORED_KEYS.contains(&key) {
             continue;
         }
+        if key == "search_path" {
+            kept.push(format!("options[search_path]={}", value.unwrap_or("")));
+            continue;
+        }
+        if key == "database" {
+            kept.push(format!("dbname={}", value.unwrap_or("")));
+            continue;
+        }
         let known = URL_KEYS.contains(&key)
             || key
                 .strip_prefix("options[")
-                .is_some_and(|k| k.ends_with(']'));
+                .and_then(|k| k.strip_suffix(']'))
+                .is_some_and(|k| !k.is_empty());
         if !known {
             return Err(Error::PostgresDsn);
         }
         root_cert |= ROOT_CERT_KEYS.contains(&key);
-        kept.push(pair);
+        kept.push(pair.to_owned());
     }
     let mut out = head.to_owned();
     if !kept.is_empty() {
@@ -136,8 +145,63 @@ fn match_pgx_ssl(opts: PgConnectOptions, root_cert: bool) -> PgConnectOptions {
     }
 }
 
+/// Parses one libpq value following `pgx`'s `parseKeywordValueSettings` rules: both
+/// single-quoted and unquoted values honor backslash escapes (`\\` -> `\`, `\'` -> `'`,
+/// and `\x` for any other character keeps `\x` without splitting on escaped whitespace).
+fn take_pgx_value(rest: &str) -> Result<(String, &str), Error> {
+    if let Some(after_quote) = rest.strip_prefix('\'') {
+        let mut val = String::new();
+        let mut chars = after_quote.char_indices();
+        let mut closed_at = None;
+        while let Some((i, ch)) = chars.next() {
+            if ch == '\\' {
+                let (_, escaped) = chars.next().ok_or(Error::PostgresDsn)?;
+                match escaped {
+                    '\\' => val.push('\\'),
+                    '\'' => val.push('\''),
+                    other => {
+                        val.push('\\');
+                        val.push(other);
+                    }
+                }
+            } else if ch == '\'' {
+                closed_at = Some(i + 1);
+                break;
+            } else {
+                val.push(ch);
+            }
+        }
+        let end = closed_at.ok_or(Error::PostgresDsn)?;
+        Ok((val, &after_quote[end..]))
+    } else {
+        let mut val = String::new();
+        let mut chars = rest.char_indices();
+        let mut end = rest.len();
+        while let Some((i, ch)) = chars.next() {
+            if ch.is_whitespace() {
+                end = i;
+                break;
+            }
+            if ch == '\\' {
+                let (_, escaped) = chars.next().ok_or(Error::PostgresDsn)?;
+                match escaped {
+                    '\\' => val.push('\\'),
+                    '\'' => val.push('\''),
+                    other => {
+                        val.push('\\');
+                        val.push(other);
+                    }
+                }
+            } else {
+                val.push(ch);
+            }
+        }
+        Ok((val, &rest[end..]))
+    }
+}
+
 /// Parses a libpq `key=value` connection string (the other format `pgx` accepts beside
-/// `postgres://` URLs), supporting single-quoted values with `\'` and `\\` escapes.
+/// `postgres://` URLs), supporting single-quoted and unquoted values with `pgx` escaping.
 fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
     let mut opts = PgConnectOptions::new_without_pgpass();
     let mut saw_any = false;
@@ -150,30 +214,22 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
             return Err(Error::PostgresDsn);
         }
         rest = rest[eq + 1..].trim_start();
-        let (value, tail) = if let Some(after_quote) = rest.strip_prefix('\'') {
-            let mut val = String::new();
-            let mut chars = after_quote.char_indices();
-            let mut closed_at = None;
-            while let Some((i, ch)) = chars.next() {
-                if ch == '\\' {
-                    let (_, escaped) = chars.next().ok_or(Error::PostgresDsn)?;
-                    val.push(escaped);
-                } else if ch == '\'' {
-                    closed_at = Some(i + 1);
-                    break;
-                } else {
-                    val.push(ch);
-                }
-            }
-            let end = closed_at.ok_or(Error::PostgresDsn)?;
-            (val, &after_quote[end..])
-        } else {
-            let end = rest.find(char::is_whitespace).unwrap_or(rest.len());
-            (rest[..end].to_owned(), &rest[end..])
-        };
+        let (value, tail) = take_pgx_value(rest)?;
         saw_any = true;
         match key {
-            "host" | "hostaddr" => opts = opts.host(&value),
+            "host" => {
+                if value.starts_with('/') {
+                    opts = opts.socket(&value);
+                } else {
+                    opts = opts.host(&value);
+                }
+            }
+            "hostaddr" => {
+                value
+                    .parse::<std::net::IpAddr>()
+                    .map_err(|_| Error::PostgresDsn)?;
+                opts = opts.host(&value);
+            }
             "port" => {
                 let port: u16 = value.parse().map_err(|_| Error::PostgresDsn)?;
                 if port == 0 {
@@ -181,9 +237,14 @@ fn parse_libpq_kv(input: &str) -> Result<PgConnectOptions, Error> {
                 }
                 opts = opts.port(port);
             }
-            "user" => opts = opts.username(&value),
+            "user" => {
+                if !value.is_empty() {
+                    opts = opts.username(&value);
+                }
+            }
             "password" => opts = opts.password(&value),
-            "dbname" => opts = opts.database(&value),
+            "dbname" | "database" => opts = opts.database(&value),
+            "search_path" => opts = opts.options([("search_path", value.as_str())]),
             "sslmode" => {
                 let mode = match value.as_str() {
                     "disable" => PgSslMode::Disable,
@@ -454,6 +515,97 @@ mod tests {
             "host=localhost sslmode=allow",
         ] {
             assert!(matches!(mode(dsn), PgSslMode::Prefer), "{dsn}");
+        }
+    }
+
+    #[test]
+    fn supports_search_path_and_pgx_kv_escaping() {
+        let url_opts = parse_dsn(
+            "postgres://u:p@localhost:5432/altmount?sslmode=disable&search_path=my_schema%2Cpublic",
+        )
+        .unwrap();
+        assert_eq!(
+            url_opts.get_options(),
+            Some("-c search_path=my_schema,public")
+        );
+
+        let url_db_opts =
+            parse_dsn("postgres://u:p@localhost/?database=altmount&search_path=custom").unwrap();
+        assert_eq!(url_db_opts.get_database(), Some("altmount"));
+        assert_eq!(url_db_opts.get_options(), Some("-c search_path=custom"));
+
+        // Percent-encoded query parameter names are decoded before allowlist / TLS checks.
+        let encoded_opts = parse_dsn(
+            "postgres://u:p@localhost/altmount?application%5Fname=importer\
+             &search%5Fpath=encoded_schema&ssl%72ootcert=/ca.pem&sslmode=require",
+        )
+        .unwrap();
+        assert_eq!(encoded_opts.get_application_name(), Some("importer"));
+        assert_eq!(
+            encoded_opts.get_options(),
+            Some("-c search_path=encoded_schema")
+        );
+        assert!(matches!(encoded_opts.get_ssl_mode(), PgSslMode::VerifyCa));
+        let encoded_unknown =
+            parse_dsn("postgres://u:p@localhost/altmount?ssl%70assword=hunter2").unwrap_err();
+        assert!(matches!(encoded_unknown, Error::PostgresDsn));
+        assert!(!encoded_unknown.to_string().contains("hunter2"));
+
+        // Unquoted and quoted pgx escaping rules: `\'`, `\\`, and escaped whitespace without
+        // splitting the value.
+        let kv_opts = parse_dsn(
+            "user=jack\\'s password=sooper\\\\secret host=localhost port=5432 \
+             database=altmount search_path=altmount_schema",
+        )
+        .unwrap();
+        assert_eq!(kv_opts.get_username(), "jack's");
+        assert_eq!(kv_opts.get_database(), Some("altmount"));
+        assert_eq!(
+            kv_opts.get_options(),
+            Some("-c search_path=altmount_schema")
+        );
+
+        let escaped_space =
+            parse_dsn("user=a\\ b password=x\\ y host=/var/run/postgresql dbname='my\\\\db'")
+                .unwrap();
+        assert_eq!(escaped_space.get_username(), "a\\ b");
+        assert_eq!(
+            escaped_space.get_socket().map(std::path::PathBuf::as_path),
+            Some(Path::new("/var/run/postgresql"))
+        );
+        assert_eq!(escaped_space.get_database(), Some("my\\db"));
+
+        let quoted =
+            parse_dsn("user='jack\\'s' password='a\\ b' dbname='abc\\\\' host=localhost").unwrap();
+        assert_eq!(quoted.get_username(), "jack's");
+        assert_eq!(quoted.get_database(), Some("abc\\"));
+
+        assert_eq!(
+            take_pgx_value("sooper\\\\secret host=localhost").unwrap(),
+            ("sooper\\secret".to_owned(), " host=localhost")
+        );
+        assert_eq!(
+            take_pgx_value("a\\ b host=localhost").unwrap(),
+            ("a\\ b".to_owned(), " host=localhost")
+        );
+        assert_eq!(
+            take_pgx_value("'a\\ b' host=localhost").unwrap(),
+            ("a\\ b".to_owned(), " host=localhost")
+        );
+        assert_eq!(
+            take_pgx_value("'abc\\\\' host=localhost").unwrap(),
+            ("abc\\".to_owned(), " host=localhost")
+        );
+
+        // Trailing lone backslash and unterminated quotes are rejected without leaking values.
+        for bad in [
+            "host=localhost password=abc\\",
+            "host=localhost password='abc\\",
+            "host=localhost password='abc\\'",
+        ] {
+            let err = parse_dsn(bad).unwrap_err();
+            assert!(matches!(err, Error::PostgresDsn), "{bad}");
+            assert!(!err.to_string().contains("abc"));
         }
     }
 }

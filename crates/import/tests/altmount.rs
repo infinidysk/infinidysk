@@ -1766,25 +1766,34 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
 
 async fn postgres_install_imports(dsn: String) {
     let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+    // Place all altmount tables in a non-public schema so this test exercises `search_path`
+    // end-to-end across survey, staging, apply, and rollback key lookup.
     sqlx::raw_sql(
-        "CREATE TABLE goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL, tstamp TIMESTAMPTZ DEFAULT NOW());
-         INSERT INTO goose_db_version (version_id, is_applied) VALUES (66, TRUE);
-         CREATE TABLE users (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE, api_key TEXT, created_at TIMESTAMPTZ DEFAULT NOW());
-         INSERT INTO users (user_id, is_admin, api_key) VALUES ('admin', TRUE, 'pg-fixture-api-key');
-         CREATE TABLE system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-         INSERT INTO system_state (key, value) VALUES ('k', 'v');
-         CREATE TABLE system_stats (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
-         INSERT INTO system_stats (key, value) VALUES ('quota_used:p1', 12345);
-         CREATE TABLE import_history (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_name TEXT NOT NULL, file_size BIGINT, virtual_path TEXT NOT NULL, category TEXT, completed_at TIMESTAMPTZ DEFAULT NOW());
-         INSERT INTO import_history (download_id, nzb_name, file_size, virtual_path, category, completed_at) VALUES ('0190a6f2-0c3e-7d4b-8a1f-000000000001', '1.nzb', 20380, 'tv/1/1.mkv', 'tv', '2026-12-08 03:09:00+00');
-         CREATE TABLE file_health (id BIGSERIAL PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL, last_checked TIMESTAMPTZ, scheduled_check_at TIMESTAMPTZ);
-         INSERT INTO file_health (file_path, status, last_checked) VALUES ('tv/1/1.mkv', 'healthy', '2026-12-08 03:09:00+00');
-         CREATE TABLE import_queue (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_path TEXT NOT NULL, status TEXT NOT NULL, category TEXT, priority BIGINT NOT NULL DEFAULT 2, file_size BIGINT, created_at TIMESTAMPTZ DEFAULT NOW());",
+        "CREATE SCHEMA altmount_custom;
+         CREATE TABLE altmount_custom.goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL, tstamp TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.goose_db_version (version_id, is_applied) VALUES (66, TRUE);
+         CREATE TABLE altmount_custom.users (id BIGSERIAL PRIMARY KEY, user_id TEXT NOT NULL, is_admin BOOLEAN NOT NULL DEFAULT FALSE, api_key TEXT, created_at TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.users (user_id, is_admin, api_key) VALUES ('admin', TRUE, 'pg-fixture-api-key');
+         CREATE TABLE altmount_custom.system_state (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+         INSERT INTO altmount_custom.system_state (key, value) VALUES ('k', 'v');
+         CREATE TABLE altmount_custom.system_stats (key TEXT PRIMARY KEY, value BIGINT NOT NULL);
+         INSERT INTO altmount_custom.system_stats (key, value) VALUES ('quota_used:p1', 12345);
+         CREATE TABLE altmount_custom.import_history (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_name TEXT NOT NULL, file_size BIGINT, virtual_path TEXT NOT NULL, category TEXT, completed_at TIMESTAMPTZ DEFAULT NOW());
+         INSERT INTO altmount_custom.import_history (download_id, nzb_name, file_size, virtual_path, category, completed_at) VALUES ('0190a6f2-0c3e-7d4b-8a1f-000000000001', '1.nzb', 20380, 'tv/1/1.mkv', 'tv', '2026-12-08 03:09:00+00');
+         CREATE TABLE altmount_custom.file_health (id BIGSERIAL PRIMARY KEY, file_path TEXT NOT NULL, status TEXT NOT NULL, last_checked TIMESTAMPTZ, scheduled_check_at TIMESTAMPTZ);
+         INSERT INTO altmount_custom.file_health (file_path, status, last_checked) VALUES ('tv/1/1.mkv', 'healthy', '2026-12-08 03:09:00+00');
+         CREATE TABLE altmount_custom.import_queue (id BIGSERIAL PRIMARY KEY, download_id TEXT, nzb_path TEXT NOT NULL, status TEXT NOT NULL, category TEXT, priority BIGINT NOT NULL DEFAULT 2, file_size BIGINT, created_at TIMESTAMPTZ DEFAULT NOW());",
     )
     .execute(&pg)
     .await
     .unwrap();
     pg.close().await;
+
+    let dsn = if dsn.contains('?') {
+        format!("{dsn}&search_path=altmount_custom")
+    } else {
+        format!("{dsn}?search_path=altmount_custom")
+    };
 
     let dir = install().await;
     // Switch config.yaml to PostgreSQL, then remove the SQLite database file.
