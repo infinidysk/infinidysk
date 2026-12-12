@@ -1666,7 +1666,8 @@ async fn aes_archive_members_and_nested_aes_read_byte_for_byte_through_vfs() {
 
 #[tokio::test]
 async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
-    let Ok(base) = std::env::var("TEST_POSTGRES_URL") else {
+    let Ok(base) = std::env::var("INFINIDYSK_TEST_POSTGRES_URL") else {
+        eprintln!("skipped: INFINIDYSK_TEST_POSTGRES_URL is not set");
         return;
     };
     let name = format!("altmount_pg_{}", ItemId::new().0.simple());
@@ -1682,6 +1683,21 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
         },
         None => format!("{base}/{name}"),
     };
+    // On its own task, so a failed assertion still drops the database below.
+    let outcome = tokio::spawn(postgres_install_imports(dsn)).await;
+    let dropped = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
+        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+    )))
+    .execute(&admin)
+    .await;
+    admin.close().await;
+    if let Err(error) = outcome {
+        std::panic::resume_unwind(error.into_panic());
+    }
+    dropped.expect("drop the test database");
+}
+
+async fn postgres_install_imports(dsn: String) {
     let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
     sqlx::raw_sql(
         "CREATE TABLE goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL, tstamp TIMESTAMPTZ DEFAULT NOW());
@@ -1704,17 +1720,27 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
     pg.close().await;
 
     let dir = install().await;
-    // Remove SQLite DB file and switch config.yaml to PostgreSQL.
-    let _ = std::fs::remove_file(dir.join("altmount.db"));
+    // Switch config.yaml to PostgreSQL, then remove the SQLite database file.
+    let sqlite = "database:\n  path: '/config/altmount.db'\n";
+    let cfg = std::fs::read_to_string(dir.join("config.yaml")).unwrap();
+    assert!(
+        cfg.contains(sqlite),
+        "the fixture's database section changed"
+    );
+    let cfg = cfg.replace(
+        sqlite,
+        &format!("database:\n  type: postgres\n  dsn: '{dsn}'\n"),
+    );
+    std::fs::write(dir.join("config.yaml"), cfg).unwrap();
+    assert_eq!(
+        infinidysk_import::altmount::postgres_dsn(&dir)
+            .unwrap()
+            .as_deref(),
+        Some(dsn.as_str())
+    );
+    std::fs::remove_file(dir.join("altmount.db")).unwrap();
     let _ = std::fs::remove_file(dir.join("metadata/tv/1/4.mkv.meta"));
     let _ = std::fs::remove_file(dir.join("metadata/tv/3/11.mkv.meta"));
-    let cfg = std::fs::read_to_string(dir.join("config.yaml"))
-        .unwrap()
-        .replace(
-            "database:\n  type: sqlite\n  path: /config/altmount.db",
-            &format!("database:\n  type: postgres\n  dsn: '{dsn}'"),
-        );
-    std::fs::write(dir.join("config.yaml"), cfg).unwrap();
 
     let s = survey(&dir, Path::new(DEFAULT_SEEN_AS), |_| {})
         .await
@@ -1776,12 +1802,6 @@ async fn altmount_postgres_install_surveys_stages_and_imports_cleanly() {
     infinidysk_import::altmount::postgres::remove_staged(&stage_dir).unwrap();
     assert!(!staged_path.exists());
 
-    let _ = sqlx::raw_sql(sqlx::AssertSqlSafe(format!(
-        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
-    )))
-    .execute(&admin)
-    .await;
-    admin.close().await;
     let _ = std::fs::remove_dir_all(&stage_dir);
     let _ = std::fs::remove_dir_all(&dir);
 }
