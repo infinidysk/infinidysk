@@ -24,6 +24,11 @@ updates:
       default-days: 2
     commit-message:
       prefix: chore(deps)
+    # Only bump fuzz-only direct deps; path deps reach the root workspace Cargo.toml,
+    # whose lockfile is maintained by the directory: / entry above.
+    allow:
+      - dependency-name: "arbitrary"
+      - dependency-name: "libfuzzer-sys"
     groups:
       cargo-fuzz-minor-patch:
         update-types: [minor, patch]
