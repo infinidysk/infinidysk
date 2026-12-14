@@ -802,18 +802,14 @@ impl RecoveryError {
     }
 }
 
-enum StreamPacket {
-    /// Unwanted packet larger than [`RECOVERY_SCAN_CHUNK`] (wrong set, wrong slice size,
-    /// or non-recovery): stream-hashed with zero payload retention.
-    Skip {
-        pkt_md5: Id,
+enum ShadowActive {
+    /// Collecting bytes for a candidate 68-byte target recovery header (`len < 68`).
+    Header {
+        start: usize,
+        buf: [u8; HEADER + 4],
         len: usize,
-        remaining: usize,
-        pkt_hasher: Md5,
     },
-    /// Target `(set, slice_size)` recovery packet larger than [`RECOVERY_SCAN_CHUNK`] whose
-    /// exponent is linearly dependent: stream-hashed for packet integrity and conflict
-    /// detection with zero payload retention.
+    /// Streaming a dependent target recovery row found inside an unverified outer span.
     Discard {
         pkt_md5: Id,
         len: usize,
@@ -821,6 +817,497 @@ enum StreamPacket {
         remaining: usize,
         pkt_hasher: Md5,
         payload_hasher: Md5,
+    },
+    /// Streaming an independent target recovery row found inside an unverified outer span.
+    Collect {
+        start: usize,
+        header: [u8; HEADER + 4],
+        exponent: u32,
+        remaining: usize,
+        pkt_hasher: Md5,
+        payload_hasher: Md5,
+        data: Vec<u8>,
+    },
+}
+
+/// Shadow target-row scanner carried by streamed `Skip`/`Discard` packets. Uses zero heap
+/// memory while scanning valid unrelated or dependent packets, yet still detects and
+/// captures checksum-valid target recovery rows hidden inside an outer packet with a
+/// corrupt length (whether truncated at `end_volume` or failing MD5 at its claimed end).
+#[derive(Default)]
+struct ShadowScanner {
+    /// Up to 7 trailing bytes outside `active` so `MAGIC` split across chunks is caught.
+    tail: [u8; MAGIC.len() - 1],
+    tail_len: usize,
+    active: Option<ShadowActive>,
+    /// Verified target rows buffered until the outer streamed packet fails or truncates.
+    pending_rows: Vec<OwnedRecovery>,
+    pending_rows_bytes: usize,
+    /// Verified target normalized-exponent digests buffered until the outer packet fails.
+    pending_digests: BTreeMap<u32, Id>,
+    pending_conflict: bool,
+    pending_error: Option<RecoveryError>,
+}
+
+impl ShadowScanner {
+    fn retained_bytes(&self) -> usize {
+        self.pending_rows_bytes
+            + self.pending_rows.capacity() * size_of::<OwnedRecovery>()
+            + self.pending_digests.len() * MAP_ENTRY
+            + match &self.active {
+                Some(ShadowActive::Collect { data, .. }) => data.capacity(),
+                _ => 0,
+            }
+    }
+
+    fn set_tail(&mut self, bytes: &[u8]) {
+        let keep = bytes.len().min(MAGIC.len() - 1);
+        self.tail[..keep].copy_from_slice(&bytes[bytes.len() - keep..]);
+        self.tail_len = keep;
+    }
+
+    fn record_pending_digest(
+        &mut self,
+        norm: u32,
+        payload_md5: Id,
+        existing_digests: &BTreeMap<u32, Id>,
+        spare_total: usize,
+    ) {
+        if let Some(&prev) = self
+            .pending_digests
+            .get(&norm)
+            .or_else(|| existing_digests.get(&norm))
+        {
+            if prev != payload_md5 {
+                self.pending_conflict = true;
+            }
+            return;
+        }
+        let avail = spare_total.saturating_sub(self.retained_bytes());
+        if MAP_ENTRY > avail {
+            if self.pending_error.is_none() {
+                self.pending_error = Some(RecoveryError::Overflow(Overflow::Memory {
+                    required: MAP_ENTRY,
+                    limit: avail,
+                }));
+            }
+            return;
+        }
+        self.pending_digests.insert(norm, payload_md5);
+    }
+
+    #[allow(clippy::too_many_arguments)] // Shared reader state passed without borrowing `self`.
+    fn feed(
+        &mut self,
+        input: &[u8],
+        input_start: usize,
+        set: Id,
+        slice_size: usize,
+        expected_len: Option<usize>,
+        existing_digests: &BTreeMap<u32, Id>,
+        rescan_budget: &mut RescanBudget,
+        rank: &mut Rank<'_>,
+        spare_total: usize,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), RecoveryError> {
+        let mut offset = 0;
+        while offset < input.len() {
+            if cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            match self.active.take() {
+                None => {
+                    let rest = &input[offset..];
+                    let tail = &self.tail[..self.tail_len];
+                    if let Some(p) = find_magic_split(tail, rest, 0) {
+                        let magic_start = input_start
+                            .saturating_add(offset)
+                            .saturating_add(p)
+                            .saturating_sub(self.tail_len);
+                        let mut buf = [0u8; HEADER + 4];
+                        buf[..MAGIC.len()].copy_from_slice(MAGIC);
+                        // `tail_len < MAGIC.len()`, so `p + MAGIC.len() > tail_len` always.
+                        let advance = p + MAGIC.len() - self.tail_len;
+                        self.tail_len = 0;
+                        offset += advance;
+                        self.active = Some(ShadowActive::Header {
+                            start: magic_start,
+                            buf,
+                            len: MAGIC.len(),
+                        });
+                    } else {
+                        let total = self.tail_len + rest.len();
+                        let keep = total.min(MAGIC.len() - 1);
+                        let mut next_tail = [0u8; MAGIC.len() - 1];
+                        copy_split(tail, rest, total - keep, &mut next_tail[..keep]);
+                        self.tail = next_tail;
+                        self.tail_len = keep;
+                        break;
+                    }
+                }
+                Some(ShadowActive::Header {
+                    mut start,
+                    mut buf,
+                    mut len,
+                }) => {
+                    let take = (HEADER + 4 - len).min(input.len() - offset);
+                    buf[len..len + take].copy_from_slice(&input[offset..offset + take]);
+                    len += take;
+                    offset += take;
+                    if len < HEADER + 4 {
+                        self.active = Some(ShadowActive::Header { start, buf, len });
+                        break;
+                    }
+                    let pkt_len = usize::try_from(u64::from_le_bytes(
+                        buf[8..16].try_into().expect("8-byte slice"),
+                    ))
+                    .unwrap_or(usize::MAX);
+                    let is_target = expected_len == Some(pkt_len)
+                        && &buf[32..48] == set.as_slice()
+                        && &buf[48..64] == RECOVERY;
+                    let large = pkt_len > SMALL_PACKET;
+                    if is_target
+                        && (!large || rescan_budget.admit(start.saturating_add(pkt_len), pkt_len))
+                    {
+                        let exponent = u32::from_le_bytes(
+                            buf[HEADER..HEADER + 4].try_into().expect("4-byte slice"),
+                        );
+                        let extra: Vec<u32> = self
+                            .pending_rows
+                            .iter()
+                            .map(OwnedRecovery::exponent)
+                            .collect();
+                        match rank.is_independent_with(&extra, exponent, cancelled) {
+                            Ok(true) => {
+                                let norm = exponent % 65_535;
+                                let digest_need = if self.pending_digests.contains_key(&norm)
+                                    || existing_digests.contains_key(&norm)
+                                {
+                                    0
+                                } else {
+                                    MAP_ENTRY
+                                };
+                                let slot_need =
+                                    if self.pending_rows.len() == self.pending_rows.capacity() {
+                                        size_of::<OwnedRecovery>()
+                                    } else {
+                                        0
+                                    };
+                                let avail = spare_total.saturating_sub(self.retained_bytes());
+                                let total_need = slice_size
+                                    .checked_add(slot_need)
+                                    .and_then(|n| n.checked_add(digest_need));
+                                if let Some(need) = total_need
+                                    && need <= avail
+                                {
+                                    let mut data = Vec::new();
+                                    if data.try_reserve_exact(slice_size).is_ok() {
+                                        let mut pkt_hasher = Md5::new();
+                                        pkt_hasher.update(&buf[32..HEADER + 4]);
+                                        self.active = Some(ShadowActive::Collect {
+                                            start,
+                                            header: buf,
+                                            exponent,
+                                            remaining: slice_size,
+                                            pkt_hasher,
+                                            payload_hasher: Md5::new(),
+                                            data,
+                                        });
+                                        continue;
+                                    }
+                                    if self.pending_error.is_none() {
+                                        self.pending_error =
+                                            Some(RecoveryError::Overflow(Overflow::Allocation));
+                                    }
+                                } else if self.pending_error.is_none() {
+                                    self.pending_error =
+                                        Some(RecoveryError::Overflow(Overflow::Memory {
+                                            required: total_need.unwrap_or(usize::MAX),
+                                            limit: avail,
+                                        }));
+                                }
+                            }
+                            Err(Error::Cancelled) => return Err(RecoveryError::Cancelled),
+                            Ok(false) | Err(_) => {
+                                let pkt_md5: Id = buf[16..32].try_into().expect("16-byte slice");
+                                let mut pkt_hasher = Md5::new();
+                                pkt_hasher.update(&buf[32..HEADER + 4]);
+                                self.active = Some(ShadowActive::Discard {
+                                    pkt_md5,
+                                    len: pkt_len,
+                                    exponent,
+                                    remaining: slice_size,
+                                    pkt_hasher,
+                                    payload_hasher: Md5::new(),
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                    // Not a usable target header: look for another `MAGIC` inside `buf[8..68]`.
+                    if let Some(rel) = buf[MAGIC.len()..]
+                        .windows(MAGIC.len())
+                        .position(|w| w == MAGIC)
+                    {
+                        let shift = MAGIC.len() + rel;
+                        start = start.saturating_add(shift);
+                        let rem = HEADER + 4 - shift;
+                        buf.copy_within(shift..HEADER + 4, 0);
+                        self.active = Some(ShadowActive::Header {
+                            start,
+                            buf,
+                            len: rem,
+                        });
+                    } else {
+                        self.set_tail(&buf[MAGIC.len()..]);
+                    }
+                }
+                Some(ShadowActive::Discard {
+                    pkt_md5,
+                    len,
+                    exponent,
+                    mut remaining,
+                    mut pkt_hasher,
+                    mut payload_hasher,
+                }) => {
+                    let take = remaining.min(input.len() - offset);
+                    let chunk = &input[offset..offset + take];
+                    pkt_hasher.update(chunk);
+                    payload_hasher.update(chunk);
+                    remaining -= take;
+                    offset += take;
+                    if remaining > 0 {
+                        self.active = Some(ShadowActive::Discard {
+                            pkt_md5,
+                            len,
+                            exponent,
+                            remaining,
+                            pkt_hasher,
+                            payload_hasher,
+                        });
+                        break;
+                    }
+                    if <[u8; 16]>::from(pkt_hasher.finalize()) == pkt_md5 {
+                        let payload_md5: Id = payload_hasher.finalize().into();
+                        self.record_pending_digest(
+                            exponent % 65_535,
+                            payload_md5,
+                            existing_digests,
+                            spare_total,
+                        );
+                    } else if len > SMALL_PACKET {
+                        rescan_budget.record_failure(len);
+                    }
+                }
+                Some(ShadowActive::Collect {
+                    start,
+                    header,
+                    exponent,
+                    mut remaining,
+                    mut pkt_hasher,
+                    mut payload_hasher,
+                    mut data,
+                }) => {
+                    let take = remaining.min(input.len() - offset);
+                    let chunk = &input[offset..offset + take];
+                    pkt_hasher.update(chunk);
+                    payload_hasher.update(chunk);
+                    data.extend_from_slice(chunk);
+                    remaining -= take;
+                    offset += take;
+                    if remaining > 0 {
+                        self.active = Some(ShadowActive::Collect {
+                            start,
+                            header,
+                            exponent,
+                            remaining,
+                            pkt_hasher,
+                            payload_hasher,
+                            data,
+                        });
+                        break;
+                    }
+                    let len = HEADER + 4 + slice_size;
+                    if <[u8; 16]>::from(pkt_hasher.finalize()) == header[16..32] {
+                        let payload_md5: Id = payload_hasher.finalize().into();
+                        let data_cap = data.capacity();
+                        self.record_pending_digest(
+                            exponent % 65_535,
+                            payload_md5,
+                            existing_digests,
+                            spare_total.saturating_sub(data_cap),
+                        );
+                        let slot_spare = spare_total
+                            .saturating_sub(self.retained_bytes())
+                            .saturating_sub(data_cap);
+                        if grow(&mut self.pending_rows, 1, slot_spare).is_ok() {
+                            self.pending_rows_bytes += data_cap;
+                            self.pending_rows.push(OwnedRecovery {
+                                set,
+                                exponent,
+                                data,
+                            });
+                        } else if self.pending_error.is_none() {
+                            self.pending_error = Some(RecoveryError::Overflow(Overflow::Memory {
+                                required: size_of::<OwnedRecovery>(),
+                                limit: slot_spare,
+                            }));
+                        }
+                    } else {
+                        if len > SMALL_PACKET {
+                            rescan_budget.record_failure(len);
+                        }
+                        self.rescan_collect_failed(
+                            start,
+                            header,
+                            data,
+                            set,
+                            slice_size,
+                            expected_len,
+                            rescan_budget,
+                            rank,
+                            cancelled,
+                        )?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)] // Rescan of failed shadow `Collect` reusing `data`.
+    fn rescan_collect_failed(
+        &mut self,
+        pkt_start: usize,
+        header: [u8; HEADER + 4],
+        mut data: Vec<u8>,
+        set: Id,
+        slice_size: usize,
+        expected_len: Option<usize>,
+        rescan_budget: &mut RescanBudget,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), RecoveryError> {
+        let head = &header[MAGIC.len()..];
+        let hlen = head.len();
+        let total = hlen + data.len();
+        let base = pkt_start.saturating_add(MAGIC.len());
+        let mut at = 0;
+        while let Some(p) = find_magic_split(head, &data, at) {
+            if cancelled() {
+                return Err(RecoveryError::Cancelled);
+            }
+            let cand_start = base.saturating_add(p);
+            if p + HEADER + 4 > total {
+                let rem = total - p;
+                let mut buf = [0u8; HEADER + 4];
+                copy_split(head, &data, p, &mut buf[..rem]);
+                self.active = Some(ShadowActive::Header {
+                    start: cand_start,
+                    buf,
+                    len: rem,
+                });
+                return Ok(());
+            }
+            let mut header68 = [0u8; HEADER + 4];
+            copy_split(head, &data, p, &mut header68);
+            let pkt_len = usize::try_from(u64::from_le_bytes(
+                header68[8..16].try_into().expect("8-byte slice"),
+            ))
+            .unwrap_or(usize::MAX);
+            let is_target = expected_len == Some(pkt_len)
+                && &header68[32..48] == set.as_slice()
+                && &header68[48..64] == RECOVERY;
+            let large = pkt_len > SMALL_PACKET;
+            if !is_target
+                || (large && !rescan_budget.admit(cand_start.saturating_add(pkt_len), pkt_len))
+            {
+                at = p + MAGIC.len();
+                continue;
+            }
+            let exponent = u32::from_le_bytes(
+                header68[HEADER..HEADER + 4]
+                    .try_into()
+                    .expect("4-byte slice"),
+            );
+            let data_start = p + HEADER + 4 - hlen;
+            let extra: Vec<u32> = self
+                .pending_rows
+                .iter()
+                .map(OwnedRecovery::exponent)
+                .collect();
+            match rank.is_independent_with(&extra, exponent, cancelled) {
+                Ok(true) => {
+                    data.drain(..data_start);
+                    let mut pkt_hasher = Md5::new();
+                    pkt_hasher.update(&header68[32..HEADER + 4]);
+                    pkt_hasher.update(&data);
+                    let mut payload_hasher = Md5::new();
+                    payload_hasher.update(&data);
+                    let remaining = slice_size - data.len();
+                    self.active = Some(ShadowActive::Collect {
+                        start: cand_start,
+                        header: header68,
+                        exponent,
+                        remaining,
+                        pkt_hasher,
+                        payload_hasher,
+                        data,
+                    });
+                    return Ok(());
+                }
+                Err(Error::Cancelled) => return Err(RecoveryError::Cancelled),
+                Ok(false) | Err(_) => {
+                    let pkt_md5: Id = header68[16..32].try_into().expect("16-byte slice");
+                    let mut pkt_hasher = Md5::new();
+                    pkt_hasher.update(&header68[32..HEADER + 4]);
+                    pkt_hasher.update(&data[data_start..]);
+                    let mut payload_hasher = Md5::new();
+                    payload_hasher.update(&data[data_start..]);
+                    let remaining = slice_size - (data.len() - data_start);
+                    self.active = Some(ShadowActive::Discard {
+                        pkt_md5,
+                        len: pkt_len,
+                        exponent,
+                        remaining,
+                        pkt_hasher,
+                        payload_hasher,
+                    });
+                    return Ok(());
+                }
+            }
+        }
+        let keep = total.min(MAGIC.len() - 1);
+        let mut tail = [0u8; MAGIC.len() - 1];
+        copy_split(head, &data, total - keep, &mut tail[..keep]);
+        self.tail = tail;
+        self.tail_len = keep;
+        Ok(())
+    }
+}
+
+enum StreamPacket {
+    /// Unwanted packet larger than [`RECOVERY_SCAN_CHUNK`] (wrong set, wrong slice size,
+    /// or non-recovery): stream-hashed with zero payload retention, with a shadow target
+    /// detector so corrupt lengths cannot hide valid target recovery rows.
+    Skip {
+        pkt_md5: Id,
+        len: usize,
+        remaining: usize,
+        pkt_hasher: Md5,
+        shadow: Box<ShadowScanner>,
+    },
+    /// Target `(set, slice_size)` recovery packet larger than [`RECOVERY_SCAN_CHUNK`] whose
+    /// exponent is linearly dependent: stream-hashed for packet integrity and conflict
+    /// detection with zero payload retention, plus shadow detection on corruption.
+    Discard {
+        pkt_md5: Id,
+        len: usize,
+        exponent: u32,
+        remaining: usize,
+        pkt_hasher: Md5,
+        payload_hasher: Md5,
+        shadow: Box<ShadowScanner>,
     },
     /// Independent target `(set, slice_size)` recovery packet written directly into its
     /// exact-sized owned slice buffer with zero duplicate copy.
@@ -836,9 +1323,9 @@ enum StreamPacket {
 }
 
 impl StreamPacket {
-    const fn retained_bytes(&self) -> usize {
+    fn retained_bytes(&self) -> usize {
         match self {
-            Self::Skip { .. } | Self::Discard { .. } => 0,
+            Self::Skip { shadow, .. } | Self::Discard { shadow, .. } => shadow.retained_bytes(),
             Self::Collect { data, .. } => data.capacity(),
         }
     }
@@ -1085,27 +1572,62 @@ impl RecoveryReader {
         let Some(mut stream) = self.stream.take() else {
             return 0;
         };
+        let chunk_start = self.discarded;
+        let expected_len = self.expected_len();
+        let spare_total = self.spare();
         let (consumed, done) = match &mut stream {
             StreamPacket::Skip {
                 remaining,
                 pkt_hasher,
+                shadow,
                 ..
             } => {
                 let take = input.len().min(*remaining);
-                pkt_hasher.update(&input[..take]);
+                let chunk = &input[..take];
+                pkt_hasher.update(chunk);
                 *remaining -= take;
+                if let Err(err) = shadow.feed(
+                    chunk,
+                    chunk_start,
+                    self.set,
+                    self.slice_size,
+                    expected_len,
+                    &self.digests,
+                    &mut self.scan.budget,
+                    rank,
+                    spare_total,
+                    cancelled,
+                ) {
+                    self.error = Some(err);
+                }
                 (take, *remaining == 0)
             }
             StreamPacket::Discard {
                 remaining,
                 pkt_hasher,
                 payload_hasher,
+                shadow,
                 ..
             } => {
                 let take = input.len().min(*remaining);
-                pkt_hasher.update(&input[..take]);
-                payload_hasher.update(&input[..take]);
+                let chunk = &input[..take];
+                pkt_hasher.update(chunk);
+                payload_hasher.update(chunk);
                 *remaining -= take;
+                if let Err(err) = shadow.feed(
+                    chunk,
+                    chunk_start,
+                    self.set,
+                    self.slice_size,
+                    expected_len,
+                    &self.digests,
+                    &mut self.scan.budget,
+                    rank,
+                    spare_total,
+                    cancelled,
+                ) {
+                    self.error = Some(err);
+                }
                 (take, *remaining == 0)
             }
             StreamPacket::Collect {
@@ -1124,6 +1646,9 @@ impl RecoveryReader {
             }
         };
         self.discarded += consumed;
+        if self.error.is_some() {
+            return consumed;
+        }
         if !done {
             self.stream = Some(stream);
             return consumed;
@@ -1133,10 +1658,14 @@ impl RecoveryReader {
                 pkt_md5,
                 len,
                 pkt_hasher,
+                shadow,
                 ..
             } => {
-                if <[u8; 16]>::from(pkt_hasher.finalize()) != pkt_md5 && len > SMALL_PACKET {
-                    self.scan.budget.record_failure(len);
+                if <[u8; 16]>::from(pkt_hasher.finalize()) != pkt_md5 {
+                    if len > SMALL_PACKET {
+                        self.scan.budget.record_failure(len);
+                    }
+                    self.commit_shadow(*shadow, true, rank, cancelled);
                 }
             }
             StreamPacket::Discard {
@@ -1145,6 +1674,7 @@ impl RecoveryReader {
                 exponent,
                 pkt_hasher,
                 payload_hasher,
+                shadow,
                 ..
             } => {
                 if <[u8; 16]>::from(pkt_hasher.finalize()) == pkt_md5 {
@@ -1158,8 +1688,11 @@ impl RecoveryReader {
                     ) {
                         self.error = Some(err);
                     }
-                } else if len > SMALL_PACKET {
-                    self.scan.budget.record_failure(len);
+                } else {
+                    if len > SMALL_PACKET {
+                        self.scan.budget.record_failure(len);
+                    }
+                    self.commit_shadow(*shadow, true, rank, cancelled);
                 }
             }
             StreamPacket::Collect {
@@ -1391,7 +1924,27 @@ impl RecoveryReader {
                             pkt_hasher.update(already);
                             payload_hasher.update(already);
                             let remaining = self.slice_size - already.len();
-                            self.clear_window_to_stream();
+                            let old = std::mem::take(&mut self.window);
+                            self.discarded += old.len();
+                            self.scan.pos = 0;
+                            self.scan.waiting = false;
+                            let mut shadow = Box::new(ShadowScanner::default());
+                            let spare_total = self.spare();
+                            if let Err(err) = shadow.feed(
+                                &old[p + MAGIC.len()..],
+                                stream_start.saturating_add(MAGIC.len()),
+                                self.set,
+                                self.slice_size,
+                                expected_len,
+                                &self.digests,
+                                &mut self.scan.budget,
+                                rank,
+                                spare_total,
+                                cancelled,
+                            ) {
+                                self.error = Some(err);
+                                return;
+                            }
                             self.stream = Some(StreamPacket::Discard {
                                 pkt_md5,
                                 len,
@@ -1399,6 +1952,7 @@ impl RecoveryReader {
                                 remaining,
                                 pkt_hasher,
                                 payload_hasher,
+                                shadow,
                             });
                             return;
                         }
@@ -1420,12 +1974,33 @@ impl RecoveryReader {
                 let mut pkt_hasher = Md5::new();
                 pkt_hasher.update(&self.window[p + 32..]);
                 let remaining = len - (self.window.len() - p);
-                self.clear_window_to_stream();
+                let old = std::mem::take(&mut self.window);
+                self.discarded += old.len();
+                self.scan.pos = 0;
+                self.scan.waiting = false;
+                let mut shadow = Box::new(ShadowScanner::default());
+                let spare_total = self.spare();
+                if let Err(err) = shadow.feed(
+                    &old[p + MAGIC.len()..],
+                    stream_start.saturating_add(MAGIC.len()),
+                    self.set,
+                    self.slice_size,
+                    expected_len,
+                    &self.digests,
+                    &mut self.scan.budget,
+                    rank,
+                    spare_total,
+                    cancelled,
+                ) {
+                    self.error = Some(err);
+                    return;
+                }
                 self.stream = Some(StreamPacket::Skip {
                     pkt_md5,
                     len,
                     remaining,
                     pkt_hasher,
+                    shadow,
                 });
                 return;
             }
@@ -1626,16 +2201,29 @@ impl RecoveryReader {
                             let mut payload_hasher = Md5::new();
                             payload_hasher.update(&data[data_start..]);
                             let remaining = self.slice_size - (data.len() - data_start);
+                            let shadow = self.seed_shadow_split(
+                                head,
+                                &data,
+                                data.capacity(),
+                                p + MAGIC.len(),
+                                cand_start.saturating_add(MAGIC.len()),
+                                expected_len,
+                                rank,
+                                cancelled,
+                            );
                             drop(data);
                             self.discarded = base + total;
-                            self.stream = Some(StreamPacket::Discard {
-                                pkt_md5,
-                                len,
-                                exponent,
-                                remaining,
-                                pkt_hasher,
-                                payload_hasher,
-                            });
+                            if self.error.is_none() {
+                                self.stream = Some(StreamPacket::Discard {
+                                    pkt_md5,
+                                    len,
+                                    exponent,
+                                    remaining,
+                                    pkt_hasher,
+                                    payload_hasher,
+                                    shadow,
+                                });
+                            }
                             return;
                         }
                         self.move_split_to_window(head, data, p, cand_start, false);
@@ -1672,14 +2260,27 @@ impl RecoveryReader {
                 let mut pkt_hasher = Md5::new();
                 update_split(&mut pkt_hasher, head, &data, p + 32..total);
                 let remaining = len - (total - p);
+                let shadow = self.seed_shadow_split(
+                    head,
+                    &data,
+                    data.capacity(),
+                    p + MAGIC.len(),
+                    cand_start.saturating_add(MAGIC.len()),
+                    expected_len,
+                    rank,
+                    cancelled,
+                );
                 drop(data);
                 self.discarded = base + total;
-                self.stream = Some(StreamPacket::Skip {
-                    pkt_md5,
-                    len,
-                    remaining,
-                    pkt_hasher,
-                });
+                if self.error.is_none() {
+                    self.stream = Some(StreamPacket::Skip {
+                        pkt_md5,
+                        len,
+                        remaining,
+                        pkt_hasher,
+                        shadow,
+                    });
+                }
                 return;
             }
             self.move_split_to_window(head, data, p, cand_start, !recovery);
@@ -1742,8 +2343,185 @@ impl RecoveryReader {
         self.scan.waiting = true;
     }
 
+    #[allow(clippy::too_many_arguments)] // Feeds virtual `head ++ data` tail into a shadow scanner.
+    fn seed_shadow_split(
+        &mut self,
+        head: &[u8],
+        data: &[u8],
+        data_cap: usize,
+        from: usize,
+        stream_start: usize,
+        expected_len: Option<usize>,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Box<ShadowScanner> {
+        let mut shadow = Box::new(ShadowScanner::default());
+        let spare_total = self.spare().saturating_sub(data_cap);
+        if from < head.len() {
+            let head_part = &head[from..];
+            if let Err(err) = shadow.feed(
+                head_part,
+                stream_start,
+                self.set,
+                self.slice_size,
+                expected_len,
+                &self.digests,
+                &mut self.scan.budget,
+                rank,
+                spare_total,
+                cancelled,
+            ) {
+                self.error = Some(err);
+                return shadow;
+            }
+            if let Err(err) = shadow.feed(
+                data,
+                stream_start.saturating_add(head_part.len()),
+                self.set,
+                self.slice_size,
+                expected_len,
+                &self.digests,
+                &mut self.scan.budget,
+                rank,
+                spare_total,
+                cancelled,
+            ) {
+                self.error = Some(err);
+            }
+        } else if let Err(err) = shadow.feed(
+            &data[from - head.len()..],
+            stream_start,
+            self.set,
+            self.slice_size,
+            expected_len,
+            &self.digests,
+            &mut self.scan.budget,
+            rank,
+            spare_total,
+            cancelled,
+        ) {
+            self.error = Some(err);
+        }
+        shadow
+    }
+
+    fn commit_shadow(
+        &mut self,
+        shadow: ShadowScanner,
+        promote_active: bool,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) {
+        if self.error.is_some() {
+            return;
+        }
+        if cancelled() {
+            self.error = Some(RecoveryError::Cancelled);
+            return;
+        }
+        if shadow.pending_conflict {
+            self.error = Some(RecoveryError::Conflict);
+            return;
+        }
+        let active_bytes = match &shadow.active {
+            Some(ShadowActive::Collect { data, .. }) if promote_active => data.capacity(),
+            _ => 0,
+        };
+        let mut remaining_rows_bytes = shadow.pending_rows_bytes;
+        for (norm, payload_md5) in shadow.pending_digests {
+            let available = self
+                .spare()
+                .saturating_sub(remaining_rows_bytes)
+                .saturating_sub(active_bytes);
+            if let Err(err) =
+                record_recovery_digest(&mut self.digests, norm, payload_md5, available)
+            {
+                self.error = Some(err);
+                return;
+            }
+        }
+        for row in shadow.pending_rows {
+            let cap = row.data.capacity();
+            let slot_spare = self
+                .spare()
+                .saturating_sub(remaining_rows_bytes)
+                .saturating_sub(active_bytes);
+            if let Err(overflow) = grow(&mut self.rows, 1, slot_spare) {
+                self.error = Some(RecoveryError::Overflow(overflow));
+                return;
+            }
+            match rank.add_exponent(row.exponent, cancelled) {
+                Ok(true) => {
+                    self.rows_bytes += cap;
+                    self.rows.push(row);
+                }
+                Err(Error::Cancelled) => {
+                    self.error = Some(RecoveryError::Cancelled);
+                    return;
+                }
+                Ok(false) | Err(_) => {}
+            }
+            remaining_rows_bytes -= cap;
+        }
+        if let Some(err) = shadow.pending_error {
+            self.error = Some(err);
+            return;
+        }
+        if !promote_active {
+            return;
+        }
+        match shadow.active {
+            Some(ShadowActive::Collect {
+                start,
+                header,
+                exponent,
+                remaining,
+                pkt_hasher,
+                payload_hasher,
+                data,
+            }) => {
+                self.stream = Some(StreamPacket::Collect {
+                    start,
+                    header,
+                    exponent,
+                    remaining,
+                    pkt_hasher,
+                    payload_hasher,
+                    data,
+                });
+            }
+            Some(ShadowActive::Discard {
+                pkt_md5,
+                len,
+                exponent,
+                remaining,
+                pkt_hasher,
+                payload_hasher,
+            }) => {
+                self.stream = Some(StreamPacket::Discard {
+                    pkt_md5,
+                    len,
+                    exponent,
+                    remaining,
+                    pkt_hasher,
+                    payload_hasher,
+                    shadow: Box::new(ShadowScanner::default()),
+                });
+            }
+            Some(ShadowActive::Header { start, buf, len }) => {
+                self.stage_tail(&buf[..len], start, false, true);
+            }
+            None if shadow.tail_len > 0 => {
+                let start = self.discarded.saturating_sub(shadow.tail_len);
+                self.stage_tail(&shadow.tail[..shadow.tail_len], start, false, false);
+            }
+            None => {}
+        }
+    }
+
     /// Ends the current volume, recovering any complete packet buffered after a truncated
-    /// header and dropping the input window and any incomplete streaming packet.
+    /// header (including target rows observed inside a truncated streamed packet) and
+    /// dropping the input window and any incomplete streaming packet.
     pub fn end_volume(
         &mut self,
         rank: &mut Rank<'_>,
@@ -1752,9 +2530,15 @@ impl RecoveryReader {
         if self.error.is_none() && cancelled() {
             self.error = Some(RecoveryError::Cancelled);
         }
-        // An incomplete `Collect` holds fewer than `HEADER + 4 + slice_size` bytes total,
-        // so no complete target recovery packet can fit inside it.
-        self.stream = None;
+        // Any complete target recovery rows observed inside a truncated `Skip` or `Discard`
+        // span are committed now; an incomplete `Collect` holds fewer than
+        // `HEADER + 4 + slice_size` bytes total, so no complete target row can fit inside it.
+        match self.stream.take() {
+            Some(StreamPacket::Skip { shadow, .. } | StreamPacket::Discard { shadow, .. }) => {
+                self.commit_shadow(*shadow, false, rank, cancelled);
+            }
+            Some(StreamPacket::Collect { .. }) | None => {}
+        }
         while self.scan.waiting && self.error.is_none() {
             self.scan.pos += 1;
             self.scan_window(rank, cancelled, true);

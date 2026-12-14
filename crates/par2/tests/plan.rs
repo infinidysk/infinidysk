@@ -941,3 +941,113 @@ fn recovery_reader_rescans_corrupt_streamed_target_packet_to_recover_embedded_sl
     assert_eq!(rows[0].exponent(), 0);
     assert_eq!(rows[0].data(), &good[68..]);
 }
+
+#[test]
+fn recovery_reader_recovers_target_rows_hidden_inside_corrupt_skip_and_discard_streams() {
+    let target_set = [0x33u8; 16];
+    let other_set = [0x88u8; 16];
+    let slice_size = 128 * 1024;
+    let make_row = |set: [u8; 16], exp: u32, payload_len: usize, fill: u8| {
+        let mut body = vec![fill; 4 + payload_len];
+        body[..4].copy_from_slice(&exp.to_le_bytes());
+        packet(set, b"PAR 2.0\0RecvSlic", &body)
+    };
+
+    // Case 1: Truncated unrelated packet claiming 200,000 bytes (`Skip` > 64 KiB), followed
+    // by a valid 4 KiB target row, then EOF (`end_volume`).
+    let small_slice = 4 * 1024;
+    let small_row = make_row(target_set, 0, small_slice, 0x71);
+    let mut bad_skip_hdr = make_row(other_set, 0, 200_000, 0xaa);
+    bad_skip_hdr.truncate(200);
+    let mut case1 = bad_skip_hdr.clone();
+    case1.extend_from_slice(&small_row);
+    {
+        let missing = [0];
+        let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+        let mut collector = infinidysk_par2::RecoveryReader::new(
+            target_set,
+            small_slice,
+            &Reader::default(),
+            256 * 1024,
+        )
+        .unwrap();
+        for chunk in case1.chunks(1_000) {
+            collector
+                .push_retained(chunk, 256 * 1024, &mut rank, &|| false)
+                .unwrap();
+        }
+        // Not committed while outer `Skip` is still waiting; `end_volume` commits it.
+        assert!(!rank.full());
+        collector.end_volume(&mut rank, &|| false).unwrap();
+        assert!(rank.full());
+        let rows = collector.finish().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].data(), &small_row[68..]);
+    }
+
+    // Case 2: Corrupt `Skip` packet claiming 100,000 bytes that reaches its claimed end and
+    // fails MD5, hiding row 0 completely inside 0..100_000 AND row 1 straddling byte 100_000.
+    let row0 = make_row(target_set, 0, small_slice, 0x12);
+    let row1 = make_row(target_set, 1, small_slice, 0x34);
+    let mut bad_100k = make_row(other_set, 0, 100_000 - 68, 0xbb);
+    bad_100k.truncate(200);
+    let mut case2 = bad_100k;
+    case2.extend_from_slice(&row0);
+    // Pad so `row1` begins 1,000 bytes before the 100,000-byte claimed end and finishes past it.
+    case2.resize(99_000, 0xee);
+    case2.extend_from_slice(&row1);
+    {
+        let missing = [0, 1];
+        let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+        let mut collector = infinidysk_par2::RecoveryReader::new(
+            target_set,
+            small_slice,
+            &Reader::default(),
+            256 * 1024,
+        )
+        .unwrap();
+        for chunk in case2.chunks(3_000) {
+            collector
+                .push_retained(chunk, 256 * 1024, &mut rank, &|| false)
+                .unwrap();
+        }
+        collector.end_volume(&mut rank, &|| false).unwrap();
+        assert!(rank.full());
+        let rows = collector.finish().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].data(), &row0[68..]);
+        assert_eq!(rows[1].data(), &row1[68..]);
+    }
+
+    // Case 3: Truncated dependent large target row (`Discard` > 64 KiB) hiding a valid
+    // independent large target row before `end_volume`.
+    let row_exp0 = make_row(target_set, 0, slice_size, 0x41);
+    let mut trunc_dep = make_row(target_set, 13_107, slice_size, 0x42);
+    trunc_dep.truncate(500);
+    let row_exp1 = make_row(target_set, 1, slice_size, 0x43);
+    let mut case3 = row_exp0;
+    case3.extend_from_slice(&trunc_dep);
+    case3.extend_from_slice(&row_exp1);
+    {
+        // Constants 0 and 5 make exp 13_107 dependent on exp 0; exp 1 completes rank.
+        let missing = [0, 5];
+        let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+        let limit = 2 * slice_size + 128 * 1024;
+        let mut collector =
+            infinidysk_par2::RecoveryReader::new(target_set, slice_size, &Reader::default(), limit)
+                .unwrap();
+        for chunk in case3.chunks(16 * 1024) {
+            collector
+                .push_retained(chunk, limit, &mut rank, &|| false)
+                .unwrap();
+            assert!(collector.retained_bytes() <= limit);
+        }
+        collector.end_volume(&mut rank, &|| false).unwrap();
+        assert!(rank.full());
+        let rows = collector.finish().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].exponent(), 0);
+        assert_eq!(rows[1].exponent(), 1);
+        assert_eq!(rows[1].data(), &row_exp1[68..]);
+    }
+}

@@ -558,6 +558,32 @@ impl<'a> Rank<'a> {
         Ok(self.reduce(exponent, cancelled)?.is_some())
     }
 
+    /// `true` when `exponent` is linearly independent of `self` plus `extra` exponents,
+    /// without modifying `self`.
+    pub(crate) fn is_independent_with(
+        &mut self,
+        extra: &[u32],
+        exponent: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        if extra.is_empty() {
+            return self.is_independent(exponent, cancelled);
+        }
+        if self.full() {
+            return Ok(false);
+        }
+        let mut temp = Self {
+            missing: self.missing,
+            basis: self.basis.clone(),
+            scratch: self.scratch.clone(),
+            pivots: self.pivots.clone(),
+        };
+        for &e in extra {
+            temp.add_exponent(e, cancelled)?;
+        }
+        temp.is_independent(exponent, cancelled)
+    }
+
     fn reduce(
         &mut self,
         exponent: u32,
