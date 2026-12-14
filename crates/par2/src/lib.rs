@@ -781,6 +781,10 @@ impl Reader {
     }
 }
 
+/// Streaming chunk size and unwanted-packet streaming threshold for [`RecoveryReader`].
+/// Keeps `window` tiny even when articles are multi-megabyte or contain oversized packets.
+const RECOVERY_SCAN_CHUNK: usize = 64 * 1024;
+
 #[derive(Clone, Copy)]
 enum RecoveryError {
     Overflow(Overflow),
@@ -798,30 +802,160 @@ impl RecoveryError {
     }
 }
 
-/// Targeted supplemental recovery scanner built on [`Scan`]. Retains only verified,
-/// linearly independent recovery payloads for one `(set, slice_size)`, while tracking
-/// payload MD5 digests per normalized exponent (`exponent % 65_535`) to reject conflicts.
+enum StreamPacket {
+    /// Unwanted packet larger than [`RECOVERY_SCAN_CHUNK`] (wrong set, wrong slice size,
+    /// or non-recovery): stream-hashed with zero payload retention.
+    Skip {
+        pkt_md5: Id,
+        len: usize,
+        remaining: usize,
+        pkt_hasher: Md5,
+    },
+    /// Target `(set, slice_size)` recovery packet larger than [`RECOVERY_SCAN_CHUNK`] whose
+    /// exponent is linearly dependent: stream-hashed for packet integrity and conflict
+    /// detection with zero payload retention.
+    Discard {
+        pkt_md5: Id,
+        len: usize,
+        exponent: u32,
+        remaining: usize,
+        pkt_hasher: Md5,
+        payload_hasher: Md5,
+    },
+    /// Independent target `(set, slice_size)` recovery packet written directly into its
+    /// exact-sized owned slice buffer with zero duplicate copy.
+    Collect {
+        start: usize,
+        header: [u8; HEADER + 4],
+        exponent: u32,
+        remaining: usize,
+        pkt_hasher: Md5,
+        payload_hasher: Md5,
+        data: Vec<u8>,
+    },
+}
+
+impl StreamPacket {
+    const fn retained_bytes(&self) -> usize {
+        match self {
+            Self::Skip { .. } | Self::Discard { .. } => 0,
+            Self::Collect { data, .. } => data.capacity(),
+        }
+    }
+}
+
+/// Finds `MAGIC` inside the virtual concatenation `head ++ tail` at or after `from`.
+fn find_magic_split(head: &[u8], tail: &[u8], from: usize) -> Option<usize> {
+    let hlen = head.len();
+    let total = hlen + tail.len();
+    if from + MAGIC.len() > total {
+        return None;
+    }
+    if from + MAGIC.len() <= hlen
+        && let Some(pos) = head[from..].windows(MAGIC.len()).position(|w| w == MAGIC)
+    {
+        return Some(from + pos);
+    }
+    let bridge_start = from.max(hlen.saturating_sub(MAGIC.len() - 1));
+    let bridge_end = hlen.min(total - MAGIC.len() + 1);
+    for pos in bridge_start..bridge_end {
+        let in_head = hlen - pos;
+        if head[pos..].eq(&MAGIC[..in_head]) && tail[..MAGIC.len() - in_head].eq(&MAGIC[in_head..])
+        {
+            return Some(pos);
+        }
+    }
+    let tail_from = from.saturating_sub(hlen);
+    tail.get(tail_from..)?
+        .windows(MAGIC.len())
+        .position(|w| w == MAGIC)
+        .map(|pos| hlen + tail_from + pos)
+}
+
+/// Copies `dst.len()` bytes starting at `offset` from virtual buffer `head ++ tail`.
+fn copy_split(head: &[u8], tail: &[u8], offset: usize, dst: &mut [u8]) {
+    let hlen = head.len();
+    let dlen = dst.len();
+    if offset < hlen {
+        let take = (hlen - offset).min(dlen);
+        dst[..take].copy_from_slice(&head[offset..offset + take]);
+        if take < dlen {
+            dst[take..].copy_from_slice(&tail[..dlen - take]);
+        }
+    } else {
+        let t = offset - hlen;
+        dst.copy_from_slice(&tail[t..t + dlen]);
+    }
+}
+
+/// Feeds `range` of virtual buffer `head ++ tail` into `hasher`.
+fn update_split(hasher: &mut Md5, head: &[u8], tail: &[u8], range: Range<usize>) {
+    let hlen = head.len();
+    if range.start < hlen {
+        let end_head = range.end.min(hlen);
+        hasher.update(&head[range.start..end_head]);
+        if range.end > hlen {
+            hasher.update(&tail[..range.end - hlen]);
+        }
+    } else {
+        hasher.update(&tail[range.start - hlen..range.end - hlen]);
+    }
+}
+
+fn record_recovery_digest(
+    digests: &mut BTreeMap<u32, Id>,
+    norm: u32,
+    payload_md5: Id,
+    available: usize,
+) -> Result<(), RecoveryError> {
+    if let Some(&previous) = digests.get(&norm) {
+        if previous != payload_md5 {
+            return Err(RecoveryError::Conflict);
+        }
+        return Ok(());
+    }
+    if MAP_ENTRY > available {
+        return Err(RecoveryError::Overflow(Overflow::Memory {
+            required: MAP_ENTRY,
+            limit: available,
+        }));
+    }
+    digests.insert(norm, payload_md5);
+    Ok(())
+}
+
+/// Targeted supplemental recovery scanner built on [`Scan`]'s validation and linear-work
+/// rescan budget. Retains only verified, linearly independent recovery payloads for one
+/// `(set, slice_size)`, writing large target slices directly into their owned buffers and
+/// stream-hashing unwanted or linearly dependent packets without buffering their payloads.
 pub struct RecoveryReader {
     set: Id,
     slice_size: usize,
     window: Vec<u8>,
     discarded: usize,
     scan: Scan,
+    stream: Option<StreamPacket>,
     /// Payload MD5 per normalized exponent (`exponent % 65_535`) for `(set, slice_size)`.
     digests: BTreeMap<u32, Id>,
     /// Independent verified recovery rows kept in exact-sized payload buffers.
     rows: Vec<OwnedRecovery>,
     /// Sum of `row.data.capacity()` across `rows`.
     rows_bytes: usize,
-    /// What retained non-window storage may reach while scanning the current input.
-    limit: usize,
+    /// Active caller byte limit for the current call (`window + kept_retained <= byte_limit`).
+    byte_limit: usize,
     error: Option<RecoveryError>,
 }
 
 impl RecoveryReader {
     /// Starts a collector for `(set, slice_size)`, seeded with exponent digests and
-    /// conflict state already observed by `seed` during discovery.
-    pub fn new(set: Id, slice_size: usize, seed: &Reader) -> Result<Self, Error> {
+    /// conflict state already observed by `seed` during discovery. Verifies the seed
+    /// digest storage fits inside `byte_limit` before allocating it.
+    pub fn new(
+        set: Id,
+        slice_size: usize,
+        seed: &Reader,
+        byte_limit: usize,
+    ) -> Result<Self, Error> {
         if slice_size == 0 || !slice_size.is_multiple_of(4) {
             return Err(Error::Invalid(
                 "slice size must be a positive multiple of four",
@@ -829,6 +963,19 @@ impl RecoveryReader {
         }
         if seed.kept.recovery_conflicts.contains(&(set, slice_size)) {
             return Err(Error::Invalid("conflicting recovery slices"));
+        }
+        let seed_entries = seed
+            .kept
+            .recovery_digests
+            .keys()
+            .filter(|&&(seen_set, seen_size, _)| seen_set == set && seen_size == slice_size)
+            .count();
+        let needed = seed_entries.saturating_mul(MAP_ENTRY);
+        if needed > byte_limit {
+            return Err(Error::Memory {
+                required: needed,
+                limit: byte_limit,
+            });
         }
         let mut digests = BTreeMap::new();
         for (&(seen_set, seen_size, exp), &payload_md5) in &seed.kept.recovery_digests {
@@ -842,10 +989,11 @@ impl RecoveryReader {
             window: Vec::new(),
             discarded: 0,
             scan: Scan::default(),
+            stream: None,
             digests,
             rows: Vec::new(),
             rows_bytes: 0,
-            limit: usize::MAX,
+            byte_limit,
             error: None,
         })
     }
@@ -854,10 +1002,11 @@ impl RecoveryReader {
         self.rows_bytes
             + self.rows.capacity() * size_of::<OwnedRecovery>()
             + self.digests.len() * MAP_ENTRY
+            + self.stream.as_ref().map_or(0, StreamPacket::retained_bytes)
     }
 
-    /// Estimated heap bytes held: undropped input window, kept independent slice buffers,
-    /// and per-exponent digest map entries.
+    /// Estimated heap bytes held: undropped input window, in-flight target slice buffer,
+    /// kept independent slice buffers, and per-exponent digest map entries.
     pub fn retained_bytes(&self) -> usize {
         self.window.capacity() + self.kept_retained()
     }
@@ -869,6 +1018,16 @@ impl RecoveryReader {
 
     fn status(&self) -> Result<(), Error> {
         self.error.map_or(Ok(()), |error| Err(error.into_error()))
+    }
+
+    fn spare(&self) -> usize {
+        self.byte_limit.saturating_sub(self.retained_bytes())
+    }
+
+    fn expected_len(&self) -> Option<usize> {
+        HEADER
+            .checked_add(4)
+            .and_then(|n| n.checked_add(self.slice_size))
     }
 
     /// Scans `data` within `byte_limit`, keeping only verified recovery payloads for
@@ -885,161 +1044,725 @@ impl RecoveryReader {
             self.error = Some(RecoveryError::Cancelled);
             return Err(Error::Cancelled);
         }
-        let extra = self
-            .window
-            .len()
-            .checked_add(data.len())
-            .map(|needed| needed.saturating_sub(self.window.capacity()));
-        if let Some(extra) = extra {
-            let retained = self.retained_bytes();
-            if retained > byte_limit {
-                return Err(Error::Memory {
-                    required: retained.saturating_add(extra) - byte_limit,
-                    limit: 0,
-                });
-            }
+        let retained = self.retained_bytes();
+        if retained > byte_limit {
+            return Err(Error::Memory {
+                required: retained - byte_limit,
+                limit: 0,
+            });
         }
-        let spare = byte_limit.saturating_sub(self.retained_bytes());
-        grow(&mut self.window, data.len(), spare).map_err(Overflow::into_error)?;
-        self.window.extend_from_slice(data);
-        self.limit = byte_limit.saturating_sub(self.window.capacity());
-        self.run(rank, cancelled);
+        self.byte_limit = byte_limit;
+        let mut rest = data;
+        while !rest.is_empty() && self.error.is_none() {
+            if cancelled() {
+                self.error = Some(RecoveryError::Cancelled);
+                break;
+            }
+            if self.stream.is_some() {
+                let consumed = self.feed_stream(rest, rank, cancelled);
+                rest = &rest[consumed..];
+                continue;
+            }
+            let take = rest.len().min(RECOVERY_SCAN_CHUNK);
+            let piece = &rest[..take];
+            let spare = self.spare();
+            if let Err(overflow) = grow(&mut self.window, piece.len(), spare) {
+                return Err(overflow.into_error());
+            }
+            self.window.extend_from_slice(piece);
+            rest = &rest[take..];
+            self.scan_window(rank, cancelled, false);
+        }
         self.status()
     }
 
-    fn run(&mut self, rank: &mut Rank<'_>, cancelled: &impl Fn() -> bool) {
-        let base = self.discarded;
-        let window = &self.window;
-        let set = self.set;
-        let slice_size = self.slice_size;
-        let expected_len = HEADER
-            .checked_add(4)
-            .and_then(|n| n.checked_add(slice_size));
-        let digests = &mut self.digests;
-        let rows = &mut self.rows;
-        let rows_bytes = &mut self.rows_bytes;
-        let limit = self.limit;
-        let error = &mut self.error;
+    fn feed_stream(
+        &mut self,
+        input: &[u8],
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) -> usize {
+        let Some(mut stream) = self.stream.take() else {
+            return 0;
+        };
+        let (consumed, done) = match &mut stream {
+            StreamPacket::Skip {
+                remaining,
+                pkt_hasher,
+                ..
+            } => {
+                let take = input.len().min(*remaining);
+                pkt_hasher.update(&input[..take]);
+                *remaining -= take;
+                (take, *remaining == 0)
+            }
+            StreamPacket::Discard {
+                remaining,
+                pkt_hasher,
+                payload_hasher,
+                ..
+            } => {
+                let take = input.len().min(*remaining);
+                pkt_hasher.update(&input[..take]);
+                payload_hasher.update(&input[..take]);
+                *remaining -= take;
+                (take, *remaining == 0)
+            }
+            StreamPacket::Collect {
+                remaining,
+                pkt_hasher,
+                payload_hasher,
+                data,
+                ..
+            } => {
+                let take = input.len().min(*remaining);
+                pkt_hasher.update(&input[..take]);
+                payload_hasher.update(&input[..take]);
+                data.extend_from_slice(&input[..take]);
+                *remaining -= take;
+                (take, *remaining == 0)
+            }
+        };
+        self.discarded += consumed;
+        if !done {
+            self.stream = Some(stream);
+            return consumed;
+        }
+        match stream {
+            StreamPacket::Skip {
+                pkt_md5,
+                len,
+                pkt_hasher,
+                ..
+            } => {
+                if <[u8; 16]>::from(pkt_hasher.finalize()) != pkt_md5 && len > SMALL_PACKET {
+                    self.scan.budget.record_failure(len);
+                }
+            }
+            StreamPacket::Discard {
+                pkt_md5,
+                len,
+                exponent,
+                pkt_hasher,
+                payload_hasher,
+                ..
+            } => {
+                if <[u8; 16]>::from(pkt_hasher.finalize()) == pkt_md5 {
+                    let payload_md5: Id = payload_hasher.finalize().into();
+                    let available = self.spare();
+                    if let Err(err) = record_recovery_digest(
+                        &mut self.digests,
+                        exponent % 65_535,
+                        payload_md5,
+                        available,
+                    ) {
+                        self.error = Some(err);
+                    }
+                } else if len > SMALL_PACKET {
+                    self.scan.budget.record_failure(len);
+                }
+            }
+            StreamPacket::Collect {
+                start,
+                header,
+                exponent,
+                pkt_hasher,
+                payload_hasher,
+                data,
+                ..
+            } => {
+                let len = HEADER + 4 + self.slice_size;
+                if <[u8; 16]>::from(pkt_hasher.finalize()) == header[16..32] {
+                    let payload_md5: Id = payload_hasher.finalize().into();
+                    // `data` is already out of `self.stream`; keep its capacity reserved while
+                    // checking digest and `rows` slot headroom.
+                    let data_cap = data.capacity();
+                    let available = self.spare().saturating_sub(data_cap);
+                    if let Err(err) = record_recovery_digest(
+                        &mut self.digests,
+                        exponent % 65_535,
+                        payload_md5,
+                        available,
+                    ) {
+                        self.error = Some(err);
+                        return consumed;
+                    }
+                    let slot_spare = self.spare().saturating_sub(data_cap);
+                    if let Err(overflow) = grow(&mut self.rows, 1, slot_spare) {
+                        self.error = Some(RecoveryError::Overflow(overflow));
+                        return consumed;
+                    }
+                    match rank.add_exponent(exponent, cancelled) {
+                        Ok(true) => {
+                            self.rows_bytes += data_cap;
+                            self.rows.push(OwnedRecovery {
+                                set: self.set,
+                                exponent,
+                                data,
+                            });
+                        }
+                        Err(Error::Cancelled) => {
+                            self.error = Some(RecoveryError::Cancelled);
+                        }
+                        Ok(false) | Err(_) => {}
+                    }
+                } else {
+                    if len > SMALL_PACKET {
+                        self.scan.budget.record_failure(len);
+                    }
+                    self.rescan_failed(start, header, data, rank, cancelled);
+                }
+            }
+        }
+        consumed
+    }
 
-        self.scan.run(window, base, |range| {
-            if error.is_some() {
-                return;
-            }
+    fn clear_window_to_stream(&mut self) {
+        self.discarded += self.window.len();
+        self.window.clear();
+        if self.window.capacity() > RECOVERY_SCAN_CHUNK {
+            self.window = Vec::new();
+        }
+        self.scan.pos = 0;
+        self.scan.waiting = false;
+    }
+
+    fn scan_window(&mut self, rank: &mut Rank<'_>, cancelled: &impl Fn() -> bool, at_eof: bool) {
+        let expected_len = self.expected_len();
+        self.scan.truncated = false;
+        self.scan.waiting = false;
+        while self.error.is_none() {
             if cancelled() {
-                *error = Some(RecoveryError::Cancelled);
+                self.error = Some(RecoveryError::Cancelled);
                 return;
             }
-            let packet = &window[range];
-            if expected_len != Some(packet.len())
-                || &packet[48..64] != RECOVERY
-                || &packet[32..48] != set.as_slice()
-            {
-                return;
-            }
-            let exponent =
-                u32::from_le_bytes(packet[HEADER..HEADER + 4].try_into().expect("4-byte slice"));
-            let norm = exponent % 65_535;
-            let payload = &packet[HEADER + 4..];
-            let payload_md5: Id = Md5::digest(payload).into();
-            let spare =
-                |rows: &Vec<OwnedRecovery>, rows_bytes: usize, digests: &BTreeMap<u32, Id>| {
-                    let held = rows_bytes
-                        + rows.capacity() * size_of::<OwnedRecovery>()
-                        + digests.len() * MAP_ENTRY;
-                    limit.saturating_sub(held)
-                };
-            if let Some(&previous) = digests.get(&norm) {
-                if previous != payload_md5 {
-                    *error = Some(RecoveryError::Conflict);
-                    return;
-                }
-            } else {
-                let available = spare(rows, *rows_bytes, digests);
-                if MAP_ENTRY > available {
-                    *error = Some(RecoveryError::Overflow(Overflow::Memory {
-                        required: MAP_ENTRY,
-                        limit: available,
-                    }));
-                    return;
-                }
-                digests.insert(norm, payload_md5);
-            }
-            match rank.is_independent(exponent, cancelled) {
-                Ok(true) => {}
-                Err(Error::Cancelled) => {
-                    *error = Some(RecoveryError::Cancelled);
-                    return;
-                }
-                Ok(false) | Err(_) => return,
-            }
-            let slot_need = if rows.len() == rows.capacity() {
-                size_of::<OwnedRecovery>()
-            } else {
-                0
+            let Some(p) = self.window[self.scan.pos..]
+                .windows(MAGIC.len())
+                .position(|w| w == MAGIC)
+                .map(|offset| offset + self.scan.pos)
+            else {
+                self.scan.pos = self
+                    .scan
+                    .pos
+                    .max(self.window.len().saturating_sub(MAGIC.len() - 1));
+                break;
             };
-            let available = spare(rows, *rows_bytes, digests);
-            let Some(total_need) = slice_size.checked_add(slot_need) else {
-                *error = Some(RecoveryError::Overflow(Overflow::Memory {
-                    required: usize::MAX,
-                    limit: available,
-                }));
-                return;
+            let Some(header) = self.window.get(p..p + HEADER) else {
+                (self.scan.pos, self.scan.truncated, self.scan.waiting) = (p, true, true);
+                break;
             };
-            if total_need > available {
-                *error = Some(RecoveryError::Overflow(Overflow::Memory {
-                    required: total_need,
-                    limit: available,
-                }));
-                return;
+            let len = usize::try_from(u64::from_le_bytes(
+                header[8..16].try_into().expect("8-byte slice"),
+            ))
+            .unwrap_or(usize::MAX);
+            let kind = &header[48..64];
+            let recovery = kind == RECOVERY;
+            if len < HEADER || len % 4 != 0 || (!recovery && len > MAX_PACKET) {
+                self.scan.pos = p + MAGIC.len();
+                continue;
             }
-            if let Err(overflow) = grow(rows, 1, available - slice_size) {
-                *error = Some(RecoveryError::Overflow(overflow));
-                return;
+            if recovery {
+                self.scan.reached_recovery = true;
             }
-            let mut data = Vec::new();
-            if data.try_reserve_exact(slice_size).is_err() {
-                *error = Some(RecoveryError::Overflow(Overflow::Allocation));
-                return;
-            }
-            data.extend_from_slice(payload);
-            match rank.add_exponent(exponent, cancelled) {
-                Ok(true) => {
-                    *rows_bytes += data.capacity();
-                    rows.push(OwnedRecovery {
-                        set,
-                        exponent,
-                        data,
-                    });
+            let is_target =
+                recovery && expected_len == Some(len) && &header[32..48] == self.set.as_slice();
+            let stream_start = self.discarded.saturating_add(p);
+            let large = len > SMALL_PACKET;
+
+            if let Some(end) = p.checked_add(len).filter(|&end| end <= self.window.len()) {
+                if large
+                    && !self
+                        .scan
+                        .budget
+                        .admit(stream_start.saturating_add(len), len)
+                {
+                    self.scan.pos = p + MAGIC.len();
+                    continue;
                 }
-                Err(Error::Cancelled) => {
-                    *error = Some(RecoveryError::Cancelled);
+                if <[u8; 16]>::from(Md5::digest(&self.window[p + 32..end])) != header[16..32] {
+                    if large {
+                        self.scan.budget.record_failure(len);
+                    }
+                    self.scan.pos = p + MAGIC.len();
+                    continue;
                 }
-                Ok(false) | Err(_) => {}
+                self.scan.pos = end;
+                if is_target {
+                    self.accept_in_window(p, end, rank, cancelled);
+                }
+                continue;
             }
-        });
+
+            // Packet is incomplete in `window`.
+            if at_eof {
+                (self.scan.pos, self.scan.truncated, self.scan.waiting) = (p, !recovery, true);
+                break;
+            }
+            if is_target {
+                if p + HEADER + 4 > self.window.len() {
+                    (self.scan.pos, self.scan.truncated, self.scan.waiting) = (p, false, true);
+                    break;
+                }
+                if large
+                    && !self
+                        .scan
+                        .budget
+                        .admit(stream_start.saturating_add(len), len)
+                {
+                    self.scan.pos = p + MAGIC.len();
+                    continue;
+                }
+                let header68: [u8; HEADER + 4] = self.window[p..p + HEADER + 4]
+                    .try_into()
+                    .expect("68-byte header");
+                let exponent = u32::from_le_bytes(
+                    header68[HEADER..HEADER + 4]
+                        .try_into()
+                        .expect("4-byte slice"),
+                );
+                match rank.is_independent(exponent, cancelled) {
+                    Ok(true) => {
+                        let norm = exponent % 65_535;
+                        let digest_need = if self.digests.contains_key(&norm) {
+                            0
+                        } else {
+                            MAP_ENTRY
+                        };
+                        let slot_need = if self.rows.len() == self.rows.capacity() {
+                            size_of::<OwnedRecovery>()
+                        } else {
+                            0
+                        };
+                        let available = self.spare();
+                        let Some(total_need) = self
+                            .slice_size
+                            .checked_add(slot_need)
+                            .and_then(|n| n.checked_add(digest_need))
+                        else {
+                            self.error = Some(RecoveryError::Overflow(Overflow::Memory {
+                                required: usize::MAX,
+                                limit: available,
+                            }));
+                            break;
+                        };
+                        if total_need > available {
+                            self.error = Some(RecoveryError::Overflow(Overflow::Memory {
+                                required: total_need,
+                                limit: available,
+                            }));
+                            break;
+                        }
+                        let mut data = Vec::new();
+                        if data.try_reserve_exact(self.slice_size).is_err() {
+                            self.error = Some(RecoveryError::Overflow(Overflow::Allocation));
+                            break;
+                        }
+                        let mut pkt_hasher = Md5::new();
+                        pkt_hasher.update(&header68[32..HEADER + 4]);
+                        let mut payload_hasher = Md5::new();
+                        let already = &self.window[p + HEADER + 4..];
+                        pkt_hasher.update(already);
+                        payload_hasher.update(already);
+                        data.extend_from_slice(already);
+                        let remaining = self.slice_size - data.len();
+                        self.clear_window_to_stream();
+                        self.stream = Some(StreamPacket::Collect {
+                            start: stream_start,
+                            header: header68,
+                            exponent,
+                            remaining,
+                            pkt_hasher,
+                            payload_hasher,
+                            data,
+                        });
+                        return;
+                    }
+                    Err(Error::Cancelled) => {
+                        self.error = Some(RecoveryError::Cancelled);
+                        break;
+                    }
+                    Ok(false) | Err(_) => {
+                        if len > RECOVERY_SCAN_CHUNK {
+                            let pkt_md5: Id = header68[16..32].try_into().expect("16-byte slice");
+                            let mut pkt_hasher = Md5::new();
+                            pkt_hasher.update(&header68[32..HEADER + 4]);
+                            let mut payload_hasher = Md5::new();
+                            let already = &self.window[p + HEADER + 4..];
+                            pkt_hasher.update(already);
+                            payload_hasher.update(already);
+                            let remaining = self.slice_size - already.len();
+                            self.clear_window_to_stream();
+                            self.stream = Some(StreamPacket::Discard {
+                                pkt_md5,
+                                len,
+                                exponent,
+                                remaining,
+                                pkt_hasher,
+                                payload_hasher,
+                            });
+                            return;
+                        }
+                        (self.scan.pos, self.scan.truncated, self.scan.waiting) = (p, false, true);
+                        break;
+                    }
+                }
+            } else if len > RECOVERY_SCAN_CHUNK {
+                if large
+                    && !self
+                        .scan
+                        .budget
+                        .admit(stream_start.saturating_add(len), len)
+                {
+                    self.scan.pos = p + MAGIC.len();
+                    continue;
+                }
+                let pkt_md5: Id = header[16..32].try_into().expect("16-byte slice");
+                let mut pkt_hasher = Md5::new();
+                pkt_hasher.update(&self.window[p + 32..]);
+                let remaining = len - (self.window.len() - p);
+                self.clear_window_to_stream();
+                self.stream = Some(StreamPacket::Skip {
+                    pkt_md5,
+                    len,
+                    remaining,
+                    pkt_hasher,
+                });
+                return;
+            }
+            (self.scan.pos, self.scan.truncated, self.scan.waiting) = (p, !recovery, true);
+            break;
+        }
 
         let pos = self.scan.pos;
         if pos > 0 && pos >= self.window.len() - pos {
             self.window.drain(..pos);
             self.discarded += pos;
             self.scan.pos = 0;
+            if self.window.is_empty() && self.window.capacity() > RECOVERY_SCAN_CHUNK {
+                self.window = Vec::new();
+            }
         }
     }
 
+    fn accept_in_window(
+        &mut self,
+        p: usize,
+        end: usize,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) {
+        let exponent = u32::from_le_bytes(
+            self.window[p + HEADER..p + HEADER + 4]
+                .try_into()
+                .expect("4-byte slice"),
+        );
+        let payload = &self.window[p + HEADER + 4..end];
+        let payload_md5: Id = Md5::digest(payload).into();
+        let available = self.spare();
+        if let Err(err) =
+            record_recovery_digest(&mut self.digests, exponent % 65_535, payload_md5, available)
+        {
+            self.error = Some(err);
+            return;
+        }
+        match rank.is_independent(exponent, cancelled) {
+            Ok(true) => {}
+            Err(Error::Cancelled) => {
+                self.error = Some(RecoveryError::Cancelled);
+                return;
+            }
+            Ok(false) | Err(_) => return,
+        }
+        let slot_need = if self.rows.len() == self.rows.capacity() {
+            size_of::<OwnedRecovery>()
+        } else {
+            0
+        };
+        let available = self.spare();
+        let Some(total_need) = self.slice_size.checked_add(slot_need) else {
+            self.error = Some(RecoveryError::Overflow(Overflow::Memory {
+                required: usize::MAX,
+                limit: available,
+            }));
+            return;
+        };
+        if total_need > available {
+            self.error = Some(RecoveryError::Overflow(Overflow::Memory {
+                required: total_need,
+                limit: available,
+            }));
+            return;
+        }
+        if let Err(overflow) = grow(&mut self.rows, 1, available - self.slice_size) {
+            self.error = Some(RecoveryError::Overflow(overflow));
+            return;
+        }
+        let mut data = Vec::new();
+        if data.try_reserve_exact(self.slice_size).is_err() {
+            self.error = Some(RecoveryError::Overflow(Overflow::Allocation));
+            return;
+        }
+        data.extend_from_slice(&self.window[p + HEADER + 4..end]);
+        match rank.add_exponent(exponent, cancelled) {
+            Ok(true) => {
+                self.rows_bytes += data.capacity();
+                self.rows.push(OwnedRecovery {
+                    set: self.set,
+                    exponent,
+                    data,
+                });
+            }
+            Err(Error::Cancelled) => {
+                self.error = Some(RecoveryError::Cancelled);
+            }
+            Ok(false) | Err(_) => {}
+        }
+    }
+
+    /// Rescans `header[8..68] ++ data` after a `Collect` packet fails MD5 verification,
+    /// reusing `data` in place if another independent target packet starts inside it.
+    fn rescan_failed(
+        &mut self,
+        pkt_start: usize,
+        header: [u8; HEADER + 4],
+        mut data: Vec<u8>,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) {
+        let head = &header[MAGIC.len()..];
+        let hlen = head.len();
+        let total = hlen + data.len();
+        let base = pkt_start.saturating_add(MAGIC.len());
+        let expected_len = self.expected_len();
+        let mut at = 0;
+        while let Some(p) = find_magic_split(head, &data, at) {
+            if cancelled() {
+                self.error = Some(RecoveryError::Cancelled);
+                return;
+            }
+            let cand_start = base.saturating_add(p);
+            if p + HEADER > total {
+                let rem = total - p;
+                let mut tail = [0u8; HEADER];
+                copy_split(head, &data, p, &mut tail[..rem]);
+                drop(data);
+                self.stage_tail(&tail[..rem], cand_start, true, true);
+                return;
+            }
+            let mut hdr = [0u8; HEADER];
+            copy_split(head, &data, p, &mut hdr);
+            let len = usize::try_from(u64::from_le_bytes(
+                hdr[8..16].try_into().expect("8-byte slice"),
+            ))
+            .unwrap_or(usize::MAX);
+            let kind = &hdr[48..64];
+            let recovery = kind == RECOVERY;
+            if len < HEADER || len % 4 != 0 || (!recovery && len > MAX_PACKET) {
+                at = p + MAGIC.len();
+                continue;
+            }
+            if recovery {
+                self.scan.reached_recovery = true;
+            }
+            let is_target =
+                recovery && expected_len == Some(len) && &hdr[32..48] == self.set.as_slice();
+            let large = len > SMALL_PACKET;
+
+            if is_target {
+                // `total == 60 + slice_size < 68 + slice_size == len`, so a target packet
+                // starting inside `V` is always incomplete here.
+                if p + HEADER + 4 > total {
+                    let rem = total - p;
+                    let mut tail = [0u8; HEADER + 4];
+                    copy_split(head, &data, p, &mut tail[..rem]);
+                    drop(data);
+                    self.stage_tail(&tail[..rem], cand_start, false, true);
+                    return;
+                }
+                if large && !self.scan.budget.admit(cand_start.saturating_add(len), len) {
+                    at = p + MAGIC.len();
+                    continue;
+                }
+                let mut header68 = [0u8; HEADER + 4];
+                copy_split(head, &data, p, &mut header68);
+                let exponent = u32::from_le_bytes(
+                    header68[HEADER..HEADER + 4]
+                        .try_into()
+                        .expect("4-byte slice"),
+                );
+                let data_start = p + HEADER + 4 - hlen;
+                match rank.is_independent(exponent, cancelled) {
+                    Ok(true) => {
+                        // Reuse `data`'s exact `slice_size` allocation in place.
+                        data.drain(..data_start);
+                        let mut pkt_hasher = Md5::new();
+                        pkt_hasher.update(&header68[32..HEADER + 4]);
+                        pkt_hasher.update(&data);
+                        let mut payload_hasher = Md5::new();
+                        payload_hasher.update(&data);
+                        let remaining = self.slice_size - data.len();
+                        self.discarded = base + total;
+                        self.stream = Some(StreamPacket::Collect {
+                            start: cand_start,
+                            header: header68,
+                            exponent,
+                            remaining,
+                            pkt_hasher,
+                            payload_hasher,
+                            data,
+                        });
+                        return;
+                    }
+                    Err(Error::Cancelled) => {
+                        self.error = Some(RecoveryError::Cancelled);
+                        return;
+                    }
+                    Ok(false) | Err(_) => {
+                        if len > RECOVERY_SCAN_CHUNK {
+                            let pkt_md5: Id = header68[16..32].try_into().expect("16-byte slice");
+                            let mut pkt_hasher = Md5::new();
+                            pkt_hasher.update(&header68[32..HEADER + 4]);
+                            pkt_hasher.update(&data[data_start..]);
+                            let mut payload_hasher = Md5::new();
+                            payload_hasher.update(&data[data_start..]);
+                            let remaining = self.slice_size - (data.len() - data_start);
+                            drop(data);
+                            self.discarded = base + total;
+                            self.stream = Some(StreamPacket::Discard {
+                                pkt_md5,
+                                len,
+                                exponent,
+                                remaining,
+                                pkt_hasher,
+                                payload_hasher,
+                            });
+                            return;
+                        }
+                        self.move_split_to_window(head, data, p, cand_start, false);
+                        return;
+                    }
+                }
+            }
+
+            if p.checked_add(len).is_some_and(|end| end <= total) {
+                if large && !self.scan.budget.admit(cand_start.saturating_add(len), len) {
+                    at = p + MAGIC.len();
+                    continue;
+                }
+                let mut pkt_hasher = Md5::new();
+                update_split(&mut pkt_hasher, head, &data, p + 32..p + len);
+                if <[u8; 16]>::from(pkt_hasher.finalize()) != hdr[16..32] {
+                    if large {
+                        self.scan.budget.record_failure(len);
+                    }
+                    at = p + MAGIC.len();
+                    continue;
+                }
+                at = p + len;
+                continue;
+            }
+
+            // Incomplete non-target packet.
+            if len > RECOVERY_SCAN_CHUNK {
+                if large && !self.scan.budget.admit(cand_start.saturating_add(len), len) {
+                    at = p + MAGIC.len();
+                    continue;
+                }
+                let pkt_md5: Id = hdr[16..32].try_into().expect("16-byte slice");
+                let mut pkt_hasher = Md5::new();
+                update_split(&mut pkt_hasher, head, &data, p + 32..total);
+                let remaining = len - (total - p);
+                drop(data);
+                self.discarded = base + total;
+                self.stream = Some(StreamPacket::Skip {
+                    pkt_md5,
+                    len,
+                    remaining,
+                    pkt_hasher,
+                });
+                return;
+            }
+            self.move_split_to_window(head, data, p, cand_start, !recovery);
+            return;
+        }
+
+        // Preserve trailing bytes that could begin `MAGIC` on the next push.
+        let keep = total.min(MAGIC.len() - 1);
+        let mut tail = [0u8; MAGIC.len() - 1];
+        copy_split(head, &data, total - keep, &mut tail[..keep]);
+        drop(data);
+        self.stage_tail(&tail[..keep], base + total - keep, false, false);
+    }
+
+    fn stage_tail(&mut self, bytes: &[u8], start: usize, truncated: bool, waiting: bool) {
+        self.window.clear();
+        let spare = self.spare();
+        if let Err(overflow) = grow(&mut self.window, bytes.len(), spare) {
+            self.error = Some(RecoveryError::Overflow(overflow));
+            return;
+        }
+        self.window.extend_from_slice(bytes);
+        self.discarded = start;
+        self.scan.pos = 0;
+        self.scan.truncated = truncated;
+        self.scan.waiting = waiting;
+    }
+
+    fn move_split_to_window(
+        &mut self,
+        head: &[u8],
+        mut data: Vec<u8>,
+        p: usize,
+        start: usize,
+        truncated: bool,
+    ) {
+        if p >= head.len() {
+            data.drain(..p - head.len());
+            data.shrink_to_fit();
+            self.window = data;
+        } else {
+            let prefix = &head[p..];
+            let spare = self
+                .byte_limit
+                .saturating_sub(self.kept_retained())
+                .saturating_sub(data.capacity());
+            if let Err(overflow) = grow(&mut data, prefix.len(), spare) {
+                self.error = Some(RecoveryError::Overflow(overflow));
+                return;
+            }
+            let old_len = data.len();
+            data.resize(old_len + prefix.len(), 0);
+            data.copy_within(0..old_len, prefix.len());
+            data[..prefix.len()].copy_from_slice(prefix);
+            self.window = data;
+        }
+        self.discarded = start;
+        self.scan.pos = 0;
+        self.scan.truncated = truncated;
+        self.scan.waiting = true;
+    }
+
     /// Ends the current volume, recovering any complete packet buffered after a truncated
-    /// header and dropping the input window.
+    /// header and dropping the input window and any incomplete streaming packet.
     pub fn end_volume(
         &mut self,
         rank: &mut Rank<'_>,
         cancelled: &impl Fn() -> bool,
     ) -> Result<(), Error> {
+        if self.error.is_none() && cancelled() {
+            self.error = Some(RecoveryError::Cancelled);
+        }
+        // An incomplete `Collect` holds fewer than `HEADER + 4 + slice_size` bytes total,
+        // so no complete target recovery packet can fit inside it.
+        self.stream = None;
         while self.scan.waiting && self.error.is_none() {
             self.scan.pos += 1;
-            self.run(rank, cancelled);
+            self.scan_window(rank, cancelled, true);
         }
         self.discarded += self.window.len();
         self.window = Vec::new();
         self.scan.pos = 0;
+        self.scan.waiting = false;
         self.scan.reached_recovery = false;
         self.scan.truncated = false;
         self.status()

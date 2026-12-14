@@ -713,7 +713,8 @@ fn recovery_reader_keeps_only_independent_target_rows_and_catches_seeded_conflic
     // once full must not retain payload bytes.
     let missing = [0];
     let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
-    let mut collector = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &seed, 1_000_000).unwrap();
     collector
         .push_retained(odd, 1_000_000, &mut rank, &|| false)
         .unwrap();
@@ -741,7 +742,8 @@ fn recovery_reader_keeps_only_independent_target_rows_and_catches_seeded_conflic
     conflict[68] ^= 0xff;
     rehash(&mut conflict);
     let mut rank2 = infinidysk_par2::Rank::new(&missing).unwrap();
-    let mut collector2 = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    let mut collector2 =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &seed, 1_000_000).unwrap();
     assert!(matches!(
         collector2.push_retained(&conflict, 1_000_000, &mut rank2, &|| false),
         Err(infinidysk_par2::Error::Invalid(
@@ -764,7 +766,8 @@ fn recovery_reader_discards_dependent_rows_and_honors_cancellation() {
     let missing = [0, 5];
     let seed = Reader::default();
     let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
-    let mut collector = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &seed, 1_000_000).unwrap();
     for (exp, fill) in [(0, 1), (13_107, 2), (26_214, 3)] {
         collector
             .push_retained(&make_row(exp, fill), 1_000_000, &mut rank, &|| false)
@@ -788,9 +791,153 @@ fn recovery_reader_discards_dependent_rows_and_honors_cancellation() {
 
     // Cancellation stops scanning immediately.
     let mut rank2 = infinidysk_par2::Rank::new(&missing).unwrap();
-    let mut cancelled = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    let mut cancelled =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &seed, 1_000_000).unwrap();
     assert!(matches!(
         cancelled.push_retained(&make_row(0, 1), 1_000_000, &mut rank2, &|| true),
         Err(infinidysk_par2::Error::Cancelled)
     ));
+}
+
+#[test]
+fn recovery_reader_streams_oversized_unrelated_and_dependent_packets_within_tight_budget() {
+    let target_set = [0x42u8; 16];
+    let other_set = [0x99u8; 16];
+    let slice_size = 16 * 1024 * 1024;
+    let make_row = |set: [u8; 16], exp: u32, payload_len: usize, fill: u8| {
+        let mut body = vec![fill; 4 + payload_len];
+        body[..4].copy_from_slice(&exp.to_le_bytes());
+        packet(set, b"PAR 2.0\0RecvSlic", &body)
+    };
+    // Oversized 24 MiB unrelated recovery packet, followed by a 16 MiB target slice,
+    // followed by a 16 MiB linearly dependent target slice (constants 0 & 5 -> exp 0 & 13_107).
+    let unrelated = make_row(other_set, 0, 24 * 1024 * 1024, 0xaa);
+    let wanted = make_row(target_set, 0, slice_size, 0x55);
+    let dependent = make_row(target_set, 13_107, slice_size, 0x33);
+
+    // Budget is 17 MiB: far smaller than the 24 MiB unrelated packet or a double-buffered
+    // 32 MiB copy of the 16 MiB target slice.
+    let limit = 17 * 1024 * 1024;
+    let missing = [0, 5];
+    let seed = Reader::default();
+    let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(target_set, slice_size, &seed, limit).unwrap();
+
+    // Feed in 700 KiB NNTP-sized pieces across packet boundaries.
+    for stream in [&unrelated, &wanted, &dependent] {
+        for chunk in stream.chunks(700_000) {
+            collector
+                .push_retained(chunk, limit, &mut rank, &|| false)
+                .unwrap();
+            assert!(
+                collector.retained_bytes() <= limit,
+                "retained {} exceeded {limit}",
+                collector.retained_bytes()
+            );
+        }
+    }
+    assert_eq!(collector.rows_bytes(), slice_size);
+    // A conflicting packet for the dependent (discarded) exponent is still caught.
+    let mut conflict = dependent;
+    conflict[68] ^= 0xff;
+    rehash(&mut conflict);
+    let mut conflicted = false;
+    for chunk in conflict.chunks(700_000) {
+        if let Err(err) = collector.push_retained(chunk, limit, &mut rank, &|| false) {
+            assert!(
+                matches!(
+                    err,
+                    infinidysk_par2::Error::Invalid("conflicting recovery slices")
+                ),
+                "{err:?}"
+            );
+            conflicted = true;
+            break;
+        }
+    }
+    assert!(
+        conflicted,
+        "streamed dependent row conflict must be rejected"
+    );
+}
+
+#[test]
+fn recovery_reader_end_volume_honors_cancellation_and_seed_limit_checks_before_allocating() {
+    let set = read(INDEX).set_id.unwrap();
+    let rows = packets(VOLUME)
+        .into_iter()
+        .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
+        .collect::<Vec<_>>();
+    let slice_size = rows[0].len() - 68;
+
+    // Seed discovery with 3 recovery digests so seeding needs > 0 bytes.
+    let mut seed = Reader::with_recovery_limit(0);
+    seed.push(VOLUME);
+    seed.end_volume();
+    assert!(matches!(
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &seed, 16),
+        Err(infinidysk_par2::Error::Memory { required, limit }) if required > limit
+    ));
+
+    // Truncated packet buffered in `window` (non-recovery header claiming 5000 B), followed by
+    // cancellation before `end_volume`: must return `Error::Cancelled` and drop the window.
+    let missing = [0];
+    let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &Reader::default(), 1_000_000)
+            .unwrap();
+    let mut truncated_main = packet(set, b"PAR 2.0\0Main\0\0\0\0", &[0u8; 5000]);
+    truncated_main.truncate(200);
+    collector
+        .push_retained(&truncated_main, 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    assert!(collector.retained_bytes() >= 200);
+    assert!(matches!(
+        collector.end_volume(&mut rank, &|| true),
+        Err(infinidysk_par2::Error::Cancelled)
+    ));
+    assert_eq!(collector.retained_bytes(), 0);
+    assert!(matches!(
+        collector.finish(),
+        Err(infinidysk_par2::Error::Cancelled)
+    ));
+}
+
+#[test]
+fn recovery_reader_rescans_corrupt_streamed_target_packet_to_recover_embedded_slice() {
+    let set = [0x77u8; 16];
+    let slice_size = 128 * 1024;
+    let make_row = |exp: u32, fill: u8| {
+        let mut body = vec![fill; 4 + slice_size];
+        body[..4].copy_from_slice(&exp.to_le_bytes());
+        packet(set, b"PAR 2.0\0RecvSlic", &body)
+    };
+    let good = make_row(0, 0x2a);
+    // Corrupt outer target packet of the same size that hides `good` starting 500 bytes in.
+    let mut corrupt = make_row(1, 0x11);
+    let mut combined = corrupt[..500].to_vec();
+    combined.extend_from_slice(&good);
+    // Ensure outer packet MD5 mismatches.
+    assert_ne!(&combined[16..32], &good[16..32]);
+    let _ = &mut corrupt;
+
+    let missing = [0];
+    let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+    // Tight limit: holds ONE 128 KiB slice + small scan window, NOT two 128 KiB buffers.
+    let limit = slice_size + 96 * 1024;
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, &Reader::default(), limit).unwrap();
+    for chunk in combined.chunks(16 * 1024) {
+        collector
+            .push_retained(chunk, limit, &mut rank, &|| false)
+            .unwrap();
+        assert!(collector.retained_bytes() <= limit);
+    }
+    collector.end_volume(&mut rank, &|| false).unwrap();
+    assert!(rank.full());
+    let rows = collector.finish().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].exponent(), 0);
+    assert_eq!(rows[0].data(), &good[68..]);
 }
