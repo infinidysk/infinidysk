@@ -292,50 +292,98 @@ pub fn read(buf: &[u8]) -> Index {
 /// Charge for one ordered-map entry, including its share of a B-tree node.
 const MAP_ENTRY: usize = 64;
 
+#[derive(Clone, Copy)]
+enum Overflow {
+    Memory { required: usize, limit: usize },
+    Allocation,
+}
+
+impl Overflow {
+    const fn into_error(self) -> Error {
+        match self {
+            Self::Memory { required, limit } => Error::Memory { required, limit },
+            Self::Allocation => Error::Allocation,
+        }
+    }
+}
+
 /// Makes room for `extra` more items in `vec` within `spare` bytes, doubling when it can.
-fn grow<T>(vec: &mut Vec<T>, extra: usize, spare: usize) -> bool {
+fn grow<T>(vec: &mut Vec<T>, extra: usize, spare: usize) -> Result<(), Overflow> {
     let Some(needed) = vec.len().checked_add(extra) else {
-        return false;
+        return Err(Overflow::Memory {
+            required: usize::MAX,
+            limit: spare,
+        });
     };
     if needed <= vec.capacity() {
-        return true;
+        return Ok(());
     }
-    let most = vec.capacity().saturating_add(spare / size_of::<T>().max(1));
-    if needed > most {
-        return false;
+    let item = size_of::<T>().max(1);
+    let need_bytes = (needed - vec.capacity())
+        .checked_mul(item)
+        .ok_or(Overflow::Memory {
+            required: usize::MAX,
+            limit: spare,
+        })?;
+    if need_bytes > spare {
+        return Err(Overflow::Memory {
+            required: need_bytes,
+            limit: spare,
+        });
     }
+    let most = vec.capacity().saturating_add(spare / item);
     let target = needed.max(vec.capacity().saturating_mul(2)).min(most);
-    vec.try_reserve_exact(target - vec.len()).is_ok()
+    vec.try_reserve_exact(target - vec.len())
+        .map_err(|_| Overflow::Allocation)
 }
 
 /// The verified packets a [`Reader`] keeps after it drops their input.
 #[derive(Default)]
 struct Kept {
-    /// Whole packets, header included; `found` ranges point here.
-    bytes: Vec<u8>,
-    found: Vec<Found>,
-    /// Packet MD5 to the first kept packet with it, so a repeated packet is kept once.
-    digests: BTreeMap<Id, usize>,
+    /// Verified metadata packets (`Main`, `FileDesc`, `IFSC`, `UniFileN`), header included.
+    meta_bytes: Vec<u8>,
+    meta_found: Vec<Found>,
+    /// Metadata packet MD5 to the first kept packet with it, so repeats are kept once.
+    meta_digests: BTreeMap<Id, usize>,
+    /// Kept verified recovery packets, each exact-sized so optional rows can be evicted.
+    recovery_packets: Vec<Vec<u8>>,
+    /// Sum of `packet.capacity()` across `recovery_packets`.
+    recovery_bytes: usize,
+    /// Payload MD5 per `(set, slice_size, exponent % 65_535)` across every verified recovery
+    /// packet seen, including rows dropped by `recovery_limit` or evicted for metadata.
+    recovery_digests: BTreeMap<(Id, usize, u32), Id>,
+    /// `(set, slice_size)` pairs where two verified recovery rows shared an exponent with
+    /// different payloads.
+    recovery_conflicts: BTreeSet<(Id, usize)>,
     /// Sets with at least one verified packet, kept or not.
     sets: BTreeSet<Id>,
     /// Stream offset and set of the first verified packet after each volume boundary.
     firsts: Vec<(usize, Id)>,
     /// A verified packet was seen since the last volume boundary.
     started: bool,
-    /// Most recovery packet bytes to keep; `None` keeps them all.
+    /// Most allocated recovery bytes to keep; `Some(_)` makes recovery rows optional and
+    /// evictable when required metadata needs space. `None` keeps them all.
     recovery_limit: Option<usize>,
-    recovery_bytes: usize,
     /// What [`Self::retained`] may reach while scanning the current input.
     limit: usize,
-    /// A packet that had to be kept did not fit `limit`. Sticky: the reader is incomplete.
-    overflow: bool,
+    /// First limit/allocation failure for a required packet. Sticky: the reader is incomplete.
+    overflow: Option<Overflow>,
 }
 
 impl Kept {
+    fn recovery_retained(&self) -> usize {
+        self.recovery_bytes + self.recovery_packets.capacity() * size_of::<Vec<u8>>()
+    }
+
     fn retained(&self) -> usize {
-        self.bytes.capacity()
-            + self.found.capacity() * size_of::<Found>()
-            + (self.digests.len() + self.sets.len()) * MAP_ENTRY
+        self.meta_bytes.capacity()
+            + self.meta_found.capacity() * size_of::<Found>()
+            + self.recovery_retained()
+            + (self.meta_digests.len()
+                + self.recovery_digests.len()
+                + self.recovery_conflicts.len()
+                + self.sets.len())
+                * MAP_ENTRY
             + self.firsts.capacity() * size_of::<(usize, Id)>()
     }
 
@@ -343,66 +391,179 @@ impl Kept {
         self.limit.saturating_sub(self.retained())
     }
 
-    /// Records a verified packet found at stream `offset`.
-    fn accept(&mut self, packet: &[u8], offset: usize) {
-        if !self.record(packet, offset) {
-            self.overflow = true;
+    /// Evicts optional recovery payloads until at least `shortfall` bytes are freed.
+    /// Keeps `recovery_digests` and `recovery_conflicts` so conflict detection still holds.
+    fn evict_recovery(&mut self, mut shortfall: usize) {
+        if self.recovery_limit.is_none() {
+            return;
+        }
+        while shortfall > 0 {
+            let Some(packet) = self.recovery_packets.pop() else {
+                break;
+            };
+            let freed = packet.capacity();
+            self.recovery_bytes -= freed;
+            shortfall = shortfall.saturating_sub(freed);
+            if self.recovery_packets.is_empty() {
+                let slots = self.recovery_packets.capacity() * size_of::<Vec<u8>>();
+                self.recovery_packets = Vec::new();
+                shortfall = shortfall.saturating_sub(slots);
+            }
         }
     }
 
-    fn record(&mut self, packet: &[u8], offset: usize) -> bool {
+    fn ensure_room(&mut self, need: usize) -> Result<(), Overflow> {
+        let shortfall = self
+            .retained()
+            .saturating_add(need)
+            .saturating_sub(self.limit);
+        if shortfall > 0 {
+            self.evict_recovery(shortfall);
+        }
+        let spare = self.spare();
+        if need > spare {
+            return Err(Overflow::Memory {
+                required: need,
+                limit: spare,
+            });
+        }
+        Ok(())
+    }
+
+    /// Records a verified packet found at stream `offset`.
+    fn accept(&mut self, packet: &[u8], offset: usize) {
+        if self.overflow.is_some() {
+            return;
+        }
+        if let Err(error) = self.record(packet, offset) {
+            self.overflow = Some(error);
+        }
+    }
+
+    fn record(&mut self, packet: &[u8], offset: usize) -> Result<(), Overflow> {
         let set: Id = packet[32..48].try_into().expect("16-byte slice");
         if !self.sets.contains(&set) {
-            if self.spare() < MAP_ENTRY {
-                return false;
-            }
+            self.ensure_room(MAP_ENTRY)?;
             self.sets.insert(set);
         }
         if !self.started {
+            let need = if self.firsts.len() == self.firsts.capacity() {
+                size_of::<(usize, Id)>()
+            } else {
+                0
+            };
+            self.ensure_room(need)?;
             let spare = self.spare();
-            if !grow(&mut self.firsts, 1, spare) {
-                return false;
-            }
+            grow(&mut self.firsts, 1, spare)?;
             self.firsts.push((offset, set));
             self.started = true;
         }
-        let digest: Id = packet[16..32].try_into().expect("16-byte slice");
-        let known = self.digests.get(&digest).copied();
-        if known.is_some_and(|i| {
-            let f = &self.found[i];
-            self.bytes[f.body.start - HEADER..f.body.end] == *packet
-        }) {
-            return true;
+        let kind = &packet[48..64];
+        if kind == RECOVERY {
+            return self.record_recovery(set, packet);
         }
-        let recovery = &packet[48..64] == RECOVERY;
-        if recovery
-            && self
-                .recovery_limit
-                .is_some_and(|limit| self.recovery_bytes.saturating_add(packet.len()) > limit)
-        {
-            return true;
+        if kind != MAIN && kind != FILE_DESC && kind != IFSC && kind != UNICODE_NAME {
+            return Ok(());
+        }
+        let digest: Id = packet[16..32].try_into().expect("16-byte slice");
+        let known = self.meta_digests.get(&digest).copied();
+        if known.is_some_and(|i| {
+            let f = &self.meta_found[i];
+            self.meta_bytes[f.body.start - HEADER..f.body.end] == *packet
+        }) {
+            return Ok(());
         }
         // A digest shared by different bytes keeps both packets but maps only the first.
         let entry = if known.is_none() { MAP_ENTRY } else { 0 };
-        let spare = self.spare().saturating_sub(entry);
-        if !grow(&mut self.bytes, packet.len(), spare) {
-            return false;
-        }
-        let spare = self.spare().saturating_sub(entry);
-        if !grow(&mut self.found, 1, spare) || self.spare() < entry {
-            return false;
-        }
+        let bytes_need = self
+            .meta_bytes
+            .len()
+            .checked_add(packet.len())
+            .map(|n| n.saturating_sub(self.meta_bytes.capacity()));
+        let found_need = if self.meta_found.len() == self.meta_found.capacity() {
+            size_of::<Found>()
+        } else {
+            0
+        };
+        let total_need = bytes_need
+            .and_then(|b| b.checked_add(found_need))
+            .and_then(|b| b.checked_add(entry))
+            .ok_or_else(|| Overflow::Memory {
+                required: usize::MAX,
+                limit: self.spare(),
+            })?;
+        self.ensure_room(total_need)?;
+        let spare = self.spare() - found_need - entry;
+        grow(&mut self.meta_bytes, packet.len(), spare)?;
+        let spare = self.spare() - entry;
+        grow(&mut self.meta_found, 1, spare)?;
         if known.is_none() {
-            self.digests.insert(digest, self.found.len());
+            self.meta_digests.insert(digest, self.meta_found.len());
         }
-        let start = self.bytes.len();
-        self.bytes.extend_from_slice(packet);
-        self.found
-            .push(Found::new(&self.bytes, start..self.bytes.len()));
-        if recovery {
-            self.recovery_bytes += packet.len();
+        let start = self.meta_bytes.len();
+        self.meta_bytes.extend_from_slice(packet);
+        self.meta_found
+            .push(Found::new(&self.meta_bytes, start..self.meta_bytes.len()));
+        Ok(())
+    }
+
+    fn record_recovery(&mut self, set: Id, packet: &[u8]) -> Result<(), Overflow> {
+        let Some(slice_size) = packet.len().checked_sub(HEADER + 4) else {
+            return Ok(());
+        };
+        let exponent =
+            u32::from_le_bytes(packet[HEADER..HEADER + 4].try_into().expect("4-byte slice"))
+                % 65_535;
+        let payload_md5: Id = Md5::digest(&packet[HEADER + 4..]).into();
+        let key = (set, slice_size, exponent);
+        if let Some(&previous) = self.recovery_digests.get(&key) {
+            if previous != payload_md5 && !self.recovery_conflicts.contains(&(set, slice_size)) {
+                self.ensure_room(MAP_ENTRY)?;
+                self.recovery_conflicts.insert((set, slice_size));
+            }
+            return Ok(());
         }
-        true
+        self.ensure_room(MAP_ENTRY)?;
+        self.recovery_digests.insert(key, payload_md5);
+        let slot_need = if self.recovery_packets.len() == self.recovery_packets.capacity() {
+            size_of::<Vec<u8>>()
+        } else {
+            0
+        };
+        let total_need = packet.len().checked_add(slot_need);
+        if let Some(cap) = self.recovery_limit {
+            let rem_cap = cap.saturating_sub(self.recovery_retained());
+            let budget = self.spare().min(rem_cap);
+            if total_need.is_none_or(|n| n > budget) {
+                return Ok(());
+            }
+            if grow(&mut self.recovery_packets, 1, budget - packet.len()).is_err() {
+                return Ok(());
+            }
+            let mut stored = Vec::new();
+            if stored.try_reserve_exact(packet.len()).is_err() {
+                return Ok(());
+            }
+            stored.extend_from_slice(packet);
+            self.recovery_bytes += stored.capacity();
+            self.recovery_packets.push(stored);
+            return Ok(());
+        }
+        let total_need = total_need.ok_or_else(|| Overflow::Memory {
+            required: usize::MAX,
+            limit: self.spare(),
+        })?;
+        self.ensure_room(total_need)?;
+        let spare = self.spare() - packet.len();
+        grow(&mut self.recovery_packets, 1, spare)?;
+        let mut stored = Vec::new();
+        stored
+            .try_reserve_exact(packet.len())
+            .map_err(|_| Overflow::Allocation)?;
+        stored.extend_from_slice(packet);
+        self.recovery_bytes += stored.capacity();
+        self.recovery_packets.push(stored);
+        Ok(())
     }
 }
 
@@ -421,8 +582,9 @@ pub struct Reader {
 }
 
 impl Reader {
-    /// Keeps at most `limit` bytes of recovery packets; later ones are verified and
-    /// dropped. Metadata packets are always kept, so recovery data cannot crowd them out.
+    /// Keeps at most `limit` allocated bytes of recovery packets; later ones are verified,
+    /// checked for exponent conflicts, and dropped. Metadata packets always take priority
+    /// and evict kept recovery rows when needed to stay within the retained byte limit.
     pub fn with_recovery_limit(limit: usize) -> Self {
         Self {
             kept: Kept {
@@ -443,29 +605,41 @@ impl Reader {
         {
             return false;
         }
-        self.push_within(data, usize::MAX)
+        self.push_within(data, usize::MAX).is_ok()
     }
 
-    /// Admits input while [`Self::retained_bytes`] stays within `byte_limit`. False means
-    /// the input or a verified packet did not fit, and the reader is incomplete.
-    pub fn push_retained(&mut self, data: &[u8], byte_limit: usize) -> bool {
+    /// Admits input while [`Self::retained_bytes`] stays within `byte_limit`. Returns
+    /// [`Error::Memory`] with the required and available bytes when input or a required
+    /// verified packet does not fit.
+    pub fn push_retained(&mut self, data: &[u8], byte_limit: usize) -> Result<(), Error> {
         self.push_within(data, byte_limit)
     }
 
     pub fn push(&mut self, data: &[u8]) {
         // Unbounded growth fails only when allocation fails; `complete` then reports it.
-        self.push_within(data, usize::MAX);
+        let _ = self.push_within(data, usize::MAX);
     }
 
-    fn push_within(&mut self, data: &[u8], byte_limit: usize) -> bool {
-        let spare = byte_limit.saturating_sub(self.retained_bytes());
-        if self.kept.overflow || !grow(&mut self.window, data.len(), spare) {
-            return false;
+    fn push_within(&mut self, data: &[u8], byte_limit: usize) -> Result<(), Error> {
+        if let Some(error) = self.kept.overflow {
+            return Err(error.into_error());
         }
+        if let Some(needed) = self.window.len().checked_add(data.len()) {
+            let extra = needed.saturating_sub(self.window.capacity());
+            let shortfall = self
+                .retained_bytes()
+                .saturating_add(extra)
+                .saturating_sub(byte_limit);
+            if shortfall > 0 {
+                self.kept.evict_recovery(shortfall);
+            }
+        }
+        let spare = byte_limit.saturating_sub(self.retained_bytes());
+        grow(&mut self.window, data.len(), spare).map_err(Overflow::into_error)?;
         self.window.extend_from_slice(data);
         self.kept.limit = byte_limit.saturating_sub(self.window.capacity());
         self.run();
-        self.complete()
+        self.memory_error().map_or(Ok(()), Err)
     }
 
     fn run(&mut self) {
@@ -500,7 +674,15 @@ impl Reader {
     /// False once a verified packet could not be kept within a limit; the reader then
     /// lacks packets its input held.
     pub const fn complete(&self) -> bool {
-        !self.kept.overflow
+        self.kept.overflow.is_none()
+    }
+
+    /// The limit or allocation error that made [`Self::complete`] false, if any.
+    pub const fn memory_error(&self) -> Option<Error> {
+        match self.kept.overflow {
+            Some(overflow) => Some(overflow.into_error()),
+            None => None,
+        }
     }
 
     /// Bytes pushed so far.
@@ -508,7 +690,9 @@ impl Reader {
         self.discarded + self.window.len()
     }
 
-    /// Heap bytes held: undropped input, kept packets and their records.
+    /// Estimated heap bytes held: undropped input capacity, kept packet capacities, and
+    /// per-entry map allowances (excluding transient reallocation spikes and OS allocator
+    /// overhead).
     pub fn retained_bytes(&self) -> usize {
         self.window.capacity() + self.kept.retained()
     }
@@ -538,7 +722,7 @@ impl Reader {
     /// declared, except that a repeated packet counts once. [`Self::end_volume`] prevents
     /// packets from spanning a gap.
     pub fn index(&self) -> Index {
-        index(&self.scan, &self.kept.found, &self.kept.bytes)
+        index(&self.scan, &self.kept.meta_found, &self.kept.meta_bytes)
     }
 
     /// Build a complete repair set from the buffered packets of one or more volumes.

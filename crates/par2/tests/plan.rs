@@ -543,7 +543,8 @@ fn a_recovery_limit_drops_later_rows_but_keeps_metadata() {
         .into_iter()
         .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
         .collect::<Vec<_>>();
-    for (limit, kept) in [(0, 0), (rows[0].len(), 1), (usize::MAX, 3)] {
+    let one_row = rows[0].len() + size_of::<Vec<u8>>();
+    for (limit, kept) in [(0, 0), (one_row - 1, 0), (one_row, 1), (usize::MAX, 3)] {
         let mut reader = Reader::with_recovery_limit(limit);
         // Recovery data first, so it would be read before the metadata it could crowd out.
         reader.push(VOLUME);
@@ -556,17 +557,121 @@ fn a_recovery_limit_drops_later_rows_but_keeps_metadata() {
 }
 
 #[test]
+fn conflicting_recovery_rows_are_rejected_even_past_the_recovery_limit() {
+    let set = read(INDEX).set_id.unwrap();
+    let rows = packets(VOLUME)
+        .into_iter()
+        .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
+        .collect::<Vec<_>>();
+    // Equivalent normalized exponent (exp + 65_535) with altered payload bytes.
+    let mut conflicting = rows[0].to_vec();
+    let exp = u32::from_le_bytes(conflicting[64..68].try_into().unwrap());
+    conflicting[64..68].copy_from_slice(&(exp + 65_535).to_le_bytes());
+    conflicting[68] ^= 0xff;
+    rehash(&mut conflicting);
+
+    // Cap at one row so the conflicting packet arrives after the recovery cap is full,
+    // and also at zero so neither packet's payload is retained.
+    for limit in [0, rows[0].len() + size_of::<Vec<u8>>()] {
+        let mut reader = Reader::with_recovery_limit(limit);
+        reader.push(INDEX);
+        reader.push(VOLUME);
+        reader.push(&conflicting);
+        assert!(matches!(
+            reader.repair_set(set),
+            Err(infinidysk_par2::Error::Invalid(
+                "conflicting recovery slices"
+            ))
+        ));
+    }
+}
+
+#[test]
+fn required_metadata_evicts_optional_recovery_rows_and_keeps_conflict_detection() {
+    let set = read(INDEX).set_id.unwrap();
+    let odd = include_bytes!("fixtures/odd.par2");
+    let other = read(odd).set_id.unwrap();
+    let rows = packets(VOLUME)
+        .into_iter()
+        .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
+        .collect::<Vec<_>>();
+    let mut reader = Reader::with_recovery_limit(usize::MAX);
+    reader.push(VOLUME);
+    reader.end_volume();
+    assert_eq!(reader.repair_set(set).unwrap().recovery().len(), 3);
+    let with_recovery = reader.retained_bytes();
+
+    // Tight limit: holds the existing metadata + incoming `odd` metadata only after
+    // evicting optional recovery payloads (too small if all three 4 KB rows stay).
+    let tight = with_recovery - rows[0].len();
+    assert!(
+        reader.push_retained(odd, tight).is_ok(),
+        "optional recovery rows must be evicted to admit late metadata"
+    );
+    reader.end_volume();
+    assert!(reader.retained_bytes() <= tight);
+    assert!(reader.repair_set(other).is_ok());
+    assert!(reader.repair_set(set).unwrap().recovery().len() < 3);
+
+    // Evicted rows still participate in conflict detection.
+    let mut conflicting = rows[2].to_vec();
+    conflicting[68] ^= 0xff;
+    rehash(&mut conflicting);
+    reader.push(&conflicting);
+    assert!(matches!(
+        reader.repair_set(set),
+        Err(infinidysk_par2::Error::Invalid(
+            "conflicting recovery slices"
+        ))
+    ));
+}
+
+#[test]
+fn unsupported_packet_types_do_not_accumulate_in_retained_memory() {
+    let mut reader = Reader::default();
+    let set = [9u8; 16];
+    for i in 0..200u32 {
+        let mut body = vec![0u8; 4096];
+        body[..4].copy_from_slice(&i.to_le_bytes());
+        let creator = packet(set, b"PAR 2.0\0Creator\0", &body);
+        reader.push(&creator);
+    }
+    reader.end_volume();
+    assert_eq!(reader.sets(), [set]);
+    // 800 KB of unique creator packets were verified; none of their payloads stay retained.
+    assert!(
+        reader.retained_bytes() < 2048,
+        "retained {} bytes",
+        reader.retained_bytes()
+    );
+}
+
+#[test]
 fn a_retained_limit_refuses_packets_that_do_not_fit() {
     let mut reader = Reader::default();
-    assert!(reader.push_retained(INDEX, INDEX.len() * 4));
+    assert!(reader.push_retained(INDEX, INDEX.len() * 4).is_ok());
     assert!(reader.retained_bytes() <= INDEX.len() * 4);
     let mut small = Reader::default();
-    // Input that does not fit is refused whole; the reader stays usable.
-    assert!(!small.push_retained(INDEX, INDEX.len() / 2));
+    // Input that does not fit is refused whole with required/limit details; reader stays usable.
+    assert!(matches!(
+        small.push_retained(INDEX, INDEX.len() / 2),
+        Err(infinidysk_par2::Error::Memory { required, limit })
+            if required == INDEX.len() && limit == INDEX.len() / 2
+    ));
     assert!(small.complete());
     // Input fits, but the packets it holds do not.
-    assert!(!small.push_retained(INDEX, INDEX.len() + 64));
+    assert!(matches!(
+        small.push_retained(INDEX, INDEX.len() + 64),
+        Err(infinidysk_par2::Error::Memory { required, limit }) if required > limit
+    ));
     assert!(!small.complete());
+    assert!(matches!(
+        small.memory_error(),
+        Some(infinidysk_par2::Error::Memory { required, limit }) if required > limit
+    ));
     // An incomplete reader refuses further input instead of planning from part of it.
-    assert!(!small.push_retained(&[], usize::MAX));
+    assert!(matches!(
+        small.push_retained(&[], usize::MAX),
+        Err(infinidysk_par2::Error::Memory { required, limit }) if required > limit
+    ));
 }
