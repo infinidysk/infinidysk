@@ -67,11 +67,10 @@ pub struct Survey {
     pub unmatched_meta_files: u64,
     pub meta_bad_jobs: u64,
     pub queue_active_nzbs: u64,
+    pub queue_failed_nzbs: u64,
     pub staged_nzb_files: u64,
     pub staged_nzbs_incomplete: bool,
 
-    pub offline_trusted: u64,
-    pub offline_trusted_bytes: u64,
     pub offline_untrusted_tail: u64,
     pub offline_untrusted_tail_bytes: u64,
     pub needs_probe: u64,
@@ -87,12 +86,12 @@ pub struct Survey {
 impl Survey {
     #[must_use]
     pub const fn importable_files(&self) -> u64 {
-        self.offline_trusted + self.offline_untrusted_tail + self.needs_probe
+        self.offline_untrusted_tail + self.needs_probe
     }
 
     #[must_use]
     pub const fn importable_bytes(&self) -> u64 {
-        self.offline_trusted_bytes + self.offline_untrusted_tail_bytes + self.needs_probe_bytes
+        self.offline_untrusted_tail_bytes + self.needs_probe_bytes
     }
 
     #[must_use]
@@ -217,7 +216,7 @@ fn survey_blocking(
     };
 
     if let Some(queue) = &queue_store {
-        s.queue_active_nzbs = count_active_queue_nzbs(queue)?;
+        (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(queue)?;
     }
 
     let nzbs_dir = dir.join("usenet").join("nzbs");
@@ -309,13 +308,13 @@ fn survey_blocking(
                 file_proto.name.as_str()
             };
 
-            // Respect deletion in `entries.db` as well as `items.db`.
-            if rec
-                .entry
-                .files
-                .get(filename)
-                .is_some_and(|entry_file| entry_file.deleted)
-            {
+            // Require a matching file record in `entries.db` and respect deletion in either DB.
+            let Some(entry_file) = rec.entry.files.get(filename) else {
+                s.visible_files_nzb += 1;
+                s.record_failure("visible file missing from entry");
+                continue;
+            };
+            if entry_file.deleted {
                 s.visible_files_deleted += 1;
                 continue;
             }
@@ -324,6 +323,10 @@ fn survey_blocking(
 
             if !file_proto.name.is_empty() && file_proto.name != *file_key {
                 s.record_failure("file key disagrees with file name");
+                continue;
+            }
+            if !entry_file.name.is_empty() && entry_file.name != filename {
+                s.record_failure("entry file key disagrees with file name");
                 continue;
             }
             if !is_safe_component(folder) || !is_safe_component(filename) {
@@ -336,6 +339,18 @@ fn survey_blocking(
                 .eq_ignore_ascii_case(&file_proto.info_hash)
             {
                 s.record_failure("entry info hash disagrees with index");
+                continue;
+            }
+            if !entry_file.info_hash.is_empty()
+                && !entry_file
+                    .info_hash
+                    .eq_ignore_ascii_case(&rec.entry.info_hash)
+            {
+                s.record_failure("entry file info hash disagrees with entry");
+                continue;
+            }
+            if entry_file.size > 0 && file_proto.size > 0 && entry_file.size != file_proto.size {
+                s.record_failure("file size in items.db disagrees with entries.db");
                 continue;
             }
 
@@ -352,12 +367,18 @@ fn survey_blocking(
                 s.folder_name_mismatches += 1;
             }
 
+            let file_size = if file_proto.size > 0 {
+                file_proto.size
+            } else {
+                entry_file.size
+            };
+
             if rec.entry.action.eq_ignore_ascii_case("download") {
-                s.record_skip(Skip::LocalDownload, file_proto.size);
+                s.record_skip(Skip::LocalDownload, file_size);
                 continue;
             }
-            if file_proto.has_byte_range {
-                s.record_skip(Skip::UnexpectedByteRange, file_proto.size);
+            if file_proto.has_byte_range || entry_file.has_byte_range {
+                s.record_skip(Skip::UnexpectedByteRange, file_size);
                 continue;
             }
 
@@ -367,7 +388,7 @@ fn survey_blocking(
                 .push(PendingFile {
                     folder: folder.to_owned(),
                     filename: filename.to_owned(),
-                    size: file_proto.size,
+                    size: file_size,
                 });
         }
     }
@@ -430,26 +451,54 @@ fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
     Config::parse(&text)
 }
 
-fn count_active_queue_nzbs(queue: &StoreIndex) -> Result<u64, Error> {
+fn count_queue_nzbs(queue: &StoreIndex) -> Result<(u64, u64), Error> {
     let mut reader = queue.open_reader()?;
     let mut active = 0u64;
+    let mut failed = 0u64;
     for live in queue.entries.values() {
         let raw = read_value_from(&mut reader, live, "queue")?;
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "queue",
             reason,
         })?;
-        let is_nzb = entry.protocol.eq_ignore_ascii_case("nzb");
+        if !entry.protocol.eq_ignore_ascii_case("nzb") {
+            continue;
+        }
         let completed = entry.is_complete
             || entry.status.eq_ignore_ascii_case("completed")
+            || entry.status.eq_ignore_ascii_case("downloaded")
             || entry.state.eq_ignore_ascii_case("completed");
-        if is_nzb && !completed {
+        if completed {
+            continue;
+        }
+        let is_failed = entry.status.eq_ignore_ascii_case("failed")
+            || entry.status.eq_ignore_ascii_case("error")
+            || entry.status.eq_ignore_ascii_case("cancelled")
+            || entry.state.eq_ignore_ascii_case("error")
+            || entry.state.eq_ignore_ascii_case("failed")
+            || entry.state.eq_ignore_ascii_case("cancelled");
+        if is_failed {
+            failed += 1;
+        } else {
             active += 1;
         }
     }
-    Ok(active)
+    Ok((active, failed))
 }
 
+fn strip_suffix_ignore_ascii_case<'a>(value: &'a str, suffix: &str) -> Option<&'a str> {
+    let start = value.len().checked_sub(suffix.len())?;
+    if !value.is_char_boundary(start) {
+        return None;
+    }
+    value[start..]
+        .eq_ignore_ascii_case(suffix)
+        .then_some(&value[..start])
+}
+
+/// Counts distinct pending/in-flight staged NZB jobs in `usenet/nzbs/`, deduplicating
+/// companion markers (`.nzb` + `.nzb.processing`) and excluding jobs with `.processed`
+/// or `.failed` markers (matching Decypharr's `ClaimNewNZBs`).
 fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
     let resolved = match verify_regular_dir(root_canon, nzbs_dir) {
         Ok(dir) => dir,
@@ -459,7 +508,8 @@ fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
     let Ok(entries) = std::fs::read_dir(resolved) else {
         return (0, true);
     };
-    let mut count = 0u64;
+    let mut staged_ids: HashSet<String> = HashSet::new();
+    let mut terminal_ids: HashSet<String> = HashSet::new();
     let mut incomplete = false;
     for entry in entries {
         let Ok(entry) = entry else {
@@ -477,15 +527,25 @@ fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let is_staged = Path::new(name).extension().is_some_and(|ext| {
-            ext.eq_ignore_ascii_case("nzb")
-                || ext.eq_ignore_ascii_case("queued")
-                || ext.eq_ignore_ascii_case("processing")
-        });
-        if is_staged {
-            count += 1;
+        if let Some(stem) = strip_suffix_ignore_ascii_case(name, ".nzb.processed")
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb.failed"))
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".processed"))
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".failed"))
+        {
+            if !stem.is_empty() {
+                terminal_ids.insert(stem.to_owned());
+            }
+        } else if let Some(stem) = strip_suffix_ignore_ascii_case(name, ".nzb.importing")
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb.processing"))
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".processing"))
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".nzb"))
+            .or_else(|| strip_suffix_ignore_ascii_case(name, ".queued"))
+            && !stem.is_empty()
+        {
+            staged_ids.insert(stem.to_owned());
         }
     }
+    let count = u64::try_from(staged_ids.difference(&terminal_ids).count()).unwrap_or(u64::MAX);
     (count, incomplete)
 }
 
@@ -644,11 +704,6 @@ fn classify_job(
         }
 
         match meta::classify(meta_file) {
-            Outcome::OfflineTrusted(fm) => {
-                s.offline_trusted += 1;
-                s.offline_trusted_bytes = s.offline_trusted_bytes.saturating_add(fm.size());
-                importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
-            }
             Outcome::OfflineUntrustedTail(fm) => {
                 s.offline_untrusted_tail += 1;
                 s.offline_untrusted_tail_bytes =
@@ -679,7 +734,11 @@ fn scan_library_dirs(
     let mut matched_set: HashSet<(String, String)> = HashSet::new();
 
     for root in roots {
-        let Ok(meta) = std::fs::symlink_metadata(root) else {
+        let Ok(abs_root) = std::path::absolute(root).map(|p| lexical_normalize(&p)) else {
+            out.roots_unreadable += 1;
+            continue;
+        };
+        let Ok(meta) = std::fs::symlink_metadata(&abs_root) else {
             out.roots_unreadable += 1;
             continue;
         };
@@ -689,7 +748,7 @@ fn scan_library_dirs(
         }
         out.roots_scanned += 1;
 
-        let mut stack = vec![root.clone()];
+        let mut stack = vec![abs_root];
         while let Some(dir) = stack.pop() {
             let Ok(entries) = std::fs::read_dir(&dir) else {
                 out.dirs_unreadable += 1;
@@ -850,6 +909,11 @@ impl fmt::Display for Survey {
             self.unmatched_meta_files,
             self.meta_bad_jobs
         )?;
+        writeln!(
+            f,
+            "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
+            self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
+        )?;
         if self.folder_name_mismatches > 0 {
             writeln!(
                 f,
@@ -863,12 +927,6 @@ impl fmt::Display for Survey {
             "  importable: {} files ({})",
             self.importable_files(),
             format_decimal_bytes(self.importable_bytes())
-        )?;
-        writeln!(
-            f,
-            "    offline (trusted sizes): {} ({})",
-            self.offline_trusted,
-            format_decimal_bytes(self.offline_trusted_bytes)
         )?;
         writeln!(
             f,
@@ -1023,5 +1081,199 @@ mod tests {
         assert!(!is_safe_component(".."));
         assert!(!is_safe_component("a/b"));
         assert!(!is_safe_component("a\0b"));
+    }
+
+    #[test]
+    fn staged_nzb_counter_deduplicates_markers_and_tracks_importing() {
+        let dir = std::env::temp_dir().join(format!("infinidysk-staged-{}", uuid::Uuid::new_v4()));
+        let nzbs = dir.join("usenet/nzbs");
+        std::fs::create_dir_all(&nzbs).unwrap();
+        let root_canon = std::fs::canonicalize(&dir).unwrap();
+
+        // job1 has both .nzb and .nzb.processing -> counts once.
+        std::fs::write(nzbs.join("job1.nzb"), b"<nzb/>").unwrap();
+        std::fs::write(nzbs.join("job1.nzb.processing"), b"").unwrap();
+        // job2 is claimed for import (.nzb.importing) -> counts once.
+        std::fs::write(nzbs.join("job2.nzb.importing"), b"<nzb/>").unwrap();
+        // job3 finished or failed -> excluded.
+        std::fs::write(nzbs.join("job3.nzb"), b"<nzb/>").unwrap();
+        std::fs::write(nzbs.join("job3.nzb.failed"), b"").unwrap();
+        std::fs::write(nzbs.join("job4.nzb"), b"<nzb/>").unwrap();
+        std::fs::write(nzbs.join("job4.nzb.processed"), b"").unwrap();
+
+        let (count, incomplete) = count_staged_nzbs(&root_canon, &nzbs);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!incomplete);
+        assert_eq!(count, 2);
+    }
+
+    fn write_test_store(path: &Path, records: &[(&str, &[u8])]) {
+        use crc::{CRC_32_ISCSI, Crc};
+        const CRC32C: Crc<u32> = Crc::<u32>::new(&CRC_32_ISCSI);
+
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"HYBR");
+        buf.extend_from_slice(&5u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        for (key, val) in records {
+            let record_len = 20 + key.len() + val.len();
+            let start = buf.len();
+            buf.extend_from_slice(&u32::try_from(record_len).unwrap().to_le_bytes());
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&u32::try_from(val.len()).unwrap().to_le_bytes());
+            buf.extend_from_slice(key.as_bytes());
+            buf.extend_from_slice(val);
+            let crc = CRC32C.checksum(&buf[start + 4..]);
+            buf.extend_from_slice(&crc.to_le_bytes());
+        }
+        std::fs::write(path, buf).unwrap();
+    }
+
+    #[test]
+    fn queue_counter_separates_failed_entries_from_active_work() {
+        use prost::Message as _;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-queue-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let root_canon = std::fs::canonicalize(&dir).unwrap();
+        let qpath = dir.join("queue.db");
+
+        let active = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "q1".to_owned(),
+            status: "downloading".to_owned(),
+            ..EntryProto::default()
+        };
+        let failed = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "q2".to_owned(),
+            status: "failed".to_owned(),
+            state: "error".to_owned(),
+            ..EntryProto::default()
+        };
+        let done = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "q3".to_owned(),
+            status: "completed".to_owned(),
+            is_complete: true,
+            ..EntryProto::default()
+        };
+        write_test_store(
+            &qpath,
+            &[
+                ("q1", &active.encode_to_vec()),
+                ("q2", &failed.encode_to_vec()),
+                ("q3", &done.encode_to_vec()),
+            ],
+        );
+
+        let store = StoreIndex::open(&root_canon, &qpath, "queue").unwrap();
+        let counts = count_queue_nzbs(&store).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(counts, (1, 1));
+    }
+
+    #[test]
+    fn items_join_rejects_missing_entry_file_size_conflict_and_entry_byte_range() {
+        use prost::Message as _;
+
+        let dir = std::env::temp_dir().join(format!("infinidysk-join-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("db")).unwrap();
+        std::fs::create_dir_all(dir.join("usenet/meta")).unwrap();
+        std::fs::write(
+            dir.join("config.json"),
+            r#"{"mount":{"mount_path":"/mnt/d"}}"#,
+        )
+        .unwrap();
+
+        let mut entry_files = HashMap::new();
+        entry_files.insert(
+            "mismatch.mkv".to_owned(),
+            proto::FileProto {
+                name: "mismatch.mkv".to_owned(),
+                size: 8192,
+                info_hash: "job-1".to_owned(),
+                ..proto::FileProto::default()
+            },
+        );
+        entry_files.insert(
+            "ranged.mkv".to_owned(),
+            proto::FileProto {
+                name: "ranged.mkv".to_owned(),
+                size: 4096,
+                has_byte_range: true,
+                info_hash: "job-1".to_owned(),
+                ..proto::FileProto::default()
+            },
+        );
+        let entry = EntryProto {
+            protocol: "nzb".to_owned(),
+            info_hash: "job-1".to_owned(),
+            name: "200".to_owned(),
+            files: entry_files,
+            ..EntryProto::default()
+        };
+
+        let mut item_files = HashMap::new();
+        item_files.insert(
+            "stale.mkv".to_owned(),
+            proto::FileProto {
+                name: "stale.mkv".to_owned(),
+                size: 4096,
+                info_hash: "job-1".to_owned(),
+                ..proto::FileProto::default()
+            },
+        );
+        item_files.insert(
+            "mismatch.mkv".to_owned(),
+            proto::FileProto {
+                name: "mismatch.mkv".to_owned(),
+                size: 4096,
+                info_hash: "job-1".to_owned(),
+                ..proto::FileProto::default()
+            },
+        );
+        item_files.insert(
+            "ranged.mkv".to_owned(),
+            proto::FileProto {
+                name: "ranged.mkv".to_owned(),
+                size: 4096,
+                has_byte_range: false,
+                info_hash: "job-1".to_owned(),
+                ..proto::FileProto::default()
+            },
+        );
+        let item = proto::EntryItemProto {
+            name: "200".to_owned(),
+            files: item_files,
+            size: 12_288,
+        };
+
+        write_test_store(
+            &dir.join("db/entries.db"),
+            &[("job-1", &entry.encode_to_vec())],
+        );
+        write_test_store(&dir.join("db/items.db"), &[("200", &item.encode_to_vec())]);
+
+        let (tx, _rx) = tokio::sync::watch::channel((0, None));
+        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert_eq!(report.visible_files_nzb, 3);
+        assert_eq!(
+            report.failures.get("visible file missing from entry"),
+            Some(&1)
+        );
+        assert_eq!(
+            report
+                .failures
+                .get("file size in items.db disagrees with entries.db"),
+            Some(&1)
+        );
+        assert_eq!(report.skipped.get(&Skip::UnexpectedByteRange), Some(&1));
+        assert_eq!(report.importable_files(), 0);
     }
 }

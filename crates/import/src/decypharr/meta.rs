@@ -4,7 +4,7 @@
 //! Shared by the read-only survey and (in later phases) the apply path so survey counts
 //! match what apply imports.
 
-use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments};
+use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
 
 use super::codec::NzbFileMeta;
 
@@ -41,9 +41,7 @@ impl Skip {
 /// Classification of one visible Decypharr NZB file.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Plain single-post file with uniform decoded segment sizes; ready to write offline.
-    OfflineTrusted(FileMeta),
-    /// Multi-volume or clipped stored file whose run geometry is provably sound offline
+    /// Multi-volume or clipped stored archive whose run geometry is provably sound offline
     /// with untrusted tail sizing (`sizes_trusted = false`).
     OfflineUntrustedTail(FileMeta),
     /// Valid file whose exact segment sizes or volume start offsets require bounded NNTP
@@ -166,7 +164,7 @@ pub fn classify(file: &NzbFileMeta) -> Outcome {
         return classify_plain(&segs);
     }
 
-    classify_multipart(&segs, file.segment_size)
+    classify_multipart(&segs, file.segment_size, is_archive)
 }
 
 fn classify_plain(segs: &[ValidSeg<'_>]) -> Outcome {
@@ -177,46 +175,44 @@ fn classify_plain(segs: &[ValidSeg<'_>]) -> Outcome {
         };
     }
 
+    // Decypharr's `getNZBSegments` can fall back to `0.97 * encoded` on the final segment
+    // even when preceding segments are uniform, and sets `file.size` from the same sum.
+    // Probing the last segment (1 probe) verifies both `(n-1) * part_size` via `=ypart`
+    // and the exact final segment length; non-uniform runs probe first + last (2 probes).
     let part_size = segs[0].bytes;
     let last = &segs[segs.len() - 1];
     let uniform =
         segs[..segs.len() - 1].iter().all(|s| s.bytes == part_size) && last.bytes <= part_size;
-    if !uniform {
-        return Outcome::Probe {
-            estimated_probes: 2,
-        };
+    Outcome::Probe {
+        estimated_probes: if uniform { 1 } else { 2 },
     }
-
-    let items = segs
-        .iter()
-        .map(|s| Segment {
-            id: s.id.to_owned(),
-            size: s.bytes,
-            fallbacks: Vec::new(),
-        })
-        .collect();
-    Outcome::OfflineTrusted(FileMeta::Nzb(NzbFile {
-        segments: Segments {
-            items,
-            sizes_trusted: true,
-            missing: Vec::new(),
-            corrupt: Vec::new(),
-        },
-        proof: None,
-    }))
 }
 
-fn classify_multipart(segs: &[ValidSeg<'_>], hint_segment_size: i64) -> Outcome {
+fn classify_multipart(segs: &[ValidSeg<'_>], hint_segment_size: i64, is_archive: bool) -> Outcome {
     let runs = split_runs(segs);
     let mut parts = Vec::with_capacity(runs.len());
     let mut probes_needed = 0u64;
 
     for (idx, run) in runs.iter().enumerate() {
         let split_after = idx + 1 < runs.len();
-        if let Some(part) = offline_part(run, hint_segment_size, split_after) {
+        if is_archive && let Some(part) = offline_part(run, hint_segment_size, split_after) {
             parts.push(part);
         } else {
-            probes_needed = probes_needed.saturating_add(if run.len() == 1 { 1 } else { 2 });
+            // Joined plain media has no archive header to confirm each volume's tail, so
+            // every run requires probing (1 probe if uniform/single-segment, else 2).
+            let uniform_run = run.len() >= 2
+                && run[0].data_start == 0
+                && run[..run.len() - 1]
+                    .iter()
+                    .all(|s| s.data_start == 0 && s.bytes == run[0].bytes)
+                && run[run.len() - 1].data_start == 0
+                && run[run.len() - 1].bytes <= run[0].bytes;
+            probes_needed =
+                probes_needed.saturating_add(if run.len() == 1 || (!is_archive && uniform_run) {
+                    1
+                } else {
+                    2
+                });
         }
     }
 
@@ -376,7 +372,6 @@ mod tests {
 
     fn outcome_kind(outcome: &Outcome) -> &'static str {
         match outcome {
-            Outcome::OfflineTrusted(_) => "OfflineTrusted",
             Outcome::OfflineUntrustedTail(_) => "OfflineUntrustedTail",
             Outcome::Probe { .. } => "Probe",
             Outcome::Skipped(_) => "Skipped",
@@ -385,7 +380,7 @@ mod tests {
     }
 
     #[test]
-    fn plain_uniform_media_with_is_stored_false_is_offline_trusted() {
+    fn plain_uniform_media_with_is_stored_false_requires_single_tail_probe() {
         let file = base_file(
             "media",
             false,
@@ -395,15 +390,34 @@ mod tests {
                 seg(3, "m3@test", 250_000, 1_500_000, 0),
             ],
         );
-        match classify(&file) {
-            Outcome::OfflineTrusted(FileMeta::Nzb(nzb)) => {
-                assert!(nzb.segments.sizes_trusted);
-                assert_eq!(nzb.segments.items.len(), 3);
-                assert_eq!(nzb.segments.size(), 1_750_000);
-                assert!(nzb.proof.is_none());
+        assert_eq!(
+            classify(&file),
+            Outcome::Probe {
+                estimated_probes: 1
             }
-            other => panic!("expected OfflineTrusted, got {}", outcome_kind(&other)),
-        }
+        );
+    }
+
+    #[test]
+    fn joined_plain_media_never_trusts_offline_tails() {
+        let file = base_file(
+            "media",
+            false,
+            vec![
+                seg(1, "j1a@test", 750_000, 0, 0),
+                seg(2, "j1b@test", 750_000, 750_000, 0),
+                seg(3, "j1c@test", 250_000, 1_500_000, 0),
+                seg(1, "j2a@test", 750_000, 1_750_000, 0),
+                seg(2, "j2b@test", 750_000, 2_500_000, 0),
+                seg(3, "j2c@test", 100_000, 3_250_000, 0),
+            ],
+        );
+        assert_eq!(
+            classify(&file),
+            Outcome::Probe {
+                estimated_probes: 2
+            }
+        );
     }
 
     #[test]

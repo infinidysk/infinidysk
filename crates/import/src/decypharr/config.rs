@@ -59,14 +59,37 @@ impl FolderNaming {
     }
 }
 
-/// Mirrors Decypharr's `utils.RemoveExtension` (strips the last `.ext` from the basename).
+/// Recognized media extensions stripped by Decypharr's `internal/utils/regex.go:RemoveExtension`.
+const MEDIA_EXTENSIONS: &[&str] = &[
+    // Video
+    "webm", "m4v", "3gp", "nsv", "ty", "rm", "rmvb", "ifo", "mov", "qt", "divx", "xvid", "bivx",
+    "nrg", "pva", "wmv", "asf", "asx", "ogm", "ogv", "m2v", "avi", "bin", "dat", "dvr-ms", "mpg",
+    "mpeg", "mp4", "avc", "vp3", "svq3", "nuv", "viv", "dv", "fli", "flv", "wpl", "vob", "mkv",
+    "mk3d", "ts", "wtv", "m2ts", // Playlist / stream
+    "strm", "m3u", // Audio
+    "mp2", "mp3", "m4a", "m4b", "m4p", "ogg", "oga", "opus", "wma", "wav", "wv", "flac", "ape",
+    "aif", "aiff", "aifc",
+];
+
+/// Mirrors Decypharr's `utils.RemoveExtension`: strips the final `.ext` only when `ext`
+/// is a recognized media extension and the remaining stem is non-empty and not `"."`.
 fn remove_extension(value: &str) -> &str {
     let base_start = value.rfind('/').map_or(0, |i| i + 1);
     let tail = &value[base_start..];
-    match tail.rfind('.') {
-        Some(dot) if dot > 0 => &value[..base_start + dot],
-        _ => value,
+    let Some(dot) = tail.rfind('.') else {
+        return value;
+    };
+    let ext = &tail[dot + 1..];
+    if MEDIA_EXTENSIONS
+        .iter()
+        .any(|known| ext.eq_ignore_ascii_case(known))
+    {
+        let stripped = &value[..base_start + dot];
+        if !stripped.is_empty() && stripped != "." {
+            return stripped;
+        }
     }
+    value
 }
 
 /// Mirrors Go's `path.Clean` for folder names stored in `Entry.Name`.
@@ -201,6 +224,7 @@ pub struct ArrSummary {
     pub incomplete: u64,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum InferredArr {
     Supported(ArrKind),
     Prowlarr,
@@ -209,31 +233,29 @@ enum InferredArr {
 }
 
 fn infer_arr_type(host: &str, name: &str) -> InferredArr {
-    let check = |s: &str| {
-        let lower = s.to_ascii_lowercase();
-        if lower.contains("prowlarr") {
-            Some(InferredArr::Prowlarr)
-        } else if lower.contains("readarr") {
-            Some(InferredArr::Readarr)
-        } else if lower.contains("sonarr") {
-            Some(InferredArr::Supported(ArrKind::Sonarr))
-        } else if lower.contains("radarr") {
-            Some(InferredArr::Supported(ArrKind::Radarr))
-        } else if lower.contains("lidarr") {
-            Some(InferredArr::Supported(ArrKind::Lidarr))
-        } else if lower.contains("whisparr") {
-            Some(InferredArr::Supported(ArrKind::Whisparr))
-        } else if lower.contains("sportarr") {
-            Some(InferredArr::Supported(ArrKind::Sportarr))
-        } else if lower.contains("chaptarr") {
-            Some(InferredArr::Supported(ArrKind::Chaptarr))
-        } else {
-            None
+    const PATTERNS: [(&str, InferredArr); 8] = [
+        ("prowlarr", InferredArr::Prowlarr),
+        ("readarr", InferredArr::Readarr),
+        ("sonarr", InferredArr::Supported(ArrKind::Sonarr)),
+        ("radarr", InferredArr::Supported(ArrKind::Radarr)),
+        ("lidarr", InferredArr::Supported(ArrKind::Lidarr)),
+        ("whisparr", InferredArr::Supported(ArrKind::Whisparr)),
+        ("sportarr", InferredArr::Supported(ArrKind::Sportarr)),
+        ("chaptarr", InferredArr::Supported(ArrKind::Chaptarr)),
+    ];
+    let name_lower = name.to_ascii_lowercase();
+    let host_lower = host.to_ascii_lowercase();
+    let mut matched: Option<InferredArr> = None;
+    for (needle, kind) in PATTERNS {
+        if name_lower.contains(needle) || host_lower.contains(needle) {
+            match matched {
+                None => matched = Some(kind),
+                Some(prev) if prev == kind => {}
+                Some(_) => return InferredArr::Unknown,
+            }
         }
-    };
-    check(name)
-        .or_else(|| check(host))
-        .unwrap_or(InferredArr::Unknown)
+    }
+    matched.unwrap_or(InferredArr::Unknown)
 }
 
 impl Config {
@@ -474,6 +496,7 @@ mod tests {
                     {"name": "Prowlarr", "host": "http://prowlarr:9696", "token": "k2"},
                     {"name": "Books", "host": "http://readarr:8787", "token": "k3"},
                     {"name": "Custom", "host": "http://10.0.0.5:9000", "token": "k4"},
+                    {"name": "sonarr-proxy", "host": "http://radarr:7878", "token": "k5"},
                     {"name": "Auto", "host": "", "token": "", "source": "auto"}
                 ]
             }"#,
@@ -492,7 +515,7 @@ mod tests {
                 matched: 1,
                 prowlarr_skipped: 1,
                 readarr_skipped: 1,
-                unknown_profile: 1,
+                unknown_profile: 2,
                 incomplete: 1,
             }
         );
@@ -509,8 +532,16 @@ mod tests {
             "101"
         );
         assert_eq!(
-            FolderNaming::OriginalNoExt.folder_for("101.mkv", "orig.mkv", "hash1"),
+            FolderNaming::FilenameNoExt.folder_for("101.2024", "orig.x265", "hash1"),
+            "101.2024"
+        );
+        assert_eq!(
+            FolderNaming::OriginalNoExt.folder_for("101.mkv", "orig.MP4", "hash1"),
             "orig"
+        );
+        assert_eq!(
+            FolderNaming::OriginalNoExt.folder_for("101.mkv", "orig.x265", "hash1"),
+            "orig.x265"
         );
         assert_eq!(
             FolderNaming::InfoHash.folder_for("101.mkv", "orig.mkv", "hash1"),

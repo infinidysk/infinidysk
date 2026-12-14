@@ -124,18 +124,17 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
         assert_eq!(report.unmatched_meta_files, 1, "{version}");
         assert_eq!(report.meta_bad_jobs, 1, "{version}");
         assert_eq!(report.queue_active_nzbs, 1, "{version}");
+        assert_eq!(report.queue_failed_nzbs, 0, "{version}");
         assert_eq!(report.staged_nzb_files, 1, "{version}");
 
-        // nzo-1 (20_380) + nzo-6/8.mkv (6_096)
-        assert_eq!(report.offline_trusted, 2, "{version}");
-        assert_eq!(report.offline_trusted_bytes, 26_476, "{version}");
         // nzo-2 multi-volume RAR (24_365)
         assert_eq!(report.offline_untrusted_tail, 1, "{version}");
         assert_eq!(report.offline_untrusted_tail_bytes, 24_365, "{version}");
-        // nzo-3 estimated plain (10_200, 2 probes) + nzo-4 repeated msg-id (3_500, 2 probes)
-        assert_eq!(report.needs_probe, 2, "{version}");
-        assert_eq!(report.needs_probe_bytes, 13_700, "{version}");
-        assert_eq!(report.estimated_probes, 4, "{version}");
+        // nzo-1 (20_380, 1 probe) + nzo-6/8.mkv (6_096, 1 probe)
+        // + nzo-3 estimated plain (10_200, 2 probes) + nzo-4 repeated msg-id (3_500, 2 probes)
+        assert_eq!(report.needs_probe, 4, "{version}");
+        assert_eq!(report.needs_probe_bytes, 40_176, "{version}");
+        assert_eq!(report.estimated_probes, 6, "{version}");
 
         assert_eq!(report.importable_files(), 5, "{version}");
         assert_eq!(report.importable_bytes(), 64_541, "{version}");
@@ -239,7 +238,13 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     symlink("/other/disk/file.mkv", show_dir.join("unrelated.mkv")).unwrap();
 
     let missing = tmp.path().join("does-not-exist");
-    let report = survey_with_library_dirs(&fixture_dir("v272"), &[lib, missing], |_| {})
+    // Pass `lib` as a relative path from `current_dir` so relative symlink resolution
+    // against a relative `--library-dir` root is exercised directly.
+    let cwd = std::env::current_dir().unwrap();
+    let rel_lib = relative_path(&cwd, &lib);
+    assert!(rel_lib.is_relative(), "{}", rel_lib.display());
+
+    let report = survey_with_library_dirs(&fixture_dir("v272"), &[rel_lib, missing], |_| {})
         .await
         .unwrap();
     let links = report.library_links.expect("library_links populated");
@@ -249,6 +254,24 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     assert_eq!(links.matched_nzbs_links, 1);
     assert_eq!(links.matched_files, 2);
     assert_eq!(links.other_mount_links, 2);
+}
+
+fn relative_path(from: &Path, to: &Path) -> PathBuf {
+    let from_parts: Vec<_> = from.components().collect();
+    let to_parts: Vec<_> = to.components().collect();
+    let common = from_parts
+        .iter()
+        .zip(&to_parts)
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut out = PathBuf::new();
+    for _ in common..from_parts.len() {
+        out.push("..");
+    }
+    for part in &to_parts[common..] {
+        out.push(part);
+    }
+    out
 }
 
 #[tokio::test]
@@ -314,7 +337,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         )
         .unwrap();
         let report = survey(tmp.path(), |_| {}).await.unwrap();
-        assert_eq!(report.offline_trusted, 1);
+        assert_eq!(report.needs_probe, 3);
         assert_eq!(report.failures.values().sum::<u64>(), 1);
     }
 
@@ -326,7 +349,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         let report = survey(tmp.path(), |_| {}).await.unwrap();
         assert_eq!(report.meta_legacy_files, 1);
         assert_eq!(report.skipped.get(&Skip::LegacyMetaFormat), Some(&1));
-        assert_eq!(report.offline_trusted, 1);
+        assert_eq!(report.needs_probe, 3);
     }
 
     // 6. Symlinked config.json or .meta inside source dir is never followed.
@@ -346,7 +369,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         fs::rename(tmp.path().join("usenet/meta/nzo-1.meta"), &real_meta).unwrap();
         symlink(&real_meta, tmp.path().join("usenet/meta/nzo-1.meta")).unwrap();
         let report = survey(tmp.path(), |_| {}).await.unwrap();
-        assert_eq!(report.offline_trusted, 1);
+        assert_eq!(report.needs_probe, 3);
         assert_eq!(report.failures.get("unreadable .meta file"), Some(&1));
     }
 }
