@@ -608,6 +608,9 @@ impl Repairs {
             ))?;
             let nzb =
                 Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
+            drop((raw, decoded));
+            // An oversized release fails before discovery reads any PAR2 article.
+            repair::check_release_size(&nzb).map_err(classify)?;
             // Covers compressed/XML buffers, parsed NZB strings and the pending stored metadata.
             let limits = Limits {
                 requests: 100_000,

@@ -32,6 +32,7 @@ aes.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
 infinidysk-vfs.workspace = true
+md-5.workspace = true
 proptest.workspace = true
 simd-yenc.workspace = true
 sqlx.workspace = true

@@ -345,6 +345,73 @@ async fn reconstruction_replaces_crc_valid_corruption_beside_a_missing_article()
 }
 
 #[tokio::test]
+async fn recovery_rows_read_during_discovery_repair_after_the_volume_disappears() {
+    let original = data(100_000);
+    let a = post("gone-a", "a.bin", &original, 1024);
+    let b = post("gone-b", "b.bin", &data(8192), 3000);
+    let index = post("gone-index", "set.par2", INDEX, 7000);
+    let volume = post(
+        "gone-volume",
+        "set.vol0+3.par2",
+        include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"),
+        7000,
+    );
+    let nzb = Arc::new(document(&[
+        ("one", &a),
+        ("two", &b),
+        ("set.par2", &index),
+        ("set.vol0+3.par2", &volume),
+    ]));
+    // Discovery probes the volume's first article; it keeps the recovery row it holds.
+    let parity = LoopbackServer::start(index.iter().chain(&volume).cloned())
+        .await
+        .unwrap();
+    let limits = Limits {
+        requests: 1000,
+        ..limits()
+    };
+    let (reader, remaining, _) = infinidysk_queue::repair::discover(
+        &client(&parity),
+        &nzb,
+        limits,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let set = infinidysk_par2::read(INDEX).set_id.unwrap();
+    let rows = reader.repair_set(set).unwrap().recovery().len();
+    assert!(rows > 0, "the probed article's recovery row is kept");
+    // Later reads find no PAR2 article and one source article missing.
+    let sources = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, article)| article.clone())
+            .chain(b),
+    )
+    .await
+    .unwrap();
+    let result = infinidysk_queue::repair::execute(
+        &client(&sources),
+        nzb,
+        Arc::new(reader),
+        set,
+        remaining,
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap_or_else(|error| panic!("{rows} buffered rows repair the slice: {error:?}"));
+    let (_, bytes) = result
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_deref() == Some(a[1].message_id.as_str()))
+        .expect("the missing article is rebuilt");
+    assert_eq!(bytes, &original[1024..2048]);
+}
+
+#[tokio::test]
 async fn repair_refuses_more_than_eight_missing_slices() {
     // One 4096-byte article per slice; nine of them are gone.
     let a = post("many-a", "a.bin", &data(100_000), 4096);
@@ -415,6 +482,29 @@ async fn repair_refuses_a_release_over_16_gb_across_recovery_sets() {
     );
 }
 
+#[test]
+fn the_release_size_limit_is_exactly_16_gb() {
+    let release = |sizes: &[u32]| {
+        let mut nzb = document(&[("one", &post("size", "a.bin", &data(1), 1))]);
+        nzb.files[0].segments = sizes
+            .iter()
+            .zip(1..)
+            .map(|(&bytes, number)| nzb::Segment {
+                id: format!("size-{number}@test"),
+                bytes,
+                number,
+            })
+            .collect();
+        infinidysk_queue::repair::check_release_size(&nzb)
+    };
+    // Four 4 GB articles are exactly 16 GB; one byte more is refused.
+    assert!(release(&[4_000_000_000; 4]).is_ok());
+    assert!(matches!(
+        release(&[4_000_000_000, 4_000_000_000, 4_000_000_000, 4_000_000_001]),
+        Err(Error::Limit("16 GB release size"))
+    ));
+}
+
 #[tokio::test]
 async fn discovery_uses_the_index_before_downloading_recovery_volumes() {
     let index = post("index", "set.par2", INDEX, 7000);
@@ -444,6 +534,95 @@ async fn discovery_uses_the_index_before_downloading_recovery_volumes() {
             .unwrap()
             .recovery()
             .is_empty()
+    );
+}
+
+/// A checksum-valid recovery packet of `set` with `length` payload bytes.
+fn recovery_packet(set: infinidysk_par2::Id, exponent: u32, length: usize) -> Vec<u8> {
+    use md5::Digest as _;
+    let mut rest = [
+        set.as_slice(),
+        b"PAR 2.0\0RecvSlic",
+        &exponent.to_le_bytes(),
+        &data(length),
+    ]
+    .concat();
+    rest.resize(rest.len().next_multiple_of(4), 0);
+    [
+        b"PAR2\0PKT".as_slice(),
+        &(32 + rest.len() as u64).to_le_bytes(),
+        &md5::Md5::digest(&rest),
+        &rest,
+    ]
+    .concat()
+}
+
+/// Issue #2147: many obfuscated recovery volumes, each a large recovery packet followed by
+/// the metadata it repeats, posted in 700 KB articles. Discovery used to charge every
+/// article read three times over and ran out of memory before it reached later sets.
+#[tokio::test]
+async fn discovery_of_many_redundant_volumes_keeps_only_what_it_needs() {
+    const VOLUMES: u32 = 80;
+    let set = infinidysk_par2::read(INDEX).set_id.unwrap();
+    let index = post("index", "obfuscated-index", INDEX, 700_000);
+    let volumes = (0..VOLUMES)
+        .map(|i| {
+            let body = [recovery_packet(set, i, 1_000_000), INDEX.to_vec()].concat();
+            post(
+                &format!("volume-{i}"),
+                &format!("obfuscated-{i}"),
+                &body,
+                700_000,
+            )
+        })
+        .collect::<Vec<_>>();
+    // Another set, in more articles than any volume, so it is read last.
+    let odd = include_bytes!("../../par2/tests/fixtures/odd.par2");
+    let late = post("late", "obfuscated-late", odd, 64);
+    let mut files = vec![("index".to_owned(), index.clone())];
+    files.extend(
+        volumes
+            .iter()
+            .enumerate()
+            .map(|(i, articles)| (format!("volume-{i}"), articles.clone())),
+    );
+    files.push(("late".to_owned(), late.clone()));
+    let nzb = document(
+        &files
+            .iter()
+            .map(|(name, articles)| (name.as_str(), articles.as_slice()))
+            .collect::<Vec<_>>(),
+    );
+    let server = LoopbackServer::start(
+        index
+            .into_iter()
+            .chain(volumes.into_iter().flatten())
+            .chain(late),
+    )
+    .await
+    .unwrap();
+    let limits = Limits {
+        requests: 1_000,
+        ..limits()
+    };
+    let (reader, remaining, _) = infinidysk_queue::repair::discover(
+        &client(&server),
+        &nzb,
+        limits,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("redundant volumes fit the discovery budget");
+    let other = infinidysk_par2::read(odd).set_id.unwrap();
+    assert!(reader.sets().contains(&set));
+    assert!(reader.sets().contains(&other), "the late set was read");
+    assert!(reader.repair_set(set).is_ok());
+    // 80 MB of volumes were read; the reader holds the capped recovery rows and metadata.
+    let held = limits.memory_bytes - remaining.memory_bytes;
+    assert_eq!(held, reader.retained_bytes());
+    assert!(
+        held <= limits.memory_bytes / 4 + 4_000_000,
+        "{held} bytes held"
     );
 }
 
@@ -1456,6 +1635,31 @@ async fn memory_limits_report_the_required_and_available_bytes() {
         "{error}"
     );
     assert_eq!(server.body_commands(), 0);
+}
+
+#[tokio::test]
+async fn discovery_feed_memory_refusal_reports_required_and_available_bytes() {
+    let index = post("mem-index", "set.par2", INDEX, 7000);
+    let nzb = document(&[("set.par2", &index)]);
+    let server = LoopbackServer::start(index).await.unwrap();
+    // Covers the article scratch and file-name list, but leaves less than `INDEX.len()`
+    // so `feed` itself fails inside the PAR2 reader with exact byte counts.
+    let error = infinidysk_queue::repair::discover(
+        &client(&server),
+        &nzb,
+        Limits {
+            memory_bytes: infinidysk_nntp::MAX_DECODED_LEN + 256,
+            ..limits()
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(error, Some(Error::Memory { required, available }) if required > available),
+        "{error:?}"
+    );
+    assert_eq!(server.body_commands(), 1);
 }
 
 #[tokio::test]

@@ -5,7 +5,7 @@ mod identity;
 mod layout;
 mod metadata;
 
-pub use execute::{Execution, execute};
+pub use execute::{Execution, check_release_size, execute};
 pub use metadata::{VerifiedSource, refresh_metadata};
 
 /// Discover verified PAR2 packets without depending on displayed NZB filenames.
@@ -56,17 +56,84 @@ async fn read_parity(
     client: &Client,
     nzb: &nzb::Nzb,
     budget: &mut Budget,
-    mut recovery: Option<(Id, usize, &mut infinidysk_par2::Rank<'_>)>,
+    recovery: Option<(Id, usize, &mut infinidysk_par2::Rank<'_>)>,
 ) -> Result<infinidysk_par2::Reader, Error> {
-    let mut reader = infinidysk_par2::Reader::default();
-    let reader_limit = budget.limits.memory_bytes / 3;
     let mut order = Vec::new();
+    let mut names = 0;
     for file in &nzb.files {
         budget.comparison()?;
         let name = file.name().to_ascii_lowercase();
         budget.metadata(name.len() + 64)?;
+        names += name.len() + 64;
         order.push((file, name));
     }
+    let reader = read_volumes(client, order, budget, recovery).await?;
+    // The sorted names are gone; the reader stays charged for what it keeps.
+    budget.limits.memory_bytes += names;
+    Ok(reader)
+}
+
+/// Charges or refunds the change in the bytes `reader` holds.
+fn settle(
+    reader: &infinidysk_par2::Reader,
+    budget: &mut Budget,
+    charged: &mut usize,
+) -> Result<(), Error> {
+    let now = reader.retained_bytes();
+    if now >= *charged {
+        budget.metadata(now - *charged)?;
+    } else {
+        budget.limits.memory_bytes += *charged - now;
+    }
+    *charged = now;
+    Ok(())
+}
+
+/// Feeds `data` to `reader` without letting it hold more than the budget has left.
+fn feed(
+    reader: &mut infinidysk_par2::Reader,
+    data: &[u8],
+    budget: &mut Budget,
+    charged: &mut usize,
+) -> Result<(), Error> {
+    let available = budget.limits.memory_bytes.saturating_sub(budget.scratch);
+    let limit = charged.saturating_add(available);
+    let result = reader.push_retained(data, limit);
+    settle(reader, budget, charged)?;
+    result.map_err(Error::from)
+}
+
+/// Ends the current volume and refunds the input the reader drops with it.
+fn end_volume(
+    reader: &mut infinidysk_par2::Reader,
+    budget: &mut Budget,
+    charged: &mut usize,
+) -> Result<(), Error> {
+    reader.end_volume();
+    settle(reader, budget, charged)?;
+    if let Some(error) = reader.memory_error() {
+        return Err(error.into());
+    }
+    Ok(())
+}
+
+async fn read_volumes(
+    client: &Client,
+    mut order: Vec<(&nzb::File, String)>,
+    budget: &mut Budget,
+    mut recovery: Option<(Id, usize, &mut infinidysk_par2::Rank<'_>)>,
+) -> Result<infinidysk_par2::Reader, Error> {
+    // Discovery keeps some recovery rows, since a provider may not serve them again, but
+    // redundant volumes must not crowd out the metadata of a set read later.
+    let mut reader = if recovery.is_none() {
+        infinidysk_par2::Reader::with_recovery_limit(
+            budget.limits.memory_bytes.saturating_sub(budget.scratch) / 4,
+        )
+    } else {
+        infinidysk_par2::Reader::default()
+    };
+    // Bytes of `reader` already charged to the budget.
+    let mut charged = 0;
     order.sort_by_key(|(file, name)| (volume_stem(name).is_some(), file.segments.len()));
     let mut indexes = HashSet::new();
     // Next packet whose recovery rows have not been added to the rank.
@@ -89,7 +156,7 @@ async fn read_parity(
         for segment in &file.segments {
             // A part missing from the NZB is a gap: packets must not span it.
             if previous.is_some_and(|number: i64| segment.number != number.saturating_add(1)) {
-                reader.end_volume();
+                end_volume(&mut reader, budget, &mut charged)?;
                 classified |= !head.is_empty();
                 head.clear();
             }
@@ -107,7 +174,7 @@ async fn read_parity(
                     | infinidysk_nntp::Error::CrcMismatch { .. }
                     | infinidysk_nntp::Error::Placement(_),
                 )) => {
-                    reader.end_volume();
+                    end_volume(&mut reader, budget, &mut charged)?;
                     classified |= !head.is_empty();
                     head.clear();
                     continue;
@@ -132,23 +199,12 @@ async fn read_parity(
                     continue;
                 }
                 parity = true;
-                if !reader.push_bounded(&head, reader_limit) {
-                    return Err(Error::Limit("PAR2 metadata"));
-                }
+                feed(&mut reader, &head, budget, &mut charged)?;
                 head.clear();
             }
             classified = true;
             if parity {
-                // Vec capacity growth and scanner packet records have separate headroom.
-                budget.metadata(
-                    body.data
-                        .len()
-                        .checked_mul(3)
-                        .ok_or(Error::Limit("PAR2 metadata"))?,
-                )?;
-                if !reader.push_bounded(&body.data, reader_limit) {
-                    return Err(Error::Limit("PAR2 metadata"));
-                }
+                feed(&mut reader, data, budget, &mut charged)?;
                 if std::mem::take(&mut probe)
                     && data.starts_with(MAGIC)
                     && let Some(set) = data.get(32..48).and_then(|set| Id::try_from(set).ok())
@@ -172,7 +228,7 @@ async fn read_parity(
                 }
             }
         }
-        reader.end_volume();
+        end_volume(&mut reader, budget, &mut charged)?;
         if recovery.is_none()
             && volume_stem(&name).is_none()
             && let Some(stem) = name.strip_suffix(".par2")

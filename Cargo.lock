@@ -1739,6 +1739,7 @@ dependencies = [
  "infinidysk-stream",
  "infinidysk-testkit",
  "infinidysk-vfs",
+ "md-5",
  "proptest",
  "quick-xml",
  "regex",
