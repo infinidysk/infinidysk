@@ -1708,6 +1708,7 @@ impl Metrics {
             if has_store && !pending.counters.is_empty() {
                 state.flushing = Some((minute_ms, pending.counters.clone()));
             }
+            drop(state);
             (pending, open)
         };
         let mut clear_flushing = ClearFlushing {
