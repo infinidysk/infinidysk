@@ -963,7 +963,15 @@ fn build_server_stats(
         day = day.saturating_add(agg.day);
     }
 
-    let mut used = HashMap::new();
+    // Reserve every configured provider UUID up front so no provider's display name can
+    // claim another provider's fallback UUID and overwrite its entry.
+    let mut used: HashMap<String, String> = providers
+        .iter()
+        .map(|p| {
+            let key = p.id.to_string();
+            (key.clone(), key)
+        })
+        .collect();
     let mut servers = BTreeMap::new();
     for provider in providers {
         let metrics_key = provider.id.to_string();
@@ -1024,8 +1032,10 @@ mod tests {
         let future_hr = utc_ms("2026-03-10T21:00:00Z");
 
         let counters = ProviderCounters {
-            // Lifetime includes pruned history (1000) + all written hourly rows (100+200+300+400+500 = 1500).
-            lifetime_bytes: vec![(format!("p.{p_id}.stream.bytes"), 2500)],
+            // Lifetime includes pruned history (1000) + all written hourly rows (100+200+300+400+500+9999 = 11499).
+            // Future row (9999) is subtracted via `future_bytes` so `total` excludes it.
+            lifetime_bytes: vec![(format!("p.{p_id}.stream.bytes"), 12_499)],
+            future_bytes: vec![(format!("p.{p_id}.stream.bytes"), 9999)],
             hourly: vec![
                 (today_hr, format!("p.{p_id}.stream.bytes"), 100),
                 (mon_hr, format!("p.{p_id}.queue.bytes"), 200),
@@ -1089,6 +1099,7 @@ mod tests {
                 (format!("p.{p1}.stream.bytes"), 1000),
                 (format!("p.{p_removed}.stream.bytes"), 700),
             ],
+            future_bytes: Vec::new(),
             hourly: vec![
                 (day1, format!("p.{p1}.stream.bytes"), 400),
                 (day1, format!("p.{p1}.stream.retrieved"), 8),
@@ -1144,6 +1155,38 @@ mod tests {
             json["servers"]["Shared"]["articles_success"]["2026-04-15"],
             0
         );
+    }
+
+    #[test]
+    fn server_stats_reserves_provider_uuids_before_display_names() {
+        let p1 = Uuid::now_v7();
+        let p2 = Uuid::now_v7();
+        let providers = vec![
+            // Pathological display name equal to another provider's UUID.
+            provider(p1, &p2.to_string(), "news1.example.invalid", true),
+            provider(p2, "", "news2.example.invalid", true),
+        ];
+        let by_key = HashMap::from([
+            (
+                p1.to_string(),
+                ProviderServerStats {
+                    total: 100,
+                    ..ProviderServerStats::default()
+                },
+            ),
+            (
+                p2.to_string(),
+                ProviderServerStats {
+                    total: 200,
+                    ..ProviderServerStats::default()
+                },
+            ),
+        ]);
+
+        let stats = build_server_stats(&providers, &by_key);
+        assert_eq!(stats.servers.len(), 2);
+        assert_eq!(stats.servers[&p1.to_string()].total, 100);
+        assert_eq!(stats.servers[&p2.to_string()].total, 200);
     }
 }
 

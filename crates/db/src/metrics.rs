@@ -111,6 +111,15 @@ pub struct Usage {
     pub open_ms: u64,
 }
 
+/// Consistent snapshot of provider lifetime bytes, future hourly bytes, and hourly usage
+/// read in one SQLite transaction for SAB `mode=server_stats`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProviderUsageSnapshot {
+    pub lifetime_bytes: Vec<(String, u64)>,
+    pub future_bytes: Vec<(String, u64)>,
+    pub hourly: Vec<(i64, String, u64)>,
+}
+
 /// A provider's circuit breaker opening.
 #[derive(Clone, Debug, PartialEq, Eq, sqlx::FromRow)]
 pub struct BreakerEvent {
@@ -351,26 +360,30 @@ impl Metrics {
             .collect())
     }
 
-    /// Lifetime bytes fetched per provider workload (`p.<provider>.<workload>.bytes`).
-    pub async fn provider_lifetime_bytes(&self) -> Result<Vec<(String, u64)>, Error> {
-        let rows: Vec<(String, i64)> = sqlx::query_as(
+    /// Provider lifetime bytes, future hourly bytes (`ts > up_to_ms`), and hourly byte +
+    /// non-cancelled attempt counters (`ts <= up_to_ms`), read in one consistent transaction.
+    pub async fn provider_usage_snapshot(
+        &self,
+        up_to_ms: i64,
+    ) -> Result<ProviderUsageSnapshot, Error> {
+        let mut tx = self.pool.begin().await?;
+        let lifetime: Vec<(String, i64)> = sqlx::query_as(
             "SELECT key, value FROM lifetime \
              WHERE key >= 'p.' AND key < 'p/' AND key LIKE '%.bytes'",
         )
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(key, value)| (key, value.cast_unsigned()))
-            .collect())
-    }
-
-    /// Hourly provider byte and non-cancelled attempt counters up to `up_to_ms`.
-    pub async fn provider_hourly_usage(
-        &self,
-        up_to_ms: i64,
-    ) -> Result<Vec<(i64, String, u64)>, Error> {
-        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+        let future: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, SUM(value) FROM counters \
+             WHERE grain = $1 AND ts > $2 \
+               AND key >= 'p.' AND key < 'p/' AND key LIKE '%.bytes' \
+             GROUP BY key",
+        )
+        .bind(Grain::Hour as i64)
+        .bind(up_to_ms)
+        .fetch_all(&mut *tx)
+        .await?;
+        let hourly: Vec<(i64, String, i64)> = sqlx::query_as(
             "SELECT ts, key, value FROM counters \
              WHERE grain = $1 AND ts <= $2 \
                AND key >= 'p.' AND key < 'p/' \
@@ -383,12 +396,23 @@ impl Metrics {
         )
         .bind(Grain::Hour as i64)
         .bind(up_to_ms)
-        .fetch_all(&self.pool)
+        .fetch_all(&mut *tx)
         .await?;
-        Ok(rows
-            .into_iter()
-            .map(|(ts, key, value)| (ts, key, value.cast_unsigned()))
-            .collect())
+        tx.commit().await?;
+        Ok(ProviderUsageSnapshot {
+            lifetime_bytes: lifetime
+                .into_iter()
+                .map(|(key, value)| (key, value.cast_unsigned()))
+                .collect(),
+            future_bytes: future
+                .into_iter()
+                .map(|(key, value)| (key, value.cast_unsigned()))
+                .collect(),
+            hourly: hourly
+                .into_iter()
+                .map(|(ts, key, value)| (ts, key, value.cast_unsigned()))
+                .collect(),
+        })
     }
 
     /// The newest finished reads.
@@ -669,23 +693,26 @@ mod tests {
             .await
             .expect("write future");
 
-        let mut lifetime = metrics.provider_lifetime_bytes().await.expect("lifetime");
-        lifetime.sort();
+        let mut snapshot = metrics
+            .provider_usage_snapshot(hour1 + MINUTE_MS)
+            .await
+            .expect("snapshot");
+        snapshot.lifetime_bytes.sort();
+        snapshot.future_bytes.sort();
+        snapshot.hourly.sort();
         assert_eq!(
-            lifetime,
+            snapshot.lifetime_bytes,
             vec![
                 (format!("p.{p}.queue.bytes"), 512),
                 (format!("p.{p}.stream.bytes"), 1280),
             ]
         );
-
-        let mut hourly = metrics
-            .provider_hourly_usage(hour1 + MINUTE_MS)
-            .await
-            .expect("hourly");
-        hourly.sort();
         assert_eq!(
-            hourly,
+            snapshot.future_bytes,
+            vec![(format!("p.{p}.stream.bytes"), 256)]
+        );
+        assert_eq!(
+            snapshot.hourly,
             vec![
                 (hour1, format!("p.{p}.health.timeout"), 1),
                 (hour1, format!("p.{p}.queue.bytes"), 512),

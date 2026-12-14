@@ -18,7 +18,7 @@ use axum::response::{IntoResponse, Response};
 use infinidysk_core::ItemId;
 use infinidysk_core::trace::Outcome;
 use infinidysk_db::metrics::{
-    BreakerEvent, Grain, Metrics as Store, Records, SessionRecord, Usage,
+    BreakerEvent, Grain, Metrics as Store, ProviderUsageSnapshot, Records, SessionRecord, Usage,
 };
 use infinidysk_health::Health;
 use infinidysk_nntp::{Client, LATENCY_BUCKETS, Phase, ProviderStats, Workload};
@@ -93,6 +93,9 @@ pub struct Metrics {
     /// Set by [`run`](Self::run) once the file is open and checked; history is off
     /// until then, and for good when it cannot be opened.
     store: OnceLock<Store>,
+    /// Coordinates SQLite commits (`write`/`prune`) with cache-miss `server_stats` reads.
+    /// Never held by `sample()` or playback paths.
+    store_sync: tokio::sync::RwLock<()>,
     /// Why CPU and memory are not reported when it is an error.
     cgroup: Result<Cgroup, String>,
     state: Mutex<Sampled>,
@@ -107,6 +110,9 @@ struct Sampled {
     pending: Pending,
     /// The minute `pending` is written as next.
     pending_minute: i64,
+    /// Counters currently being written to SQLite by `write()`, timestamped at their minute.
+    /// Kept visible to cache-hit `server_stats` readers until `store.write` finishes.
+    flushing: Option<(i64, HashMap<String, u64>)>,
     /// Counters since start at the last sample.
     last: HashMap<String, u64>,
     last_at: Option<Instant>,
@@ -1045,6 +1051,7 @@ impl Metrics {
             sources,
             path: path.to_path_buf(),
             store: OnceLock::new(),
+            store_sync: tokio::sync::RwLock::new(()),
             cgroup: Cgroup::find(),
             state: Mutex::default(),
             live: watch::channel(Arc::default()).0,
@@ -1250,9 +1257,12 @@ impl Metrics {
                 let first = pruned.is_none();
                 pruned = Some(now / HOUR_MS);
                 if let Some(store) = self.store.get() {
-                    match store.prune(now).await {
-                        Ok(()) => self.state().invalidate_server_stats_cache(),
-                        Err(error) => warn!(reason = %error, "could not prune old metrics"),
+                    {
+                        let _sync = self.store_sync.write().await;
+                        match store.prune(now).await {
+                            Ok(()) => self.state().invalidate_server_stats_cache(),
+                            Err(error) => warn!(reason = %error, "could not prune old metrics"),
+                        }
                     }
                     if (first || (now / HOUR_MS) % OPTIMIZE_HOURS == 0)
                         && let Err(error) = store.optimize().await
@@ -1683,6 +1693,8 @@ impl Metrics {
     /// Writes what is pending as the minute starting at `minute_ms`; on failure keeps it
     /// for the next try.
     async fn write(&self, minute_ms: i64) {
+        let _sync = self.store_sync.write().await;
+        let has_store = self.store.get().is_some();
         let (pending, mut events) = {
             let mut state = self.state();
             let now = now_ms();
@@ -1692,7 +1704,15 @@ impl Metrics {
                 .iter()
                 .map(|(key, o)| o.event(key, now))
                 .collect();
-            (std::mem::take(&mut state.pending), open)
+            let pending = std::mem::take(&mut state.pending);
+            if has_store && !pending.counters.is_empty() {
+                state.flushing = Some((minute_ms, pending.counters.clone()));
+            }
+            (pending, open)
+        };
+        let mut clear_flushing = ClearFlushing {
+            state: &self.state,
+            armed: true,
         };
         let Some(store) = self.store.get() else {
             return;
@@ -1710,6 +1730,8 @@ impl Metrics {
             .write(minute_ms, &counters, &pending.sessions, &events)
             .await;
         let mut state = self.state();
+        state.flushing = None;
+        clear_flushing.armed = false;
         match written {
             Ok(()) => {
                 state.invalidate_server_stats_cache();
@@ -1896,52 +1918,7 @@ impl Metrics {
         now_ms: i64,
         tz: &TimeZone,
     ) -> Result<HashMap<String, ProviderServerStats>, infinidysk_db::Error> {
-        let boundaries = calendar_boundaries(now_ms, tz);
-        let hour_bucket = now_ms.div_euclid(HOUR_MS);
-        let (mut by_provider, pending_minute, pending) = match self.store.get() {
-            None => {
-                let state = self.state();
-                (
-                    HashMap::new(),
-                    state.pending_minute,
-                    state.pending.counters.clone(),
-                )
-            }
-            Some(store) => {
-                let (cached, epoch_before) = {
-                    let state = self.state();
-                    let hit = state
-                        .cached_server_stats(boundaries, hour_bucket)
-                        .map(|by| (by, state.pending_minute, state.pending.counters.clone()));
-                    (hit, state.write_epoch)
-                };
-                if let Some(hit) = cached {
-                    hit
-                } else {
-                    let lifetime_bytes = store.provider_lifetime_bytes().await?;
-                    let hourly = store.provider_hourly_usage(now_ms).await?;
-                    let stored =
-                        aggregate_stored_stats(&lifetime_bytes, &hourly, now_ms, boundaries, tz);
-                    let mut state = self.state();
-                    state.store_server_stats_cache(
-                        epoch_before,
-                        boundaries,
-                        hour_bucket,
-                        stored.clone(),
-                    );
-                    (stored, state.pending_minute, state.pending.counters.clone())
-                }
-            }
-        };
-        apply_pending_stats(
-            &mut by_provider,
-            pending_minute,
-            &pending,
-            now_ms,
-            boundaries,
-            tz,
-        );
-        Ok(by_provider)
+        sab_server_stats_with(self.store.get(), &self.state, &self.store_sync, now_ms, tz).await
     }
 
     /// The newest finished reads of one item, unsaved ones included.
@@ -2455,11 +2432,125 @@ fn merge(sums: &mut HashMap<String, u64>, key: &str, value: u64) {
     };
 }
 
+/// Clears `Sampled::flushing` if `Metrics::write` returns early or is dropped mid-flush.
+struct ClearFlushing<'a> {
+    state: &'a Mutex<Sampled>,
+    armed: bool,
+}
+
+impl Drop for ClearFlushing<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut state = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.flushing = None;
+        }
+    }
+}
+
+async fn sab_server_stats_with(
+    store: Option<&Store>,
+    state: &Mutex<Sampled>,
+    store_sync: &tokio::sync::RwLock<()>,
+    now_ms: i64,
+    tz: &TimeZone,
+) -> Result<HashMap<String, ProviderServerStats>, infinidysk_db::Error> {
+    let boundaries = calendar_boundaries(now_ms, tz);
+    let hour_bucket = now_ms.div_euclid(HOUR_MS);
+    let lock = || state.lock().unwrap_or_else(PoisonError::into_inner);
+
+    // Fast path: cache hit or unopened store never waits on `store_sync`.
+    // When a flush is in flight, `cached` belongs to `write_epoch` (pre-commit), so
+    // `cached + flushing + pending` is exact.
+    let fast = {
+        let s = lock();
+        if store.is_none() {
+            Some((
+                HashMap::new(),
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            ))
+        } else {
+            s.cached_server_stats(boundaries, hour_bucket).map(|by| {
+                (
+                    by,
+                    s.flushing.clone(),
+                    s.pending_minute,
+                    s.pending.counters.clone(),
+                )
+            })
+        }
+    };
+
+    let (mut by_provider, flushing, pending_minute, pending) = if let Some(hit) = fast {
+        hit
+    } else {
+        // Slow path: synchronize with `write()` / `prune()` so SQLite and `pending` form
+        // one consistent snapshot with no in-flight flush.
+        let _sync = store_sync.read().await;
+        let cached = {
+            let s = lock();
+            s.cached_server_stats(boundaries, hour_bucket).map(|by| {
+                (
+                    by,
+                    s.flushing.clone(),
+                    s.pending_minute,
+                    s.pending.counters.clone(),
+                )
+            })
+        };
+        if let Some(hit) = cached {
+            hit
+        } else if let Some(store) = store {
+            let epoch_before = lock().write_epoch;
+            let snapshot = store.provider_usage_snapshot(now_ms).await?;
+            let stored = aggregate_stored_stats(&snapshot, now_ms, boundaries, tz);
+            let mut s = lock();
+            s.store_server_stats_cache(epoch_before, boundaries, hour_bucket, stored.clone());
+            (
+                stored,
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            )
+        } else {
+            let s = lock();
+            (
+                HashMap::new(),
+                s.flushing.clone(),
+                s.pending_minute,
+                s.pending.counters.clone(),
+            )
+        }
+    };
+
+    if let Some((flushing_minute, flushing_counters)) = flushing {
+        apply_pending_stats(
+            &mut by_provider,
+            flushing_minute,
+            &flushing_counters,
+            now_ms,
+            boundaries,
+            tz,
+        );
+    }
+    apply_pending_stats(
+        &mut by_provider,
+        pending_minute,
+        &pending,
+        now_ms,
+        boundaries,
+        tz,
+    );
+    Ok(by_provider)
+}
+
 /// Counter snapshots needed by SAB `mode=server_stats` (used by unit tests and aggregation).
 #[cfg(test)]
 #[derive(Default)]
 pub(crate) struct ProviderCounters {
     pub lifetime_bytes: Vec<(String, u64)>,
+    pub future_bytes: Vec<(String, u64)>,
     pub hourly: Vec<(i64, String, u64)>,
     pub pending_minute: i64,
     pub pending: HashMap<String, u64>,
@@ -2548,14 +2639,13 @@ fn add_timed_counter(
 }
 
 fn aggregate_stored_stats(
-    lifetime_bytes: &[(String, u64)],
-    hourly: &[(i64, String, u64)],
+    snapshot: &ProviderUsageSnapshot,
     now_ms: i64,
     boundaries: CalendarBoundaries,
     tz: &TimeZone,
 ) -> HashMap<String, ProviderServerStats> {
     let mut by_key: HashMap<String, ProviderServerStats> = HashMap::new();
-    for (key, value) in lifetime_bytes {
+    for (key, value) in &snapshot.lifetime_bytes {
         if *value == 0 {
             continue;
         }
@@ -2564,7 +2654,17 @@ fn aggregate_stored_stats(
             agg.total = agg.total.saturating_add(*value);
         }
     }
-    for (ts, key, value) in hourly {
+    for (key, value) in &snapshot.future_bytes {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, ProviderCounter::Bytes)) = parse_provider_counter(key)
+            && let Some(agg) = by_key.get_mut(provider)
+        {
+            agg.total = agg.total.saturating_sub(*value);
+        }
+    }
+    for (ts, key, value) in &snapshot.hourly {
         if *value == 0 || *ts > now_ms {
             continue;
         }
@@ -2592,6 +2692,9 @@ fn apply_pending_stats(
     if pending_ts > now_ms {
         return;
     }
+    // Align to the same UTC hour bucket `Store::write` persists in `counters`, so
+    // fractional-offset zones do not shift usage across midnight when flushed.
+    let pending_hour = pending_ts - pending_ts.rem_euclid(HOUR_MS);
     for (key, value) in pending {
         if *value == 0 {
             continue;
@@ -2601,7 +2704,7 @@ fn apply_pending_stats(
             if kind == ProviderCounter::Bytes {
                 agg.total = agg.total.saturating_add(*value);
             }
-            add_timed_counter(agg, pending_ts, kind, *value, boundaries, tz);
+            add_timed_counter(agg, pending_hour, kind, *value, boundaries, tz);
         }
     }
 }
@@ -2613,13 +2716,12 @@ pub(crate) fn aggregate_provider_stats(
     tz: &TimeZone,
 ) -> HashMap<String, ProviderServerStats> {
     let boundaries = calendar_boundaries(now_ms, tz);
-    let mut by_key = aggregate_stored_stats(
-        &counters.lifetime_bytes,
-        &counters.hourly,
-        now_ms,
-        boundaries,
-        tz,
-    );
+    let snapshot = ProviderUsageSnapshot {
+        lifetime_bytes: counters.lifetime_bytes.clone(),
+        future_bytes: counters.future_bytes.clone(),
+        hourly: counters.hourly.clone(),
+    };
+    let mut by_key = aggregate_stored_stats(&snapshot, now_ms, boundaries, tz);
     apply_pending_stats(
         &mut by_key,
         counters.pending_minute,
@@ -4685,5 +4787,205 @@ mod tests {
         // A slow read started at the old epoch must not overwrite the cache after invalidation.
         state.store_server_stats_cache(epoch, b1, 10, data);
         assert_eq!(state.cached_server_stats(b1, 10), None);
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_preserves_usage_across_concurrent_flush() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-flush-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Arc::new(Store::open(&path).await.expect("open"));
+        let tz = TimeZone::UTC;
+        let now = "2026-04-15T12:10:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        // Initial persisted row: 1000 bytes.
+        store
+            .write(now - 2 * MINUTE_MS, &[(key.clone(), 1000)], &[], &[])
+            .await
+            .expect("write initial");
+
+        let state = Arc::new(Mutex::new(Sampled::default()));
+        let store_sync = Arc::new(tokio::sync::RwLock::new(()));
+
+        // Populate cache at epoch 0 (1000 bytes).
+        let first = sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz)
+            .await
+            .expect("first read");
+        assert_eq!(first[&p].total, 1000);
+
+        // Simulate `Metrics::write()` mid-flush: write lock held, 250 bytes in `flushing`,
+        // 50 newer bytes in `pending`, not yet committed to SQLite.
+        let write_guard = store_sync.write().await;
+        {
+            let mut s = state.lock().unwrap();
+            s.flushing = Some((now - MINUTE_MS, HashMap::from([(key.clone(), 250)])));
+            s.pending_minute = now;
+            s.pending.add(&key, 50);
+        }
+
+        // Cache-hit reader sees cached (1000) + flushing (250) + pending (50) = 1300 without blocking.
+        let during_hit = sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz)
+            .await
+            .expect("hit during flush");
+        assert_eq!(during_hit[&p].total, 1300);
+        assert_eq!(during_hit[&p].day, 1300);
+
+        // Force a cache miss while the flush is still in flight; reader must wait on `store_sync`
+        // rather than reading pre-commit SQLite without the flushing minute.
+        state.lock().unwrap().server_stats_cache = None;
+        let reader = tokio::spawn({
+            let store = Arc::clone(&store);
+            let state = Arc::clone(&state);
+            let store_sync = Arc::clone(&store_sync);
+            let tz = tz.clone();
+            async move {
+                sab_server_stats_with(Some(store.as_ref()), &state, &store_sync, now, &tz).await
+            }
+        });
+        tokio::task::yield_now().await;
+        assert!(!reader.is_finished());
+
+        // Commit the flushed minute and release the write lock.
+        store
+            .write(now - MINUTE_MS, &[(key, 250)], &[], &[])
+            .await
+            .expect("commit flush");
+        {
+            let mut s = state.lock().unwrap();
+            s.flushing = None;
+            s.invalidate_server_stats_cache();
+        }
+        drop(write_guard);
+
+        // Cache-miss reader resumes after commit and observes committed 1250 + pending 50 = 1300.
+        let after = reader
+            .await
+            .expect("reader joined")
+            .expect("post-flush read");
+        assert_eq!(after[&p].total, 1300);
+        assert_eq!(after[&p].day, 1300);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_excludes_future_written_rows_from_total_until_now_catches_up() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-future-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::UTC;
+        let hour1 = "2026-04-15T10:00:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let future_hour = hour1 + 2 * HOUR_MS;
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        // Write both a current hour and a future hour through the real SQLite write path
+        // (which adds both to `lifetime`).
+        store
+            .write(hour1, &[(key.clone(), 1000)], &[], &[])
+            .await
+            .expect("write hour1");
+        store
+            .write(future_hour, &[(key.clone(), 256)], &[], &[])
+            .await
+            .expect("write future");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+
+        // Before `future_hour`, both `total` and `day` exclude the future 256 bytes.
+        let before =
+            sab_server_stats_with(Some(&store), &state, &store_sync, hour1 + MINUTE_MS, &tz)
+                .await
+                .expect("before future");
+        assert_eq!(before[&p].total, 1000);
+        assert_eq!(before[&p].day, 1000);
+
+        // Once wall clock passes `future_hour` (new hour bucket invalidates cache), both include it.
+        let after = sab_server_stats_with(
+            Some(&store),
+            &state,
+            &store_sync,
+            future_hour + MINUTE_MS,
+            &tz,
+        )
+        .await
+        .expect("after future");
+        assert_eq!(after[&p].total, 1256);
+        assert_eq!(after[&p].day, 1256);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_pending_and_persisted_agree_in_fractional_offset_zone() {
+        let path =
+            std::env::temp_dir().join(format!("infinidysk-metrics-ist-{}.sqlite", Uuid::new_v4()));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::get("Asia/Kolkata").unwrap(); // UTC+05:30
+        // 2026-04-16 00:15 IST = 2026-04-15 18:45 UTC; UTC hour bucket is 18:00 UTC (23:30 IST, Apr 15).
+        let minute_ms = "2026-04-15T18:45:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = minute_ms;
+            s.pending.add(&key, 500);
+        }
+        let while_pending =
+            sab_server_stats_with(Some(&store), &state, &store_sync, minute_ms, &tz)
+                .await
+                .expect("while pending");
+
+        store
+            .write(minute_ms, &[(key, 500)], &[], &[])
+            .await
+            .expect("persist");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let after_flush = sab_server_stats_with(Some(&store), &state, &store_sync, minute_ms, &tz)
+            .await
+            .expect("after flush");
+
+        assert_eq!(while_pending, after_flush);
+        assert_eq!(after_flush[&p].daily.get("2026-04-15").copied(), Some(500));
+        assert_eq!(after_flush[&p].day, 0);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
     }
 }
