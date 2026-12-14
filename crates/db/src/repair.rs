@@ -653,7 +653,7 @@ impl Db {
                         || existing[0].1 != source.generation
                         || &existing[0].2 != descriptor
                     {
-                        tx.rollback().await?;
+                        let _ = tx.rollback().await;
                         return Err(Error::RepairConflict);
                     }
                     continue;
