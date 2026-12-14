@@ -1089,9 +1089,11 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some(current) = current else {
+                tx.rollback().await?;
                 return Ok(false);
             };
             let Some(next) = update(&current) else {
+                tx.rollback().await?;
                 return Ok(false);
             };
             sqlx::query("UPDATE config SET value = $2 WHERE key = $1")
@@ -1308,5 +1310,47 @@ mod tests {
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
+    }
+
+    #[tokio::test]
+    async fn update_config_entry_releases_write_lock_before_returning_false() {
+        let db = Db::connect("sqlite::memory:").await.expect("connect");
+        db.write_config(&[("present", "1")], &[])
+            .await
+            .expect("seed");
+        // Hold a second connection with `busy_timeout = 0` so an un-awaited rollback on the
+        // first connection immediately surfaces as a lock error instead of waiting or reusing
+        // the same connection.
+        let Pool::Sqlite(pool) = &db.pool else {
+            unreachable!("the test opens SQLite");
+        };
+        let mut other = pool.acquire().await.expect("second connection");
+        sqlx::query("PRAGMA busy_timeout = 0")
+            .execute(&mut *other)
+            .await
+            .expect("disable busy timeout");
+
+        for _ in 0..200 {
+            assert!(
+                !db.update_config_entry("missing", |_| Some("v".into()))
+                    .await
+                    .expect("missing entry")
+            );
+            sqlx::query("BEGIN IMMEDIATE; ROLLBACK;")
+                .execute(&mut *other)
+                .await
+                .expect("write after missing entry");
+            assert!(
+                !db.update_config_entry("present", |_| None)
+                    .await
+                    .expect("declined update")
+            );
+            sqlx::query("BEGIN IMMEDIATE; ROLLBACK;")
+                .execute(&mut *other)
+                .await
+                .expect("write after declined update");
+        }
+        drop(other);
+        db.close().await;
     }
 }

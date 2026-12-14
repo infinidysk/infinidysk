@@ -437,7 +437,7 @@ impl Db {
                 let stale: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM repair_jobs WHERE id = $1 AND ", stale_coverage!(), ")"))
                     .bind(id).fetch_one(&mut *tx).await?;
                 if !stale { tx.rollback().await?; return Ok(Some(id)); }
-                if count >= QUEUE_CAPACITY { return Err(Error::RepairQueueFull); }
+                if count >= QUEUE_CAPACITY { tx.rollback().await?; return Err(Error::RepairQueueFull); }
                 sqlx::query("UPDATE repair_jobs SET state = 0, attempts = 0, updated_at = $2, next_at = $2, reason = '', outcome = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, verified_bytes = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1")
                     .bind(id).bind(now).execute(&mut *tx).await?;
                 tx.commit().await?;

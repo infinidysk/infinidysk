@@ -403,6 +403,8 @@ impl Db {
                 // Usually history keeps it; a no-op then.
                 release_nzb!(self, tx, blob);
                 tx.commit().await?;
+            } else {
+                tx.rollback().await?;
             }
             queued.is_some()
         });

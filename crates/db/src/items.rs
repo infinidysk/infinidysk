@@ -164,8 +164,14 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             match stored {
-                None => Guarded::NotFound,
-                Some(stored) if stored != state as i16 => Guarded::LeftState,
+                None => {
+                    tx.rollback().await?;
+                    Guarded::NotFound
+                }
+                Some(stored) if stored != state as i16 => {
+                    tx.rollback().await?;
+                    Guarded::LeftState
+                }
                 Some(_) => {
                     delete_subtree!(self, tx, id.0);
                     tx.commit().await?;
@@ -205,6 +211,7 @@ impl Db {
                 tx.commit().await?;
                 removed
             } else {
+                tx.rollback().await?;
                 0
             };
             if removed > 0 {
@@ -246,6 +253,8 @@ impl Db {
             if matches {
                 delete_subtree!(self, tx, id.0);
                 tx.commit().await?;
+            } else {
+                tx.rollback().await?;
             }
             matches
         });
