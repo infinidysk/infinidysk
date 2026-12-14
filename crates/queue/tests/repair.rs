@@ -2125,3 +2125,468 @@ async fn rejected_candidates_release_temporary_layout_memory() {
     .unwrap();
     assert_eq!(resolved.len(), 2);
 }
+
+/// Minimal PAR2 GF(2^16) encoder for generating multi-volume 8-slice test fixtures without
+/// calling an external `par2` binary.
+fn build_par2_fixture(
+    name: &str,
+    slice_size: usize,
+    blocks: &[Vec<u8>],
+    repeat: usize,
+    exponents: &[u32],
+) -> (Vec<u8>, infinidysk_par2::Id, Vec<u8>, Vec<Vec<u8>>) {
+    use md5::Digest as _;
+
+    // GF(2^16) with PAR2 polynomial 0x1100B.
+    let mut exp = vec![0u16; 65_535];
+    let mut log = vec![0u16; 65_536];
+    let mut v = 1u32;
+    for (i, slot) in exp.iter_mut().enumerate() {
+        *slot = u16::try_from(v).expect("field value fits u16");
+        log[usize::from(*slot)] = u16::try_from(i).expect("log fits u16");
+        v <<= 1;
+        if (v & 0x10000) != 0 {
+            v ^= 0x1100B;
+        }
+    }
+    let mul = |a: u16, b: u16| -> u16 {
+        if a == 0 || b == 0 {
+            0
+        } else {
+            exp[(usize::from(log[usize::from(a)]) + usize::from(log[usize::from(b)])) % 65_535]
+        }
+    };
+    let pow = |base: u16, e: u32| -> u16 {
+        exp[(usize::from(log[usize::from(base)]) * usize::try_from(e).expect("fits usize"))
+            % 65_535]
+    };
+    let constants: Vec<u16> = (1usize..65_535)
+        .filter(|&k| k % 3 != 0 && k % 5 != 0 && k % 17 != 0 && k % 257 != 0)
+        .take(blocks.len())
+        .map(|k| exp[k])
+        .collect();
+
+    let mut file_bytes = Vec::with_capacity(blocks.len() * slice_size);
+    let mut ifsc_body = Vec::new();
+    for block in blocks {
+        assert_eq!(block.len() * repeat, slice_size);
+        let start = file_bytes.len();
+        for _ in 0..repeat {
+            file_bytes.extend_from_slice(block);
+        }
+        let slice = infinidysk_par2::Slice::checksum(slice_size as u64, &file_bytes[start..])
+            .expect("slice matches slice_size");
+        ifsc_body.extend_from_slice(&slice.md5);
+        ifsc_body.extend_from_slice(&slice.crc32.to_le_bytes());
+    }
+    let hash_16k = infinidysk_par2::hash_16k(&file_bytes);
+    let file_md5: [u8; 16] = md5::Md5::digest(&file_bytes).into();
+    let length = file_bytes.len() as u64;
+    let file_id: infinidysk_par2::Id =
+        md5::Md5::digest([hash_16k.as_slice(), &length.to_le_bytes(), name.as_bytes()].concat())
+            .into();
+
+    let main_body = [
+        (slice_size as u64).to_le_bytes().as_slice(),
+        &1u32.to_le_bytes(),
+        &file_id,
+    ]
+    .concat();
+    let set_id: infinidysk_par2::Id = md5::Md5::digest(&main_body).into();
+
+    let wrap = |kind: &[u8; 16], body: &[u8]| -> Vec<u8> {
+        let mut rest = [set_id.as_slice(), kind, body].concat();
+        rest.resize(rest.len().next_multiple_of(4), 0);
+        [
+            b"PAR2\0PKT".as_slice(),
+            &(32 + rest.len() as u64).to_le_bytes(),
+            &md5::Md5::digest(&rest),
+            &rest,
+        ]
+        .concat()
+    };
+
+    let desc_body = [
+        file_id.as_slice(),
+        &file_md5,
+        &hash_16k,
+        &length.to_le_bytes(),
+        name.as_bytes(),
+    ]
+    .concat();
+    let ifsc_full = [file_id.as_slice(), &ifsc_body].concat();
+    let index = [
+        wrap(b"PAR 2.0\0Main\0\0\0\0", &main_body),
+        wrap(b"PAR 2.0\0FileDesc", &desc_body),
+        wrap(b"PAR 2.0\0IFSC\0\0\0\0", &ifsc_full),
+    ]
+    .concat();
+
+    let block_len = blocks[0].len();
+    let recovery = exponents
+        .iter()
+        .map(|&exponent| {
+            let mut row_block = vec![0u8; block_len];
+            for (i, block) in blocks.iter().enumerate() {
+                let coeff = pow(constants[i], exponent);
+                for (out, inp) in row_block
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(block.as_chunks::<2>().0)
+                {
+                    let word = u16::from_le_bytes(*inp);
+                    let prod = mul(word, coeff).to_le_bytes();
+                    out[0] ^= prod[0];
+                    out[1] ^= prod[1];
+                }
+            }
+            let mut body = Vec::with_capacity(4 + slice_size);
+            body.extend_from_slice(&exponent.to_le_bytes());
+            for _ in 0..repeat {
+                body.extend_from_slice(&row_block);
+            }
+            wrap(b"PAR 2.0\0RecvSlic", &body)
+        })
+        .collect();
+    (file_bytes, set_id, index, recovery)
+}
+
+/// PR 2 acceptance: realistic multi-volume reconstruction of 8 missing 8 MiB slices
+/// (64 MiB of recovery parity across 4 `.vol` files, 700 KiB articles crossing slice
+/// boundaries) succeeds inside the 256 MB budget and never re-probes non-PAR2 files.
+#[tokio::test]
+async fn multi_volume_eight_slice_reconstruction_fits_within_256_mb_and_skips_non_par2_files() {
+    const BLOCK: usize = 65_536;
+    const REPEAT: usize = 128; // 8 MiB slices (8,388,608 bytes)
+    const SLICE: usize = BLOCK * REPEAT;
+    const ARTICLE: usize = 716_800; // 700 KiB standard Usenet article
+
+    let blocks: Vec<Vec<u8>> = (0..9usize)
+        .map(|s| {
+            (0..BLOCK)
+                .map(|i| (i * (s * 2 + 17) + s * 31 + 5).to_le_bytes()[0])
+                .collect()
+        })
+        .collect();
+    let (original, set_id, index_bytes, rec_packets) = build_par2_fixture(
+        "video.bin",
+        SLICE,
+        &blocks,
+        REPEAT,
+        &(0..8).collect::<Vec<_>>(),
+    );
+
+    let source_articles = post("mv-src", "video.bin", &original, ARTICLE);
+    let index_articles = post("mv-idx", "release.par2", &index_bytes, ARTICLE);
+    let nfo_articles = post("mv-nfo", "release.nfo", b"release info text", 17);
+    let nfo_id = nfo_articles[0].message_id.clone();
+
+    // 4 `.vol` files holding 2 recovery slices (16 MiB) each plus repeated metadata.
+    let mut vol_articles = Vec::new();
+    for (v, pair) in rec_packets.chunks(2).enumerate() {
+        let mut vol_bytes = Vec::with_capacity(pair[0].len() + pair[1].len() + index_bytes.len());
+        vol_bytes.extend_from_slice(&pair[0]);
+        vol_bytes.extend_from_slice(&pair[1]);
+        vol_bytes.extend_from_slice(&index_bytes);
+        vol_articles.push((
+            format!("release.vol{:02}+02.par2", v * 2),
+            post(
+                &format!("mv-vol-{v}"),
+                &format!("release.vol{:02}+02.par2", v * 2),
+                &vol_bytes,
+                ARTICLE,
+            ),
+        ));
+    }
+
+    // Drop one interior article inside each of slices 1..=8 (8 missing slices total).
+    let missing_indices: std::collections::HashSet<usize> = (1..=8usize)
+        .map(|s| (s * SLICE + SLICE / 2) / ARTICLE)
+        .collect();
+    assert_eq!(missing_indices.len(), 8);
+
+    let mut nzb_entries: Vec<(&str, &[infinidysk_testkit::Article])> = vec![
+        ("video.bin", &source_articles),
+        ("release.nfo", &nfo_articles),
+        ("release.par2", &index_articles),
+    ];
+    for (name, articles) in &vol_articles {
+        nzb_entries.push((name.as_str(), articles.as_slice()));
+    }
+    let nzb = Arc::new(document(&nzb_entries));
+
+    let served = source_articles
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !missing_indices.contains(i))
+        .map(|(_, a)| a.clone())
+        .chain(nfo_articles.clone())
+        .chain(index_articles.clone())
+        .chain(vol_articles.iter().flat_map(|(_, a)| a.iter().cloned()));
+    let server = LoopbackServer::start(served).await.unwrap();
+    let nntp = client(&server);
+
+    // Budget matching the 256 MB worker cap minus NZB/worker overhead (~240 MB).
+    let budget_limits = Limits {
+        requests: 10_000,
+        decoded_bytes: 10_000_000_000,
+        memory_bytes: 240_000_000,
+        comparisons: 10_000_000,
+        retained_bytes: 4_000_000_000,
+    };
+    let (reader, parity, remaining, _) = infinidysk_queue::repair::discover_with_parity(
+        &nntp,
+        &nzb,
+        budget_limits,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("discovery succeeds within 256 MB");
+    let nfo_after_discovery = server.body_counts().get(&nfo_id).copied().unwrap_or(0);
+    assert_eq!(nfo_after_discovery, 1, "discovery classifies the .nfo once");
+
+    let context = infinidysk_queue::repair::Context {
+        parity: Some(Arc::new(parity)),
+        ..infinidysk_queue::repair::Context::default()
+    };
+    let result = infinidysk_queue::repair::execute(
+        &nntp,
+        nzb,
+        Arc::new(reader),
+        set_id,
+        remaining,
+        false,
+        context,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("8 missing 8 MiB slices reconstruct cleanly within 256 MB");
+
+    // Non-PAR2 `.nfo` was never re-probed during supplemental recovery.
+    assert_eq!(
+        server.body_counts().get(&nfo_id).copied().unwrap_or(0),
+        nfo_after_discovery + 1,
+        "only source resolution inspects the .nfo; supplemental recovery skips it"
+    );
+    // Every missing article is reconstructed with exact original bytes.
+    for &idx in &missing_indices {
+        let id = source_articles[idx].message_id.as_str();
+        let (_, bytes) = result
+            .patches
+            .iter()
+            .find(|(patch, _)| patch.source.message_id.as_deref() == Some(id))
+            .unwrap_or_else(|| panic!("missing article {idx} was rebuilt"));
+        let start = idx * ARTICLE;
+        let end = (start + ARTICLE).min(original.len());
+        assert_eq!(bytes.as_slice(), &original[start..end]);
+    }
+}
+
+/// Cross-boundary articles overlapping multiple slices are accounted accurately in Pass 4,
+/// and a budget below the Pass 4 peak fails before fetching supplemental parity.
+#[tokio::test]
+async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_budget() {
+    let original = data(100_000);
+    // 5,000-byte articles cross 4,096-byte slice boundaries.
+    let a = post("xb-a", "a.bin", &original, 5_000);
+    let b = post("xb-b", "b.bin", &data(8192), 3_000);
+    let index = post("xb-index", "set.par2", INDEX, 7000);
+    let volume = post(
+        "xb-vol",
+        "set.vol0+3.par2",
+        include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"),
+        7000,
+    );
+    let vol_id = volume[0].message_id.clone();
+    // Article 1 spans bytes 5,000..10,000 (crossing slices 1 and 2, overlapping articles 0, 1, 2).
+    let missing_id = a[1].message_id.clone();
+    let nzb = Arc::new(document(&[
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("set.par2", &index),
+        ("set.vol0+3.par2", &volume),
+    ]));
+    let server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, art)| art.clone())
+            .chain(b)
+            .chain(index)
+            .chain(volume),
+    )
+    .await
+    .unwrap();
+    let nntp = client(&server);
+    let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
+    let reader = Arc::new(metadata());
+
+    // First prove a tight budget below `pass4_min` (needs MAX_DECODED_LEN + pass4_peak + cached)
+    // fails cleanly with `Error::Memory` before requesting the supplemental volume.
+    let tight = Limits {
+        memory_bytes: infinidysk_nntp::MAX_DECODED_LEN + 10_000,
+        ..limits()
+    };
+    let err = infinidysk_queue::repair::execute(
+        &nntp,
+        Arc::clone(&nzb),
+        Arc::clone(&reader),
+        set_id,
+        tight,
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(err, Some(Error::Memory { required, available }) if required > available),
+        "{err:?}"
+    );
+    assert_eq!(
+        server.body_counts().get(&vol_id).copied().unwrap_or(0),
+        0,
+        "Pass 4 peak check refuses before reading supplemental parity"
+    );
+
+    // With full budget, all cross-boundary articles rebuild with exact bytes.
+    let result = infinidysk_queue::repair::execute(
+        &nntp,
+        nzb,
+        reader,
+        set_id,
+        limits(),
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let (_, rebuilt) = result
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_deref() == Some(missing_id.as_str()))
+        .expect("cross-boundary missing article rebuilt");
+    assert_eq!(rebuilt.as_slice(), &original[5_000..10_000]);
+}
+
+/// Large advertised yEnc `total` part counts during batched resolution fit inside
+/// `admit_reads` headroom without exhausting memory.
+#[tokio::test]
+async fn batched_resolution_handles_large_advertised_part_totals() {
+    let original = data(100_000);
+    let a = post("total-a", "a.bin", &original, 7000);
+    let b = post("total-b", "b.bin", &data(8192), 3000);
+    // A noise posting whose yEnc header advertises 25,000 parts while the NZB lists only 2.
+    let mut noise = post("total-noise", "noise.bin", &[0xaa; 64], 32);
+    for art in &mut noise {
+        let needle = b"total=2 ";
+        let pos = art
+            .wire
+            .windows(needle.len())
+            .position(|w| w == needle)
+            .expect("yEnc header has total=2");
+        art.wire
+            .splice(pos..pos + needle.len(), b"total=25000 ".iter().copied());
+    }
+    let nzb = document(&[("noise.bin", &noise), ("a.bin", &a), ("b.bin", &b)]);
+    let server = LoopbackServer::start(noise.into_iter().chain(a).chain(b))
+        .await
+        .unwrap();
+    let reader = metadata();
+    let set = reader
+        .repair_set(infinidysk_par2::read(INDEX).set_id.unwrap())
+        .unwrap();
+    let resolved = resolve(
+        &client(&server),
+        &nzb,
+        &set,
+        limits(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("admit_reads leaves headroom for Slots::grow(25_000)");
+    assert_eq!(resolved.len(), 2);
+}
+
+/// Supplemental recovery rejects a conflicting recovery row even when discovery dropped
+/// the original row under its recovery cap.
+#[tokio::test]
+async fn supplemental_recovery_rejects_conflicting_rows_against_discovery() {
+    use md5::Digest as _;
+    let original = data(100_000);
+    let a = post("conf-a", "a.bin", &original, 7000);
+    let b = post("conf-b", "b.bin", &data(8192), 3000);
+    let index = post("conf-idx", "set.par2", INDEX, 7000);
+    let volume_bytes = include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2");
+    let vol_good = post("conf-vol0", "set.vol0+3.par2", volume_bytes, 7000);
+    let mut bad_vol_bytes = volume_bytes.to_vec();
+    // Flip a byte in the first recovery packet's payload and rehash its MD5.
+    let rec_pos = bad_vol_bytes
+        .windows(16)
+        .position(|w| w == b"PAR 2.0\0RecvSlic")
+        .unwrap()
+        - 48;
+    let rec_len = usize::try_from(u64::from_le_bytes(
+        bad_vol_bytes[rec_pos + 8..rec_pos + 16].try_into().unwrap(),
+    ))
+    .unwrap();
+    bad_vol_bytes[rec_pos + 68] ^= 0xff;
+    let digest: [u8; 16] = md5::Md5::digest(&bad_vol_bytes[rec_pos + 32..rec_pos + rec_len]).into();
+    bad_vol_bytes[rec_pos + 16..rec_pos + 32].copy_from_slice(&digest);
+    let vol_bad = post("conf-vol1", "set.vol3+3.par2", &bad_vol_bytes, 7000);
+
+    let nzb = Arc::new(document(&[
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("set.par2", &index),
+        ("set.vol0+3.par2", &vol_good),
+        ("set.vol3+3.par2", &vol_bad),
+    ]));
+    // Remove 2 articles in different slices so supplemental recovery must read both volumes.
+    let server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1 && i != 4)
+            .map(|(_, art)| art.clone())
+            .chain(b)
+            .chain(index)
+            .chain(vol_good)
+            .chain(vol_bad),
+    )
+    .await
+    .unwrap();
+    let nntp = client(&server);
+    let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
+    // Seed a Reader with discovery cap 0 that already saw `vol_good`'s row 0 and dropped it.
+    let mut reader = Reader::with_recovery_limit(0);
+    reader.push(INDEX);
+    reader.end_volume();
+    reader.push(volume_bytes);
+    reader.end_volume();
+    assert!(reader.repair_set(set_id).unwrap().recovery().is_empty());
+
+    let err = infinidysk_queue::repair::execute(
+        &nntp,
+        nzb,
+        Arc::new(reader),
+        set_id,
+        limits(),
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(
+            err,
+            Some(Error::Content(infinidysk_par2::Error::Invalid(
+                "conflicting recovery slices"
+            )))
+        ),
+        "{err:?}"
+    );
+}

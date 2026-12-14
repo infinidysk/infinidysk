@@ -2750,3 +2750,252 @@ async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
     drop(client);
     f.close().await;
 }
+
+#[tokio::test]
+async fn multi_set_repair_accounts_for_retained_patches_and_rolls_back_atomically_on_memory_limit()
+{
+    use std::time::Duration;
+
+    use infinidysk_core::{FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
+    use infinidysk_db::Item;
+    use infinidysk_nntp::{
+        Downloads, Endpoint, MAX_DECODED_LEN, Pool, PoolConfig, Provider, TlsMode,
+    };
+    use infinidysk_testkit::{LoopbackServer, post};
+    use tokio::sync::watch;
+
+    const SET1_INDEX: &[u8] = include_bytes!("../../../par2/tests/fixtures/set.par2");
+    const SET1_VOL: &[u8] = include_bytes!("../../../par2/tests/fixtures/set.vol0+3.par2");
+    const SET2_INDEX: &[u8] = include_bytes!("../../../par2/tests/fixtures/odd.par2");
+    const SET2_VOL: &[u8] = include_bytes!("../../../par2/tests/fixtures/odd.vol5+3.par2");
+
+    let make_bytes = |len: usize| -> Vec<u8> {
+        (0..len)
+            .map(|i: usize| (i * 31 + i / 251).to_le_bytes()[0])
+            .collect()
+    };
+
+    let f = Fixture::new().await;
+    // Set 1 (`set.par2`, 4096 B slices): `a.bin` (100 KB, 12 288 B aligned articles, article 1
+    // missing -> 3 slices, 1 retained 12 288 B patch) + `b.bin` (1 article).
+    let a_bytes = make_bytes(100_000);
+    let b_bytes = make_bytes(8_192);
+    let a = post("ms-a", "a.bin", &a_bytes, 12_288);
+    let b = post("ms-b", "b.bin", &b_bytes, 8_192);
+    let idx1 = post("ms-idx1", "set1.par2", SET1_INDEX, 7_000);
+    let vol1 = post("ms-vol1", "set1.vol0+3.par2", SET1_VOL, 7_000);
+
+    // Set 2 (`odd.par2`, 128 B slices): many small articles so Set 2's layout working set
+    // exceeds Set 1's temporary peak, putting Set 2 over budget specifically because Set 1's
+    // retained 12 288 B patch reduced `limits.memory_bytes`.
+    let odd_index = infinidysk_par2::read(SET2_INDEX);
+    let mut odd_files = Vec::new();
+    for (i, file) in odd_index.files.iter().enumerate() {
+        let len = usize::try_from(file.length).unwrap();
+        let bytes = make_bytes(len);
+        odd_files.push((
+            format!("odd-{i}.bin"),
+            post(&format!("ms-odd-{i}"), &format!("odd-{i}.bin"), &bytes, 2),
+        ));
+    }
+    let idx2 = post("ms-idx2", "set2.par2", SET2_INDEX, 7_000);
+    let vol2 = post("ms-vol2", "set2.vol5+3.par2", SET2_VOL, 7_000);
+
+    let missing_a = a[1].message_id.clone();
+    let missing_odd = odd_files[0].1[64].message_id.clone();
+    let xml = {
+        let mut out = String::from("<nzb>");
+        let mut all: Vec<(&str, &[infinidysk_testkit::Article])> = vec![
+            ("a.bin", &a),
+            ("b.bin", &b),
+            ("set1.par2", &idx1),
+            ("set1.vol0+3.par2", &vol1),
+            ("set2.par2", &idx2),
+            ("set2.vol5+3.par2", &vol2),
+        ];
+        for (name, arts) in &odd_files {
+            all.push((name.as_str(), arts.as_slice()));
+        }
+        for (name, arts) in all {
+            use std::fmt::Write as _;
+            let _ = write!(out, "<file subject=\"{name}\"><segments>");
+            for (i, art) in arts.iter().enumerate() {
+                let _ = write!(
+                    out,
+                    "<segment bytes=\"12288\" number=\"{}\">{}</segment>",
+                    i + 1,
+                    art.message_id
+                );
+            }
+            out.push_str("</segments></file>");
+        }
+        out.push_str("</nzb>");
+        out
+    };
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: a
+                .iter()
+                .enumerate()
+                .map(|(i, art)| Segment {
+                    id: art.message_id.clone(),
+                    size: if i == a.len() - 1 {
+                        u32::try_from(a_bytes.len() - i * 12_288).unwrap()
+                    } else {
+                        12_288
+                    },
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: false,
+            missing: vec![1],
+            corrupt: Vec::new(),
+        },
+        proof: None,
+    });
+    let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "a.bin", ItemKind::NzbFile).unwrap();
+    let (nzb_id, meta_id) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb_id);
+    item.meta_blob = Some(meta_id);
+    item.size = Some(a_bytes.len() as u64);
+    f.db.insert(
+        &[item.clone()],
+        &[
+            (nzb_id, &blob::encode_nzb(xml.as_bytes()).unwrap()),
+            (meta_id, &blob::encode_meta(&meta).unwrap()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter_map(|(i, art)| (i != 1).then_some(art.clone()))
+            .chain(b)
+            .chain(odd_files.iter().enumerate().flat_map(|(fi, (_, arts))| {
+                arts.iter()
+                    .enumerate()
+                    .filter_map(move |(ai, art)| (!(fi == 0 && ai == 64)).then_some(art.clone()))
+            }))
+            .chain(idx1)
+            .chain(vol1.iter().cloned())
+            .chain(idx2)
+            .chain(vol2),
+    )
+    .await
+    .unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 4,
+            pipeline_depth: 4,
+            idle_timeout: Duration::from_secs(3),
+            min_connections: 0,
+        },
+        Downloads::new(32),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let vfs = Arc::new(
+        infinidysk_vfs::Vfs::new(
+            f.db.clone(),
+            Arc::clone(&client),
+            infinidysk_stream::Budget::new(1_000_000),
+            0,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health =
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
+
+    f.db.request_par2(Owner::Item(item.id), false, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = f.db.claim_par2(1).await.unwrap().unwrap();
+
+    // Tight budget: enough for worker reserve + discovery + Set 1, and enough for Set 2 alone,
+    // but after Set 1 retains its 12 288 B patch + proof, Set 2 runs out of memory and neither
+    // set publishes (atomic all-set rollback).
+    let mut tight = worker::Progress::default();
+    tight.memory = 8_000_000 + MAX_DECODED_LEN + 166_000;
+    let err = repairs
+        .perform(
+            &client,
+            &publisher,
+            &health,
+            &job,
+            &tokio_util::sync::CancellationToken::new(),
+            &tight,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.downcast_ref::<worker::Unavailable>().is_some(),
+        "{err:?}"
+    );
+    assert!(err.to_string().contains("memory"), "{err}");
+    assert!(
+        server
+            .body_counts()
+            .get(&vol1[1].message_id)
+            .copied()
+            .unwrap_or(0)
+            >= 1,
+        "Set 1 must have run supplemental recovery before Set 2 failed on memory"
+    );
+    assert!(
+        f.db.article_repairs(&missing_a).await.unwrap().is_empty(),
+        "first set patches must not publish when second set hits the memory limit"
+    );
+    assert!(
+        f.db.article_repairs(&missing_odd).await.unwrap().is_empty(),
+        "second set patches must not publish on memory refusal"
+    );
+
+    // Adding back exactly Set 1's 12 288 B retained patch lets both sets repair and publish
+    // atomically, proving the failure above came from multi-set patch retention.
+    let mut enough = worker::Progress::default();
+    enough.memory = tight.memory + 12_288;
+    let (state, reason, _, _) = settle(
+        repairs
+            .perform(
+                &client,
+                &publisher,
+                &health,
+                &job,
+                &tokio_util::sync::CancellationToken::new(),
+                &enough,
+            )
+            .await
+            .unwrap(),
+    );
+    assert_eq!(state, 3, "repaired both sets: {reason}");
+    assert_eq!(f.db.article_repairs(&missing_a).await.unwrap().len(), 1);
+    assert_eq!(f.db.article_repairs(&missing_odd).await.unwrap().len(), 1);
+    drop(publisher);
+    drop(repairs);
+    drop(client);
+    f.close().await;
+}
