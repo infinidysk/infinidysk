@@ -595,7 +595,7 @@ impl Repairs {
             None
         };
         let mut metadata_changed = false;
-        let meta_bytes = metadata.as_ref().map_or(0, file_meta_heap_bytes);
+        let mut meta_bytes = metadata.as_ref().map_or(0, file_meta_heap_bytes);
         context.metadata = metadata.map(Arc::new);
         let mut covered = Vec::new();
         let client_for_discovery = Arc::clone(client);
@@ -680,6 +680,18 @@ impl Repairs {
                     .context(unavailable("metadata snapshot is still in use"))?;
                 metadata_changed |=
                     repair::refresh_metadata(metadata, &result.sources, &mut covered);
+                let updated = file_meta_heap_bytes(metadata);
+                if updated >= meta_bytes {
+                    limits.memory_bytes = limits
+                        .memory_bytes
+                        .checked_sub(updated - meta_bytes)
+                        .context(unavailable(
+                            "refreshed file metadata exceeds the memory allowance",
+                        ))?;
+                } else {
+                    limits.memory_bytes = limits.memory_bytes.saturating_add(meta_bytes - updated);
+                }
+                meta_bytes = updated;
             }
             // Published articles are immutable. A slice that spans an already repaired
             // article rebuilds it too; keep the published copy and stage only new articles.
