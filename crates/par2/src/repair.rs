@@ -83,6 +83,42 @@ impl<'a> Recovery<'a> {
     }
 }
 
+/// Owned recovery data whose packet identity, length, and MD5 have been checked.
+#[derive(Debug)]
+pub struct OwnedRecovery {
+    pub(crate) set: Id,
+    pub(crate) exponent: u32,
+    pub(crate) data: Vec<u8>,
+}
+
+impl OwnedRecovery {
+    pub const fn exponent(&self) -> u32 {
+        self.exponent
+    }
+
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Heap bytes owned by this slice's data buffer.
+    pub fn capacity(&self) -> usize {
+        self.data.capacity()
+    }
+}
+
+impl Recovery<'_> {
+    /// Copy this verified recovery row into an exact-sized owned buffer.
+    pub fn to_owned_row(&self) -> Result<OwnedRecovery, Error> {
+        let mut data = reserved(self.data.len())?;
+        data.extend_from_slice(self.data);
+        Ok(OwnedRecovery {
+            set: self.set,
+            exponent: self.exponent,
+            data,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct Recovered {
     pub index: usize,
@@ -119,23 +155,7 @@ impl<'a> Repair<'a> {
         cancelled: impl Fn() -> bool,
     ) -> Result<Self, Error> {
         check_cancel(&cancelled)?;
-        if slice_size == 0 || !slice_size.is_multiple_of(4) || inputs.len() > 32_768 {
-            return Err(Error::Invalid("slice size or input count"));
-        }
-        if inputs
-            .iter()
-            .any(|i| i.length == 0 || i.length > slice_size)
-            || missing.windows(2).any(|w| w[0] >= w[1])
-            || missing.last().is_some_and(|&i| i >= inputs.len())
-        {
-            return Err(Error::Invalid("input lengths or missing indices"));
-        }
-        let mut padding_left = MAX_PADDING_BYTES;
-        for input in inputs {
-            padding_left = padding_left
-                .checked_sub((slice_size - input.length) as u64)
-                .ok_or(Error::Invalid("checksum padding exceeds limit"))?;
-        }
+        let required = validate_inputs(slice_size, inputs, missing, workspace_bytes)?;
         if recovery
             .iter()
             .any(|r| r.data.len() != slice_size || r.set != recovery[0].set)
@@ -146,37 +166,12 @@ impl<'a> Repair<'a> {
         if recovery.len() < count {
             return Err(Error::InsufficientRecovery);
         }
-        // Conservatively includes simultaneous buffers across selection, inversion, and output.
-        let required = count
-            .checked_mul(slice_size)
-            .and_then(|n| n.checked_mul(2))
-            .and_then(|n| {
-                count
-                    .checked_mul(count)
-                    .and_then(|m| m.checked_mul(8))
-                    .and_then(|m| n.checked_add(m))
-            })
-            .and_then(|n| {
-                count
-                    .checked_mul(
-                        2 * size_of::<usize>()
-                            + size_of::<u32>()
-                            + size_of::<Vec<u8>>()
-                            + size_of::<Recovered>()
-                            + size_of::<u16>(),
-                    )
-                    .and_then(|m| n.checked_add(m))
-            })
-            .and_then(|n| n.checked_add(inputs.len()))
-            .ok_or(Error::Invalid("workspace size overflow"))?;
-        if required > workspace_bytes {
-            return Err(Error::Memory {
-                required,
-                limit: workspace_bytes,
-            });
-        }
-        let selected = select(missing, recovery, &cancelled)?;
-        let inverse = invert(missing, recovery, &selected, &cancelled)?;
+        let selected = select_exponents(missing, recovery.iter().map(|r| r.exponent), &cancelled)?;
+        let inverse = invert_exponents(
+            missing,
+            selected.iter().map(|&index| recovery[index].exponent),
+            &cancelled,
+        )?;
         let mut rows = reserved(count)?;
         let mut exponents = reserved(count)?;
         for index in selected {
@@ -189,6 +184,63 @@ impl<'a> Repair<'a> {
             rows.push(row);
             exponents.push(recovery[index].exponent);
         }
+        let seen = filled(inputs.len(), false)?;
+        check_cancel(&cancelled)?;
+        Ok(Self {
+            size: slice_size,
+            inputs,
+            missing,
+            exponents,
+            rows,
+            inverse,
+            seen,
+            remaining: inputs.len() - count,
+            cancelled: false,
+            workspace_bytes: required,
+        })
+    }
+
+    /// Like [`Self::new`], moving owned verified recovery rows directly into solver rows
+    /// without copying their slice payloads. `workspace_bytes` still bounds the total solver
+    /// workspace including those moved rows.
+    pub fn from_owned(
+        slice_size: usize,
+        inputs: &'a [Input],
+        missing: &'a [usize],
+        recovery: Vec<OwnedRecovery>,
+        workspace_bytes: usize,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<Self, Error> {
+        check_cancel(&cancelled)?;
+        let required = validate_inputs(slice_size, inputs, missing, workspace_bytes)?;
+        if recovery
+            .iter()
+            .any(|r| r.data.len() != slice_size || r.set != recovery[0].set)
+        {
+            return Err(Error::Invalid("mixed recovery sets or slice sizes"));
+        }
+        let count = missing.len();
+        if recovery.len() < count {
+            return Err(Error::InsufficientRecovery);
+        }
+        let selected = select_exponents(missing, recovery.iter().map(|r| r.exponent), &cancelled)?;
+        let inverse = invert_exponents(
+            missing,
+            selected.iter().map(|&index| recovery[index].exponent),
+            &cancelled,
+        )?;
+        let mut slots: Vec<Option<OwnedRecovery>> = recovery.into_iter().map(Some).collect();
+        let mut rows = reserved(count)?;
+        let mut exponents = reserved(count)?;
+        for index in selected {
+            check_cancel(&cancelled)?;
+            let row = slots[index]
+                .take()
+                .expect("selected recovery indices are unique");
+            rows.push(row.data);
+            exponents.push(row.exponent);
+        }
+        drop(slots);
         let seen = filled(inputs.len(), false)?;
         check_cancel(&cancelled)?;
         Ok(Self {
@@ -345,10 +397,66 @@ fn add_scaled(
     Ok(())
 }
 
-/// Choose linearly independent rows, including spares after a dependent row.
-fn select(
+fn validate_inputs(
+    slice_size: usize,
+    inputs: &[Input],
     missing: &[usize],
-    recovery: &[Recovery<'_>],
+    workspace_bytes: usize,
+) -> Result<usize, Error> {
+    if slice_size == 0 || !slice_size.is_multiple_of(4) || inputs.len() > 32_768 {
+        return Err(Error::Invalid("slice size or input count"));
+    }
+    if inputs
+        .iter()
+        .any(|i| i.length == 0 || i.length > slice_size)
+        || missing.windows(2).any(|w| w[0] >= w[1])
+        || missing.last().is_some_and(|&i| i >= inputs.len())
+    {
+        return Err(Error::Invalid("input lengths or missing indices"));
+    }
+    let mut padding_left = MAX_PADDING_BYTES;
+    for input in inputs {
+        padding_left = padding_left
+            .checked_sub((slice_size - input.length) as u64)
+            .ok_or(Error::Invalid("checksum padding exceeds limit"))?;
+    }
+    let count = missing.len();
+    // Conservatively includes simultaneous buffers across selection, inversion, and output.
+    let required = count
+        .checked_mul(slice_size)
+        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| {
+            count
+                .checked_mul(count)
+                .and_then(|m| m.checked_mul(8))
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| {
+            count
+                .checked_mul(
+                    2 * size_of::<usize>()
+                        + size_of::<u32>()
+                        + size_of::<Vec<u8>>()
+                        + size_of::<Recovered>()
+                        + size_of::<u16>(),
+                )
+                .and_then(|m| n.checked_add(m))
+        })
+        .and_then(|n| n.checked_add(inputs.len()))
+        .ok_or(Error::Invalid("workspace size overflow"))?;
+    if required > workspace_bytes {
+        return Err(Error::Memory {
+            required,
+            limit: workspace_bytes,
+        });
+    }
+    Ok(required)
+}
+
+/// Choose linearly independent rows, including spares after a dependent row.
+fn select_exponents(
+    missing: &[usize],
+    exponents: impl IntoIterator<Item = u32>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<usize>, Error> {
     let mut selected = reserved(missing.len())?;
@@ -356,9 +464,9 @@ fn select(
         return Ok(selected);
     }
     let mut rank = Rank::new(missing)?;
-    for (index, recovery) in recovery.iter().enumerate() {
+    for (index, exponent) in exponents.into_iter().enumerate() {
         check_cancel(cancelled)?;
-        if rank.add_exponent(recovery.exponent, cancelled)? {
+        if rank.add_exponent(exponent, cancelled)? {
             selected.push(index);
             if rank.full() {
                 return Ok(selected);
@@ -413,14 +521,24 @@ impl<'a> Rank<'a> {
             .expect("an uncancellable rank update cannot fail")
     }
 
-    pub(crate) fn add_exponent(
+    /// `true` when `exponent` is linearly independent of the rows already added, without
+    /// modifying the basis.
+    pub(crate) fn is_independent(
         &mut self,
         exponent: u32,
         cancelled: &impl Fn() -> bool,
     ) -> Result<bool, Error> {
+        Ok(self.reduce(exponent, cancelled)?.is_some())
+    }
+
+    fn reduce(
+        &mut self,
+        exponent: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<Option<usize>, Error> {
         let count = self.missing.len();
         if self.full() {
-            return Ok(false);
+            return Ok(None);
         }
         for (entry, &input) in self.scratch.iter_mut().zip(self.missing) {
             *entry = FIELD.pow(FIELD.constants[input], exponent);
@@ -432,9 +550,18 @@ impl<'a> Rank<'a> {
                 self.scratch[column] ^= FIELD.mul(coefficient, self.basis[row * count + column]);
             }
         }
-        let Some(pivot) = self.scratch.iter().position(|&value| value != 0) else {
+        Ok(self.scratch.iter().position(|&value| value != 0))
+    }
+
+    pub(crate) fn add_exponent(
+        &mut self,
+        exponent: u32,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<bool, Error> {
+        let Some(pivot) = self.reduce(exponent, cancelled)? else {
             return Ok(false);
         };
+        let count = self.missing.len();
         let inverse = FIELD.inverse(self.scratch[pivot]);
         for entry in &mut self.scratch {
             *entry = FIELD.mul(*entry, inverse);
@@ -446,20 +573,18 @@ impl<'a> Rank<'a> {
     }
 }
 
-fn invert(
+fn invert_exponents(
     missing: &[usize],
-    recovery: &[Recovery<'_>],
-    selected: &[usize],
+    selected_exponents: impl IntoIterator<Item = u32>,
     cancelled: &impl Fn() -> bool,
 ) -> Result<Vec<u16>, Error> {
     let count = missing.len();
     let width = count * 2;
     let mut matrix = filled(count * width, 0)?;
-    for (row, &index) in selected.iter().enumerate() {
+    for (row, exponent) in selected_exponents.into_iter().enumerate() {
         check_cancel(cancelled)?;
         for (column, &input) in missing.iter().enumerate() {
-            matrix[row * width + column] =
-                FIELD.pow(FIELD.constants[input], recovery[index].exponent);
+            matrix[row * width + column] = FIELD.pow(FIELD.constants[input], exponent);
         }
         matrix[row * width + count + row] = 1;
     }

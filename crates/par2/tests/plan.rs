@@ -691,3 +691,106 @@ fn a_retained_limit_refuses_packets_that_do_not_fit() {
         Err(infinidysk_par2::Error::Memory { required, limit }) if required > limit
     ));
 }
+
+#[test]
+fn recovery_reader_keeps_only_independent_target_rows_and_catches_seeded_conflicts() {
+    let set = read(INDEX).set_id.unwrap();
+    let odd = include_bytes!("fixtures/odd.par2");
+    let odd_vol = include_bytes!("fixtures/odd.vol5+3.par2");
+    let rows = packets(VOLUME)
+        .into_iter()
+        .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
+        .collect::<Vec<_>>();
+    let slice_size = rows[0].len() - 68;
+
+    // Seed discovery with `INDEX` plus one recovery row (exponent 0) under a zero-payload cap.
+    let mut seed = Reader::with_recovery_limit(0);
+    seed.push(INDEX);
+    seed.push(rows[0]);
+    seed.end_volume();
+
+    // Missing slice 0 needs only 1 independent row. Unrelated sets, metadata, and extra rows
+    // once full must not retain payload bytes.
+    let missing = [0];
+    let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut collector = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    collector
+        .push_retained(odd, 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    collector
+        .push_retained(odd_vol, 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    collector
+        .push_retained(INDEX, 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    assert_eq!(collector.rows_bytes(), 0);
+    // Feed all three rows of `VOLUME`: row 0 was dropped during discovery, so it is
+    // re-collected to satisfy rank, and rows 1..=2 are skipped once rank is full.
+    collector
+        .push_retained(VOLUME, 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    collector.end_volume(&mut rank, &|| false).unwrap();
+    assert!(rank.full());
+    assert_eq!(collector.rows_bytes(), slice_size);
+    let owned = collector.finish().unwrap();
+    assert_eq!(owned.len(), 1);
+    assert_eq!(owned[0].data(), &rows[0][68..]);
+
+    // A conflicting packet matching an exponent that discovery saw and dropped is rejected.
+    let mut conflict = rows[0].to_vec();
+    conflict[68] ^= 0xff;
+    rehash(&mut conflict);
+    let mut rank2 = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut collector2 = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    assert!(matches!(
+        collector2.push_retained(&conflict, 1_000_000, &mut rank2, &|| false),
+        Err(infinidysk_par2::Error::Invalid(
+            "conflicting recovery slices"
+        ))
+    ));
+}
+
+#[test]
+fn recovery_reader_discards_dependent_rows_and_honors_cancellation() {
+    let set = [11u8; 16];
+    let slice_size = 256;
+    let make_row = |exp: u32, fill: u8| {
+        let mut body = Vec::with_capacity(4 + slice_size);
+        body.extend_from_slice(&exp.to_le_bytes());
+        body.resize(4 + slice_size, fill);
+        packet(set, b"PAR 2.0\0RecvSlic", &body)
+    };
+    // Constants 0 and 5 are 2^1 and 2^11; exponents 0, 13_107, 26_214 are linearly dependent.
+    let missing = [0, 5];
+    let seed = Reader::default();
+    let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut collector = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    for (exp, fill) in [(0, 1), (13_107, 2), (26_214, 3)] {
+        collector
+            .push_retained(&make_row(exp, fill), 1_000_000, &mut rank, &|| false)
+            .unwrap();
+    }
+    assert!(!rank.full());
+    assert_eq!(
+        collector.rows_bytes(),
+        slice_size,
+        "dependent rows must not retain payload bytes"
+    );
+    // Exponent 1 completes rank.
+    collector
+        .push_retained(&make_row(1, 4), 1_000_000, &mut rank, &|| false)
+        .unwrap();
+    collector.end_volume(&mut rank, &|| false).unwrap();
+    assert!(rank.full());
+    let rows = collector.finish().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!([rows[0].exponent(), rows[1].exponent()], [0, 1]);
+
+    // Cancellation stops scanning immediately.
+    let mut rank2 = infinidysk_par2::Rank::new(&missing).unwrap();
+    let mut cancelled = infinidysk_par2::RecoveryReader::new(set, slice_size, &seed).unwrap();
+    assert!(matches!(
+        cancelled.push_retained(&make_row(0, 1), 1_000_000, &mut rank2, &|| true),
+        Err(infinidysk_par2::Error::Cancelled)
+    ));
+}

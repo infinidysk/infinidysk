@@ -15,7 +15,7 @@ mod repair;
 mod verify;
 
 pub use plan::{RepairSet, Source};
-pub use repair::{Error, Input, Rank, Recovered, Recovery, Repair};
+pub use repair::{Error, Input, OwnedRecovery, Rank, Recovered, Recovery, Repair};
 pub use verify::{Verified, Verifier};
 
 const MAGIC: &[u8; 8] = b"PAR2\0PKT";
@@ -778,6 +778,277 @@ impl Reader {
         rank: &mut Rank<'_>,
     ) -> Result<usize, Error> {
         plan::recovery_rank(self, set, slice_size, from, rank)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RecoveryError {
+    Overflow(Overflow),
+    Conflict,
+    Cancelled,
+}
+
+impl RecoveryError {
+    const fn into_error(self) -> Error {
+        match self {
+            Self::Overflow(overflow) => overflow.into_error(),
+            Self::Conflict => Error::Invalid("conflicting recovery slices"),
+            Self::Cancelled => Error::Cancelled,
+        }
+    }
+}
+
+/// Targeted supplemental recovery scanner built on [`Scan`]. Retains only verified,
+/// linearly independent recovery payloads for one `(set, slice_size)`, while tracking
+/// payload MD5 digests per normalized exponent (`exponent % 65_535`) to reject conflicts.
+pub struct RecoveryReader {
+    set: Id,
+    slice_size: usize,
+    window: Vec<u8>,
+    discarded: usize,
+    scan: Scan,
+    /// Payload MD5 per normalized exponent (`exponent % 65_535`) for `(set, slice_size)`.
+    digests: BTreeMap<u32, Id>,
+    /// Independent verified recovery rows kept in exact-sized payload buffers.
+    rows: Vec<OwnedRecovery>,
+    /// Sum of `row.data.capacity()` across `rows`.
+    rows_bytes: usize,
+    /// What retained non-window storage may reach while scanning the current input.
+    limit: usize,
+    error: Option<RecoveryError>,
+}
+
+impl RecoveryReader {
+    /// Starts a collector for `(set, slice_size)`, seeded with exponent digests and
+    /// conflict state already observed by `seed` during discovery.
+    pub fn new(set: Id, slice_size: usize, seed: &Reader) -> Result<Self, Error> {
+        if slice_size == 0 || !slice_size.is_multiple_of(4) {
+            return Err(Error::Invalid(
+                "slice size must be a positive multiple of four",
+            ));
+        }
+        if seed.kept.recovery_conflicts.contains(&(set, slice_size)) {
+            return Err(Error::Invalid("conflicting recovery slices"));
+        }
+        let mut digests = BTreeMap::new();
+        for (&(seen_set, seen_size, exp), &payload_md5) in &seed.kept.recovery_digests {
+            if seen_set == set && seen_size == slice_size {
+                digests.insert(exp, payload_md5);
+            }
+        }
+        Ok(Self {
+            set,
+            slice_size,
+            window: Vec::new(),
+            discarded: 0,
+            scan: Scan::default(),
+            digests,
+            rows: Vec::new(),
+            rows_bytes: 0,
+            limit: usize::MAX,
+            error: None,
+        })
+    }
+
+    fn kept_retained(&self) -> usize {
+        self.rows_bytes
+            + self.rows.capacity() * size_of::<OwnedRecovery>()
+            + self.digests.len() * MAP_ENTRY
+    }
+
+    /// Estimated heap bytes held: undropped input window, kept independent slice buffers,
+    /// and per-exponent digest map entries.
+    pub fn retained_bytes(&self) -> usize {
+        self.window.capacity() + self.kept_retained()
+    }
+
+    /// Sum of owned slice buffer capacities currently collected in [`Self::rows`].
+    pub const fn rows_bytes(&self) -> usize {
+        self.rows_bytes
+    }
+
+    fn status(&self) -> Result<(), Error> {
+        self.error.map_or(Ok(()), |error| Err(error.into_error()))
+    }
+
+    /// Scans `data` within `byte_limit`, keeping only verified recovery payloads for
+    /// `(set, slice_size)` that increase `rank`.
+    pub fn push_retained(
+        &mut self,
+        data: &[u8],
+        byte_limit: usize,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        self.status()?;
+        if cancelled() {
+            self.error = Some(RecoveryError::Cancelled);
+            return Err(Error::Cancelled);
+        }
+        let extra = self
+            .window
+            .len()
+            .checked_add(data.len())
+            .map(|needed| needed.saturating_sub(self.window.capacity()));
+        if let Some(extra) = extra {
+            let retained = self.retained_bytes();
+            if retained > byte_limit {
+                return Err(Error::Memory {
+                    required: retained.saturating_add(extra) - byte_limit,
+                    limit: 0,
+                });
+            }
+        }
+        let spare = byte_limit.saturating_sub(self.retained_bytes());
+        grow(&mut self.window, data.len(), spare).map_err(Overflow::into_error)?;
+        self.window.extend_from_slice(data);
+        self.limit = byte_limit.saturating_sub(self.window.capacity());
+        self.run(rank, cancelled);
+        self.status()
+    }
+
+    fn run(&mut self, rank: &mut Rank<'_>, cancelled: &impl Fn() -> bool) {
+        let base = self.discarded;
+        let window = &self.window;
+        let set = self.set;
+        let slice_size = self.slice_size;
+        let expected_len = HEADER
+            .checked_add(4)
+            .and_then(|n| n.checked_add(slice_size));
+        let digests = &mut self.digests;
+        let rows = &mut self.rows;
+        let rows_bytes = &mut self.rows_bytes;
+        let limit = self.limit;
+        let error = &mut self.error;
+
+        self.scan.run(window, base, |range| {
+            if error.is_some() {
+                return;
+            }
+            if cancelled() {
+                *error = Some(RecoveryError::Cancelled);
+                return;
+            }
+            let packet = &window[range];
+            if expected_len != Some(packet.len())
+                || &packet[48..64] != RECOVERY
+                || &packet[32..48] != set.as_slice()
+            {
+                return;
+            }
+            let exponent =
+                u32::from_le_bytes(packet[HEADER..HEADER + 4].try_into().expect("4-byte slice"));
+            let norm = exponent % 65_535;
+            let payload = &packet[HEADER + 4..];
+            let payload_md5: Id = Md5::digest(payload).into();
+            let spare =
+                |rows: &Vec<OwnedRecovery>, rows_bytes: usize, digests: &BTreeMap<u32, Id>| {
+                    let held = rows_bytes
+                        + rows.capacity() * size_of::<OwnedRecovery>()
+                        + digests.len() * MAP_ENTRY;
+                    limit.saturating_sub(held)
+                };
+            if let Some(&previous) = digests.get(&norm) {
+                if previous != payload_md5 {
+                    *error = Some(RecoveryError::Conflict);
+                    return;
+                }
+            } else {
+                let available = spare(rows, *rows_bytes, digests);
+                if MAP_ENTRY > available {
+                    *error = Some(RecoveryError::Overflow(Overflow::Memory {
+                        required: MAP_ENTRY,
+                        limit: available,
+                    }));
+                    return;
+                }
+                digests.insert(norm, payload_md5);
+            }
+            match rank.is_independent(exponent, cancelled) {
+                Ok(true) => {}
+                Err(Error::Cancelled) => {
+                    *error = Some(RecoveryError::Cancelled);
+                    return;
+                }
+                Ok(false) | Err(_) => return,
+            }
+            let slot_need = if rows.len() == rows.capacity() {
+                size_of::<OwnedRecovery>()
+            } else {
+                0
+            };
+            let available = spare(rows, *rows_bytes, digests);
+            let Some(total_need) = slice_size.checked_add(slot_need) else {
+                *error = Some(RecoveryError::Overflow(Overflow::Memory {
+                    required: usize::MAX,
+                    limit: available,
+                }));
+                return;
+            };
+            if total_need > available {
+                *error = Some(RecoveryError::Overflow(Overflow::Memory {
+                    required: total_need,
+                    limit: available,
+                }));
+                return;
+            }
+            if let Err(overflow) = grow(rows, 1, available - slice_size) {
+                *error = Some(RecoveryError::Overflow(overflow));
+                return;
+            }
+            let mut data = Vec::new();
+            if data.try_reserve_exact(slice_size).is_err() {
+                *error = Some(RecoveryError::Overflow(Overflow::Allocation));
+                return;
+            }
+            data.extend_from_slice(payload);
+            match rank.add_exponent(exponent, cancelled) {
+                Ok(true) => {
+                    *rows_bytes += data.capacity();
+                    rows.push(OwnedRecovery {
+                        set,
+                        exponent,
+                        data,
+                    });
+                }
+                Err(Error::Cancelled) => {
+                    *error = Some(RecoveryError::Cancelled);
+                }
+                Ok(false) | Err(_) => {}
+            }
+        });
+
+        let pos = self.scan.pos;
+        if pos > 0 && pos >= self.window.len() - pos {
+            self.window.drain(..pos);
+            self.discarded += pos;
+            self.scan.pos = 0;
+        }
+    }
+
+    /// Ends the current volume, recovering any complete packet buffered after a truncated
+    /// header and dropping the input window.
+    pub fn end_volume(
+        &mut self,
+        rank: &mut Rank<'_>,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(), Error> {
+        while self.scan.waiting && self.error.is_none() {
+            self.scan.pos += 1;
+            self.run(rank, cancelled);
+        }
+        self.discarded += self.window.len();
+        self.window = Vec::new();
+        self.scan.pos = 0;
+        self.scan.reached_recovery = false;
+        self.scan.truncated = false;
+        self.status()
+    }
+
+    /// Returns the collected independent rows without copying their payloads.
+    pub fn finish(self) -> Result<Vec<OwnedRecovery>, Error> {
+        self.status()?;
+        Ok(self.rows)
     }
 }
 
