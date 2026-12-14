@@ -7,6 +7,9 @@ use crate::{HEADER, Id, MAGIC, RECOVERY, Slice};
 
 // ponytail: cap implicit zero hashing at 256 MiB until callers admit a padding-work budget.
 pub(super) const MAX_PADDING_BYTES: u64 = 256 * 1024 * 1024;
+/// Stripe width for in-place matrix multiplication in [`Repair::finish`]. Must be a positive
+/// multiple of four so every stripe stays aligned to GF(2^16) words and PAR2 slices.
+const FINISH_STRIPE: usize = 65_536;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum Error {
@@ -304,7 +307,7 @@ impl<'a> Repair<'a> {
     }
 
     /// Return only fully reconstructed and checksum-verified slices, in missing-index order.
-    pub fn finish(self, cancelled: impl Fn() -> bool) -> Result<Vec<Recovered>, Error> {
+    pub fn finish(mut self, cancelled: impl Fn() -> bool) -> Result<Vec<Recovered>, Error> {
         if self.cancelled {
             return Err(Error::Cancelled);
         }
@@ -315,17 +318,39 @@ impl<'a> Repair<'a> {
             });
         }
         let count = self.missing.len();
-        let mut output = reserved(count)?;
-        for (position, &index) in self.missing.iter().enumerate() {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        let stripe = self.size.min(FINISH_STRIPE);
+        let mut scratch = reserved(count)?;
+        for _ in 0..count {
+            scratch.push(filled(stripe, 0)?);
+        }
+        // Every 2-byte GF(2^16) word offset is independent across the `count` rows, so
+        // multiplying one stripe at a time transforms `self.rows` in-place with O(count) scratch.
+        for offset in (0..self.size).step_by(stripe) {
             check_cancel(&cancelled)?;
-            let mut data = filled(self.size, 0)?;
-            for (row, &coefficient) in self
-                .rows
-                .iter()
-                .zip(&self.inverse[position * count..(position + 1) * count])
-            {
-                add_scaled(&mut data, row, coefficient, &cancelled)?;
+            let end = (offset + stripe).min(self.size);
+            let len = end - offset;
+            for (position, dest) in scratch.iter_mut().enumerate() {
+                let dest = &mut dest[..len];
+                dest.fill(0);
+                for (row, &coefficient) in self
+                    .rows
+                    .iter()
+                    .zip(&self.inverse[position * count..(position + 1) * count])
+                {
+                    add_scaled(dest, &row[offset..end], coefficient, &cancelled)?;
+                }
             }
+            for (row, src) in self.rows.iter_mut().zip(&scratch) {
+                row[offset..end].copy_from_slice(&src[..len]);
+            }
+        }
+        drop(scratch);
+        let mut output = reserved(count)?;
+        for (mut data, &index) in self.rows.into_iter().zip(self.missing) {
+            check_cancel(&cancelled)?;
             let length = self.inputs[index].length;
             // PAR2 zero-pads a short final slice; anything else there is not this input.
             if data[length..].iter().any(|&b| b != 0)
@@ -421,10 +446,12 @@ fn validate_inputs(
             .ok_or(Error::Invalid("checksum padding exceeds limit"))?;
     }
     let count = missing.len();
-    // Conservatively includes simultaneous buffers across selection, inversion, and output.
+    let stripe = slice_size.min(FINISH_STRIPE);
+    // Covers the `count` row buffers, the in-place `finish` stripe scratch, selection/inversion
+    // matrices, and per-row/per-input bookkeeping.
     let required = count
         .checked_mul(slice_size)
-        .and_then(|n| n.checked_mul(2))
+        .and_then(|n| count.checked_mul(stripe).and_then(|s| n.checked_add(s)))
         .and_then(|n| {
             count
                 .checked_mul(count)
@@ -436,7 +463,7 @@ fn validate_inputs(
                 .checked_mul(
                     2 * size_of::<usize>()
                         + size_of::<u32>()
-                        + size_of::<Vec<u8>>()
+                        + 2 * size_of::<Vec<u8>>()
                         + size_of::<Recovered>()
                         + size_of::<u16>(),
                 )

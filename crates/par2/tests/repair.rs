@@ -432,3 +432,79 @@ fn packets_from_different_recovery_sets_cannot_be_combined() {
         Err(Error::Invalid(_))
     ));
 }
+
+#[test]
+fn in_place_striped_finish_and_from_owned_reconstruct_multi_stripe_and_fixture_slices() {
+    // Multi-slice par2cmdline fixture through `Repair::from_owned`.
+    let (size, inputs, slices, rows) = fixture();
+    let owned: Vec<_> = rows.iter().map(|r| r.to_owned_row().unwrap()).collect();
+    let missing = [0, 13, 26];
+    let mut repair = Repair::from_owned(size, &inputs, &missing, owned, LIMIT, || false).unwrap();
+    for (index, bytes) in slices.iter().enumerate() {
+        if !missing.contains(&index) {
+            repair.feed(index, bytes, || false).unwrap();
+        }
+    }
+    let output = repair.finish(|| false).unwrap();
+    for (actual, &index) in output.iter().zip(&missing) {
+        assert_eq!(actual.index, index);
+        assert_eq!(actual.data, slices[index]);
+    }
+
+    // Multi-stripe slice (200,004 bytes = 3 x 64 KiB + 3,396 trailing bytes) with an odd
+    // final slice, proving workspace stays well below 2x slice_size.
+    let big = 200_004usize;
+    let s0: Vec<u8> = (0..big).map(|i| (i * 17 + 3).to_le_bytes()[0]).collect();
+    let s1: Vec<u8> = (0..big).map(|i| (i * 29 + 11).to_le_bytes()[0]).collect();
+    let s2: Vec<u8> = (0..big - 5)
+        .map(|i| (i * 43 + 7).to_le_bytes()[0])
+        .collect();
+    let mut xor = vec![0u8; big];
+    for i in 0..big {
+        xor[i] = s0[i] ^ s1[i] ^ s2.get(i).copied().unwrap_or(0);
+    }
+    let set = [42u8; 16];
+    let mut rest = [
+        set.as_slice(),
+        b"PAR 2.0\0RecvSlic",
+        &0u32.to_le_bytes(),
+        &xor,
+    ]
+    .concat();
+    let mut pkt = [
+        b"PAR2\0PKT".as_slice(),
+        &(32 + rest.len() as u64).to_le_bytes(),
+        &Md5::digest(&rest),
+        &rest,
+    ]
+    .concat();
+    rest.clear();
+    let rec = Recovery::read(&pkt, set, big)
+        .unwrap()
+        .to_owned_row()
+        .unwrap();
+    pkt.clear();
+    let big_inputs = [
+        Input {
+            length: s0.len(),
+            checksum: infinidysk_par2::Slice::checksum(big as u64, &s0).unwrap(),
+        },
+        Input {
+            length: s1.len(),
+            checksum: infinidysk_par2::Slice::checksum(big as u64, &s1).unwrap(),
+        },
+        Input {
+            length: s2.len(),
+            checksum: infinidysk_par2::Slice::checksum(big as u64, &s2).unwrap(),
+        },
+    ];
+    let mut repair = Repair::from_owned(big, &big_inputs, &[2], vec![rec], big + 100_000, || false)
+        .expect("in-place striped finish fits well below 2x slice_size");
+    assert!(repair.workspace_bytes() < 2 * big);
+    repair.feed(0, &s0, || false).unwrap();
+    repair.feed(1, &s1, || false).unwrap();
+    let recovered = repair.finish(|| false).unwrap();
+    assert_eq!(recovered.len(), 1);
+    assert_eq!(recovered[0].index, 2);
+    assert_eq!(recovered[0].data, s2);
+}
