@@ -1,0 +1,59 @@
+{
+  "url_base": "/decypharr",
+  "folder_naming": "filename",
+  "default_download_action": "symlink",
+  "download_folder": "/data/downloads",
+  "categories": ["tv", "movies"],
+  "debrids": [
+    {
+      "name": "realdebrid",
+      "api_key": "placeholder-debrid-key"
+    }
+  ],
+  "arrs": [
+    {
+      "name": "sonarr-1",
+      "host": "http://sonarr:8989",
+      "token": "placeholder-sonarr-token",
+      "source": "config"
+    },
+    {
+      "name": "prowlarr-1",
+      "host": "http://prowlarr:9696",
+      "token": "placeholder-prowlarr-token",
+      "source": "config"
+    }
+  ],
+  "usenet": {
+    "providers": [
+      {
+        "host": "news.newshosting.com",
+        "port": 563,
+        "username": "placeholder-user-1",
+        "password": "placeholder-pass-1",
+        "max_connections": 20,
+        "ssl": true,
+        "priority": 1,
+        "backup": false
+      },
+      {
+        "host": "custom.example.invalid",
+        "port": 563,
+        "username": "placeholder-user-2",
+        "password": "placeholder-pass-2",
+        "backbone": "usenetexpress",
+        "max_connections": 10,
+        "ssl": true,
+        "priority": 2,
+        "backup": true
+      }
+    ]
+  },
+  "mount": {
+    "type": "dfs",
+    "mount_path": "/mnt/decypharr"
+  },
+  "strm": {
+    "enabled": false
+  }
+}

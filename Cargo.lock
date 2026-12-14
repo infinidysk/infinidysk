@@ -1643,6 +1643,7 @@ version = "0.0.0"
 dependencies = [
  "aes",
  "base64 0.23.1",
+ "crc",
  "flate2",
  "futures-util",
  "hmac 0.13.0",

@@ -865,8 +865,9 @@ pub async fn report(
 }
 
 const SOURCE_USAGE: &str = "usage: import-report --from altmount <folder> [--seen-as <path>]\n\
-    <folder> is altmount's config folder as mounted here, holding its config.yaml; \
-    --seen-as is what altmount called that folder (default /config).";
+    usage: import-report --from decypharr <folder> [--library-dir <folder>]...\n\
+    For altmount, <folder> holds config.yaml and --seen-as is what altmount called it (default /config).\n\
+    For decypharr, <folder> holds config.json, db/, and usenet/meta/; pass --library-dir to inspect symlinks.";
 
 const ROLLBACK_USAGE: &str = "usage: import-rollback --to altmount [--dry-run] \
     [--altmount-key <key> | --altmount-dir <folder> [--seen-as <path>]] \
@@ -1040,31 +1041,80 @@ mod rollback_arg_tests {
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum SourceReportArgs {
+    Altmount {
+        dir: PathBuf,
+        seen_as: PathBuf,
+    },
+    Decypharr {
+        dir: PathBuf,
+        library_dirs: Vec<PathBuf>,
+    },
+}
+
+fn parse_source_report_args(args: &[String]) -> anyhow::Result<SourceReportArgs> {
+    let (source, dir, rest) = match args {
+        [source, dir, rest @ ..] => (source.as_str(), PathBuf::from(dir), rest),
+        _ => anyhow::bail!(SOURCE_USAGE),
+    };
+    if source.eq_ignore_ascii_case("altmount") {
+        let seen_as = match rest {
+            [] => PathBuf::from(infinidysk_import::altmount::DEFAULT_SEEN_AS),
+            [flag, path] if flag == "--seen-as" => PathBuf::from(path),
+            _ => anyhow::bail!(SOURCE_USAGE),
+        };
+        return Ok(SourceReportArgs::Altmount { dir, seen_as });
+    }
+    if source.eq_ignore_ascii_case("decypharr") {
+        let mut library_dirs = Vec::new();
+        let mut i = 0;
+        while i < rest.len() {
+            if rest[i] == "--library-dir" {
+                i += 1;
+                let Some(val) = rest.get(i) else {
+                    anyhow::bail!(SOURCE_USAGE);
+                };
+                library_dirs.push(PathBuf::from(val));
+            } else {
+                anyhow::bail!(SOURCE_USAGE);
+            }
+            i += 1;
+        }
+        return Ok(SourceReportArgs::Decypharr { dir, library_dirs });
+    }
+    anyhow::bail!("unknown source {source:?}; supported sources are altmount and decypharr");
+}
+
 /// `import-report --from <source> …`: the survey of another app's install, as text without
 /// secrets or names. `args` follow `--from`.
 pub async fn source_report(
     args: &[String],
     progress: impl Fn(infinidysk_import::Progress),
 ) -> anyhow::Result<String> {
-    let (source, dir, rest) = match args {
-        [source, dir, rest @ ..] => (source.as_str(), Path::new(dir), rest),
-        _ => anyhow::bail!(SOURCE_USAGE),
-    };
-    let seen_as = match rest {
-        [] => infinidysk_import::altmount::DEFAULT_SEEN_AS,
-        [flag, path] if flag == "--seen-as" => path.as_str(),
-        _ => anyhow::bail!(SOURCE_USAGE),
-    };
-    anyhow::ensure!(
-        source.eq_ignore_ascii_case("altmount"),
-        "unknown source {source:?}; the only one is altmount"
-    );
-    eprintln!(
-        "Reading the altmount install in {}. A large install takes a few minutes; the report prints when done.",
-        dir.display()
-    );
-    let survey = infinidysk_import::altmount::survey(dir, Path::new(seen_as), progress).await?;
-    Ok(survey.to_string())
+    match parse_source_report_args(args)? {
+        SourceReportArgs::Altmount { dir, seen_as } => {
+            eprintln!(
+                "Reading the altmount install in {}. A large install takes a few minutes; the report prints when done.",
+                dir.display()
+            );
+            let survey = infinidysk_import::altmount::survey(&dir, &seen_as, progress).await?;
+            Ok(survey.to_string())
+        }
+        SourceReportArgs::Decypharr { dir, library_dirs } => {
+            eprintln!(
+                "Reading the Decypharr install in {}. A large install takes a few minutes; the report prints when done.",
+                dir.display()
+            );
+            let survey = infinidysk_import::decypharr::survey_with_library_dirs(
+                &dir,
+                &library_dirs,
+                progress,
+            )
+            .await?;
+            Ok(survey.to_string())
+        }
+    }
 }
 
 /// `import-report`'s progress lines: the first, one every 5 seconds, and the last once.
@@ -2623,6 +2673,10 @@ mod tests {
             &["altmount"][..],
             &["altmount", "/x", "--seen"],
             &["altmount", "/x", "--seen-as"],
+            &["altmount", "/x", "--library-dir", "/lib"],
+            &["decypharr"],
+            &["decypharr", "/x", "--seen-as", "/cfg"],
+            &["decypharr", "/x", "--library-dir"],
         ] {
             let error = source_report(&args(bad), |_| {}).await.unwrap_err();
             assert!(
@@ -2630,11 +2684,26 @@ mod tests {
                 "{error}"
             );
         }
+        assert_eq!(
+            parse_source_report_args(&args(&[
+                "decypharr",
+                "/dec",
+                "--library-dir",
+                "/lib/tv",
+                "--library-dir",
+                "/lib/movies",
+            ]))
+            .unwrap(),
+            SourceReportArgs::Decypharr {
+                dir: PathBuf::from("/dec"),
+                library_dirs: vec![PathBuf::from("/lib/tv"), PathBuf::from("/lib/movies")],
+            }
+        );
         let error = source_report(&args(&["other", "/x"]), |_| {})
             .await
             .unwrap_err();
         assert!(
-            error.to_string().contains("only one is altmount"),
+            error.to_string().contains("altmount and decypharr"),
             "{error}"
         );
         let error = source_report(&args(&["altmount", "/nonexistent-altmount"]), |_| {})
@@ -2642,6 +2711,13 @@ mod tests {
             .unwrap_err();
         assert!(
             error.to_string().contains("no altmount config.yaml"),
+            "{error}"
+        );
+        let error = source_report(&args(&["decypharr", "/nonexistent-decypharr"]), |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("no Decypharr config.json"),
             "{error}"
         );
     }

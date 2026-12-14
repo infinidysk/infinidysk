@@ -1,0 +1,219 @@
+{
+  "session_secret": "placeholder-session-secret",
+  "url_base": "/decypharr/",
+  "port": "8282",
+  "log_level": "info",
+  "debrids": [
+    {
+      "provider": "realdebrid",
+      "name": "realdebrid",
+      "api_key": "placeholder-debrid-key",
+      "download_api_keys": [
+        "placeholder-debrid-key"
+      ],
+      "torrents_refresh_interval": "10m",
+      "download_links_refresh_interval": "5m",
+      "workers": 700,
+      "auto_expire_links_after": "3d"
+    }
+  ],
+  "arrs": [
+    {
+      "name": "sonarr-1",
+      "host": "http://sonarr:8989",
+      "token": "placeholder-sonarr-token",
+      "source": "config"
+    },
+    {
+      "name": "prowlarr-1",
+      "host": "http://prowlarr:9696",
+      "token": "placeholder-prowlarr-token",
+      "source": "config"
+    }
+  ],
+  "usenet": {
+    "providers": [
+      {
+        "host": "news.newshosting.com",
+        "port": 563,
+        "username": "placeholder-user-1",
+        "password": "placeholder-pass-1",
+        "max_connections": 20,
+        "ssl": true,
+        "priority": 1
+      },
+      {
+        "host": "custom.example.invalid",
+        "port": 563,
+        "username": "placeholder-user-2",
+        "password": "placeholder-pass-2",
+        "backbone": "usenetexpress",
+        "max_connections": 10,
+        "ssl": true,
+        "priority": 2,
+        "backup": true
+      }
+    ],
+    "max_connections": 15,
+    "processing_max_connections": 15,
+    "read_ahead": "16MB",
+    "body_pipeline_depth": 2,
+    "socket_read_buffer": "4MB",
+    "socket_write_buffer": "1MB",
+    "processing_timeout": "10m",
+    "availability_sample_percent": 10,
+    "import_availability_sample_percent": 1
+  },
+  "mount": {
+    "type": "dfs",
+    "mount_path": "/mnt/decypharr",
+    "rclone": {},
+    "dfs": {
+      "cache_expiry": "24h",
+      "disk_cache_size": "500MB",
+      "chunk_size": "8MB",
+      "read_ahead_size": "128MB",
+      "uid": 501,
+      "gid": 20
+    },
+    "external_rclone": {}
+  },
+  "allowed_file_types": [
+    "3gp",
+    "ac3",
+    "aiff",
+    "alac",
+    "amr",
+    "ape",
+    "asf",
+    "asx",
+    "avc",
+    "avi",
+    "bin",
+    "bivx",
+    "dat",
+    "divx",
+    "dts",
+    "dv",
+    "dvr-ms",
+    "flac",
+    "fli",
+    "flv",
+    "ifo",
+    "m2ts",
+    "m2v",
+    "m3u",
+    "m4a",
+    "m4p",
+    "m4v",
+    "mid",
+    "midi",
+    "mk3d",
+    "mka",
+    "mkv",
+    "mov",
+    "mp2",
+    "mp3",
+    "mp4",
+    "mpa",
+    "mpeg",
+    "mpg",
+    "nrg",
+    "nsv",
+    "nuv",
+    "ogg",
+    "ogm",
+    "ogv",
+    "pva",
+    "qt",
+    "ra",
+    "rm",
+    "rmvb",
+    "strm",
+    "svq3",
+    "ts",
+    "ty",
+    "viv",
+    "vob",
+    "voc",
+    "vp3",
+    "wav",
+    "webm",
+    "wma",
+    "wmv",
+    "wpl",
+    "wtv",
+    "wv",
+    "xvid"
+  ],
+  "notifications": {},
+  "download_folder": "/data/downloads",
+  "refresh_interval": "30s",
+  "max_active_downloads": 5,
+  "categories": [
+    "tv",
+    "movies"
+  ],
+  "folder_naming": "filename",
+  "default_download_action": "symlink",
+  "retries": 3,
+  "repair": {
+    "source": "arr",
+    "workers": 5,
+    "nntp_connection_percent": 20,
+    "strategy": "per_entry",
+    "recheck_interval": "168h"
+  },
+  "strm": {
+    "secret": "placeholder-strm-secret",
+    "delivery_mode": "proxy",
+    "sidecar_max_size": "32MB"
+  },
+  "queue_cleanup": {
+    "rules": [
+      {
+        "id": "failed_download",
+        "match": "Failed download",
+        "action": "blacklist_research"
+      },
+      {
+        "id": "title_mismatch",
+        "match": "Title mismatch; automatic import is not possible",
+        "action": "import"
+      },
+      {
+        "id": "matched_by_id",
+        "match": "Matched to series/movie by ID",
+        "action": "import"
+      },
+      {
+        "id": "unable_to_parse",
+        "match": "Unable to parse download",
+        "action": "blacklist_research"
+      },
+      {
+        "id": "no_eligible_files",
+        "match": "No files found are eligible for import",
+        "action": "blacklist_research"
+      },
+      {
+        "id": "episodes_missing",
+        "match": "Episodes not imported or missing from the release",
+        "action": "blacklist_research"
+      },
+      {
+        "id": "file_empty",
+        "match": "Downloaded file is empty",
+        "action": "blacklist_research"
+      },
+      {
+        "id": "invalid_local_path",
+        "match": "Not a valid local path (remote path mapping)"
+      },
+      {
+        "id": "not_grabbed",
+        "match": "Not grabbed by the arr / no category"
+      }
+    ]
+  }
+}
