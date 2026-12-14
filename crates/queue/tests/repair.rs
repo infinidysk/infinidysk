@@ -2426,7 +2426,12 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
     .unwrap();
     let nntp = client(&server);
     let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
-    let reader = Arc::new(metadata());
+    // Seed only the index so Pass 3 MUST invoke supplemental recovery (zero buffered rows).
+    let mut index_only = Reader::default();
+    index_only.push(INDEX);
+    index_only.end_volume();
+    assert!(index_only.repair_set(set_id).unwrap().recovery().is_empty());
+    let reader = Arc::new(index_only);
 
     // Budget passes resolution (~25 KB above MAX_DECODED_LEN) and Pass 2 (~18 KB), then fails
     // specifically at Pass 4's preflight gate (`pass4_min > MAX_DECODED_LEN + 40 KB`) before
@@ -2471,19 +2476,26 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
         "Pass 4 peak check refuses before reading supplemental parity"
     );
 
-    // With full budget, all cross-boundary articles rebuild with exact bytes.
+    // With full budget, supplemental recovery reads the volume and rebuilds exact bytes.
     let result = infinidysk_queue::repair::execute(
         &nntp,
         nzb,
         reader,
         set_id,
-        limits(),
+        Limits {
+            requests: 1_000,
+            ..limits()
+        },
         false,
         infinidysk_queue::repair::Context::default(),
         &CancellationToken::new(),
     )
     .await
     .unwrap();
+    assert!(
+        server.body_counts().get(&vol1_id).copied().unwrap_or(0) >= 1,
+        "wider control must read supplemental parity when the reader holds no buffered rows"
+    );
     let (_, rebuilt) = result
         .patches
         .iter()
@@ -2859,6 +2871,7 @@ async fn supplemental_recovery_stops_when_end_volume_completes_rank() {
     vol1_bytes.extend_from_slice(first_row);
 
     let vol1 = post("ev-vol1", "set.vol0+1.par2", &vol1_bytes, 10_000);
+    let vol1_0_id = vol1[0].message_id.clone();
     let vol2 = post("ev-vol2", "set.vol1+2.par2", vol_bytes, 7_000);
     let vol2_0_id = vol2[0].message_id.clone();
     let vol2_1_id = vol2[1].message_id.clone();
@@ -2882,7 +2895,12 @@ async fn supplemental_recovery_stops_when_end_volume_completes_rank() {
     )
     .await
     .unwrap();
-    let reader = Arc::new(metadata());
+    // Seed only the index so Pass 3 must read `vol1` via supplemental recovery (0 buffered rows).
+    let mut index_only = Reader::default();
+    index_only.push(INDEX);
+    index_only.end_volume();
+    assert!(index_only.repair_set(set_id).unwrap().recovery().is_empty());
+    let reader = Arc::new(index_only);
     infinidysk_queue::repair::execute(
         &client(&server),
         nzb,
@@ -2898,6 +2916,12 @@ async fn supplemental_recovery_stops_when_end_volume_completes_rank() {
     )
     .await
     .unwrap();
+    // Resolution probes `vol1[0]` once and `read_recovery` fetches it a second time.
+    assert_eq!(
+        server.body_counts().get(&vol1_0_id).copied().unwrap_or(0),
+        2,
+        "supplemental recovery must read vol1 when no recovery rows were preloaded"
+    );
     // Resolution probes `vol2[0]` once to check file length; `read_recovery` must stop right
     // after `vol1`'s `end_volume` completes `rank` (`vol2[0] == 1` and `vol2[1] == 0`).
     assert_eq!(
