@@ -607,7 +607,7 @@ impl Repairs {
         // Eviction makes room before writes, so the whole store is the allowance.
         let retained_bytes = progress.store_bytes;
         progress.phase("Discovering PAR2 files");
-        let (nzb, reader, parity, mut limits) =
+        let (nzb, reader, parity, nzb_bytes, mut limits) =
             tokio::task::spawn_blocking(move || -> Result<_> {
                 let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
                     "original NZB exceeds its allowance or is unreadable",
@@ -618,8 +618,9 @@ impl Repairs {
                 // An oversized release fails before discovery reads any PAR2 article.
                 repair::check_release_size(&nzb).map_err(classify)?;
                 // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
+                let nzb_bytes = nzb_heap_bytes(&nzb);
                 let overhead = WORKER_RESERVE_BYTES
-                    .saturating_add(nzb_heap_bytes(&nzb))
+                    .saturating_add(nzb_bytes)
                     .saturating_add(meta_bytes);
                 let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
                     classify(repair::Error::Memory {
@@ -643,9 +644,10 @@ impl Repairs {
                         &stopped,
                     ))
                     .map_err(classify)?;
-                Ok((nzb, Arc::new(reader), Arc::new(parity), limits))
+                Ok((nzb, Arc::new(reader), Arc::new(parity), nzb_bytes, limits))
             })
             .await??;
+        let parity_bytes = parity.retained_bytes();
         context.parity = Some(parity);
         let mut hash_only = false;
         let mut pending = Vec::new();
@@ -707,6 +709,15 @@ impl Repairs {
                 pending.push((patch, bytes));
             }
         }
+        // Discovery state and the parsed NZB are no longer needed once every set has
+        // finished; release them before decoding sibling file metadata for publication.
+        let released = reader
+            .retained_bytes()
+            .saturating_add(parity_bytes)
+            .saturating_add(nzb_bytes);
+        context.parity = None;
+        drop((reader, nzb, article_hashes));
+        limits.memory_bytes = limits.memory_bytes.saturating_add(released);
         anyhow::ensure!(
             self.db.repair_source(owner).await?.as_ref() == Some(&source),
             unavailable("source changed during verification")
@@ -722,14 +733,37 @@ impl Repairs {
             if matches!(owner, infinidysk_db::repair::Owner::Item(id) if id == item) {
                 continue;
             }
+            let raw_cap = limits.memory_bytes.min(16_000_000);
+            anyhow::ensure!(
+                raw_cap > 0,
+                unavailable("file metadata exceeds the memory allowance")
+            );
             let raw = self
                 .db
-                .repair_blob(meta, 16_000_000)
+                .repair_blob(meta, i64::try_from(raw_cap).unwrap_or(16_000_000))
                 .await?
-                .context(unavailable(
-                    "file metadata is missing or exceeds the metadata allowance",
-                ))?;
-            let mut metadata = blob::decode_meta_limited(&raw, 16_000_000)?;
+                .context(unavailable(if raw_cap < 16_000_000 {
+                    "file metadata is missing or exceeds the remaining memory allowance"
+                } else {
+                    "file metadata is missing or exceeds the metadata allowance"
+                }))?;
+            let decode_cap = limits
+                .memory_bytes
+                .checked_sub(raw.capacity())
+                .context(unavailable("file metadata exceeds the memory allowance"))?
+                .min(16_000_000);
+            let mut metadata =
+                blob::decode_meta_limited(&raw, decode_cap).map_err(|error| match error {
+                    blob::Error::Limit(_) => anyhow::Error::from(unavailable(
+                        "file metadata exceeds the memory allowance",
+                    )),
+                    other => anyhow::Error::new(other),
+                })?;
+            drop(raw);
+            anyhow::ensure!(
+                file_meta_heap_bytes(&metadata) <= limits.memory_bytes,
+                unavailable("file metadata exceeds the memory allowance")
+            );
             let mut covered = Vec::new();
             for sources in &verified_sets {
                 repair::refresh_metadata(&mut metadata, sources, &mut covered);
@@ -739,6 +773,7 @@ impl Repairs {
                 unavailable("PAR2 data does not cover every file in this release")
             );
         }
+        drop(verified_sets);
         let metadata = match context.metadata.as_deref() {
             Some(metadata) if metadata_changed => Some(blob::encode_meta(metadata)?),
             _ => None,
@@ -1005,16 +1040,37 @@ fn segments_heap_bytes(
     total
 }
 
-fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
+pub(super) fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
     match meta {
         infinidysk_core::FileMeta::Nzb(file) => {
             segments_heap_bytes(&file.segments, file.proof.as_ref())
         }
-        infinidysk_core::FileMeta::Multipart(_) | infinidysk_core::FileMeta::Sliced(_) => {
-            meta.file_parts().into_iter().fold(0usize, |total, part| {
+        infinidysk_core::FileMeta::Multipart(file) => file
+            .parts
+            .capacity()
+            .saturating_mul(size_of::<infinidysk_core::FilePart>())
+            .saturating_add(file.parts.iter().fold(0usize, |total, part| {
                 total.saturating_add(segments_heap_bytes(&part.segments, part.proof.as_ref()))
-            })
-        }
+            })),
+        infinidysk_core::FileMeta::Sliced(file) => file
+            .slices
+            .capacity()
+            .saturating_mul(size_of::<infinidysk_core::Slice>())
+            .saturating_add(file.slices.iter().fold(0usize, |total, slice| {
+                total
+                    .saturating_add(
+                        slice
+                            .parts
+                            .capacity()
+                            .saturating_mul(size_of::<infinidysk_core::FilePart>()),
+                    )
+                    .saturating_add(slice.parts.iter().fold(0usize, |part_total, part| {
+                        part_total.saturating_add(segments_heap_bytes(
+                            &part.segments,
+                            part.proof.as_ref(),
+                        ))
+                    }))
+            })),
     }
 }
 

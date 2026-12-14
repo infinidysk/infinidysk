@@ -9,11 +9,77 @@ pub use execute::{Execution, check_release_size, execute};
 pub use metadata::{VerifiedSource, refresh_metadata};
 
 /// PAR2 classification recorded during discovery so supplemental recovery skips
-/// non-PAR2 postings and tries the target set's volumes first.
+/// positively non-PAR2 postings and tries target-set volumes before unknown or other sets.
 #[derive(Default)]
 pub struct ParityFiles {
     non_parity: HashSet<usize>,
     sets: std::collections::HashMap<usize, Id>,
+}
+
+impl ParityFiles {
+    /// Estimated heap bytes held by the discovery classification maps.
+    #[must_use]
+    pub fn retained_bytes(&self) -> usize {
+        self.non_parity
+            .capacity()
+            .saturating_mul(size_of::<usize>() + 1)
+            .saturating_add(
+                self.sets
+                    .capacity()
+                    .saturating_mul(size_of::<(usize, Id)>() + 1),
+            )
+    }
+
+    fn insert_non_parity(
+        &mut self,
+        file: usize,
+        budget: &mut Budget,
+        charged: &mut usize,
+    ) -> Result<(), Error> {
+        if !self.non_parity.contains(&file) && self.non_parity.len() == self.non_parity.capacity() {
+            let need = self
+                .non_parity
+                .capacity()
+                .max(4)
+                .saturating_mul(size_of::<usize>() + 1);
+            if need > budget.available() {
+                return Err(Error::Memory {
+                    required: need,
+                    available: budget.available(),
+                });
+            }
+            self.non_parity
+                .try_reserve(1)
+                .map_err(|_| Error::Allocation)?;
+        }
+        self.non_parity.insert(file);
+        settle_bytes(self.retained_bytes(), budget, charged)
+    }
+
+    fn insert_set(
+        &mut self,
+        file: usize,
+        set: Id,
+        budget: &mut Budget,
+        charged: &mut usize,
+    ) -> Result<(), Error> {
+        if !self.sets.contains_key(&file) && self.sets.len() == self.sets.capacity() {
+            let need = self
+                .sets
+                .capacity()
+                .max(4)
+                .saturating_mul(size_of::<(usize, Id)>() + 1);
+            if need > budget.available() {
+                return Err(Error::Memory {
+                    required: need,
+                    available: budget.available(),
+                });
+            }
+            self.sets.try_reserve(1).map_err(|_| Error::Allocation)?;
+        }
+        self.sets.insert(file, set);
+        settle_bytes(self.retained_bytes(), budget, charged)
+    }
 }
 
 /// Discover verified PAR2 packets without depending on displayed NZB filenames.
@@ -34,8 +100,9 @@ pub async fn discover_with_context(
     context: Context,
     cancel: &CancellationToken,
 ) -> Result<(infinidysk_par2::Reader, Limits, u64), Error> {
-    let (reader, _, limits, bytes) =
+    let (reader, parity, mut limits, bytes) =
         discover_with_parity(client, nzb, limits, context, cancel).await?;
+    limits.memory_bytes = limits.memory_bytes.saturating_add(parity.retained_bytes());
     Ok((reader, limits, bytes))
 }
 
@@ -150,8 +217,9 @@ async fn read_volumes(
     // redundant volumes must not crowd out the metadata of a set read later.
     let mut reader = infinidysk_par2::Reader::with_recovery_limit(budget.available() / 4);
     let mut found_files = ParityFiles::default();
-    // Bytes of `reader` already charged to the budget.
+    // Bytes of `reader` and `found_files` already charged to the budget.
     let mut charged = 0;
+    let mut parity_charged = 0;
     order.sort_by_key(|(_, file, name)| (volume_stem(name).is_some(), file.segments.len()));
     let mut indexes = HashSet::new();
     for (file_index, file, name) in order {
@@ -163,6 +231,7 @@ async fn read_volumes(
             .is_some_and(|extension| extension.eq_ignore_ascii_case("par2"));
         let mut classified = false;
         let mut mismatched_magic = false;
+        let mut at_file_start = true;
         let mut probed_set = None;
         // Leading bytes while they are still a prefix of the packet magic.
         let mut head = Vec::new();
@@ -175,6 +244,7 @@ async fn read_volumes(
             if previous.is_some_and(|number: i64| segment.number != number.saturating_add(1)) {
                 end_volume(&mut reader, budget, &mut charged)?;
                 classified |= !head.is_empty();
+                at_file_start = false;
                 head.clear();
             }
             previous = Some(segment.number);
@@ -193,6 +263,7 @@ async fn read_volumes(
                 )) => {
                     end_volume(&mut reader, budget, &mut charged)?;
                     classified |= !head.is_empty();
+                    at_file_start = false;
                     head.clear();
                     continue;
                 }
@@ -200,6 +271,10 @@ async fn read_volumes(
             };
             let data = body.data.as_ref();
             if !parity && !classified {
+                // Only an uninterrupted prefix beginning at byte 0 of the file can prove
+                // the posting is not PAR2; a missing or skipped first article leaves it
+                // uncertain so supplemental recovery may still inspect it later.
+                let contiguous_start = at_file_start && body.offset == head.len() as u64;
                 // The magic may split across consecutive articles; `head` stays shorter than it.
                 let needed = MAGIC.len() - head.len();
                 let take = data.len().min(needed);
@@ -209,10 +284,11 @@ async fn read_volumes(
                     .eq(&MAGIC[..head.len() + take])
                 {
                     classified = true;
-                    mismatched_magic = true;
+                    mismatched_magic = contiguous_start;
                     continue;
                 }
                 if take < needed {
+                    at_file_start = contiguous_start;
                     head.extend_from_slice(data);
                     continue;
                 }
@@ -244,9 +320,9 @@ async fn read_volumes(
         }
         end_volume(&mut reader, budget, &mut charged)?;
         if mismatched_magic && !parity {
-            found_files.non_parity.insert(file_index);
+            found_files.insert_non_parity(file_index, budget, &mut parity_charged)?;
         } else if let Some(set) = reader.volume_set(start).or(probed_set) {
-            found_files.sets.insert(file_index, set);
+            found_files.insert_set(file_index, set, budget, &mut parity_charged)?;
         }
         if volume_stem(&name).is_none()
             && let Some(stem) = name.strip_suffix(".par2")
@@ -289,15 +365,21 @@ async fn read_recovery(
         names += name.len() + 64;
         order.push((index, file, name));
     }
-    // Try target-set recovery volumes first, then other `.vol` files, then index `.par2` files.
+    // Try known target-set volumes first, then unclassified candidates, and known
+    // unrelated-set volumes only if those are exhausted; prefer `.vol` files over indexes.
     order.sort_by_key(|(index, file, name)| {
-        let target = parity_files.and_then(|known| known.sets.get(index)) != Some(&set);
+        let bucket = match parity_files.and_then(|known| known.sets.get(index)) {
+            Some(known_set) if *known_set == set => 0u8,
+            None => 1u8,
+            Some(_) => 2u8,
+        };
         let is_index = volume_stem(name).is_none();
-        (target, is_index, file.segments.len())
+        (bucket, is_index, file.segments.len())
     });
 
     budget.scratch(MAX_DECODED_LEN)?;
-    let mut collector = infinidysk_par2::RecoveryReader::new(set, slice_size, seed)?;
+    let mut collector =
+        infinidysk_par2::RecoveryReader::new(set, slice_size, seed, budget.available())?;
     let mut charged = 0;
     settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
     let cancel = budget.cancel.clone();
@@ -315,6 +397,9 @@ async fn read_recovery(
                 let res = collector.end_volume(rank, &cancelled);
                 settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
                 res?;
+                if rank.full() {
+                    break 'files;
+                }
                 classified |= !head.is_empty();
                 head.clear();
             }
@@ -334,6 +419,9 @@ async fn read_recovery(
                     let res = collector.end_volume(rank, &cancelled);
                     settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
                     res?;
+                    if rank.full() {
+                        break 'files;
+                    }
                     classified |= !head.is_empty();
                     head.clear();
                     continue;
@@ -377,6 +465,9 @@ async fn read_recovery(
         let res = collector.end_volume(rank, &cancelled);
         settle_bytes(collector.retained_bytes(), budget, &mut charged)?;
         res?;
+        if rank.full() {
+            break 'files;
+        }
     }
 
     let rows_bytes = collector.rows_bytes();
@@ -684,20 +775,11 @@ impl Budget {
 
     /// Reserves `width * MAX_DECODED_LEN` bytes for concurrent article reads, leaving
     /// `scratch + headroom` free before scaling `width` above 1. Returns `(width, reserved)`.
-    fn admit_reads(
-        &mut self,
-        client: &Client,
-        scratch: usize,
-        headroom: usize,
-    ) -> Result<(usize, usize), Error> {
+    fn admit_reads(&mut self, client: &Client, headroom: usize) -> Result<(usize, usize), Error> {
         // Reserve the first maximum-sized body explicitly rather than relying on an
-        // unrefunded prior phase.
+        // unrefunded prior phase. Active `scratch` is already subtracted by `available()`.
         self.metadata(MAX_DECODED_LEN)?;
-        let extra = self
-            .available()
-            .saturating_sub(scratch)
-            .saturating_sub(headroom)
-            / MAX_DECODED_LEN;
+        let extra = self.available().saturating_sub(headroom) / MAX_DECODED_LEN;
         let width = (extra + 1)
             .min(client.free_permits().unwrap_or(16).max(1))
             .min(self.limits.requests.max(1))
@@ -1072,8 +1154,9 @@ async fn observe(
     // The prefix first, so the read width fits what is left.
     budget.metadata(PREFIX)?;
     // Keep one body's worth of headroom above 1 concurrent read so a reply revealing a
-    // larger `total` part count can still grow `Slots`.
-    let (width, _fetch_reserved) = budget.admit_reads(client, size, MAX_DECODED_LEN)?;
+    // larger `total` part count can still grow `Slots`. Any slice buffer is already
+    // reserved in `budget.scratch` above.
+    let (width, _fetch_reserved) = budget.admit_reads(client, MAX_DECODED_LEN)?;
     let mut prefix = Vec::new();
     let mut verifier = None;
     let mut intact = true;

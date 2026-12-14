@@ -116,6 +116,7 @@ impl PatchSpec {
 }
 
 /// Exact peak of `remaining_recovered_capacity + allocated_patch_charges` during Pass 4.
+/// Walks `specs` and `missing` linearly in the same order Pass 4 consumes them.
 fn pass4_peak_bytes(
     set: &RepairSet<'_>,
     missing: &[usize],
@@ -127,30 +128,41 @@ fn pass4_peak_bytes(
         .checked_mul(slice_cap)
         .ok_or(Error::Limit("output memory"))?;
     let mut peak = live;
+    let mut next_spec = 0usize;
+    let mut next_missing = 0usize;
     for (source_idx, source) in set.sources().iter().enumerate() {
         if source.slices.is_empty() && source.file.length > 0 {
-            for spec in specs
-                .iter()
-                .filter(|s| s.source == source_idx && s.first_slice.is_none())
-            {
+            while let Some(spec) = specs.get(next_spec) {
+                if spec.source != source_idx || spec.first_slice.is_some() {
+                    break;
+                }
                 live = live
                     .checked_add(spec.charge()?)
                     .ok_or(Error::Limit("output memory"))?;
+                next_spec += 1;
             }
             peak = peak.max(live);
             continue;
         }
         for index in source.slices.clone() {
-            for spec in specs.iter().filter(|s| s.first_slice == Some(index)) {
+            while let Some(spec) = specs.get(next_spec) {
+                if spec.first_slice != Some(index) {
+                    break;
+                }
                 live = live
                     .checked_add(spec.charge()?)
                     .ok_or(Error::Limit("output memory"))?;
+                next_spec += 1;
             }
             peak = peak.max(live);
-            if missing.binary_search(&index).is_ok() {
+            if missing.get(next_missing) == Some(&index) {
                 live -= slice_cap;
+                next_missing += 1;
             }
         }
+    }
+    if next_spec != specs.len() {
+        return Err(Error::Unavailable("incomplete replacement article"));
     }
     Ok(peak)
 }
@@ -418,7 +430,7 @@ async fn run(
         )?;
         let solver_overhead = solver.workspace_bytes().saturating_sub(owned_bytes);
         budget.metadata(solver_overhead)?;
-        let (width, fetch_reserved) = budget.admit_reads(client, 0, 0)?;
+        let (width, fetch_reserved) = budget.admit_reads(client, 0)?;
         fetching.width = width;
         for index in 0..inputs.len() {
             if missing.binary_search(&index).is_ok() {
@@ -454,7 +466,7 @@ async fn run(
         recovered_bytes = owned_bytes;
     }
     let pass4_extra_peak = pass4_peak.saturating_sub(recovered_bytes);
-    let (width, fetch_reserved) = budget.admit_reads(client, 0, pass4_extra_peak)?;
+    let (width, fetch_reserved) = budget.admit_reads(client, pass4_extra_peak)?;
     fetching.width = width;
     let mut pending_specs: VecDeque<PatchSpec> = specs.into();
     let mut patches: Vec<(Patch, Vec<u8>)> = Vec::with_capacity(pending_specs.len());

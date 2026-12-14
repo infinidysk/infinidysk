@@ -2999,3 +2999,58 @@ async fn multi_set_repair_accounts_for_retained_patches_and_rolls_back_atomicall
     drop(client);
     f.close().await;
 }
+
+#[test]
+fn file_meta_heap_bytes_includes_multipart_and_sliced_container_capacities() {
+    use infinidysk_core::{
+        ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments, Slice, SlicedFile,
+        crypt::{Crypt, Key},
+    };
+
+    let make_part = || FilePart {
+        segments: Segments {
+            items: vec![Segment {
+                id: "seg@test".to_owned(),
+                size: 100,
+                fallbacks: Vec::new(),
+            }],
+            sizes_trusted: true,
+            missing: Vec::new(),
+            corrupt: Vec::new(),
+        },
+        offset: 0,
+        data: ByteRange { start: 0, end: 100 },
+        split_after: false,
+        proof: None,
+    };
+
+    let mut parts = Vec::with_capacity(64);
+    parts.push(make_part());
+    let part_inner = worker::file_meta_heap_bytes(&FileMeta::Nzb(infinidysk_core::NzbFile {
+        segments: parts[0].segments.clone(),
+        proof: None,
+    }));
+    let multi = FileMeta::Multipart(MultipartFile { parts, crypt: None });
+    assert_eq!(
+        worker::file_meta_heap_bytes(&multi),
+        64 * size_of::<FilePart>() + part_inner
+    );
+
+    let mut slice_parts = Vec::with_capacity(32);
+    slice_parts.push(make_part());
+    let mut slices = Vec::with_capacity(16);
+    slices.push(Slice {
+        parts: slice_parts,
+        crypt: Crypt {
+            key: Key::Aes256([0; 32]),
+            iv: [0; 16],
+            size: 100,
+        },
+        skip: 0,
+    });
+    let sliced = FileMeta::Sliced(SlicedFile { slices });
+    assert_eq!(
+        worker::file_meta_heap_bytes(&sliced),
+        16 * size_of::<Slice>() + 32 * size_of::<FilePart>() + part_inner
+    );
+}

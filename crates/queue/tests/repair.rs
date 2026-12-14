@@ -2385,12 +2385,16 @@ async fn multi_volume_eight_slice_reconstruction_fits_within_256_mb_and_skips_no
 }
 
 /// Cross-boundary articles overlapping multiple slices are accounted accurately in Pass 4,
-/// and a budget below the Pass 4 peak fails before fetching supplemental parity.
+/// and a budget that passes resolution and Pass 2 fails at the Pass 4 preflight gate before
+/// fetching supplemental parity.
 #[tokio::test]
 async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_budget() {
     let original = data(100_000);
-    // 5,000-byte articles cross 4,096-byte slice boundaries.
-    let a = post("xb-a", "a.bin", &original, 5_000);
+    // 10,000-byte articles cross 4,096-byte slice boundaries: article 1 spans 10,000..20,000
+    // (slices 2..=4 -> 3 missing slices), overlapping articles 0, 1, and 2 (30,000 B of patches
+    // plus 3 * 1,024 B patch overhead + 10,000 B cached_article -> ~49 KB above MAX_DECODED_LEN,
+    // which is above resolution's ~25 KB and Pass 2's ~18 KB).
+    let a = post("xb-a", "a.bin", &original, 10_000);
     let b = post("xb-b", "b.bin", &data(8192), 3_000);
     let index = post("xb-index", "set.par2", INDEX, 7000);
     let volume = post(
@@ -2399,8 +2403,9 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
         include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"),
         7000,
     );
-    let vol_id = volume[0].message_id.clone();
-    // Article 1 spans bytes 5,000..10,000 (crossing slices 1 and 2, overlapping articles 0, 1, 2).
+    let a0_id = a[0].message_id.clone();
+    let vol0_id = volume[0].message_id.clone();
+    let vol1_id = volume[1].message_id.clone();
     let missing_id = a[1].message_id.clone();
     let nzb = Arc::new(document(&[
         ("a.bin", &a),
@@ -2423,10 +2428,11 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
     let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
     let reader = Arc::new(metadata());
 
-    // First prove a tight budget below `pass4_min` (needs MAX_DECODED_LEN + pass4_peak + cached)
-    // fails cleanly with `Error::Memory` before requesting the supplemental volume.
+    // Budget passes resolution (~25 KB above MAX_DECODED_LEN) and Pass 2 (~18 KB), then fails
+    // specifically at Pass 4's preflight gate (`pass4_min > MAX_DECODED_LEN + 40 KB`) before
+    // `read_recovery` fetches supplemental parity.
     let tight = Limits {
-        memory_bytes: infinidysk_nntp::MAX_DECODED_LEN + 10_000,
+        memory_bytes: infinidysk_nntp::MAX_DECODED_LEN + 38_000,
         ..limits()
     };
     let err = infinidysk_queue::repair::execute(
@@ -2442,11 +2448,25 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
     .await
     .err();
     assert!(
-        matches!(err, Some(Error::Memory { required, available }) if required > available),
-        "{err:?}"
+        matches!(
+            err,
+            Some(Error::Memory { required, available })
+                if required > available && required > infinidysk_nntp::MAX_DECODED_LEN + 30_000
+        ),
+        "expected Pass 4 preflight Memory error (`pass4_min`), got {err:?}"
+    );
+    assert!(
+        server.body_counts().get(&a0_id).copied().unwrap_or(0) >= 1,
+        "resolution and Pass 2 must have run before hitting the Pass 4 preflight gate"
+    );
+    // Resolution probes `vol[0]` once to check file length; `read_recovery` must never run.
+    assert_eq!(
+        server.body_counts().get(&vol0_id).copied().unwrap_or(0),
+        1,
+        "only source resolution should have probed the volume's first article"
     );
     assert_eq!(
-        server.body_counts().get(&vol_id).copied().unwrap_or(0),
+        server.body_counts().get(&vol1_id).copied().unwrap_or(0),
         0,
         "Pass 4 peak check refuses before reading supplemental parity"
     );
@@ -2469,17 +2489,19 @@ async fn cross_boundary_pass4_peak_rebuilds_exact_bytes_and_fails_fast_below_bud
         .iter()
         .find(|(patch, _)| patch.source.message_id.as_deref() == Some(missing_id.as_str()))
         .expect("cross-boundary missing article rebuilt");
-    assert_eq!(rebuilt.as_slice(), &original[5_000..10_000]);
+    assert_eq!(rebuilt.as_slice(), &original[10_000..20_000]);
 }
 
 /// Large advertised yEnc `total` part counts during batched resolution fit inside
-/// `admit_reads` headroom without exhausting memory.
+/// `admit_reads` headroom without exhausting memory, even on a budget that would allow a
+/// second concurrent body reservation without headroom.
 #[tokio::test]
 async fn batched_resolution_handles_large_advertised_part_totals() {
     let original = data(100_000);
     let a = post("total-a", "a.bin", &original, 7000);
     let b = post("total-b", "b.bin", &data(8192), 3000);
-    // A noise posting whose yEnc header advertises 25,000 parts while the NZB lists only 2.
+    // A noise posting whose yEnc header advertises 25,000 parts (~1.6 MB of `Slots` entries)
+    // while the NZB lists only 2.
     let mut noise = post("total-noise", "noise.bin", &[0xaa; 64], 32);
     for art in &mut noise {
         let needle = b"total=2 ";
@@ -2499,15 +2521,22 @@ async fn batched_resolution_handles_large_advertised_part_totals() {
     let set = reader
         .repair_set(infinidysk_par2::read(INDEX).set_id.unwrap())
         .unwrap();
+    // 2 * MAX_DECODED_LEN + 500 KB: without `MAX_DECODED_LEN` headroom, `admit_reads` admits
+    // `width = 2`, leaving < 500 KB and failing `Slots::grow(25_000)`. With headroom, `width = 1`
+    // leaves > 33 MB and succeeds.
+    let competing = Limits {
+        memory_bytes: 2 * infinidysk_nntp::MAX_DECODED_LEN + 500_000,
+        ..limits()
+    };
     let resolved = resolve(
         &client(&server),
         &nzb,
         &set,
-        limits(),
+        competing,
         &CancellationToken::new(),
     )
     .await
-    .expect("admit_reads leaves headroom for Slots::grow(25_000)");
+    .expect("admit_reads headroom preserves room for Slots::grow(25_000)");
     assert_eq!(resolved.len(), 2);
 }
 
@@ -2588,5 +2617,297 @@ async fn supplemental_recovery_rejects_conflicting_rows_against_discovery() {
             )))
         ),
         "{err:?}"
+    );
+}
+
+/// An obfuscated recovery volume whose first article is 430 during discovery must not be
+/// permanently excluded as non-PAR2: if the first article is available during reconstruction,
+/// supplemental recovery still reads and uses it.
+#[tokio::test]
+async fn obfuscated_volume_with_missing_first_article_during_discovery_repairs_when_available() {
+    let original = data(100_000);
+    let a = post("obf-a", "a.bin", &original, 4_096);
+    let b = post("obf-b", "b.bin", &data(8192), 4_096);
+    let index = post("obf-idx", "set.par2", INDEX, 7000);
+    // Split the recovery volume across 3 articles under a non-PAR2 filename so article 1
+    // begins mid-packet (not `PAR2\0PKT`).
+    let volume = post(
+        "obf-vol",
+        "opaque.bin",
+        include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"),
+        5_000,
+    );
+    assert!(volume.len() >= 2);
+    let nzb = Arc::new(document(&[
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("set.par2", &index),
+        ("opaque.bin", &volume),
+    ]));
+
+    // During discovery, `opaque.bin` article 0 returns 430 while article 1 is served.
+    let discovery_server =
+        LoopbackServer::start(index.iter().cloned().chain(volume.iter().skip(1).cloned()))
+            .await
+            .unwrap();
+    let (reader, parity, remaining, _) = infinidysk_queue::repair::discover_with_parity(
+        &client(&discovery_server),
+        &nzb,
+        Limits {
+            requests: 1_000,
+            ..limits()
+        },
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
+    assert!(reader.repair_set(set_id).unwrap().recovery().is_empty());
+
+    // During reconstruction, `opaque.bin` article 0 is available again and `a[1]` is missing.
+    let missing_id = a[1].message_id.clone();
+    let repair_server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, art)| art.clone())
+            .chain(b)
+            .chain(index)
+            .chain(volume),
+    )
+    .await
+    .unwrap();
+    let ctx = infinidysk_queue::repair::Context {
+        parity: Some(Arc::new(parity)),
+        ..infinidysk_queue::repair::Context::default()
+    };
+    let result = infinidysk_queue::repair::execute(
+        &client(&repair_server),
+        nzb,
+        Arc::new(reader),
+        set_id,
+        remaining,
+        false,
+        ctx,
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("uncertain obfuscated volume must remain eligible for supplemental recovery");
+    let (_, rebuilt) = result
+        .patches
+        .iter()
+        .find(|(patch, _)| patch.source.message_id.as_deref() == Some(missing_id.as_str()))
+        .expect("missing article rebuilt from previously 430-headed obfuscated volume");
+    assert_eq!(rebuilt.as_slice(), &original[4_096..8_192]);
+}
+
+/// Supplemental recovery tries known target-set volumes and unclassified candidates before
+/// reading volumes already classified as belonging to an unrelated recovery set.
+#[tokio::test]
+async fn supplemental_recovery_avoids_unrelated_set_volumes_before_unknown_candidates() {
+    let original = data(100_000);
+    let a = post("ord-a", "a.bin", &original, 4_096);
+    let b = post("ord-b", "b.bin", &data(8192), 4_096);
+    let index = post("ord-idx", "set.par2", INDEX, 7000);
+    // Unrelated set (`odd.par2` + `odd.vol5+3.par2`, only 1 segment — fewer than `mystery.dat`).
+    let odd_idx = post(
+        "ord-odd-idx",
+        "odd.par2",
+        include_bytes!("../../par2/tests/fixtures/odd.par2"),
+        7000,
+    );
+    let odd_vol = post(
+        "ord-odd-vol",
+        "odd.vol5+3.par2",
+        include_bytes!("../../par2/tests/fixtures/odd.vol5+3.par2"),
+        1_100,
+    );
+    assert_eq!(odd_vol.len(), 2);
+    let odd_vol0_id = odd_vol[0].message_id.clone();
+    let odd_vol1_id = odd_vol[1].message_id.clone();
+    // Target volume with 3 segments under an unclassified name whose article 0 is 430 at discovery.
+    let mystery = post(
+        "ord-mystery",
+        "mystery.dat",
+        include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2"),
+        5_000,
+    );
+    assert!(mystery.len() > odd_vol.len());
+    let nzb = Arc::new(document(&[
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("set.par2", &index),
+        ("odd.par2", &odd_idx),
+        ("odd.vol5+3.par2", &odd_vol),
+        ("mystery.dat", &mystery),
+    ]));
+
+    let discovery_server = LoopbackServer::start(
+        index
+            .iter()
+            .cloned()
+            .chain(odd_idx.iter().cloned())
+            .chain(odd_vol.iter().cloned())
+            .chain(mystery.iter().skip(1).cloned()),
+    )
+    .await
+    .unwrap();
+    let (reader, parity, remaining, _) = infinidysk_queue::repair::discover_with_parity(
+        &client(&discovery_server),
+        &nzb,
+        Limits {
+            requests: 1_000,
+            ..limits()
+        },
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
+
+    // During reconstruction, both `odd.vol5+3.par2` and `mystery.dat` are served.
+    let repair_server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, art)| art.clone())
+            .chain(b)
+            .chain(index)
+            .chain(odd_idx)
+            .chain(odd_vol)
+            .chain(mystery),
+    )
+    .await
+    .unwrap();
+    let ctx = infinidysk_queue::repair::Context {
+        parity: Some(Arc::new(parity)),
+        ..infinidysk_queue::repair::Context::default()
+    };
+    infinidysk_queue::repair::execute(
+        &client(&repair_server),
+        nzb,
+        Arc::new(reader),
+        set_id,
+        remaining,
+        false,
+        ctx,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // Resolution probes article 0 once to check `body.file_size`; `read_recovery` must not
+    // touch `odd.vol5+3.par2` at all (`odd_vol[0] == 1` and `odd_vol[1] == 0`).
+    assert_eq!(
+        repair_server
+            .body_counts()
+            .get(&odd_vol0_id)
+            .copied()
+            .unwrap_or(0),
+        1,
+        "known unrelated-set volume must not be read by supplemental recovery"
+    );
+    assert_eq!(
+        repair_server
+            .body_counts()
+            .get(&odd_vol1_id)
+            .copied()
+            .unwrap_or(0),
+        0,
+        "known unrelated-set volume must not be read while unknown candidates satisfy rank"
+    );
+}
+
+/// When `end_volume` recovers a packet buffered after a truncated header and completes `rank`,
+/// supplemental recovery stops immediately without requesting subsequent volumes.
+#[tokio::test]
+async fn supplemental_recovery_stops_when_end_volume_completes_rank() {
+    use md5::Digest as _;
+
+    let original = data(100_000);
+    let a = post("ev-a", "a.bin", &original, 4_096);
+    let b = post("ev-b", "b.bin", &data(8192), 4_096);
+    let index = post("ev-idx", "set.par2", INDEX, 7000);
+    let set_id = infinidysk_par2::read(INDEX).set_id.unwrap();
+    let vol_bytes = include_bytes!("../../par2/tests/fixtures/set.vol0+3.par2");
+    // Extract the first recovery packet from `set.vol0+3.par2`.
+    let rec_pos = vol_bytes
+        .windows(16)
+        .position(|w| w == b"PAR 2.0\0RecvSlic")
+        .unwrap()
+        - 48;
+    let rec_len = usize::try_from(u64::from_le_bytes(
+        vol_bytes[rec_pos + 8..rec_pos + 16].try_into().unwrap(),
+    ))
+    .unwrap();
+    let first_row = &vol_bytes[rec_pos..rec_pos + rec_len];
+
+    // Prepend a truncated 5,000-byte Main packet header (only 200 bytes present) before
+    // `first_row`. Because the outer Main header stays waiting during `push_retained`,
+    // `first_row` is recovered ONLY when `end_volume` runs at the end of `vol1`.
+    let mut main_pkt = Vec::with_capacity(64 + 5_000);
+    main_pkt.extend_from_slice(b"PAR2\0PKT");
+    main_pkt.extend_from_slice(&(64u64 + 5_000).to_le_bytes());
+    main_pkt.extend_from_slice(&[0u8; 16]);
+    main_pkt.extend_from_slice(&set_id);
+    main_pkt.extend_from_slice(b"PAR 2.0\0Main\0\0\0\0");
+    main_pkt.resize(64 + 5_000, 0);
+    let digest: [u8; 16] = md5::Md5::digest(&main_pkt[32..]).into();
+    main_pkt[16..32].copy_from_slice(&digest);
+    let mut vol1_bytes = main_pkt[..200].to_vec();
+    vol1_bytes.extend_from_slice(first_row);
+
+    let vol1 = post("ev-vol1", "set.vol0+1.par2", &vol1_bytes, 10_000);
+    let vol2 = post("ev-vol2", "set.vol1+2.par2", vol_bytes, 7_000);
+    let vol2_0_id = vol2[0].message_id.clone();
+    let vol2_1_id = vol2[1].message_id.clone();
+
+    let nzb = Arc::new(document(&[
+        ("a.bin", &a),
+        ("b.bin", &b),
+        ("set.par2", &index),
+        ("set.vol0+1.par2", &vol1),
+        ("set.vol1+2.par2", &vol2),
+    ]));
+    let server = LoopbackServer::start(
+        a.iter()
+            .enumerate()
+            .filter(|&(i, _)| i != 1)
+            .map(|(_, art)| art.clone())
+            .chain(b)
+            .chain(index)
+            .chain(vol1)
+            .chain(vol2),
+    )
+    .await
+    .unwrap();
+    let reader = Arc::new(metadata());
+    infinidysk_queue::repair::execute(
+        &client(&server),
+        nzb,
+        reader,
+        set_id,
+        Limits {
+            requests: 1_000,
+            ..limits()
+        },
+        false,
+        infinidysk_queue::repair::Context::default(),
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    // Resolution probes `vol2[0]` once to check file length; `read_recovery` must stop right
+    // after `vol1`'s `end_volume` completes `rank` (`vol2[0] == 1` and `vol2[1] == 0`).
+    assert_eq!(
+        server.body_counts().get(&vol2_0_id).copied().unwrap_or(0),
+        1,
+        "supplemental recovery must stop once end_volume completes rank"
+    );
+    assert_eq!(
+        server.body_counts().get(&vol2_1_id).copied().unwrap_or(0),
+        0,
+        "supplemental recovery must not fetch later articles of vol2"
     );
 }
