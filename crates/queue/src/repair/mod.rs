@@ -96,10 +96,11 @@ fn feed(
     budget: &mut Budget,
     charged: &mut usize,
 ) -> Result<(), Error> {
-    let limit = charged.saturating_add(budget.limits.memory_bytes.saturating_sub(budget.scratch));
-    let fits = reader.push_retained(data, limit);
+    let available = budget.limits.memory_bytes.saturating_sub(budget.scratch);
+    let limit = charged.saturating_add(available);
+    let result = reader.push_retained(data, limit);
     settle(reader, budget, charged)?;
-    fits.then_some(()).ok_or(Error::Limit("PAR2 metadata"))
+    result.map_err(Error::from)
 }
 
 /// Ends the current volume and refunds the input the reader drops with it.
@@ -110,10 +111,10 @@ fn end_volume(
 ) -> Result<(), Error> {
     reader.end_volume();
     settle(reader, budget, charged)?;
-    reader
-        .complete()
-        .then_some(())
-        .ok_or(Error::Limit("PAR2 metadata"))
+    if let Some(error) = reader.memory_error() {
+        return Err(error.into());
+    }
+    Ok(())
 }
 
 async fn read_volumes(

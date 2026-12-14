@@ -1638,6 +1638,31 @@ async fn memory_limits_report_the_required_and_available_bytes() {
 }
 
 #[tokio::test]
+async fn discovery_feed_memory_refusal_reports_required_and_available_bytes() {
+    let index = post("mem-index", "set.par2", INDEX, 7000);
+    let nzb = document(&[("set.par2", &index)]);
+    let server = LoopbackServer::start(index).await.unwrap();
+    // Covers the article scratch and file-name list, but leaves less than `INDEX.len()`
+    // so `feed` itself fails inside the PAR2 reader with exact byte counts.
+    let error = infinidysk_queue::repair::discover(
+        &client(&server),
+        &nzb,
+        Limits {
+            memory_bytes: infinidysk_nntp::MAX_DECODED_LEN + 256,
+            ..limits()
+        },
+        &CancellationToken::new(),
+    )
+    .await
+    .err();
+    assert!(
+        matches!(error, Some(Error::Memory { required, available }) if required > available),
+        "{error:?}"
+    );
+    assert_eq!(server.body_commands(), 1);
+}
+
+#[tokio::test]
 async fn provider_failures_are_not_misreported_as_missing_content() {
     let a = post("a", "obfuscated", &data(100_000), 7000);
     let nzb = document(&[("one", &a)]);
