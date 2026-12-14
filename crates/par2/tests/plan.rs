@@ -1050,4 +1050,34 @@ fn recovery_reader_recovers_target_rows_hidden_inside_corrupt_skip_and_discard_s
         assert_eq!(rows[1].exponent(), 1);
         assert_eq!(rows[1].data(), &row_exp1[68..]);
     }
+
+    // Case 4: Truncated dependent target row AND valid independent target row BOTH nested
+    // inside a truncated unrelated `Skip` packet; `end_volume` still recovers the independent row.
+    let mut big_skip = make_row(other_set, 0, 500_000, 0xdd);
+    big_skip.truncate(200);
+    let mut case4 = make_row(target_set, 0, slice_size, 0x41);
+    case4.extend_from_slice(&big_skip);
+    case4.extend_from_slice(&trunc_dep);
+    case4.extend_from_slice(&row_exp1);
+    {
+        let missing = [0, 5];
+        let mut rank = infinidysk_par2::Rank::new(&missing).unwrap();
+        let limit = 2 * slice_size + 128 * 1024;
+        let mut collector =
+            infinidysk_par2::RecoveryReader::new(target_set, slice_size, &Reader::default(), limit)
+                .unwrap();
+        for chunk in case4.chunks(16 * 1024) {
+            collector
+                .push_retained(chunk, limit, &mut rank, &|| false)
+                .unwrap();
+            assert!(collector.retained_bytes() <= limit);
+        }
+        collector.end_volume(&mut rank, &|| false).unwrap();
+        assert!(rank.full());
+        let rows = collector.finish().unwrap();
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].exponent(), 0);
+        assert_eq!(rows[1].exponent(), 1);
+        assert_eq!(rows[1].data(), &row_exp1[68..]);
+    }
 }
