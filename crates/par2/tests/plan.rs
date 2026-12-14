@@ -511,3 +511,62 @@ fn tolerant_indexing_keeps_available_descriptors_when_repair_metadata_is_incompl
     assert_ne!(index.files[0].id.as_slice(), first_id);
     assert!(reader.repair_set(set).is_err());
 }
+
+#[test]
+fn repeated_volumes_keep_each_packet_once() {
+    let set = read(INDEX).set_id.unwrap();
+    let mut reader = Reader::default();
+    reader.push(INDEX);
+    reader.end_volume();
+    reader.push(VOLUME);
+    reader.end_volume();
+    let once = reader.retained_bytes();
+    for _ in 0..100 {
+        let start = reader.buffered();
+        for piece in VOLUME.chunks(700) {
+            reader.push(piece);
+        }
+        reader.end_volume();
+        // Every packet of the copy is a repeat, yet the copy still names its set.
+        assert_eq!(reader.volume_set(start), Some(set));
+    }
+    // Only a record of each volume's first packet grows, not the 1.4 MB pushed.
+    assert!(reader.retained_bytes() < once + 8 * 1024);
+    assert_eq!(reader.buffered(), INDEX.len() + 101 * VOLUME.len());
+    assert_eq!(reader.repair_set(set).unwrap().recovery().len(), 3);
+}
+
+#[test]
+fn a_recovery_limit_drops_later_rows_but_keeps_metadata() {
+    let set = read(INDEX).set_id.unwrap();
+    let rows = packets(VOLUME)
+        .into_iter()
+        .filter(|p| &p[48..64] == b"PAR 2.0\0RecvSlic")
+        .collect::<Vec<_>>();
+    for (limit, kept) in [(0, 0), (rows[0].len(), 1), (usize::MAX, 3)] {
+        let mut reader = Reader::with_recovery_limit(limit);
+        // Recovery data first, so it would be read before the metadata it could crowd out.
+        reader.push(VOLUME);
+        reader.push(INDEX);
+        let plan = reader.repair_set(set).unwrap();
+        assert_eq!(plan.inputs().unwrap().len(), 27);
+        assert_eq!(plan.recovery().len(), kept, "limit {limit}");
+        assert_eq!(reader.sets(), [set]);
+    }
+}
+
+#[test]
+fn a_retained_limit_refuses_packets_that_do_not_fit() {
+    let mut reader = Reader::default();
+    assert!(reader.push_retained(INDEX, INDEX.len() * 4));
+    assert!(reader.retained_bytes() <= INDEX.len() * 4);
+    let mut small = Reader::default();
+    // Input that does not fit is refused whole; the reader stays usable.
+    assert!(!small.push_retained(INDEX, INDEX.len() / 2));
+    assert!(small.complete());
+    // Input fits, but the packets it holds do not.
+    assert!(!small.push_retained(INDEX, INDEX.len() + 64));
+    assert!(!small.complete());
+    // An incomplete reader refuses further input instead of planning from part of it.
+    assert!(!small.push_retained(&[], usize::MAX));
+}

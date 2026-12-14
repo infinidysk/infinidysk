@@ -4,7 +4,7 @@
 //! descriptions and slice checksums of its recovery set. Damaged packets are skipped by
 //! rescanning for the next packet magic, like other PAR2 clients do.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::Range;
 
 use md5::{Digest, Md5};
@@ -181,11 +181,10 @@ impl RescanBudget {
     }
 }
 
-/// Where scanning a growing buffer stopped, and what it accepted so far.
+/// Where scanning a growing buffer stopped.
 #[derive(Default)]
 struct Scan {
     pos: usize,
-    found: Vec<Found>,
     reached_recovery: bool,
     truncated: bool,
     /// `pos` is a candidate packet that needs more bytes.
@@ -195,7 +194,9 @@ struct Scan {
 
 impl Scan {
     /// Scans `buf` from where the previous call stopped; `buf` extends that call's buffer.
-    fn run(&mut self, buf: &[u8]) {
+    /// `base` is the stream offset of `buf[0]`, so the work budget survives dropped input.
+    /// `accept` gets the range of each checksum-verified packet, header included.
+    fn run(&mut self, buf: &[u8], base: usize, mut accept: impl FnMut(Range<usize>)) {
         self.truncated = false;
         self.waiting = false;
         while let Some(p) = buf[self.pos..]
@@ -226,7 +227,7 @@ impl Scan {
             };
             let end = p + len;
             let large = len > SMALL_PACKET;
-            if large && !self.budget.admit(end, len) {
+            if large && !self.budget.admit(base.saturating_add(end), len) {
                 self.pos = p + MAGIC.len();
                 continue;
             }
@@ -238,98 +239,247 @@ impl Scan {
                 continue;
             }
             self.pos = end;
-            self.found.push(Found {
-                set: header[32..48].try_into().expect("16-byte slice"),
-                kind: kind.try_into().expect("16-byte slice"),
-                body: p + HEADER..end,
-            });
+            accept(p..end);
         }
         // Magic may straddle the end of `buf`.
         self.pos = self.pos.max(buf.len().saturating_sub(MAGIC.len() - 1));
     }
+}
 
-    fn index(&self, buf: &[u8]) -> Index {
-        let mut index = Index {
-            reached_recovery: self.reached_recovery,
-            truncated: self.truncated,
-            rescan_limited: self.budget.limited,
-            ..Index::default()
-        };
-        let packets: Vec<Packet> = self
-            .found
-            .iter()
-            .filter(|f| &f.kind != RECOVERY)
-            .map(|f| Packet {
-                set: f.set,
-                kind: &f.kind,
-                body: &buf[f.body.clone()],
-            })
-            .collect();
-        build(&mut index, &packets);
-        index
+impl Found {
+    /// The verified packet at `packet` of `buf`.
+    fn new(buf: &[u8], packet: Range<usize>) -> Self {
+        Self {
+            set: buf[packet.start + 32..packet.start + 48]
+                .try_into()
+                .expect("16-byte slice"),
+            kind: buf[packet.start + 48..packet.start + HEADER]
+                .try_into()
+                .expect("16-byte slice"),
+            body: packet.start + HEADER..packet.end,
+        }
     }
+}
+
+fn index(scan: &Scan, found: &[Found], buf: &[u8]) -> Index {
+    let mut index = Index {
+        reached_recovery: scan.reached_recovery,
+        truncated: scan.truncated,
+        rescan_limited: scan.budget.limited,
+        ..Index::default()
+    };
+    let packets: Vec<Packet> = found
+        .iter()
+        .filter(|f| &f.kind != RECOVERY)
+        .map(|f| Packet {
+            set: f.set,
+            kind: &f.kind,
+            body: &buf[f.body.clone()],
+        })
+        .collect();
+    build(&mut index, &packets);
+    index
 }
 
 /// Parses the PAR2 packets in `buf`, which may be any prefix of a PAR2 file.
 pub fn read(buf: &[u8]) -> Index {
     let mut scan = Scan::default();
-    scan.run(buf);
-    scan.index(buf)
+    let mut found = Vec::new();
+    scan.run(buf, 0, |packet| found.push(Found::new(buf, packet)));
+    index(&scan, &found, buf)
 }
 
-/// [`read`] over a PAR2 file fetched piece by piece, scanning each byte once.
+/// Charge for one ordered-map entry, including its share of a B-tree node.
+const MAP_ENTRY: usize = 64;
+
+/// Makes room for `extra` more items in `vec` within `spare` bytes, doubling when it can.
+fn grow<T>(vec: &mut Vec<T>, extra: usize, spare: usize) -> bool {
+    let Some(needed) = vec.len().checked_add(extra) else {
+        return false;
+    };
+    if needed <= vec.capacity() {
+        return true;
+    }
+    let most = vec.capacity().saturating_add(spare / size_of::<T>().max(1));
+    if needed > most {
+        return false;
+    }
+    let target = needed.max(vec.capacity().saturating_mul(2)).min(most);
+    vec.try_reserve_exact(target - vec.len()).is_ok()
+}
+
+/// The verified packets a [`Reader`] keeps after it drops their input.
+#[derive(Default)]
+struct Kept {
+    /// Whole packets, header included; `found` ranges point here.
+    bytes: Vec<u8>,
+    found: Vec<Found>,
+    /// Packet MD5 to the first kept packet with it, so a repeated packet is kept once.
+    digests: BTreeMap<Id, usize>,
+    /// Sets with at least one verified packet, kept or not.
+    sets: BTreeSet<Id>,
+    /// Stream offset and set of the first verified packet after each volume boundary.
+    firsts: Vec<(usize, Id)>,
+    /// A verified packet was seen since the last volume boundary.
+    started: bool,
+    /// Most recovery packet bytes to keep; `None` keeps them all.
+    recovery_limit: Option<usize>,
+    recovery_bytes: usize,
+    /// What [`Self::retained`] may reach while scanning the current input.
+    limit: usize,
+    /// A packet that had to be kept did not fit `limit`. Sticky: the reader is incomplete.
+    overflow: bool,
+}
+
+impl Kept {
+    fn retained(&self) -> usize {
+        self.bytes.capacity()
+            + self.found.capacity() * size_of::<Found>()
+            + (self.digests.len() + self.sets.len()) * MAP_ENTRY
+            + self.firsts.capacity() * size_of::<(usize, Id)>()
+    }
+
+    fn spare(&self) -> usize {
+        self.limit.saturating_sub(self.retained())
+    }
+
+    /// Records a verified packet found at stream `offset`.
+    fn accept(&mut self, packet: &[u8], offset: usize) {
+        if !self.record(packet, offset) {
+            self.overflow = true;
+        }
+    }
+
+    fn record(&mut self, packet: &[u8], offset: usize) -> bool {
+        let set: Id = packet[32..48].try_into().expect("16-byte slice");
+        if !self.sets.contains(&set) {
+            if self.spare() < MAP_ENTRY {
+                return false;
+            }
+            self.sets.insert(set);
+        }
+        if !self.started {
+            let spare = self.spare();
+            if !grow(&mut self.firsts, 1, spare) {
+                return false;
+            }
+            self.firsts.push((offset, set));
+            self.started = true;
+        }
+        let digest: Id = packet[16..32].try_into().expect("16-byte slice");
+        let known = self.digests.get(&digest).copied();
+        if known.is_some_and(|i| {
+            let f = &self.found[i];
+            self.bytes[f.body.start - HEADER..f.body.end] == *packet
+        }) {
+            return true;
+        }
+        let recovery = &packet[48..64] == RECOVERY;
+        if recovery
+            && self
+                .recovery_limit
+                .is_some_and(|limit| self.recovery_bytes.saturating_add(packet.len()) > limit)
+        {
+            return true;
+        }
+        // A digest shared by different bytes keeps both packets but maps only the first.
+        let entry = if known.is_none() { MAP_ENTRY } else { 0 };
+        let spare = self.spare().saturating_sub(entry);
+        if !grow(&mut self.bytes, packet.len(), spare) {
+            return false;
+        }
+        let spare = self.spare().saturating_sub(entry);
+        if !grow(&mut self.found, 1, spare) || self.spare() < entry {
+            return false;
+        }
+        if known.is_none() {
+            self.digests.insert(digest, self.found.len());
+        }
+        let start = self.bytes.len();
+        self.bytes.extend_from_slice(packet);
+        self.found
+            .push(Found::new(&self.bytes, start..self.bytes.len()));
+        if recovery {
+            self.recovery_bytes += packet.len();
+        }
+        true
+    }
+}
+
+/// [`read`] over PAR2 data fetched piece by piece, scanning each byte once. It keeps
+/// each distinct verified packet once and drops the rest of the input, so redundant
+/// recovery volumes cost only the packets they add.
 #[derive(Default)]
 pub struct Reader {
-    buf: Vec<u8>,
+    /// Unscanned input, plus scanned input not yet dropped; starts at stream offset `discarded`.
+    // ponytail: a recovery packet waits here whole even when it will be dropped, so a read
+    // briefly holds up to two slices. Hash skipped packets as they stream if slices outgrow that.
+    window: Vec<u8>,
+    discarded: usize,
     scan: Scan,
+    kept: Kept,
 }
 
 impl Reader {
-    /// Admit input and a separate record allowance of one `Found` per minimum-size
-    /// packet. Reserve record capacity within that ceiling, including Vec growth.
+    /// Keeps at most `limit` bytes of recovery packets; later ones are verified and
+    /// dropped. Metadata packets are always kept, so recovery data cannot crowd them out.
+    pub fn with_recovery_limit(limit: usize) -> Self {
+        Self {
+            kept: Kept {
+                recovery_limit: Some(limit),
+                ..Kept::default()
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Admits input while the bytes pushed so far stay within `byte_limit`. The reader
+    /// keeps no more than it was given, so its packets and records stay within it too.
     pub fn push_bounded(&mut self, data: &[u8], byte_limit: usize) -> bool {
-        let Some(length) = self
-            .buf
-            .len()
+        if self
+            .buffered()
             .checked_add(data.len())
-            .filter(|&n| n <= byte_limit)
-        else {
-            return false;
-        };
-        let record_limit = byte_limit / HEADER;
-        let pending = length.saturating_sub(self.scan.pos) / HEADER;
-        let needed = self.scan.found.len() + pending;
-        if self.scan.found.capacity() > record_limit || self.buf.capacity() > byte_limit {
+            .is_none_or(|length| length > byte_limit)
+        {
             return false;
         }
-        if needed > self.scan.found.capacity() {
-            let target = needed
-                .max(self.scan.found.capacity().saturating_mul(2))
-                .min(record_limit);
-            if self
-                .scan
-                .found
-                .try_reserve_exact(target - self.scan.found.len())
-                .is_err()
-            {
-                return false;
-            }
-        }
-        if length > self.buf.capacity() {
-            let target = length
-                .max(self.buf.capacity().saturating_mul(2))
-                .min(byte_limit);
-            if self.buf.try_reserve_exact(target - self.buf.len()).is_err() {
-                return false;
-            }
-        }
-        self.push(data);
-        true
+        self.push_within(data, usize::MAX)
+    }
+
+    /// Admits input while [`Self::retained_bytes`] stays within `byte_limit`. False means
+    /// the input or a verified packet did not fit, and the reader is incomplete.
+    pub fn push_retained(&mut self, data: &[u8], byte_limit: usize) -> bool {
+        self.push_within(data, byte_limit)
     }
 
     pub fn push(&mut self, data: &[u8]) {
-        self.buf.extend_from_slice(data);
-        self.scan.run(&self.buf);
+        // Unbounded growth fails only when allocation fails; `complete` then reports it.
+        self.push_within(data, usize::MAX);
+    }
+
+    fn push_within(&mut self, data: &[u8], byte_limit: usize) -> bool {
+        let spare = byte_limit.saturating_sub(self.retained_bytes());
+        if self.kept.overflow || !grow(&mut self.window, data.len(), spare) {
+            return false;
+        }
+        self.window.extend_from_slice(data);
+        self.kept.limit = byte_limit.saturating_sub(self.window.capacity());
+        self.run();
+        self.complete()
+    }
+
+    fn run(&mut self) {
+        let (window, kept, base) = (&self.window, &mut self.kept, self.discarded);
+        self.scan.run(window, base, |packet| {
+            kept.accept(&window[packet.clone()], base + packet.start);
+        });
+        // Drop scanned input once it outweighs the rest, so bytes moved stay below bytes dropped.
+        let pos = self.scan.pos;
+        if pos > 0 && pos >= self.window.len() - pos {
+            self.window.drain(..pos);
+            self.discarded += pos;
+            self.scan.pos = 0;
+        }
     }
 
     /// A skipped article or a new volume cannot continue an incomplete packet. Whole
@@ -337,34 +487,43 @@ impl Reader {
     pub fn end_volume(&mut self) {
         while self.scan.waiting {
             self.scan.pos += 1;
-            self.scan.run(&self.buf);
+            self.run();
         }
-        self.scan.pos = self.buf.len();
+        self.discarded += self.window.len();
+        self.window = Vec::new();
+        self.scan.pos = 0;
         self.scan.reached_recovery = false;
         self.scan.truncated = false;
+        self.kept.started = false;
+    }
+
+    /// False once a verified packet could not be kept within a limit; the reader then
+    /// lacks packets its input held.
+    pub const fn complete(&self) -> bool {
+        !self.kept.overflow
     }
 
     /// Bytes pushed so far.
     pub const fn buffered(&self) -> usize {
-        self.buf.len()
+        self.discarded + self.window.len()
     }
 
-    /// The first checksum-validated packet starting at or after the volume boundary.
+    /// Heap bytes held: undropped input, kept packets and their records.
+    pub fn retained_bytes(&self) -> usize {
+        self.window.capacity() + self.kept.retained()
+    }
+
+    /// The set of the first checksum-validated packet starting at or after `start`, a
+    /// volume boundary such as [`Self::buffered`] after [`Self::end_volume`].
     pub fn volume_set(&self, start: usize) -> Option<Id> {
-        let found = &self.scan.found;
-        let index = found.partition_point(|packet| packet.body.start - HEADER < start);
-        found.get(index).map(|packet| packet.set)
+        let firsts = &self.kept.firsts;
+        let index = firsts.partition_point(|&(offset, _)| offset < start);
+        firsts.get(index).map(|&(_, set)| set)
     }
 
     /// Recovery sets with at least one checksum-validated packet.
     pub fn sets(&self) -> Vec<Id> {
-        self.scan
-            .found
-            .iter()
-            .map(|packet| packet.set)
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .collect()
+        self.kept.sets.iter().copied().collect()
     }
 
     pub const fn reached_recovery(&self) -> bool {
@@ -375,10 +534,11 @@ impl Reader {
         self.scan.budget.limited
     }
 
-    /// Equivalent to [`read`] on the concatenated input when no volume boundaries
-    /// were declared. [`Self::end_volume`] prevents packets from spanning a gap.
+    /// Equivalent to [`read`] on the concatenated input when no volume boundaries were
+    /// declared, except that a repeated packet counts once. [`Self::end_volume`] prevents
+    /// packets from spanning a gap.
     pub fn index(&self) -> Index {
-        self.scan.index(&self.buf)
+        index(&self.scan, &self.kept.found, &self.kept.bytes)
     }
 
     /// Build a complete repair set from the buffered packets of one or more volumes.
@@ -542,7 +702,8 @@ mod tests {
         buf.extend_from_slice(&main);
 
         let mut scan = Scan::default();
-        scan.run(&buf);
+        let mut found = Vec::new();
+        scan.run(&buf, 0, |packet| found.push(Found::new(&buf, packet)));
         let ceiling = buf
             .len()
             .saturating_mul(FAILED_HASH_FACTOR)
@@ -555,7 +716,7 @@ mod tests {
         // Must have skipped almost all 512 fake headers rather than hashing 32 MiB.
         assert!(scan.budget.hashed_fail < 8 * FAKE_LEN);
 
-        let index = scan.index(&buf);
+        let index = index(&scan, &found, &buf);
         assert!(index.rescan_limited);
         assert_eq!(index.set_id, Some(set));
         assert_eq!(index.slice_size, 4096);

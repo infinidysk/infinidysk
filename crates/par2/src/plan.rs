@@ -100,14 +100,14 @@ impl RepairSet<'_> {
 fn metadata(reader: &Reader, set: Id, verify: bool) -> Result<(usize, Index), Error> {
     let packets = || {
         reader
-            .scan
+            .kept
             .found
             .iter()
             .filter(|p| p.set == set)
             .map(|p| Packet {
                 set,
                 kind: &p.kind,
-                body: &reader.buf[p.body.clone()],
+                body: &reader.kept.bytes[p.body.clone()],
             })
     };
     let main = packets()
@@ -261,7 +261,7 @@ pub(super) fn recovery_rank(
             "slice size must be a positive multiple of four",
         ));
     }
-    let found = &reader.scan.found;
+    let found = &reader.kept.found;
     for packet in found
         .get(from..)
         .unwrap_or_default()
@@ -272,7 +272,7 @@ pub(super) fn recovery_rank(
             continue;
         }
         let row = Recovery::scanned(
-            &reader.buf[packet.body.start - HEADER..packet.body.end],
+            &reader.kept.bytes[packet.body.start - HEADER..packet.body.end],
             set,
             slice_size,
         )?;
@@ -294,7 +294,7 @@ pub(super) fn recovery(
     let mut recovery: Vec<Recovery<'_>> = reserved(0)?;
     let mut exponents: HashMap<u32, usize> = HashMap::new();
     for packet in reader
-        .scan
+        .kept
         .found
         .iter()
         .filter(|p| p.set == set && &p.kind == RECOVERY)
@@ -303,7 +303,7 @@ pub(super) fn recovery(
             continue;
         }
         let row = Recovery::scanned(
-            &reader.buf[packet.body.start - HEADER..packet.body.end],
+            &reader.kept.bytes[packet.body.start - HEADER..packet.body.end],
             set,
             slice_size,
         )?;
