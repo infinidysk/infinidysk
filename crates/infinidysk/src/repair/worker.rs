@@ -29,6 +29,9 @@ const COOLDOWN_MS: i64 = 6 * 3_600_000;
 pub(super) const STORE_BYTES: u64 = 4_000_000_000;
 const CHECK_CONCURRENCY: usize = 64;
 const MEMORY_BYTES: usize = 256_000_000;
+/// Fixed framing reserve covering worker tasks, DB handles, and small per-job structures
+/// beyond the measured parsed NZB and stored `FileMeta` heap bytes.
+const WORKER_RESERVE_BYTES: usize = 8_000_000;
 const TRANSFER_BYTES: u64 = 100_000_000_000;
 const TIMEOUT: Duration = Duration::from_hours(1);
 
@@ -573,6 +576,7 @@ impl Repairs {
             probe: Some(progress.probe()),
             progress: Some(Arc::clone(&progress.requests)),
             metadata: None,
+            parity: None,
         };
         let metadata = if let infinidysk_db::repair::Owner::Item(id) = owner
             && let Some(item) = self.db.item(id).await?
@@ -591,6 +595,7 @@ impl Repairs {
             None
         };
         let mut metadata_changed = false;
+        let meta_bytes = metadata.as_ref().map_or(0, file_meta_heap_bytes);
         context.metadata = metadata.map(Arc::new);
         let mut covered = Vec::new();
         let client_for_discovery = Arc::clone(client);
@@ -598,39 +603,50 @@ impl Repairs {
         let runtime = tokio::runtime::Handle::current();
         let discovery_context = context.clone();
         let decoded_bytes = TRANSFER_BYTES.saturating_sub(progress.transferred());
-        let memory_bytes = progress.memory.saturating_sub(96_000_000);
+        let total_memory = progress.memory;
         // Eviction makes room before writes, so the whole store is the allowance.
         let retained_bytes = progress.store_bytes;
         progress.phase("Discovering PAR2 files");
-        let (nzb, reader, mut limits) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
-                "original NZB exceeds its allowance or is unreadable",
-            ))?;
-            let nzb =
-                Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
-            drop((raw, decoded));
-            // An oversized release fails before discovery reads any PAR2 article.
-            repair::check_release_size(&nzb).map_err(classify)?;
-            // Covers compressed/XML buffers, parsed NZB strings and the pending stored metadata.
-            let limits = Limits {
-                requests: 100_000,
-                decoded_bytes,
-                memory_bytes,
-                comparisons: 10_000_000,
-                retained_bytes,
-            };
-            let (reader, limits, _) = runtime
-                .block_on(repair::discover_with_context(
-                    &client_for_discovery,
-                    &nzb,
-                    limits,
-                    discovery_context,
-                    &stopped,
-                ))
-                .map_err(classify)?;
-            Ok((nzb, Arc::new(reader), limits))
-        })
-        .await??;
+        let (nzb, reader, parity, mut limits) =
+            tokio::task::spawn_blocking(move || -> Result<_> {
+                let decoded = blob::decode_nzb_limited(&raw, 16_000_000).context(unavailable(
+                    "original NZB exceeds its allowance or is unreadable",
+                ))?;
+                let nzb =
+                    Arc::new(nzb::parse(&decoded).context(unavailable("original NZB is invalid"))?);
+                drop((raw, decoded));
+                // An oversized release fails before discovery reads any PAR2 article.
+                repair::check_release_size(&nzb).map_err(classify)?;
+                // Charge the live parsed NZB, stored `FileMeta`, and worker framing reserve.
+                let overhead = WORKER_RESERVE_BYTES
+                    .saturating_add(nzb_heap_bytes(&nzb))
+                    .saturating_add(meta_bytes);
+                let memory_bytes = total_memory.checked_sub(overhead).ok_or_else(|| {
+                    classify(repair::Error::Memory {
+                        required: overhead,
+                        available: total_memory,
+                    })
+                })?;
+                let limits = Limits {
+                    requests: 100_000,
+                    decoded_bytes,
+                    memory_bytes,
+                    comparisons: 10_000_000,
+                    retained_bytes,
+                };
+                let (reader, parity, limits, _) = runtime
+                    .block_on(repair::discover_with_parity(
+                        &client_for_discovery,
+                        &nzb,
+                        limits,
+                        discovery_context,
+                        &stopped,
+                    ))
+                    .map_err(classify)?;
+                Ok((nzb, Arc::new(reader), Arc::new(parity), limits))
+            })
+            .await??;
+        context.parity = Some(parity);
         let mut hash_only = false;
         let mut pending = Vec::new();
         let mut article_hashes = std::collections::HashMap::new();
@@ -920,6 +936,85 @@ impl Repairs {
             }
             Ok(Some(readers))
         })
+    }
+}
+
+fn nzb_heap_bytes(nzb: &nzb::Nzb) -> usize {
+    let mut total = nzb.files.capacity().saturating_mul(size_of::<nzb::File>());
+    for file in &nzb.files {
+        total = total
+            .saturating_add(file.subject.capacity())
+            .saturating_add(
+                file.segments
+                    .capacity()
+                    .saturating_mul(size_of::<nzb::Segment>()),
+            );
+        for segment in &file.segments {
+            total = total.saturating_add(segment.id.capacity());
+        }
+    }
+    total = total.saturating_add(
+        nzb.meta
+            .capacity()
+            .saturating_mul(size_of::<(String, String)>()),
+    );
+    for (key, value) in &nzb.meta {
+        total = total
+            .saturating_add(key.capacity())
+            .saturating_add(value.capacity());
+    }
+    total
+}
+
+fn segments_heap_bytes(
+    segments: &infinidysk_core::Segments,
+    proof: Option<&infinidysk_core::Par2Proof>,
+) -> usize {
+    let mut total = segments
+        .items
+        .capacity()
+        .saturating_mul(size_of::<infinidysk_core::Segment>())
+        .saturating_add(segments.missing.capacity().saturating_mul(size_of::<u32>()))
+        .saturating_add(segments.corrupt.capacity().saturating_mul(size_of::<u32>()));
+    for segment in &segments.items {
+        total = total.saturating_add(segment.id.capacity()).saturating_add(
+            segment
+                .fallbacks
+                .capacity()
+                .saturating_mul(size_of::<String>()),
+        );
+        for fallback in &segment.fallbacks {
+            total = total.saturating_add(fallback.capacity());
+        }
+    }
+    if let Some(proof) = proof {
+        total = total
+            .saturating_add(
+                proof
+                    .slice_md5
+                    .capacity()
+                    .saturating_mul(size_of::<[u8; 16]>()),
+            )
+            .saturating_add(
+                proof
+                    .slice_crc32
+                    .capacity()
+                    .saturating_mul(size_of::<u32>()),
+            );
+    }
+    total
+}
+
+fn file_meta_heap_bytes(meta: &infinidysk_core::FileMeta) -> usize {
+    match meta {
+        infinidysk_core::FileMeta::Nzb(file) => {
+            segments_heap_bytes(&file.segments, file.proof.as_ref())
+        }
+        infinidysk_core::FileMeta::Multipart(_) | infinidysk_core::FileMeta::Sliced(_) => {
+            meta.file_parts().into_iter().fold(0usize, |total, part| {
+                total.saturating_add(segments_heap_bytes(&part.segments, part.proof.as_ref()))
+            })
+        }
     }
 }
 

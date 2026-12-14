@@ -426,7 +426,7 @@ async fn durable_worker_recovers_a_missing_article_and_upgrades_existing_proofs(
     );
     let repair_job = f.db.claim_par2(i64::MAX).await.unwrap().unwrap();
     let mut limited = worker::Progress::default();
-    limited.memory = 128_000_000;
+    limited.memory = 16_000_000;
     let error = repairs
         .perform(
             &client,
