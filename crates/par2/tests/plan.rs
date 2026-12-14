@@ -647,6 +647,22 @@ fn unsupported_packet_types_do_not_accumulate_in_retained_memory() {
 }
 
 #[test]
+fn a_retained_limit_below_held_storage_refuses_input() {
+    let mut empty = Reader::default();
+    assert!(empty.push_retained(&[], 0).is_ok());
+    let mut reader = Reader::default();
+    assert!(reader.push_retained(&[0], 1).is_ok());
+    // Held storage already exceeds the lowered limit, even though no growth is needed.
+    assert!(matches!(
+        reader.push_retained(&[], 0),
+        Err(infinidysk_par2::Error::Memory { required, limit: 0 }) if required >= 1
+    ));
+    // The refusal is not recorded, so a larger limit still admits input.
+    assert!(reader.complete());
+    assert!(reader.push_retained(&[], 1).is_ok());
+}
+
+#[test]
 fn a_retained_limit_refuses_packets_that_do_not_fit() {
     let mut reader = Reader::default();
     assert!(reader.push_retained(INDEX, INDEX.len() * 4).is_ok());

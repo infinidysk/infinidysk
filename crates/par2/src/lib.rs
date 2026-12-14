@@ -616,16 +616,37 @@ impl Reader {
     }
 
     pub fn push(&mut self, data: &[u8]) {
-        // Unbounded growth fails only when allocation fails; `complete` then reports it.
-        let _ = self.push_within(data, usize::MAX);
+        if self.kept.overflow.is_some() {
+            return;
+        }
+        // Unbounded input is refused only when allocation fails. Record it so `complete`
+        // and `memory_error` report it, since the caller cannot retry.
+        if let Err(overflow) = self.admit(data, usize::MAX) {
+            self.kept.overflow = Some(overflow);
+            return;
+        }
+        self.run();
     }
 
     fn push_within(&mut self, data: &[u8], byte_limit: usize) -> Result<(), Error> {
         if let Some(error) = self.kept.overflow {
             return Err(error.into_error());
         }
-        if let Some(needed) = self.window.len().checked_add(data.len()) {
-            let extra = needed.saturating_sub(self.window.capacity());
+        // A refused input is not recorded: the caller may retry it with a larger limit.
+        self.admit(data, byte_limit).map_err(Overflow::into_error)?;
+        self.run();
+        self.memory_error().map_or(Ok(()), Err)
+    }
+
+    /// Appends `data` to the window when it fits within `byte_limit`, evicting optional
+    /// recovery rows first. Leaves the reader unchanged apart from evictions otherwise.
+    fn admit(&mut self, data: &[u8], byte_limit: usize) -> Result<(), Overflow> {
+        let extra = self
+            .window
+            .len()
+            .checked_add(data.len())
+            .map(|needed| needed.saturating_sub(self.window.capacity()));
+        if let Some(extra) = extra {
             let shortfall = self
                 .retained_bytes()
                 .saturating_add(extra)
@@ -633,13 +654,20 @@ impl Reader {
             if shortfall > 0 {
                 self.kept.evict_recovery(shortfall);
             }
+            // Storage already held can exceed a lowered limit even when the input needs no growth.
+            let retained = self.retained_bytes();
+            if retained > byte_limit {
+                return Err(Overflow::Memory {
+                    required: retained.saturating_add(extra) - byte_limit,
+                    limit: 0,
+                });
+            }
         }
         let spare = byte_limit.saturating_sub(self.retained_bytes());
-        grow(&mut self.window, data.len(), spare).map_err(Overflow::into_error)?;
+        grow(&mut self.window, data.len(), spare)?;
         self.window.extend_from_slice(data);
         self.kept.limit = byte_limit.saturating_sub(self.window.capacity());
-        self.run();
-        self.memory_error().map_or(Ok(()), Err)
+        Ok(())
     }
 
     fn run(&mut self) {
