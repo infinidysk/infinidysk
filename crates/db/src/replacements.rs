@@ -822,9 +822,11 @@ impl Db {
                 .fetch_optional(&mut *tx)
                 .await?;
             let Some((path, state)) = row else {
+                tx.rollback().await?;
                 return Ok(Guarded::NotFound);
             };
             if expected.is_some_and(|expected| state != expected as i16) {
+                tx.rollback().await?;
                 return Ok(Guarded::LeftState);
             }
             if state != HealthState::Hidden as i16 {

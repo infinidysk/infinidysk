@@ -150,6 +150,8 @@ impl Db {
                     }
                 }
                 tx.commit().await?;
+            } else {
+                tx.rollback().await?;
             }
             (UnownedDelete::from_code(code), forgot_history)
         });

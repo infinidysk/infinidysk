@@ -359,7 +359,7 @@ impl Db {
             if !state.is_some_and(|s| matches!(s, 2 | 3 | 5 | 6)) { tx.rollback().await?; return Ok(()) }
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repair_jobs WHERE state IN (0, 1, 4)")
                 .fetch_one(&mut *tx).await?;
-            if count >= QUEUE_CAPACITY { tx.rollback().await?; return Err(Error::RepairQueueFull); }
+            if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
             sqlx::query("UPDATE repair_jobs SET state = 0, claim_generation = claim_generation + 1, attempts = 0, outcome = 0, reason = '', next_at = $2, updated_at = $2, verified_bytes = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, started_at = NULL, scan_at = $3, repair_on_failure = $4, checked_articles = 0, total_articles = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1 AND state IN (2, 3, 5, 6)")
                 .bind(id).bind(now).bind(scan_at).bind(repair).execute(&mut *tx).await?;
             tx.commit().await?;
@@ -374,7 +374,7 @@ impl Db {
             let mut tx = pool.begin_with(self.begin_write()).await?;
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repair_jobs WHERE state IN (0, 1, 4)")
                 .fetch_one(&mut *tx).await?;
-            if count >= QUEUE_CAPACITY { tx.rollback().await?; return Err(Error::RepairQueueFull); }
+            if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
             let retried = sqlx::query("UPDATE repair_jobs SET state = 0, claim_generation = claim_generation + 1, attempts = 0, outcome = 0, reason = '', next_at = $2, updated_at = $2, verified_bytes = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, started_at = NULL, scan_at = NULL, repair_on_failure = FALSE, checked_articles = 0, total_articles = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1 AND claim_generation = $3 AND state IN (2, 3)")
                 .bind(claim.id).bind(now).bind(claim.generation).execute(&mut *tx).await?.rows_affected() == 1;
             tx.commit().await?;
@@ -437,14 +437,14 @@ impl Db {
                 let stale: bool = sqlx::query_scalar(concat!("SELECT EXISTS(SELECT 1 FROM repair_jobs WHERE id = $1 AND ", stale_coverage!(), ")"))
                     .bind(id).fetch_one(&mut *tx).await?;
                 if !stale { tx.rollback().await?; return Ok(Some(id)); }
-                if count >= QUEUE_CAPACITY { return Err(Error::RepairQueueFull); }
+                if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
                 sqlx::query("UPDATE repair_jobs SET state = 0, attempts = 0, updated_at = $2, next_at = $2, reason = '', outcome = 0, duration_ms = 0, transferred_bytes = 0, stored_bytes = 0, verified_bytes = 0, completed_requests = 0, missing_requests = 0 WHERE id = $1")
                     .bind(id).bind(now).execute(&mut *tx).await?;
                 tx.commit().await?;
                 self.notify(crate::Change::Health);
                 return Ok(Some(id));
             }
-            if count >= QUEUE_CAPACITY { tx.rollback().await?; return Err(Error::RepairQueueFull); }
+            if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
             let id = Uuid::new_v4();
             sqlx::query("INSERT INTO repair_jobs (id, nzb_blob, generation, verify_only, next_at, updated_at) VALUES ($1, $2, $3, $4, $5, $5)")
                 .bind(id).bind(source.nzb().0).bind(source.generation()).bind(verify).bind(now)
@@ -608,7 +608,7 @@ impl Db {
                 return Ok(Some(id));
             }
             let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM repair_jobs WHERE state IN (0, 1, 4)").fetch_one(&mut *tx).await?;
-            if count >= QUEUE_CAPACITY { tx.rollback().await?; return Err(Error::RepairQueueFull); }
+            if count >= QUEUE_CAPACITY { let _ = tx.rollback().await; return Err(Error::RepairQueueFull); }
             let id = Uuid::new_v4();
             sqlx::query("INSERT INTO repair_jobs (id, nzb_blob, item_id, meta_blob, meta_generation, generation, verify_only, next_at, updated_at, scan_at, repair_on_failure) VALUES ($1, $2, $3, $4, $5, $6, TRUE, $7, $7, $8, $9)")
                 .bind(id).bind(nzb).bind(item.0).bind(meta).bind(meta_generation).bind(generation).bind(now).bind(scan_at).bind(repair).execute(&mut *tx).await?;

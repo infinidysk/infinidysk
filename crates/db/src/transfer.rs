@@ -364,6 +364,7 @@ impl Db {
         let pool = self.sqlite()?;
         let mut snap = pool.begin().await?;
         if !has_changes(&mut snap).await? {
+            let _ = snap.rollback().await;
             return Err(Error::NotCapturing);
         }
         let tables = load_tables(target).await?;
@@ -421,6 +422,7 @@ impl Db {
         let pool = self.sqlite()?;
         let mut snap = pool.begin().await?;
         if !has_changes(&mut snap).await? {
+            let _ = snap.rollback().await;
             return Err(Error::NotCapturing);
         }
         let tables = load_tables(target).await?;
