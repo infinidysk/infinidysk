@@ -25,6 +25,9 @@ use infinidysk_nntp::{Client, LATENCY_BUCKETS, Phase, ProviderStats, Workload};
 use infinidysk_queue::Queue;
 use infinidysk_stream::{Cache, CacheStats};
 use infinidysk_vfs::{Delivery, Kernel, Session, Vfs};
+use jiff::civil::Date;
+use jiff::tz::TimeZone;
+use jiff::{Span, Timestamp};
 use serde::{Deserialize, Serialize};
 use tokio::sync::watch;
 use tokio::time::MissedTickBehavior;
@@ -138,6 +141,77 @@ struct Sampled {
     trims: VecDeque<TrimRecord>,
     /// When the last container anonymous memory pressure warning was logged.
     last_anon_pressure_warn: Option<Instant>,
+    /// Incremented whenever the metrics store commits a write or prune.
+    write_epoch: u64,
+    /// Cached SQLite aggregation for SAB `mode=server_stats`.
+    server_stats_cache: Option<CachedServerStats>,
+}
+
+// ponytail: caches the 400-day hourly provider scan per metrics write epoch (~150 ms raw
+// SQLite scan on a 4-provider / 825k-row synthetic store). Replace with a `provider_daily`
+// rollup table in the metrics DB if once-per-minute polling ever becomes noticeable.
+#[derive(Clone)]
+struct CachedServerStats {
+    epoch: u64,
+    boundaries: CalendarBoundaries,
+    hour_bucket: i64,
+    by_provider: HashMap<String, ProviderServerStats>,
+}
+
+impl Sampled {
+    fn cached_server_stats(
+        &self,
+        boundaries: CalendarBoundaries,
+        hour_bucket: i64,
+    ) -> Option<HashMap<String, ProviderServerStats>> {
+        self.server_stats_cache.as_ref().and_then(|c| {
+            (c.epoch == self.write_epoch
+                && c.boundaries == boundaries
+                && c.hour_bucket == hour_bucket)
+                .then(|| c.by_provider.clone())
+        })
+    }
+
+    fn store_server_stats_cache(
+        &mut self,
+        epoch_before: u64,
+        boundaries: CalendarBoundaries,
+        hour_bucket: i64,
+        by_provider: HashMap<String, ProviderServerStats>,
+    ) {
+        if self.write_epoch == epoch_before {
+            self.server_stats_cache = Some(CachedServerStats {
+                epoch: epoch_before,
+                boundaries,
+                hour_bucket,
+                by_provider,
+            });
+        }
+    }
+
+    fn invalidate_server_stats_cache(&mut self) {
+        self.write_epoch = self.write_epoch.wrapping_add(1);
+        self.server_stats_cache = None;
+    }
+}
+
+/// Per-provider totals and dated maps returned by SAB `mode=server_stats`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub(crate) struct ProviderServerStats {
+    pub total: u64,
+    pub month: u64,
+    pub week: u64,
+    pub day: u64,
+    pub daily: BTreeMap<String, u64>,
+    pub articles_tried: BTreeMap<String, u64>,
+    pub articles_success: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CalendarBoundaries {
+    day: i64,
+    week: i64,
+    month: i64,
 }
 
 #[derive(Clone, Default)]
@@ -1176,8 +1250,9 @@ impl Metrics {
                 let first = pruned.is_none();
                 pruned = Some(now / HOUR_MS);
                 if let Some(store) = self.store.get() {
-                    if let Err(error) = store.prune(now).await {
-                        warn!(reason = %error, "could not prune old metrics");
+                    match store.prune(now).await {
+                        Ok(()) => self.state().invalidate_server_stats_cache(),
+                        Err(error) => warn!(reason = %error, "could not prune old metrics"),
                     }
                     if (first || (now / HOUR_MS) % OPTIMIZE_HOURS == 0)
                         && let Err(error) = store.optimize().await
@@ -1637,6 +1712,7 @@ impl Metrics {
         let mut state = self.state();
         match written {
             Ok(()) => {
+                state.invalidate_server_stats_cache();
                 if state.error.take().is_some() {
                     info!("metrics history is being saved again");
                 }
@@ -1811,6 +1887,61 @@ impl Metrics {
             breaker_events,
             writer_error: error,
         })
+    }
+
+    /// Aggregated per-provider usage for SAB `mode=server_stats`, including unsaved
+    /// in-memory counters. Returns only pending counters while the metrics store is unavailable.
+    pub(crate) async fn sab_server_stats(
+        &self,
+        now_ms: i64,
+        tz: &TimeZone,
+    ) -> Result<HashMap<String, ProviderServerStats>, infinidysk_db::Error> {
+        let boundaries = calendar_boundaries(now_ms, tz);
+        let hour_bucket = now_ms.div_euclid(HOUR_MS);
+        let (mut by_provider, pending_minute, pending) = match self.store.get() {
+            None => {
+                let state = self.state();
+                (
+                    HashMap::new(),
+                    state.pending_minute,
+                    state.pending.counters.clone(),
+                )
+            }
+            Some(store) => {
+                let (cached, epoch_before) = {
+                    let state = self.state();
+                    let hit = state
+                        .cached_server_stats(boundaries, hour_bucket)
+                        .map(|by| (by, state.pending_minute, state.pending.counters.clone()));
+                    (hit, state.write_epoch)
+                };
+                if let Some(hit) = cached {
+                    hit
+                } else {
+                    let lifetime_bytes = store.provider_lifetime_bytes().await?;
+                    let hourly = store.provider_hourly_usage(now_ms).await?;
+                    let stored =
+                        aggregate_stored_stats(&lifetime_bytes, &hourly, now_ms, boundaries, tz);
+                    let mut state = self.state();
+                    state.store_server_stats_cache(
+                        epoch_before,
+                        boundaries,
+                        hour_bucket,
+                        stored.clone(),
+                    );
+                    (stored, state.pending_minute, state.pending.counters.clone())
+                }
+            }
+        };
+        apply_pending_stats(
+            &mut by_provider,
+            pending_minute,
+            &pending,
+            now_ms,
+            boundaries,
+            tz,
+        );
+        Ok(by_provider)
     }
 
     /// The newest finished reads of one item, unsaved ones included.
@@ -2322,6 +2453,182 @@ fn merge(sums: &mut HashMap<String, u64>, key: &str, value: u64) {
     } else {
         slot.saturating_add(value)
     };
+}
+
+/// Counter snapshots needed by SAB `mode=server_stats` (used by unit tests and aggregation).
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct ProviderCounters {
+    pub lifetime_bytes: Vec<(String, u64)>,
+    pub hourly: Vec<(i64, String, u64)>,
+    pub pending_minute: i64,
+    pub pending: HashMap<String, u64>,
+}
+
+/// One provider byte or non-cancelled article counter parsed from a metrics key.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProviderCounter {
+    Bytes,
+    Attempt { retrieved: bool },
+}
+
+fn parse_provider_counter(key: &str) -> Option<(&str, ProviderCounter)> {
+    let (provider, field) = provider_field(key)?;
+    let kind = match field {
+        Field::Bytes(_) => ProviderCounter::Bytes,
+        Field::Attempt(_, Outcome::Cancelled) => return None,
+        Field::Attempt(_, outcome) => ProviderCounter::Attempt {
+            retrieved: outcome == Outcome::Retrieved,
+        },
+        _ => return None,
+    };
+    Some((provider, kind))
+}
+
+fn local_start_ms(date: Date, tz: &TimeZone) -> i64 {
+    date.at(0, 0, 0, 0)
+        .to_zoned_datetime(tz.clone())
+        .map_or(0, |z| z.timestamp().as_millisecond())
+}
+
+fn local_day_label(ts_ms: i64, tz: &TimeZone) -> Option<String> {
+    let ts = Timestamp::from_millisecond(ts_ms).ok()?;
+    Some(ts.to_zoned_datetime(tz.clone()).date().to_string())
+}
+
+fn calendar_boundaries(now_ms: i64, tz: &TimeZone) -> CalendarBoundaries {
+    let now = Timestamp::from_millisecond(now_ms).unwrap_or(Timestamp::UNIX_EPOCH);
+    let today = now.to_zoned_datetime(tz.clone()).date();
+    let monday_offset = i64::from(today.weekday().to_monday_zero_offset());
+    let week_date = today
+        .checked_sub(Span::new().days(monday_offset))
+        .unwrap_or(today);
+    let month_date = today.first_of_month();
+    CalendarBoundaries {
+        day: local_start_ms(today, tz),
+        week: local_start_ms(week_date, tz),
+        month: local_start_ms(month_date, tz),
+    }
+}
+
+fn add_timed_counter(
+    agg: &mut ProviderServerStats,
+    ts_ms: i64,
+    kind: ProviderCounter,
+    value: u64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) {
+    let Some(day_label) = local_day_label(ts_ms, tz) else {
+        return;
+    };
+    match kind {
+        ProviderCounter::Bytes => {
+            if ts_ms >= boundaries.day {
+                agg.day = agg.day.saturating_add(value);
+            }
+            if ts_ms >= boundaries.week {
+                agg.week = agg.week.saturating_add(value);
+            }
+            if ts_ms >= boundaries.month {
+                agg.month = agg.month.saturating_add(value);
+            }
+            let daily = agg.daily.entry(day_label).or_default();
+            *daily = daily.saturating_add(value);
+        }
+        ProviderCounter::Attempt { retrieved } => {
+            let tried = agg.articles_tried.entry(day_label.clone()).or_default();
+            *tried = tried.saturating_add(value);
+            let success = agg.articles_success.entry(day_label).or_default();
+            if retrieved {
+                *success = success.saturating_add(value);
+            }
+        }
+    }
+}
+
+fn aggregate_stored_stats(
+    lifetime_bytes: &[(String, u64)],
+    hourly: &[(i64, String, u64)],
+    now_ms: i64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) -> HashMap<String, ProviderServerStats> {
+    let mut by_key: HashMap<String, ProviderServerStats> = HashMap::new();
+    for (key, value) in lifetime_bytes {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, ProviderCounter::Bytes)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            agg.total = agg.total.saturating_add(*value);
+        }
+    }
+    for (ts, key, value) in hourly {
+        if *value == 0 || *ts > now_ms {
+            continue;
+        }
+        if let Some((provider, kind)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            add_timed_counter(agg, *ts, kind, *value, boundaries, tz);
+        }
+    }
+    by_key
+}
+
+fn apply_pending_stats(
+    by_key: &mut HashMap<String, ProviderServerStats>,
+    pending_minute: i64,
+    pending: &HashMap<String, u64>,
+    now_ms: i64,
+    boundaries: CalendarBoundaries,
+    tz: &TimeZone,
+) {
+    let pending_ts = if pending_minute > 0 {
+        pending_minute
+    } else {
+        now_ms
+    };
+    if pending_ts > now_ms {
+        return;
+    }
+    for (key, value) in pending {
+        if *value == 0 {
+            continue;
+        }
+        if let Some((provider, kind)) = parse_provider_counter(key) {
+            let agg = by_key.entry(provider.to_owned()).or_default();
+            if kind == ProviderCounter::Bytes {
+                agg.total = agg.total.saturating_add(*value);
+            }
+            add_timed_counter(agg, pending_ts, kind, *value, boundaries, tz);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn aggregate_provider_stats(
+    counters: &ProviderCounters,
+    now_ms: i64,
+    tz: &TimeZone,
+) -> HashMap<String, ProviderServerStats> {
+    let boundaries = calendar_boundaries(now_ms, tz);
+    let mut by_key = aggregate_stored_stats(
+        &counters.lifetime_bytes,
+        &counters.hourly,
+        now_ms,
+        boundaries,
+        tz,
+    );
+    apply_pending_stats(
+        &mut by_key,
+        counters.pending_minute,
+        &counters.pending,
+        now_ms,
+        boundaries,
+        tz,
+    );
+    by_key
 }
 
 /// A provider counter, from keys like `p.<provider>.<workload>.<outcome>`.
@@ -4341,5 +4648,42 @@ mod tests {
         );
 
         fs::remove_dir_all(&root).expect("temp dir is removable");
+    }
+
+    #[test]
+    fn server_stats_cache_invalidates_on_epoch_boundary_and_hour_and_rejects_stale_fill() {
+        let mut state = Sampled::default();
+        let b1 = CalendarBoundaries {
+            day: 1_000,
+            week: 500,
+            month: 0,
+        };
+        let b2 = CalendarBoundaries {
+            day: 87_400,
+            week: 500,
+            month: 0,
+        };
+        let data = HashMap::from([(
+            "p1".to_owned(),
+            ProviderServerStats {
+                total: 42,
+                ..ProviderServerStats::default()
+            },
+        )]);
+
+        let epoch = state.write_epoch;
+        state.store_server_stats_cache(epoch, b1, 10, data.clone());
+        assert_eq!(state.cached_server_stats(b1, 10), Some(data.clone()));
+        // Boundary change (midnight) and hour advance both miss.
+        assert_eq!(state.cached_server_stats(b2, 10), None);
+        assert_eq!(state.cached_server_stats(b1, 11), None);
+
+        // A write/prune invalidates the cache and bumps the epoch.
+        state.invalidate_server_stats_cache();
+        assert_eq!(state.cached_server_stats(b1, 10), None);
+
+        // A slow read started at the old epoch must not overwrite the cache after invalidation.
+        state.store_server_stats_cache(epoch, b1, 10, data);
+        assert_eq!(state.cached_server_stats(b1, 10), None);
     }
 }

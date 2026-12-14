@@ -266,6 +266,103 @@
         }
       }
     },
+    "/api?mode=server_stats": {
+      "get": {
+        "operationId": "server_stats",
+        "tags": [
+          "Information"
+        ],
+        "summary": "Provider download and article totals",
+        "description": "Total, month, week and day bytes across all providers, plus per-provider daily byte and article counts. Day, week (Monday) and month windows follow the server's local time zone, aligned to UTC hour buckets. Needs the regular SAB API key (the unread cleanup key is rejected).",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "server_stats"
+              ],
+              "default": "server_stats"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Provider usage statistics",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ServerStats"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api?mode=warnings": {
+      "get": {
+        "operationId": "warnings",
+        "tags": [
+          "Information"
+        ],
+        "summary": "Warnings list (always empty)",
+        "description": "Application logs stay behind admin authentication, so this endpoint returns an empty list. Accepts omitted `name`, `name=show` and `name=clear`; any other `name` gets `400`. Needs the regular SAB API key (the unread cleanup key is rejected).",
+        "parameters": [
+          {
+            "name": "mode",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "warnings"
+              ],
+              "default": "warnings"
+            }
+          },
+          {
+            "name": "name",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "show",
+                "clear"
+              ]
+            },
+            "description": "Omit or pass `show` to list warnings; `clear` is accepted and returns the same empty list."
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Empty warnings list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/Warnings"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/Bad"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
     "/api?mode=addfile": {
       "post": {
         "operationId": "addfile",
@@ -1568,6 +1665,102 @@
                 "type": "integer",
                 "description": "Jobs that match, before `start` and `pageSize`."
               }
+            }
+          }
+        }
+      },
+      "ServerStats": {
+        "type": "object",
+        "required": [
+          "total",
+          "month",
+          "week",
+          "day",
+          "servers"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer",
+            "description": "Lifetime bytes fetched across all providers, including removed ones."
+          },
+          "month": {
+            "type": "integer",
+            "description": "Bytes fetched since the 1st of the current local month."
+          },
+          "week": {
+            "type": "integer",
+            "description": "Bytes fetched since Monday 00:00 of the current local week."
+          },
+          "day": {
+            "type": "integer",
+            "description": "Bytes fetched since 00:00 local today."
+          },
+          "servers": {
+            "type": "object",
+            "description": "Per-provider statistics keyed by display name, or provider UUID when unnamed, colliding, or matching the hostname.",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ProviderServerStats"
+            }
+          }
+        }
+      },
+      "ProviderServerStats": {
+        "type": "object",
+        "required": [
+          "total",
+          "month",
+          "week",
+          "day",
+          "daily",
+          "articles_tried",
+          "articles_success"
+        ],
+        "properties": {
+          "total": {
+            "type": "integer"
+          },
+          "month": {
+            "type": "integer"
+          },
+          "week": {
+            "type": "integer"
+          },
+          "day": {
+            "type": "integer"
+          },
+          "daily": {
+            "type": "object",
+            "description": "Bytes fetched per local date (`YYYY-MM-DD`).",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "articles_tried": {
+            "type": "object",
+            "description": "Non-cancelled article attempts per local date (`YYYY-MM-DD`).",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          },
+          "articles_success": {
+            "type": "object",
+            "description": "Retrieved articles per local date (`YYYY-MM-DD`).",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
+      },
+      "Warnings": {
+        "type": "object",
+        "required": [
+          "warnings"
+        ],
+        "properties": {
+          "warnings": {
+            "type": "array",
+            "items": {
+              "type": "object"
             }
           }
         }

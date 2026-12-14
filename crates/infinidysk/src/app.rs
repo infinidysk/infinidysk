@@ -592,6 +592,7 @@ pub async fn serve_with(
         },
         Arc::clone(&unread),
     ));
+    let sab = sab.with_metrics(Arc::clone(&metrics));
     let metrics_task = {
         let metrics = Arc::clone(&metrics);
         let cancel = cancel.clone();

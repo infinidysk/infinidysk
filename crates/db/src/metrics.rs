@@ -351,6 +351,46 @@ impl Metrics {
             .collect())
     }
 
+    /// Lifetime bytes fetched per provider workload (`p.<provider>.<workload>.bytes`).
+    pub async fn provider_lifetime_bytes(&self) -> Result<Vec<(String, u64)>, Error> {
+        let rows: Vec<(String, i64)> = sqlx::query_as(
+            "SELECT key, value FROM lifetime \
+             WHERE key >= 'p.' AND key < 'p/' AND key LIKE '%.bytes'",
+        )
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(key, value)| (key, value.cast_unsigned()))
+            .collect())
+    }
+
+    /// Hourly provider byte and non-cancelled attempt counters up to `up_to_ms`.
+    pub async fn provider_hourly_usage(
+        &self,
+        up_to_ms: i64,
+    ) -> Result<Vec<(i64, String, u64)>, Error> {
+        let rows: Vec<(i64, String, i64)> = sqlx::query_as(
+            "SELECT ts, key, value FROM counters \
+             WHERE grain = $1 AND ts <= $2 \
+               AND key >= 'p.' AND key < 'p/' \
+               AND key NOT LIKE '%.lat.%' \
+               AND key NOT LIKE '%.failed' \
+               AND key NOT LIKE '%.cancelled' \
+               AND key NOT LIKE '%.active_ms' \
+               AND key NOT LIKE '%.trips' \
+               AND key NOT LIKE '%.connect_failures'",
+        )
+        .bind(Grain::Hour as i64)
+        .bind(up_to_ms)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(rows
+            .into_iter()
+            .map(|(ts, key, value)| (ts, key, value.cast_unsigned()))
+            .collect())
+    }
+
     /// The newest finished reads.
     pub async fn sessions(&self, limit: u32) -> Result<Vec<SessionRecord>, Error> {
         let rows: Vec<SessionRow> = sqlx::query_as(
@@ -571,6 +611,87 @@ mod tests {
             [
                 "SEARCH breaker_events USING INDEX breaker_events_end (<expr>>?)",
                 "USE TEMP B-TREE FOR ORDER BY"
+            ]
+        );
+
+        metrics.close().await;
+        for file in files(&path) {
+            let _ = std::fs::remove_file(file);
+        }
+    }
+
+    #[tokio::test]
+    async fn provider_usage_queries_filter_to_provider_bytes_and_non_cancelled_attempts() {
+        let path =
+            std::env::temp_dir().join(format!("infinidysk-metrics-{}.sqlite", Uuid::new_v4()));
+        let metrics = Metrics::open(&path).await.expect("open");
+
+        let hour1 = 1_700_000_000_000_i64 - (1_700_000_000_000_i64 % HOUR_MS);
+        let future_hour = hour1 + 2 * HOUR_MS;
+        let p = "01950000-0000-7000-8000-000000000001";
+
+        metrics
+            .write(
+                hour1,
+                &[
+                    (format!("p.{p}.stream.bytes"), 1024),
+                    (format!("p.{p}.queue.bytes"), 512),
+                    (format!("p.{p}.stream.retrieved"), 10),
+                    (format!("p.{p}.stream.not_found"), 2),
+                    (format!("p.{p}.health.timeout"), 1),
+                    (format!("p.{p}.stream.cancelled"), 9),
+                    (format!("p.{p}.stream.failed"), 3),
+                    (format!("p.{p}.stream.lat.5"), 7),
+                    (format!("p.{p}.active_ms"), 400),
+                    (format!("p.{p}.trips"), 1),
+                    (format!("p.{p}.connect_failures"), 2),
+                    ("served.fuse".to_owned(), 9999),
+                    (
+                        "peak.p.01950000-0000-7000-8000-000000000001.bps".to_owned(),
+                        5000,
+                    ),
+                    ("queue.bytes".to_owned(), 2048),
+                ],
+                &[],
+                &[],
+            )
+            .await
+            .expect("write hour1");
+
+        // Future hour should be excluded by up_to_ms, while lifetime still includes it.
+        metrics
+            .write(
+                future_hour,
+                &[(format!("p.{p}.stream.bytes"), 256)],
+                &[],
+                &[],
+            )
+            .await
+            .expect("write future");
+
+        let mut lifetime = metrics.provider_lifetime_bytes().await.expect("lifetime");
+        lifetime.sort();
+        assert_eq!(
+            lifetime,
+            vec![
+                (format!("p.{p}.queue.bytes"), 512),
+                (format!("p.{p}.stream.bytes"), 1280),
+            ]
+        );
+
+        let mut hourly = metrics
+            .provider_hourly_usage(hour1 + MINUTE_MS)
+            .await
+            .expect("hourly");
+        hourly.sort();
+        assert_eq!(
+            hourly,
+            vec![
+                (hour1, format!("p.{p}.health.timeout"), 1),
+                (hour1, format!("p.{p}.queue.bytes"), 512),
+                (hour1, format!("p.{p}.stream.bytes"), 1024),
+                (hour1, format!("p.{p}.stream.not_found"), 2),
+                (hour1, format!("p.{p}.stream.retrieved"), 10),
             ]
         );
 

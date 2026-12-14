@@ -542,3 +542,92 @@ async fn legacy_external_nzo_id_works_for_queue_and_history_lookup_and_responses
     assert_eq!(body["status"], true, "{body}");
     assert_eq!(db.history().await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn warnings_and_server_stats_modes_enforce_auth_and_contract() {
+    let (app, _db) = setup().await;
+
+    // Both modes require the regular SAB key; missing, wrong and unread cleanup keys get 401.
+    for query in [
+        "mode=server_stats",
+        "mode=warnings",
+        "mode=warnings&name=show",
+        "mode=warnings&name=clear",
+    ] {
+        let (code, body) = send(&app, get(query)).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Required"))
+        );
+        let (code, body) = send(&app, get(&format!("{query}&apikey=wrong"))).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Incorrect"))
+        );
+        let (code, body) = send(&app, get(&format!("{query}&apikey=cleanup"))).await;
+        assert_eq!(
+            (code, body["error"].as_str()),
+            (StatusCode::UNAUTHORIZED, Some("API Key Incorrect"))
+        );
+    }
+
+    // warnings: omitted name, show, and clear all return an empty warnings array on both paths and GET/POST.
+    for path in ["/api", "/sabnzbd/api"] {
+        for suffix in [
+            "mode=warnings",
+            "mode=warnings&name=show",
+            "mode=warnings&name=clear",
+        ] {
+            let get_req = Request::get(format!("{path}?{suffix}&apikey=key"))
+                .body(Body::empty())
+                .unwrap();
+            let (code, body) = send(&app, get_req).await;
+            assert_eq!(
+                (code, body),
+                (StatusCode::OK, serde_json::json!({ "warnings": [] }))
+            );
+
+            let post_req = Request::post(format!("{path}?{suffix}&apikey=key"))
+                .body(Body::empty())
+                .unwrap();
+            let (code, body) = send(&app, post_req).await;
+            assert_eq!(
+                (code, body),
+                (StatusCode::OK, serde_json::json!({ "warnings": [] }))
+            );
+        }
+    }
+
+    // Invalid name parameter returns 400.
+    let (code, body) = send(&app, get("mode=warnings&name=bogus&apikey=key")).await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(body["status"], false);
+
+    // server_stats without a metrics store degrades cleanly to zeros on both paths and GET/POST.
+    let expected = serde_json::json!({
+        "total": 0,
+        "month": 0,
+        "week": 0,
+        "day": 0,
+        "servers": {},
+    });
+    for path in ["/api", "/sabnzbd/api"] {
+        let (code, body) = send(
+            &app,
+            Request::get(format!("{path}?mode=server_stats&apikey=key"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((code, body), (StatusCode::OK, expected.clone()));
+
+        let (code, body) = send(
+            &app,
+            Request::post(format!("{path}?mode=server_stats&apikey=key"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!((code, body), (StatusCode::OK, expected.clone()));
+    }
+}

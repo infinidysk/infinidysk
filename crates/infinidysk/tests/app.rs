@@ -3369,3 +3369,54 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     db.close().await;
     drop(migrated_home);
 }
+
+#[tokio::test]
+async fn sab_server_stats_reads_the_wired_metrics_store() {
+    let path = std::env::temp_dir().join(format!("infinidysk-app-{}.sqlite", ItemId::new()));
+    let metrics_path = path.with_extension("metrics.sqlite");
+    let store = infinidysk_db::metrics::Metrics::open(&metrics_path)
+        .await
+        .unwrap();
+    let now = infinidysk_db::now_ms();
+    let provider_id = uuid::Uuid::now_v7();
+    store
+        .write(
+            now,
+            &[
+                (format!("p.{provider_id}.stream.bytes"), 4096),
+                (format!("p.{provider_id}.stream.retrieved"), 3),
+            ],
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+    store.close().await;
+
+    let (addr, cancel, server, _db_url) = launch_at(path, None, [], false).await;
+
+    // `Metrics::open` runs asynchronously in the metrics task; wait up to 5 s for it to open.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let body: Value = loop {
+        let (head, raw) = send(
+            addr,
+            "GET /api?mode=server_stats&apikey=sabkey HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+        )
+        .await;
+        assert_eq!(head, "HTTP/1.1 200 OK", "{raw}");
+        let parsed: Value = serde_json::from_str(&raw).unwrap();
+        if parsed["total"] == 4096 {
+            break parsed;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "metrics store did not surface in server_stats before timeout: {parsed}"
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    };
+    assert_eq!(body["total"], 4096);
+    assert!(body["servers"].is_object());
+
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+}

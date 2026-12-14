@@ -3,7 +3,7 @@
 //! Parameters come from the query string, then the form body; empty values count as absent.
 //! Every response is JSON, whatever `output` asks for.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::Duration;
@@ -17,14 +17,16 @@ use infinidysk_core::{JobId, name::fold};
 use infinidysk_db::{HistoryEntry, HistoryQuery, JobStatus, QueueEntry, now_ms};
 use infinidysk_queue::import::Snapshot;
 use infinidysk_queue::{Queue, Submission, service};
-use serde::Deserialize;
+use jiff::tz::TimeZone;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
 use crate::arr::{Probe, Probes};
-use crate::config::{ConfigStore, ImportStrategy, Sab as SabSettings, Settings};
+use crate::config::{ConfigStore, ImportStrategy, Provider, Sab as SabSettings, Settings};
 use crate::fetch::Fetcher;
+use crate::metrics::{Metrics, ProviderServerStats};
 
 /// The SABnzbd version we answer as. `assets/api-docs/sab.json` states it too.
 pub(crate) const VERSION: &str = "4.5.1";
@@ -34,12 +36,14 @@ const HISTORY_CAP: usize = 10_000;
 const AUTH_WARN_EVERY_MS: i64 = 5 * 60 * 1000;
 /// The modes answered, besides `config`, which is answered only with `name=speedlimit`.
 /// `assets/api-docs/sab.json` documents each one.
-pub(crate) const MODES: [&str; 12] = [
+pub(crate) const MODES: [&str; 14] = [
     "version",
     "get_config",
     "get_cats",
     "status",
     "fullstatus",
+    "server_stats",
+    "warnings",
     "addfile",
     "addurl",
     "queue",
@@ -55,6 +59,7 @@ pub struct Sab {
     pub config: Arc<RwLock<ConfigStore>>,
     /// Arr discovery probes our SAB calls answer.
     pub probes: Arc<Probes>,
+    metrics: Option<Arc<Metrics>>,
     fetcher: Fetcher,
     last_auth_warning: AtomicI64,
 }
@@ -68,9 +73,17 @@ impl Sab {
             queue,
             config,
             probes: Arc::default(),
+            metrics: None,
             fetcher: Fetcher::new()?,
             last_auth_warning: AtomicI64::new(i64::MIN),
         })
+    }
+
+    /// Supplies the metrics store backing `mode=server_stats`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = Some(metrics);
+        self
     }
 }
 
@@ -312,6 +325,10 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
             "speedlimit": "0",
             "speedlimit_abs": "0",
         }})),
+        ("server_stats", _) => server_stats(state).await,
+        // Application logs stay behind admin auth; keep 1.x's empty/non-destructive contract.
+        ("warnings", "" | "show" | "clear") => Ok(json!({ "warnings": [] })),
+        ("warnings", _) => Err(bad("Invalid name parameter; expected 'show' or 'clear'")),
         ("addfile", _) => add_file(state, &ctx, p).await,
         ("addurl", _) => add_url(state, &ctx, &p, unread_client).await,
         ("pause" | "resume", _) => {
@@ -342,8 +359,9 @@ async fn handle(state: &Sab, req: Request) -> Result<Value, Fail> {
         }
         ("queue", _) => list_queue(state, &ctx, &p).await,
         ("history", "delete") => delete_history(state, &p).await,
+        ("history", _) => list_history(state, &ctx, &p).await,
         ("retry", _) => retry(state, &p).await,
-        _ => list_history(state, &ctx, &p).await,
+        _ => Err(bad("Invalid mode")),
     }
 }
 
@@ -882,6 +900,251 @@ async fn retry(state: &Sab, p: &Params) -> Result<Value, Fail> {
 
 async fn retry_one(state: &Sab, id: JobId) -> Result<JobId, Fail> {
     state.queue.retry(id).await.map_err(queue_failed)
+}
+
+#[derive(Debug, Default, PartialEq, Eq, Serialize)]
+struct ServerStatsResponse {
+    total: u64,
+    month: u64,
+    week: u64,
+    day: u64,
+    servers: BTreeMap<String, ProviderServerStats>,
+}
+
+async fn server_stats(state: &Sab) -> Result<Value, Fail> {
+    let now = now_ms();
+    let providers = state.config.read().await.settings().providers.clone();
+    let by_key = match &state.metrics {
+        Some(metrics) => metrics.sab_server_stats(now, &TimeZone::system()).await?,
+        None => HashMap::new(),
+    };
+    let response = build_server_stats(&providers, &by_key);
+    serde_json::to_value(response).map_err(|_| Fail::Internal)
+}
+
+/// Returns the provider's display name for `server_stats`, or `None` when the name is
+/// empty or matches its hostname (for custom providers left unnamed).
+fn provider_display_label(provider: &Provider) -> Option<&str> {
+    let name = provider.name.trim();
+    if name.is_empty() || name.eq_ignore_ascii_case(provider.hostname.trim()) {
+        return None;
+    }
+    Some(name)
+}
+
+fn resolve_server_key(
+    metrics_key: &str,
+    provider: &Provider,
+    used: &mut HashMap<String, String>,
+) -> String {
+    let candidate = provider_display_label(provider).unwrap_or(metrics_key);
+    match used.get(candidate) {
+        None => {
+            used.insert(candidate.to_owned(), metrics_key.to_owned());
+            candidate.to_owned()
+        }
+        Some(existing) if existing == metrics_key => candidate.to_owned(),
+        Some(_) => {
+            used.insert(metrics_key.to_owned(), metrics_key.to_owned());
+            metrics_key.to_owned()
+        }
+    }
+}
+
+fn build_server_stats(
+    providers: &[Provider],
+    by_key: &HashMap<String, ProviderServerStats>,
+) -> ServerStatsResponse {
+    let (mut total, mut month, mut week, mut day) = (0_u64, 0_u64, 0_u64, 0_u64);
+    for agg in by_key.values() {
+        total = total.saturating_add(agg.total);
+        month = month.saturating_add(agg.month);
+        week = week.saturating_add(agg.week);
+        day = day.saturating_add(agg.day);
+    }
+
+    let mut used = HashMap::new();
+    let mut servers = BTreeMap::new();
+    for provider in providers {
+        let metrics_key = provider.id.to_string();
+        let server_key = resolve_server_key(&metrics_key, provider, &mut used);
+        let stats = by_key.get(&metrics_key).cloned().unwrap_or_default();
+        servers.insert(server_key, stats);
+    }
+
+    ServerStatsResponse {
+        total,
+        month,
+        week,
+        day,
+        servers,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use jiff::Timestamp;
+
+    use super::*;
+    use crate::metrics::{ProviderCounters, aggregate_provider_stats};
+
+    fn provider(id: Uuid, name: &str, hostname: &str, enabled: bool) -> Provider {
+        Provider {
+            id,
+            name: name.to_owned(),
+            hostname: hostname.to_owned(),
+            enabled,
+            ..Provider::default()
+        }
+    }
+
+    fn utc_ms(iso: &str) -> i64 {
+        iso.parse::<Timestamp>().unwrap().as_millisecond()
+    }
+
+    #[test]
+    fn server_stats_computes_local_calendar_boundaries_including_dst() {
+        // 2026-03-10 15:00 EDT (Tuesday) in America/New_York; DST started Sunday 2026-03-08.
+        let tz = TimeZone::get("America/New_York").unwrap();
+        let now = utc_ms("2026-03-10T19:00:00Z");
+        let p_id = Uuid::now_v7();
+        let providers = vec![provider(p_id, "Primary", "news.example.invalid", true)];
+
+        // Today (Tue Mar 10 01:00 EDT = 05:00Z)
+        let today_hr = utc_ms("2026-03-10T05:00:00Z");
+        // Yesterday, same week (Mon Mar 9 00:00 EDT = 04:00Z)
+        let mon_hr = utc_ms("2026-03-09T04:00:00Z");
+        // Sunday before Monday boundary (Sun Mar 8 23:00 EDT = Mon 03:00Z, still Sun local!)
+        let sun_hr = utc_ms("2026-03-09T03:00:00Z");
+        // Earlier in same month, before DST (Mar 1 00:00 EST = 05:00Z)
+        let mar1_hr = utc_ms("2026-03-01T05:00:00Z");
+        // Previous month (Feb 28 23:00 EST = Mar 1 04:00Z, still Feb 28 local!)
+        let feb28_hr = utc_ms("2026-03-01T04:00:00Z");
+        // Future row past now (ignored)
+        let future_hr = utc_ms("2026-03-10T21:00:00Z");
+
+        let counters = ProviderCounters {
+            // Lifetime includes pruned history (1000) + all written hourly rows (100+200+300+400+500 = 1500).
+            lifetime_bytes: vec![(format!("p.{p_id}.stream.bytes"), 2500)],
+            hourly: vec![
+                (today_hr, format!("p.{p_id}.stream.bytes"), 100),
+                (mon_hr, format!("p.{p_id}.queue.bytes"), 200),
+                (sun_hr, format!("p.{p_id}.stream.bytes"), 300),
+                (mar1_hr, format!("p.{p_id}.health.bytes"), 400),
+                (feb28_hr, format!("p.{p_id}.stream.bytes"), 500),
+                (future_hr, format!("p.{p_id}.stream.bytes"), 9999),
+            ],
+            // Pending delta adds to total + today without double-counting written hourly rows.
+            pending_minute: now - 60_000,
+            pending: HashMap::from([(format!("p.{p_id}.stream.bytes"), 50)]),
+        };
+
+        let by_key = aggregate_provider_stats(&counters, now, &tz);
+        let stats = build_server_stats(&providers, &by_key);
+        assert_eq!(stats.total, 2550);
+        assert_eq!(stats.day, 150);
+        assert_eq!(stats.week, 350);
+        assert_eq!(stats.month, 1050);
+
+        let srv = &stats.servers["Primary"];
+        assert_eq!(srv.total, 2550);
+        assert_eq!(srv.day, 150);
+        assert_eq!(srv.week, 350);
+        assert_eq!(srv.month, 1050);
+        assert_eq!(
+            srv.daily,
+            BTreeMap::from([
+                ("2026-02-28".to_owned(), 500),
+                ("2026-03-01".to_owned(), 400),
+                ("2026-03-08".to_owned(), 300),
+                ("2026-03-09".to_owned(), 200),
+                ("2026-03-10".to_owned(), 150),
+            ])
+        );
+    }
+
+    #[test]
+    fn server_stats_handles_articles_disabled_removed_collisions_and_hostname_redaction() {
+        let tz = TimeZone::UTC;
+        let now = utc_ms("2026-04-15T12:00:00Z");
+        let day1 = utc_ms("2026-04-14T10:00:00Z");
+        let day2 = utc_ms("2026-04-15T10:00:00Z");
+
+        let p1 = Uuid::now_v7();
+        let p2 = Uuid::now_v7();
+        let p_custom = Uuid::now_v7();
+        let p_disabled = Uuid::now_v7();
+        let p_removed = Uuid::now_v7();
+
+        let providers = vec![
+            provider(p1, "Shared", "news1.example.invalid", true),
+            provider(p2, "Shared", "news2.example.invalid", true),
+            // Custom provider left unnamed: Provider::resolve sets name = hostname.
+            provider(p_custom, "secret.host.invalid", "secret.host.invalid", true),
+            provider(p_disabled, "Disabled", "news3.example.invalid", false),
+        ];
+
+        let counters = ProviderCounters {
+            lifetime_bytes: vec![
+                (format!("p.{p1}.stream.bytes"), 1000),
+                (format!("p.{p_removed}.stream.bytes"), 700),
+            ],
+            hourly: vec![
+                (day1, format!("p.{p1}.stream.bytes"), 400),
+                (day1, format!("p.{p1}.stream.retrieved"), 8),
+                (day1, format!("p.{p1}.stream.not_found"), 2),
+                (day1, format!("p.{p1}.stream.cancelled"), 5),
+                (day2, format!("p.{p1}.health.timeout"), 3),
+                (day2, format!("p.{p_removed}.stream.bytes"), 700),
+            ],
+            pending_minute: 0,
+            pending: HashMap::new(),
+        };
+
+        let by_key = aggregate_provider_stats(&counters, now, &tz);
+        let stats = build_server_stats(&providers, &by_key);
+
+        // Root totals include removed provider; servers map does not.
+        assert_eq!(stats.total, 1700);
+        assert_eq!(stats.day, 700);
+        assert_eq!(stats.month, 1100);
+        assert!(!stats.servers.contains_key(&p_removed.to_string()));
+
+        // Duplicate display name falls back to UUID for the second provider.
+        assert!(stats.servers.contains_key("Shared"));
+        assert!(stats.servers.contains_key(&p2.to_string()));
+
+        // Unnamed custom provider uses UUID rather than leaking hostname.
+        assert!(!stats.servers.contains_key("secret.host.invalid"));
+        assert!(stats.servers.contains_key(&p_custom.to_string()));
+
+        // Disabled provider with zero traffic is included with zeros.
+        assert_eq!(stats.servers["Disabled"], ProviderServerStats::default());
+
+        // Articles exclude Cancelled; failed-only day still carries 0 in articles_success.
+        let s1 = &stats.servers["Shared"];
+        assert_eq!(
+            s1.articles_tried,
+            BTreeMap::from([("2026-04-14".to_owned(), 10), ("2026-04-15".to_owned(), 3)])
+        );
+        assert_eq!(
+            s1.articles_success,
+            BTreeMap::from([("2026-04-14".to_owned(), 8), ("2026-04-15".to_owned(), 0)])
+        );
+
+        // Exact snake_case JSON keys with no status wrapper.
+        let json = serde_json::to_value(&stats).unwrap();
+        assert!(json.get("status").is_none());
+        assert_eq!(json["total"], 1700);
+        assert_eq!(
+            json["servers"]["Shared"]["articles_tried"]["2026-04-14"],
+            10
+        );
+        assert_eq!(
+            json["servers"]["Shared"]["articles_success"]["2026-04-15"],
+            0
+        );
+    }
 }
 
 #[cfg(test)]
