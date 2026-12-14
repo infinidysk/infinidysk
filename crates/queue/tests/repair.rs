@@ -482,6 +482,29 @@ async fn repair_refuses_a_release_over_16_gb_across_recovery_sets() {
     );
 }
 
+#[test]
+fn the_release_size_limit_is_exactly_16_gb() {
+    let release = |sizes: &[u32]| {
+        let mut nzb = document(&[("one", &post("size", "a.bin", &data(1), 1))]);
+        nzb.files[0].segments = sizes
+            .iter()
+            .zip(1..)
+            .map(|(&bytes, number)| nzb::Segment {
+                id: format!("size-{number}@test"),
+                bytes,
+                number,
+            })
+            .collect();
+        infinidysk_queue::repair::check_release_size(&nzb)
+    };
+    // Four 4 GB articles are exactly 16 GB; one byte more is refused.
+    assert!(release(&[4_000_000_000; 4]).is_ok());
+    assert!(matches!(
+        release(&[4_000_000_000, 4_000_000_000, 4_000_000_000, 4_000_000_001]),
+        Err(Error::Limit("16 GB release size"))
+    ));
+}
+
 #[tokio::test]
 async fn discovery_uses_the_index_before_downloading_recovery_volumes() {
     let index = post("index", "set.par2", INDEX, 7000);

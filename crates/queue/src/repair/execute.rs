@@ -32,6 +32,22 @@ pub struct Execution {
     pub sources: Vec<VerifiedSource>,
 }
 
+/// Refuses a release over the 16 GB repair limit before any provider read.
+pub fn check_release_size(nzb: &nzb::Nzb) -> Result<(), Error> {
+    if nzb
+        .files
+        .iter()
+        .flat_map(|file| &file.segments)
+        .try_fold(0_u64, |total, segment| {
+            total.checked_add(segment.bytes.into())
+        })
+        .is_none_or(|total| total > MAX_RELEASE_BYTES)
+    {
+        return Err(Error::Limit("16 GB release size"));
+    }
+    Ok(())
+}
+
 /// Caller admits its NZB/packet buffers separately. Output and solver workspace share
 /// the memory allowance. Dropping the future stops its worker.
 #[allow(clippy::too_many_arguments)] // Explicit operation, admission and source context are independent inputs.
@@ -47,17 +63,8 @@ pub async fn execute(
 ) -> Result<Execution, Error> {
     let cancel = cancel.child_token();
     let _stop = cancel.clone().drop_guard();
-    if !verify_only
-        && nzb
-            .files
-            .iter()
-            .flat_map(|file| &file.segments)
-            .try_fold(0_u64, |total, segment| {
-                total.checked_add(segment.bytes.into())
-            })
-            .is_none_or(|total| total > MAX_RELEASE_BYTES)
-    {
-        return Err(Error::Limit("16 GB release size"));
+    if !verify_only {
+        check_release_size(&nzb)?;
     }
     let permit = tokio::select! {
         biased;
