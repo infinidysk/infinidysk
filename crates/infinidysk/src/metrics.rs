@@ -2690,12 +2690,13 @@ fn apply_pending_stats(
     } else {
         now_ms
     };
-    if pending_ts > now_ms {
+    // Align to the same UTC hour bucket `Store::write` persists in `counters` before
+    // applying the future cutoff, so a backward clock step within the same hour stays
+    // consistent across flush while genuinely future hour buckets stay excluded.
+    let pending_hour = pending_ts - pending_ts.rem_euclid(HOUR_MS);
+    if pending_hour > now_ms {
         return;
     }
-    // Align to the same UTC hour bucket `Store::write` persists in `counters`, so
-    // fractional-offset zones do not shift usage across midnight when flushed.
-    let pending_hour = pending_ts - pending_ts.rem_euclid(HOUR_MS);
     for (key, value) in pending {
         if *value == 0 {
             continue;
@@ -4981,6 +4982,91 @@ mod tests {
         assert_eq!(while_pending, after_flush);
         assert_eq!(after_flush[&p].daily.get("2026-04-15").copied(), Some(500));
         assert_eq!(after_flush[&p].day, 0);
+
+        store.close().await;
+        for ext in ["", "-wal", "-shm"] {
+            let mut p = path.as_os_str().to_owned();
+            p.push(ext);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    #[tokio::test]
+    async fn sab_server_stats_pending_future_cutoff_uses_normalized_hour() {
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-metrics-clock-step-{}.sqlite",
+            Uuid::new_v4()
+        ));
+        let store = Store::open(&path).await.expect("open");
+        let tz = TimeZone::UTC;
+        let now = "2026-04-15T12:05:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let same_hour_later = "2026-04-15T12:10:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let future_hour = "2026-04-15T13:05:00Z"
+            .parse::<Timestamp>()
+            .unwrap()
+            .as_millisecond();
+        let p = Uuid::now_v7().to_string();
+        let key = format!("p.{p}.stream.bytes");
+
+        let state = Mutex::new(Sampled::default());
+        let store_sync = tokio::sync::RwLock::new(());
+
+        // Clock stepped back from 12:10 to 12:05 (same 12:00 UTC hour): included before and after flush.
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = same_hour_later;
+            s.pending.add(&key, 10);
+        }
+        let pending_same_hour = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("pending same hour");
+        assert_eq!(pending_same_hour[&p].total, 10);
+        assert_eq!(pending_same_hour[&p].day, 10);
+
+        store
+            .write(same_hour_later, &[(key.clone(), 10)], &[], &[])
+            .await
+            .expect("flush same hour");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let flushed_same_hour = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("flushed same hour");
+        assert_eq!(pending_same_hour, flushed_same_hour);
+
+        // Genuinely future hour bucket (13:00 UTC > 12:05 UTC): excluded before and after flush.
+        {
+            let mut s = state.lock().unwrap();
+            s.pending_minute = future_hour;
+            s.pending.add(&key, 25);
+        }
+        let pending_future = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("pending future hour");
+        assert_eq!(pending_future[&p].total, 10);
+
+        store
+            .write(future_hour, &[(key, 25)], &[], &[])
+            .await
+            .expect("flush future hour");
+        {
+            let mut s = state.lock().unwrap();
+            s.pending = Pending::default();
+            s.invalidate_server_stats_cache();
+        }
+        let flushed_future = sab_server_stats_with(Some(&store), &state, &store_sync, now, &tz)
+            .await
+            .expect("flushed future hour");
+        assert_eq!(pending_future, flushed_future);
 
         store.close().await;
         for ext in ["", "-wal", "-shm"] {
