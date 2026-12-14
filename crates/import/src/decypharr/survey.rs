@@ -427,7 +427,7 @@ fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
             },
         })?;
     let text = String::from_utf8(bytes).map_err(|_| Error::Config)?;
-    Config::parse(&text).map_err(|()| Error::Config)
+    Config::parse(&text)
 }
 
 fn count_active_queue_nzbs(queue: &StoreIndex) -> Result<u64, Error> {
@@ -477,7 +477,12 @@ fn count_staged_nzbs(root_canon: &Path, nzbs_dir: &Path) -> (u64, bool) {
         let Some(name) = name.to_str() else {
             continue;
         };
-        if name.ends_with(".nzb") || name.ends_with(".queued") || name.ends_with(".processing") {
+        let is_staged = Path::new(name).extension().is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("nzb")
+                || ext.eq_ignore_ascii_case("queued")
+                || ext.eq_ignore_ascii_case("processing")
+        });
+        if is_staged {
             count += 1;
         }
     }

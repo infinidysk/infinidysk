@@ -156,7 +156,8 @@ pub struct UsenetProvider {
 pub struct Mount {
     #[serde(rename = "type")]
     pub kind: String,
-    pub mount_path: String,
+    #[serde(rename = "mount_path")]
+    pub path: String,
     pub rclone: Rclone,
 }
 
@@ -236,17 +237,17 @@ fn infer_arr_type(host: &str, name: &str) -> InferredArr {
 }
 
 impl Config {
-    /// Parses `config.json`. Returns a unit error so JSON parser excerpts containing
-    /// passwords or API tokens never surface.
-    pub fn parse(json: &str) -> Result<Self, ()> {
-        serde_json::from_str(json).map_err(|_| ())
+    /// Parses `config.json`. Never quotes `serde_json` excerpts because `config.json`
+    /// contains provider passwords, Arr API keys, and debrid tokens.
+    pub fn parse(json: &str) -> Result<Self, super::Error> {
+        serde_json::from_str(json).map_err(|_| super::Error::Config)
     }
 
     /// The mount path Decypharr served (`mount.mount_path`, falling back to
     /// `mount.rclone.mount_path`, then deprecated top-level `rclone.mount_path`).
     #[must_use]
     pub fn mount_dir(&self) -> &str {
-        non_empty(&self.mount.mount_path)
+        non_empty(&self.mount.path)
             .or_else(|| non_empty(&self.mount.rclone.mount_path))
             .or_else(|| non_empty(&self.rclone.mount_path))
             .unwrap_or("")

@@ -76,8 +76,9 @@ pub fn decode_v2(data: &[u8]) -> Result<NzbMeta, DecodeError> {
     if !is_codec_v2(data) {
         return Err(DecodeError::LegacyProto);
     }
-    let (hc, sc, mc) = split_regions(data).map_err(DecodeError::Corrupt)?;
-    let header_bytes = decompress(hc, MAX_HEADER_DECODED).map_err(DecodeError::Corrupt)?;
+    let regions = split_regions(data).map_err(DecodeError::Corrupt)?;
+    let header_bytes =
+        decompress(regions.header, MAX_HEADER_DECODED).map_err(DecodeError::Corrupt)?;
     let (mut meta, counts) = decode_header(&header_bytes).map_err(DecodeError::Corrupt)?;
 
     let total: usize = counts
@@ -86,22 +87,34 @@ pub fn decode_v2(data: &[u8]) -> Result<NzbMeta, DecodeError> {
         .filter(|&n| n <= MAX_SEGMENTS)
         .ok_or(DecodeError::Corrupt("segment count exceeds limit"))?;
 
-    let seg_meta_bytes = decompress(sc, MAX_SEGMETA_DECODED).map_err(DecodeError::Corrupt)?;
-    let msg_id_bytes = decompress(mc, MAX_MSGIDS_DECODED).map_err(DecodeError::Corrupt)?;
+    let seg_meta_bytes =
+        decompress(regions.seg_meta, MAX_SEGMETA_DECODED).map_err(DecodeError::Corrupt)?;
+    let msg_id_bytes =
+        decompress(regions.msg_ids, MAX_MSGIDS_DECODED).map_err(DecodeError::Corrupt)?;
     decode_segments(&mut meta, &counts, total, &seg_meta_bytes, &msg_id_bytes)
         .map_err(DecodeError::Corrupt)?;
     Ok(meta)
 }
 
-fn split_regions(data: &[u8]) -> Result<(&[u8], &[u8], &[u8]), &'static str> {
+struct Regions<'a> {
+    header: &'a [u8],
+    seg_meta: &'a [u8],
+    msg_ids: &'a [u8],
+}
+
+fn split_regions(data: &[u8]) -> Result<Regions<'_>, &'static str> {
     let mut r = ByteReader::new(&data[1..]);
-    let hc = r.span()?;
-    let sc = r.span()?;
-    let mc = r.rest();
-    if mc.is_empty() {
+    let header = r.span()?;
+    let seg_meta = r.span()?;
+    let msg_ids = r.rest();
+    if msg_ids.is_empty() {
         return Err("missing message-id region");
     }
-    Ok((hc, sc, mc))
+    Ok(Regions {
+        header,
+        seg_meta,
+        msg_ids,
+    })
 }
 
 fn decompress(compressed: &[u8], limit: usize) -> Result<Vec<u8>, &'static str> {
@@ -122,8 +135,8 @@ fn decode_header(buf: &[u8]) -> Result<(NzbMeta, Vec<usize>), &'static str> {
     let mut r = ByteReader::new(buf);
     let id = r.str_copy()?;
     let name = r.str_copy()?;
-    let _title = r.skip_span()?;
-    let _path = r.skip_span()?;
+    r.skip_span()?; // title
+    r.skip_span()?; // path
     let total_size = r.varint()?;
     let date_posted_unix = r.varint()?;
     let category = r.str_copy()?;
@@ -139,9 +152,9 @@ fn decode_header(buf: &[u8]) -> Result<(NzbMeta, Vec<usize>), &'static str> {
     let _speed = r.varint()?;
     let completed_on_unix = r.varint()?;
     let is_bad = r.boolean()?;
-    let _storage = r.skip_span()?;
-    let _fail_message = r.skip_span()?;
-    let _password = r.skip_span()?;
+    r.skip_span()?; // storage
+    r.skip_span()?; // fail_message
+    r.skip_span()?; // password
 
     let n_files = usize::try_from(r.uvarint()?)
         .ok()
@@ -156,12 +169,12 @@ fn decode_header(buf: &[u8]) -> Result<(NzbMeta, Vec<usize>), &'static str> {
         let start_offset = r.varint()?;
         skip_strings(&mut r, MAX_GROUPS)?;
         let file_type = r.str_copy()?;
-        let _file_password = r.skip_span()?;
+        r.skip_span()?; // file_password
         let is_deleted = r.boolean()?;
         let is_stored = r.boolean()?;
         let segment_size = r.varint()?;
-        let _enc_key = r.skip_span()?;
-        let _enc_iv = r.skip_span()?;
+        r.skip_span()?; // encryption_key
+        r.skip_span()?; // encryption_iv
         let is_encrypted = r.boolean()?;
         let seg_count = usize::try_from(r.uvarint()?)
             .ok()
@@ -381,10 +394,10 @@ mod tests {
 
     fn push_uvarint(out: &mut Vec<u8>, mut v: u64) {
         while v >= 0x80 {
-            out.push((v as u8) | 0x80);
+            out.push(u8::try_from(v & 0x7f).unwrap() | 0x80);
             v >>= 7;
         }
-        out.push(v as u8);
+        out.push(u8::try_from(v).unwrap());
     }
 
     fn push_varint(out: &mut Vec<u8>, v: i64) {

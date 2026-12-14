@@ -195,7 +195,6 @@ fn scan_reader<R: std::io::Read>(
                 reason: "invalid appendstore version 0",
             });
         }
-        1..=3 => return Err(Error::UnsupportedDbVersion { name, version }),
         4 => {}
         5 => {
             let incompatible = u32::from_le_bytes([header[8], header[9], header[10], header[11]]);
@@ -217,7 +216,7 @@ fn scan_reader<R: std::io::Read>(
     let mut key_buf = Vec::new();
     let mut attr_buf = Vec::new();
     let mut ext_buf = Vec::new();
-    let mut scratch = [0u8; 32 * 1024];
+    let mut scratch = vec![0u8; 32 * 1024];
 
     while pos < file_len {
         total_records += 1;
@@ -486,22 +485,22 @@ mod tests {
         extensions: &[u8],
     ) -> Vec<u8> {
         let mut attr_bytes = Vec::new();
-        attr_bytes.extend_from_slice(&(attrs.len() as u32).to_le_bytes());
+        attr_bytes.extend_from_slice(&u32::try_from(attrs.len()).unwrap().to_le_bytes());
         for (k, v) in attrs {
-            attr_bytes.extend_from_slice(&(k.len() as u16).to_le_bytes());
-            attr_bytes.extend_from_slice(&(v.len() as u32).to_le_bytes());
+            attr_bytes.extend_from_slice(&u16::try_from(k.len()).unwrap().to_le_bytes());
+            attr_bytes.extend_from_slice(&u32::try_from(v.len()).unwrap().to_le_bytes());
             attr_bytes.extend_from_slice(k.as_bytes());
             attr_bytes.extend_from_slice(v.as_bytes());
         }
         let record_len =
             RECORD_MINIMUM_LENGTH + key.len() + attr_bytes.len() + val.len() + extensions.len();
         let mut out = Vec::with_capacity(4 + record_len);
-        out.extend_from_slice(&(record_len as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(record_len).unwrap().to_le_bytes());
         out.push(u8::from(deleted));
         out.extend_from_slice(&[0, 0, 0]);
-        out.extend_from_slice(&(key.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(attr_bytes.len() as u32).to_le_bytes());
-        out.extend_from_slice(&(val.len() as u32).to_le_bytes());
+        out.extend_from_slice(&u32::try_from(key.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(attr_bytes.len()).unwrap().to_le_bytes());
+        out.extend_from_slice(&u32::try_from(val.len()).unwrap().to_le_bytes());
         out.extend_from_slice(key.as_bytes());
         out.extend_from_slice(&attr_bytes);
         out.extend_from_slice(val);
@@ -550,10 +549,8 @@ mod tests {
         assert_eq!(count, 4);
         assert_eq!(map.len(), 1);
         let k1 = &map["k1"];
-        assert_eq!(
-            &buf[k1.value_offset as usize..k1.value_offset as usize + k1.value_len],
-            b"v1-new"
-        );
+        let offset = usize::try_from(k1.value_offset).unwrap();
+        assert_eq!(&buf[offset..offset + k1.value_len], b"v1-new");
         assert_eq!(
             k1.attributes.get("protocol").map(String::as_str),
             Some("nzb")

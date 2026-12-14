@@ -41,7 +41,7 @@ fn fixture_dir(version: &str) -> PathBuf {
 fn snapshot_tree(root: &Path) -> BTreeMap<PathBuf, [u8; 32]> {
     fn walk(base: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, [u8; 32]>) {
         let mut entries: Vec<_> = fs::read_dir(dir).unwrap().map(|e| e.unwrap()).collect();
-        entries.sort_by_key(|e| e.file_name());
+        entries.sort_by_key(std::fs::DirEntry::file_name);
         for entry in entries {
             let path = entry.path();
             let ft = entry.file_type().unwrap();

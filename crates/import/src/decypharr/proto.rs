@@ -87,8 +87,6 @@ pub struct EntryProto {
     pub size: i64,
     #[prost(int64, tag = "6")]
     pub bytes: i64,
-    #[prost(bool, tag = "8")]
-    pub is_downloading: bool,
     #[prost(string, tag = "10")]
     pub active_provider: String,
     #[prost(map = "string, message", tag = "12")]
@@ -117,8 +115,6 @@ pub struct EntryProto {
     pub updated_at_unix: i64,
     #[prost(int64, tag = "28")]
     pub completed_at_unix: i64,
-    #[prost(bool, tag = "29")]
-    pub has_completed_at: bool,
     #[prost(string, tag = "32")]
     pub action: String,
 }

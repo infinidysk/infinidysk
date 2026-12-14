@@ -374,6 +374,16 @@ mod tests {
         }
     }
 
+    fn outcome_kind(outcome: &Outcome) -> &'static str {
+        match outcome {
+            Outcome::OfflineTrusted(_) => "OfflineTrusted",
+            Outcome::OfflineUntrustedTail(_) => "OfflineUntrustedTail",
+            Outcome::Probe { .. } => "Probe",
+            Outcome::Skipped(_) => "Skipped",
+            Outcome::Failed(_) => "Failed",
+        }
+    }
+
     #[test]
     fn plain_uniform_media_with_is_stored_false_is_offline_trusted() {
         let file = base_file(
@@ -392,7 +402,7 @@ mod tests {
                 assert_eq!(nzb.segments.size(), 1_750_000);
                 assert!(nzb.proof.is_none());
             }
-            other => panic!("expected OfflineTrusted, got {other:?}"),
+            other => panic!("expected OfflineTrusted, got {}", outcome_kind(&other)),
         }
     }
 
@@ -417,7 +427,8 @@ mod tests {
 
     #[test]
     fn multivolume_stored_rar_with_clipped_head_and_tail_is_offline_untrusted_tail() {
-        let p = 750_000;
+        const PART: u32 = 750_000;
+        let p = i64::from(PART);
         let file = base_file(
             "rar",
             true,
@@ -436,7 +447,7 @@ mod tests {
             Outcome::OfflineUntrustedTail(FileMeta::Multipart(mp)) => {
                 assert!(mp.crypt.is_none());
                 assert_eq!(mp.parts.len(), 2);
-                assert_eq!(mp.size(), file.size as u64);
+                assert_eq!(mp.size(), u64::try_from(file.size).unwrap());
 
                 let p0 = &mp.parts[0];
                 assert!(!p0.segments.sizes_trusted);
@@ -445,11 +456,11 @@ mod tests {
                     p0.data,
                     ByteRange {
                         start: 128,
-                        end: 2 * p as u64 + 400_000
+                        end: 2 * u64::from(PART) + 400_000
                     }
                 );
-                assert_eq!(p0.segments.items[0].size, p as u32);
-                assert_eq!(p0.segments.items[1].size, p as u32);
+                assert_eq!(p0.segments.items[0].size, PART);
+                assert_eq!(p0.segments.items[1].size, PART);
                 assert_eq!(p0.segments.items[2].size, 400_000);
                 assert!(p0.split_after);
 
@@ -460,12 +471,15 @@ mod tests {
                     p1.data,
                     ByteRange {
                         start: 64,
-                        end: 2 * p as u64 + 100_000
+                        end: 2 * u64::from(PART) + 100_000
                     }
                 );
                 assert!(!p1.split_after);
             }
-            other => panic!("expected OfflineUntrustedTail, got {other:?}"),
+            other => panic!(
+                "expected OfflineUntrustedTail, got {}",
+                outcome_kind(&other)
+            ),
         }
     }
 
