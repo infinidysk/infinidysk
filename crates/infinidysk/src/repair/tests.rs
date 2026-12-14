@@ -2616,3 +2616,137 @@ async fn repair_restores_a_sliced_file_and_its_plaintext() {
     drop(client);
     f.close().await;
 }
+
+#[tokio::test]
+async fn worker_refuses_releases_over_16_gb_without_reading_from_providers() {
+    use std::time::Duration;
+
+    use infinidysk_core::{FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
+    use infinidysk_db::Item;
+    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+    use infinidysk_testkit::{LoopbackServer, post};
+    use tokio::sync::watch;
+
+    let f = Fixture::new().await;
+    let index = post("oversized-index", "set.par2", b"PAR2\0PKT", 8);
+    // 2,000 x 8 MB + 1 byte = 16,000,000,001 bytes across the NZB's listed articles.
+    let mut segments_xml = String::new();
+    for i in 1..=2_000u32 {
+        use std::fmt::Write as _;
+        let _ = write!(
+            segments_xml,
+            "<segment bytes=\"8000000\" number=\"{i}\">big-{i}@test</segment>"
+        );
+    }
+    let xml = format!(
+        "<nzb>\
+         <file subject=\"big.bin\"><segments>{segments_xml}</segments></file>\
+         <file subject=\"set.par2\"><segments>\
+         <segment bytes=\"1\" number=\"1\">{}</segment>\
+         </segments></file>\
+         </nzb>",
+        index[0].message_id
+    );
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: (1..=2_000)
+                .map(|i| Segment {
+                    id: format!("big-{i}@test"),
+                    size: 8_000_000,
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: false,
+            missing: Vec::new(),
+            corrupt: Vec::new(),
+        },
+        proof: None,
+    });
+    let parent = f.db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "big.bin", ItemKind::NzbFile).unwrap();
+    let (nzb, meta_id) = (BlobId::new(), BlobId::new());
+    item.nzb_blob = Some(nzb);
+    item.meta_blob = Some(meta_id);
+    item.size = Some(16_000_000_000);
+    f.db.insert(
+        &[item.clone()],
+        &[
+            (nzb, &blob::encode_nzb(xml.as_bytes()).unwrap()),
+            (meta_id, &blob::encode_meta(&meta).unwrap()),
+        ],
+    )
+    .await
+    .unwrap();
+
+    let server = LoopbackServer::start(index).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(3),
+    )
+    .unwrap();
+    let pool = Pool::new(
+        endpoint,
+        PoolConfig {
+            max_connections: 2,
+            pipeline_depth: 2,
+            idle_timeout: Duration::from_secs(3),
+            min_connections: 0,
+        },
+        Downloads::new(8),
+    )
+    .unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let repairs = install(&client, f.db.clone(), f.root.join("repairs"));
+    let vfs = Arc::new(
+        infinidysk_vfs::Vfs::new(
+            f.db.clone(),
+            Arc::clone(&client),
+            infinidysk_stream::Budget::new(1_000_000),
+            0,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_settings_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health =
+        infinidysk_health::Health::new(f.db.clone(), Arc::clone(&client), arr, settings).unwrap();
+
+    f.db.request_par2(Owner::Item(item.id), false, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let job = f.db.claim_par2(1).await.unwrap().unwrap();
+    let error = repairs
+        .perform(
+            &client,
+            &publisher,
+            &health,
+            &job,
+            &tokio_util::sync::CancellationToken::new(),
+            &worker::Progress::default(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.downcast_ref::<worker::Unavailable>().is_some(),
+        "oversized release must be terminal: {error:?}"
+    );
+    assert!(error.to_string().contains("16 GB release size"), "{error}");
+    assert_eq!(server.body_commands(), 0);
+    assert_eq!(server.stat_commands(), 0);
+    drop(publisher);
+    drop(repairs);
+    drop(client);
+    f.close().await;
+}
