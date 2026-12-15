@@ -831,6 +831,7 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
             .unwrap();
         let (_, layout) = setup(&corpus, &slow);
         let downloads = Downloads::new(permits);
+        let fast_usage = Arc::new(infinidysk_nntp::Usage::default());
         let mut providers = Vec::new();
         for (index, server) in [&slow, &fast].into_iter().enumerate() {
             let endpoint = Endpoint::new(
@@ -841,9 +842,18 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
                 Duration::from_secs(5),
             )
             .unwrap();
+            let endpoint = if index == 1 {
+                endpoint.with_usage(Arc::clone(&fast_usage))
+            } else {
+                endpoint
+            };
             let pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
             if index == 1 {
                 pool.prewarm(config.max_connections).await;
+                // Keep the warm peer out of the initial read window. It becomes
+                // available only after the originals are on the slow provider.
+                fast_usage.set_used(1);
+                fast_usage.set_cap(Some(1));
             }
             providers.push(Provider {
                 pool,
@@ -877,12 +887,13 @@ async fn response_waits_use_spare_capacity_without_moving_the_stall() {
             assert_eq!(
                 fast.body_commands(),
                 0,
-                "the cold first pool took the whole window"
+                "the fast peer must only serve hedges"
             );
             assert_eq!(downloads.available_permits(), permits - PREFETCH);
             0
         };
 
+        fast_usage.set_cap(None);
         let result = tokio::time::timeout(
             Duration::from_millis(1500),
             reader.read_exact(&mut received[consumed..]),

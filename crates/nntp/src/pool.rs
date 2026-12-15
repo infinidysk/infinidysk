@@ -89,6 +89,8 @@ pub struct Pool {
     throttled: Arc<AtomicBool>,
     /// Requests holding a ticket.
     busy: Arc<AtomicUsize>,
+    /// Playback requests connecting or holding a ticket.
+    stream_busy: Arc<AtomicUsize>,
     state: Arc<Mutex<State>>,
     changed: Arc<Notify>,
     /// Cancelled by [`retire`](Self::retire): connects still on their way to the
@@ -477,6 +479,7 @@ impl Drop for Request {
 struct Ticket {
     // Before `_download`, so the count drops before the slots go to the next waiter.
     _held: Option<Held>,
+    _stream_busy: Option<Load>,
     _shared_download: Option<Permit>,
     _download: Permit,
     _load: Load,
@@ -694,6 +697,7 @@ impl Pool {
             downloads,
             throttled: Arc::new(AtomicBool::new(false)),
             busy: Arc::default(),
+            stream_busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
             retired,
@@ -720,6 +724,7 @@ impl Pool {
             downloads,
             throttled: Arc::new(AtomicBool::new(false)),
             busy: Arc::default(),
+            stream_busy: Arc::default(),
             state: Arc::default(),
             changed: Arc::default(),
             retired,
@@ -998,16 +1003,16 @@ impl Pool {
         })
     }
 
-    /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
-    /// connection right now. A snapshot, not a reservation.
-    pub(crate) fn can_hedge(&self, size: u32) -> bool {
+    /// Whether a playback request of `size` bytes on `lane` would get a permit and an
+    /// idle or new connection right now. A snapshot, not a reservation.
+    pub(crate) fn stream_ready(&self, lane: Lane, size: Option<u32>) -> bool {
         self.sync_admission();
-        let weight = self.weight(Some(size));
-        if !self.admission.can_acquire(Lane::Blocking, weight) {
+        let weight = self.weight(size);
+        if !self.admission.can_acquire(lane, weight) {
             return false;
         }
         if !Arc::ptr_eq(&self.admission, &self.downloads)
-            && !self.downloads.can_acquire(Lane::Blocking, weight)
+            && !self.downloads.can_acquire(lane, weight)
         {
             return false;
         }
@@ -1019,17 +1024,25 @@ impl Pool {
             .workers
             .iter()
             .any(|w| !w.tx.is_closed() && w.load.load(Ordering::Relaxed) == 0);
-        let open = state.slots;
-        let backed_off = open == 0
-            && state
-                .failed_at
-                .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
-        let spare = open < self.limit(&state)
-            && !backed_off
-            && state.held(open).is_none()
-            && state.may_dial(Instant::now());
+        let spare = !idle && {
+            let open = state.slots;
+            let backed_off = open == 0
+                && state
+                    .failed_at
+                    .is_some_and(|at| at.elapsed() < CONNECT_BACKOFF);
+            open < self.limit(&state)
+                && !backed_off
+                && state.held(open).is_none()
+                && state.may_dial(Instant::now())
+        };
         drop(state);
         idle || spare
+    }
+
+    /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
+    /// connection right now. A snapshot, not a reservation.
+    pub(crate) fn can_hedge(&self, size: u32) -> bool {
+        self.stream_ready(Lane::Blocking, Some(size))
     }
 
     /// Download permits not in use on this pool (bounded by both per-pool admission and
@@ -1106,9 +1119,20 @@ impl Pool {
         self.busy().saturating_mul(1000) / capacity
     }
 
+    /// Playback requests connecting or in flight per mille of capacity.
+    pub(crate) fn stream_busy_permille(&self) -> usize {
+        let capacity = self.config.max_connections * self.config.pipeline_depth;
+        self.stream_busy().saturating_mul(1000) / capacity
+    }
+
     /// Requests in flight or queued on a connection.
     pub(crate) fn busy(&self) -> usize {
         self.busy.load(Ordering::Relaxed)
+    }
+
+    /// Playback requests connecting, queued, or in flight on this pool.
+    pub(crate) fn stream_busy(&self) -> usize {
+        self.stream_busy.load(Ordering::Relaxed)
     }
 
     /// Open connections.
@@ -1335,6 +1359,7 @@ impl Pool {
             );
             drop(waiting);
             tag.step(Step::Permitted { provider });
+            let stream_busy = stream.then(|| Load::acquire(&self.stream_busy));
             let (tx, load, ahead, connection) = match self
                 .worker_with_budget(
                     stream,
@@ -1358,6 +1383,7 @@ impl Pool {
             });
             let ticket = Ticket {
                 _held: held,
+                _stream_busy: stream_busy,
                 _shared_download: shared_download,
                 _download: download,
                 _load: load,
