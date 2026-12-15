@@ -460,7 +460,22 @@ async fn resume_allows_remount_and_password_rotation_but_rechecks_planned_metada
     let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
     value["usenet"]["providers"][0]["password"] = "rotated".into();
     fs::write(config, serde_json::to_vec(&value).unwrap()).unwrap();
+    fs::write(copy.path().join("db/queue.db"), b"truncated").unwrap();
+    assert!(matches!(
+        survey(copy.path(), |_| {}).await,
+        Err(Error::Database { name: "queue", .. })
+    ));
     let install = prepare(copy.path(), |_| {}).await.unwrap();
+    assert_eq!(
+        install.survey.importable_files(),
+        original.survey.importable_files()
+    );
+    assert!(
+        install
+            .survey
+            .to_string()
+            .contains("queue.db not inspected")
+    );
     assert_eq!(original.source_id, install.source_id);
 
     let meta = copy.path().join("usenet/meta/nzo-1.meta");

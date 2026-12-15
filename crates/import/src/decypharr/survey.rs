@@ -35,12 +35,21 @@ pub struct LibraryLinks {
     pub matched_files: u64,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum QueueScan {
+    #[default]
+    Skipped,
+    Complete,
+    StagingIncomplete,
+}
+
 /// Complete read-only survey of a Decypharr data folder.
 #[derive(Debug, Default)]
 pub struct Survey {
     pub entries_db_version: u32,
     pub items_db_version: u32,
     pub queue_db_version: Option<u32>,
+    queue_scan: QueueScan,
     pub mount_dir: String,
     pub mount_type: String,
     pub folder_naming: FolderNaming,
@@ -72,7 +81,6 @@ pub struct Survey {
     pub queue_active_nzbs: u64,
     pub queue_failed_nzbs: u64,
     pub staged_nzb_files: u64,
-    pub staged_nzbs_incomplete: bool,
 
     pub offline_untrusted_tail: u64,
     pub offline_untrusted_tail_bytes: u64,
@@ -223,17 +231,10 @@ pub(super) fn survey_blocking(
 
     let entries_store = StoreIndex::open(&root_canon, &db_canon.join("entries.db"), "entries")?;
     let items_store = StoreIndex::open(&root_canon, &db_canon.join("items.db"), "items")?;
-    let queue_store = match StoreIndex::open(&root_canon, &db_canon.join("queue.db"), "queue") {
-        Ok(store) => Some(store),
-        Err(Error::NoDatabase(_)) => None,
-        Err(err) => return Err(err),
-    };
-
     let folder_naming = config.folder_naming();
     let mut s = Survey {
         entries_db_version: entries_store.version,
         items_db_version: items_store.version,
-        queue_db_version: queue_store.as_ref().map(|q| q.version),
         mount_dir: config.mount_dir().to_owned(),
         mount_type: config.mount.kind.clone(),
         folder_naming,
@@ -247,12 +248,25 @@ pub(super) fn survey_blocking(
         ..Survey::default()
     };
 
-    if let Some(queue) = &queue_store {
-        (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(queue)?;
+    // The queue is diagnostic only. It cannot affect completed files on startup.
+    if manifest.is_none() {
+        match StoreIndex::open(&root_canon, &db_canon.join("queue.db"), "queue") {
+            Ok(queue) => {
+                s.queue_db_version = Some(queue.version);
+                (s.queue_active_nzbs, s.queue_failed_nzbs) = count_queue_nzbs(&queue)?;
+            }
+            Err(Error::NoDatabase(_)) => {}
+            Err(err) => return Err(err),
+        }
+        let nzbs_dir = root_canon.join("usenet").join("nzbs");
+        let (staged, incomplete) = count_staged_nzbs(&root_canon, &nzbs_dir);
+        s.staged_nzb_files = staged;
+        s.queue_scan = if incomplete {
+            QueueScan::StagingIncomplete
+        } else {
+            QueueScan::Complete
+        };
     }
-
-    let nzbs_dir = root_canon.join("usenet").join("nzbs");
-    (s.staged_nzb_files, s.staged_nzbs_incomplete) = count_staged_nzbs(&root_canon, &nzbs_dir);
 
     // Inventory `.meta` files on disk so we can classify v2 vs legacy and report unmatched ones.
     let meta_files = scan_meta_dir(&meta_canon, &mut s);
@@ -1015,8 +1029,12 @@ impl fmt::Display for Survey {
             "  databases: entries.db v{}, items.db v{}, queue.db {}",
             self.entries_db_version,
             self.items_db_version,
-            self.queue_db_version
-                .map_or_else(|| "absent".to_owned(), |v| format!("v{v}"))
+            if self.queue_scan == QueueScan::Skipped {
+                "not inspected".to_owned()
+            } else {
+                self.queue_db_version
+                    .map_or_else(|| "absent".to_owned(), |v| format!("v{v}"))
+            }
         )?;
         let mount_label = if self.mount_dir.is_empty() {
             "(unset)"
@@ -1060,11 +1078,13 @@ impl fmt::Display for Survey {
             self.unmatched_meta_files,
             self.meta_bad_jobs
         )?;
-        writeln!(
-            f,
-            "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
-            self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
-        )?;
+        if self.queue_scan != QueueScan::Skipped {
+            writeln!(
+                f,
+                "  queue: {} active NZBs, {} failed NZBs, {} staged NZB jobs",
+                self.queue_active_nzbs, self.queue_failed_nzbs, self.staged_nzb_files
+            )?;
+        }
         if self.folder_name_mismatches > 0 {
             writeln!(
                 f,
@@ -1191,7 +1211,7 @@ impl fmt::Display for Survey {
                 "active or staged NZB jobs present: drain the Decypharr queue before cutover",
             );
         }
-        if self.staged_nzbs_incomplete {
+        if self.queue_scan == QueueScan::StagingIncomplete {
             notes.push("could not read all of usenet/nzbs; staged jobs may exist");
         }
         if self.meta_dir_incomplete || self.meta_unreadable_files > 0 {
