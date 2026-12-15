@@ -3404,6 +3404,14 @@ mod tests {
         if ssl_mode.is_none()
             && let Some(raw) = env("PGSSLMODE").filter(|v| !v.trim().is_empty())
         {
+            // SQLx parses `PGSSLMODE` untrimmed and falls back to `Prefer` on a padded
+            // value, so reject padding instead of disagreeing about the SSL mode.
+            if raw.trim() != raw {
+                return Err(
+                    "1.x PostgreSQL import test has an invalid `PGSSLMODE` environment value"
+                        .to_owned(),
+                );
+            }
             ssl_mode = Some(parse_npgsql_ssl_mode(&raw)?);
         }
 
@@ -4836,6 +4844,7 @@ providers:
             ("PGPORT", "not-a-port", "`PGPORT`"),
             ("PGPORT", " 5439 ", "`PGPORT`"),
             ("PGSSLMODE", "verify-full", "verify-ca or verify-full"),
+            ("PGSSLMODE", " require ", "`PGSSLMODE`"),
             ("PGSSLROOTCERT", "/etc/ssl/ca.pem", "`PGSSLROOTCERT`"),
             ("PGSSLCERT", "/etc/ssl/client.crt", "`PGSSLCERT`"),
             ("PGSSLKEY", "/etc/ssl/client.key", "`PGSSLKEY`"),
