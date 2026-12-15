@@ -215,12 +215,15 @@ impl Discovery {
     /// returns those that failed.
     pub async fn reconcile(&self, arrs: Vec<Arr>) -> Vec<Uuid> {
         let mut daily = arrs.iter().map(|arr| arr.id).collect();
-        self.reconcile_each(arrs, &mut daily).await
+        self.reconcile_each(arrs, &mut daily).await;
+        // Holds every failed Arr, and every Arr while the backfill marker is unwritten.
+        daily
     }
 
-    /// A successful requested scan also satisfies a pending daily retry.
+    /// A successful requested scan also satisfies a pending daily retry. When the
+    /// backfill marker cannot be written, `daily` keeps its Arrs so a retry writes it.
     pub async fn reconcile_each(&self, arrs: Vec<Arr>, daily: &mut Vec<Uuid>) -> Vec<Uuid> {
-        let pending = !daily.is_empty();
+        let pending = daily.clone();
         // Cannot fail: `self` holds the sender.
         let _ = self.discovered.subscribe().wait_for(|d| *d).await;
         let mut failed = Vec::new();
@@ -243,11 +246,12 @@ impl Discovery {
             }
             failed.push(arr.id);
         }
-        if pending && daily.is_empty() {
+        if !pending.is_empty() && daily.is_empty() {
             let now = now_ms().to_string();
             let key = infinidysk_health::BACKFILLED_KEY;
             if let Err(error) = self.queue.db().write_config(&[(key, &now)], &[]).await {
                 tracing::warn!(reason = %error, "could not record the Arr reconciliation");
+                *daily = pending;
             }
         }
         failed
