@@ -473,7 +473,13 @@ pub async fn serve_with(
         warm_task,
     } = start_providers(&db, &settings, boot, &cancel).await?;
     let optimize_task = spawn_optimize(db.clone(), cancel.clone());
-    let cache = build_cache(&tuning, &client).await;
+    let now = infinidysk_db::now_ms();
+    // `cache_pins` skips expired rows and the pin monitor purges them later.
+    if let Err(error) = db.expire_cache_pins(now).await {
+        warn!(reason = %error, "could not remove expired cache pins at startup");
+    }
+    let pin_rows = db.cache_pins(now).await?;
+    let cache = build_cache(&tuning, &client, !pin_rows.is_empty()).await;
     let queue = Arc::new(Queue::new(db.clone(), Arc::clone(&client)));
     queue.restore().await.context("loading the queue pause")?;
     queue.set_concurrency(settings.queue.concurrency.into());
@@ -495,6 +501,7 @@ pub async fn serve_with(
     let (health_tx, health_rx) = watch::channel(health_settings(&settings.health));
     let (fault_tx, fault_rx) = mpsc::unbounded_channel::<FaultReport>();
     let vfs = build_vfs(&db, &client, &cache, &tuning, &settings, fault_tx);
+    let pins = crate::pins::Pins::restore(&cache, &vfs, pin_rows).await;
     crate::metrics::warn_memory_budget(&tuning, settings.performance.preset);
     let handoff = Arc::new(crate::handoff::Writer::new(
         Arc::clone(&vfs),
@@ -747,6 +754,7 @@ pub async fn serve_with(
     );
     database.resume().await;
     let admin = Arc::new(Admin {
+        pins,
         config: Arc::clone(&config),
         queue: Arc::clone(&queue),
         client: Arc::clone(&client),
@@ -776,6 +784,7 @@ pub async fn serve_with(
         restart: Arc::clone(&restart),
         api_docs: boot.api_docs,
     });
+    let pin_task = tokio::spawn(crate::pins::Pins::run(Arc::clone(&admin)));
     let webdav_stop = infinidysk_webdav::Shutdown::new();
     let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
@@ -828,6 +837,7 @@ pub async fn serve_with(
             "repair will reconcile after restart"
         );
     }
+    pin_task.abort();
     worker.abort();
     health_task.abort();
     discovery_task.abort();
@@ -1099,12 +1109,14 @@ fn spawn_optimize(db: Db, cancel: CancellationToken) -> JoinHandle<()> {
 }
 
 /// Builds the segment cache and makes the NNTP client fill it.
-async fn build_cache(tuning: &Tuning, client: &Client) -> Arc<Cache> {
+async fn build_cache(tuning: &Tuning, client: &Client, restoring: bool) -> Arc<Cache> {
     let cache = Arc::new(Cache::new(
         tuning.memory_cache_enabled,
         u64::from(tuning.memory_cache_mb) * MB,
     ));
-    cache.configure(&cache_config(tuning)).await;
+    cache
+        .configure_for_start(&cache_config(tuning), restoring)
+        .await;
     {
         // Imports read a release's first segments; playback usually starts there. A
         // stream's abandoned read-ahead arrives anyway, and seeks often come back to it.
@@ -1667,7 +1679,7 @@ pub(crate) fn effective_tuning(
     tuning
 }
 
-fn cache_config(tuning: &Tuning) -> CacheConfig {
+pub(crate) fn cache_config(tuning: &Tuning) -> CacheConfig {
     CacheConfig {
         memory_enabled: tuning.memory_cache_enabled,
         memory_bytes: u64::from(tuning.memory_cache_mb) * MB,
