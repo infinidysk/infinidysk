@@ -459,6 +459,8 @@ pub struct LibraryView {
     pub decypharr_paths: Option<LegacyView>,
     /// On installs imported from altmount, while its `/api/files/stream` STRM URLs are accepted.
     pub altmount_strm: Option<LegacyView>,
+    /// While signed Decypharr STRM links are accepted.
+    pub decypharr_strm: Option<LegacyView>,
 }
 
 #[derive(Default)]
@@ -974,7 +976,10 @@ impl Library {
             PathSource::Altmount => (self.altmount_paths_view().await, None),
             PathSource::Decypharr => (None, self.altmount_paths_view().await),
         };
-        let altmount_strm = self.altmount_strm_view().await;
+        let (altmount_strm, decypharr_strm) = match self.parts.path_source {
+            PathSource::Altmount => (self.altmount_strm_view().await, None),
+            PathSource::Decypharr => (None, self.altmount_strm_view().await),
+        };
         let job = self.lock();
         Ok(LibraryView {
             state: job.state,
@@ -1001,6 +1006,7 @@ impl Library {
             altmount_paths,
             decypharr_paths,
             altmount_strm,
+            decypharr_strm,
         })
     }
 
@@ -3519,9 +3525,28 @@ async fn stop_imported_paths(admin: &Admin, source: PathSource) -> Result<Json<L
 pub async fn post_library_altmount_strm_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_strm(&admin, PathSource::Altmount).await
+}
+
+/// Stops accepting signed Decypharr STRM links at once.
+#[utoipa::path(post, path = "/api/v1/library/decypharr/strm/stop", tag = "library",
+    responses((status = 200, body = LibraryView)))]
+pub async fn post_library_decypharr_strm_stop(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_strm(&admin, PathSource::Decypharr).await
+}
+
+async fn stop_imported_strm(admin: &Admin, source: PathSource) -> Result<Json<LibraryView>, Fail> {
     let library = Arc::clone(&admin.library);
+    if library.parts.path_source != source {
+        return Err(Fail::Conflict("This import source is not active".into()));
+    }
     uncancelled(async move { library.retire_altmount_strm().await }).await?;
-    info!("stopped accepting altmount /api/files/stream STRM URLs");
+    info!(
+        source = source.name(),
+        "stopped accepting imported STRM URLs"
+    );
     Ok(Json(admin.library.view().await?))
 }
 
