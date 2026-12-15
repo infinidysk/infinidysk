@@ -711,7 +711,8 @@ impl Db {
         Ok(true)
     }
 
-    /// Postpone a failed step without losing a playback recheck. A newer report or
+    /// Postpone a failed step without losing a playback, manual or follow-up recheck:
+    /// each stays as a deferred retry, also with routine checks off. A newer report or
     /// repair request stays due immediately.
     pub async fn postpone_health(
         &self,
@@ -720,7 +721,7 @@ impl Db {
         repair_request: i64,
     ) -> Result<(), Error> {
         let sql = "UPDATE items SET next_health_check = $2, \
-                   recheck_requested = CASE WHEN recheck_requested IN (-1, 2) THEN -1 ELSE 0 END \
+                   recheck_requested = CASE WHEN recheck_requested <> 0 THEN -1 ELSE 0 END \
                    WHERE id = $1 AND repair_request = $3";
         on!(self, pool => sqlx::query(sql)
             .bind(id.0)

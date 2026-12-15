@@ -172,6 +172,18 @@ pub(super) async fn first_checks(db: &Db) {
     let (_, deferred) = db.health(id).await.expect("query").expect("stored");
     assert_eq!(deferred.recheck, Recheck::Deferred);
     assert_eq!(deferred.next_check, Some(10));
+    // A manual request the failed step leaves unanswered stays as a retry.
+    db.request_recheck(id, Recheck::User)
+        .await
+        .expect("request");
+    db.postpone_health(id, 20, reported.repair_request)
+        .await
+        .expect("postpone manual request");
+    let (_, manual) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        (manual.recheck, manual.next_check),
+        (Recheck::Deferred, Some(20))
+    );
 }
 
 #[tokio::test]
