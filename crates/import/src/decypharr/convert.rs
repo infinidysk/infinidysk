@@ -85,86 +85,85 @@ impl<'a> Probes<'a> {
         Ok(article)
     }
 
-    /// A whole post must end exactly at the posted file size. Decypharr's saved
-    /// plain length can be an estimate, including for a one-article file.
-    async fn plain(
+    /// Plain lengths may be estimates. Archive lengths describe exact slices,
+    /// including clipped edges, in the coordinates of the posted volume.
+    async fn resolve(
         &mut self,
         run: &[ValidSeg<'a>],
-        probe_head: bool,
+        plain: bool,
+        measure_all: bool,
     ) -> Result<FilePart, ConversionError> {
+        let first = &run[0];
         let (last, body) = run.split_last().expect("validated runs are nonempty");
         let tail = self.get(last.id).await?;
-        if tail.offset + u64::from(tail.len) != tail.file_size {
-            return Err(Invalid("plain post does not cover the posted file"));
-        }
-        // Even equal saved sizes can all be estimates. On disagreement, measure
-        // the head and require that its stride reaches the verified tail.
-        let reaches_tail =
-            |stride: u32| (body.len() as u64).checked_mul(u64::from(stride)) == Some(tail.offset);
-        let mut stride = run[0].bytes;
-        if probe_head || !reaches_tail(stride) {
-            let head = self.get(run[0].id).await?;
-            if head.offset != 0 || head.file_size != tail.file_size {
-                return Err(Invalid("plain post has inconsistent article headers"));
-            }
-            stride = head.len;
-            if !reaches_tail(stride) {
+        let tail_end = if plain {
+            if tail.offset + u64::from(tail.len) != tail.file_size {
                 return Err(Invalid("plain post does not cover the posted file"));
             }
-        }
-        let mut segments = Segments {
-            sizes_trusted: true,
-            ..Segments::default()
+            u64::from(tail.len)
+        } else {
+            last.data_start + u64::from(last.bytes)
         };
-        segments.items.reserve(run.len());
-        for seg in body {
-            segments.items.push(segment(seg, stride));
-        }
-        segments.items.push(segment(last, tail.len));
-        Ok(part(segments, 0, 0, tail.file_size))
-    }
-
-    /// Restore full article lengths at clipped edges. All coordinates here are
-    /// relative to the posted volume, including for a mid-volume first article.
-    async fn slice(&mut self, run: &[ValidSeg<'a>]) -> Result<FilePart, ConversionError> {
-        let first = &run[0];
-        let last = run.last().expect("validated runs are nonempty");
-        let head = self.get(first.id).await?;
-        let tail = self.get(last.id).await?;
-        let head_end = first.data_start + u64::from(first.bytes);
-        let tail_end = last.data_start + u64::from(last.bytes);
-        if head.file_size != tail.file_size
-            || tail_end > u64::from(tail.len)
-            || (run.len() > 1 && head_end != u64::from(head.len))
-        {
+        if tail_end > u64::from(tail.len) {
             return Err(Invalid(
                 "archive slice disagrees with posted article bounds",
             ));
         }
+
+        // Only repeated, uniform plain sizes corroborated by the tail can
+        // supply the first article without a probe.
+        let (offset, stride) = if plain
+            && !measure_all
+            && body.len() >= 2
+            && last.bytes <= first.bytes
+            && (body.len() as u64).checked_mul(u64::from(first.bytes)) == Some(tail.offset)
+        {
+            (0, first.bytes)
+        } else {
+            let head = self.get(first.id).await?;
+            if head.file_size != tail.file_size || (plain && head.offset != 0) {
+                return Err(Invalid("inconsistent posted article headers"));
+            }
+            (head.offset, head.len)
+        };
         let mut segments = Segments {
             sizes_trusted: true,
             ..Segments::default()
         };
         segments.items.reserve(run.len());
-        let mut at = head.offset;
-        for (i, seg) in run.iter().enumerate() {
-            let size = if i + 1 == run.len() {
-                if at != tail.offset {
-                    return Err(Invalid("archive articles do not cover the saved slice"));
+        let mut at = offset;
+        for seg in body {
+            let size = if measure_all {
+                let article = self.get(seg.id).await?;
+                if article.offset != at || article.file_size != tail.file_size {
+                    return Err(Invalid("inconsistent posted article headers"));
                 }
-                tail.len
+                article.len
             } else {
-                head.len
+                stride
             };
+            if !plain && seg.data_start + u64::from(seg.bytes) != u64::from(size) {
+                return Err(Invalid(
+                    "archive slice disagrees with posted article bounds",
+                ));
+            }
             at = at
                 .checked_add(u64::from(size))
-                .ok_or(Invalid("archive offset overflow"))?;
+                .ok_or(Invalid("article offset overflow"))?;
             segments.items.push(segment(seg, size));
         }
+        if at != tail.offset {
+            return Err(Invalid(if plain {
+                "plain post does not cover the posted file"
+            } else {
+                "archive articles do not cover the saved slice"
+            }));
+        }
+        segments.items.push(segment(last, tail.len));
         Ok(part(
             segments,
-            head.offset,
-            head.offset + first.data_start,
+            offset,
+            offset + first.data_start,
             tail.offset + tail_end,
         ))
     }
@@ -200,23 +199,23 @@ pub async fn convert(file: &NzbFileMeta, client: &Client) -> Result<FileMeta, Co
     };
     let mut parts = Vec::with_capacity(count);
     for (index, run) in plan.runs.into_iter().enumerate() {
-        let mut part = match run {
-            Run::Offline(part) => *part,
-            Run::Plain {
-                segments,
-                probe_head,
-            } => {
-                let part = probes.plain(segments, probe_head).await?;
-                if count == 1 {
-                    return Ok(FileMeta::Nzb(NzbFile {
-                        segments: part.segments,
-                        proof: None,
-                    }));
-                }
-                part
+        let (mut part, plain) = match run {
+            Run::Offline(part) => {
+                parts.push(*part);
+                continue;
             }
-            Run::Slice(segments) => probes.slice(segments).await?,
+            Run::Probe {
+                segments,
+                plain,
+                measure_all,
+            } => (probes.resolve(segments, plain, measure_all).await?, plain),
         };
+        if plain && count == 1 {
+            return Ok(FileMeta::Nzb(NzbFile {
+                segments: part.segments,
+                proof: None,
+            }));
+        }
         part.split_after = index + 1 < count;
         parts.push(part);
     }

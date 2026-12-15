@@ -174,11 +174,11 @@ pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, Conversi
 /// A run borrows the validated map. Only the conversion path resolves probes.
 pub(super) enum Run<'a> {
     Offline(Box<FilePart>),
-    Plain {
+    Probe {
         segments: &'a [ValidSeg<'a>],
-        probe_head: bool,
+        plain: bool,
+        measure_all: bool,
     },
-    Slice(&'a [ValidSeg<'a>]),
 }
 
 /// Both callers validate the entire file before any provider work. The estimate
@@ -208,36 +208,30 @@ pub(super) fn plan<'a>(
                     "article repeats within one posted run",
                 ));
             }
-            // The first slice must reach the end of its article. The probe checks
-            // that length. Check every interior stride too, since errors can cancel.
-            let stride = first.data_start + u64::from(first.bytes);
-            if !plain && body[1..].iter().any(|s| u64::from(s.bytes) != stride) {
-                return Err(ConversionError::Invalid(
-                    "archive middle segment disagrees with article size",
-                ));
-            }
         }
-        if plain {
-            // A single full segment cannot establish a repeated stride.
-            let probe_head = body.len() == 1
-                || last.bytes > first.bytes
-                || body.iter().any(|s| s.bytes != first.bytes);
-            if probe_head {
-                probes.insert(first.id);
+        // Opposite size errors can cancel at the tail. Measure every boundary
+        // when the saved full articles disagree, including a clipped head.
+        let stride = first.data_start + u64::from(first.bytes);
+        let measure_all = body.iter().skip(1).any(|s| u64::from(s.bytes) != stride);
+        if measure_all {
+            // IDs within this run are distinct, even when shared across runs.
+            if run.len() > MAX_PROBES {
+                return Err(ConversionError::ProbeLimit);
             }
-            runs.push(Run::Plain {
-                segments: run,
-                probe_head,
-            });
+            probes.extend(body.iter().map(|s| s.id));
         } else if file.file_type != "media"
             && let Some(part) = offline_part(run, file.segment_size, idx + 1 < count)
         {
             runs.push(Run::Offline(Box::new(part)));
             continue;
-        } else {
+        } else if !plain || body.len() == 1 || last.bytes > first.bytes {
             probes.insert(first.id);
-            runs.push(Run::Slice(run));
         }
+        runs.push(Run::Probe {
+            segments: run,
+            plain,
+            measure_all,
+        });
         probes.insert(last.id);
         if probes.len() > MAX_PROBES {
             return Err(ConversionError::ProbeLimit);
@@ -263,7 +257,7 @@ pub fn classify(file: &NzbFileMeta) -> Outcome {
             .into_iter()
             .filter_map(|run| match run {
                 Run::Offline(part) => Some(*part),
-                _ => None,
+                Run::Probe { .. } => None,
             })
             .collect();
         Ok(Outcome::OfflineUntrustedTail(FileMeta::Multipart(
@@ -290,7 +284,9 @@ fn split_runs<'a>(segs: &'a [ValidSeg<'a>], plain: bool) -> Vec<&'a [ValidSeg<'a
         let cur = &segs[i];
         let run_len = i - start;
 
-        if run_len == 2 && prev.data_start == 0 {
+        if run_len == 2
+            && u64::from(prev.bytes) == segs[start].data_start + u64::from(segs[start].bytes)
+        {
             run_part = Some(prev.bytes);
         }
 
@@ -479,7 +475,7 @@ mod tests {
         assert_eq!(
             classify(&file),
             Outcome::Probe {
-                estimated_probes: 2
+                estimated_probes: 3
             }
         );
     }

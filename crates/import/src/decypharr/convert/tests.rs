@@ -6,7 +6,7 @@ use std::sync::Arc;
 use infinidysk_core::{BlobId, ItemId, ItemKind, blob};
 use infinidysk_db::{Db, Item};
 use infinidysk_stream::Budget;
-use infinidysk_testkit::{Corpus, LoopbackServer, post};
+use infinidysk_testkit::{Corpus, LoopbackServer, placed, post};
 use infinidysk_vfs::{Delivery, Origin, Vfs};
 use tokio::io::{AsyncReadExt as _, AsyncSeekExt as _};
 
@@ -218,7 +218,7 @@ async fn plain_estimates_are_replaced_by_posted_sizes_before_seeking() {
                 .as_slice(),
             "est",
             &b[..2 * P + 2049],
-            2,
+            3,
         ),
     ];
     for (raw, prefix, data, probes) in cases {
@@ -256,6 +256,39 @@ async fn estimated_full_articles_are_corrected_for_short_and_uniform_posts() {
 }
 
 #[tokio::test]
+async fn variable_articles_play_across_measured_plain_and_archive_boundaries() {
+    let data = Corpus::generate(10, 4, P).data;
+    let data = &data[..3 * P + 1000];
+    let edges = [0, P, 2 * P + 104, 3 * P, data.len()];
+    let articles = edges.windows(2).enumerate().map(|(i, w)| {
+        placed(
+            &format!("a-{i}@loopback"),
+            i + 1,
+            4,
+            data.len(),
+            w[0],
+            &data[w[0]..w[1]],
+        )
+    });
+    let server = LoopbackServer::start(articles).await.unwrap();
+    for (kind, start, end) in [("rar", 100, 401), ("media", 0, 1000)] {
+        let source = file(
+            kind,
+            &[
+                (1, "a-0", start, 4096 - start),
+                (2, "a-1", 0, 4200),
+                (3, "a-2", 0, 3992),
+                (4, "a-3", 0, end),
+            ],
+        );
+        let meta = convert(&source, &loopback_client(&server)).await.unwrap();
+        let start = usize::try_from(start).unwrap();
+        let end = 3 * P + usize::try_from(end).unwrap();
+        playback(&server, &meta, &data[start..end], &[edges[2] - start]).await;
+    }
+}
+
+#[tokio::test]
 async fn inconsistent_middle_sizes_cannot_cancel_out_at_the_tail() {
     let data = Corpus::generate(10, 6, P).data;
     let server = LoopbackServer::start(post("a", "1.bin", &data, P))
@@ -273,10 +306,10 @@ async fn inconsistent_middle_sizes_cannot_cancel_out_at_the_tail() {
     assert_eq!(
         convert(&source, &loopback_client(&server)).await,
         Err(Invalid(
-            "archive middle segment disagrees with article size"
+            "archive slice disagrees with posted article bounds"
         ))
     );
-    assert_eq!(server.body_commands(), 0);
+    assert_eq!(server.body_commands(), 3);
 }
 
 #[tokio::test]
