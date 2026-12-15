@@ -153,6 +153,11 @@ impl Publisher {
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
 
         let (paused, publication) = loop {
+            if let Some(claim) = self.claim
+                && self.repairs.db.par2_cancelled(claim).await?
+            {
+                return Err(refused());
+            }
             // Drain old health/import observations before taking any item writers.
             let paused = tokio::select! {
                 paused = self.repairs.db.pause_writes() => paused,
@@ -185,6 +190,13 @@ impl Publisher {
             writers = publication.writers() => writers,
             () = stopped.cancelled() => return Err(refused()),
         };
+        let commit = self.commit(
+            receipts,
+            &source,
+            &patches,
+            metadata.as_deref(),
+            &mut lifecycle,
+        );
         #[cfg(target_os = "linux")]
         if let Some(mount) = &self.mount
             && !mount.offline()
@@ -206,9 +218,7 @@ impl Publisher {
                 native.abort();
                 return Err(refused());
             }
-            let committed = self
-                .commit(receipts, &source, &patches, metadata.as_deref())
-                .await;
+            let committed = commit.await;
             // Writes resume once SQL settles; delivery stays fenced until invalidation.
             drop(paused);
             if matches!(committed, Ok(false)) {
@@ -229,9 +239,7 @@ impl Publisher {
         // The last point that may refuse. From here on the caller observes the result.
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
         let armed = WriteLease::arm(&mut writers);
-        let committed = self
-            .commit(receipts, &source, &patches, metadata.as_deref())
-            .await;
+        let committed = commit.await;
         drop(paused);
         drop(lifecycle);
         if matches!(committed, Ok(false)) {
@@ -252,24 +260,24 @@ impl Publisher {
         source: &Source,
         patches: &[Patch],
         metadata: Option<&[u8]>,
+        published: &mut Option<infinidysk_db::repair_jobs::Claim>,
     ) -> Result<bool> {
         let db = &self.repairs.db;
-        if !patches.is_empty() || self.claim.is_some() {
+        let coverage = self.claim.filter(|_| metadata.is_some());
+        if !patches.is_empty() || coverage.is_some() {
             let replacements = receipts
                 .iter()
                 .filter_map(|receipt| receipt.replaces().map(|old| (receipt.patch().id, old)))
                 .collect();
-            return db
-                .publish_replacements(
-                    receipts,
-                    source,
-                    patches,
-                    metadata,
-                    replacements,
-                    self.claim,
-                )
+            let committed = db
+                .publish_replacements(receipts, source, patches, metadata, replacements, coverage)
                 .await
                 .context("repair references could not be published");
+            // A lost COMMIT reply can still mean the repair is visible.
+            if !matches!(committed, Ok(false)) && self.claim.is_some() {
+                *published = self.claim;
+            }
+            return committed;
         }
         let Some(metadata) = metadata else {
             return Ok(true);

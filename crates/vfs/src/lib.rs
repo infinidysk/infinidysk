@@ -571,6 +571,11 @@ impl Vfs {
         self.fences.refresh_busy(nzb)
     }
 
+    /// Keep active refreshes visible outside the recent results window.
+    pub fn repair_refreshes(&self) -> Vec<BlobId> {
+        self.fences.refreshes()
+    }
+
     /// A repair still waiting for the kernel to discard old pages.
     pub fn repair_refresh_pending(&self, nzb: BlobId) -> bool {
         self.fences.refreshing(nzb)

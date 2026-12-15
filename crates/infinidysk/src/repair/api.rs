@@ -204,14 +204,23 @@ pub async fn post_par2_verify(
     request(&admin, id, true).await
 }
 
+async fn cancel_job(repairs: &super::Repairs, id: Uuid, verify: bool) -> Result<(), Fail> {
+    if verify {
+        return Ok(repairs.db.cancel_par2(id, infinidysk_db::now_ms()).await?);
+    }
+    let published = repairs.lifecycle.lock().await;
+    repairs
+        .db
+        .cancel_unpublished_par2(id, infinidysk_db::now_ms(), *published)
+        .await?;
+    drop(published);
+    Ok(())
+}
+
 async fn cancel(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fail> {
     let (owner, _) = owner(admin.queue.db(), id).await?;
     if let Some(job) = admin.queue.db().par2_result(owner, verify).await? {
-        admin
-            .queue
-            .db()
-            .cancel_par2(job.id, infinidysk_db::now_ms())
-            .await?;
+        cancel_job(&admin.repairs, job.id, job.verify_only).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -256,7 +265,7 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
         jobs: admin
             .queue
             .db()
-            .par2_jobs()
+            .par2_jobs_with_refresh(&admin.vfs.repair_refreshes())
             .await?
             .into_iter()
             .map(|job| job_status(&admin.vfs, job))
@@ -279,11 +288,8 @@ pub async fn delete_par2_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
-    admin
-        .queue
-        .db()
-        .cancel_par2(id, infinidysk_db::now_ms())
-        .await?;
+    let verify = admin.repairs.db.par2_is_verification(id).await?;
+    cancel_job(&admin.repairs, id, verify).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

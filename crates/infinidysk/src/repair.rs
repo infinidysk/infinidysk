@@ -25,7 +25,9 @@ pub struct Repairs {
     path: PathBuf,
     store: Mutex<Option<Store>>,
     readers: Arc<Semaphore>,
-    lifecycle: Arc<tokio::sync::Mutex<()>>,
+    /// The single reconstruction lane records its last possibly committed claim
+    /// so cancellation cannot override a result awaiting settlement.
+    lifecycle: Arc<tokio::sync::Mutex<Option<infinidysk_db::repair_jobs::Claim>>>,
     known: Mutex<Known>,
     refresh: Arc<tokio::sync::Mutex<()>>,
     /// Held by tests to stop the worker before its next cancellation poll.
@@ -40,7 +42,7 @@ pub fn install(client: &Client, db: Db, path: PathBuf) -> Arc<Repairs> {
         path,
         store: Mutex::new(None),
         readers: Arc::new(Semaphore::new(READERS)),
-        lifecycle: Arc::new(tokio::sync::Mutex::new(())),
+        lifecycle: Arc::new(tokio::sync::Mutex::new(None)),
         known: Mutex::new(None),
         refresh: Arc::new(tokio::sync::Mutex::new(())),
         #[cfg(test)]

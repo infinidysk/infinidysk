@@ -847,7 +847,7 @@ impl Repairs {
             );
             progress.phase("Publishing repaired articles");
             let mut publisher = publisher.clone();
-            publisher.claim = metadata_changed.then(|| job.claim());
+            publisher.claim = Some(job.claim());
             let published = publisher
                 .publish(source.clone(), receipts, metadata, cancel)
                 .await?;

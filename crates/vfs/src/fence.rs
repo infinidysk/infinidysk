@@ -128,6 +128,11 @@ impl Fences {
                 .any(|refresh| refresh.waiting.contains(&nzb))
     }
 
+    pub(crate) fn refreshes(&self) -> Vec<BlobId> {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.refreshing.keys().copied().collect()
+    }
+
     pub(crate) fn refreshing(&self, nzb: BlobId) -> bool {
         self.entries
             .lock()
@@ -269,12 +274,16 @@ impl Fences {
             .collect();
         // A retry already owns these writers. Waiting for it with global admission
         // closed would strand repairs of unrelated files.
-        if let Some((_, refresh)) = entries.refreshing.iter_mut().find(|(owner, refresh)| {
-            **owner == nzb || fences.iter().any(|f| refresh.items.contains(&f.item()))
-        }) {
-            if i64::try_from(refresh.waiting.len()).unwrap_or(i64::MAX) < QUEUE_CAPACITY {
-                refresh.waiting.insert(nzb);
+        let mut busy = entries.refreshing.contains_key(&nzb);
+        for refresh in entries.refreshing.values_mut() {
+            if fences.iter().any(|f| refresh.items.contains(&f.item())) {
+                busy = true;
+                if i64::try_from(refresh.waiting.len()).unwrap_or(i64::MAX) < QUEUE_CAPACITY {
+                    refresh.waiting.insert(nzb);
+                }
             }
+        }
+        if busy {
             drop(entries);
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
