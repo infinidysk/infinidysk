@@ -480,10 +480,17 @@ impl Disk {
         match read.await {
             Ok(data) => Some(data),
             Err(Unreadable::Read(_)) => {
-                if let Some(pin) = self.lock().pins.get_mut(&key) {
+                let mut index = self.lock();
+                if let Some(pin) = index.pins.get_mut(&key) {
                     pin.verified = false;
                     self.damage.fetch_add(1, Ordering::Release);
+                } else {
+                    // An ordinary copy failed twice. Forget it but keep the
+                    // file, so a provider copy can be written over it. The
+                    // next startup scan indexes the file again if none is.
+                    index.remove(key);
                 }
+                drop(index);
                 drop(changes);
                 None
             }
@@ -1054,6 +1061,40 @@ mod tests {
         std::fs::write(&path, b"damaged").unwrap();
         assert_eq!(disk.get("c@d", None).await, None);
         assert!(!path.exists(), "the damaged file is removed");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_provider_copy_replaces_an_ordinary_file_that_stays_unreadable() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir =
+            std::env::temp_dir().join(format!("infinidysk-disk-denied-{}", std::process::id()));
+        let disk = Disk::open(dir.clone(), 1 << 30, 3600).await.unwrap();
+        until(|| !disk.stats().indexing).await;
+        disk.offer("a@b", posted(0, 5), Bytes::from_static(b"first"));
+        until(|| disk.stats().items == 1).await;
+        let path = disk.path(key("a@b"));
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&path).is_ok() {
+            // Root reads the file anyway.
+            std::fs::remove_dir_all(dir).unwrap();
+            return;
+        }
+        assert_eq!(disk.get("a@b", None).await, None);
+        assert!(
+            path.exists(),
+            "a read error is no reason to delete the file"
+        );
+        disk.offer("a@b", posted(0, 5), Bytes::from_static(b"fresh"));
+        let fresh = Some((Bytes::from_static(b"fresh"), posted(0, 5)));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while disk.get("a@b", None).await != fresh {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the provider copy replaces the unreadable file");
+        assert_eq!(disk.stats().items, 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
