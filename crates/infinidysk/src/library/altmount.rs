@@ -20,7 +20,7 @@ use super::{
     folders, holds, link_item, mount_dirs, mount_up, normalize, parse_strm, put, stored,
     try_stored,
 };
-use crate::config::Settings;
+use crate::config::{LibraryDir, Settings};
 use crate::confined::Root;
 use crate::handoff::MAX_STRM_BYTES;
 use crate::upgrade::{
@@ -492,7 +492,9 @@ impl Library {
         self.tick_compatibility(now, None).await;
     }
 
-    async fn tick_compatibility(&self, now: i64, completed_scan: Option<u64>) {
+    /// `completed_scan` is the wake generation and the library folders of the pass that
+    /// just finished.
+    async fn tick_compatibility(&self, now: i64, completed_scan: Option<(u64, &[LibraryDir])>) {
         let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
@@ -512,7 +514,7 @@ impl Library {
             // The regular tick precedes the scan. At expiry, force a fresh pass
             // and retire only from that pass, unless another scan was requested.
             if self.parts.path_source == PathSource::Decypharr
-                && completed_scan != Some(self.altmount_wake_gen.load(Ordering::Acquire))
+                && !self.scan_is_current(completed_scan).await
             {
                 self.altmount_paths_sweep
                     .store(SWEEP_UNVERIFIED, Ordering::Release);
@@ -570,6 +572,25 @@ impl Library {
         if self.altmount_cleanup.load(Ordering::Relaxed) {
             self.maybe_clear_legacy_paths().await;
         }
+    }
+
+    /// Whether the pass covered every library folder saved now. Called under
+    /// `self.altmount`: a settings save that lands later adds folders after retirement.
+    /// No config writer takes the altmount locks, so this read cannot deadlock.
+    async fn scan_is_current(&self, completed_scan: Option<(u64, &[LibraryDir])>) -> bool {
+        let Some((wake_gen, dirs)) = completed_scan else {
+            return false;
+        };
+        wake_gen == self.altmount_wake_gen.load(Ordering::Acquire)
+            && self
+                .parts
+                .config
+                .read()
+                .await
+                .settings()
+                .imports
+                .library_dirs
+                == dirs
     }
 
     /// The live hit counter of altmount STRM compatibility, while it is accepted.
@@ -1341,7 +1362,8 @@ impl Library {
                 .is_some_and(|clean| clean + GRACE_MS <= now)
         {
             let _writing = self.parts.db.write_permit().await;
-            self.tick_compatibility(now, Some(wake_gen)).await;
+            self.tick_compatibility(now, Some((wake_gen, &settings.imports.library_dirs)))
+                .await;
         }
     }
 
@@ -2431,6 +2453,12 @@ mod tests {
         library.sweep_altmount(&cancel).await;
         let view = library.altmount_paths_view().await.unwrap();
         let deadline = view.retires_ms.unwrap();
+        // A folder saved during the pass is not covered by it.
+        let wake_gen = library.altmount_wake_gen.load(Ordering::Acquire);
+        library
+            .tick_compatibility(deadline, Some((wake_gen, &[])))
+            .await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
         library.tick_altmount(deadline).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
         library.sweep_altmount_at(&cancel, deadline).await;
