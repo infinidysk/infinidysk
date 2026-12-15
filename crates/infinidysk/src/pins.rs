@@ -37,6 +37,9 @@ struct Job {
     attempts: u32,
     cancel: CancellationToken,
     hidden: bool,
+    /// A temporary refusal left the job without a lease. The monitor
+    /// reserves the current layout again once `retry` has passed.
+    readmit: bool,
 }
 
 impl Drop for Job {
@@ -60,7 +63,23 @@ impl Job {
             attempts: 0,
             cancel: CancellationToken::new(),
             hidden,
+            readmit: false,
         }
+    }
+
+    /// Record a refused reservation. A temporary refusal (database or
+    /// indexing) stays eligible for a later admission with backoff.
+    fn refuse(&mut self, e: &PinError, attempts: u32) {
+        self.reason = Some(api::reason(e));
+        if matches!(e, PinError::Unavailable | PinError::Indexing) {
+            self.readmit = true;
+            self.attempts = (attempts + 1).min(5);
+            self.retry = Some(Instant::now() + Duration::from_secs(1 << self.attempts));
+        }
+    }
+
+    fn readmit_due(&self) -> bool {
+        self.readmit && self.retry.is_none_or(|t| Instant::now() >= t)
     }
 
     async fn reserve(
@@ -140,12 +159,20 @@ impl Pins {
             }
         }
         for (&id, job) in &mut jobs {
+            // Only a request that was not already a saved failure retries a
+            // temporary error. Saved failures keep only matching copies.
+            let failed = job.reason.is_some();
             match vfs.db().item(id).await {
                 Ok(Some(item)) if item.meta_blob.is_some() => {
                     if let Err(e) = job.reserve(&item, vfs, cache, PinMode::Restore).await {
-                        job.reason = Some(api::reason(&e));
+                        if failed {
+                            job.reason = Some(api::reason(&e));
+                        } else {
+                            job.refuse(&e, 0);
+                        }
                     }
                 }
+                Err(_) if !failed => job.refuse(&PinError::Unavailable, 0),
                 _ => job.reason = Some("File metadata is unavailable."),
             }
         }
@@ -209,7 +236,11 @@ impl Pins {
             let row = current[&id];
             job.path.clone_from(&row.path);
             let revision = row.meta_blob.map(BlobId).zip(row.generation);
-            if job.hidden != row.hidden || job.revision != revision || !job.current() {
+            if job.hidden != row.hidden
+                || job.revision != revision
+                || !job.current()
+                || job.readmit_due()
+            {
                 let Some(item) = db.item(id).await? else {
                     continue;
                 };
@@ -218,13 +249,18 @@ impl Pins {
                 if job.revision != revision {
                     job.lease = None;
                 }
+                let attempts = if job.readmit && job.revision == revision {
+                    job.attempts
+                } else {
+                    0
+                };
                 let mut next =
                     Job::new(row.path.clone(), job.sources.clone(), revision, row.hidden);
                 if let Err(e) = next
                     .reserve(&item, &admin.vfs, admin.live.cache(), PinMode::New)
                     .await
                 {
-                    next.reason = Some(api::reason(&e));
+                    next.refuse(&e, attempts);
                 }
                 *job = next;
             } else if check_damage
