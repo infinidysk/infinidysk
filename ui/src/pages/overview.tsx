@@ -328,9 +328,9 @@ function Imported() {
   return (
     <Alert className="mb-6">
       <Info />
-      <AlertTitle>{t("overview.upgrade.imported_title")}</AlertTitle>
+      <AlertTitle>{t("overview.upgrade.completed_title")}</AlertTitle>
       <AlertDescription>
-        {t("overview.upgrade.imported_description")}
+        {t("overview.upgrade.completed_description")}
         <div className="mt-2 flex gap-2">
           <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
             {t("overview.upgrade.view_report")}
@@ -408,7 +408,7 @@ export function ImportReportDialog({
       <DialogContent className="sm:max-w-3xl">
         <DialogHeader>
           <DialogTitle>{t("overview.import_report.title")}</DialogTitle>
-          <DialogDescription>{t("overview.import_report.description")}</DialogDescription>
+          <DialogDescription>{t("overview.import_report.summary")}</DialogDescription>
         </DialogHeader>
         {/* The server writes the report, and users paste it into support issues. */}
         <pre lang="en" className="bg-muted/50 max-h-[60vh] overflow-auto rounded-md border p-3 font-mono text-xs whitespace-pre-wrap">

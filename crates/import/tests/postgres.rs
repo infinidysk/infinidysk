@@ -308,3 +308,59 @@ async fn tables_resolve_through_the_search_path() {
     std::fs::remove_dir_all(&dir).unwrap();
     drop_database(&name).await;
 }
+
+#[tokio::test]
+async fn decypharr_postgres_resume_reuses_the_offline_archive_and_mapping() {
+    let Some((url, name)) = throwaway(false).await else {
+        return;
+    };
+    let dir = temp_dir();
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/decypharr/v272");
+    // Only the archive has a manifest here. The other files must be reported,
+    // never fabricated from entries.db, and the archive needs no provider.
+    std::fs::create_dir_all(dir.join("db")).unwrap();
+    std::fs::create_dir_all(dir.join("usenet/meta")).unwrap();
+    for path in [
+        "config.json",
+        "db/items.db",
+        "db/entries.db",
+        "usenet/meta/nzo-2.meta",
+    ] {
+        std::fs::copy(source.join(path), dir.join(path)).unwrap();
+    }
+    let install = infinidysk_import::decypharr::prepare(&dir, |_| {})
+        .await
+        .unwrap();
+    let db = Db::connect(&url).await.unwrap();
+    let client = Client::new([]);
+    let first = install.apply(&db, &client, |_| {}).await.unwrap();
+    let entries = db.legacy_path_entries().await.unwrap();
+    let progress = std::cell::Cell::new(None);
+    let second = install
+        .apply(&db, &client, |p| {
+            if p.stage == infinidysk_import::Stage::Files {
+                progress.set(Some((p.done, p.skipped, p.total)));
+            }
+        })
+        .await
+        .unwrap();
+    let after = db.legacy_path_entries().await.unwrap();
+    db.close().await;
+    drop_database(&name).await;
+    std::fs::remove_dir_all(dir).unwrap();
+    assert_eq!(progress.get(), Some((0, 0, Some(0))));
+    assert!(
+        first
+            .skipped
+            .iter()
+            .any(|(_, reason)| reason == "missing .meta file for job")
+    );
+    assert_eq!((first.files, first.fetched), (1, 0));
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].0, "__all__/101/sub\\2.mkv");
+    assert_eq!(after, entries);
+    assert_eq!(
+        (second.files, second.directories, second.fetched),
+        (1, 0, 0)
+    );
+}

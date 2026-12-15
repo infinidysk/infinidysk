@@ -2,9 +2,10 @@
 //! support.
 //!
 //! Reads a stopped install or consistent snapshot without writing to it, creating lock
-//! files, following symlinks inside the source folder, or contacting providers or Arrs.
+//! files, following symlinks inside the source folder, or contacting Arrs. Only apply can probe Usenet providers.
 
 mod appendstore;
+mod apply;
 mod codec;
 mod config;
 mod convert;
@@ -16,6 +17,7 @@ use std::fs::File as FsFile;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+pub use self::apply::{Install, prepare};
 pub use self::codec::{NzbFileMeta, NzbSegmentMeta};
 pub use self::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary};
 pub use self::convert::{ConversionError, convert};
@@ -31,6 +33,14 @@ pub(super) const MAX_DB_BYTES: u64 = 512 << 20;
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
+    #[error("writing the import: {0}")]
+    Write(#[from] infinidysk_db::Error),
+    #[error("encoding a metadata blob: {0}")]
+    Blob(#[from] infinidysk_core::blob::Error),
+    #[error("Decypharr metadata changed during import. Restore the stopped source and retry")]
+    Changed,
+    #[error("the destination content folder is missing")]
+    NoContent,
     #[error("no Decypharr config.json at {0}")]
     NoConfig(PathBuf),
     // Never quote serde_json's error text: config.json contains provider passwords and tokens.

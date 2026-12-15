@@ -6,6 +6,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::fmt::Write as _;
 use std::ops::RangeInclusive;
+use std::path::{Path, PathBuf};
 
 use infinidysk_db::Db;
 use serde::{Deserialize, Serialize};
@@ -1051,11 +1052,11 @@ impl ConfigStore {
         default_cache_dir: String,
     ) -> Result<Self, Error> {
         let mut env = env.to_vec();
-        let mut stored = Map::new();
-        for (key, value) in db.config().await? {
-            stored.insert(key, serde_json::from_str(&value)?);
-        }
+        let stored = Self::stored_sections(&db).await?;
         let settings = effective(&stored, &env, &default_cache_dir)?;
+        if let Some(old) = stored.get(DECYPHARR_MIXED_MOUNT) {
+            check_mixed_mount(old.as_str().unwrap_or_default(), &settings.mount.dir).await?;
+        }
         // Freeze generated ids and catalog fields so env-defined lists round-trip through saves.
         let resolved = serde_json::to_value(&settings)?;
         for o in &mut env {
@@ -1071,6 +1072,33 @@ impl ConfigStore {
             default_cache_dir,
             revision: Uuid::new_v4(),
         })
+    }
+
+    async fn stored_sections(db: &Db) -> Result<Map<String, Value>, Error> {
+        let mut stored = Map::new();
+        for (key, value) in db.config().await? {
+            stored.insert(key, serde_json::from_str(&value)?);
+        }
+        Ok(stored)
+    }
+
+    /// A fresh destination's default mount may cover its config directory.
+    /// Validate the imported settings directly, without any runtime overrides.
+    pub(crate) async fn save_import(
+        db: Db,
+        settings: Settings,
+        default_cache_dir: &str,
+    ) -> Result<(), Error> {
+        let mut store = Self {
+            stored: Self::stored_sections(&db).await?,
+            db,
+            env: Vec::new(),
+            settings: settings.clone(),
+            default_cache_dir: default_cache_dir.to_owned(),
+            revision: Uuid::new_v4(),
+        };
+        store.save(settings).await?;
+        store.generate_missing_secrets().await
     }
 
     /// The token of the settings as they are now; a successful save replaces it.
@@ -1246,6 +1274,11 @@ impl ConfigStore {
         }
         new.restore_secrets(&self.settings);
         new.validate_in(&self.default_cache_dir)?;
+        if new.mount.dir != self.settings.mount.dir
+            && let Some(old) = self.stored.get(DECYPHARR_MIXED_MOUNT)
+        {
+            check_mixed_mount(old.as_str().unwrap_or_default(), &new.mount.dir).await?;
+        }
         let mut tree = serde_json::to_value(&new)?;
         let current = serde_json::to_value(&self.settings)?;
         let stored = Value::Object(self.stored.clone());
@@ -1367,6 +1400,56 @@ pub(crate) fn check_saved_with(
         _ => Map::new(),
     };
     effective(&stored, env, default_cache_dir)
+}
+
+// Mixed installs keep the source mount for debrid even after symlink retirement.
+pub(crate) const DECYPHARR_MIXED_MOUNT: &str = "upgrade.decypharr_mixed_mount";
+
+// A mount directory may be created at startup. Resolve its longest existing
+// prefix, failing closed on dangling symlinks and inaccessible directories.
+pub(crate) async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
+    let unresolved = || {
+        invalid(
+            "mount.dir",
+            "Could not resolve the mixed library mount paths".to_owned(),
+        )
+    };
+    for ancestor in path.ancestors() {
+        match tokio::fs::symlink_metadata(ancestor).await {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(unresolved()),
+            Ok(_) => {
+                let base = tokio::fs::canonicalize(ancestor)
+                    .await
+                    .map_err(|_| unresolved())?;
+                return Ok(base.join(path.strip_prefix(ancestor).map_err(|_| unresolved())?));
+            }
+        }
+    }
+    Err(unresolved())
+}
+
+pub(crate) async fn mounts_overlap(source: &Path, dest: &Path) -> Result<bool, Error> {
+    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    Ok(overlap(source, dest)
+        || overlap(&resolved_mount(source).await?, &resolved_mount(dest).await?))
+}
+
+pub(crate) async fn check_mixed_mount(old: &str, destination: &str) -> Result<(), Error> {
+    let source = Path::new(old);
+    let dest = Path::new(destination);
+    if old.is_empty()
+        || dest
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || mounts_overlap(source, dest).await?
+    {
+        return Err(invalid(
+            "mount.dir",
+            "Mixed Decypharr libraries require separate mount paths. Check mount_path and INFINIDYSK__MOUNT__DIR".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn effective(
@@ -1568,6 +1651,29 @@ fn diff(value: Value, default: Option<&Value>) -> Option<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn mixed_mount_rejects_aliases_even_before_the_destination_exists() {
+        let root = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        let old = root.join("debrid");
+        std::fs::create_dir_all(&old).unwrap();
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&old, &alias).unwrap();
+        let old = old.to_str().unwrap();
+        for dest in [alias.clone(), alias.join("missing/new")] {
+            assert!(matches!(
+                check_mixed_mount(old, dest.to_str().unwrap()).await,
+                Err(Error::Invalid {
+                    path: "mount.dir",
+                    ..
+                })
+            ));
+        }
+        check_mixed_mount(old, root.join("separate/new").to_str().unwrap())
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(root).unwrap();
+    }
 
     fn supplied(vars: &[(&str, &str)]) -> Result<Settings, Error> {
         let vars = vars.iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned()));

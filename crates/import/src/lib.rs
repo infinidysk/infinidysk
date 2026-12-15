@@ -21,4 +21,5 @@ pub use crate::writer::{Imported, Progress, Stage};
 pub enum SourceKind {
     CSharp,
     Altmount,
+    Decypharr,
 }

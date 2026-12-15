@@ -34,7 +34,7 @@ use crate::arr::Discovery;
 use crate::config::{self, ConfigStore, ImportStrategy, Settings};
 use crate::confined::{Entry, Root};
 use crate::handoff::{self, MAX_STRM_BYTES, MAX_SUBTITLE_BYTES};
-use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm};
+use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm, PathSource};
 use gate::{Gated, Gates, folder_of};
 
 mod altmount;
@@ -42,7 +42,7 @@ mod gate;
 #[cfg(test)]
 mod stall;
 
-pub(crate) use altmount::{PointerResolver, RollbackOptions, rollback_altmount};
+pub(crate) use altmount::{PointerResolver, RollbackOptions, rollback_imported};
 
 /// Config key: the [`Confirmed`] form.
 const FORM_KEY: &str = "library.form";
@@ -455,6 +455,8 @@ pub struct LibraryView {
     pub legacy: Option<LegacyView>,
     /// On installs imported from altmount, while its old path-based symlinks are accepted.
     pub altmount_paths: Option<LegacyView>,
+    /// While symlinks imported from Decypharr are accepted.
+    pub decypharr_paths: Option<LegacyView>,
     /// On installs imported from altmount, while its `/api/files/stream` STRM URLs are accepted.
     pub altmount_strm: Option<LegacyView>,
 }
@@ -516,6 +518,8 @@ impl Job {
 
 /// What the converter needs from the rest of the app.
 pub struct Parts {
+    /// The same config snapshot that installed the VFS lookup counter.
+    pub(crate) path_source: PathSource,
     pub db: Db,
     pub vfs: Arc<Vfs>,
     pub handoff: Arc<handoff::Writer>,
@@ -547,11 +551,11 @@ pub struct Library {
     /// save over another: keys revoked meanwhile stay revoked. Taken after a write
     /// permit, never before one, so revoking does not wait behind a write pause.
     keys: tokio::sync::Mutex<()>,
-    /// Held while altmount compatibility flags or sweep states are retired or saved, so a
+    /// Held while import compatibility flags or sweep states are retired or saved, so a
     /// sweep in flight never resurrects a retired flag and concurrent stops serialize
     /// `legacy_paths` cleanup. Taken after a write permit, never before one.
     altmount: tokio::sync::Mutex<()>,
-    /// Set when deleting `legacy_paths` after the last altmount flag retired failed or was
+    /// Set when deleting `legacy_paths` after the last import flag retired failed or was
     /// interrupted by a restart; the tick retries it.
     altmount_cleanup: std::sync::atomic::AtomicBool,
     /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
@@ -966,7 +970,10 @@ impl Library {
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let pending_remaps = self.parts.db.remap_pending(None).await?;
         let legacy = self.legacy_view().await;
-        let altmount_paths = self.altmount_paths_view().await;
+        let (altmount_paths, decypharr_paths) = match self.parts.path_source {
+            PathSource::Altmount => (self.altmount_paths_view().await, None),
+            PathSource::Decypharr => (None, self.altmount_paths_view().await),
+        };
         let altmount_strm = self.altmount_strm_view().await;
         let job = self.lock();
         Ok(LibraryView {
@@ -992,6 +999,7 @@ impl Library {
                 .collect(),
             legacy,
             altmount_paths,
+            decypharr_paths,
             altmount_strm,
         })
     }
@@ -2889,7 +2897,8 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Optio
     }
     if meta.file_type().is_symlink() {
         let text = fs::read_link(path)?.to_string_lossy().into_owned();
-        return Ok(link_item(path, &text, known).map(|item| Found {
+        let resolved = resolve_link(path, &text, &known.mount_dirs)?;
+        return Ok(link_item(&resolved, known).map(|item| Found {
             path: path.to_path_buf(),
             item,
             pointer: Pointer::Link(text),
@@ -2916,9 +2925,47 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Optio
     }))
 }
 
-/// The item a link at `path` reading `text` points to, when it points into a known `.ids`.
-fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
-    let resolved = normalize(&path.parent()?.join(text));
+/// A relative link starts at its physical parent, even when the configured
+/// library root is a symlink. The old mount and target need not exist.
+fn resolve_link(path: &Path, text: &str, mounts: &[String]) -> io::Result<PathBuf> {
+    let target = Path::new(text);
+    if target.is_absolute() {
+        return Ok(normalize(target));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let real = fs::canonicalize(parent)?;
+    let resolved = normalize(&real.join(target));
+    if real == parent || mounts.iter().any(|m| resolved.starts_with(m)) {
+        return Ok(resolved);
+    }
+
+    // The mount can be an alias too (a symlink, or /var on macOS). Compare the
+    // target with each mount's real location and keep its configured spelling.
+    for mount in mounts {
+        let mount = Path::new(mount);
+        if let Some(real) = real_prefix(mount)
+            && let Ok(rest) = resolved.strip_prefix(&real)
+        {
+            return Ok(mount.join(rest));
+        }
+    }
+    Ok(resolved)
+}
+
+/// `path` with symlinks resolved in its deepest ancestor that resolves. The old mount
+/// need not exist, and a stopped FUSE mount cannot be resolved itself.
+fn real_prefix(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|ancestor| {
+        let real = fs::canonicalize(ancestor).ok()?;
+        Some(real.join(path.strip_prefix(ancestor).ok()?))
+    })
+}
+
+/// The item a resolved link points to, when it points into a known `.ids`.
+fn link_item(resolved: &Path, known: &Known) -> Option<ItemId> {
     if known.mount_dirs.is_empty() {
         let s = resolved.to_string_lossy();
         let (_, ids) = s.rsplit_once("/.ids/")?;
@@ -3441,9 +3488,28 @@ where
 pub async fn post_library_altmount_paths_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_paths(&admin, PathSource::Altmount).await
+}
+
+/// Stops accepting Decypharr symlinks and retires their rollback mappings.
+#[utoipa::path(post, path = "/api/v1/library/decypharr/paths/stop", tag = "library",
+    responses((status = 200, body = LibraryView)))]
+pub async fn post_library_decypharr_paths_stop(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_paths(&admin, PathSource::Decypharr).await
+}
+
+async fn stop_imported_paths(admin: &Admin, source: PathSource) -> Result<Json<LibraryView>, Fail> {
     let library = Arc::clone(&admin.library);
+    if library.parts.path_source != source {
+        return Err(Fail::Conflict("This import source is not active".into()));
+    }
     uncancelled(async move { library.retire_altmount_paths().await }).await?;
-    info!("stopped accepting altmount legacy symlink paths");
+    info!(
+        source = source.name(),
+        "stopped accepting imported symlink paths"
+    );
     Ok(Json(admin.library.view().await?))
 }
 
@@ -3486,6 +3552,45 @@ mod tests {
             ..links.clone()
         };
         assert!(!moved.fits(&links));
+    }
+
+    #[test]
+    fn relative_links_respect_shared_aliases_without_crossing_into_an_unrelated_mount() {
+        let dir = temp();
+        let real = dir.join("volume");
+        fs::create_dir_all(real.join("nested/library")).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::os::unix::fs::symlink(real.join("nested/library"), alias.join("library")).unwrap();
+        let link = alias.join("library/1");
+        let mount = alias.join("old");
+        let mounts = [mount.display().to_string()];
+        assert_eq!(
+            resolve_link(&link, "../../old/1", &mounts).unwrap(),
+            mount.join("1")
+        );
+        assert_eq!(
+            resolve_link(&link, "../old/1", &mounts).unwrap(),
+            fs::canonicalize(real).unwrap().join("nested/old/1")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_links_match_a_mount_that_is_a_symlink_beside_a_symlinked_library() {
+        let dir = temp();
+        let physical = dir.join("physical");
+        fs::create_dir_all(physical.join("lib")).unwrap();
+        fs::create_dir_all(physical.join("old")).unwrap();
+        std::os::unix::fs::symlink(physical.join("lib"), dir.join("lib")).unwrap();
+        std::os::unix::fs::symlink(physical.join("old"), dir.join("old")).unwrap();
+        let mount = dir.join("old");
+        let mounts = [mount.display().to_string()];
+        assert_eq!(
+            resolve_link(&dir.join("lib/a.mkv"), "../old/__all__/100/a.mkv", &mounts).unwrap(),
+            mount.join("__all__/100/a.mkv")
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
