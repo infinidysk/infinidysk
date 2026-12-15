@@ -94,7 +94,12 @@ pub(super) fn job_status(vfs: &Vfs, job: Job) -> Par2Job {
     if !view.verify_only && nzb.is_some_and(|id| vfs.repair_refresh_pending(BlobId(id))) {
         view.refresh_pending = true;
         if matches!(view.state, "verified" | "repaired") {
-            view.reason = format!("Repair saved. {WAITING}");
+            // Keep the verified scope, such as missing slice checksums.
+            view.reason = if view.reason.is_empty() {
+                format!("Repair saved. {WAITING}")
+            } else {
+                format!("Repair saved. {WAITING} {}", view.reason)
+            };
         } else {
             view.reason = format!("{WAITING} {}", view.reason);
         }

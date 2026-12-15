@@ -1277,6 +1277,17 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     let view = serde_json::to_value(api::job_status(&vfs, saved)).unwrap();
     assert_eq!(view["refresh_pending"], true);
     assert_eq!(view["state"], "repaired");
+    assert_eq!(
+        view["reason"],
+        "Repair saved. Waiting for the FUSE mount to refresh."
+    );
+    let mut hash_only = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    hash_only.reason = "No slice checksums.".into();
+    let view = serde_json::to_value(api::job_status(&vfs, hash_only)).unwrap();
+    assert_eq!(
+        view["reason"],
+        "Repair saved. Waiting for the FUSE mount to refresh. No slice checksums."
+    );
     // File details keep reporting the refresh, also when stale coverage hides the job.
     let status = api::par2_status(&f.db, &vfs, item.id.0).await.ok().unwrap();
     assert_eq!(
