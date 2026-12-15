@@ -34,7 +34,7 @@ use crate::arr::Discovery;
 use crate::config::{self, ConfigStore, ImportStrategy, Settings};
 use crate::confined::{Entry, Root};
 use crate::handoff::{self, MAX_STRM_BYTES, MAX_SUBTITLE_BYTES};
-use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm};
+use crate::upgrade::{LEGACY_STRM_KEY, LegacyStrm, PathSource};
 use gate::{Gated, Gates, folder_of};
 
 mod altmount;
@@ -42,7 +42,7 @@ mod gate;
 #[cfg(test)]
 mod stall;
 
-pub(crate) use altmount::{PointerResolver, RollbackOptions, rollback_altmount};
+pub(crate) use altmount::{PointerResolver, RollbackOptions, rollback_imported};
 
 /// Config key: the [`Confirmed`] form.
 const FORM_KEY: &str = "library.form";
@@ -455,6 +455,8 @@ pub struct LibraryView {
     pub legacy: Option<LegacyView>,
     /// On installs imported from altmount, while its old path-based symlinks are accepted.
     pub altmount_paths: Option<LegacyView>,
+    /// While symlinks imported from Decypharr are accepted.
+    pub decypharr_paths: Option<LegacyView>,
     /// On installs imported from altmount, while its `/api/files/stream` STRM URLs are accepted.
     pub altmount_strm: Option<LegacyView>,
 }
@@ -516,6 +518,8 @@ impl Job {
 
 /// What the converter needs from the rest of the app.
 pub struct Parts {
+    /// The same config snapshot that installed the VFS lookup counter.
+    pub(crate) path_source: PathSource,
     pub db: Db,
     pub vfs: Arc<Vfs>,
     pub handoff: Arc<handoff::Writer>,
@@ -547,11 +551,11 @@ pub struct Library {
     /// save over another: keys revoked meanwhile stay revoked. Taken after a write
     /// permit, never before one, so revoking does not wait behind a write pause.
     keys: tokio::sync::Mutex<()>,
-    /// Held while altmount compatibility flags or sweep states are retired or saved, so a
+    /// Held while import compatibility flags or sweep states are retired or saved, so a
     /// sweep in flight never resurrects a retired flag and concurrent stops serialize
     /// `legacy_paths` cleanup. Taken after a write permit, never before one.
     altmount: tokio::sync::Mutex<()>,
-    /// Set when deleting `legacy_paths` after the last altmount flag retired failed or was
+    /// Set when deleting `legacy_paths` after the last import flag retired failed or was
     /// interrupted by a restart; the tick retries it.
     altmount_cleanup: std::sync::atomic::AtomicBool,
     /// Bumped on every manual sweep wake so an in-flight sweep never overwrites a newer
@@ -966,7 +970,10 @@ impl Library {
         let keys: Vec<PreviousKey> = self.stored(KEYS_KEY).await.unwrap_or_default();
         let pending_remaps = self.parts.db.remap_pending(None).await?;
         let legacy = self.legacy_view().await;
-        let altmount_paths = self.altmount_paths_view().await;
+        let (altmount_paths, decypharr_paths) = match self.parts.path_source {
+            PathSource::Altmount => (self.altmount_paths_view().await, None),
+            PathSource::Decypharr => (None, self.altmount_paths_view().await),
+        };
         let altmount_strm = self.altmount_strm_view().await;
         let job = self.lock();
         Ok(LibraryView {
@@ -992,6 +999,7 @@ impl Library {
                 .collect(),
             legacy,
             altmount_paths,
+            decypharr_paths,
             altmount_strm,
         })
     }
@@ -3442,9 +3450,28 @@ where
 pub async fn post_library_altmount_paths_stop(
     State(admin): State<Arc<Admin>>,
 ) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_paths(&admin, PathSource::Altmount).await
+}
+
+/// Stops accepting Decypharr symlinks and retires their rollback mappings.
+#[utoipa::path(post, path = "/api/v1/library/decypharr/paths/stop", tag = "library",
+    responses((status = 200, body = LibraryView)))]
+pub async fn post_library_decypharr_paths_stop(
+    State(admin): State<Arc<Admin>>,
+) -> Result<Json<LibraryView>, Fail> {
+    stop_imported_paths(&admin, PathSource::Decypharr).await
+}
+
+async fn stop_imported_paths(admin: &Admin, source: PathSource) -> Result<Json<LibraryView>, Fail> {
     let library = Arc::clone(&admin.library);
+    if library.parts.path_source != source {
+        return Err(Fail::Conflict("This import source is not active".into()));
+    }
     uncancelled(async move { library.retire_altmount_paths().await }).await?;
-    info!("stopped accepting altmount legacy symlink paths");
+    info!(
+        source = source.name(),
+        "stopped accepting imported symlink paths"
+    );
     Ok(Json(admin.library.view().await?))
 }
 

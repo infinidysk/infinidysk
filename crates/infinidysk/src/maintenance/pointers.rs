@@ -270,7 +270,7 @@ impl Walk<'_> {
             if meta.is_symlink() {
                 let target = fs::read_link(&path).map_err(|e| failed(e, &path))?;
                 let target_str = target.to_string_lossy();
-                let altmount = self.resolver.altmount_link(&path, &target_str);
+                let altmount = self.resolver.imported_link(&path, &target_str);
                 self.pointers.add_link(
                     altmount,
                     &library::normalize(&dir.join(target)).to_string_lossy(),

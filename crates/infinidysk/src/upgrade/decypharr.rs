@@ -1,0 +1,304 @@
+//! One-time startup import from a stopped Decypharr snapshot.
+
+use std::fmt::Write as _;
+use std::path::Path;
+use std::sync::Arc;
+
+use infinidysk_db::Db;
+use infinidysk_import::{Progress, decypharr::Install};
+use infinidysk_nntp::{Bandwidth, Client, catalog};
+
+use super::{
+    AltmountPaths, DECYPHARR_PATHS_KEY, DECYPHARR_SOURCE_KEY, DECYPHARR_STATE_KEY, REPORT_KEY,
+};
+use crate::config::{self, ConfigStore, Settings, UnownedAction};
+use crate::quota::Quotas;
+
+fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
+    let config = install.config();
+    let mut settings = Settings::default();
+    settings.health.unowned_action = UnownedAction::ActionNeeded;
+    if !install.survey.is_mixed_library() && !config.mount_dir().is_empty() {
+        config
+            .mount_dir()
+            .trim_end_matches('/')
+            .clone_into(&mut settings.mount.dir);
+    }
+    if !config.categories.is_empty() {
+        settings.sab.categories.clear();
+        for category in &config.categories {
+            let name = category.trim();
+            if !name.is_empty() && !settings.sab.categories().any(|c| c == name) {
+                settings.sab.categories.push(name.to_owned());
+            }
+        }
+    }
+    let mut models = config.model_providers();
+    // Decypharr carries explicit backbones, not C# storage group names.
+    let backbones: Vec<_> = models
+        .iter_mut()
+        .enumerate()
+        .map(|(index, p)| {
+            p.provider_id = super::imported_provider_id(index, p);
+            let name = std::mem::take(&mut p.storage_group);
+            catalog::BACKBONES
+                .iter()
+                .find(|b| b.id.eq_ignore_ascii_case(&name) || b.name.eq_ignore_ascii_case(&name))
+                .map(|b| b.id.to_owned())
+        })
+        .collect();
+    settings.providers = super::providers(models, &mut Vec::new(), notes);
+    for (provider, backbone) in settings.providers.iter_mut().zip(backbones) {
+        if provider.profile.is_none() && provider.backbone.is_none() {
+            provider.backbone = backbone;
+        }
+    }
+    settings.arr_instances = super::arr_instances(config.infer_arrs().0, notes);
+    settings
+}
+
+pub(super) async fn import(
+    db: &Db,
+    dir: &Path,
+    vars: &[(String, String)],
+    default_cache_dir: &str,
+    progress: impl Fn(Progress) + Sync,
+) -> anyhow::Result<()> {
+    let install = infinidysk_import::decypharr::prepare(dir, &progress).await?;
+    let cfg = db.config().await?;
+    let resume = cfg
+        .iter()
+        .any(|(k, v)| k == DECYPHARR_STATE_KEY && v == "\"started\"");
+    let identity = serde_json::to_string(&install.source_id)?;
+    if resume {
+        anyhow::ensure!(
+            cfg.iter()
+                .any(|(k, v)| k == DECYPHARR_SOURCE_KEY && v == &identity),
+            "Decypharr source changed. Restore the original snapshot to resume or start with a fresh /config"
+        );
+    }
+    let survey = &install.survey;
+    anyhow::ensure!(
+        !survey.has_direct_mount_mode(),
+        "Decypharr direct mount mode is unsupported. Switch to symlinks before importing"
+    );
+    let old = survey.mount_dir.trim_end_matches('/');
+    anyhow::ensure!(
+        survey.mount_dir.is_empty()
+            || (Path::new(old).is_absolute()
+                && !Path::new(old)
+                    .components()
+                    .any(|c| c == std::path::Component::ParentDir)),
+        "Decypharr mount_path must be an absolute directory"
+    );
+    let mut notes = Vec::new();
+    let mut saved = settings(&install, &mut notes);
+    saved.validate_in(default_cache_dir)?;
+    let overrides = config::parse_overrides(vars.iter().cloned())?;
+    let effective = config::check_saved_with(&saved, &overrides, default_cache_dir)?;
+    if survey.is_mixed_library() {
+        config::check_mixed_mount(old, &effective.mount.dir)?;
+    } else if old.is_empty() {
+        notes.push("Missing Decypharr mount path. Old nzbs links cannot be identified and symlink rollback is unavailable.".into());
+    }
+    anyhow::ensure!(
+        survey.needs_probe == 0 || effective.providers.iter().any(|p| p.enabled),
+        "configure an enabled provider for Decypharr article probes and retry"
+    );
+    if !resume {
+        db.write_config(
+            &[
+                (DECYPHARR_STATE_KEY, "\"started\""),
+                (DECYPHARR_SOURCE_KEY, &identity),
+            ],
+            &[],
+        )
+        .await?;
+    }
+    let quotas = Quotas::load(db.clone()).await?;
+    quotas.configure(&effective.providers);
+    let proxy = crate::app::provider_proxy(&effective.network.provider_proxy)?;
+    let client = Client::new(crate::app::providers(
+        &effective.providers,
+        &proxy,
+        &quotas,
+        &Arc::new(Bandwidth::new(crate::app::download_limit(&effective))),
+    )?);
+    let imported = install.apply(db, &client, progress).await;
+    drop(client);
+    quotas.flush().await;
+    let imported = imported?;
+    anyhow::ensure!(
+        imported.retryable_failures == 0,
+        "Decypharr import paused because a provider was unavailable. Check provider settings and retry to resume after {} files",
+        imported.files
+    );
+    let mut store =
+        ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
+    store.save(saved).await?;
+    store.generate_missing_secrets().await?;
+    let mut report = survey.to_string();
+    for note in notes {
+        let _ = writeln!(report, "  - {note}");
+    }
+    let _ = writeln!(report, "{imported}");
+    report.push_str("Create a new admin account and check the new WebDAV credentials. Set the new SAB key in each Arr and configure the library folders before resuming automation. Signed STRM links and the pending queue are not migrated.\n");
+    let running = serde_json::to_string(crate::update::running())?;
+    let mut set = vec![
+        (DECYPHARR_STATE_KEY, "\"done\"".to_owned()),
+        (REPORT_KEY, serde_json::to_string(&report)?),
+        (crate::release_notes::VERSION_KEY, running.clone()),
+        (crate::release_notes::SINCE_KEY, running),
+    ];
+    if survey.is_mixed_library() {
+        set.push((config::DECYPHARR_MIXED_MOUNT, serde_json::to_string(old)?));
+    }
+    if db.has_legacy_paths().await? {
+        set.push((
+            DECYPHARR_PATHS_KEY,
+            serde_json::to_string(&AltmountPaths {
+                mount_dir: old.to_owned(),
+                ..AltmountPaths::default()
+            })?,
+        ));
+    }
+    if imported.skipped_count > 0 {
+        set.push((crate::maintenance::DEAD_LINKS_REVIEW_KEY, "true".to_owned()));
+    }
+    let set: Vec<_> = set
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    db.write_config(&set, &[DECYPHARR_SOURCE_KEY]).await?;
+    tracing::info!(
+        files = imported.files,
+        skipped = imported.skipped_count,
+        "imported the Decypharr library"
+    );
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upgrade::{IMPORT_FROM_VAR, ImportPlan, import_plan, import_with_progress};
+    use infinidysk_db::HealthState;
+    use infinidysk_testkit::{LoopbackServer, post};
+    use std::collections::HashMap;
+    use uuid::Uuid;
+
+    #[tokio::test]
+    async fn decypharr_startup_resumes_only_the_same_source_and_keeps_mixed_mounts_separate() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let config = std::env::temp_dir().join(Uuid::new_v4().to_string());
+        std::fs::create_dir_all(&config).unwrap();
+        let cache = config.join("cache").display().to_string();
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr");
+        let source = |version: &str| format!("decypharr:{}", fixture.join(version).display());
+        let server = LoopbackServer::start(post("plain", "1.bin", &vec![5; 20440], 4096))
+            .await
+            .unwrap();
+        let providers = serde_json::json!([{
+            "id":Uuid::now_v7(),"name":"test","hostname":"127.0.0.1","port":server.addr().port(),
+            "tls":false,"username":"test","password":"test","max_connections":2,"pipeline_depth":1,"priority":0,"enabled":true
+        }]).to_string();
+        let mut vars = vec![
+            (IMPORT_FROM_VAR.to_owned(), source("v272")),
+            ("INFINIDYSK__PROVIDERS".to_owned(), providers),
+            (
+                "INFINIDYSK__MOUNT__DIR".to_owned(),
+                "/mnt/decypharr".to_owned(),
+            ),
+        ];
+        let err = import_with_progress(&db, &config, &vars, &cache, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("separate mount paths"), "{err}");
+        assert!(db.is_fresh().await.unwrap());
+        vars.pop();
+        server.refuse_logins(Some("481 unavailable"));
+        let err = import_with_progress(&db, &config, &vars, &cache, |_| {})
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("provider was unavailable"),
+            "{err}"
+        );
+        assert!(matches!(
+            import_plan(&db, &config, &[]).await.unwrap(),
+            ImportPlan::ResumeBlocked(_)
+        ));
+        vars[0].1 = source("v25");
+        let err = import_with_progress(&db, &config, &vars, &cache, |_| {})
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("source changed"), "{err}");
+        vars[0].1 = source("v272");
+        let archive = db
+            .legacy_path("__all__/101/sub\\2.mkv")
+            .await
+            .unwrap()
+            .unwrap();
+        server.refuse_logins(None);
+        import_with_progress(&db, &config, &vars, &cache, |_| {})
+            .await
+            .unwrap();
+        assert_eq!(
+            import_plan(&db, &config, &vars).await.unwrap(),
+            ImportPlan::None
+        );
+        let cfg: HashMap<_, _> = db.config().await.unwrap().into_iter().collect();
+        assert_eq!(cfg[DECYPHARR_STATE_KEY], "\"done\"");
+        assert!(!cfg.contains_key(DECYPHARR_SOURCE_KEY));
+        assert!(cfg.contains_key(DECYPHARR_PATHS_KEY));
+        assert_eq!(cfg[crate::maintenance::DEAD_LINKS_REVIEW_KEY], "true");
+        assert!(!cfg[REPORT_KEY].contains("placeholder-"));
+        let overlap = [(
+            "INFINIDYSK__MOUNT__DIR".to_owned(),
+            "/mnt/decypharr/nested".to_owned(),
+        )];
+        assert!(matches!(
+            ConfigStore::load_in(db.clone(), overlap, cache.clone()).await,
+            Err(config::Error::Invalid {
+                path: "mount.dir",
+                ..
+            })
+        ));
+        let mut store = ConfigStore::load_in(db.clone(), std::iter::empty(), cache)
+            .await
+            .unwrap();
+        let saved = store.settings();
+        assert_eq!(saved.arr_instances.len(), 1);
+        assert_eq!(saved.providers.len(), 2);
+        assert_eq!(saved.providers[0].priority, 0);
+        assert_eq!(saved.providers[1].priority, 1);
+        assert_eq!(saved.health.unowned_action, UnownedAction::ActionNeeded);
+        assert!(!saved.sab.api_key.0.is_empty() && !saved.webdav.password.0.is_empty());
+        assert!(
+            db.legacy_path("__all__/105/shared.mkv")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let id = db.legacy_path("__all__/100/1.mkv").await.unwrap().unwrap();
+        let (item, status) = db.health(id).await.unwrap().unwrap();
+        assert_eq!(status.state, HealthState::Unchecked);
+        assert!(item.nzb_blob.is_none() && item.meta_blob.is_some());
+        assert_eq!(item.size, Some(20440));
+        assert_eq!(
+            db.legacy_path("__all__/101/sub\\2.mkv").await.unwrap(),
+            Some(archive)
+        );
+        let mut changed = saved.clone();
+        changed.mount.dir = "/mnt".into();
+        assert!(matches!(
+            store.save(changed).await,
+            Err(config::Error::Invalid {
+                path: "mount.dir",
+                ..
+            })
+        ));
+        std::fs::remove_dir_all(config).unwrap();
+    }
+}

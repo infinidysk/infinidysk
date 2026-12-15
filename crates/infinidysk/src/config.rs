@@ -1246,6 +1246,9 @@ impl ConfigStore {
         }
         new.restore_secrets(&self.settings);
         new.validate_in(&self.default_cache_dir)?;
+        if let Some(old) = self.stored.get(DECYPHARR_MIXED_MOUNT) {
+            check_mixed_mount(old.as_str().unwrap_or_default(), &new.mount.dir)?;
+        }
         let mut tree = serde_json::to_value(&new)?;
         let current = serde_json::to_value(&self.settings)?;
         let stored = Value::Object(self.stored.clone());
@@ -1369,6 +1372,24 @@ pub(crate) fn check_saved_with(
     effective(&stored, env, default_cache_dir)
 }
 
+// Mixed installs keep the source mount for debrid even after symlink retirement.
+pub(crate) const DECYPHARR_MIXED_MOUNT: &str = "upgrade.decypharr_mixed_mount";
+
+pub(crate) fn check_mixed_mount(old: &str, destination: &str) -> Result<(), Error> {
+    let source = std::path::Path::new(old);
+    let dest = std::path::Path::new(destination);
+    if old.is_empty()
+        || dest
+            .components()
+            .any(|c| c == std::path::Component::ParentDir)
+        || source.starts_with(dest)
+        || dest.starts_with(source)
+    {
+        return Err(invalid("mount.dir", "Mixed Decypharr libraries require separate mount paths. Check mount_path and INFINIDYSK__MOUNT__DIR".to_owned()));
+    }
+    Ok(())
+}
+
 fn effective(
     stored: &Map<String, Value>,
     env: &[Override],
@@ -1404,6 +1425,9 @@ fn effective(
     }
     let mut settings: Settings = serde_json::from_value(tree)?;
     settings.validate_in(default_cache_dir)?;
+    if let Some(old) = stored.get(DECYPHARR_MIXED_MOUNT) {
+        check_mixed_mount(old.as_str().unwrap_or_default(), &settings.mount.dir)?;
+    }
     check_rc_url_override(stored, env, &settings.rclone_rc)?;
     check_proxy_override(stored, env, &settings.network.provider_proxy)?;
     Ok(settings)

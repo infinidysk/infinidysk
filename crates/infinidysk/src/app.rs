@@ -534,8 +534,9 @@ pub async fn serve_with(
         }));
     }
     // Installed before FUSE mounts so the first legacy symlink lookup resolves cleanly.
-    let (altmount_paths, altmount_paths_saver) = crate::upgrade::altmount_paths(&db).await.unzip();
-    if let Some(uses) = altmount_paths {
+    let (path_source, paths) = crate::upgrade::imported_paths(&db).await?;
+    let (imported_paths, imported_paths_saver) = paths.unzip();
+    if let Some(uses) = imported_paths {
         vfs.set_legacy_paths(Some(uses));
     }
     let fuse = fuse_enabled(settings.mount.fuse);
@@ -647,6 +648,7 @@ pub async fn serve_with(
     ));
     let library = Arc::new(
         crate::library::Library::load(crate::library::Parts {
+            path_source,
             db: db.clone(),
             vfs: Arc::clone(&vfs),
             handoff: Arc::clone(&handoff),
@@ -827,7 +829,7 @@ pub async fn serve_with(
     }
     // Nothing reads files anymore (HTTP and FUSE stopped): save legacy path uses and last
     // read times before the database closes.
-    if let Some(saver) = altmount_paths_saver {
+    if let Some(saver) = imported_paths_saver {
         saver.finish(DRAIN).await;
     }
     unread_saver.finish(DRAIN, drained).await;

@@ -850,6 +850,15 @@ mod tests {
 
     #[tokio::test]
     async fn adopt_linked_claims_pre_sweep_and_post_sweep_altmount_pointers_with_no_deletions() {
+        check_imported_pointers(false).await;
+    }
+
+    #[tokio::test]
+    async fn decypharr_adoption_resolves_old_aliases_and_native_links_without_deletion() {
+        check_imported_pointers(true).await;
+    }
+
+    async fn check_imported_pointers(decypharr: bool) {
         use std::os::unix::fs::symlink;
         use std::sync::Arc;
 
@@ -885,6 +894,7 @@ mod tests {
 
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+        let prefix = if decypharr { "__all__" } else { "complete/tv" };
         let pre_link = Item::child(&content, "1.mkv", ItemKind::NzbFile).unwrap();
         let pre_strm = Item::child(&content, "2.mkv", ItemKind::NzbFile).unwrap();
         let post_link = Item::child(&content, "3.mkv", ItemKind::NzbFile).unwrap();
@@ -896,9 +906,9 @@ mod tests {
             ],
             &[],
             &[
-                ("complete/tv/100/1.mkv".to_owned(), pre_link.id),
-                ("complete/tv/100/2.mkv".to_owned(), pre_strm.id),
-                ("complete/tv/100/3.mkv".to_owned(), post_link.id),
+                (format!("{prefix}/100/1.mkv"), pre_link.id),
+                (format!("{prefix}/100/2.mkv"), pre_strm.id),
+                (format!("{prefix}/100/3.mkv"), post_link.id),
             ],
         )
         .await
@@ -920,15 +930,21 @@ mod tests {
             last_used_ms: None,
         })
         .unwrap();
-        db.write_config(
-            &[
-                (ALTMOUNT_PATHS_KEY, &paths_json),
-                (ALTMOUNT_STRM_KEY, &strm_json),
-            ],
-            &[],
-        )
-        .await
-        .unwrap();
+        if decypharr {
+            db.write_config(&[(crate::upgrade::DECYPHARR_PATHS_KEY, &paths_json)], &[])
+                .await
+                .unwrap();
+        } else {
+            db.write_config(
+                &[
+                    (ALTMOUNT_PATHS_KEY, &paths_json),
+                    (ALTMOUNT_STRM_KEY, &strm_json),
+                ],
+                &[],
+            )
+            .await
+            .unwrap();
+        }
 
         let mut store = ConfigStore::load_in(
             db.clone(),
@@ -946,17 +962,21 @@ mod tests {
         store.save(settings).await.unwrap();
 
         symlink(
-            format!("{}/complete/tv/100/1.mkv", old_mount.display()),
+            old_mount.join(prefix).join("100/1.mkv"),
             lib.join("100/1.mkv"),
         )
         .unwrap();
-        std::fs::write(
-            lib.join("100/2.strm"),
-            format!(
-                "http://altmount:8080/api/files/stream?path=/complete/tv/100/2.mkv&download_key={download_key}"
-            ),
-        )
-        .unwrap();
+        if decypharr {
+            symlink(old_mount.join("nzbs/100/2.mkv"), lib.join("100/2.mkv")).unwrap();
+        } else {
+            std::fs::write(
+                lib.join("100/2.strm"),
+                format!(
+                    "http://altmount:8080/api/files/stream?path=/complete/tv/100/2.mkv&download_key={download_key}"
+                ),
+            )
+            .unwrap();
+        }
         symlink(
             format!("{}/{}", mount.display(), post_link.id.ids_path()),
             lib.join("100/3.mkv"),
@@ -985,7 +1005,12 @@ mod tests {
             },
             LibraryFile {
                 id: 12,
-                path: "/tv/100/2.strm".to_owned(),
+                path: if decypharr {
+                    "/tv/100/2.mkv"
+                } else {
+                    "/tv/100/2.strm"
+                }
+                .to_owned(),
             },
             LibraryFile {
                 id: 13,

@@ -1,4 +1,4 @@
-//! Altmount legacy pointer matching, library sweep rewrite, retirement, and reverse-rewrite
+//! Shared Decypharr and altmount symlink handling and altmount STRM reverse-rewrite
 //! rollback (`infinidysk-lab:plans/altmount-migration.md` §7.2).
 
 use std::collections::{HashMap, HashSet};
@@ -25,11 +25,12 @@ use crate::confined::Root;
 use crate::handoff::MAX_STRM_BYTES;
 use crate::upgrade::{
     ALTMOUNT_PATHS_KEY, ALTMOUNT_STRM_KEY, ALTMOUNT_USES, AltmountPaths, AltmountStrm,
-    flush_altmount_paths, flush_altmount_strm,
+    DECYPHARR_PATHS_KEY, PathSource, flush_altmount_strm, flush_imported_paths,
 };
 
 /// Config key: the [`Sweep`] of altmount's path-based symlinks.
-pub(super) const ALTMOUNT_PATHS_SWEEP_KEY: &str = "library.altmount_paths_sweep";
+#[cfg(test)]
+pub(super) const ALTMOUNT_PATHS_SWEEP_KEY: &str = PathSource::Altmount.sweep_key();
 /// Config key: the [`Sweep`] of altmount's `/api/files/stream` STRM files.
 pub(super) const ALTMOUNT_STRM_SWEEP_KEY: &str = "library.altmount_strm_sweep";
 
@@ -54,11 +55,12 @@ const ALTMOUNT_QUERY_PATH: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'~')
     .remove(b'/');
 
-/// Matcher for altmount path-based symlinks and `/api/files/stream` STRM files against
+/// Matcher for imported symlinks and altmount `/api/files/stream` STRM files against
 /// persisted `legacy_paths`.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct AltmountMatcher {
     mount_dirs: Vec<String>,
+    decypharr_mount: Option<String>,
     strm_key_hashes: Vec<String>,
     legacy_paths: HashMap<String, ItemId>,
     paths_enabled: bool,
@@ -97,11 +99,21 @@ impl AltmountMatcher {
         mount_dirs.dedup();
         Self {
             mount_dirs,
+            decypharr_mount: None,
             strm_key_hashes,
             legacy_paths,
             paths_enabled,
             strm_enabled,
         }
+    }
+
+    fn with_source(mut self, source: PathSource, paths: Option<&AltmountPaths>) -> Self {
+        if source == PathSource::Decypharr {
+            self.decypharr_mount = paths
+                .map(|p| p.mount_dir.trim_end_matches('/').to_owned())
+                .filter(|p| !p.is_empty());
+        }
+        self
     }
 
     /// Resolves a symlink at `path` with target `text` against `legacy_paths`, ignoring
@@ -121,6 +133,14 @@ impl AltmountMatcher {
             let vpath = vpath.trim_matches('/');
             if vpath.is_empty() || vpath.starts_with(".ids/") || vpath == ".ids" {
                 return None;
+            }
+            // /nzbs is native on the new mount. Only old Decypharr symlinks
+            // get this alias, never VFS lookups or unrelated debrid targets.
+            if self.decypharr_mount.as_ref() == Some(mount)
+                && let Some(rest) = vpath.strip_prefix("nzbs/")
+                && let Some(&item) = self.legacy_paths.get(&format!("__all__/{rest}"))
+            {
+                return Some(item);
             }
             if let Some(&item) = self.legacy_paths.get(vpath) {
                 return Some(item);
@@ -282,7 +302,7 @@ fn normalize_virtual_path(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// Resolves both native infinidysk pointers and active altmount legacy pointers.
+/// Resolves native infinidysk pointers and active imported pointers.
 /// Used by Arr reconciliation (`adopt_linked`) and maintenance pointer protection.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct PointerResolver {
@@ -293,7 +313,15 @@ pub(crate) struct PointerResolver {
 impl PointerResolver {
     pub(crate) async fn load(db: &Db, settings: &Settings) -> Result<Self, String> {
         let mut dirs = mount_dirs(db, settings).await;
-        let paths_state: Option<AltmountPaths> = try_stored(db, ALTMOUNT_PATHS_KEY).await?;
+        let decypharr: Option<AltmountPaths> = try_stored(db, DECYPHARR_PATHS_KEY).await?;
+        let (source, paths_state) = if decypharr.is_some() {
+            (PathSource::Decypharr, decypharr)
+        } else {
+            (
+                PathSource::Altmount,
+                try_stored(db, ALTMOUNT_PATHS_KEY).await?,
+            )
+        };
         let strm_state: Option<AltmountStrm> = try_stored(db, ALTMOUNT_STRM_KEY).await?;
         let paths_enabled = paths_state.is_some();
         let strm_enabled = strm_state
@@ -310,16 +338,19 @@ impl PointerResolver {
             let legacy_paths: HashMap<String, ItemId> = db
                 .legacy_path_entries()
                 .await
-                .map_err(|e| format!("could not load altmount legacy_paths: {e}"))?
+                .map_err(|e| format!("could not load imported legacy_paths: {e}"))?
                 .into_iter()
                 .collect();
-            Some(AltmountMatcher::new(
-                dirs.clone(),
-                strm_state.map_or_else(Vec::new, |s| s.key_hashes),
-                legacy_paths,
-                paths_enabled,
-                strm_enabled,
-            ))
+            Some(
+                AltmountMatcher::new(
+                    dirs.clone(),
+                    strm_state.map_or_else(Vec::new, |s| s.key_hashes),
+                    legacy_paths,
+                    paths_enabled,
+                    strm_enabled,
+                )
+                .with_source(source, paths_state.as_ref()),
+            )
         } else {
             None
         };
@@ -330,7 +361,7 @@ impl PointerResolver {
     }
 
     /// The item pointed to by `path`, checking native pointers first and then active
-    /// altmount symlinks / STRM files.
+    /// imported symlinks / STRM files.
     pub(crate) fn pointed(&self, path: &Path) -> Option<ItemId> {
         if let Some(item) = super::pointed(path, &self.mount_dirs) {
             return Some(item);
@@ -345,9 +376,9 @@ impl PointerResolver {
         }
     }
 
-    /// Resolves an altmount symlink target directly (for maintenance walks that already
+    /// Resolves an imported symlink target directly (for maintenance walks that already
     /// called `read_link`).
-    pub(crate) fn altmount_link(&self, path: &Path, target: &str) -> Option<ItemId> {
+    pub(crate) fn imported_link(&self, path: &Path, target: &str) -> Option<ItemId> {
         self.altmount.as_ref()?.match_symlink(path, target)
     }
 
@@ -377,6 +408,9 @@ async fn walk_altmount(
     let (dir, matcher, skip) = (PathBuf::from(root), matcher.clone(), skip.to_vec());
     gates
         .run(Path::new(root), move |progress| {
+            if matcher.decypharr_mount.is_some() && !fs::symlink_metadata(&dir)?.is_dir() {
+                return Err(io::Error::other("library root is not a directory"));
+            }
             let mut out = AltmountWalk::default();
             walk_dir(&dir, &matcher, &skip, &mut out, progress).map(|()| out)
         })
@@ -453,14 +487,14 @@ impl Library {
         let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
-            flush_altmount_paths(&self.parts.db, &uses).await;
+            flush_imported_paths(&self.parts.db, &uses, self.parts.path_source).await;
         }
         if self.altmount_paths_accepted()
             && self.altmount_paths_sweep.load(Ordering::Acquire) == SWEEP_VERIFIED
             && let Ok(Some(state)) =
-                try_stored::<AltmountPaths>(&self.parts.db, ALTMOUNT_PATHS_KEY).await
+                try_stored::<AltmountPaths>(&self.parts.db, self.parts.path_source.key()).await
             && let Ok(Some(sweep)) =
-                try_stored::<Sweep>(&self.parts.db, ALTMOUNT_PATHS_SWEEP_KEY).await
+                try_stored::<Sweep>(&self.parts.db, self.parts.path_source.sweep_key()).await
             && sweep
                 .clean_ms
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
@@ -477,12 +511,12 @@ impl Library {
             {
                 if self.finish_retire_altmount_paths(&counter).await.is_ok() {
                     info!(
-                        "retired altmount legacy symlink paths: no library symlink and no playback used them for 7 days"
+                        "retired imported symlink paths: no library symlink and no playback used them for 7 days"
                     );
                 }
             } else {
                 // A hit was admitted concurrently; flush it so last_used_ms resets the clock.
-                flush_altmount_paths(&self.parts.db, &counter).await;
+                flush_imported_paths(&self.parts.db, &counter, self.parts.path_source).await;
             }
         }
         if let Some(uses) = self.altmount_strm_uses() {
@@ -534,7 +568,7 @@ impl Library {
             .map(|s| std::sync::Arc::clone(&s.uses))
     }
 
-    /// Removes the altmount symlink flag, then stops accepting path-based symlinks, and
+    /// Removes the imported symlink flag, then stops accepting path-based symlinks, and
     /// clears `legacy_paths` if altmount STRM compatibility is already retired. A failed
     /// save restores hit admission so a restart does not bring back a stop reported done.
     pub(super) async fn retire_altmount_paths(&self) -> Result<(), infinidysk_db::Error> {
@@ -549,7 +583,13 @@ impl Library {
         } else {
             self.parts
                 .db
-                .write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_PATHS_SWEEP_KEY])
+                .write_config(
+                    &[],
+                    &[
+                        self.parts.path_source.key(),
+                        self.parts.path_source.sweep_key(),
+                    ],
+                )
                 .await?;
             self.maybe_clear_legacy_paths().await;
             Ok(())
@@ -564,10 +604,16 @@ impl Library {
         if let Err(error) = self
             .parts
             .db
-            .write_config(&[], &[ALTMOUNT_PATHS_KEY, ALTMOUNT_PATHS_SWEEP_KEY])
+            .write_config(
+                &[],
+                &[
+                    self.parts.path_source.key(),
+                    self.parts.path_source.sweep_key(),
+                ],
+            )
             .await
         {
-            warn!(reason = %error, "could not save retired altmount symlink state");
+            warn!(reason = %error, "could not save retired imported symlink state");
             return Err(error);
         }
         retired.keep();
@@ -579,7 +625,7 @@ impl Library {
     }
 
     /// Removes the altmount STRM flag, then stops accepting `/api/files/stream` STRM URLs,
-    /// and clears `legacy_paths` if altmount symlink compatibility is already retired. A
+    /// and clears `legacy_paths` if imported symlink compatibility is already retired. A
     /// failed save restores hit admission so a restart does not bring back a stop reported done.
     pub(super) async fn retire_altmount_strm(&self) -> Result<(), infinidysk_db::Error> {
         let _uses = ALTMOUNT_USES.lock().await;
@@ -636,9 +682,9 @@ impl Library {
         // Double-check DB flags so we never delete `legacy_paths` while either flag exists.
         match self.parts.db.config().await {
             Ok(cfg)
-                if cfg
-                    .iter()
-                    .any(|(k, _)| k == ALTMOUNT_PATHS_KEY || k == ALTMOUNT_STRM_KEY) =>
+                if cfg.iter().any(|(k, _)| {
+                    k == ALTMOUNT_PATHS_KEY || k == DECYPHARR_PATHS_KEY || k == ALTMOUNT_STRM_KEY
+                }) =>
             {
                 self.altmount_cleanup.store(false, Ordering::Relaxed);
                 return;
@@ -646,7 +692,7 @@ impl Library {
             Ok(_) => {}
             Err(error) => {
                 self.altmount_cleanup.store(true, Ordering::Relaxed);
-                warn!(reason = %error, "could not verify altmount flags before clearing legacy_paths");
+                warn!(reason = %error, "could not verify import flags before clearing legacy_paths");
                 return;
             }
         }
@@ -656,13 +702,13 @@ impl Library {
                 if rows > 0 {
                     info!(
                         rows,
-                        "cleared altmount legacy_paths after both compatibility flags retired"
+                        "cleared legacy_paths after both compatibility flags retired"
                     );
                 }
             }
             Err(error) => {
                 self.altmount_cleanup.store(true, Ordering::Relaxed);
-                warn!(reason = %error, "could not clear altmount legacy_paths");
+                warn!(reason = %error, "could not clear legacy_paths");
             }
         }
     }
@@ -675,9 +721,12 @@ impl Library {
         if !self.altmount_paths_accepted() {
             return None;
         }
-        let state: AltmountPaths = self.stored(ALTMOUNT_PATHS_KEY).await.unwrap_or_default();
+        let state: AltmountPaths = self
+            .stored(self.parts.path_source.key())
+            .await
+            .unwrap_or_default();
         let sweep: Sweep = self
-            .stored(ALTMOUNT_PATHS_SWEEP_KEY)
+            .stored(self.parts.path_source.sweep_key())
             .await
             .unwrap_or_default();
         let guard_state = self.altmount_paths_sweep.load(Ordering::Acquire);
@@ -747,7 +796,7 @@ impl Library {
         })
     }
 
-    /// Resets `next_ms` on active altmount sweeps so a manual library check runs them right
+    /// Resets `next_ms` on active imported pointer sweeps so a manual library check runs them right
     /// away without waiting 24 hours. Uses atomic `update_config_entry` so retired sweep
     /// keys are never resurrected, and bumps `altmount_wake_gen` so an in-flight sweep
     /// preserves this request when it finishes.
@@ -756,7 +805,10 @@ impl Library {
         let _guard = self.altmount.lock().await;
         self.altmount_wake_gen.fetch_add(1, Ordering::AcqRel);
         for (active, key) in [
-            (self.altmount_paths_accepted(), ALTMOUNT_PATHS_SWEEP_KEY),
+            (
+                self.altmount_paths_accepted(),
+                self.parts.path_source.sweep_key(),
+            ),
             (self.altmount_strm_accepted(), ALTMOUNT_STRM_SWEEP_KEY),
         ] {
             if !active {
@@ -772,12 +824,12 @@ impl Library {
                 })
                 .await
             {
-                warn!(reason = %error, key, "could not reset altmount sweep schedule");
+                warn!(reason = %error, key, "could not reset imported pointer sweep schedule");
             }
         }
     }
 
-    /// Rewrites altmount symlinks to `/.ids` and altmount `.strm` files to native signed
+    /// Rewrites imported symlinks to `/.ids` and altmount `.strm` files to native signed
     /// URLs in place while nothing streams or imports, sharing one walk per folder when
     /// both sweeps are due.
     pub(super) async fn sweep_altmount(&self, cancel: &CancellationToken) {
@@ -791,7 +843,7 @@ impl Library {
         let paths_guard = self.altmount_paths_sweep.load(Ordering::Acquire);
         let strm_guard = self.altmount_strm_sweep.load(Ordering::Acquire);
         let mut paths_state: Sweep = if paths_on {
-            self.stored(ALTMOUNT_PATHS_SWEEP_KEY)
+            self.stored(self.parts.path_source.sweep_key())
                 .await
                 .unwrap_or_default()
         } else {
@@ -827,7 +879,7 @@ impl Library {
         let settings = self.settings().await;
         let target = Target::of(&settings);
         let paths_cfg: Option<AltmountPaths> = if paths_due {
-            match try_stored::<AltmountPaths>(&self.parts.db, ALTMOUNT_PATHS_KEY).await {
+            match try_stored::<AltmountPaths>(&self.parts.db, self.parts.path_source.key()).await {
                 Ok(Some(cfg)) => Some(cfg),
                 Ok(None) => {
                     // Retired concurrently or missing while runtime is active: do not mark clean.
@@ -835,7 +887,7 @@ impl Library {
                     None
                 }
                 Err(reason) => {
-                    warn!(%reason, "could not read altmount symlink config; deferring symlink sweep");
+                    warn!(%reason, "could not read imported symlink config; deferring symlink sweep");
                     paths_due = false;
                     self.defer_altmount_sweeps(
                         true,
@@ -884,7 +936,7 @@ impl Library {
         let legacy_map: HashMap<String, ItemId> = match self.parts.db.legacy_path_entries().await {
             Ok(entries) => entries.into_iter().collect(),
             Err(error) => {
-                warn!(reason = %error, "could not read legacy_paths for altmount sweep");
+                warn!(reason = %error, "could not read legacy_paths for imported pointer sweep");
                 return;
             }
         };
@@ -944,7 +996,8 @@ impl Library {
             legacy_map,
             paths_due,
             strm_due,
-        );
+        )
+        .with_source(self.parts.path_source, paths_cfg.as_ref());
 
         let paths_resumed = !paths_state.positions.is_empty();
         let strm_resumed = !strm_state.positions.is_empty();
@@ -1038,7 +1091,7 @@ impl Library {
                             if !warned_mount_pending {
                                 warn!(
                                     reason = "destination mount is not ready",
-                                    "deferring altmount symlink rewrites until the mount is up"
+                                    "deferring imported symlink rewrites until the mount is up"
                                 );
                                 warned_mount_pending = true;
                             }
@@ -1061,7 +1114,7 @@ impl Library {
                             Ok(Some(_)) => {}
                             Ok(None) => continue,
                             Err(error) => {
-                                warn!(reason = %error, "could not read item during altmount symlink sweep");
+                                warn!(reason = %error, "could not read item during imported symlink sweep");
                                 continue;
                             }
                         }
@@ -1096,7 +1149,7 @@ impl Library {
                                 return;
                             }
                             Err(Gated::Failed(reason)) => {
-                                warn!(path = %path.display(), %reason, "could not rewrite altmount symlink");
+                                warn!(path = %path.display(), %reason, "could not rewrite imported symlink");
                             }
                         }
                         if checked {
@@ -1229,7 +1282,7 @@ impl Library {
             finish_altmount_sweep(
                 &mut paths_state,
                 SweepOutcome {
-                    label: "altmount legacy symlinks",
+                    label: "imported symlinks",
                     absent,
                     no_library_dirs,
                     unread,
@@ -1305,7 +1358,7 @@ impl Library {
             return false;
         }
         self.persist_altmount_sweep(
-            ALTMOUNT_PATHS_SWEEP_KEY,
+            self.parts.path_source.sweep_key(),
             paths_state,
             &self.altmount_paths_sweep,
             woken,
@@ -1350,7 +1403,7 @@ impl Library {
         let woken = self.altmount_wake_gen.load(Ordering::Acquire) != wake_gen;
         if paths_due && self.altmount_paths_accepted() {
             self.persist_altmount_sweep(
-                ALTMOUNT_PATHS_SWEEP_KEY,
+                self.parts.path_source.sweep_key(),
                 paths_state,
                 &self.altmount_paths_sweep,
                 woken,
@@ -1448,6 +1501,7 @@ fn finish_altmount_sweep(state: &mut Sweep, outcome: SweepOutcome<'_>) {
 /// Options for reversing swept pointers back to altmount's format (`import-rollback`).
 #[derive(Clone, Debug, Default)]
 pub struct RollbackOptions {
+    pub(crate) source: PathSource,
     pub dry_run: bool,
     /// Optional raw altmount API key or pre-hashed `download_key` (`sha256(api_key)`).
     pub altmount_key: Option<String>,
@@ -1464,6 +1518,7 @@ pub struct RollbackOptions {
 /// Summary of a reverse-rewrite rollback run (contains no secrets or media titles).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct RollbackReport {
+    source: PathSource,
     pub dry_run: bool,
     pub symlinks_restored: u64,
     pub strms_restored: u64,
@@ -1486,7 +1541,8 @@ impl std::fmt::Display for RollbackReport {
         };
         writeln!(
             f,
-            "altmount rollback ({}):",
+            "{} rollback ({}):",
+            self.source.name(),
             if self.dry_run { "dry run" } else { "applied" }
         )?;
         writeln!(f, "  symlinks {verb}: {}", self.symlinks_restored)?;
@@ -1501,7 +1557,8 @@ impl std::fmt::Display for RollbackReport {
         if self.skipped_unmapped > 0 {
             writeln!(
                 f,
-                "  skipped (not imported from altmount): {}",
+                "  skipped (not imported from {}): {}",
+                self.source.name(),
                 self.skipped_unmapped
             )?;
         }
@@ -1527,15 +1584,22 @@ impl std::fmt::Display for RollbackReport {
 
 /// Rebuilds `<old mount dir>/<virtual_path>` symlinks and old altmount `/api/files/stream`
 /// `.strm` files from `legacy_paths` and the saved altmount compatibility flags.
-pub async fn rollback_altmount(
+pub async fn rollback_imported(
     db: &Db,
     settings: &Settings,
     opts: &RollbackOptions,
 ) -> anyhow::Result<RollbackReport> {
+    let decypharr = opts.source == PathSource::Decypharr;
+    let config = db.config().await?;
+    anyhow::ensure!(
+        opts.source == PathSource::from_config(&config),
+        "no active symlink mappings for this rollback target"
+    );
     let entries = db.legacy_path_entries().await?;
     anyhow::ensure!(
         !entries.is_empty(),
-        "no altmount legacy_paths remain in the database; rollback is only available before both altmount compatibility flags retire"
+        "no {} legacy_paths remain in the database. Rollback requires active compatibility mappings",
+        opts.source.name()
     );
     let mut by_item: HashMap<ItemId, Vec<String>> = HashMap::new();
     for (vpath, item) in entries {
@@ -1546,7 +1610,9 @@ pub async fn rollback_altmount(
         paths.dedup();
     }
 
-    let paths_cfg: Option<AltmountPaths> = stored(db, ALTMOUNT_PATHS_KEY).await;
+    let paths_cfg: Option<AltmountPaths> = try_stored(db, opts.source.key())
+        .await
+        .map_err(anyhow::Error::msg)?;
     let strm_cfg: Option<AltmountStrm> = stored(db, ALTMOUNT_STRM_KEY).await;
 
     let old_mount_dir: Option<String> = paths_cfg
@@ -1554,6 +1620,10 @@ pub async fn rollback_altmount(
         .map(|p| p.mount_dir.trim_end_matches('/').to_owned())
         .filter(|m| !m.is_empty());
 
+    anyhow::ensure!(
+        !decypharr || old_mount_dir.is_some(),
+        "Decypharr rollback needs the original mount path"
+    );
     let mut known_mounts = mount_dirs(db, settings).await;
     if let Some(m) = &old_mount_dir {
         known_mounts.push(m.clone());
@@ -1598,6 +1668,7 @@ pub async fn rollback_altmount(
     // Pass 1: discover every native pointer under the library roots (confined, no dir symlinks).
     let mut plan: Vec<RollbackOp> = Vec::new();
     let mut report = RollbackReport {
+        source: opts.source,
         dry_run: opts.dry_run,
         ..RollbackReport::default()
     };
@@ -1605,7 +1676,11 @@ pub async fn rollback_altmount(
     let mut needs_strm_key = false;
 
     for root in &roots {
-        match fs::metadata(root) {
+        match if decypharr {
+            fs::symlink_metadata(root)
+        } else {
+            fs::metadata(root)
+        } {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => anyhow::bail!("library folder {} is not a directory", root.display()),
             Err(e) => anyhow::bail!("library folder {}: {e}", root.display()),
@@ -1614,7 +1689,7 @@ pub async fn rollback_altmount(
     // The forward sweep rewrote STRM files in the completed STRM directory too. It is a
     // walk root of its own; a nested one is skipped by the library walk, so it is read once.
     let mut walks: Vec<(PathBuf, bool)> = roots.iter().map(|r| (r.clone(), false)).collect();
-    if opts.library_dirs.is_empty() && !settings.imports.strm_dir.is_empty() {
+    if !decypharr && opts.library_dirs.is_empty() && !settings.imports.strm_dir.is_empty() {
         let strm_dir = PathBuf::from(&settings.imports.strm_dir);
         match fs::metadata(&strm_dir) {
             Ok(meta) if meta.is_dir() => {
@@ -1635,7 +1710,7 @@ pub async fn rollback_altmount(
 
     for (root, strm_only) in &walks {
         let mut files = Vec::new();
-        collect_native_pointers(root, &known, *strm_only, &mut files)?;
+        collect_native_pointers(root, &known, *strm_only, !decypharr, &mut files)?;
         for (path, pointer, item) in files {
             let Some(vpaths) = by_item.get(&item) else {
                 report.skipped_unmapped += 1;
@@ -1885,6 +1960,7 @@ fn collect_native_pointers(
     dir: &Path,
     known: &super::Known,
     strm_only: bool,
+    include_strm: bool,
     out: &mut Vec<(PathBuf, Pointer, ItemId)>,
 ) -> io::Result<()> {
     let mut paths = Vec::new();
@@ -1902,7 +1978,7 @@ fn collect_native_pointers(
             Err(e) => return Err(e),
         };
         if meta.is_dir() {
-            collect_native_pointers(&path, known, strm_only, out)?;
+            collect_native_pointers(&path, known, strm_only, include_strm, out)?;
         } else if meta.file_type().is_symlink() {
             if strm_only {
                 continue;
@@ -1911,7 +1987,8 @@ fn collect_native_pointers(
             if let Some(item) = link_item(&path, &text, known) {
                 out.push((path, Pointer::Link(text), item));
             }
-        } else if meta.is_file()
+        } else if include_strm
+            && meta.is_file()
             && meta.len() <= MAX_STRM_BYTES
             && path
                 .extension()
@@ -2192,6 +2269,7 @@ mod tests {
                 }),
             });
             let library = Library::load(Parts {
+                path_source: PathSource::Altmount,
                 db: db.clone(),
                 vfs: Arc::clone(&vfs),
                 handoff,
@@ -2228,6 +2306,89 @@ mod tests {
                 .unwrap();
             item
         }
+    }
+
+    #[tokio::test]
+    async fn decypharr_sweep_rewrites_only_imported_links_and_rolls_back_to_all() {
+        let h = Harness::new("", None, None).await;
+        let item = h.add_item("1.mkv", "__all__/100/1.mkv").await;
+        let state = serde_json::to_string(&AltmountPaths {
+            mount_dir: h.old_mount_dir.display().to_string(),
+            ..AltmountPaths::default()
+        })
+        .unwrap();
+        h.db.write_config(&[(DECYPHARR_PATHS_KEY, &state)], &[])
+            .await
+            .unwrap();
+        let (source, paths) = crate::upgrade::imported_paths(&h.db).await.unwrap();
+        assert_eq!(source, PathSource::Decypharr);
+        let (uses, saver) = paths.unwrap();
+        h.vfs.set_legacy_paths(Some(uses));
+        let library = Library::load(Parts {
+            path_source: source,
+            ..h.library.parts
+        })
+        .await;
+        library.tick_altmount(now_ms()).await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
+        assert!(h.vfs.lookup("/__all__/100/1.mkv").await.unwrap().is_some());
+        assert!(h.vfs.lookup("/nzbs/100/1.mkv").await.unwrap().is_none());
+        let settings = h.config.read().await.settings().clone();
+        let resolver = PointerResolver::load(&h.db, &settings).await.unwrap();
+        let canonical = h.old_mount_dir.join("__all__/100/1.mkv");
+        let old = h.old_mount_dir.join("nzbs/100/1.mkv");
+        let new = h.mount_dir.join("nzbs/100/1.mkv");
+        let debrid = h.old_mount_dir.join("__all__/100/2.mkv");
+        let link = h.lib_dir.join("1.mkv");
+        let other = h.lib_dir.join("2.mkv");
+        let native = h.lib_dir.join("3.mkv");
+        symlink(&old, &link).unwrap();
+        symlink(&debrid, &other).unwrap();
+        symlink(&new, &native).unwrap();
+        assert_eq!(resolver.pointed(&link), Some(item.id));
+        assert_eq!(
+            resolver.imported_link(&link, old.to_str().unwrap()),
+            Some(item.id)
+        );
+        assert_eq!(resolver.pointed(&native), None);
+        assert_eq!(resolver.pointed(&other), None);
+        let cancel = CancellationToken::new();
+        library.sweep_altmount(&cancel).await;
+        let rewritten = fs::read_link(&link).unwrap();
+        assert!(rewritten.starts_with(h.mount_dir.join(".ids")));
+        assert_eq!(fs::read_link(&other).unwrap(), debrid);
+        assert_eq!(fs::read_link(&native).unwrap(), new);
+        let view = library.view().await.ok().unwrap();
+        assert!(view.altmount_paths.is_none());
+        let paths = view.decypharr_paths.unwrap();
+        assert_eq!((paths.uses, paths.rewritten), (1, 1));
+        let mut opts = RollbackOptions {
+            source: PathSource::Decypharr,
+            dry_run: true,
+            ..RollbackOptions::default()
+        };
+        assert_eq!(
+            rollback_imported(&h.db, &settings, &opts)
+                .await
+                .unwrap()
+                .symlinks_restored,
+            1
+        );
+        assert_eq!(fs::read_link(&link).unwrap(), rewritten);
+        opts.dry_run = false;
+        rollback_imported(&h.db, &settings, &opts).await.unwrap();
+        assert_eq!(fs::read_link(&link).unwrap(), canonical);
+        library.wake_altmount_sweeps().await;
+        library.sweep_altmount(&cancel).await;
+        library.wake_altmount_sweeps().await;
+        library.sweep_altmount(&cancel).await;
+        let now = now_ms();
+        library.tick_altmount(now).await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
+        library.tick_altmount(now + GRACE_MS + 1).await;
+        assert!(!h.db.has_legacy_paths().await.unwrap());
+        assert!(!h.vfs.legacy_paths_enabled());
+        saver.finish(std::time::Duration::from_secs(5)).await;
     }
 
     #[tokio::test]
@@ -2435,7 +2596,7 @@ mod tests {
         symlink(&native_target, &native_link).unwrap();
 
         // Wrong key must fail before mutating anything.
-        let bad = rollback_altmount(
+        let bad = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
@@ -2448,7 +2609,7 @@ mod tests {
         assert!(bad.to_string().contains("does not match"), "{bad}");
 
         // Dry run counts restored pointers without modifying disk.
-        let dry = rollback_altmount(
+        let dry = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
@@ -2474,7 +2635,7 @@ mod tests {
         );
 
         // Real rollback with raw API key restores both symlinks and the STRM file.
-        let applied = rollback_altmount(
+        let applied = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
@@ -2589,7 +2750,7 @@ mod tests {
         assert!(!h.db.has_legacy_paths().await.unwrap());
 
         let settings = h.config.read().await.settings().clone();
-        let err = rollback_altmount(&h.db, &settings, &RollbackOptions::default())
+        let err = rollback_imported(&h.db, &settings, &RollbackOptions::default())
             .await
             .unwrap_err();
         assert!(
@@ -2672,7 +2833,7 @@ mod tests {
         let mut settings = h.config.read().await.settings().clone();
         // Missing completed STRM directory is allowed (nothing to roll back there).
         settings.imports.strm_dir = h.tmp.path().join("absent-strm").display().to_string();
-        let report = rollback_altmount(
+        let report = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
@@ -2693,7 +2854,7 @@ mod tests {
         // Root bypasses mode 000; only assert when the OS actually denies metadata access.
         if fs::metadata(&nested_strm).is_err() {
             settings.imports.strm_dir = nested_strm.display().to_string();
-            let err = rollback_altmount(
+            let err = rollback_imported(
                 &h.db,
                 &settings,
                 &RollbackOptions {
@@ -2741,7 +2902,7 @@ mod tests {
             &link,
         )
         .unwrap();
-        let err = rollback_altmount(
+        let err = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
@@ -2772,7 +2933,7 @@ mod tests {
             ),
         )
         .unwrap();
-        let applied = rollback_altmount(
+        let applied = rollback_imported(
             &h.db,
             &settings,
             &RollbackOptions {
