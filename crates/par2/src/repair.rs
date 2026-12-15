@@ -559,7 +559,8 @@ impl<'a> Rank<'a> {
     }
 
     /// `true` when `exponent` is linearly independent of `self` plus `extra` exponents,
-    /// without modifying `self`. Stores only the reduced `extra` rows, never a copy of the
+    /// without modifying `self`. The caller admits each pending row only if independent
+    /// of the basis and all preceding pending rows. Stores only the reduced `extra` rows, never a copy of the
     /// basis, and refuses with [`Error::Memory`] when they need more than `limit` bytes.
     /// An exponent already dependent on the basis, or equal (mod 65535) to an `extra`
     /// exponent, is reported dependent before the memory check, without allocating.
@@ -580,6 +581,11 @@ impl<'a> Rank<'a> {
             return Ok(false);
         }
         let count = self.missing.len();
+        // Pending rows already span the missing inputs. Still track the payload
+        // digest in the caller, but no preview space is needed to reject this row.
+        if extra.len() == count - self.pivots.len() {
+            return Ok(false);
+        }
         let rows = extra.len().min(count - self.pivots.len());
         let required = Self::preview_bytes(count, rows).ok_or(Error::Memory {
             required: usize::MAX,
@@ -834,6 +840,10 @@ mod tests {
         // Dependent on the basis alone.
         assert_eq!(
             rank.is_independent_with([1, 2].into_iter(), 65_535, 0, &never),
+            Ok(false)
+        );
+        assert_eq!(
+            rank.is_independent_with([1, 2, 3].into_iter(), 4, 0, &never),
             Ok(false)
         );
         // A row that needs the reduced extra rows still asks for memory.

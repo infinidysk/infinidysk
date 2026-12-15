@@ -182,9 +182,10 @@ impl RescanBudget {
     /// Admits a large dependent shadow discard that may hash up to `len` bytes, keeping all
     /// in-flight discard hashing within the same O(n) allowance as failed MD5 checks.
     /// Uses its own counter so a refused discard never blocks an independent target row.
-    fn admit_discard(&mut self, len: usize) -> bool {
-        let budget = self
-            .max_end
+    fn admit_discard(&mut self, start: usize, len: usize) -> bool {
+        // A forged outer length must not enlarge the allowance for overlapping rows.
+        let budget = start
+            .saturating_add(len)
             .saturating_mul(FAILED_HASH_FACTOR)
             .saturating_add(FAILED_HASH_SLACK);
         if self.discard_hashed.saturating_add(len) > budget {
@@ -805,6 +806,7 @@ const RECOVERY_SCAN_CHUNK: usize = 64 * 1024;
 
 #[derive(Clone, Copy)]
 enum RecoveryError {
+    RescanLimit,
     Overflow(Overflow),
     Conflict,
     Cancelled,
@@ -814,6 +816,7 @@ impl RecoveryError {
     const fn into_error(self) -> Error {
         match self {
             Self::Overflow(overflow) => overflow.into_error(),
+            Self::RescanLimit => Error::Invalid("recovery rescan limit exceeded"),
             Self::Conflict => Error::Invalid("conflicting recovery slices"),
             Self::Cancelled => Error::Cancelled,
         }
@@ -900,32 +903,51 @@ impl ShadowScanner {
         if self.discards.is_empty() || chunk.is_empty() {
             return;
         }
-        // `retained_bytes` no longer sees the taken vector or `kept`, so charge both here.
-        let active = std::mem::take(&mut self.discards);
-        let active_bytes = active.capacity() * size_of::<ShadowDiscard>();
-        let mut kept = Vec::new();
-        for mut discard in active {
+        // Keep the admitted allocation, including while recording finished digests.
+        let mut active = std::mem::take(&mut self.discards);
+        let spare = spare_total.saturating_sub(active.capacity() * size_of::<ShadowDiscard>());
+        active.retain_mut(|discard| {
             let take = chunk.len().min(discard.remaining);
             let piece = &chunk[..take];
             discard.pkt_hasher.update(piece);
             discard.payload_hasher.update(piece);
             discard.remaining -= take;
             if discard.remaining > 0 {
-                kept.push(discard);
-            } else if <[u8; 16]>::from(discard.pkt_hasher.finalize()) == discard.pkt_md5 {
-                let payload_md5: Id = discard.payload_hasher.finalize().into();
-                let discard_bytes = active_bytes + kept.capacity() * size_of::<ShadowDiscard>();
+                return true;
+            }
+            if <[u8; 16]>::from(discard.pkt_hasher.clone().finalize()) == discard.pkt_md5 {
                 self.record_pending_digest(
                     discard.exponent % 65_535,
-                    payload_md5,
+                    discard.payload_hasher.clone().finalize().into(),
                     existing_digests,
-                    spare_total.saturating_sub(discard_bytes),
+                    spare,
                 );
             } else if discard.len > SMALL_PACKET {
                 rescan_budget.record_failure(discard.len);
             }
-        }
-        self.discards = kept;
+            false
+        });
+        self.discards = active;
+    }
+
+    // Only surface refusals if the outer packet fails validation. Otherwise its
+    // contents were never candidates. A skipped digest could hide a conflict.
+    fn admit_discard(
+        &mut self,
+        start: usize,
+        len: usize,
+        spare: usize,
+        budget: &mut RescanBudget,
+    ) -> bool {
+        let error = if len > SMALL_PACKET && !budget.admit_discard(start, len) {
+            RecoveryError::RescanLimit
+        } else if let Err(err) = grow(&mut self.discards, 1, spare) {
+            RecoveryError::Overflow(err)
+        } else {
+            return true;
+        };
+        self.pending_error.get_or_insert(error);
+        false
     }
 
     /// Keeps the first rank-preview memory refusal so a skipped row is not silently lost.
@@ -1117,9 +1139,7 @@ impl ShadowScanner {
                                     fed_discards = offset;
                                 }
                                 let avail = spare_total.saturating_sub(self.retained_bytes());
-                                if grow(&mut self.discards, 1, avail).is_ok()
-                                    && (!large || rescan_budget.admit_discard(pkt_len))
-                                {
+                                if self.admit_discard(start, pkt_len, avail, rescan_budget) {
                                     let pkt_md5: Id =
                                         buf[16..32].try_into().expect("16-byte slice");
                                     let mut pkt_hasher = Md5::new();
@@ -1328,9 +1348,7 @@ impl ShadowScanner {
                     let avail = spare_total
                         .saturating_sub(self.retained_bytes())
                         .saturating_sub(data.capacity());
-                    if grow(&mut self.discards, 1, avail).is_ok()
-                        && (!large || rescan_budget.admit_discard(pkt_len))
-                    {
+                    if self.admit_discard(cand_start, pkt_len, avail, rescan_budget) {
                         let pkt_md5: Id = header68[16..32].try_into().expect("16-byte slice");
                         let mut pkt_hasher = Md5::new();
                         pkt_hasher.update(&header68[32..HEADER + 4]);
@@ -2003,7 +2021,7 @@ impl RecoveryReader {
                             self.scan.pos = 0;
                             self.scan.waiting = false;
                             let mut shadow = Box::new(ShadowScanner::default());
-                            let spare_total = self.spare();
+                            let spare_total = self.spare().saturating_sub(old.capacity());
                             if let Err(err) = shadow.feed(
                                 &old[p + MAGIC.len()..],
                                 stream_start.saturating_add(MAGIC.len()),
@@ -2053,7 +2071,7 @@ impl RecoveryReader {
                 self.scan.pos = 0;
                 self.scan.waiting = false;
                 let mut shadow = Box::new(ShadowScanner::default());
-                let spare_total = self.spare();
+                let spare_total = self.spare().saturating_sub(old.capacity());
                 if let Err(err) = shadow.feed(
                     &old[p + MAGIC.len()..],
                     stream_start.saturating_add(MAGIC.len()),
@@ -2768,7 +2786,10 @@ mod tests {
         let never = || false;
         let mut rank = Rank::new(&missing).expect("missing indices are sorted and in range");
         rank.add_exponent(0, &never).expect("never cancelled");
-        let mut budget = RescanBudget::default();
+        let mut budget = RescanBudget {
+            max_end: usize::MAX,
+            ..RescanBudget::default()
+        };
         let mut shadow = ShadowScanner::default();
         for (i, chunk) in input.chunks(RECOVERY_SCAN_CHUNK).enumerate() {
             let fed = shadow.feed(

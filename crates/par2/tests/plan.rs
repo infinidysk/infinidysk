@@ -1081,3 +1081,38 @@ fn recovery_reader_recovers_target_rows_hidden_inside_corrupt_skip_and_discard_s
         assert_eq!(rows[1].data(), &row_exp1[68..]);
     }
 }
+
+#[test]
+fn shadow_discards_keep_their_admitted_capacity_and_never_hide_conflicts() {
+    use infinidysk_par2::{Error, Rank, RecoveryReader};
+    const SIZE: usize = 131_072;
+    let set = [3; 16];
+    let first = packet(set, b"PAR 2.0\0RecvSlic", &vec![0; SIZE + 4]);
+    let outer = packet([4; 16], b"PAR 2.0\0RecvSlic", &vec![0; 2 * SIZE + 4]);
+    let mut changed = first.clone();
+    changed[68] ^= 1;
+    rehash(&mut changed);
+    for spare in [200, 512, 4096] {
+        let limit = SIZE + spare;
+        let mut rank = Rank::new(&[0, 1]).unwrap();
+        let mut reader = RecoveryReader::new(set, SIZE, &Reader::default(), limit).unwrap();
+        for chunk in [&first[..68], &first[68..]] {
+            reader
+                .push_retained(chunk, limit, &mut rank, &|| false)
+                .unwrap();
+        }
+        reader.end_volume(&mut rank, &|| false).unwrap();
+        for chunk in [&outer[..68], &changed[..69], &changed[69..]] {
+            reader
+                .push_retained(chunk, limit, &mut rank, &|| false)
+                .unwrap();
+            assert!(reader.retained_bytes() <= limit);
+        }
+        let err = reader.end_volume(&mut rank, &|| false).unwrap_err();
+        if spare == 200 {
+            assert!(matches!(err, Error::Memory { .. }));
+        } else {
+            assert_eq!(err, Error::Invalid("conflicting recovery slices"));
+        }
+    }
+}
