@@ -56,6 +56,9 @@ pub(super) struct DiskCacheStatus {
     /// Still indexing files an earlier run left; the sizes grow meanwhile.
     indexing: bool,
     used_bytes: u64,
+    protected_bytes: u64,
+    committed_bytes: u64,
+    available_bytes: u64,
     segments: u64,
     /// The size limit, lowered so the volume keeps 1 GB free.
     capacity_bytes: u64,
@@ -86,6 +89,9 @@ pub(super) async fn get_status(State(admin): State<Arc<Admin>>) -> Json<Status> 
             reason: None,
             indexing: d.indexing,
             used_bytes: d.bytes,
+            protected_bytes: d.protected_bytes,
+            committed_bytes: d.committed_bytes,
+            available_bytes: d.capacity.saturating_sub(d.committed_bytes),
             segments: d.items,
             capacity_bytes: d.capacity,
             limit_bytes: d.limit,

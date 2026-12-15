@@ -7,11 +7,12 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use infinidysk_core::ItemId;
+use infinidysk_core::{BlobId, ItemId};
 use infinidysk_db::{
     repair::Owner,
     repair_jobs::{DAMAGED, EXHAUSTED, Job},
 };
+use infinidysk_vfs::Vfs;
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -23,6 +24,7 @@ pub struct Par2Job {
     id: Uuid,
     state: &'static str,
     reason: String,
+    refresh_pending: bool,
     attempts: i32,
     verify_only: bool,
     transferred_bytes: i64,
@@ -57,6 +59,7 @@ impl From<Job> for Par2Job {
                 _ => "failed",
             },
             reason: job.reason,
+            refresh_pending: false,
             attempts: job.attempts,
             verify_only: job.verify_only,
             transferred_bytes: job.transferred_bytes,
@@ -81,24 +84,45 @@ impl From<Job> for Par2Job {
     }
 }
 
+const WAITING: &str = "Waiting for the FUSE mount to refresh.";
+
+// An uncertain commit also needs invalidation. Preserve its error and never
+// describe a failed attempt as a saved repair.
+pub(super) fn job_status(vfs: &Vfs, job: Job) -> Par2Job {
+    let nzb = job.nzb_blob;
+    let mut view = Par2Job::from(job);
+    if !view.verify_only && nzb.is_some_and(|id| vfs.repair_refresh_pending(BlobId(id))) {
+        view.refresh_pending = true;
+        if matches!(view.state, "verified" | "repaired") {
+            // Keep the verified scope, such as missing slice checksums.
+            view.reason = if view.reason.is_empty() {
+                format!("Repair saved. {WAITING}")
+            } else {
+                format!("Repair saved. {WAITING} {}", view.reason)
+            };
+        } else {
+            view.reason = format!("{WAITING} {}", view.reason);
+        }
+    }
+    view
+}
+
 #[derive(Serialize, ToSchema)]
 pub struct Par2Status {
     enabled: bool,
     repair: Option<Par2Job>,
     verification: Option<Par2Job>,
+    /// A saved repair still waits for the FUSE mount to refresh, even when
+    /// `repair` is absent because its coverage is stale. Repairs wait for it.
+    refresh_pending: bool,
 }
 
-async fn owner(admin: &Admin, id: Uuid) -> Result<Owner, Fail> {
-    let item = admin
-        .queue
-        .db()
-        .item(ItemId(id))
-        .await?
-        .ok_or(Fail::NotFound)?;
+async fn owner(db: &infinidysk_db::Db, id: Uuid) -> Result<(Owner, Option<BlobId>), Fail> {
+    let item = db.item(ItemId(id)).await?.ok_or(Fail::NotFound)?;
     if item.meta_blob.is_none() {
         return Err(Fail::Bad("Only files support PAR2 work.".into()));
     }
-    Ok(Owner::Item(item.id))
+    Ok((Owner::Item(item.id), item.nzb_blob))
 }
 
 /// The PAR2 repair and verification jobs of one file.
@@ -108,21 +132,56 @@ pub async fn get_par2_status(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Par2Status>, Fail> {
-    let owner = owner(&admin, id).await?;
-    let db = admin.queue.db();
-    Ok(Json(Par2Status {
+    par2_status(admin.queue.db(), &admin.vfs, id)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn par2_status(
+    db: &infinidysk_db::Db,
+    vfs: &Vfs,
+    id: Uuid,
+) -> Result<Par2Status, Fail> {
+    let (owner, nzb) = owner(db, id).await?;
+    Ok(Par2Status {
         enabled: infinidysk_core::experiment("par2-repair"),
-        repair: db.par2_result(owner, false).await?.map(Into::into),
+        repair: db
+            .par2_result(owner, false)
+            .await?
+            .map(|job| job_status(vfs, job)),
         verification: db.par2_result(owner, true).await?.map(Into::into),
-    }))
+        refresh_pending: nzb.is_some_and(|nzb| vfs.repair_refresh_pending(nzb)),
+    })
 }
 
 async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fail> {
-    let owner = owner(admin, id).await?;
     if !infinidysk_core::experiment("par2-repair") {
+        // Missing files and directories keep their usual errors when disabled.
+        owner(admin.queue.db(), id).await?;
         return Err(Fail::Conflict(
             "Enable PAR2 repair in Settings → Experiments and restart first.".into(),
         ));
+    }
+    enqueue(&admin.repairs, &admin.vfs, id, verify).await
+}
+
+pub(super) async fn enqueue(
+    repairs: &super::Repairs,
+    vfs: &Vfs,
+    id: Uuid,
+    verify: bool,
+) -> Result<StatusCode, Fail> {
+    // Keep the refresh check and both database writes on the same side
+    // of publication. Verification uses a separate job.
+    let _guard = if verify {
+        None
+    } else {
+        Some(repairs.lifecycle.lock().await)
+    };
+    let db = &repairs.db;
+    let (owner, nzb) = owner(db, id).await?;
+    if !verify && nzb.is_some_and(|nzb| vfs.repair_refresh_pending(nzb)) {
+        return Err(Fail::Conflict(WAITING.to_owned()));
     }
     let full = |error: infinidysk_db::Error| -> Fail {
         match error {
@@ -134,23 +193,12 @@ async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fa
         }
     };
     let now = infinidysk_db::now_ms();
-    let Some(job) = admin
-        .queue
-        .db()
-        .request_par2(owner, verify, now)
-        .await
-        .map_err(full)?
-    else {
+    let Some(job) = db.request_par2(owner, verify, now).await.map_err(full)? else {
         return Err(Fail::Conflict(
             "The file has no original NZB needed for reconstruction.".into(),
         ));
     };
-    admin
-        .queue
-        .db()
-        .restart_par2(job, now)
-        .await
-        .map_err(full)?;
+    db.restart_par2(job, now).await.map_err(full)?;
     Ok(StatusCode::ACCEPTED)
 }
 
@@ -174,14 +222,23 @@ pub async fn post_par2_verify(
     request(&admin, id, true).await
 }
 
+async fn cancel_job(repairs: &super::Repairs, id: Uuid, verify: bool) -> Result<(), Fail> {
+    if verify {
+        return Ok(repairs.db.cancel_par2(id, infinidysk_db::now_ms()).await?);
+    }
+    let published = repairs.lifecycle.lock().await;
+    repairs
+        .db
+        .cancel_unpublished_par2(id, infinidysk_db::now_ms(), *published)
+        .await?;
+    drop(published);
+    Ok(())
+}
+
 async fn cancel(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fail> {
-    let owner = owner(admin, id).await?;
+    let (owner, _) = owner(admin.queue.db(), id).await?;
     if let Some(job) = admin.queue.db().par2_result(owner, verify).await? {
-        admin
-            .queue
-            .db()
-            .cancel_par2(job.id, infinidysk_db::now_ms())
-            .await?;
+        cancel_job(&admin.repairs, job.id, job.verify_only).await?;
     }
     Ok(StatusCode::NO_CONTENT)
 }
@@ -226,10 +283,10 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
         jobs: admin
             .queue
             .db()
-            .par2_jobs()
+            .par2_jobs_with_refresh(&admin.vfs.repair_refreshes())
             .await?
             .into_iter()
-            .map(Into::into)
+            .map(|job| job_status(&admin.vfs, job))
             .collect(),
         storage_used_bytes: admin
             .repairs
@@ -249,11 +306,8 @@ pub async fn delete_par2_job(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode, Fail> {
-    admin
-        .queue
-        .db()
-        .cancel_par2(id, infinidysk_db::now_ms())
-        .await?;
+    let verify = admin.repairs.db.par2_is_verification(id).await?;
+    cancel_job(&admin.repairs, id, verify).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use infinidysk_core::trace::{Event, Step, Trace};
 use infinidysk_core::wait::Watch;
-use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode, Usage};
 use infinidysk_stream::{Layout, Segment, SegmentReader};
 use infinidysk_testkit::{Corpus, Impairment, LoopbackServer};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
@@ -39,13 +39,15 @@ struct Stalled {
     reader: SegmentReader,
     trace: Arc<Trace>,
     watch: Arc<Watch>,
+    started: oneshot::Receiver<()>,
+    healthy_usage: Arc<Usage>,
     // Kept so the silent provider never resumes; servers last as long as the test.
     _held: oneshot::Sender<()>,
     _servers: (LoopbackServer, LoopbackServer),
 }
 
-/// Provider 0 is cold and has one connection, so the whole read-ahead window queues on
-/// it and none of it finishes before the head; provider 1 is warm and idle.
+/// Keep the warm peer unavailable until the target stalls so the initial window
+/// queues behind it on the silent provider's single connection.
 /// [`assert_hedged_while_quiet`] checks that this routing held.
 async fn stalled(silence: Silence) -> Stalled {
     let corpus = Corpus::generate(1025, SEGMENTS, SIZE);
@@ -62,13 +64,14 @@ async fn stalled(silence: Silence) -> Stalled {
         .await
         .unwrap();
     let id = &corpus.articles[TARGET].message_id;
-    let (_, held) = match silence {
+    let (started, held) = match silence {
         Silence::AfterStatus => silent.drop_after_status(id),
         Silence::Midway => silent.drop_midway(id),
         Silence::BeforeTrailer => silent.hold_trailer(id),
     };
 
     let downloads = Downloads::new(32);
+    let healthy_usage = Arc::new(Usage::default());
     let mut providers = Vec::new();
     for (index, (server, max_connections)) in [(&silent, 1), (&healthy, 4)].into_iter().enumerate()
     {
@@ -80,6 +83,11 @@ async fn stalled(silence: Silence) -> Stalled {
             TIMEOUT,
         )
         .unwrap();
+        let endpoint = if index == 1 {
+            endpoint.with_usage(Arc::clone(&healthy_usage))
+        } else {
+            endpoint
+        };
         let config = PoolConfig {
             max_connections,
             pipeline_depth: 4,
@@ -89,6 +97,8 @@ async fn stalled(silence: Silence) -> Stalled {
         let pool = Pool::new(endpoint, config, Arc::clone(&downloads)).unwrap();
         if index == 1 {
             pool.prewarm(max_connections).await;
+            healthy_usage.set_used(1);
+            healthy_usage.set_cap(Some(1));
         }
         providers.push(Provider {
             pool,
@@ -122,6 +132,8 @@ async fn stalled(silence: Silence) -> Stalled {
         reader,
         trace,
         watch,
+        started,
+        healthy_usage,
         _held: held,
         _servers: (silent, healthy),
     }
@@ -137,7 +149,14 @@ async fn first_byte(stalled: &mut Stalled, offset: usize) -> Duration {
         .unwrap();
     let started = Instant::now();
     let mut byte = [0];
-    stalled.reader.read_exact(&mut byte).await.unwrap();
+    let (read, ()) = tokio::join!(stalled.reader.read_exact(&mut byte), async {
+        tokio::time::timeout(TIMEOUT / 4, &mut stalled.started)
+            .await
+            .unwrap()
+            .unwrap();
+        stalled.healthy_usage.set_cap(None);
+    });
+    read.unwrap();
     assert_eq!(byte[0], stalled.corpus.data[position]);
     started.elapsed()
 }

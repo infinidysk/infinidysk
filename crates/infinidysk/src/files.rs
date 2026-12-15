@@ -105,11 +105,13 @@ pub enum Storage {
 
 #[derive(Serialize, ToSchema)]
 pub struct FileEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) pin_state: Option<crate::pins::api::PinState>,
     name: String,
     path: String,
     kind: EntryKind,
     /// The `/content` item behind this entry.
-    item_id: Option<Uuid>,
+    pub(crate) item_id: Option<Uuid>,
     storage: Option<Storage>,
     /// Files only.
     size: Option<u64>,
@@ -153,6 +155,7 @@ fn storage(kind: ItemKind) -> Option<Storage> {
 fn item_entry(item: &Item, path: String, kind: EntryKind) -> FileEntry {
     let dir = item.kind == ItemKind::Directory;
     FileEntry {
+        pin_state: None,
         name: item.name.clone(),
         category: category(&item.path),
         path,
@@ -200,6 +203,7 @@ fn node_entry(node: &Node, parent: &str) -> FileEntry {
             ..item_entry(item, path, kind)
         },
         _ => FileEntry {
+            pin_state: None,
             name: node.name(),
             path,
             size: (node.kind() == Kind::File).then(|| node.size()),
@@ -279,10 +283,13 @@ pub async fn get_files(
         offset: i64::try_from(offset).unwrap_or(i64::MAX),
     };
     let (rows, total) = admin.vfs.db().files(&query).await?;
-    Ok(Json(FilePage {
-        entries: rows.into_iter().map(row_entry).collect(),
-        total,
-    }))
+    let entries = rows.into_iter().map(row_entry).collect();
+    Ok(page_with_pins(&admin, entries, total).await)
+}
+
+async fn page_with_pins(admin: &Admin, mut entries: Vec<FileEntry>, total: u64) -> Json<FilePage> {
+    admin.pins.annotate(&mut entries).await;
+    Json(FilePage { entries, total })
 }
 
 /// Directories outside `/content` are small or synthetic: list them whole, filter by
@@ -315,15 +322,13 @@ async fn list_vfs(
     if q.order == Some(SortOrder::Desc) {
         nodes.reverse();
     }
-    Ok(Json(FilePage {
-        total: nodes.len() as u64,
-        entries: nodes
-            .iter()
-            .skip(offset)
-            .take(limit)
-            .map(|n| node_entry(n, path))
-            .collect(),
-    }))
+    let entries = nodes
+        .iter()
+        .skip(offset)
+        .take(limit)
+        .map(|n| node_entry(n, path))
+        .collect();
+    Ok(page_with_pins(admin, entries, nodes.len() as u64).await)
 }
 
 #[derive(Serialize, ToSchema)]
@@ -514,12 +519,13 @@ pub async fn get_file(
     } else {
         EntryKind::File
     };
-    let entry = FileEntry {
+    let mut entry = FileEntry {
         health: checks.first().cloned().map(Into::into),
         last_check,
         next_check,
         ..item_entry(&item, item.path.clone(), kind)
     };
+    admin.pins.annotate(std::slice::from_mut(&mut entry)).await;
     let media = if item.meta_blob.is_some() && media::is_analyzable(&item.name) {
         let probe = db.media_probe(item.id).await?;
         Some(MediaView {

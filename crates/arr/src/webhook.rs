@@ -486,8 +486,8 @@ mod tests {
     }
 
     /// Sportarr sends no file ids, and the same `EpisodeFileDelete` for a removal and
-    /// for an upgrade's replaced file, often at the new file's path. Until its ownership
-    /// is recorded, none of its deletes may release anything.
+    /// for an upgrade's replaced file, often at the new file's path. A delete
+    /// alone cannot prove which item it refers to.
     #[test]
     fn sportarr_deliveries_release_nothing_by_themselves() {
         let read = |v: Value| parse(v.to_string().as_bytes()).unwrap();

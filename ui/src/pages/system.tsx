@@ -19,6 +19,7 @@ import { Empty, Failure, Field, InfoTip, Loading, PageHeader, Panel, Status, Tog
 import { UpdateMethod, UpdateNotice } from "../update";
 import { ReleaseNotesDialog, WhatsNewReopenDialog } from "../whats-new";
 import { ImportReportDialog } from "./overview";
+import { PinList } from "../pins";
 import { Tracing } from "./traces";
 
 type Level = Schemas["Level"];
@@ -525,11 +526,12 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
             }}
           />
         </p>
+        <PinList cache={c} />
       </Card>
     );
   }
   const h = c.max_age_hours;
-  const evictions = h % 24 ? t("system.disk.evictions_hint_hours", { count: h }) : t("system.disk.evictions_hint_days", { count: h / 24 });
+  const evictions = h % 24 ? t("system.disk.evictions_unpinned_hours", { count: h }) : t("system.disk.evictions_unpinned_days", { count: h / 24 });
   return (
     <Card icon={Database}>
       <div className="flex items-baseline justify-between gap-3">
@@ -582,6 +584,7 @@ function DiskCache({ cache: c }: { cache: Schemas["DiskCacheStatus"] }) {
           </p>
         )}
       </div>
+      <PinList cache={c} />
     </Card>
   );
 }

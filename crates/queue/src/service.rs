@@ -1127,7 +1127,8 @@ impl Queue {
     fn admission_blocked(&self, window: &StallWindow<'_>) -> bool {
         let providers = window.progress.active_providers();
         if providers.is_empty() {
-            return false;
+            // The first check slot can be queued before any provider is selected.
+            return window.progress.only_waiting_for_check();
         }
         providers.into_iter().all(|provider| {
             let Some(budget) = self.client.provider_background_budget(provider) else {

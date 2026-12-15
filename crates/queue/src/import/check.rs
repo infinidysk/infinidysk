@@ -5,13 +5,13 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use futures_util::{StreamExt as _, stream};
-use infinidysk_core::{BlobId, FileMeta, media, repair::Omitted};
+use infinidysk_core::{BlobId, FileMeta, media, repair::Omitted, trace};
 use infinidysk_db::FirstCheck;
-use infinidysk_nntp::Articles;
+use infinidysk_nntp::{Articles, ImportChecks};
 
 use super::articles::{join_all, stat};
 use super::progress::Step;
-use super::{CONCURRENCY, Error, Job, Output, Verifier, Volume, failed, missing};
+use super::{Error, Job, Output, Verifier, Volume, failed, missing};
 
 /// STATs a sample of the outputs' segments; after a confirmed miss outside media, samples
 /// every output as well. An output with a miss is dropped, or fails the import when it is
@@ -142,6 +142,42 @@ fn segment_keys(meta: &FileMeta, source: Option<(BlobId, i64)>) -> Result<Vec<Ch
     Ok(keys)
 }
 
+/// Resolve admission separately from running the probe, so a waiting
+/// job only has one place in the FIFO regardless of its sample size.
+async fn admission<'a>(
+    job: &'a Job,
+    checks: &'a ImportChecks<'_>,
+    ids: &'a [Checked<'a>],
+    (position, index): (usize, usize),
+) -> impl Future<Output = (usize, usize, Result<bool, Error>)> + 'a {
+    enum Admitted<'a, Slot> {
+        Named(&'a str, Slot, trace::Probe),
+        Omitted(&'a Omitted),
+    }
+
+    let check = match &ids[index] {
+        Checked::Named(id) => {
+            let probe = job.probe();
+            let _wait = job.progress.wait_for_check();
+            let slot = checks.acquire().await;
+            probe.step(trace::Step::Budgeted);
+            Admitted::Named(id, slot, probe)
+        }
+        Checked::Omitted(key) => Admitted::Omitted(key),
+    };
+    async move {
+        let found = match check {
+            Admitted::Named(id, _slot, probe) => stat(job, id, &probe).await,
+            Admitted::Omitted(key) => match job.omitted(key).await {
+                Ok(_) => Ok(true),
+                Err(infinidysk_nntp::Error::NotFound) => Ok(false),
+                Err(error) => Err(Error::Retry(error)),
+            },
+        };
+        (position, index, found)
+    }
+}
+
 /// Which of `probes`, indices into `ids`, are missing on every provider. Returns at the
 /// first miss in `fatal`, which fails the import whatever the other probes find.
 async fn stat_all(
@@ -150,21 +186,18 @@ async fn stat_all(
     probes: &[usize],
     fatal: &[bool],
 ) -> Result<HashSet<usize>, Error> {
-    // Owned indices: a closure over `&usize` makes the spawned import future fail `Send`.
-    let mut pending = stream::iter(probes.iter().copied().enumerate().map(
-        |(position, index)| async move {
-            let found = match &ids[index] {
-                Checked::Named(id) => stat(job, id).await,
-                Checked::Omitted(key) => match job.omitted(key).await {
-                    Ok(_) => Ok(true),
-                    Err(infinidysk_nntp::Error::NotFound) => Ok(false),
-                    Err(error) => Err(Error::Retry(error)),
-                },
-            };
-            (position, index, found)
-        },
-    ))
-    .buffer_unordered(CONCURRENCY);
+    let checks = job.client.begin_import_checks();
+    // One FIFO waiter per job. While it waits, buffer_unordered keeps
+    // polling the admitted probes whose completion can free that very slot.
+    let admissions = probes
+        .iter()
+        .copied()
+        .enumerate()
+        .map(|item| admission(job, &checks, ids, item));
+    let pending = stream::iter(admissions)
+        .buffered(1)
+        .buffer_unordered(ImportChecks::MAX);
+    tokio::pin!(pending);
     let mut missed = HashSet::new();
     let mut inconclusive: Option<(usize, Error)> = None;
     while let Some((position, index, found)) = pending.next().await {

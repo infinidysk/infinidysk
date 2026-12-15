@@ -214,6 +214,49 @@ impl Db {
         Ok(())
     }
 
+    /// Record a library pointer and retire only the previous claim at that path.
+    /// A webhook must name the job stamped on the target's download folder.
+    /// A repeated delivery without a file id keeps the id learned from inventory.
+    pub async fn record_link_owner(
+        &self,
+        instance: Uuid,
+        item: &crate::Item,
+        file_id: Option<i64>,
+        path: &str,
+        expected: Option<JobId>,
+    ) -> Result<bool, Error> {
+        if item.kind == infinidysk_core::ItemKind::Directory || !item.path.starts_with("/content/")
+        {
+            return Ok(false);
+        }
+        let dir: String = item.path.split_inclusive('/').take(4).collect();
+        let sql = "INSERT INTO arr_owners (instance_id, item_id, file_id, path, job_id)
+                   SELECT $1, i.id, $2, $3, d.job_id FROM items i
+                   LEFT JOIN items d ON d.path = $4
+                   WHERE i.id = $5 AND i.path = $6 AND (d.job_id = $7 OR $7 IS NULL)
+                   AND NOT EXISTS (SELECT 1 FROM arr_owners WHERE item_id = i.id
+                                   AND instance_id <> $1 AND job_id IS NOT NULL)
+                   ON CONFLICT (instance_id, item_id) DO UPDATE SET
+                     file_id = CASE WHEN arr_owners.path = excluded.path
+                                    THEN COALESCE(excluded.file_id, arr_owners.file_id)
+                                    ELSE excluded.file_id END,
+                     path = excluded.path, job_id = COALESCE(excluded.job_id, arr_owners.job_id)";
+        let recorded = on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let done = sqlx::query(sql)
+                .bind(instance).bind(file_id).bind(path).bind(dir.trim_end_matches('/'))
+                .bind(item.id.0).bind(&item.path).bind(expected.map(|j| j.0))
+                .execute(&mut *tx).await?;
+            if done.rows_affected() > 0 {
+                sqlx::query("DELETE FROM arr_owners WHERE instance_id = $1 AND path = $2 AND item_id <> $3")
+                    .bind(instance).bind(path).bind(item.id.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            done.rows_affected() > 0
+        });
+        Ok(recorded)
+    }
+
     /// Forgets the files of Arr `instance` matching `which`; returns their items no Arr
     /// owns anymore.
     pub async fn forget_owners(

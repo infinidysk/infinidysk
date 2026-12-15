@@ -3367,9 +3367,196 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
+    /// Quotes a value for a 1.x Npgsql keyword-value connection string when needed.
+    fn quote_npgsql(value: &str) -> String {
+        if value.contains([';', '"', '\'', '='])
+            || value.contains(char::is_control)
+            || value.trim() != value
+        {
+            format!("\"{}\"", value.replace('"', "\"\""))
+        } else {
+            value.to_owned()
+        }
+    }
+
+    fn parse_npgsql_ssl_mode(value: &str) -> Result<&'static str, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Ok("Disable"),
+            "allow" => Ok("Allow"),
+            "prefer" => Ok("Prefer"),
+            "require" => Ok("Require"),
+            "verify-ca" | "verify-full" => Err(
+                "1.x PostgreSQL import test does not support sslmode=verify-ca or verify-full"
+                    .to_owned(),
+            ),
+            _ => Err("1.x PostgreSQL import test has an unrecognized sslmode".to_owned()),
+        }
+    }
+
+    /// Translates `INFINIDYSK_TEST_POSTGRES_URL` into a 1.x Npgsql connection string targeting
+    /// `database`. Preserves supported SSL modes and `PGPORT`/`PGSSLMODE` fallbacks
+    /// (defaulting to Npgsql's `Prefer` when unset) and rejects unsupported certificate or
+    /// connection overrides without leaking credentials.
+    ///
+    /// A URL without a password takes the one `SQLx` resolves for `database` from
+    /// `PGPASSWORD`, `PGPASSFILE` or `~/.pgpass`, so the importer authenticates exactly
+    /// like `SQLx` does when it creates the fixture. A URL password still wins.
+    fn npgsql_connection_string(url: &str, database: &str) -> Result<String, String> {
+        use std::str::FromStr as _;
+
+        use sqlx::ConnectOptions as _;
+
+        let mut parsed = reqwest::Url::parse(url)
+            .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
+        if parsed.password().is_none() {
+            let target = crate::database::test_postgres_url(url, database);
+            let resolved = sqlx::postgres::PgConnectOptions::from_str(&target)
+                .map_err(|_| {
+                    "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned()
+                })?
+                .to_url_lossy();
+            if let Some(password) = resolved.password() {
+                // Already percent-encoded by SQLx; the translation below decodes it once.
+                parsed.set_password(Some(password)).map_err(|()| {
+                    "1.x PostgreSQL import test requires a TCP host in the URL".to_owned()
+                })?;
+            }
+        }
+        npgsql_connection_string_with(parsed.as_str(), database, |key| std::env::var(key).ok())
+    }
+
+    fn npgsql_connection_string_with(
+        url: &str,
+        database: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<String, String> {
+        for key in [
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGHOSTADDR",
+            "PGOPTIONS",
+        ] {
+            if env(key).is_some_and(|v| !v.trim().is_empty()) {
+                return Err(format!(
+                    "1.x PostgreSQL import test does not support the `{key}` environment override"
+                ));
+            }
+        }
+        let parsed = reqwest::Url::parse(url)
+            .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
+        if !matches!(parsed.scheme(), "postgres" | "postgresql") {
+            return Err(
+                "INFINIDYSK_TEST_POSTGRES_URL must use postgres:// or postgresql://".to_owned(),
+            );
+        }
+        let raw_host = parsed.host_str().filter(|h| !h.is_empty()).ok_or_else(|| {
+            "1.x PostgreSQL import test requires a TCP host in the URL".to_owned()
+        })?;
+        let decoded_host = percent_encoding::percent_decode_str(raw_host)
+            .decode_utf8()
+            .map_err(|_| "1.x PostgreSQL import test host is not valid UTF-8".to_owned())?;
+        if decoded_host.starts_with('/') {
+            return Err("1.x PostgreSQL import test does not support Unix socket hosts".to_owned());
+        }
+        let host = decoded_host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&decoded_host);
+        let port = match parsed.port() {
+            Some(port) => port,
+            None => match env("PGPORT").filter(|v| !v.trim().is_empty()) {
+                // SQLx parses `PGPORT` untrimmed and falls back to 5432 on a padded
+                // value, so reject padding instead of disagreeing about the port.
+                Some(raw) => raw.parse::<u16>().map_err(|_| {
+                    "1.x PostgreSQL import test has an invalid `PGPORT` environment value"
+                        .to_owned()
+                })?,
+                None => 5432,
+            },
+        };
+        let username = percent_encoding::percent_decode_str(parsed.username())
+            .decode_utf8()
+            .map_err(|_| "1.x PostgreSQL import test username is not valid UTF-8".to_owned())?;
+        if username.is_empty() {
+            return Err("1.x PostgreSQL import test requires a username in the URL".to_owned());
+        }
+        let password = match parsed.password() {
+            Some(raw) => Some(
+                percent_encoding::percent_decode_str(raw)
+                    .decode_utf8()
+                    .map_err(|_| {
+                        "1.x PostgreSQL import test password is not valid UTF-8".to_owned()
+                    })?,
+            ),
+            None => None,
+        };
+
+        let mut ssl_mode: Option<&'static str> = None;
+        for (key, value) in parsed.query_pairs() {
+            match key.as_ref() {
+                "dbname" | "database" | "application_name" => {}
+                "sslmode" | "ssl-mode" => {
+                    ssl_mode = Some(parse_npgsql_ssl_mode(&value)?);
+                }
+                "sslrootcert" | "ssl-root-cert" | "ssl-ca" | "sslcert" | "ssl-cert" | "sslkey"
+                | "ssl-key" => {
+                    return Err(format!(
+                        "1.x PostgreSQL import test does not support the `{key}` URL parameter"
+                    ));
+                }
+                "host" | "hostaddr" | "port" | "user" | "password" | "options" => {
+                    return Err(format!(
+                        "1.x PostgreSQL import test does not support the `{key}` query override"
+                    ));
+                }
+                k if k.starts_with("options[") => {
+                    return Err(
+                        "1.x PostgreSQL import test does not support `options[...]` query parameters"
+                            .to_owned(),
+                    );
+                }
+                _ => {
+                    return Err(
+                        "1.x PostgreSQL import test has an unsupported query parameter".to_owned(),
+                    );
+                }
+            }
+        }
+        if ssl_mode.is_none()
+            && let Some(raw) = env("PGSSLMODE").filter(|v| !v.trim().is_empty())
+        {
+            // SQLx parses `PGSSLMODE` untrimmed and falls back to `Prefer` on a padded
+            // value, so reject padding instead of disagreeing about the SSL mode.
+            if raw.trim() != raw {
+                return Err(
+                    "1.x PostgreSQL import test has an invalid `PGSSLMODE` environment value"
+                        .to_owned(),
+                );
+            }
+            ssl_mode = Some(parse_npgsql_ssl_mode(&raw)?);
+        }
+
+        let mut out = format!(
+            "Host={};Port={port};Database={};Username={}",
+            quote_npgsql(host),
+            quote_npgsql(database),
+            quote_npgsql(&username),
+        );
+        if let Some(password) = password {
+            out.push_str(";Password=");
+            out.push_str(&quote_npgsql(&password));
+        }
+        if let Some(mode) = ssl_mode {
+            out.push_str(";SSL Mode=");
+            out.push_str(mode);
+        }
+        Ok(out)
+    }
+
     /// A 1.x PostgreSQL install from the fixture with `extra` SQL run after it, on the
-    /// server `INFINIDYSK_TEST_POSTGRES_URL` names: (admin pool, server URL without the
-    /// database, database name, 1.x connection string). `None` without that server.
+    /// server `INFINIDYSK_TEST_POSTGRES_URL` names: (admin pool, admin URL, database name,
+    /// 1.x connection string). `None` without that server.
     async fn v1_postgres(extra: &str) -> Option<(sqlx::PgPool, String, String, String)> {
         const FIXTURE: &str = include_str!(concat!(
             env!("CARGO_MANIFEST_DIR"),
@@ -3380,30 +3567,28 @@ mod tests {
             return None;
         };
         let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+        // Validate URL translation before creating temporary databases.
+        let test_url = crate::database::test_postgres_url(&admin_url, &name);
+        let connection =
+            npgsql_connection_string(&admin_url, &name).unwrap_or_else(|reason| panic!("{reason}"));
         let admin = sqlx::PgPool::connect(&admin_url).await.unwrap();
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {name}")))
             .execute(&admin)
             .await
             .unwrap();
-        let (base, _) = admin_url.rsplit_once('/').unwrap();
-        let pool = sqlx::PgPool::connect(&format!("{base}/{name}"))
+        let pool = sqlx::PgPool::connect(&test_url).await.unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&pool)
             .await
             .unwrap();
+        assert_eq!(current, name);
         sqlx::raw_sql(FIXTURE).execute(&pool).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(extra))
             .execute(&pool)
             .await
             .unwrap();
         pool.close().await;
-        let rest = base.strip_prefix("postgres://").unwrap();
-        let (credentials, address) = rest.split_once('@').unwrap();
-        let (user, password) = credentials.split_once(':').unwrap();
-        let (host, port) = address.split_once(':').unwrap_or((address, "5432"));
-        let connection = format!(
-            "Host={host};Port={port};Database={name};Username={user};Password={password};\
-             SSL Mode=Disable"
-        );
-        Some((admin, base.to_owned(), name, connection))
+        Some((admin, admin_url, name, connection))
     }
 
     async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
@@ -3420,7 +3605,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_postgres_install_upgrades_and_drops_its_copy() {
-        let Some((admin, base, name, connection)) = v1_postgres("").await else {
+        let Some((admin, admin_url, name, connection)) = v1_postgres("").await else {
             return;
         };
 
@@ -3433,11 +3618,19 @@ mod tests {
             ("MOUNT_DIR", "/config/cache"),
         ]);
         let target = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+        let target_url = crate::database::test_postgres_url(&admin_url, &target);
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {target}")))
             .execute(&admin)
             .await
             .unwrap();
-        for destination in ["sqlite::memory:".to_owned(), format!("{base}/{target}")] {
+        let check = sqlx::PgPool::connect(&target_url).await.unwrap();
+        let current: String = sqlx::query_scalar("SELECT current_database()")
+            .fetch_one(&check)
+            .await
+            .unwrap();
+        assert_eq!(current, target);
+        check.close().await;
+        for destination in ["sqlite::memory:".to_owned(), target_url] {
             let db = Db::connect(&destination).await.unwrap();
             let stages = std::sync::Mutex::new(Vec::new());
             import_with_progress(&db, &dir, &vars, &cache, |p| {
@@ -4575,20 +4768,20 @@ providers:
             return;
         };
         let name = format!("altmount_pg_fail_{}", Uuid::new_v4().simple());
+        let dsn = crate::database::test_postgres_url(&base, &name);
         let admin = sqlx::PgPool::connect(&base).await.unwrap();
         sqlx::raw_sql(sqlx::AssertSqlSafe(format!("CREATE DATABASE \"{name}\"")))
             .execute(&admin)
             .await
             .unwrap();
-        let dsn = match base.rsplit_once('/') {
-            Some((prefix, rest)) => match rest.split_once('?') {
-                Some((_, query)) => format!("{prefix}/{name}?{query}"),
-                None => format!("{prefix}/{name}"),
-            },
-            None => format!("{base}/{name}"),
-        };
+        let expected_db = name.clone();
         let outcome = tokio::spawn(async move {
             let pg = sqlx::PgPool::connect(&dsn).await.unwrap();
+            let current: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&pg)
+                .await
+                .unwrap();
+            assert_eq!(current, expected_db);
             sqlx::raw_sql(
                 "CREATE TABLE goose_db_version (id SERIAL PRIMARY KEY, version_id BIGINT NOT NULL, is_applied BOOLEAN NOT NULL);
                  INSERT INTO goose_db_version (version_id, is_applied) VALUES (66, TRUE);
@@ -4610,10 +4803,11 @@ providers:
             let config_dir = work.join("config");
             std::fs::create_dir_all(src.join("metadata")).unwrap();
             std::fs::create_dir_all(&config_dir).unwrap();
+            let yaml_dsn = dsn.replace('\'', "''");
             std::fs::write(
                 src.join("config.yaml"),
                 format!(
-                    "database:\n  type: postgres\n  dsn: '{dsn}'\n\
+                    "database:\n  type: postgres\n  dsn: '{yaml_dsn}'\n\
                      metadata:\n  root_path: '/config/metadata'\n\
                      import:\n  import_strategy: 'NONE'\n"
                 ),
@@ -4658,5 +4852,146 @@ providers:
             std::panic::resume_unwind(error.into_panic());
         }
         dropped.expect("drop the test database");
+    }
+
+    #[test]
+    fn npgsql_connection_string_preserves_supported_settings_and_rejects_unsupported_ssl() {
+        let no_env = |_: &str| None;
+        // Omitting sslmode omits SSL Mode so 1.x uses its default (Prefer), not Disable.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:s%3Becret%3D1@db.example:5433/postgres?application_name=upgrade/test&dbname=postgres",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=db.example;Port=5433;Database=tmp_db;Username=alice;Password=\"s;ecret=1\""
+        );
+        // A decoded control character is quoted: the 1.x parser rejects it unquoted.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:p%0Aq@db.example/postgres",
+                "tmp_db",
+                no_env
+            )
+            .unwrap(),
+            "Host=db.example;Port=5432;Database=tmp_db;Username=alice;Password=\"p\nq\""
+        );
+
+        // postgresql:// scheme, IPv6 host, default port, optional password, and explicit sslmode.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgresql://alice@[::1]/postgres?sslmode=require",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=::1;Port=5432;Database=tmp_db;Username=alice;SSL Mode=Require"
+        );
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:pw@localhost?ssl-mode=disable",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
+            "Host=localhost;Port=5432;Database=tmp_db;Username=alice;Password=pw;SSL Mode=Disable"
+        );
+
+        // PGPORT and PGSSLMODE apply when absent from the URL, while URL values take precedence.
+        assert_eq!(
+            npgsql_connection_string_with("postgres://alice@localhost/postgres", "tmp_db", |key| {
+                match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("require".to_owned()),
+                    _ => None,
+                }
+            })
+            .unwrap(),
+            "Host=localhost;Port=5439;Database=tmp_db;Username=alice;SSL Mode=Require"
+        );
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice@localhost:5434/postgres?sslmode=disable",
+                "tmp_db",
+                |key| match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("verify-full".to_owned()),
+                    _ => None,
+                },
+            )
+            .unwrap(),
+            "Host=localhost;Port=5434;Database=tmp_db;Username=alice;SSL Mode=Disable"
+        );
+
+        // Unsupported certificate/SSL modes and overrides fail explicitly without leaking credentials.
+        let secret_user = "secret_pg_user_99";
+        let secret_pass = "secret_pg_pass_99";
+        for (bad, want) in [
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=verify-full"
+                ),
+                "verify-ca or verify-full",
+            ),
+            (
+                format!("postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=verify-ca"),
+                "verify-ca or verify-full",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslmode=require&sslrootcert=/etc/ssl/ca.pem"
+                ),
+                "`sslrootcert`",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?sslcert=/etc/ssl/client.crt"
+                ),
+                "`sslcert`",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@%2Fvar%2Frun%2Fpostgresql/postgres"
+                ),
+                "Unix socket",
+            ),
+            (
+                format!(
+                    "postgres://{secret_user}:{secret_pass}@h:5432/postgres?host=/var/run/postgresql"
+                ),
+                "`host`",
+            ),
+        ] {
+            let err = npgsql_connection_string_with(&bad, "tmp_db", no_env).unwrap_err();
+            assert!(err.contains(want), "expected `{want}` in `{err}`");
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "diagnostic leaked credentials: {err}"
+            );
+        }
+
+        let base_url = format!("postgres://{secret_user}:{secret_pass}@h/postgres");
+        for (var, val, want) in [
+            ("PGPORT", "not-a-port", "`PGPORT`"),
+            ("PGPORT", " 5439 ", "`PGPORT`"),
+            ("PGSSLMODE", "verify-full", "verify-ca or verify-full"),
+            ("PGSSLMODE", " require ", "`PGSSLMODE`"),
+            ("PGSSLROOTCERT", "/etc/ssl/ca.pem", "`PGSSLROOTCERT`"),
+            ("PGSSLCERT", "/etc/ssl/client.crt", "`PGSSLCERT`"),
+            ("PGSSLKEY", "/etc/ssl/client.key", "`PGSSLKEY`"),
+            ("PGHOSTADDR", "127.0.0.1", "`PGHOSTADDR`"),
+            ("PGOPTIONS", "-c search_path=alt", "`PGOPTIONS`"),
+        ] {
+            let err = npgsql_connection_string_with(&base_url, "tmp_db", |key| {
+                (key == var).then(|| val.to_owned())
+            })
+            .unwrap_err();
+            assert!(err.contains(want), "expected `{want}` in `{err}`");
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "diagnostic leaked credentials: {err}"
+            );
+        }
     }
 }

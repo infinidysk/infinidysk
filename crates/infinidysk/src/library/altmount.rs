@@ -360,18 +360,23 @@ impl PointerResolver {
 
     /// The item pointed to by `path`, checking native pointers first and then active
     /// imported symlinks / STRM files.
-    pub(crate) fn pointed(&self, path: &Path) -> Option<ItemId> {
-        if let Some(item) = super::pointed(path, &self.mount_dirs) {
-            return Some(item);
+    pub(crate) fn pointed(&self, path: &Path) -> io::Result<Option<ItemId>> {
+        let meta = match fs::symlink_metadata(path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            other => other?,
+        };
+        if let Some(item) = super::pointed(path, &meta, &self.mount_dirs)? {
+            return Ok(Some(item));
         }
-        let matcher = self.altmount.as_ref()?;
-        let meta = fs::symlink_metadata(path).ok()?;
-        match matcher.classify_entry(path, &meta).ok()? {
+        let Some(matcher) = &self.altmount else {
+            return Ok(None);
+        };
+        Ok(match matcher.classify_entry(path, &meta)? {
             Some(AltmountMatch::Symlink { item, .. } | AltmountMatch::Strm { item, .. }) => {
                 Some(item)
             }
             Some(AltmountMatch::AmbiguousStrm) | None => None,
-        }
+        })
     }
 
     /// Resolves an imported symlink target directly (for maintenance walks that already
@@ -2395,13 +2400,13 @@ mod tests {
         symlink(&old, &link).unwrap();
         symlink(&debrid, &other).unwrap();
         symlink(&new, &native).unwrap();
-        assert_eq!(resolver.pointed(&link), Some(item.id));
+        assert_eq!(resolver.pointed(&link).unwrap(), Some(item.id));
         assert_eq!(
             resolver.imported_link(&link, old.to_str().unwrap()),
             Some(item.id)
         );
-        assert_eq!(resolver.pointed(&native), None);
-        assert_eq!(resolver.pointed(&other), None);
+        assert_eq!(resolver.pointed(&native).unwrap(), None);
+        assert_eq!(resolver.pointed(&other).unwrap(), None);
         let cancel = CancellationToken::new();
         library.sweep_altmount(&cancel).await;
         let rewritten = fs::read_link(&link).unwrap();

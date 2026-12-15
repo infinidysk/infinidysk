@@ -2873,8 +2873,7 @@ fn mount_dirs_of(confirmed: Confirmed, settings: &Settings) -> Vec<String> {
 
 /// The item the pointer at `path` names: a link into the `.ids` folder of one of
 /// `mount_dirs`, or a STRM whatever its key.
-pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
-    let meta = fs::symlink_metadata(path).ok()?;
+fn pointed(path: &Path, meta: &fs::Metadata, mount_dirs: &[String]) -> io::Result<Option<ItemId>> {
     let known = if meta.file_type().is_symlink() {
         Known {
             mount_dirs: mount_dirs.to_vec(),
@@ -2883,7 +2882,7 @@ pub(crate) fn pointed(path: &Path, mount_dirs: &[String]) -> Option<ItemId> {
     } else {
         Known::any()
     };
-    classify(path, &meta, &known).ok()?.map(|f| f.item)
+    Ok(classify(path, meta, &known)?.map(|f| f.item))
 }
 
 /// One of our pointers at `path`, if it is one. With [`Known::any`], any link into a

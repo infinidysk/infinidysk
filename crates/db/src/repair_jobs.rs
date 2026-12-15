@@ -94,8 +94,8 @@ impl Db {
         Ok(())
     }
 
-    /// Playback preemption or shutdown: defer the job to `now` and return the claimed
-    /// attempt in the same statement, so neither is saved without the other.
+    /// Defer the job and refund its claimed attempt in one statement.
+    #[allow(clippy::too_many_arguments)] // Persist both byte counters and the actual stop and retry times.
     pub async fn yield_par2(
         &self,
         claim: Claim,
@@ -104,6 +104,7 @@ impl Db {
         transferred: i64,
         stored: i64,
         now: i64,
+        retry_at: i64,
     ) -> Result<(), Error> {
         self.settle_par2(
             claim,
@@ -112,7 +113,7 @@ impl Db {
             transferred,
             stored,
             now,
-            Some(now),
+            Some(retry_at),
             0,
             claimed_attempt,
         )
@@ -227,11 +228,28 @@ impl Db {
 
     /// All pending work, followed by the twenty most recent results.
     pub async fn par2_jobs(&self) -> Result<Vec<Job>, Error> {
-        Ok(
-            on!(self, pool => sqlx::query_as(concat!("SELECT ", columns!(),
-            ", (SELECT path FROM items WHERE id = repair_jobs.item_id OR (repair_jobs.item_id IS NULL AND nzb_blob = repair_jobs.nzb_blob AND kind <> 1) ORDER BY id LIMIT 1) AS file_path FROM repair_jobs WHERE state IN (0, 1, 4) OR id IN (SELECT id FROM repair_jobs WHERE state NOT IN (0, 1, 4) ORDER BY updated_at DESC, id LIMIT 20) ORDER BY CASE WHEN state = 1 THEN 0 WHEN state IN (0, 4) THEN 1 ELSE 2 END, updated_at DESC, id"))
-            .fetch_all(pool).await?),
-        )
+        self.par2_jobs_with_refresh(&[]).await
+    }
+
+    pub async fn par2_jobs_with_refresh(&self, refreshing: &[BlobId]) -> Result<Vec<Job>, Error> {
+        Ok(on!(self, pool => {
+            let mut sql = sqlx::QueryBuilder::new(
+                "WITH pending AS (SELECT id FROM repair_jobs WHERE state IN (0, 1, 4)"
+            );
+            if !refreshing.is_empty() {
+                sql.push(" OR (verify_only = FALSE AND nzb_blob IN (");
+                let mut ids = sql.separated(", ");
+                for id in refreshing {
+                    ids.push_bind(id.0);
+                }
+                sql.push("))");
+            }
+            sql.push(concat!(") SELECT ", columns!(),
+                ", (SELECT path FROM items WHERE id = repair_jobs.item_id OR (repair_jobs.item_id IS NULL AND nzb_blob = repair_jobs.nzb_blob AND kind <> 1) ORDER BY id LIMIT 1) AS file_path FROM repair_jobs ",
+                "WHERE id IN (SELECT id FROM pending) OR id IN (SELECT id FROM repair_jobs WHERE id NOT IN (SELECT id FROM pending) ORDER BY updated_at DESC, id LIMIT 20) ",
+                "ORDER BY CASE WHEN state = 1 THEN 0 WHEN id IN (SELECT id FROM pending) THEN 1 ELSE 2 END, updated_at DESC, id"));
+            sql.build_query_as().fetch_all(pool).await?
+        }))
     }
 
     pub async fn par2_counts(&self) -> Result<Vec<(i16, i64, i64, i64)>, Error> {
@@ -294,11 +312,30 @@ impl Db {
         )
     }
 
+    pub async fn par2_is_verification(&self, id: Uuid) -> Result<bool, Error> {
+        Ok(
+            on!(self, pool => sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM repair_jobs WHERE id = $1 AND verify_only = TRUE)")
+            .bind(id).fetch_one(pool).await?),
+        )
+    }
+
     pub async fn cancel_par2(&self, id: Uuid, now: i64) -> Result<(), Error> {
+        self.cancel_unpublished_par2(id, now, None).await
+    }
+
+    pub async fn cancel_unpublished_par2(
+        &self,
+        id: Uuid,
+        now: i64,
+        published: Option<Claim>,
+    ) -> Result<(), Error> {
+        let protected = published
+            .filter(|claim| claim.id == id)
+            .map_or(-1, |claim| claim.generation);
         on!(self, pool => {
             let mut tx = pool.begin_with(self.begin_write()).await?;
-            let source: Option<Option<Uuid>> = sqlx::query_scalar("UPDATE repair_jobs SET state = 6, reason = 'cancelled', updated_at = $2 WHERE id = $1 AND state IN (0, 1, 4) RETURNING nzb_blob")
-                .bind(id).bind(now).fetch_optional(&mut *tx).await?;
+            let source: Option<Option<Uuid>> = sqlx::query_scalar("UPDATE repair_jobs SET state = 6, reason = 'cancelled', updated_at = $2 WHERE id = $1 AND state IN (0, 1, 4) AND (state <> 1 OR claim_generation <> $3) RETURNING nzb_blob")
+                .bind(id).bind(now).bind(protected).fetch_optional(&mut *tx).await?;
             if let Some(Some(source)) = source { release_nzb!(self, tx, source); }
             tx.commit().await?;
         });

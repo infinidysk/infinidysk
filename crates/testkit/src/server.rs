@@ -75,9 +75,11 @@ pub struct LoopbackServer {
 /// Per message-id: BODY replies still to stall, for how long, and how many were.
 type Stalls = Arc<Mutex<HashMap<String, (usize, Duration, usize)>>>;
 
-/// Where a held BODY reply waits for its release.
+/// Where a held reply waits for its release.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum HoldAt {
+    /// Before the STAT reply.
+    Stat,
     /// Before the status line.
     Reply,
     /// After every data line, before the `=yend` trailer.
@@ -88,13 +90,13 @@ enum HoldAt {
     Status,
 }
 
-struct HeldBody {
+struct HeldReply {
     arrived: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
     at: HoldAt,
 }
 
-type Holds = Arc<Mutex<HashMap<String, HeldBody>>>;
+type Holds = Arc<Mutex<HashMap<String, HeldReply>>>;
 
 #[derive(Clone)]
 struct Acceptor {
@@ -367,6 +369,11 @@ impl LoopbackServer {
         self.acceptor.hang_up.send_replace(());
     }
 
+    /// Like [`Self::hold_article`], for a STAT. A BODY for the same ID passes through.
+    pub fn hold_stat(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+        self.hold(message_id, HoldAt::Stat)
+    }
+
     /// Holds the next BODY reply until released; returns its arrival and release signals.
     pub fn hold_article(&self, message_id: &str) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
         self.hold(message_id, HoldAt::Reply)
@@ -404,7 +411,7 @@ impl LoopbackServer {
             .unwrap_or_else(PoisonError::into_inner)
             .insert(
                 message_id.to_owned(),
-                HeldBody {
+                HeldReply {
                     arrived,
                     release: released,
                     at,
@@ -476,6 +483,17 @@ struct Limit {
     stalls: Stalls,
     holds: Holds,
     hang_up: watch::Receiver<()>,
+}
+
+impl Limit {
+    fn take_hold(&self, id: &str, stat: bool) -> Option<HeldReply> {
+        let mut holds = self.holds.lock().unwrap_or_else(PoisonError::into_inner);
+        if (holds.get(id)?.at == HoldAt::Stat) == stat {
+            holds.remove(id)
+        } else {
+            None
+        }
+    }
 }
 
 async fn delay(duration: Duration) {
@@ -553,11 +571,7 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                     .unwrap_or_else(PoisonError::into_inner)
                     .entry(id.to_owned())
                     .or_default() += 1;
-                let hold = limit
-                    .holds
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .remove(id);
+                let hold = limit.take_hold(id, false);
                 let (hold, mut later_hold) = match hold {
                     Some(hold) if hold.at != HoldAt::Reply => (None, Some(hold)),
                     hold => (hold, None),
@@ -642,6 +656,10 @@ async fn serve<S: AsyncRead + AsyncWrite>(
                 limit.stats.fetch_add(1, Ordering::SeqCst);
                 delay(impairment.response_delay).await;
                 let id = arg.trim().trim_start_matches('<').trim_end_matches('>');
+                if let Some(hold) = limit.take_hold(id, true) {
+                    let _ = hold.arrived.send(());
+                    let _ = hold.release.await;
+                }
                 let reply = if articles.contains_key(id) {
                     format!("223 0 <{id}>\r\n")
                 } else {

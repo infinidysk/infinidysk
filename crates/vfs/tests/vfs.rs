@@ -261,15 +261,17 @@ async fn serves_content_links_ids_and_queued_nzbs() {
         backbone: None,
     }]);
     let faults = Arc::new(Mutex::new(Vec::new()));
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    let client = Arc::new(client);
     let vfs = Vfs::new(
         db.clone(),
-        Arc::new(client),
+        Arc::clone(&client),
         Budget::new(1 << 20),
         1 << 20,
         "/mnt/dysk/",
     )
     .with_repair_publisher()
-    .with_cache(Arc::new(Cache::new(true, 1 << 20)))
+    .with_cache(Arc::clone(&cache))
     .with_report({
         let faults = Arc::clone(&faults);
         Arc::new(move |id, _version, index, fault| faults.lock().unwrap().push((id, index, fault)))
@@ -504,7 +506,26 @@ async fn serves_content_links_ids_and_queued_nzbs() {
     // Under the health caps, one of a few segments is too much of the file.
     vfs.set_gap_tolerance(true);
     let mut handle = vfs.open(&node, origin()).await.unwrap().unwrap();
+    // This handle outlives a pin. After eviction it finds the hole again.
+    vfs.pin_ready(c.id);
     assert!(handle.read_to_end(&mut Vec::new()).await.is_err());
+
+    // A handle that saw filler before the pin completed can seek back
+    // to the recovered article without reopening the file.
+    let recovered = client
+        .body(
+            &a_plain[1].message_id,
+            infinidysk_nntp::Workload::Health,
+            None,
+        )
+        .await
+        .unwrap();
+    cache.insert("gone@test", &recovered);
+    vfs.pin_ready(c.id);
+    handle.seek(SeekFrom::Start(ARTICLE as u64)).await.unwrap();
+    let mut bytes = vec![0; ARTICLE];
+    handle.read_exact(&mut bytes).await.unwrap();
+    assert!(bytes == plain[ARTICLE..2 * ARTICLE]);
 
     // Hidden files vanish from every view of the tree.
     let status = HealthStatus {
@@ -856,4 +877,76 @@ async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precede
     // Turning the flag off disables legacy lookup live.
     vfs.set_legacy_paths(None);
     assert!(!vfs.legacy_paths_enabled());
+}
+
+#[tokio::test]
+async fn a_pin_skips_untrusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(false).await;
+}
+
+#[tokio::test]
+async fn a_pin_skips_trusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(true).await;
+}
+
+async fn pin_skips_articles_after_the_member_ends(sizes_trusted: bool) {
+    let data = Corpus::generate(1025, 3, ARTICLE).data;
+    let articles = post("pin-tail", "vol.rar", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut segments = segments(&articles, data.len());
+    segments.sizes_trusted = sizes_trusted;
+    // The member ends halfway through the second of three articles.
+    let end = (ARTICLE + ARTICLE / 2) as u64;
+    let meta = FileMeta::Multipart(MultipartFile {
+        parts: vec![FilePart {
+            segments,
+            offset: 0,
+            data: ByteRange { start: 0, end },
+            split_after: false,
+            proof: None,
+        }],
+        crypt: None,
+    });
+    let mut blobs = Vec::new();
+    let item = file(&content, "member.bin", &meta, &mut blobs);
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.insert(std::slice::from_ref(&item), &blob_refs)
+        .await
+        .unwrap();
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 1 << 20, "/mnt");
+    let layout = vfs
+        .pin_layout(&item)
+        .await
+        .unwrap()
+        .expect("playback never reads the third article");
+    let ids: Vec<&str> = layout.articles.iter().map(|a| &*a.id).collect();
+    assert_eq!(
+        ids,
+        [&*articles[0].message_id, &*articles[1].message_id],
+        "only the articles that hold member bytes are pinned"
+    );
 }
