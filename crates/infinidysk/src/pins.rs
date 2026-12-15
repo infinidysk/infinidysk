@@ -265,19 +265,28 @@ impl Pins {
         if token.is_cancelled() || !job.active(now) {
             return;
         }
+        let last = job.ready + 1 == job.articles.len();
+        let result = if result.is_ok() && last {
+            match admin.vfs.db().item_meta_generation(id).await {
+                Ok(Some(r)) if Some(r) == job.revision => Ok(()),
+                Ok(_) => {
+                    job.reason = Some("File metadata changed. Retry the pin.");
+                    job.retry = None;
+                    return;
+                }
+                Err(_) => Err(PinError::Unavailable),
+            }
+        } else {
+            result
+        };
         match result {
             Ok(()) => {
                 job.reason = None;
                 job.retry = None;
                 job.attempts = 0;
-                if job.ready + 1 == job.articles.len() {
+                if last {
                     if !job.lease.as_ref().is_some_and(PinLease::intact) {
                         job.reset();
-                        return;
-                    }
-                    let revision = admin.vfs.db().item_meta_generation(id).await;
-                    if !matches!(revision, Ok(Some(r)) if Some(r) == job.revision) {
-                        job.reason = Some("File metadata changed. Retry the pin.");
                         return;
                     }
                     let _lease = if let Some(version) = &job.version {
