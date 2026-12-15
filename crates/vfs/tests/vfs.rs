@@ -857,3 +857,66 @@ async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precede
     vfs.set_legacy_paths(None);
     assert!(!vfs.legacy_paths_enabled());
 }
+
+#[tokio::test]
+async fn a_pin_skips_untrusted_articles_after_the_member_ends() {
+    let data = Corpus::generate(1025, 3, ARTICLE).data;
+    let articles = post("pin-tail", "vol.rar", &data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 1,
+        pipeline_depth: 1,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool = Pool::new(endpoint, config, Downloads::new(4)).unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: "p".into(),
+        name: "p".into(),
+        priority: 0,
+        backbone: None,
+    }]));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut segments = segments(&articles, data.len());
+    segments.sizes_trusted = false;
+    // The member ends halfway through the second of three articles.
+    let end = (ARTICLE + ARTICLE / 2) as u64;
+    let meta = FileMeta::Multipart(MultipartFile {
+        parts: vec![FilePart {
+            segments,
+            offset: 0,
+            data: ByteRange { start: 0, end },
+            split_after: false,
+            proof: None,
+        }],
+        crypt: None,
+    });
+    let mut blobs = Vec::new();
+    let item = file(&content, "member.bin", &meta, &mut blobs);
+    let blob_refs: Vec<(BlobId, &[u8])> = blobs.iter().map(|(id, b)| (*id, b.as_slice())).collect();
+    db.insert(std::slice::from_ref(&item), &blob_refs)
+        .await
+        .unwrap();
+    let vfs = Vfs::new(db, client, Budget::new(1 << 20), 1 << 20, "/mnt");
+    let layout = vfs
+        .pin_layout(&item)
+        .await
+        .unwrap()
+        .expect("playback never reads the third article");
+    let ids: Vec<&str> = layout.articles.iter().map(|a| &*a.id).collect();
+    assert_eq!(
+        ids,
+        [&*articles[0].message_id, &*articles[1].message_id],
+        "only the articles that hold member bytes are pinned"
+    );
+}

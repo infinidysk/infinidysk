@@ -742,9 +742,16 @@ impl crate::Vfs {
             if !run.segments.missing.is_empty() || !run.segments.corrupt.is_empty() {
                 return Ok(None);
             }
-            let expects = Expect::for_run(run.segments, run.offset, run.data);
+            let expects = Expect::for_run(run.segments, run.offset, run.data.clone());
+            let mut at = run.offset;
             for (segment, expected) in run.segments.items.iter().zip(expects) {
+                let start = at;
+                at = at.saturating_add(u64::from(segment.size));
                 let Some(placement) = expected else {
+                    // Playback never reads an article outside the file's data.
+                    if at <= run.data.start || start >= run.data.end {
+                        continue;
+                    }
                     return Ok(None);
                 };
                 if segment.id.is_empty()
