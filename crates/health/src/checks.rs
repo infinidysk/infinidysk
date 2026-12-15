@@ -276,7 +276,9 @@ impl Health {
             pending = Recheck::Deferred;
             // The retry is due soon, so a restart before the work is queued does not
             // wait for the routine check. The routine date returns once it is queued.
-            next.next_check = Some(now + MINUTE_MS);
+            // Timed from now, not from before the container walk, so it is not due
+            // already when it is written.
+            next.next_check = Some(now_ms() + MINUTE_MS);
         }
         let finish = Finish {
             metadata,
@@ -313,7 +315,7 @@ impl Health {
             match requested {
                 Ok(()) => {}
                 Err(infinidysk_db::Error::RepairQueueFull) => {
-                    next.next_check = Some(now + MINUTE_MS);
+                    next.next_check = Some(now_ms() + MINUTE_MS);
                     retry = Recheck::Deferred;
                 }
                 Err(error) => return Err(error.into()),
