@@ -90,22 +90,27 @@ impl<'a> Probes<'a> {
     async fn plain(
         &mut self,
         run: &[ValidSeg<'a>],
-        uniform: bool,
+        probe_head: bool,
     ) -> Result<FilePart, ConversionError> {
         let (last, body) = run.split_last().expect("validated runs are nonempty");
         let tail = self.get(last.id).await?;
-        let stride = if uniform {
-            run[0].bytes
-        } else {
+        if tail.offset + u64::from(tail.len) != tail.file_size {
+            return Err(Invalid("plain post does not cover the posted file"));
+        }
+        // Even equal saved sizes can all be estimates. On disagreement, measure
+        // the head and require that its stride reaches the verified tail.
+        let reaches_tail =
+            |stride: u32| (body.len() as u64).checked_mul(u64::from(stride)) == Some(tail.offset);
+        let mut stride = run[0].bytes;
+        if probe_head || !reaches_tail(stride) {
             let head = self.get(run[0].id).await?;
             if head.offset != 0 || head.file_size != tail.file_size {
                 return Err(Invalid("plain post has inconsistent article headers"));
             }
-            head.len
-        };
-        let expected = (body.len() as u64).checked_mul(u64::from(stride));
-        if expected != Some(tail.offset) || tail.offset + u64::from(tail.len) != tail.file_size {
-            return Err(Invalid("plain post does not cover the posted file"));
+            stride = head.len;
+            if !reaches_tail(stride) {
+                return Err(Invalid("plain post does not cover the posted file"));
+            }
         }
         let mut segments = Segments {
             sizes_trusted: true,
@@ -148,10 +153,8 @@ impl<'a> Probes<'a> {
                     return Err(Invalid("archive articles do not cover the saved slice"));
                 }
                 tail.len
-            } else if i == 0 {
-                head.len
             } else {
-                seg.bytes
+                head.len
             };
             at = at
                 .checked_add(u64::from(size))
@@ -189,18 +192,22 @@ fn part(segments: Segments, offset: u64, start: u64, end: u64) -> FilePart {
 /// the returned size, which can differ from an estimated plain-media length.
 pub async fn convert(file: &NzbFileMeta, client: &Client) -> Result<FileMeta, ConversionError> {
     let segs = meta::validate(file)?;
+    let plan = meta::plan(file, &segs)?;
+    let count = plan.runs.len();
     let mut probes = Probes {
         client,
         articles: HashMap::new(),
     };
-    let mut parts = Vec::new();
-    let mut runs = meta::runs(file, &segs).peekable();
-    while let Some(run) = runs.next() {
-        let mut part = match run? {
+    let mut parts = Vec::with_capacity(count);
+    for (index, run) in plan.runs.into_iter().enumerate() {
+        let mut part = match run {
             Run::Offline(part) => *part,
-            Run::Plain { segments, uniform } => {
-                let part = probes.plain(segments, uniform).await?;
-                if parts.is_empty() && runs.peek().is_none() {
+            Run::Plain {
+                segments,
+                probe_head,
+            } => {
+                let part = probes.plain(segments, probe_head).await?;
+                if count == 1 {
                     return Ok(FileMeta::Nzb(NzbFile {
                         segments: part.segments,
                         proof: None,
@@ -210,7 +217,7 @@ pub async fn convert(file: &NzbFileMeta, client: &Client) -> Result<FileMeta, Co
             }
             Run::Slice(segments) => probes.slice(segments).await?,
         };
-        part.split_after = runs.peek().is_some();
+        part.split_after = index + 1 < count;
         parts.push(part);
     }
     Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))

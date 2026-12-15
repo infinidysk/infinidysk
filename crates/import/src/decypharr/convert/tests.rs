@@ -235,6 +235,72 @@ async fn plain_estimates_are_replaced_by_posted_sizes_before_seeking() {
 }
 
 #[tokio::test]
+async fn estimated_full_articles_are_corrected_for_short_and_uniform_posts() {
+    let data = Corpus::generate(9, 3, P).data;
+    for (length, slices) in [
+        (P + 1000, &[(1, "a-0", 0, 4083), (2, "a-1", 0, 999)][..]),
+        (
+            2 * P + 1000,
+            &[(1, "a-0", 0, 4083), (2, "a-1", 0, 4083), (3, "a-2", 0, 999)][..],
+        ),
+    ] {
+        let posted = &data[..length];
+        let server = LoopbackServer::start(post("a", "1.bin", posted, P))
+            .await
+            .unwrap();
+        let source = file("media", slices);
+        let meta = convert(&source, &loopback_client(&server)).await.unwrap();
+        assert_eq!(server.body_commands(), 2);
+        playback(&server, &meta, posted, &[P, length - 1000]).await;
+    }
+}
+
+#[tokio::test]
+async fn inconsistent_middle_sizes_cannot_cancel_out_at_the_tail() {
+    let data = Corpus::generate(10, 6, P).data;
+    let server = LoopbackServer::start(post("a", "1.bin", &data, P))
+        .await
+        .unwrap();
+    let source = file(
+        "rar",
+        &[
+            (3, "a-2", 100, 3996),
+            (4, "a-3", 0, 4072),
+            (5, "a-4", 0, 4120),
+            (6, "a-5", 0, 401),
+        ],
+    );
+    assert_eq!(
+        convert(&source, &loopback_client(&server)).await,
+        Err(Invalid(
+            "archive middle segment disagrees with article size"
+        ))
+    );
+    assert_eq!(server.body_commands(), 0);
+}
+
+#[tokio::test]
+async fn invalid_later_run_prevents_all_probes() {
+    let server = LoopbackServer::start(post("a", "1.bin", &[42; 100], P))
+        .await
+        .unwrap();
+    let source = file(
+        "rar",
+        &[
+            (1, "a-0", 0, 100),
+            (1, "b-0", 0, 100),
+            (2, "b-1", 0, 100),
+            (3, "b-0", 0, 100),
+        ],
+    );
+    assert_eq!(
+        convert(&source, &loopback_client(&server)).await,
+        Err(Invalid("article repeats within one posted run"))
+    );
+    assert_eq!(server.body_commands(), 0);
+}
+
+#[tokio::test]
 async fn a_plain_tail_must_prove_both_its_offset_and_the_end_of_the_post() {
     let server = LoopbackServer::start(post("a", "1.bin", &[5; 250], 100))
         .await
@@ -248,7 +314,7 @@ async fn a_plain_tail_must_prove_both_its_offset_and_the_end_of_the_post() {
             Err(Invalid("plain post does not cover the posted file"))
         );
     }
-    assert_eq!(server.body_commands(), 2);
+    assert_eq!(server.body_commands(), 3);
 }
 
 #[tokio::test]
@@ -269,7 +335,7 @@ async fn joined_posts_adjust_each_tail_and_the_following_seek_offsets() {
         &[(1, "a-0", 0, 4096), (2, "a-1", 0, 68), (1, "b-0", 0, 91)],
     );
     let meta = convert(&source, &loopback_client(&server)).await.unwrap();
-    assert_eq!(server.body_commands(), 2);
+    assert_eq!(server.body_commands(), 3);
     playback(
         &server,
         &meta,
@@ -329,7 +395,7 @@ async fn provider_failure_can_be_retried_and_a_missing_article_is_distinct() {
 }
 
 #[tokio::test]
-async fn probe_budget_counts_distinct_articles_and_stops_before_the_next_request() {
+async fn probe_budget_is_checked_before_the_first_request() {
     let articles = (0..=MAX_PROBES).flat_map(|i| post(&i.to_string(), "1.bin", &[7; 4], P));
     let server = LoopbackServer::start(articles).await.unwrap();
     let mut source = file("rar", &[]);
@@ -352,5 +418,40 @@ async fn probe_budget_counts_distinct_articles_and_stops_before_the_next_request
         convert(&source, &loopback_client(&server)).await,
         Err(ConversionError::ProbeLimit)
     );
+    assert_eq!(server.body_commands(), 0);
+    source.segments.pop();
+    source.size -= 1;
+    let meta = convert(&source, &loopback_client(&server)).await.unwrap();
+    assert_eq!(meta.size(), MAX_PROBES as u64);
     assert_eq!(server.body_commands(), MAX_PROBES);
+}
+
+#[tokio::test]
+async fn an_unexpected_head_probe_still_obeys_the_file_limit() {
+    let articles = (0..MAX_PROBES - 1)
+        .flat_map(|i| post(&i.to_string(), "1.bin", &[7; 4], P))
+        .chain(post("a", "2.bin", &[9; 10], 4));
+    let server = LoopbackServer::start(articles).await.unwrap();
+    let ids = (0..MAX_PROBES - 1)
+        .map(|i| format!("{i}-0"))
+        .collect::<Vec<_>>();
+    let mut slices = ids
+        .iter()
+        .map(|id| (1, id.as_str(), 0, 4))
+        .collect::<Vec<_>>();
+    // The final post looks uniform until its tail reports offset 8 instead of 6.
+    slices.extend([(1, "a-0", 0, 3), (2, "a-1", 0, 3), (3, "a-2", 0, 2)]);
+    let source = file("media", &slices);
+    assert_eq!(
+        meta::classify(&source),
+        meta::Outcome::Probe {
+            estimated_probes: MAX_PROBES as u64
+        }
+    );
+    assert_eq!(
+        convert(&source, &loopback_client(&server)).await,
+        Err(ConversionError::ProbeLimit)
+    );
+    assert_eq!(server.body_commands(), MAX_PROBES);
+    assert!(!server.body_counts().contains_key("a-0@loopback"));
 }

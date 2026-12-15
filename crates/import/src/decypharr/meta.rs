@@ -176,21 +176,30 @@ pub(super) enum Run<'a> {
     Offline(Box<FilePart>),
     Plain {
         segments: &'a [ValidSeg<'a>],
-        uniform: bool,
+        probe_head: bool,
     },
     Slice(&'a [ValidSeg<'a>]),
 }
 
-pub(super) fn runs<'a>(
+/// Both callers validate the entire file before any provider work. The estimate
+/// counts distinct required articles. A bad plain stride may need one more.
+pub(super) struct Plan<'a> {
+    pub(super) runs: Vec<Run<'a>>,
+    estimated_probes: u64,
+}
+
+pub(super) fn plan<'a>(
     file: &NzbFileMeta,
     segs: &'a [ValidSeg<'a>],
-) -> impl Iterator<Item = Result<Run<'a>, ConversionError>> {
+) -> Result<Plan<'a>, ConversionError> {
     let plain = file.file_type == "media" && segs.iter().all(|s| s.data_start == 0);
     let groups = split_runs(segs, plain);
     let count = groups.len();
-    groups.into_iter().enumerate().map(move |(idx, run)| {
-        // The same article can supply several slices, but cannot occupy two
-        // positions within a single posted run.
+    let mut runs = Vec::new();
+    let mut probes = HashSet::new();
+    for (idx, run) in groups.into_iter().enumerate() {
+        let first = &run[0];
+        let (last, body) = run.split_last().expect("runs are nonempty");
         if run.len() > 2 {
             // Adjacent repeats already form separate runs.
             let mut ids = HashSet::with_capacity(run.len());
@@ -199,60 +208,72 @@ pub(super) fn runs<'a>(
                     "article repeats within one posted run",
                 ));
             }
-        }
-        Ok(if plain {
-            // Even a uniform post can end with an estimate of 0.97 * encoded bytes.
-            let (last, body) = run.split_last().expect("runs are nonempty");
-            let uniform =
-                body.iter().all(|s| s.bytes == run[0].bytes) && last.bytes <= run[0].bytes;
-            Run::Plain {
-                segments: run,
-                uniform,
+            // The first slice must reach the end of its article. The probe checks
+            // that length. Check every interior stride too, since errors can cancel.
+            let stride = first.data_start + u64::from(first.bytes);
+            if !plain && body[1..].iter().any(|s| u64::from(s.bytes) != stride) {
+                return Err(ConversionError::Invalid(
+                    "archive middle segment disagrees with article size",
+                ));
             }
+        }
+        if plain {
+            // A single full segment cannot establish a repeated stride.
+            let probe_head = body.len() == 1
+                || last.bytes > first.bytes
+                || body.iter().any(|s| s.bytes != first.bytes);
+            if probe_head {
+                probes.insert(first.id);
+            }
+            runs.push(Run::Plain {
+                segments: run,
+                probe_head,
+            });
         } else if file.file_type != "media"
             && let Some(part) = offline_part(run, file.segment_size, idx + 1 < count)
         {
-            Run::Offline(Box::new(part))
+            runs.push(Run::Offline(Box::new(part)));
+            continue;
         } else {
-            Run::Slice(run)
-        })
+            probes.insert(first.id);
+            runs.push(Run::Slice(run));
+        }
+        probes.insert(last.id);
+        if probes.len() > MAX_PROBES {
+            return Err(ConversionError::ProbeLimit);
+        }
+    }
+    Ok(Plan {
+        runs,
+        estimated_probes: probes.len() as u64,
     })
 }
 
-/// Classify without contacting providers. Count distinct article IDs as conversion
-/// caches the geometry of a shared article for the whole file.
+/// Classify without contacting providers.
 pub fn classify(file: &NzbFileMeta) -> Outcome {
-    let segs = match validate(file) {
-        Ok(segs) => segs,
-        Err(ConversionError::Skipped(skip)) => return Outcome::Skipped(skip),
-        Err(error) => return Outcome::Failed(error.reason()),
-    };
-    let mut parts = Vec::new();
-    let mut probes = HashSet::new();
-    for run in runs(file, &segs) {
-        let (segments, need_head) = match run {
-            Err(error) => return Outcome::Failed(error.reason()),
-            Ok(Run::Offline(part)) => {
-                parts.push(*part);
-                continue;
-            }
-            Ok(Run::Plain { segments, uniform }) => (segments, !uniform),
-            Ok(Run::Slice(segments)) => (segments, true),
-        };
-        if need_head {
-            probes.insert(segments[0].id);
+    let result = validate(file).and_then(|segs| {
+        let plan = plan(file, &segs)?;
+        if plan.estimated_probes > 0 {
+            return Ok(Outcome::Probe {
+                estimated_probes: plan.estimated_probes,
+            });
         }
-        probes.insert(segments.last().expect("runs are nonempty").id);
-        if probes.len() > MAX_PROBES {
-            return Outcome::Failed(ConversionError::ProbeLimit.reason());
-        }
-    }
-    if probes.is_empty() {
-        Outcome::OfflineUntrustedTail(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
-    } else {
-        Outcome::Probe {
-            estimated_probes: probes.len() as u64,
-        }
+        let parts = plan
+            .runs
+            .into_iter()
+            .filter_map(|run| match run {
+                Run::Offline(part) => Some(*part),
+                _ => None,
+            })
+            .collect();
+        Ok(Outcome::OfflineUntrustedTail(FileMeta::Multipart(
+            MultipartFile { parts, crypt: None },
+        )))
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(ConversionError::Skipped(skip)) => Outcome::Skipped(skip),
+        Err(error) => Outcome::Failed(error.reason()),
     }
 }
 
@@ -314,14 +335,7 @@ fn offline_part(
         return None;
     }
 
-    if m >= 3 {
-        if !run[1..m - 1]
-            .iter()
-            .all(|s| s.data_start == 0 && s.bytes == part_size)
-        {
-            return None;
-        }
-    } else if last.bytes != part_size && hint_segment_size != i64::from(part_size) {
+    if m == 2 && last.bytes != part_size && hint_segment_size != i64::from(part_size) {
         // With only two segments and a shorter tail, require the file's recorded
         // segment_size to corroborate `part_size` before trusting it offline.
         return None;
