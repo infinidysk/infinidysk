@@ -75,6 +75,8 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error("stored data is invalid: {0}")]
     Corrupt(&'static str),
+    #[error("server is shutting down")]
+    ShuttingDown,
 }
 
 /// Hex digits of the id prefix that shard `/.ids`.
@@ -566,6 +568,22 @@ impl Vfs {
         self.db.same_owner(db)
     }
 
+    /// Check known refresh conflicts before starting provider reads. The
+    /// final publication check also covers newly discovered shared articles.
+    pub fn repair_publication_busy(&self, nzb: BlobId) -> bool {
+        self.fences.refresh_busy(nzb)
+    }
+
+    /// Keep active refreshes visible outside the recent results window.
+    pub fn repair_refreshes(&self) -> Vec<BlobId> {
+        self.fences.refreshes()
+    }
+
+    /// A repair still waiting for the kernel to discard old pages.
+    pub fn repair_refresh_pending(&self, nzb: BlobId) -> bool {
+        self.fences.refreshing(nzb)
+    }
+
     /// Close admission only for this NZB and globally shared named articles.
     pub fn begin_publication(
         &self,
@@ -996,9 +1014,12 @@ impl Vfs {
                     _lease,
                     ..
                 } = self.opening(item).await?;
-                let session =
+                let Some(session) =
                     self.sessions
-                        .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin);
+                        .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin)
+                else {
+                    return Err(Error::ShuttingDown);
+                };
                 let reader = live::Opened {
                     db: self.db.clone(),
                     item: current,

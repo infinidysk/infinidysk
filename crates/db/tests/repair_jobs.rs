@@ -249,7 +249,7 @@ async fn lane_contract(db: &Db) {
     assert_eq!(manual.scan_at, None);
     assert_eq!(manual.checked_articles, 0);
     for _ in 0..2 {
-        db.yield_par2(manual.claim(), manual.attempts, "waiting", 0, 0, 1003)
+        db.yield_par2(manual.claim(), manual.attempts, "waiting", 0, 0, 1003, 1003)
             .await
             .unwrap();
     }
@@ -409,6 +409,9 @@ async fn durable_requests(db: &mut Db, url: &str) {
         (resumed.completed_requests, resumed.missing_requests),
         (12, 10)
     );
+    db.cancel_unpublished_par2(first, 14, Some(resumed.claim()))
+        .await
+        .unwrap();
     db.finish_par2(resumed.claim(), 2, "verified", 100, 0, 14, None, 0)
         .await
         .unwrap();
@@ -428,7 +431,9 @@ async fn durable_requests(db: &mut Db, url: &str) {
         (restarted.completed_requests, restarted.missing_requests),
         (0, 0)
     );
-    db.cancel_par2(first, 17).await.unwrap();
+    db.cancel_unpublished_par2(first, 17, Some(resumed.claim()))
+        .await
+        .unwrap();
     db.update_par2_progress(restarted.claim(), "Late progress", 999, 0, 18)
         .await
         .unwrap();
@@ -516,10 +521,12 @@ async fn durable_requests(db: &mut Db, url: &str) {
     );
     db.cancel_par2(first, 21).await.unwrap();
     assert!(db.blob(nzb).await.unwrap().is_none());
+    let refreshing = BlobId::new();
     let items = (0..25)
         .map(|n| {
             let mut item =
                 Item::child(&root, &format!("status-{n}.bin"), ItemKind::NzbFile).unwrap();
+            item.nzb_blob = (n == 0).then_some(refreshing);
             item.meta_blob = Some(BlobId::new());
             item
         })
@@ -527,15 +534,17 @@ async fn durable_requests(db: &mut Db, url: &str) {
     let blobs = items
         .iter()
         .map(|item| (item.meta_blob.unwrap(), b"meta".as_slice()))
+        .chain([(refreshing, b"nzb".as_slice())])
         .collect::<Vec<_>>();
     db.insert(&items, &blobs).await.unwrap();
     for (n, item) in items.iter().enumerate() {
-        db.request_par2(Owner::Item(item.id), true, 30)
+        db.request_par2(Owner::Item(item.id), n != 0, 30)
             .await
             .unwrap();
         if n < 22 {
             let job = db.claim_par2(31).await.unwrap().unwrap();
-            db.finish_par2(job.claim(), 2, "", 0, 0, 32, None, 0)
+            let finished = if n == 0 { 32 } else { 33 };
+            db.finish_par2(job.claim(), 2, "", 0, 0, finished, None, 0)
                 .await
                 .unwrap();
         }
@@ -548,6 +557,9 @@ async fn durable_requests(db: &mut Db, url: &str) {
     );
     assert_eq!(jobs.iter().filter(|job| job.state == 0).count(), 3);
     assert!(jobs.iter().all(|job| job.file_path.is_some()));
+    let jobs = db.par2_jobs_with_refresh(&[refreshing]).await.unwrap();
+    assert_eq!(jobs.len(), 24);
+    assert_eq!(jobs[0].nzb_blob, Some(refreshing.0));
 }
 
 #[tokio::test]
@@ -603,7 +615,10 @@ async fn stale_retries(db: &Db) {
         "the cooldown stands"
     );
 
-    db.cancel_par2(id, 20).await.unwrap();
+    db.cancel_unpublished_par2(id, 20, Some(claimed.claim()))
+        .await
+        .unwrap();
+    assert_eq!(job(db).await.state, 6, "a deferred claim is cancellable");
     db.restart_par2(id, 21).await.unwrap();
     let claimed = db.claim_par2_lane(21, false, false).await.unwrap().unwrap();
     db.finish_par2(claimed.claim(), 2, "verified", 0, 0, 22, None, 0)
@@ -686,7 +701,7 @@ async fn stale_claims(db: &Db) {
     let current = db.claim_par2_lane(12, false, false).await.unwrap().unwrap();
     assert_eq!(old.attempts, current.attempts);
     assert!(current.claim_generation > old.claim_generation);
-    db.yield_par2(old.claim(), old.attempts, "stale", 999, 99, 13)
+    db.yield_par2(old.claim(), old.attempts, "stale", 999, 99, 13, 13)
         .await
         .unwrap();
     db.update_par2_progress(old.claim(), "stale", 999, 99, 13)

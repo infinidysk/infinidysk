@@ -390,6 +390,8 @@ struct Inner {
     finished: VecDeque<Arc<Session>>,
     /// Every finished read since the last [`Sessions::take_ended`].
     ended: VecDeque<Arc<Session>>,
+    /// Set during final shutdown accounting; refuses any new tracked read.
+    sealed: bool,
     tracing: Option<Tracing>,
     ops: FuseOps,
     /// Metadata calls without a reply, by request id: op, inode, arrival.
@@ -409,6 +411,15 @@ impl Sessions {
     /// Reads finished since the last call, oldest first.
     pub fn take_ended(&self) -> Vec<Arc<Session>> {
         self.lock().ended.drain(..).collect()
+    }
+
+    /// Stops any future tracked read from starting and returns whether none is still open.
+    /// Runs under the same lock as registration and `Guard::drop`, so `true` proves every
+    /// tracked read has already moved into [`take_ended`](Self::take_ended) and none can follow.
+    pub fn seal_and_check_empty(&self) -> bool {
+        let mut inner = self.lock();
+        inner.sealed = true;
+        inner.open.is_empty()
     }
 
     /// Whether a read of one of `ids` is open, or finished and not yet taken by
@@ -566,8 +577,15 @@ impl Sessions {
         path: String,
         size: u64,
         origin: Origin,
-    ) -> Guard {
-        let trace = self.tracing().map(|t| Arc::new(Trace::new(t.capacity)));
+    ) -> Option<Guard> {
+        let mut inner = self.lock();
+        if inner.sealed {
+            return None;
+        }
+        let trace = inner
+            .tracing
+            .filter(|t| t.until > Instant::now())
+            .map(|t| Arc::new(Trace::new(t.capacity)));
         if let Some(trace) = &trace {
             trace.record(Event::Open { size });
         }
@@ -594,11 +612,12 @@ impl Sessions {
             requests: Mutex::default(),
             handle: OnceLock::new(),
         });
-        self.lock().open.push(Arc::clone(&session));
-        Guard {
+        inner.open.push(Arc::clone(&session));
+        drop(inner);
+        Some(Guard {
             session,
             sessions: Arc::clone(self),
-        }
+        })
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -821,7 +840,9 @@ mod tests {
             client: "test".into(),
             player: None,
         };
-        let guard = sessions.start(ItemId::new(), "/f".into(), 8, origin);
+        let guard = sessions
+            .start(ItemId::new(), "/f".into(), 8, origin)
+            .expect("session open");
         let mut handle = Handle::new(Reader::Memory(Cursor::new(vec![0; 8])), Some(guard));
         let session = Arc::clone(handle.session().unwrap());
         handle.read_exact(&mut [0; 1]).await.unwrap();
@@ -844,7 +865,9 @@ mod tests {
             client: "test".into(),
             player: None,
         };
-        sessions.start(ItemId::new(), "/f".into(), 8, origin)
+        sessions
+            .start(ItemId::new(), "/f".into(), 8, origin)
+            .expect("session open")
     }
 
     #[test]
@@ -936,5 +959,62 @@ mod tests {
         drop(fresh);
         drop(stuck);
         assert!(sessions.pending_ops().is_empty());
+    }
+
+    #[test]
+    fn seal_and_check_empty_rejects_future_opens_and_reports_active_reads() {
+        let sessions = Arc::new(Sessions::default());
+        let origin = |delivery| Origin {
+            delivery,
+            client: "test".into(),
+            player: None,
+        };
+        let dav = sessions
+            .start(ItemId::new(), "/dav".into(), 8, origin(Delivery::WebDav))
+            .expect("dav open before seal");
+        let fuse = sessions
+            .start(ItemId::new(), "/fuse".into(), 8, origin(Delivery::Fuse))
+            .expect("fuse open before seal");
+
+        assert!(
+            !sessions.seal_and_check_empty(),
+            "open sessions keep the check false"
+        );
+        assert!(
+            sessions
+                .start(
+                    ItemId::new(),
+                    "/late-dav".into(),
+                    8,
+                    origin(Delivery::WebDav)
+                )
+                .is_none(),
+            "WebDAV opens are refused after sealing"
+        );
+        assert!(
+            sessions
+                .start(
+                    ItemId::new(),
+                    "/late-fuse".into(),
+                    8,
+                    origin(Delivery::Fuse)
+                )
+                .is_none(),
+            "FUSE opens are refused after sealing"
+        );
+
+        drop(dav);
+        assert!(!sessions.seal_and_check_empty(), "FUSE read is still open");
+        drop(fuse);
+        assert!(
+            sessions.seal_and_check_empty(),
+            "all tracked reads closed and registry stays sealed"
+        );
+        assert_eq!(sessions.take_ended().len(), 2);
+        assert!(
+            sessions
+                .start(ItemId::new(), "/after".into(), 8, origin(Delivery::WebDav))
+                .is_none()
+        );
     }
 }

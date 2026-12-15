@@ -51,6 +51,10 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WARM_FLOOR: usize = 2;
 /// How long open responses (streams) get to finish once shutdown starts.
 const DRAIN: Duration = Duration::from_secs(5);
+/// Grace period after shutdown starts before stalled or trickling playback HTTP writes are
+/// cut, leaving room inside [`DRAIN`] for terminated playback connections to drop their
+/// readers while unrelated HTTP responses keep their full drain budget.
+const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(2);
 /// How often stale query planner statistics are refreshed, starting at startup.
 const OPTIMIZE_EVERY: Duration = Duration::from_hours(6);
 /// Where infinidysk keeps its files when `INFINIDYSK_CONFIG_DIR` is unset: the image's volume.
@@ -397,10 +401,14 @@ pub struct DatabaseUnreachable(String);
 /// repair tasks leave their loops. So the unmount starts with `cancel`, not at step 8.
 /// `serve` then does this, in this order:
 ///
-/// 1. Wait for the HTTP server, at most `DRAIN` after `cancel`. A response that is
-///    still open then is not waited for; its connection task goes on until the response
+/// 1. Wait for the HTTP server, at most `DRAIN` after `cancel`. As soon as `cancel` fires,
+///    active `WebDAV` / `/view` playback streams are cancelled and late playback opens are
+///    refused with 503; after `SHUTDOWN_WRITE_GRACE`, stalled or trickling socket writes
+///    are cut so their response bodies drop inside `DRAIN`. An unrelated response still
+///    open after `DRAIN` is not waited for; its connection task goes on until the response
 ///    or the process ends.
-/// 2. Fire `cancel`, because the server can also end without it.
+/// 2. Fire `cancel`, `WebDAV` shutdown and the write cutoff, because the server can also
+///    end without `cancel`.
 /// 3. Wait for the repair task, at most `DRAIN`; abort it after that.
 /// 4. Abort the queue worker, health checks, Arr discovery, cleanup, the library,
 ///    maintenance, the update check, the warm task and the statistics task. An abort
@@ -409,7 +417,9 @@ pub struct DatabaseUnreachable(String);
 /// 6. Save the uses of the C# STRM key, at most `DRAIN`.
 /// 7. Wait for the metrics task, then for the usage task. Each writes once more.
 /// 8. Wait for the mount task (Linux). It ends when the unmount is done.
-/// 9. Save the last read times, at most `DRAIN`.
+/// 9. Seal tracked read sessions, verify none remains open, and save the last read times
+///    (clearing the recording marker only when every tracked read ended and saved cleanly),
+///    at most `DRAIN`.
 /// 10. Close the provider connections, at most `DRAIN`.
 /// 11. Close the database.
 pub async fn serve(
@@ -771,7 +781,8 @@ pub async fn serve_with(
         api_docs: boot.api_docs,
     });
     let pin_task = tokio::spawn(crate::pins::Pins::run(Arc::clone(&admin)));
-    let app = routes(sab, healthcheck, admin, auth, dav).await;
+    let webdav_stop = infinidysk_webdav::Shutdown::new();
+    let app = routes(sab, healthcheck, admin, auth, dav, webdav_stop.clone()).await;
     // Before routing, so probe calls reach the SAB route.
     let app = axum::middleware::map_request(probe_path).layer(app);
 
@@ -784,19 +795,26 @@ pub async fn serve_with(
     drop(unread);
     info!(addr = %listener.local_addr()?, "listening");
     ready();
-    let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT);
+    let write_cutoff = crate::listener::WriteCutoff::new();
+    let listener = crate::listener::Listener::new(listener, crate::listener::WRITE_TIMEOUT)
+        .with_cutoff(write_cutoff.clone());
     let server = axum::serve(listener, crate::listener::WithPeer(app))
         .with_graceful_shutdown(cancel.clone().cancelled_owned());
-    // Whether every connection ended; one left open may still serve a read.
-    let mut drained = false;
     let served = tokio::select! {
         served = server.into_future() => {
-            drained = served.is_ok();
             served.context("serving HTTP")
         }
         () = async {
             cancel.cancelled().await;
-            tokio::time::sleep(DRAIN).await;
+            // End active WebDAV / STRM playback right away so connections drain inside
+            // `DRAIN`, while letting normal API replies (such as update/restart 202) flush.
+            webdav_stop.trigger();
+            tokio::time::sleep(SHUTDOWN_WRITE_GRACE).await;
+            // Cut stalled or trickling playback socket writes before `DRAIN` ends so their
+            // bodies (and tracked read sessions) drop before final unread accounting runs,
+            // without truncating unrelated HTTP responses.
+            write_cutoff.trigger();
+            tokio::time::sleep(DRAIN.saturating_sub(SHUTDOWN_WRITE_GRACE)).await;
         } => {
             warn!(reason = "open responses did not finish in time", "closing open connections");
             Ok(())
@@ -804,6 +822,8 @@ pub async fn serve_with(
     };
     // Stop. Keep this order; it is the stop order in the doc comment.
     cancel.cancel();
+    webdav_stop.trigger();
+    write_cutoff.trigger();
     if let Some(mut task) = repair_task
         && tokio::time::timeout(DRAIN, &mut task).await.is_err()
     {
@@ -842,7 +862,7 @@ pub async fn serve_with(
     if let Some(saver) = altmount_paths_saver {
         saver.finish(DRAIN).await;
     }
-    unread_saver.finish(DRAIN, drained).await;
+    unread_saver.finish(DRAIN, served.is_ok()).await;
     client.close(DRAIN).await;
     db.close().await;
     info!("stopped");
@@ -1285,6 +1305,7 @@ async fn routes(
     admin: Arc<Admin>,
     auth: Arc<Auth>,
     dav: Arc<WebDav>,
+    webdav_stop: infinidysk_webdav::Shutdown,
 ) -> axum::Router {
     let hooks = crate::arr::router(Arc::clone(&admin.arr));
     let adoption = Arc::new(crate::upgrade::WebDavAdoption::load(Arc::clone(&admin)).await);
@@ -1294,12 +1315,35 @@ async fn routes(
         .merge(admin::router(admin, Arc::clone(&auth)))
         .merge(auth::router(auth))
         .merge(
-            infinidysk_webdav::router(dav).layer(axum::middleware::from_fn_with_state(
-                adoption,
-                crate::upgrade::adopt_webdav,
-            )),
+            infinidysk_webdav::router_with_shutdown(dav, webdav_stop)
+                .layer(axum::middleware::from_fn(mark_playback))
+                .layer(axum::middleware::from_fn_with_state(
+                    adoption,
+                    crate::upgrade::adopt_webdav,
+                )),
         )
         .layer(axum::middleware::from_fn(ui::serve))
+}
+
+/// Tags connections whose `WebDAV` / STRM `GET` returns a playback body so the shutdown
+/// write cutoff ends stalled or trickling playback without cutting unrelated HTTP
+/// responses early. Marks after the handler returns and before any byte is written, so a
+/// shutdown `503` or a queued NZB download keeps the normal drain.
+async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::response::Response {
+    let mark = request
+        .extensions()
+        .get::<crate::listener::PlaybackMark>()
+        .cloned();
+    let response = next.run(request).await;
+    if let Some(mark) = mark
+        && response
+            .extensions()
+            .get::<infinidysk_webdav::PlaybackBody>()
+            .is_some()
+    {
+        mark.mark();
+    }
+    response
 }
 
 /// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.

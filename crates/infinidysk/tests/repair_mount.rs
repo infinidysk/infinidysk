@@ -164,9 +164,9 @@ async fn committed_repairs_replace_cached_pages_for_both_open_aliases() {
         .with_mount(Arc::clone(&native));
     let cancel = CancellationToken::new();
     let (state, mut ready) = tokio::sync::watch::channel(Err(String::new()));
-    let task = tokio::spawn(infinidysk_mount::run(
+    let mount_loop = infinidysk_mount::run(
         vfs,
-        native,
+        Arc::clone(&native),
         infinidysk_mount::Config {
             mount_dir: mount.clone(),
             uid: nix::unistd::geteuid().as_raw(),
@@ -178,7 +178,9 @@ async fn committed_repairs_replace_cached_pages_for_both_open_aliases() {
         },
         state,
         cancel.clone(),
-    ));
+    );
+    assert!(native.offline(), "the worker may run before the mount task");
+    let task = tokio::spawn(mount_loop);
     tokio::time::timeout(Duration::from_secs(5), ready.wait_for(Result::is_ok))
         .await
         .unwrap()
