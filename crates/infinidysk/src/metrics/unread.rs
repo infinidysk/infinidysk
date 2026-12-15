@@ -930,4 +930,94 @@ mod tests {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
     }
+
+    #[tokio::test]
+    async fn unread_finish_keeps_marker_when_final_save_fails_or_times_out() {
+        use infinidysk_core::ItemKind;
+        use infinidysk_db::Item;
+
+        let path = std::env::temp_dir().join(format!(
+            "infinidysk-unread-final-fail-{}.sqlite",
+            ItemId::new()
+        ));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("connect");
+        let content = db
+            .item_by_path("/content")
+            .await
+            .expect("query")
+            .expect("seeded");
+        let file = Item::child(&content, "f.mkv", ItemKind::NzbFile).expect("valid");
+        db.insert(std::slice::from_ref(&file), &[])
+            .await
+            .expect("insert");
+
+        let floor = 1_000;
+        let reset_floor_state = async || {
+            let floor_str = floor.to_string();
+            db.write_config(&[(FLOOR_KEY, &floor_str)], &[RECORDING_KEY])
+                .await
+                .expect("write");
+        };
+
+        // 1. A database error during the final read save keeps the recording marker set so
+        // the next start resets the observation floor.
+        reset_floor_state().await;
+        let unread = started(&db, false).await.expect("start");
+        let raw = sqlx::SqlitePool::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("open");
+        sqlx::raw_sql(
+            "CREATE TRIGGER fail_read_save BEFORE UPDATE ON items \
+             BEGIN SELECT RAISE(ABORT, 'read save refused'); END;",
+        )
+        .execute(&raw)
+        .await
+        .expect("trigger");
+        let saver = UnreadSaver::start(
+            db.clone(),
+            Arc::clone(&unread),
+            Arc::new(Sessions::default()),
+        );
+        let paused = db.pause_writes().await;
+        unread.note_open(file.id, 20 * MB, 0, 20 * MB, T);
+        let finish = tokio::spawn(saver.finish(Duration::from_secs(10), true));
+        drop(paused);
+        finish.await.expect("finish");
+        sqlx::raw_sql("DROP TRIGGER fail_read_save")
+            .execute(&raw)
+            .await
+            .expect("drop trigger");
+        raw.close().await;
+        let after_error = started(&db, false).await.expect("reload");
+        assert!(
+            after_error.lock().floor > floor,
+            "a failed final read save must keep the marker and reset the floor"
+        );
+
+        // 2. A final flush that times out before finishing also keeps the recording marker
+        // set so the next start resets the observation floor.
+        reset_floor_state().await;
+        let unread = started(&db, false).await.expect("start");
+        let saver = UnreadSaver::start(
+            db.clone(),
+            Arc::clone(&unread),
+            Arc::new(Sessions::default()),
+        );
+        let paused = db.pause_writes().await;
+        unread.note_open(file.id, 20 * MB, 0, 20 * MB, T);
+        saver.finish(Duration::from_millis(50), true).await;
+        drop(paused);
+        let after_timeout = started(&db, false).await.expect("reload");
+        assert!(
+            after_timeout.lock().floor > floor,
+            "a timed-out final flush must keep the marker and reset the floor"
+        );
+
+        db.close().await;
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
 }

@@ -33,10 +33,12 @@ use tower::Service;
 // floor here if that shows up in Active Reads.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// Shared lock-free cutoff for HTTP writes during graceful shutdown.
+/// Shared lock-free cutoff for playback HTTP writes during graceful shutdown.
 ///
 /// Happy-path writes check a single atomic boolean with no mutex contention; pending
-/// writes wake asynchronously when [`trigger`](Self::trigger) fires.
+/// playback writes wake asynchronously when [`trigger`](Self::trigger) fires. Unrelated
+/// HTTP responses (such as admin API replies or backups) are not marked for playback and
+/// finish normally inside the HTTP drain budget.
 #[derive(Clone, Default)]
 pub struct WriteCutoff {
     triggered: Arc<AtomicBool>,
@@ -49,7 +51,8 @@ impl WriteCutoff {
         Self::default()
     }
 
-    /// Ends all stalled writes immediately and rejects any further writes.
+    /// Ends all stalled or trickling playback writes immediately and rejects further writes
+    /// on playback-marked connections.
     pub fn trigger(&self) {
         self.triggered.store(true, Ordering::Release);
         self.notify.notify_waiters();
@@ -59,6 +62,17 @@ impl WriteCutoff {
     #[must_use]
     pub fn is_triggered(&self) -> bool {
         self.triggered.load(Ordering::Acquire)
+    }
+}
+
+/// Request extension marking the underlying connection as serving a playback stream so the
+/// shutdown [`WriteCutoff`] applies to it.
+#[derive(Clone)]
+pub(crate) struct PlaybackMark(Arc<AtomicBool>);
+
+impl PlaybackMark {
+    pub(crate) fn mark(&self) {
+        self.0.store(true, Ordering::Release);
     }
 }
 
@@ -105,16 +119,18 @@ impl axum::serve::Listener for Listener {
 }
 
 /// A connection whose writes fail after `timeout` without progress, or once its shared
-/// shutdown [`WriteCutoff`] fires.
+/// shutdown [`WriteCutoff`] fires while serving a playback request.
 pub struct Conn<S> {
     inner: S,
     timeout: Duration,
     peer: SocketAddr,
     cutoff: WriteCutoff,
+    /// True while the current request on this connection is a playback stream.
+    playback: Arc<AtomicBool>,
     /// Boxed on the first stall and reset after, so connections that never stall do not
     /// allocate.
     timer: Option<Pin<Box<Sleep>>>,
-    /// Boxed on the first stall so pending writes wake when `cutoff` fires.
+    /// Boxed on the first playback stall so pending writes wake when `cutoff` fires.
     cutoff_wait: Option<Pin<Box<OwnedNotified>>>,
     /// A write is pending and `timer` holds its deadline.
     stalled: bool,
@@ -128,6 +144,7 @@ impl<S> Conn<S> {
             timeout,
             peer,
             cutoff: WriteCutoff::new(),
+            playback: Arc::new(AtomicBool::new(false)),
             timer: None,
             cutoff_wait: None,
             stalled: false,
@@ -142,21 +159,35 @@ impl<S> Conn<S> {
         self
     }
 
+    fn playback_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.playback)
+    }
+
+    #[cfg(test)]
+    fn mark_playback(&self) {
+        self.playback.store(true, Ordering::Release);
+    }
+
+    fn cutoff_active(&self) -> bool {
+        self.cutoff.is_triggered() && self.playback.load(Ordering::Acquire)
+    }
+
     fn shutdown_error(&mut self) -> io::Error {
         if !self.expired {
             self.expired = true;
             tracing::debug!(
                 peer = %self.peer,
                 reason = "server shutting down",
-                "closing an open connection for shutdown"
+                "closing an open playback connection for shutdown"
             );
         }
         io::Error::new(io::ErrorKind::TimedOut, "server shutting down")
     }
 
     /// Passes `poll` through, failing it once the write it belongs to has stalled for
-    /// `timeout` or the shutdown cutoff fires. Any progress starts a new normal deadline,
-    /// but never extends past the shared shutdown cutoff.
+    /// `timeout` or the shutdown cutoff fires on a playback connection. Any progress starts
+    /// a new normal deadline, but a playback write never extends past the shared shutdown
+    /// cutoff.
     fn deadline<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -166,12 +197,14 @@ impl<S> Conn<S> {
             self.stalled = false;
             return poll;
         }
-        let wait = self
-            .cutoff_wait
-            .get_or_insert_with(|| Box::pin(Arc::clone(&self.cutoff.notify).notified_owned()));
-        wait.as_mut().enable();
-        if self.cutoff.is_triggered() || wait.as_mut().poll(cx).is_ready() {
-            return Poll::Ready(Err(self.shutdown_error()));
+        if self.playback.load(Ordering::Acquire) {
+            let wait = self
+                .cutoff_wait
+                .get_or_insert_with(|| Box::pin(Arc::clone(&self.cutoff.notify).notified_owned()));
+            wait.as_mut().enable();
+            if self.cutoff.is_triggered() || wait.as_mut().poll(cx).is_ready() {
+                return Poll::Ready(Err(self.shutdown_error()));
+            }
         }
         let timeout = self.timeout;
         let timer = self
@@ -217,7 +250,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Conn<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.cutoff.is_triggered() {
+        if this.cutoff_active() {
             return Poll::Ready(Err(this.shutdown_error()));
         }
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
@@ -230,7 +263,7 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Conn<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
-        if this.cutoff.is_triggered() {
+        if this.cutoff_active() {
             return Poll::Ready(Err(this.shutdown_error()));
         }
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
@@ -270,15 +303,17 @@ impl<S: Clone> Service<IncomingStream<'_, Listener>> for WithPeer<S> {
         ready(Ok(Peer {
             inner: self.0.clone(),
             peer: *stream.remote_addr(),
+            playback: stream.io().playback_flag(),
         }))
     }
 }
 
-/// `inner` with every request tagged with the connection's peer.
+/// `inner` with every request tagged with the connection's peer and playback cutoff handle.
 #[derive(Clone)]
 pub struct Peer<S> {
     inner: S,
     peer: SocketAddr,
+    playback: Arc<AtomicBool>,
 }
 
 impl<S: Service<Request>> Service<Request> for Peer<S> {
@@ -291,7 +326,10 @@ impl<S: Service<Request>> Service<Request> for Peer<S> {
     }
 
     fn call(&mut self, mut request: Request) -> Self::Future {
-        request.extensions_mut().insert(ConnectInfo(self.peer));
+        self.playback.store(false, Ordering::Release);
+        let extensions = request.extensions_mut();
+        extensions.insert(ConnectInfo(self.peer));
+        extensions.insert(PlaybackMark(Arc::clone(&self.playback)));
         self.inner.call(request)
     }
 }
@@ -382,6 +420,7 @@ mod tests {
         let (near, _far) = tokio::io::duplex(64);
         let cutoff = WriteCutoff::new();
         let mut conn = Conn::new(near, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        conn.mark_playback();
         let trigger = cutoff.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -398,7 +437,7 @@ mod tests {
     async fn a_late_stall_and_trickling_write_cannot_extend_past_shutdown_cutoff() {
         let cutoff = WriteCutoff::new();
 
-        // A responsive write before the cutoff still succeeds cleanly (e.g. 202 Accepted).
+        // A responsive non-playback write still succeeds before and after the cutoff.
         let (near_ok, mut far_ok) = tokio::io::duplex(128);
         let mut conn_ok = Conn::new(near_ok, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
         conn_ok
@@ -409,9 +448,10 @@ mod tests {
         far_ok.read_exact(&mut reply).await.unwrap();
         assert_eq!(&reply, b"HTTP/1.1 202 Accepted\r\n\r\n");
 
-        // A trickling peer making steady progress still stops when the shared cutoff fires.
+        // A trickling playback peer still stops when the shared cutoff fires.
         let (near, mut far) = tokio::io::duplex(64);
         let mut conn = Conn::new(near, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        conn.mark_playback();
         let reader = tokio::spawn(async move {
             let mut buf = [0; 64];
             loop {
@@ -433,7 +473,7 @@ mod tests {
         assert_eq!(started.elapsed(), Duration::from_millis(250));
         reader.abort();
 
-        // Vectored writes and brand-new connections fail immediately after the cutoff.
+        // Vectored writes and late playback connections fail immediately after the cutoff.
         let vectored_err = conn
             .write_vectored(&[io::IoSlice::new(b"more")])
             .await
@@ -441,11 +481,18 @@ mod tests {
         assert_eq!(vectored_err.kind(), io::ErrorKind::TimedOut);
 
         let (near_late, _far_late) = tokio::io::duplex(64);
-        let mut conn_late = Conn::new(near_late, WRITE_TIMEOUT, PEER).with_cutoff(cutoff);
+        let mut conn_late = Conn::new(near_late, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        conn_late.mark_playback();
         let late_start = Instant::now();
         let late_err = conn_late.write_all(&[0; 1024]).await.unwrap_err();
         assert_eq!(late_err.kind(), io::ErrorKind::TimedOut);
         assert_eq!(late_start.elapsed(), Duration::ZERO);
+
+        // Unmarked (non-playback) connections keep writing cleanly after the cutoff fires.
+        conn_ok.write_all(b"still-ok").await.unwrap();
+        let mut after = [0; 8];
+        far_ok.read_exact(&mut after).await.unwrap();
+        assert_eq!(&after, b"still-ok");
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -464,21 +511,35 @@ mod tests {
         let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
         let guard = Arc::new(std::sync::Mutex::new(Some(Dropped(Some(drop_tx)))));
         let first_sent = Arc::new(std::sync::Mutex::new(Some(sent_tx)));
-        let app = axum::Router::new().route(
-            "/",
-            axum::routing::get(move || {
-                let dropped = guard.lock().unwrap().take();
-                let first_sent = Arc::clone(&first_sent);
-                let chunks = futures_util::stream::repeat_with(move || {
-                    let _ = &dropped;
-                    if let Some(tx) = first_sent.lock().unwrap().take() {
-                        let _ = tx.send(());
-                    }
-                    Ok::<_, Infallible>(axum::body::Bytes::from_static(&CHUNK))
-                });
-                async move { axum::body::Body::from_stream(chunks) }
-            }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/play",
+                axum::routing::get(
+                    move |axum::Extension(playback): axum::Extension<PlaybackMark>| {
+                        playback.mark();
+                        let dropped = guard.lock().unwrap().take();
+                        let first_sent = Arc::clone(&first_sent);
+                        let chunks = futures_util::stream::repeat_with(move || {
+                            let _ = &dropped;
+                            if let Some(tx) = first_sent.lock().unwrap().take() {
+                                let _ = tx.send(());
+                            }
+                            Ok::<_, Infallible>(axum::body::Bytes::from_static(&CHUNK))
+                        });
+                        async move { axum::body::Body::from_stream(chunks) }
+                    },
+                ),
+            )
+            .route(
+                "/short-play",
+                axum::routing::get(
+                    |axum::Extension(playback): axum::Extension<PlaybackMark>| async move {
+                        playback.mark();
+                        "ok"
+                    },
+                ),
+            )
+            .route("/api", axum::routing::get(|| async { "unrelated-ok" }));
         let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = tcp.local_addr().unwrap();
         let cutoff = WriteCutoff::new();
@@ -488,18 +549,46 @@ mod tests {
 
         let mut client = TcpStream::connect(addr).await.unwrap();
         client
-            .write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n")
+            .write_all(b"GET /play HTTP/1.1\r\nhost: test\r\n\r\n")
             .await
             .unwrap();
         tokio::time::timeout(Duration::from_secs(5), sent_rx)
             .await
             .expect("handler started streaming")
             .unwrap();
+
+        // Reuse one keep-alive connection for a playback request followed by a non-playback
+        // request after cutoff fires: Peer::call must clear the playback flag on the new request.
+        let mut reuse = TcpStream::connect(addr).await.unwrap();
+        reuse
+            .write_all(b"GET /short-play HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await
+            .unwrap();
+        let mut first_buf = [0_u8; 256];
+        let n = reuse.read(&mut first_buf).await.unwrap();
+        assert!(
+            std::str::from_utf8(&first_buf[..n])
+                .unwrap()
+                .ends_with("ok")
+        );
+
         cutoff.trigger();
         tokio::time::timeout(Duration::from_secs(5), drop_rx)
             .await
             .expect("the body drops promptly once the shutdown cutoff fires")
             .unwrap();
         drop(client);
+
+        reuse
+            .write_all(b"GET /api HTTP/1.1\r\nhost: test\r\nconnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut api_reply = String::new();
+        tokio::time::timeout(Duration::from_secs(5), reuse.read_to_string(&mut api_reply))
+            .await
+            .expect("non-playback response completes after cutoff")
+            .unwrap();
+        assert!(api_reply.starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(api_reply.ends_with("unrelated-ok"));
     }
 }

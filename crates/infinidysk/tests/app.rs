@@ -3528,7 +3528,10 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
     let (addr, _cancel, server, database_url) = launch_at(
         db_path.clone(),
         None,
-        [("INFINIDYSK__PROVIDERS", providers.clone())],
+        [
+            ("INFINIDYSK__PROVIDERS", providers.clone()),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+        ],
         false,
     )
     .await;
@@ -3633,8 +3636,25 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
     db.close().await;
 
     // A subsequent start keeps the stored floor instead of restarting the window.
-    let (_addr2, cancel2, server2, _) =
-        launch_at(db_path, None, [("INFINIDYSK__PROVIDERS", providers)], false).await;
+    let (addr2, cancel2, server2, _) = launch_at(
+        db_path,
+        None,
+        [
+            ("INFINIDYSK__PROVIDERS", providers),
+            ("INFINIDYSK__MOUNT__FUSE", "false".to_owned()),
+        ],
+        false,
+    )
+    .await;
+    // Wait until the second start has completed startup (including `Unread::load` and
+    // `Unread::record`) and is serving HTTP before stopping it.
+    let (ready_code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr2, &admin_request("GET", "/api/v1/status", "")),
+    )
+    .await
+    .expect("second start became ready");
+    assert_eq!(ready_code, "HTTP/1.1 200 OK");
     cancel2.cancel();
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(10), server2)
@@ -3672,7 +3692,13 @@ async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
         .unwrap();
     db.close().await;
 
-    let (addr, cancel, server, database_url) = launch_at(db_path, None, [], false).await;
+    let (addr, cancel, server, database_url) = launch_at(
+        db_path,
+        None,
+        [("INFINIDYSK__MOUNT__FUSE", "false".to_owned())],
+        false,
+    )
+    .await;
 
     // Hold open an unrelated PUT request body that never completes, forcing the 5 s HTTP
     // drain to time out without opening any VFS read session.
@@ -3688,12 +3714,8 @@ async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
         .await
         .unwrap();
     // Confirm the server is accepting requests before triggering shutdown.
-    let (health, _) = send(
-        addr,
-        "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
-    )
-    .await;
-    assert_eq!(health, "HTTP/1.1 200 OK");
+    let (ready_code, _) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    assert_eq!(ready_code, "HTTP/1.1 200 OK");
 
     cancel.cancel();
     let exit = tokio::time::timeout(Duration::from_secs(15), server)

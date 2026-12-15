@@ -524,7 +524,7 @@ async fn dav(State(state): State<RouterState>, request: Request) -> Response {
             (HeaderName::from_static("ms-author-via"), "DAV"),
         ],)
             .into_response()),
-        "PROPFIND" => propfind(&dav, &path, request.headers()).await,
+        "PROPFIND" => propfind(dav, &path, request.headers()).await,
         "GET" | "HEAD" => {
             let head = method == Method::HEAD;
             let headers = request.headers();
@@ -552,7 +552,7 @@ async fn dav(State(state): State<RouterState>, request: Request) -> Response {
                 peer(request.extensions()),
                 &dav.access().trusted_proxies,
             );
-            delete(&dav, &path, &client).await
+            delete(dav, &path, &client).await
         }
         "MKCOL" => match resolve(&dav.vfs, &path).await {
             Ok(Some(_)) => Ok(StatusCode::METHOD_NOT_ALLOWED.into_response()),

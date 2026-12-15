@@ -51,9 +51,9 @@ const IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const WARM_FLOOR: usize = 2;
 /// How long open responses (streams) get to finish once shutdown starts.
 const DRAIN: Duration = Duration::from_secs(5);
-/// Grace period after shutdown starts before stalled or trickling HTTP writes are cut,
-/// leaving room inside [`DRAIN`] for update/restart acknowledgements to flush and for
-/// terminated connections to drop their readers.
+/// Grace period after shutdown starts before stalled or trickling playback HTTP writes are
+/// cut, leaving room inside [`DRAIN`] for terminated playback connections to drop their
+/// readers while unrelated HTTP responses keep their full drain budget.
 const SHUTDOWN_WRITE_GRACE: Duration = Duration::from_secs(2);
 /// How often stale query planner statistics are refreshed, starting at startup.
 const OPTIMIZE_EVERY: Duration = Duration::from_hours(6);
@@ -799,8 +799,9 @@ pub async fn serve_with(
             // `DRAIN`, while letting normal API replies (such as update/restart 202) flush.
             webdav_stop.trigger();
             tokio::time::sleep(SHUTDOWN_WRITE_GRACE).await;
-            // Cut stalled or trickling socket writes before `DRAIN` ends so their bodies
-            // (and tracked read sessions) drop before final unread accounting runs.
+            // Cut stalled or trickling playback socket writes before `DRAIN` ends so their
+            // bodies (and tracked read sessions) drop before final unread accounting runs,
+            // without truncating unrelated HTTP responses.
             write_cutoff.trigger();
             tokio::time::sleep(DRAIN.saturating_sub(SHUTDOWN_WRITE_GRACE)).await;
         } => {
@@ -1300,11 +1301,25 @@ async fn routes(
         .merge(admin::router(admin, Arc::clone(&auth)))
         .merge(auth::router(auth))
         .merge(
-            infinidysk_webdav::router_with_shutdown(dav, webdav_stop).layer(
-                axum::middleware::from_fn_with_state(adoption, crate::upgrade::adopt_webdav),
-            ),
+            infinidysk_webdav::router_with_shutdown(dav, webdav_stop)
+                .layer(axum::middleware::from_fn(mark_playback))
+                .layer(axum::middleware::from_fn_with_state(
+                    adoption,
+                    crate::upgrade::adopt_webdav,
+                )),
         )
         .layer(axum::middleware::from_fn(ui::serve))
+}
+
+/// Tags connections handling `WebDAV` / STRM `GET` requests so the shutdown write cutoff
+/// ends stalled or trickling playback without cutting unrelated HTTP responses early.
+async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::response::Response {
+    if request.method() == axum::http::Method::GET
+        && let Some(mark) = request.extensions().get::<crate::listener::PlaybackMark>()
+    {
+        mark.mark();
+    }
+    next.run(request).await
 }
 
 /// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.
