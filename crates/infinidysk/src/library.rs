@@ -706,6 +706,7 @@ impl Library {
 
     /// A reused STRM may depend on a key that was already due to retire.
     /// Save the change before unlinking, without reviving a revoked key.
+    /// The save is durable: a power loss must not keep the unlink but lose it.
     async fn keep_key(&self, key: &str) -> Result<(), Fault> {
         let db = &self.parts.db;
         let _writing = db.write_permit().await;
@@ -721,7 +722,7 @@ impl Library {
         };
         if saved.rewritten_ms.take().is_some() {
             let value = serde_json::to_string(&keys).map_err(|e| Fault::Wait(e.to_string()))?;
-            db.write_config(&[(KEYS_KEY, &value)], &[])
+            db.write_config_durable(&[(KEYS_KEY, &value)], &[])
                 .await
                 .map_err(|e| Fault::Wait(e.to_string()))?;
         }
