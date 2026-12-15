@@ -810,6 +810,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::significant_drop_tightening)] // False positive: `abort` consumes `publication`.
     async fn a_mount_stopping_after_the_snapshot_does_not_fail_publication() {
         let vfs = vfs().await;
         let item = ItemId::new();
