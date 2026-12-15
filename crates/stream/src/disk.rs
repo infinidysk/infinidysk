@@ -528,10 +528,12 @@ impl Disk {
             return;
         }
         let _guard = self.changes.lock().await;
-        self.trim().await;
+        self.trim(0).await;
     }
 
-    async fn trim(&self) {
+    /// Evicts ordinary entries by age and, over capacity with `incoming`
+    /// bytes still to write, down to the eviction target.
+    async fn trim(&self, incoming: u64) {
         let oldest = now().saturating_sub(self.max_age_secs.load(Ordering::Relaxed));
         let victims: Vec<u128> = {
             let mut index = self.lock();
@@ -540,8 +542,8 @@ impl Disk {
             let mut entries: Vec<(u128, Entry)> =
                 index.entries.iter().map(|(k, e)| (*k, *e)).collect();
             entries.sort_unstable_by_key(|(_, e)| e.used);
-            let target = if ordinary > capacity {
-                capacity / 100 * EVICT_TO_PERCENT
+            let target = if ordinary.saturating_add(incoming) > capacity {
+                (capacity / 100 * EVICT_TO_PERCENT).min(capacity.saturating_sub(incoming))
             } else {
                 u64::MAX
             };
@@ -853,8 +855,10 @@ impl Disk {
                 self.skipped.fetch_add(1, Ordering::Relaxed);
                 return Ok(());
             }
-            if ordinary > remaining {
-                self.trim().await;
+            // Count the incoming file, so a cache exactly at its limit
+            // makes room instead of failing the free-space check below.
+            if ordinary.saturating_add(bytes) > remaining {
+                self.trim(bytes).await;
             }
             if free_space(&self.dir).is_none_or(|free| free < RESERVE + bytes) {
                 return Err(PinError::Unavailable);
@@ -896,7 +900,7 @@ impl Disk {
             )
         };
         if charged > self.capacity(total) {
-            self.trim().await;
+            self.trim(0).await;
         }
         Ok(())
     }
