@@ -1,13 +1,13 @@
 //! Health bookkeeping of files: the state and schedule of each file, the results of
 //! its checks, its container evidence, and the releases we asked an Arr to replace.
 
-use infinidysk_core::{ItemId, ItemKind, name::fold};
+use infinidysk_core::{BlobId, ItemId, ItemKind, name::fold};
 use uuid::Uuid;
 
 use crate::files::latest_check;
 use crate::{
-    Change, Db, Defect, Error, Item, ItemRow, ListingChange, Pool, health_result, item_columns,
-    like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
+    Change, Db, Defect, Error, Item, ItemRow, ListingChange, Ordering, Pool, health_result,
+    item_columns, like_escape, now_ms, on, probe_item_gone, repair_action, replacements,
 };
 
 /// Files per health state; `items_health_summary` covers it.
@@ -187,15 +187,25 @@ pub struct HealthStatus {
     /// only: [`Db::set_blocklisted`] stores it, and [`Db::set_health`] keeps the stored one
     /// while the file stays `repairing` and clears it otherwise.
     pub blocklisted: Option<Blocklisted>,
-    /// How many times the user asked to repair or re-check the file. Read only:
-    /// [`Db::request_repair`] and [`Db::restart_action_needed`] raise it, and every write of a status ([`Db::set_health`], [`Db::finish_health`])
-    /// stores it only while this is unchanged.
+    /// Revision of work that supersedes a running check. A playback report raises it
+    /// even when the same holes and recheck priority are already stored, as do
+    /// [`Db::request_repair`] and [`Db::restart_action_needed`]. Status writes compare it.
     pub repair_request: i64,
+}
+
+/// The exact file metadata a report or check read, and its new bytes if holes changed.
+#[derive(Clone, Copy, Debug)]
+pub struct HealthMetadata<'a> {
+    pub id: BlobId,
+    pub generation: i64,
+    pub changed: Option<&'a [u8]>,
 }
 
 /// What [`Db::finish_health`] writes with a health step's status.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Finish<'a> {
+    /// Check the observation even when a clean check leaves the blob unchanged.
+    pub metadata: Option<HealthMetadata<'a>>,
     /// The step's history row.
     pub check: Option<&'a HealthCheck>,
     /// The step ends the file's repair: a check found it whole, or the repair gave up.
@@ -357,6 +367,32 @@ macro_rules! bind_health_check {
     }};
 }
 
+/// The caller has locked the item. Lock its blob second, as in repair publication.
+/// A stale observation rolls back the whole step, including any pending recheck change.
+macro_rules! health_metadata {
+    ($db:expr, $tx:ident, $item:expr, $metadata:expr) => {
+        if let Some(meta) = $metadata {
+            let current = if let Some(bytes) = meta.changed {
+                sqlx::query("UPDATE blobs SET data = $3, generation = generation + 1 \
+                    WHERE id = $1 AND generation = $2 AND id = (SELECT meta_blob FROM items WHERE id = $4)")
+                    .bind(meta.id.0).bind(meta.generation).bind(bytes).bind($item.0)
+                    .execute(&mut *$tx).await?.rows_affected() == 1
+            } else {
+                let sql = match $db.pool {
+                    Pool::Sqlite(_) => "SELECT 1 FROM blobs WHERE id = $1 AND generation = $2 AND id = (SELECT meta_blob FROM items WHERE id = $3)",
+                    Pool::Postgres(_) => "SELECT 1 FROM blobs WHERE id = $1 AND generation = $2 AND id = (SELECT meta_blob FROM items WHERE id = $3) FOR SHARE",
+                };
+                sqlx::query(sql).bind(meta.id.0).bind(meta.generation).bind($item.0)
+                    .fetch_optional(&mut *$tx).await?.is_some()
+            };
+            if !current {
+                $tx.rollback().await?;
+                return Ok(false);
+            }
+        }
+    };
+}
+
 impl Db {
     /// Up to `limit` items with health work due at `now`, most urgent first: playback
     /// reports; due confirming re-checks of `suspect` files, repairs and hidden
@@ -448,10 +484,47 @@ impl Db {
         Ok(stored > 0)
     }
 
-    /// Stores `status`, only while no repair request arrived since it was read (the stored
-    /// [`HealthStatus::repair_request`] is still the one it carries). `false` when one
-    /// did: nothing is written, so the request keeps its state and its due time, and the
-    /// requested repair runs next.
+    /// Record the first article miss and its recheck with the holes. A structural
+    /// hold is not a prior article miss. A changed layout only needs a fresh check.
+    /// Return false if the caller must merge against newer metadata.
+    pub async fn report_playback(
+        &self,
+        id: ItemId,
+        metadata: Option<HealthMetadata<'_>>,
+    ) -> Result<bool, Error> {
+        // Action needed (6) still runs checks. Invalidate an old result without
+        // changing its schedule. Leave repairs, replacements and ignored files alone.
+        let sql = "UPDATE items SET repair_request = repair_request + 1, \
+                   recheck_requested = CASE WHEN health_state = 6 THEN recheck_requested ELSE 2 END, \
+                   health_state = CASE WHEN $3 AND health_state <> 6 THEN 3 ELSE health_state END, \
+                   suspect_since = CASE WHEN $3 AND health_state <> 6 AND \
+                       (health_state <> 3 OR EXISTS (SELECT 1 FROM media_probes \
+                       WHERE item_id = $1 AND structural_hold <> 0)) THEN $2 ELSE suspect_since END \
+                   WHERE id = $1 AND health_state IN (0, 1, 2, 3, 6) RETURNING health_state";
+        on!(self, pool => {
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            if matches!(self.pool, Pool::Postgres(_)) {
+                sqlx::query("SELECT id FROM items WHERE id = $1 FOR UPDATE")
+                    .bind(id.0).execute(&mut *tx).await?;
+            }
+            health_metadata!(self, tx, id, metadata);
+            let state: Option<i16> = sqlx::query_scalar(sql).bind(id.0).bind(now_ms())
+                .bind(metadata.is_some()).fetch_optional(&mut *tx).await?;
+            if metadata.is_some() && state == Some(HealthState::Suspect as i16) {
+                sqlx::query("UPDATE media_probes SET structural_hold = 0 WHERE item_id = $1 AND structural_hold <> 0")
+                    .bind(id.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+        });
+        if metadata.is_some_and(|m| m.changed.is_some()) {
+            self.blob_epoch.fetch_add(1, Ordering::Release);
+        }
+        self.notify(Change::Health);
+        Ok(true)
+    }
+
+    /// Stores `status` only if [`HealthStatus::repair_request`] is unchanged.
+    /// A newer playback report or manual request keeps its state and due time.
     ///
     /// The recheck request is cleared only while it is still `handled`, so one that
     /// arrived meanwhile survives. The blocklist marker is not taken from `status`, which
@@ -481,8 +554,8 @@ impl Db {
     }
 
     /// Stores a health step's result as [`Self::set_health_recheck`] does, with what
-    /// `finish` names: all of it, or nothing when a repair request arrived since the step
-    /// read `status` (`false`).
+    /// `finish` names. Returns false without writing if the metadata or request
+    /// revision changed since the step read it.
     ///
     /// With [`Finish::ends_repair`], the file's unused grant is retired, so no later
     /// automatic repair uses it, and its unfinished attempts and pending fallbacks are
@@ -529,6 +602,7 @@ impl Db {
             STORED
         };
         let Finish {
+            metadata,
             check,
             ends_repair,
             verdict,
@@ -558,6 +632,7 @@ impl Db {
                 tx.rollback().await?;
                 return Ok(false);
             }
+            health_metadata!(self, tx, id, metadata);
             sqlx::query(sql)
                 .bind(id.0)
                 .bind(status.state as i16)
@@ -623,6 +698,9 @@ impl Db {
             tx.commit().await?;
             before.map(|(path, state, _)| (path, state))
         });
+        if metadata.is_some_and(|m| m.changed.is_some()) {
+            self.blob_epoch.fetch_add(1, Ordering::Release);
+        }
         // Listings filter hidden files, so a change of visibility changes them.
         if let Some((path, state)) = before
             && (state == HealthState::Hidden as i16) != (status.state == HealthState::Hidden)
@@ -633,16 +711,16 @@ impl Db {
         Ok(true)
     }
 
-    /// Moves `id`'s next health work to `next_check` and drops its recheck request,
-    /// leaving its state alone, unless the user asked for a repair since the step read
-    /// `repair_request` ([`HealthStatus::repair_request`]): that repair stays due.
+    /// Postpone a failed step without losing a playback recheck. A newer report or
+    /// repair request stays due immediately.
     pub async fn postpone_health(
         &self,
         id: ItemId,
         next_check: i64,
         repair_request: i64,
     ) -> Result<(), Error> {
-        let sql = "UPDATE items SET next_health_check = $2, recheck_requested = 0 \
+        let sql = "UPDATE items SET next_health_check = $2, \
+                   recheck_requested = CASE WHEN recheck_requested IN (-1, 2) THEN -1 ELSE 0 END \
                    WHERE id = $1 AND repair_request = $3";
         on!(self, pool => sqlx::query(sql)
             .bind(id.0)
