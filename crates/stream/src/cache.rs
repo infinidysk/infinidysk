@@ -85,6 +85,9 @@ pub struct Cache {
     disk: RwLock<Option<Arc<Disk>>>,
     /// The directory and reason the configured disk tier did not start.
     disk_failure: Mutex<Option<(PathBuf, String)>>,
+    /// A failed startup open must keep eviction gated even if a settings
+    /// apply reopens the directory before the pin worker retries.
+    retry_restore: AtomicBool,
     inflight: Mutex<Inflight>,
     memory_hits: AtomicU64,
     disk_hits: AtomicU64,
@@ -203,13 +206,23 @@ impl Cache {
         articles: &[PinArticle],
         mode: PinMode,
     ) -> Result<PinLease, PinError> {
-        self.disk()
-            .ok_or(PinError::Disabled)?
-            .reserve(articles, mode)
-            .await
+        let Some(disk) = self.disk() else {
+            return Err(if self.retrying_restore() {
+                PinError::Unavailable
+            } else {
+                PinError::Disabled
+            });
+        };
+        disk.reserve(articles, mode).await
+    }
+
+    #[must_use]
+    pub fn retrying_restore(&self) -> bool {
+        self.retry_restore.load(Ordering::Acquire)
     }
 
     pub fn finish_restoring_pins(&self) {
+        self.retry_restore.store(false, Ordering::Release);
         if let Some(disk) = self.disk() {
             disk.restoring.store(false, Ordering::Release);
         }
@@ -292,6 +305,7 @@ impl Cache {
             pause: Mutex::default(),
             disk: RwLock::default(),
             disk_failure: Mutex::default(),
+            retry_restore: AtomicBool::new(false),
             inflight: Mutex::default(),
             memory_hits: AtomicU64::new(0),
             disk_hits: AtomicU64::new(0),
@@ -306,7 +320,8 @@ impl Cache {
     /// in memory. A new disk directory starts empty; one that cannot be written leaves
     /// the disk tier off with a warning.
     pub async fn configure(&self, config: &CacheConfig) {
-        self.configure_for_start(config, false).await;
+        self.configure_for_start(config, self.retrying_restore())
+            .await;
     }
 
     /// Keep startup eviction behind the restoration of persisted reservations.
@@ -341,11 +356,14 @@ impl Cache {
                         Some(disk)
                     }
                     Err(error) => {
-                        tracing::warn!(
-                            dir = %want.dir.display(),
-                            reason = %error,
-                            "disk cache disabled: directory is not writable"
-                        );
+                        if !self.retrying_restore() {
+                            tracing::warn!(
+                                dir = %want.dir.display(),
+                                reason = %error,
+                                "disk cache disabled: directory is not writable"
+                            );
+                        }
+                        self.retry_restore.store(restoring, Ordering::Release);
                         failure = Some((want.dir.clone(), error.to_string()));
                         None
                     }

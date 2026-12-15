@@ -158,6 +158,13 @@ impl Pins {
     /// Called before the first eviction. The scan may still be populating
     /// the protected entries while ordinary playback starts.
     pub async fn restore(cache: &Cache, vfs: &Vfs, rows: Vec<CachePin>) -> Self {
+        Self {
+            jobs: Arc::new(Mutex::new(Self::restore_jobs(cache, vfs, rows).await)),
+            wake: Notify::new(),
+        }
+    }
+
+    async fn restore_jobs(cache: &Cache, vfs: &Vfs, rows: Vec<CachePin>) -> BTreeMap<ItemId, Job> {
         let mut jobs = BTreeMap::new();
         for row in rows {
             let id = ItemId(row.item_id);
@@ -195,10 +202,7 @@ impl Pins {
         if jobs.values().all(|job| job.reason.is_none()) {
             cache.finish_restoring_pins();
         }
-        Self {
-            jobs: Arc::new(Mutex::new(jobs)),
-            wake: Notify::new(),
-        }
+        jobs
     }
 
     /// Keep the returned hold until the new settings are applied.
@@ -215,9 +219,10 @@ impl Pins {
             && ((old.disk_cache_enabled && !new.disk_cache_enabled)
                 || old.disk_cache_dir != new.disk_cache_dir
                 || new.disk_cache_gb < old.disk_cache_gb
-                    && cache.stats().disk.is_some_and(|d| {
-                        u64::from(new.disk_cache_gb) * 1_000_000_000 < d.committed_bytes
-                    }))
+                    && (cache.retrying_restore()
+                        || cache.stats().disk.is_some_and(|d| {
+                            u64::from(new.disk_cache_gb) * 1_000_000_000 < d.committed_bytes
+                        })))
         {
             return Err(crate::admin::Fail::Conflict("Release disk cache pins before disabling, moving or shrinking the cache below their size.".into()));
         }
@@ -448,6 +453,35 @@ impl Pins {
 
     async fn fill(&self, admin: &Admin) {
         let cache = admin.live.cache();
+        let mut delay = Duration::from_secs(2);
+        while cache.retrying_restore() {
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(32));
+            // Take the settings and admission locks in the same order as a
+            // settings apply. Reload live requests, including intervening
+            // expirations and removals, before enabling eviction.
+            let config = admin.config.read().await;
+            let mut jobs = self.jobs.lock().await;
+            if jobs.is_empty() {
+                cache.finish_restoring_pins();
+                break;
+            }
+            if cache.stats().disk.is_none() {
+                let tuning = crate::app::effective_tuning(
+                    &config.settings().performance,
+                    admin.live.default_cache_dir(),
+                );
+                cache.configure(&crate::app::cache_config(&tuning)).await;
+            }
+            drop(config);
+            if cache.stats().disk.is_some()
+                && let Ok(rows) = admin.vfs.db().cache_pins(now_ms()).await
+            {
+                *jobs = Self::restore_jobs(cache, &admin.vfs, rows).await;
+                drop(jobs);
+                break;
+            }
+        }
         while cache.stats().disk.is_some_and(|d| d.indexing) {
             tokio::time::sleep(Duration::from_millis(100)).await;
         }

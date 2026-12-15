@@ -3427,7 +3427,9 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     use infinidysk_testkit::{LoopbackServer, post};
     async fn wait_ready(addr: SocketAddr, path: &str) {
         tokio::time::timeout(Duration::from_secs(10), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(50));
             loop {
+                poll.tick().await;
                 let (code, body) = send(addr, &admin_request("GET", path, "")).await;
                 assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
                 let view: Value = serde_json::from_str(&body).unwrap();
@@ -3436,7 +3438,11 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
                         assert_eq!(view["segments_ready"], 3);
                         break;
                     }
-                    Some("queued" | "pinning") => tokio::task::yield_now().await,
+                    Some("queued" | "pinning") => (),
+                    Some("failed") => assert_eq!(
+                        view["reason"],
+                        "The disk cache or file metadata is unavailable."
+                    ),
                     _ => panic!("{body}"),
                 }
             }
@@ -3631,7 +3637,20 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     );
     db.fail_cache_pin(exact_id, revision).await.unwrap();
     drop(db);
+    // Keep the cache path unavailable at startup, then restore the volume.
+    let dir = root.join("cache");
+    let saved = root.join("offline");
+    std::fs::rename(&dir, &saved).unwrap();
+    std::fs::write(&dir, b"blocked").unwrap();
     let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    let (_, body) = send(addr, &admin_request("GET", &pin, "")).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["state"],
+        "failed"
+    );
+    let restored = root.join("restored");
+    std::os::unix::fs::symlink(&saved, &restored).unwrap();
+    std::fs::rename(&restored, &dir).unwrap();
     wait_ready(addr, &pin).await;
     for (range, expected) in [("", data), ("Range: bytes=932-1111\r\n", &data[932..1112])] {
         let request = format!(

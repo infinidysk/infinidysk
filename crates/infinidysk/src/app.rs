@@ -1631,7 +1631,7 @@ pub(crate) fn effective_tuning(
     tuning
 }
 
-fn cache_config(tuning: &Tuning) -> CacheConfig {
+pub(crate) fn cache_config(tuning: &Tuning) -> CacheConfig {
     CacheConfig {
         memory_enabled: tuning.memory_cache_enabled,
         memory_bytes: u64::from(tuning.memory_cache_mb) * MB,
