@@ -432,25 +432,19 @@ impl Disk {
                         "could not read a disk cache file"
                     );
                 }
-                let changes = Arc::clone(&self.changes).lock_owned().await;
-                // A replacement may have landed since the failed read. A
-                // transient I/O error is not evidence of a corrupt file.
-                self.lock().entry(key)?;
-                match read().await {
-                    Ok(data) => return Some(data),
-                    Err(Unreadable::Read(_)) => {
-                        if let Some(pin) = self.lock().pins.get_mut(&key) {
-                            pin.verified = false;
-                            self.damage.fetch_add(1, Ordering::Release);
-                        }
-                    }
-                    Err(_) => {
-                        self.discard(key, changes).await;
-                        return None;
-                    }
+                // A writer or a pin verification can hold the lock. Playback
+                // falls back to the provider instead of waiting for them.
+                if let Ok(changes) = Arc::clone(&self.changes).try_lock_owned() {
+                    self.recheck(key, message_id, changes).await?
+                } else {
+                    let disk = Arc::clone(self);
+                    let message_id = message_id.to_owned();
+                    tokio::spawn(async move {
+                        let changes = Arc::clone(&disk.changes).lock_owned().await;
+                        disk.recheck(key, &message_id, changes).await;
+                    });
+                    return None;
                 }
-                drop(changes);
-                return None;
             }
         };
         {
@@ -471,6 +465,35 @@ impl Disk {
 
     // A cancelled playback or pin must not leave an unlink running after
     // the writer was allowed to replace the entry, even across a reopen.
+    /// Reads `key` again under the change lock after a failed read. A
+    /// replacement written since then reads back intact and stays. A transient
+    /// I/O error is not evidence of a corrupt file.
+    async fn recheck(
+        self: &Arc<Self>,
+        key: u128,
+        message_id: &str,
+        changes: tokio::sync::OwnedMutexGuard<()>,
+    ) -> Option<(Bytes, Posted)> {
+        self.lock().entry(key)?;
+        let path = self.path(key);
+        let read = async { decode(tokio::fs::read(&path).await?, message_id) };
+        match read.await {
+            Ok(data) => Some(data),
+            Err(Unreadable::Read(_)) => {
+                if let Some(pin) = self.lock().pins.get_mut(&key) {
+                    pin.verified = false;
+                    self.damage.fetch_add(1, Ordering::Release);
+                }
+                drop(changes);
+                None
+            }
+            Err(_) => {
+                self.discard(key, changes).await;
+                None
+            }
+        }
+    }
+
     async fn discard(self: &Arc<Self>, key: u128, changes: tokio::sync::OwnedMutexGuard<()>) {
         self.lock().remove(key);
         self.damage.fetch_add(1, Ordering::Release);
