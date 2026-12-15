@@ -1407,32 +1407,42 @@ pub(crate) const DECYPHARR_MIXED_MOUNT: &str = "upgrade.decypharr_mixed_mount";
 
 // A mount directory may be created at startup. Resolve its longest existing
 // prefix, failing closed on dangling symlinks and inaccessible directories.
-pub(crate) async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
-    let unresolved = || {
-        invalid(
-            "mount.dir",
-            "Could not resolve the mixed library mount paths".to_owned(),
-        )
-    };
+pub(crate) fn resolve_mount_blocking(path: &Path) -> std::io::Result<PathBuf> {
     for ancestor in path.ancestors() {
-        match tokio::fs::symlink_metadata(ancestor).await {
+        match std::fs::symlink_metadata(ancestor) {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(_) => return Err(unresolved()),
+            Err(e) => return Err(e),
             Ok(_) => {
-                let base = tokio::fs::canonicalize(ancestor)
-                    .await
-                    .map_err(|_| unresolved())?;
-                return Ok(base.join(path.strip_prefix(ancestor).map_err(|_| unresolved())?));
+                let base = std::fs::canonicalize(ancestor)?;
+                let suffix = path.strip_prefix(ancestor).map_err(std::io::Error::other)?;
+                return Ok(base.join(suffix));
             }
         }
     }
-    Err(unresolved())
+    Err(std::io::ErrorKind::NotFound.into())
+}
+
+pub(crate) async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
+    let path = path.to_owned();
+    tokio::task::spawn_blocking(move || resolve_mount_blocking(&path))
+        .await
+        .map_err(std::io::Error::other)
+        .flatten()
+        .map_err(|_| {
+            invalid(
+                "mount.dir",
+                "Could not resolve the mixed library mount paths".to_owned(),
+            )
+        })
+}
+
+pub(crate) fn paths_overlap(a: &Path, b: &Path) -> bool {
+    a.starts_with(b) || b.starts_with(a)
 }
 
 pub(crate) async fn mounts_overlap(source: &Path, dest: &Path) -> Result<bool, Error> {
-    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
-    Ok(overlap(source, dest)
-        || overlap(&resolved_mount(source).await?, &resolved_mount(dest).await?))
+    Ok(paths_overlap(source, dest)
+        || paths_overlap(&resolved_mount(source).await?, &resolved_mount(dest).await?))
 }
 
 pub(crate) async fn check_mixed_mount(old: &str, destination: &str) -> Result<(), Error> {

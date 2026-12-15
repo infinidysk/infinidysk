@@ -488,11 +488,36 @@ fn walk_dir(
 }
 
 // Decypharr reconciles its own export. Never rewrite that tree in place.
-async fn separate_export(original: &str, root: &Path) -> bool {
-    matches!(
-        crate::config::mounts_overlap(Path::new(original), root).await,
-        Ok(false)
-    )
+async fn separate_export(gates: &Gates, original: &Path, root: &Path) -> Result<bool, Gated> {
+    async fn resolve(gates: &Gates, folder: &Path) -> Result<PathBuf, Gated> {
+        let path = folder.to_owned();
+        gates
+            .run(folder, move |_| {
+                crate::config::resolve_mount_blocking(&path)
+            })
+            .await
+    }
+
+    // Each worker holds its own folder's gate even if the caller times out.
+    if crate::config::paths_overlap(original, root) {
+        return Ok(false);
+    }
+    let export = resolve(gates, original).await?;
+    let library = resolve(gates, root).await?;
+    Ok(!crate::config::paths_overlap(&export, &library))
+}
+
+async fn sweep_root(gates: &Gates, export: Option<&str>, root: &str) -> Result<bool, Gated> {
+    if let Some(original) = export
+        && !separate_export(gates, Path::new(original), Path::new(root)).await?
+    {
+        warn!(
+            reason = "Choose a separate writable copy of the Decypharr export as a library folder",
+            "skipping the original STRM export"
+        );
+        return Ok(false);
+    }
+    dir_exists(gates, root).await
 }
 
 struct CompletedScan<'a> {
@@ -1122,20 +1147,17 @@ impl Library {
         let mut roots: Vec<(String, bool)> = Vec::new(); // (path, is_strm_dir)
         let mut absent = false;
         for dir in &settings.imports.library_dirs {
-            if let Some(original) = export
-                && !separate_export(original, Path::new(&dir.path)).await
-            {
-                warn!(
-                    reason = "Choose a separate writable copy of the Decypharr export as a library folder",
-                    "skipping the original STRM export"
-                );
-                absent = true;
-                continue;
-            }
-            match dir_exists(&self.gates, &dir.path).await {
+            let inspected = tokio::select! {
+                () = cancel.cancelled() => return,
+                result = sweep_root(&self.gates, export, &dir.path) => result,
+            };
+            match inspected {
                 Ok(true) => roots.push((dir.path.clone(), false)),
                 Ok(false) => absent = true,
-                Err(_) => {
+                Err(error) => {
+                    if let Gated::Failed(reason) = error {
+                        warn!(reason, folder = %dir.path, "could not inspect library folder for pointer migration");
+                    }
                     self.defer_altmount_sweeps(
                         paths_due,
                         &mut paths_state,
@@ -1873,13 +1895,18 @@ pub async fn rollback_imported(
     let mut needs_old_mount = false;
     let mut needs_strm_key = false;
 
+    let gates = Gates::new(super::gate::STALL);
     for root in &roots {
         if let Some(original) = strm_cfg
             .as_ref()
             .and_then(|cfg| cfg.decypharr_export.as_deref())
         {
             anyhow::ensure!(
-                separate_export(original, root).await,
+                separate_export(&gates, Path::new(original), root)
+                    .await
+                    .map_err(|e| anyhow::anyhow!(
+                        "could not verify the Decypharr export and library paths: {e}"
+                    ))?,
                 "rollback requires a separate copy of the Decypharr export"
             );
         }
@@ -2552,6 +2579,43 @@ mod tests {
                 .unwrap();
             item
         }
+    }
+
+    #[tokio::test]
+    async fn decypharr_overlap_stalls_are_isolated_to_each_folder() {
+        use std::time::Duration;
+
+        let tmp = TempDir::new("decypharr-overlap");
+        let original = tmp.path().join("export");
+        let root = tmp.path().join("library");
+        fs::create_dir(&original).unwrap();
+        fs::create_dir(&root).unwrap();
+        let gates = Gates::new(Duration::from_millis(200));
+        for folder in [&original, &root] {
+            let hung = crate::library::stall::Hung::new(folder);
+            let inspected = tokio::time::timeout(
+                Duration::from_secs(3),
+                separate_export(&gates, &original, &root),
+            )
+            .await
+            .unwrap();
+            assert!(matches!(inspected, Err(Gated::Stalled(_))));
+            assert_eq!(
+                dir_exists(&gates, tmp.path().to_str().unwrap()).await,
+                Ok(true)
+            );
+            drop(hung);
+            tokio::time::timeout(Duration::from_secs(3), gates.settled(folder))
+                .await
+                .unwrap();
+            assert_eq!(separate_export(&gates, &original, &root).await, Ok(true));
+        }
+        let alias = tmp.path().join("alias");
+        symlink(&original, &alias).unwrap();
+        assert_eq!(
+            separate_export(&gates, &original, &alias.join("missing")).await,
+            Ok(false)
+        );
     }
 
     #[tokio::test]
