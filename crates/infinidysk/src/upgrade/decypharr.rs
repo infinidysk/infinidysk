@@ -93,6 +93,8 @@ pub(super) async fn import(
     );
     let mut notes = Vec::new();
     let mut saved = settings(&install, &mut notes);
+    // An old mount over the new config folder falls back before overrides apply.
+    super::keep_valid(&mut saved, &mut notes, default_cache_dir);
     saved.validate_in(default_cache_dir)?;
     let overrides = config::parse_overrides(vars.iter().cloned())?;
     let effective = config::check_saved_with(&saved, &overrides, default_cache_dir)?;
@@ -186,6 +188,28 @@ mod tests {
     use infinidysk_testkit::{LoopbackServer, post};
     use std::collections::HashMap;
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn decypharr_mount_over_the_new_config_falls_back_with_a_note() {
+        let fixture =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr/v25");
+        let install = infinidysk_import::decypharr::prepare(&fixture, |_| {})
+            .await
+            .unwrap();
+        let mut notes = Vec::new();
+        let mut saved = settings(&install, &mut notes);
+        // The fixture is mixed; a Usenet-only source carries its mount over.
+        saved.mount.dir = install.survey.mount_dir.clone();
+        let cache = "/mnt/decypharr/new-config/cache";
+        super::super::keep_valid(&mut saved, &mut notes, cache);
+        saved.validate_in(cache).unwrap();
+        assert_eq!(saved.mount.dir, Settings::default().mount.dir);
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.starts_with("mount directory not carried over"))
+        );
+    }
 
     #[tokio::test]
     async fn decypharr_startup_resumes_only_the_same_source_and_keeps_mixed_mounts_separate() {
