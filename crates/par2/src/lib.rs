@@ -1030,13 +1030,9 @@ impl ShadowScanner {
                         let exponent = u32::from_le_bytes(
                             buf[HEADER..HEADER + 4].try_into().expect("4-byte slice"),
                         );
-                        let extra: Vec<u32> = self
-                            .pending_rows
-                            .iter()
-                            .map(OwnedRecovery::exponent)
-                            .collect();
                         let preview_limit = spare_total.saturating_sub(self.retained_bytes());
-                        match rank.is_independent_with(&extra, exponent, preview_limit, cancelled) {
+                        let extra = self.pending_rows.iter().map(OwnedRecovery::exponent);
+                        match rank.is_independent_with(extra, exponent, preview_limit, cancelled) {
                             Ok(true) => {
                                 let norm = exponent % 65_535;
                                 let digest_need = if self.pending_digests.contains_key(&norm)
@@ -1282,15 +1278,11 @@ impl ShadowScanner {
                     .expect("4-byte slice"),
             );
             let data_start = p + HEADER + 4 - hlen;
-            let extra: Vec<u32> = self
-                .pending_rows
-                .iter()
-                .map(OwnedRecovery::exponent)
-                .collect();
             let preview_limit = spare_total
                 .saturating_sub(self.retained_bytes())
                 .saturating_sub(data.capacity());
-            match rank.is_independent_with(&extra, exponent, preview_limit, cancelled) {
+            let extra = self.pending_rows.iter().map(OwnedRecovery::exponent);
+            match rank.is_independent_with(extra, exponent, preview_limit, cancelled) {
                 Ok(true) => {
                     data.drain(..data_start);
                     let mut pkt_hasher = Md5::new();

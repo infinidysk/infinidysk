@@ -563,12 +563,12 @@ impl<'a> Rank<'a> {
     /// basis, and refuses with [`Error::Memory`] when they need more than `limit` bytes.
     pub(crate) fn is_independent_with(
         &mut self,
-        extra: &[u32],
+        extra: impl ExactSizeIterator<Item = u32>,
         exponent: u32,
         limit: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<bool, Error> {
-        if extra.is_empty() {
+        if extra.len() == 0 {
             return self.is_independent(exponent, cancelled);
         }
         if self.full() {
@@ -586,7 +586,7 @@ impl<'a> Rank<'a> {
         // `preview_bytes` checked `rows * count`, and at most `rows` rows are pushed below.
         let mut extra_basis: Vec<u16> = reserved(rows * count)?;
         let mut extra_pivots: Vec<usize> = reserved(rows)?;
-        for &e in extra {
+        for e in extra {
             if self.pivots.len() + extra_pivots.len() == count {
                 return Ok(false);
             }
@@ -775,7 +775,7 @@ mod tests {
                     .is_independent(exponent, &never)
                     .expect("never cancelled");
                 let got = rank
-                    .is_independent_with(extra, exponent, usize::MAX, &never)
+                    .is_independent_with(extra.iter().copied(), exponent, usize::MAX, &never)
                     .expect("unlimited preview");
                 assert_eq!(got, want, "extra {extra:?}, exponent {exponent}");
             }
@@ -795,16 +795,19 @@ mod tests {
         rank.add_exponent(0, &never).expect("never cancelled");
         let required = Rank::preview_bytes(missing.len(), 2).expect("small preview");
         assert_eq!(
-            rank.is_independent_with(&[1, 2], 3, required - 1, &never),
+            rank.is_independent_with([1, 2].into_iter(), 3, required - 1, &never),
             Err(super::Error::Memory {
                 required,
                 limit: required - 1,
             })
         );
         assert_eq!(
-            rank.is_independent_with(&[1, 2], 3, required, &never),
+            rank.is_independent_with([1, 2].into_iter(), 3, required, &never),
             Ok(true)
         );
-        assert_eq!(rank.is_independent_with(&[], 1, 0, &never), Ok(true));
+        assert_eq!(
+            rank.is_independent_with([].into_iter(), 1, 0, &never),
+            Ok(true)
+        );
     }
 }
