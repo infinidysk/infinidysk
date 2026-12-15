@@ -78,6 +78,7 @@ tower = { version = "0.5.3", default-features = false, features = ["util"] }
 rust-embed = { version = "8.13.0", features = ["mime-guess"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["ansi", "env-filter", "fmt", "std"] }
+url = "2.5.9"
 utoipa = { version = "6.0.0", features = ["uuid"] }
 uuid = { version = "1.28.0", features = ["serde", "v4", "v7"] }
 webpki-roots = "1.0.9"
