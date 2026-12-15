@@ -57,6 +57,28 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
     settings
 }
 
+// Pick a mount that remains safe when the runtime override is removed.
+async fn mixed_mount(old: &str, cache: &str, default: &str) -> anyhow::Result<String> {
+    let config_dir = Path::new(cache)
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("missing config directory"))?;
+    for candidate in [
+        default,
+        "/mnt/infinidysk-usenet",
+        "/media/infinidysk-usenet",
+    ] {
+        let path = Path::new(candidate);
+        if !config::mounts_overlap(config_dir, path).await?
+            && !config::mounts_overlap(Path::new(old), path).await?
+        {
+            return Ok(candidate.to_owned());
+        }
+    }
+    anyhow::bail!(
+        "Mixed Decypharr libraries require separate mount paths outside the config directory"
+    )
+}
+
 pub(super) async fn import(
     db: &Db,
     dir: &Path,
@@ -93,6 +115,15 @@ pub(super) async fn import(
     );
     let mut notes = Vec::new();
     let mut saved = settings(&install, &mut notes);
+    if survey.is_mixed_library() {
+        let mount = mixed_mount(old, default_cache_dir, &saved.mount.dir).await?;
+        if mount != saved.mount.dir {
+            notes.push(format!(
+                "Saved mount set to {mount} to keep it separate from config and Decypharr"
+            ));
+            saved.mount.dir = mount;
+        }
+    }
     // An old mount over the new config folder falls back before overrides apply.
     super::keep_valid(&mut saved, &mut notes, default_cache_dir);
     saved.validate_in(default_cache_dir)?;
@@ -237,11 +268,30 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mixed_mount_keeps_a_safe_default_and_skips_a_reserved_fallback() {
+        let default = Settings::default().mount.dir;
+        let saved = mixed_mount("/mnt/decypharr", "/config/cache", &default)
+            .await
+            .unwrap();
+        assert_eq!(saved, default);
+
+        let saved = mixed_mount(
+            "/mnt/infinidysk-usenet",
+            "/mnt/infinidysk/config/cache",
+            &default,
+        )
+        .await
+        .unwrap();
+        assert_eq!(saved, "/media/infinidysk-usenet");
+    }
+
+    #[tokio::test]
     async fn decypharr_startup_resumes_only_the_same_source_and_keeps_mixed_mounts_separate() {
         let db = Db::connect("sqlite::memory:").await.unwrap();
         let config = std::env::temp_dir().join(Uuid::new_v4().to_string());
         std::fs::create_dir_all(&config).unwrap();
-        let cache = config.join("cache").display().to_string();
+        // The default saved mount would hide config. The runtime override is temporary.
+        let cache = "/mnt/infinidysk/config/cache".to_owned();
         let fixture =
             Path::new(env!("CARGO_MANIFEST_DIR")).join("../import/tests/fixtures/decypharr");
         let source = |version: &str| format!("decypharr:{}", fixture.join(version).display());
@@ -265,7 +315,7 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("separate mount paths"), "{err}");
         assert!(db.is_fresh().await.unwrap());
-        vars.pop();
+        vars[2].1 = "/mnt/new".to_owned();
         server.refuse_logins(Some("481 unavailable"));
         let err = import_with_progress(&db, &config, &vars, &cache, |_| {})
             .await
@@ -318,6 +368,7 @@ mod tests {
             .await
             .unwrap();
         let saved = store.settings();
+        assert_eq!(saved.mount.dir, "/mnt/infinidysk-usenet");
         assert_eq!(saved.arr_instances.len(), 1);
         assert_eq!(saved.providers.len(), 2);
         assert_eq!(saved.providers[0].priority, 0);

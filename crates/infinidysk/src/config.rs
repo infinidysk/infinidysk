@@ -1429,16 +1429,20 @@ async fn resolved_mount(path: &Path) -> Result<PathBuf, Error> {
     Err(unresolved())
 }
 
+pub(crate) async fn mounts_overlap(source: &Path, dest: &Path) -> Result<bool, Error> {
+    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
+    Ok(overlap(source, dest)
+        || overlap(&resolved_mount(source).await?, &resolved_mount(dest).await?))
+}
+
 pub(crate) async fn check_mixed_mount(old: &str, destination: &str) -> Result<(), Error> {
     let source = Path::new(old);
     let dest = Path::new(destination);
-    let overlap = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
     if old.is_empty()
         || dest
             .components()
             .any(|c| c == std::path::Component::ParentDir)
-        || overlap(source, dest)
-        || overlap(&resolved_mount(source).await?, &resolved_mount(dest).await?)
+        || mounts_overlap(source, dest).await?
     {
         return Err(invalid(
             "mount.dir",
