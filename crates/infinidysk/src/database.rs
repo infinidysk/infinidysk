@@ -1454,6 +1454,35 @@ pub async fn get_cutover_none() -> impl IntoResponse {
     )
 }
 
+/// `url` with only its database path set to `name`. Drops `dbname` and `database` query
+/// overrides (including percent-encoded keys) and preserves all remaining query options,
+/// including values containing `/`.
+#[cfg(test)]
+pub(crate) fn test_postgres_url(url: &str, name: &str) -> String {
+    let mut parsed =
+        reqwest::Url::parse(url).expect("INFINIDYSK_TEST_POSTGRES_URL must be a valid URL");
+    assert!(
+        matches!(parsed.scheme(), "postgres" | "postgresql"),
+        "INFINIDYSK_TEST_POSTGRES_URL must use postgres:// or postgresql://"
+    );
+    parsed.set_path(&format!("/{name}"));
+    if let Some(query) = parsed.query() {
+        let kept = query
+            .split('&')
+            .filter(|pair| !pair.is_empty())
+            .filter(|pair| {
+                let raw = pair.split_once('=').map_or(*pair, |(k, _)| k);
+                let unspaced = raw.replace('+', " ");
+                let key = percent_decode_str(&unspaced).decode_utf8_lossy();
+                key != "dbname" && key != "database"
+            })
+            .collect::<Vec<_>>()
+            .join("&");
+        parsed.set_query((!kept.is_empty()).then_some(kept.as_str()));
+    }
+    parsed.into()
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -2048,6 +2077,7 @@ mod tests {
                 return None;
             };
             let name = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
+            let url = test_postgres_url(&admin_url, &name);
             let admin = sqlx::PgPool::connect(&admin_url)
                 .await
                 .expect("connect admin");
@@ -2055,9 +2085,15 @@ mod tests {
                 .execute(&admin)
                 .await
                 .expect("create");
-            let (base, _) = admin_url.rsplit_once('/').expect("url has a database path");
-            let url = format!("{base}/{name}");
-            Some(Self { admin, name, url })
+            let pg = Self { admin, name, url };
+            let mut conn = pg.plain().await;
+            let current: String = sqlx::query_scalar("SELECT current_database()")
+                .fetch_one(&mut conn)
+                .await
+                .expect("current_database");
+            assert_eq!(current, pg.name);
+            sqlx::Connection::close(conn).await.expect("close");
+            Some(pg)
         }
 
         async fn conn(&self) -> PgConnection {
@@ -2632,5 +2668,73 @@ mod tests {
         );
         booted.db.close().await;
         pg.drop().await;
+    }
+
+    #[test]
+    fn test_postgres_url_replaces_only_database_and_preserves_options() {
+        use std::str::FromStr as _;
+
+        use sqlx::postgres::{PgConnectOptions, PgSslMode};
+
+        // Slash inside query value (sslrootcert) must not be split on.
+        let with_cert = test_postgres_url(
+            "postgres://u:p@h:5432/postgres?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem",
+            "tmp_db",
+        );
+        assert_eq!(
+            with_cert,
+            "postgres://u:p@h:5432/tmp_db?sslmode=verify-full&sslrootcert=/etc/ssl/ca.pem"
+        );
+        let opts = PgConnectOptions::from_str(&with_cert).expect("sqlx parses cert URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::VerifyFull));
+
+        // Slash inside application_name and postgresql:// scheme.
+        let with_app = test_postgres_url(
+            "postgresql://u:p%3A1@[::1]:5433/postgres?sslmode=require&application_name=upgrade/test",
+            "tmp_db",
+        );
+        assert_eq!(
+            with_app,
+            "postgresql://u:p%3A1@[::1]:5433/tmp_db?sslmode=require&application_name=upgrade/test"
+        );
+        let opts = PgConnectOptions::from_str(&with_app).expect("sqlx parses IPv6 URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert!(matches!(opts.get_ssl_mode(), PgSslMode::Require));
+        assert_eq!(opts.get_application_name(), Some("upgrade/test"));
+        assert_eq!(opts.get_port(), 5433);
+
+        // Missing path, missing path with query, and trailing slash.
+        assert_eq!(
+            test_postgres_url("postgres://u:p@h:5432", "tmp_db"),
+            "postgres://u:p@h:5432/tmp_db"
+        );
+        assert_eq!(
+            test_postgres_url("postgres://u:p@h:5432?sslmode=disable", "tmp_db"),
+            "postgres://u:p@h:5432/tmp_db?sslmode=disable"
+        );
+        assert_eq!(
+            test_postgres_url("postgres://u@h/", "tmp_db"),
+            "postgres://u@h/tmp_db"
+        );
+
+        // dbname, database, and percent-encoded aliases are stripped while keeping other options.
+        let stripped = test_postgres_url(
+            "postgres://u@h/postgres?dbname=postgres&application_name=upgrade/test&d%61tabase=old",
+            "tmp_db",
+        );
+        assert_eq!(
+            stripped,
+            "postgres://u@h/tmp_db?application_name=upgrade/test"
+        );
+        let opts = PgConnectOptions::from_str(&stripped).expect("sqlx parses stripped URL");
+        assert_eq!(opts.get_database(), Some("tmp_db"));
+        assert_eq!(opts.get_application_name(), Some("upgrade/test"));
+
+        // Removing the only query override leaves no dangling '?'.
+        assert_eq!(
+            test_postgres_url("postgres://u@h/postgres?dbname=postgres", "tmp_db"),
+            "postgres://u@h/tmp_db"
+        );
     }
 }
