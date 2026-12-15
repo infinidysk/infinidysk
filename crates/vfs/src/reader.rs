@@ -747,11 +747,12 @@ impl crate::Vfs {
             for (segment, expected) in run.segments.items.iter().zip(expects) {
                 let start = at;
                 at = at.saturating_add(u64::from(segment.size));
+                // Playback never reads an article outside the file's data, even
+                // when a trusted run gives it a placement.
+                if at <= run.data.start || start >= run.data.end {
+                    continue;
+                }
                 let Some(placement) = expected else {
-                    // Playback never reads an article outside the file's data.
-                    if at <= run.data.start || start >= run.data.end {
-                        continue;
-                    }
                     return Ok(None);
                 };
                 if segment.id.is_empty()

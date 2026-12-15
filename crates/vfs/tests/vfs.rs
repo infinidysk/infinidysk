@@ -860,6 +860,15 @@ async fn legacy_paths_resolve_lookup_only_with_usage_counting_and_native_precede
 
 #[tokio::test]
 async fn a_pin_skips_untrusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(false).await;
+}
+
+#[tokio::test]
+async fn a_pin_skips_trusted_articles_after_the_member_ends() {
+    pin_skips_articles_after_the_member_ends(true).await;
+}
+
+async fn pin_skips_articles_after_the_member_ends(sizes_trusted: bool) {
     let data = Corpus::generate(1025, 3, ARTICLE).data;
     let articles = post("pin-tail", "vol.rar", &data, ARTICLE);
     let server = LoopbackServer::start(articles.clone()).await.unwrap();
@@ -888,7 +897,7 @@ async fn a_pin_skips_untrusted_articles_after_the_member_ends() {
     let db = Db::connect("sqlite::memory:").await.unwrap();
     let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
     let mut segments = segments(&articles, data.len());
-    segments.sizes_trusted = false;
+    segments.sizes_trusted = sizes_trusted;
     // The member ends halfway through the second of three articles.
     let end = (ARTICLE + ARTICLE / 2) as u64;
     let meta = FileMeta::Multipart(MultipartFile {
