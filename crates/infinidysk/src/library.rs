@@ -1881,6 +1881,7 @@ impl Library {
         let owner = self.parts.handoff.owner();
         let folders = Arc::clone(&pass.folders);
         let known = Arc::clone(&pass.known);
+        let dav = Arc::clone(&self.parts.dav);
         let folder = folder_of(&folders, &source);
         self.gates
             .run(&folder, move |_| {
@@ -1904,17 +1905,29 @@ impl Library {
 
                 // A durable target can still be moved or replaced by another writer.
                 // Never rely on the journal alone, even when the source is gone.
-                match destination(&root, &target, &to, item, &known)? {
+                let previous = match destination(&root, &target, &to, item, &known)? {
                     Check::Missing => return Ok(Step::conflict(&target, "the target is missing")),
                     Check::Different => return Ok(Step::conflict(&target, "the target changed")),
                     Check::PreviousKey(index) if state == MOVED && retained != Some(index) => {
                         return Ok(Step::PreviousKey(index));
                     }
-                    _ => {}
-                }
+                    Check::PreviousKey(index) => Some(index),
+                    _ => None,
+                };
                 match holds(&root, &source, &from)? {
                     Some(true) if source_owned => {
                         Ok(Step::conflict(&target, "an Arr still owns the source"))
+                    }
+                    // The key may have been revoked during the folder wait. `/view`
+                    // reads the live list, so check that one just before the unlink.
+                    // ponytail: no lock is held across the unlink, because a hung
+                    // folder would then block `/view` or revocation; a revocation
+                    // between this check and the unlink still wins the race.
+                    Some(true)
+                        if state == MOVED
+                            && previous.is_some_and(|i| !accepts(&dav, &known.keys[i])) =>
+                    {
+                        Ok(Step::conflict(&target, "the target's STRM key was revoked"))
                     }
                     Some(true) => {
                         if state == MOVED {
@@ -3061,6 +3074,16 @@ impl Check {
     fn matches(&self) -> bool {
         matches!(self, Self::Same | Self::PreviousKey(_))
     }
+}
+
+/// Whether `/view` still accepts the replaced STRM `key`.
+fn accepts(dav: &WebDav, key: &str) -> bool {
+    dav.access
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .previous_strm
+        .iter()
+        .any(|(k, _)| k == key)
 }
 
 /// Whether `path` still holds the exact pointer. A missing path returns `None`.

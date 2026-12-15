@@ -893,6 +893,46 @@ async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
     assert_eq!(saved[0].rewritten_ms, None);
 }
 
+/// `/view` no longer accepts a key the database still lists (revoked during the
+/// folder wait): the source is the only playable pointer, so replay keeps it.
+#[tokio::test]
+async fn replay_keeps_the_source_when_the_target_key_was_revoked() {
+    let f = Fixture::new().await;
+    let (target, text) = seed_old_strm(&f).await;
+    let item = super::parse_strm(&text).unwrap().0;
+    let source = target.with_extension("");
+    let original = format!("{}/{}", f.mount.display(), item.ids_path());
+    std::os::unix::fs::symlink(&original, &source).unwrap();
+    let row = Conversion {
+        source: source.display().to_string(),
+        target: target.display().to_string(),
+        item,
+        state: super::WRITTEN,
+        from_link: true,
+        to_link: false,
+        original,
+        written: super::Target::of(&f.library.settings().await)
+            .strm(item, "a.mkv")
+            .text()
+            .to_owned(),
+        owners: "[]".into(),
+        reason: None,
+    };
+    f.db.put_conversion(&row).await.unwrap();
+    f.library.publish_keys(&[]);
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let mut pass = f.pass().await;
+    let replay = f
+        .library
+        .finish_unfinished(&mut pass, &mut None, &cancel)
+        .await;
+    assert!(matches!(replay, Ok(false)));
+    assert!(source.is_symlink());
+    assert_eq!(std::fs::read_to_string(target).unwrap(), text);
+    assert_eq!(f.db.conversions().await.unwrap().len(), 0);
+    assert_eq!(f.library.lock().progress.problems_total, 1);
+}
+
 #[tokio::test]
 async fn a_conflict_skips_the_walk_and_late_import_and_keeps_the_old_key() {
     let f = Fixture::new().await;
