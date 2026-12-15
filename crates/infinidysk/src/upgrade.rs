@@ -3469,6 +3469,19 @@ mod tests {
         Some((admin, admin_url, name, connection))
     }
 
+    /// `pairs` plus the process's `PGPASSWORD`, `PGPASSFILE` and `HOME`, so the importer
+    /// authenticates like SQLx does when the test URL has no password. A URL password
+    /// still wins: the connection string's `Password` key comes first in the importer.
+    fn vars_with_pg_auth(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        let mut out = vars(pairs);
+        for key in ["PGPASSWORD", "PGPASSFILE", "HOME"] {
+            if let Ok(value) = std::env::var(key) {
+                out.push((key.to_owned(), value));
+            }
+        }
+        out
+    }
+
     async fn drop_databases(admin: sqlx::PgPool, names: &[&str]) {
         for database in names {
             sqlx::query(sqlx::AssertSqlSafe(format!(
@@ -3490,7 +3503,7 @@ mod tests {
         let dir = v1_dir();
         // The cache folder this import checks; a 1.x mount at /config/cache does not hold it.
         let cache = dir.join("cache").display().to_string();
-        let vars = vars(&[
+        let vars = vars_with_pg_auth(&[
             ("DATABASE_PROVIDER", "postgres"),
             ("DATABASE_CONNECTION_STRING", &connection),
             ("MOUNT_DIR", "/config/cache"),
@@ -3583,7 +3596,7 @@ mod tests {
             };
             let dir = v1_dir();
             let cache = dir.join("cache").display().to_string();
-            let vars = vars(&[
+            let vars = vars_with_pg_auth(&[
                 ("DATABASE_PROVIDER", "postgres"),
                 ("DATABASE_CONNECTION_STRING", &connection),
             ]);
