@@ -1311,15 +1311,25 @@ async fn routes(
         .layer(axum::middleware::from_fn(ui::serve))
 }
 
-/// Tags connections handling `WebDAV` / STRM `GET` requests so the shutdown write cutoff
-/// ends stalled or trickling playback without cutting unrelated HTTP responses early.
+/// Tags connections whose `WebDAV` / STRM `GET` returns a playback body so the shutdown
+/// write cutoff ends stalled or trickling playback without cutting unrelated HTTP
+/// responses early. Marks after the handler returns and before any byte is written, so a
+/// shutdown `503` or a queued NZB download keeps the normal drain.
 async fn mark_playback(request: Request, next: axum::middleware::Next) -> axum::response::Response {
-    if request.method() == axum::http::Method::GET
-        && let Some(mark) = request.extensions().get::<crate::listener::PlaybackMark>()
+    let mark = request
+        .extensions()
+        .get::<crate::listener::PlaybackMark>()
+        .cloned();
+    let response = next.run(request).await;
+    if let Some(mark) = mark
+        && response
+            .extensions()
+            .get::<infinidysk_webdav::PlaybackBody>()
+            .is_some()
     {
         mark.mark();
     }
-    next.run(request).await
+    response
 }
 
 /// Serves an Arr's probe calls, `…/infinidysk-probe-<nonce>/api`, as the SAB API.

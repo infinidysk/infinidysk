@@ -21,7 +21,8 @@ use infinidysk_stream::Budget;
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Node, Origin, Removal, Vfs};
 use infinidysk_webdav::{
-    Access, AltmountStrm, Auth, Shutdown, WebDav, router, router_with_shutdown, sign_view, strm_key,
+    Access, AltmountStrm, Auth, PlaybackBody, Shutdown, WebDav, router, router_with_shutdown,
+    sign_view, strm_key,
 };
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
@@ -1202,6 +1203,10 @@ async fn shutdown_cancels_active_stream_and_refuses_late_opens() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        response.extensions().get::<PlaybackBody>().is_some(),
+        "a tracked read is marked as a playback body"
+    );
     assert_eq!(vfs.sessions().open().len(), 1);
     let mut body = response.into_body();
     let first = body
@@ -1213,6 +1218,18 @@ async fn shutdown_cancels_active_stream_and_refuses_late_opens() {
         .expect("data frame");
     assert!(!first.is_empty());
     assert_eq!(vfs.sessions().open().len(), 1);
+
+    // A queued NZB is a memory body, not a tracked read: it is not marked as playback and
+    // shutdown does not end a download already in flight.
+    let nzb =
+        b"<nzb><file poster=\"p\" date=\"0\" subject=\"x.mkv\"><groups><group>a.b</group></groups>\
+        <segments><segment bytes=\"10\" number=\"1\">x@y</segment></segments></file></nzb>";
+    let auth = [("authorization", BASIC)];
+    let put = send(&app, "PUT", "/nzbs/tv/x.nzb", &auth, nzb.to_vec()).await;
+    assert_eq!(put.status(), StatusCode::CREATED);
+    let queued = send(&app, "GET", "/nzbs/tv/x.nzb", &auth, Vec::new()).await;
+    assert_eq!(queued.status(), StatusCode::OK);
+    assert!(queued.extensions().get::<PlaybackBody>().is_none());
 
     shutdown.trigger();
     let next = tokio::time::timeout(Duration::from_secs(5), body.frame())
@@ -1253,8 +1270,15 @@ async fn shutdown_cancels_active_stream_and_refuses_late_opens() {
             .and_then(|v| v.to_str().ok()),
         Some("5")
     );
+    assert!(
+        late.extensions().get::<PlaybackBody>().is_none(),
+        "a shutdown 503 is not a playback body, so its socket keeps the normal drain"
+    );
     assert!(vfs.sessions().open().is_empty());
     assert!(vfs.sessions().take_ended().is_empty());
+
+    // The queued NZB download started before shutdown still completes.
+    assert_eq!(crate::body(queued).await, nzb);
 }
 
 #[tokio::test]
@@ -1264,23 +1288,27 @@ async fn shutdown_interrupts_blocked_read_fence_before_and_during_stream() {
     // 1. Blocked before headers while awaiting `vfs.open` / `fence.read()`.
     let (_server, app, file, vfs, shutdown) = setup_with_shutdown(&data).await;
     let write = vfs.read_fence(file.id).write().await;
-    let mut req = Box::pin(send(
-        &app,
-        "GET",
-        "/content/tv/my%20job/a.mkv",
-        &[("authorization", BASIC)],
-        Vec::new(),
-    ));
-    assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut req)
+    // Its own task, so only the shutdown notification (not a poll from here) can wake it.
+    let req = tokio::spawn({
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "GET",
+                "/content/tv/my%20job/a.mkv",
+                &[("authorization", BASIC)],
+                Vec::new(),
+            )
             .await
-            .is_err(),
-        "request is blocked on the read fence"
-    );
+        }
+    });
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!req.is_finished(), "request is blocked on the read fence");
     shutdown.trigger();
     let response = tokio::time::timeout(Duration::from_secs(5), req)
         .await
-        .expect("blocked open returns promptly on shutdown");
+        .expect("blocked open returns promptly on shutdown")
+        .expect("request task");
     assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     assert_eq!(
         response
@@ -1314,18 +1342,19 @@ async fn shutdown_interrupts_blocked_read_fence_before_and_during_stream() {
     let write2 = tokio::time::timeout(Duration::from_secs(5), vfs2.read_fence(file2.id).write())
         .await
         .expect("write fence acquired once first chunk dropped");
-    let mut next_frame = Box::pin(body.frame());
+    // Its own task, so only the shutdown notification (not a poll from here) can wake it.
+    let next_frame = tokio::spawn(async move { body.frame().await.map(|frame| frame.is_err()) });
+    tokio::time::sleep(Duration::from_millis(20)).await;
     assert!(
-        tokio::time::timeout(Duration::from_millis(20), &mut next_frame)
-            .await
-            .is_err(),
+        !next_frame.is_finished(),
         "second chunk is blocked on the read fence"
     );
     shutdown2.trigger();
     let next = tokio::time::timeout(Duration::from_secs(5), next_frame)
         .await
-        .expect("blocked mid-stream chunk wakes on shutdown");
-    assert!(matches!(next, Some(Err(_))));
+        .expect("blocked mid-stream chunk wakes on shutdown")
+        .expect("frame task");
+    assert_eq!(next, Some(true), "the blocked chunk ends with an error");
     assert!(vfs2.sessions().open().is_empty());
     drop(write2);
 }

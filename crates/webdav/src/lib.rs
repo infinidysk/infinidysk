@@ -253,6 +253,29 @@ impl Shutdown {
     }
 }
 
+/// Response extension set on a `GET` whose body streams a tracked playback read (an item
+/// file under `/content`, `/.ids` or an imported legacy path). Layers use it to tell playback
+/// apart from small fixed bodies such as a queued NZB or a shutdown `503`.
+#[derive(Clone, Copy, Debug)]
+pub struct PlaybackBody;
+
+/// Runs a `GET` path lookup, or gives up with `None` once shutdown starts, so a pending
+/// database lookup cannot hold a playback request past the drain. `HEAD` always finishes.
+async fn unless_stopped<T>(
+    shutdown: &Shutdown,
+    head: bool,
+    lookup: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if head {
+        return Some(lookup.await);
+    }
+    tokio::select! {
+        biased;
+        () = shutdown.wait() => None,
+        found = lookup => Some(found),
+    }
+}
+
 #[derive(Clone)]
 struct RouterState {
     dav: Arc<WebDav>,
@@ -332,9 +355,13 @@ async fn view(
         .player
         .filter(|p| p.len() <= 64 && p.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
     let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
-    match resolve(&dav.vfs, path).await {
+    let head = method == Method::HEAD;
+    let Some(resolved) = unless_stopped(&state.shutdown, head, resolve(&dav.vfs, path)).await
+    else {
+        return shutting_down_response();
+    };
+    match resolved {
         Ok(Some(node)) => {
-            let head = method == Method::HEAD;
             get(
                 &dav.vfs,
                 &node,
@@ -391,19 +418,22 @@ async fn altmount_stream(
     if params.paths.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
-    let mut resolved = None;
-    for candidate in &params.paths {
-        match dav.vfs.lookup_legacy_stream(candidate).await {
-            Ok(Some(node)) => {
-                resolved = Some(node);
-                break;
+    let head = method == Method::HEAD;
+    let lookup = async {
+        for candidate in &params.paths {
+            if let Some(node) = dav.vfs.lookup_legacy_stream(candidate).await? {
+                return Ok(Some(node));
             }
-            Ok(None) => {}
-            Err(error) => return failed(&error),
         }
-    }
-    let Some(node) = resolved else {
-        return StatusCode::NOT_FOUND.into_response();
+        Ok(None)
+    };
+    let Some(resolved) = unless_stopped(&state.shutdown, head, lookup).await else {
+        return shutting_down_response();
+    };
+    let node = match resolved {
+        Ok(Some(node)) => node,
+        Ok(None) => return StatusCode::NOT_FOUND.into_response(),
+        Err(error) => return failed(&error),
     };
     let admitted = strm
         .uses
@@ -415,7 +445,6 @@ async fn altmount_stream(
         return StatusCode::NOT_FOUND.into_response();
     }
     let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
-    let head = method == Method::HEAD;
     get(
         &dav.vfs,
         &node,
@@ -530,7 +559,12 @@ async fn dav(State(state): State<RouterState>, request: Request) -> Response {
             let headers = request.headers();
             let peer = peer(request.extensions());
             let client = client(headers, peer, &dav.access().trusted_proxies);
-            match resolve(&dav.vfs, &path).await {
+            let Some(resolved) =
+                unless_stopped(&state.shutdown, head, resolve(&dav.vfs, &path)).await
+            else {
+                return shutting_down_response();
+            };
+            match resolved {
                 Ok(Some(node)) => Ok(get(
                     &dav.vfs,
                     &node,
@@ -994,6 +1028,12 @@ async fn get(
     if node.kind() == Kind::Dir {
         return (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, ALLOW)]).into_response();
     }
+    // Only item files open a tracked read. Other files (a queued NZB, the readme, a
+    // completed symlink target) are small memory bodies that keep the normal HTTP drain,
+    // so shutdown neither refuses nor ends them.
+    let playback = matches!(node, Node::Item(_) | Node::IdFile(_) | Node::LegacyFile(_));
+    let never = Shutdown::new();
+    let shutdown = if playback { shutdown } else { &never };
     let size = node.size();
     let mut out = HeaderMap::new();
     let name = display_name(node);
@@ -1087,7 +1127,11 @@ async fn get(
         },
     );
     let body = Body::from_stream(ShutdownStream::new(chunks, shutdown.clone()));
-    (status, out, body).into_response()
+    let mut response = (status, out, body).into_response();
+    if playback {
+        response.extensions_mut().insert(PlaybackBody);
+    }
+    response
 }
 
 /// `/nzbs/<category>/<file>` as `(category, file)`.
