@@ -402,9 +402,20 @@ impl Unread {
 /// The one task that saves read times; [`finish`](Self::finish) saves what is left.
 pub(crate) struct UnreadSaver {
     stop: CancellationToken,
-    /// Set before `stop` when HTTP serving ended without an unexpected server error.
-    server_ok: Arc<AtomicBool>,
+    sessions: Arc<Sessions>,
+    shutdown: Arc<Shutdown>,
     task: JoinHandle<()>,
+}
+
+/// What [`UnreadSaver::finish`] tells the writer, and what the writer reports back.
+#[derive(Default)]
+struct Shutdown {
+    /// Set before `stop` when HTTP serving ended without an unexpected server error.
+    server_ok: AtomicBool,
+    /// Set before `stop` when sealing the session registry found no tracked read open.
+    reads_stopped: AtomicBool,
+    /// Set by the writer once every read is saved and the marker deletion is submitted.
+    clearing_marker: AtomicBool,
 }
 
 impl UnreadSaver {
@@ -412,14 +423,16 @@ impl UnreadSaver {
     /// save the last reads after everything that reads files has stopped.
     pub(crate) fn start(db: Db, unread: Arc<Unread>, sessions: Arc<Sessions>) -> Self {
         let stop = CancellationToken::new();
-        let server_ok = Arc::new(AtomicBool::new(false));
+        let shutdown = Arc::new(Shutdown::default());
         let task = tokio::spawn({
-            let (stop, server_ok) = (stop.clone(), Arc::clone(&server_ok));
-            async move { write(&db, &unread, &sessions, &stop, &server_ok).await }
+            let (stop, sessions, shutdown) =
+                (stop.clone(), Arc::clone(&sessions), Arc::clone(&shutdown));
+            async move { write(&db, &unread, &sessions, &stop, &shutdown).await }
         });
         Self {
             stop,
-            server_ok,
+            sessions,
+            shutdown,
             task,
         }
     }
@@ -428,8 +441,19 @@ impl UnreadSaver {
     /// at most `within`. The next start keeps the observation floor only when `server_ok`
     /// is true, sealing confirmed no tracked read remained open, and every pending read and
     /// floor update saved cleanly.
+    ///
+    /// The registry is sealed before the wait, so it is sealed even when the writer times
+    /// out. A timeout keeps the recording marker, except when the writer already submitted
+    /// its deletion: then every read is saved and the marker outcome is unknown.
     pub(crate) async fn finish(mut self, within: Duration, server_ok: bool) {
-        self.server_ok.store(server_ok, Ordering::Release);
+        // Atomically refuse any future tracked read and check that none is still open.
+        // When true, every tracked read is in `take_ended` (or already noted) and none can
+        // follow.
+        let reads_stopped = self.sessions.seal_and_check_empty();
+        self.shutdown
+            .reads_stopped
+            .store(reads_stopped, Ordering::Release);
+        self.shutdown.server_ok.store(server_ok, Ordering::Release);
         self.stop.cancel();
         match tokio::time::timeout(within, &mut self.task).await {
             Ok(Ok(())) => {}
@@ -444,7 +468,15 @@ impl UnreadSaver {
             Err(_) => {
                 self.task.abort();
                 let _ = (&mut self.task).await;
-                warn!(reason = "flush timed out", "{UNSAVED}");
+                if self.shutdown.clearing_marker.load(Ordering::Acquire) {
+                    warn!(
+                        reason = "clearing the recording marker timed out",
+                        "read times are saved; remove unread downloads may start recording \
+                         over at the next start"
+                    );
+                } else {
+                    warn!(reason = "flush timed out", "{UNSAVED}");
+                }
             }
         }
     }
@@ -461,7 +493,7 @@ async fn write(
     unread: &Unread,
     sessions: &Sessions,
     stop: &CancellationToken,
-    server_ok: &AtomicBool,
+    shutdown: &Shutdown,
 ) {
     loop {
         let job = unread.lock().next();
@@ -478,10 +510,8 @@ async fn write(
             }
         }
     }
-    // Atomically refuse any future tracked read and verify none is still open before
-    // draining ended reads. When `reads_stopped` is true, every tracked read is in
-    // `take_ended` (or already noted) and none can follow.
-    let reads_stopped = sessions.seal_and_check_empty();
+    // `finish` sealed the registry before `stop`, so the ended reads drained here are all
+    // there will be when no read was open.
     drop(unread.take_ended(sessions, now_ms()));
     loop {
         let job = unread.lock().next();
@@ -491,15 +521,17 @@ async fn write(
             return;
         }
     }
-    if !server_ok.load(Ordering::Acquire) {
+    if !shutdown.server_ok.load(Ordering::Acquire) {
         warn!(reason = "HTTP server exited with an error", "{UNSAVED}");
         return;
     }
-    if !reads_stopped {
+    if !shutdown.reads_stopped.load(Ordering::Acquire) {
         warn!(reason = "open reads did not finish in time", "{UNSAVED}");
         return;
     }
     // Every tracked read is saved and none can follow: the next start may keep the floor.
+    // Once the deletion is submitted, a timeout in `finish` cannot tell whether it committed.
+    shutdown.clearing_marker.store(true, Ordering::Release);
     let _permit = db.write_permit().await;
     if let Err(error) = db.write_config(&[], &[RECORDING_KEY]).await {
         warn!(reason = %error, "{UNSAVED}");
