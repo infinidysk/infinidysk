@@ -75,6 +75,8 @@ pub enum Error {
     Blob(#[from] blob::Error),
     #[error("stored data is invalid: {0}")]
     Corrupt(&'static str),
+    #[error("server is shutting down")]
+    ShuttingDown,
 }
 
 /// Hex digits of the id prefix that shard `/.ids`.
@@ -1010,9 +1012,12 @@ impl Vfs {
                     version,
                     _lease,
                 } = self.opening(item).await?;
-                let session =
+                let Some(session) =
                     self.sessions
-                        .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin);
+                        .start(item.id, item.path.clone(), item.size.unwrap_or(0), origin)
+                else {
+                    return Err(Error::ShuttingDown);
+                };
                 let reader = live::Opened {
                     db: self.db.clone(),
                     item: current,
