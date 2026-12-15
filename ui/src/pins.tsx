@@ -1,16 +1,17 @@
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Pin, PinOff } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Link } from "react-router";
 import { Button } from "@/components/ui/button";
-import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from "@/components/ui/dialog";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
 import { api, body, type Schemas } from "./api/client";
 import { bytes, fixed, stamp } from "./format";
 import type { MessageKey } from "./i18n";
-import { Failure, Field, Loading, PAGE, Pager, Status } from "./ui";
+import { Failure, Field, Loading, PAGE, Pager, Panel, Status, pageWithin } from "./ui";
 
 const labels: Record<Schemas["PinState"], MessageKey> = {
   unpinned: "pins.unpinned",
@@ -140,6 +141,12 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
     enabled: open,
     refetchInterval: 5000,
   });
+  // Expiry can empty the current page; once a response settles, show the last page that has pins.
+  const data = page.data;
+  const settled = !page.isFetching;
+  useEffect(() => {
+    if (data && settled) setOffset((current) => pageWithin(current, data.total));
+  }, [data, settled]);
   return (
     <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
       {!cache.reason && (
@@ -147,10 +154,12 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
           {t("pins.space", { protected: bytes(cache.protected_bytes), reserved: bytes(Math.max(0, cache.committed_bytes - cache.protected_bytes)), available: bytes(cache.available_bytes) })}
         </span>
       )}
-      <Button size="sm" variant="outline" onClick={() => { setOffset(0); setOpen(true); }}>
-        <Pin />{t("pins.manage")}
-      </Button>
       <Dialog open={open} onOpenChange={setOpen}>
+        <DialogTrigger asChild>
+          <Button size="sm" variant="outline" onClick={() => setOffset(0)}>
+            <Pin />{t("pins.manage")}
+          </Button>
+        </DialogTrigger>
         <DialogContent>
           <DialogHeader>
             <DialogTitle>{t("pins.manage")}</DialogTitle>
@@ -158,20 +167,34 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
           </DialogHeader>
           {page.isPending && <Loading />}
           {page.isError && <div lang="en"><Failure error={page.error} /></div>}
-          {page.data && (
+          {data && (
             <>
-              {!page.data.entries.length && <p className="text-muted-foreground">{t("pins.empty")}</p>}
-              <div className="max-h-[50dvh] divide-y overflow-y-auto">
-                {page.data.entries.map((pin) => (
-                  <Link key={pin.item_id} to={`/explorer?item=${pin.item_id}`} className="flex flex-wrap items-center gap-2 py-3 text-sm hover:underline">
-                    <span className="min-w-0 flex-1 font-mono break-words">{pin.path}</span>
-                    <PinBadge state={pin.state} />
-                  </Link>
-                ))}
-              </div>
+              {!data.entries.length && <p className="text-muted-foreground">{t("pins.empty")}</p>}
+              {data.entries.length > 0 && (
+                <Panel className="max-h-[50dvh] overflow-y-auto">
+                  <Table>
+                    <TableHeader>
+                      <TableRow>
+                        <TableHead>{t("pins.file")}</TableHead>
+                        <TableHead className="w-28">{t("pins.state")}</TableHead>
+                      </TableRow>
+                    </TableHeader>
+                    <TableBody>
+                      {data.entries.map((pin) => (
+                        <TableRow key={pin.item_id}>
+                          <TableCell className="w-full max-w-0 whitespace-normal">
+                            <Link to={`/explorer?item=${pin.item_id}`} className="font-mono break-words hover:underline">{pin.path}</Link>
+                          </TableCell>
+                          <TableCell className="w-28"><PinBadge state={pin.state} /></TableCell>
+                        </TableRow>
+                      ))}
+                    </TableBody>
+                  </Table>
+                </Panel>
+              )}
             </>
           )}
-          <Pager offset={offset} more={page.data != null && offset + PAGE < page.data.total} onChange={setOffset} />
+          <Pager offset={offset} more={data != null && offset + PAGE < data.total} onChange={setOffset} />
         </DialogContent>
       </Dialog>
     </div>

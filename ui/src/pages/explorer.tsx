@@ -201,13 +201,23 @@ function TreeRows({
     refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const depthVar = { "--depth": depth } as CSSProperties;
-  if (page.isPending || page.isError)
+  // A failed poll keeps the cached rows mounted, so expanded folders stay open.
+  const failure = page.isError && (
+    <TableRow>
+      <TableCell colSpan={6} style={depthVar} className={cn(indent, "text-destructive")}>
+        <span lang="en">{page.error.message}</span>
+      </TableCell>
+    </TableRow>
+  );
+  if (!page.data)
     return (
-      <TableRow>
-        <TableCell colSpan={6} style={depthVar} className={cn(indent, page.isError ? "text-destructive" : "text-muted-foreground")}>
-          {page.isError ? <span lang="en">{page.error.message}</span> : t("explorer.loading")}
-        </TableCell>
-      </TableRow>
+      failure || (
+        <TableRow>
+          <TableCell colSpan={6} style={depthVar} className={cn(indent, "text-muted-foreground")}>
+            {t("explorer.loading")}
+          </TableCell>
+        </TableRow>
+      )
     );
   const toggle = (p: string) =>
     setOpen((o) => {
@@ -218,6 +228,7 @@ function TreeRows({
   const entries = system ? page.data.entries : page.data.entries.filter((e) => e.path === "/content");
   return (
     <>
+      {failure}
       {entries.map((entry) => {
         const dir = entry.kind === "directory";
         const expanded = open.has(entry.path);
