@@ -21,6 +21,9 @@ use tokio_util::sync::CancellationToken;
 /// Calls the fake Sonarr received that change something: (path, body).
 static CALLS: Mutex<Vec<(String, Value)>> = Mutex::new(Vec::new());
 
+/// A write path the fake Sonarr rejects with a server error.
+static REJECT: Mutex<Option<&str>> = Mutex::new(None);
+
 async fn admin(addr: SocketAddr, method: &str, path: &str, body: &str) -> (String, Value) {
     let request = format!(
         "{method} {path} HTTP/1.1\r\nHost: x\r\nConnection: close\r\nX-Api-Key: adminkey\r\n\
@@ -50,6 +53,11 @@ async fn until(addr: SocketAddr, what: &str, done: impl Fn(&Value) -> bool) -> V
 }
 
 async fn convert(addr: SocketAddr, preview: Value) -> Value {
+    convert_leaving(addr, preview, 0).await
+}
+
+/// Converts and waits until `pending` owners still wait for their remap.
+async fn convert_leaving(addr: SocketAddr, preview: Value, pending: u64) -> Value {
     let (code, _) = admin(
         addr,
         "POST",
@@ -62,7 +70,7 @@ async fn convert(addr: SocketAddr, preview: Value) -> Value {
     let (code, _) = admin(addr, "POST", "/api/v1/library/confirm", "").await;
     assert_eq!(code, "HTTP/1.1 200 OK");
     until(addr, "conversion", |v| {
-        v["state"] == "idle" && v["pending_remaps"] == 0 && v["form_current"] == true
+        v["state"] == "idle" && v["pending_remaps"] == pending && v["form_current"] == true
     })
     .await;
     view["preview"].clone()
@@ -70,9 +78,14 @@ async fn convert(addr: SocketAddr, preview: Value) -> Value {
 
 /// A Sonarr whose one episode file is whichever of `e.mkv` or `e.strm` is in the
 /// library folder (`/tv` on its side), with id 9 or 19.
-async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> Json<Value> {
+async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> axum::response::Response {
+    use axum::response::IntoResponse as _;
+
     let path = req.uri().path().to_owned();
     let method = req.method().clone();
+    if *REJECT.lock().unwrap() == Some(path.as_str()) {
+        return axum::http::StatusCode::INTERNAL_SERVER_ERROR.into_response();
+    }
     let body: Value = serde_json::from_slice(
         &axum::body::to_bytes(req.into_body(), usize::MAX)
             .await
@@ -108,6 +121,7 @@ async fn fake_sonarr(State(lib): State<PathBuf>, req: Request) -> Json<Value> {
         ("GET", _) => json!([]),
         _ => json!({}),
     })
+    .into_response()
 }
 
 fn link(path: &Path, target: &str) {
@@ -540,11 +554,34 @@ async fn converts_a_library_both_ways_and_rewrites_on_key_rotation() {
     let (_, view) = admin(addr, "POST", "/api/v1/library/keys/revoke", "").await;
     assert_eq!(view["previous_keys"], json!([]));
 
-    // And back to symlinks.
-    convert(addr, json!({ "strategy": "symlinks" })).await;
+    // And back to symlinks. An Arr that rejects the quality details or the
+    // monitoring keeps the owner pending until Check library retries both.
+    *REJECT.lock().unwrap() = Some("/api/v3/episodefile/bulk");
+    convert_leaving(addr, json!({ "strategy": "symlinks" }), 1).await;
     let target = fs::read_link(season.join("e.mkv")).unwrap();
     assert_eq!(target.display().to_string(), pointer(&e));
     assert!(fs::symlink_metadata(season.join("e.strm")).is_err());
+    assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
+    *REJECT.lock().unwrap() = Some("/api/v3/episode/monitor");
+    CALLS.lock().unwrap().clear();
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    let view = until(addr, "monitor rejected", |v| {
+        v["state"] == "idle"
+            && CALLS
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(path, _)| path == "/api/v3/episodefile/bulk")
+    })
+    .await;
+    assert_eq!(view["pending_remaps"], 1);
+    assert_eq!(db.item_owners(e.id).await.unwrap()[0].1.file_id, Some(19));
+    *REJECT.lock().unwrap() = None;
+    admin(addr, "POST", "/api/v1/library/check", "").await;
+    until(addr, "retried", |v| {
+        v["state"] == "idle" && v["pending_remaps"] == 0
+    })
+    .await;
     let owners = db.item_owners(e.id).await.unwrap();
     assert_eq!(owners[0].1.path, "/tv/Show/Season 1/e.mkv");
     assert_eq!(owners[0].1.file_id, Some(9));

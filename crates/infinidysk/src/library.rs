@@ -2146,26 +2146,41 @@ impl Library {
                     ));
                     continue;
                 };
-                settle.push((i, j, file.id));
+                // A failed Arr write keeps the owner pending, so Check library can
+                // retry it from the saved details and monitoring.
                 if o.details.as_object().is_some_and(|d| !d.is_empty())
                     && let Err(error) =
                         arr_library::restore(http, arr, media, file.id, &o.details).await
                 {
                     warn!(arr = %arr.name, reason = %error, "could not restore a converted file's quality details");
+                    c.reason = Some(format!(
+                        "{} did not take the quality details of {} back",
+                        arr.name, o.to
+                    ));
+                    continue;
                 }
                 monitor.extend_from_slice(&o.monitor);
+                settle.push((i, j, file.id));
             }
         }
         monitor.sort_unstable();
         monitor.dedup();
-        if let Err(error) = arr_library::monitor(http, arr, media, &monitor).await {
-            warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
-        }
+        let monitored = match arr_library::monitor(http, arr, media, &monitor).await {
+            Ok(()) => true,
+            Err(error) => {
+                warn!(arr = %arr.name, reason = %error, "could not monitor converted files again");
+                false
+            }
+        };
         // Keep the old ID until both Arr operations finish. A restart can
         // replay them while that ID still matches the journal.
         for (i, j, id) in settle {
             let (c, owners) = &mut rows[i];
             let o = &mut owners[j];
+            if !monitored && !o.monitor.is_empty() {
+                c.reason = Some(format!("{} did not monitor {} again", arr.name, o.to));
+                continue;
+            }
             self.writing(
                 self.parts
                     .db
