@@ -739,6 +739,9 @@ impl Db {
     /// file still holds `committed`: its state, its retry date and its request revision.
     /// A newer report, eviction or wake-up keeps its state and due time. Returns false
     /// without writing when one came in.
+    ///
+    /// The retry date must still lie ahead. A wake-up writes the time it runs, so a
+    /// wake-up that wrote the same date has already passed it and must stay due.
     pub async fn reschedule_health(
         &self,
         id: ItemId,
@@ -751,7 +754,7 @@ impl Db {
                    recheck_requested = CASE WHEN recheck_requested = $6 THEN $7 \
                    ELSE recheck_requested END \
                    WHERE id = $1 AND repair_request = $3 AND health_state = $4 \
-                   AND next_health_check = $5";
+                   AND next_health_check = $5 AND next_health_check > $8";
         let changed = on!(self, pool => sqlx::query(sql)
             .bind(id.0)
             .bind(next_check)
@@ -760,6 +763,7 @@ impl Db {
             .bind(committed.next_check)
             .bind(Recheck::Deferred as i16)
             .bind(pending as i16)
+            .bind(now_ms())
             .execute(pool)
             .await?
             .rows_affected());

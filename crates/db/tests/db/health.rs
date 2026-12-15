@@ -3,7 +3,7 @@ use crate::{remove_set, temp_sqlite};
 use infinidysk_core::{BlobId, ItemId, ItemKind, JobId};
 use infinidysk_db::{
     Db, Defect, Finish, FirstCheck, HealthCheck, HealthMetadata, HealthResult, HealthState,
-    HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction,
+    HealthStatus, HistoryEntry, Item, JobStatus, QueueEntry, Recheck, Repair, UserAction, now_ms,
 };
 
 pub(super) async fn first_checks(db: &Db) {
@@ -184,12 +184,28 @@ pub(super) async fn first_checks(db: &Db) {
         (manual.recheck, manual.next_check),
         (Recheck::Deferred, Some(20))
     );
+    // A wake-up writes the time it runs. One that wrote the step's retry date has passed
+    // it, so the file stays due.
+    assert!(
+        !db.reschedule_health(id, &manual, Some(99), Recheck::None)
+            .await
+            .expect("reschedule after a wake-up")
+    );
+    assert_eq!(
+        db.health(id).await.expect("query").expect("stored").1,
+        manual
+    );
+    let retry = now_ms() + 60_000;
+    db.postpone_health(id, retry, reported.repair_request)
+        .await
+        .expect("postpone with a retry ahead");
+    let (_, manual) = db.health(id).await.expect("query").expect("stored");
 
     // A restored schedule replaces only the retry date its step left. A newer write that
     // moved the date (an eviction, a wake-up) or the request revision keeps its schedule.
     for stale in [
         HealthStatus {
-            next_check: Some(19),
+            next_check: Some(retry - 1),
             ..manual
         },
         HealthStatus {
