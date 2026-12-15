@@ -67,11 +67,19 @@ impl Job {
         }
     }
 
-    /// Record a refused reservation. A temporary refusal (database or
-    /// indexing) stays eligible for a later admission with backoff.
+    /// Record a refused reservation of a request that was active. A temporary
+    /// refusal (database, indexing, a cache directory that did not open, or
+    /// low free space on its volume) stays eligible for a later admission
+    /// with backoff. New requests are refused by the API instead.
     fn refuse(&mut self, e: &PinError, attempts: u32) {
         self.reason = Some(api::reason(e));
-        if matches!(e, PinError::Unavailable | PinError::Indexing) {
+        if matches!(
+            e,
+            PinError::Unavailable
+                | PinError::Indexing
+                | PinError::Disabled
+                | PinError::Capacity { disk: true, .. }
+        ) {
             self.readmit = true;
             self.attempts = (attempts + 1).min(5);
             self.retry = Some(Instant::now() + Duration::from_secs(1 << self.attempts));
