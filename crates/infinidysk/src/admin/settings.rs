@@ -213,6 +213,15 @@ pub(super) async fn write_settings(
             "Settings changed while the STRM folder was checked; save again".to_owned(),
         ));
     }
+    let dir = admin.live.default_cache_dir();
+    admin
+        .pins
+        .check_settings(
+            &crate::app::effective_tuning(&store.settings().performance, dir),
+            &crate::app::effective_tuning(&settings.performance, dir),
+            admin.live.cache(),
+        )
+        .await?;
     store.save(settings).await?;
     store.generate_missing_secrets().await?;
     if let Err(error) = admin.live.apply(store.settings()).await {

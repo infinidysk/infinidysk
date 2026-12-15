@@ -3420,3 +3420,185 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+#[tokio::test]
+async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_source() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{LoopbackServer, post};
+    async fn wait_ready(addr: SocketAddr, path: &str) {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let (code, body) = send(addr, &admin_request("GET", path, "")).await;
+                assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+                let view: Value = serde_json::from_str(&body).unwrap();
+                match view["state"].as_str() {
+                    Some("pinned") => {
+                        assert_eq!(view["segments_ready"], 3);
+                        break;
+                    }
+                    Some("queued" | "pinning") => tokio::task::yield_now().await,
+                    _ => panic!("{body}"),
+                }
+            }
+        })
+        .await
+        .expect("pin should finish");
+    }
+    let root = std::env::temp_dir().join(format!("pin-api-{}", ItemId::new()));
+    std::fs::create_dir_all(&root).unwrap();
+    let path = root.join("test.sqlite");
+    let data: Vec<u8> = (0..3072).map(|i| u8::try_from(i % 251).unwrap()).collect();
+    let posts = post("test-pin", "item.bin", &data, 1024);
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: posts
+                .iter()
+                .map(|p| Segment {
+                    id: p.message_id.clone(),
+                    size: 1024,
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let provider = LoopbackServer::start(posts).await.unwrap();
+    let (addr, cancel, server, url) = launch_at(path.clone(), None, [], false).await;
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/settings", "")).await;
+    let mut settings = serde_json::from_str::<Value>(&body).unwrap()["settings"].take();
+    settings["providers"] =
+        json!([{"hostname":"127.0.0.1","port":provider.addr().port(),"tls":false}]);
+    settings["performance"]["disk_cache_enabled"] = json!(true);
+    settings["performance"]["memory_cache_enabled"] = json!(false);
+    settings["performance"]["disk_cache_dir"] = json!(root.join("cache"));
+    settings["health"]["enabled"] = json!(false);
+    let (code, body) = send(
+        addr,
+        &admin_request("PUT", "/api/v1/settings", &settings.to_string()),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let db = infinidysk_db::Db::connect(&url).await.unwrap();
+    let parent = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let mut item = Item::child(&parent, "item.bin", ItemKind::NzbFile).unwrap();
+    let blob = BlobId::new();
+    item.meta_blob = Some(blob);
+    item.size = Some(data.len() as u64);
+    db.insert(
+        std::slice::from_ref(&item),
+        &[(blob, &blob::encode_meta(&meta).unwrap())],
+    )
+    .await
+    .unwrap();
+    let (_, body) = send(
+        addr,
+        &admin_request(
+            "GET",
+            "/api/v1/files/resolve?path=%2Fcontent%2Fitem.bin",
+            "",
+        ),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["item_id"],
+        json!(item.id)
+    );
+    let pin = format!("/api/v1/files/{}/pin", item.id);
+    let app = format!("{pin}?source=next-up");
+    let manual = format!("{pin}?source=manual");
+    assert_eq!(
+        status(addr, &admin_request("PUT", &pin, "{}")).await,
+        "HTTP/1.1 400 Bad Request"
+    );
+    assert_eq!(
+        status(addr, &admin_request("PUT", &app, r#"{"ttl_seconds":0}"#)).await,
+        "HTTP/1.1 400 Bad Request"
+    );
+    let (code, body) = send(
+        addr,
+        &admin_request("PUT", &app, r#"{"ttl_seconds":604800}"#),
+    )
+    .await;
+    assert_eq!(code, "HTTP/1.1 202 Accepted", "{body}");
+    assert_eq!(
+        serde_json::from_str::<Value>(&body).unwrap()["state"],
+        "queued"
+    );
+    wait_ready(addr, &pin).await;
+    let (code, body) = send(addr, &admin_request("PUT", &app, r#"{"ttl_seconds":3600}"#)).await;
+    assert_eq!(code, "HTTP/1.1 200 OK", "{body}");
+    let renewed: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(renewed["sources"].as_array().unwrap().len(), 1);
+    assert!(renewed["expires_at"].as_i64().unwrap() > infinidysk_db::now_ms());
+    let (_, body) = send(
+        addr,
+        &admin_request("GET", "/api/v1/files?path=%2Fcontent", ""),
+    )
+    .await;
+    let listing: Value = serde_json::from_str(&body).unwrap();
+    let entry = listing["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|e| e["item_id"] == json!(item.id))
+        .expect("the pinned file appears alongside the category directories");
+    assert_eq!(entry["pin_state"], "pinned");
+    assert_eq!(provider.body_commands(), 3);
+    assert_eq!(
+        status(addr, &admin_request("PUT", &manual, "{}")).await,
+        "HTTP/1.1 200 OK"
+    );
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &app, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(
+        addr,
+        &admin_request("GET", "/api/v1/pins?source=manual", ""),
+    )
+    .await;
+    let page: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(page["total"], 1);
+    assert_eq!(
+        page["entries"][0]["sources"],
+        json!([{"name":"manual","expires_at":null}])
+    );
+    settings["performance"]["disk_cache_enabled"] = json!(false);
+    assert_eq!(
+        status(
+            addr,
+            &admin_request("PUT", "/api/v1/settings", &settings.to_string())
+        )
+        .await,
+        "HTTP/1.1 409 Conflict"
+    );
+    drop(db);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    drop(provider);
+    let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
+    wait_ready(addr, &pin).await;
+    for (range, expected) in [
+        ("", &data[..]),
+        ("Range: bytes=932-1111\r\n", &data[932..1112]),
+    ] {
+        let request = format!(
+            "GET /content/item.bin HTTP/1.1\r\nHost: x\r\nAuthorization: Basic YWRtaW46cHc=\r\n{range}Connection: close\r\n\r\n"
+        );
+        let (head, body) = exchange(addr, &request).await;
+        assert_eq!(body, expected, "{head}");
+    }
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &manual, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(view["disk_cache"]["committed_bytes"], 0);
+    assert!(view["disk_cache"]["used_bytes"].as_u64().unwrap() > 0);
+    cancel.cancel();
+    server.await.unwrap().unwrap();
+    std::fs::remove_dir_all(root).unwrap();
+}

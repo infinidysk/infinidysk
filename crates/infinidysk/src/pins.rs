@@ -1,0 +1,369 @@
+//! File requests live in the database. The shared segment cache owns space
+//! and coverage. One worker takes a turn per file, including after restart.
+pub(crate) mod api;
+
+use infinidysk_core::{BlobId, ItemId};
+use infinidysk_db::{CachePin, Item, now_ms};
+use infinidysk_stream::{Cache, PinArticle, PinError, PinLease};
+use infinidysk_vfs::{ReadVersion, Vfs};
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::{Mutex, Notify};
+use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
+
+use crate::admin::Admin;
+
+type Revision = (BlobId, i64);
+type Sources = BTreeMap<String, Option<i64>>;
+
+#[derive(Default)]
+pub(crate) struct Pins {
+    jobs: Arc<Mutex<BTreeMap<ItemId, Job>>>,
+    wake: Notify,
+}
+
+struct Job {
+    path: String,
+    sources: Sources,
+    revision: Option<Revision>,
+    version: Option<ReadVersion>,
+    articles: Vec<PinArticle>,
+    lease: Option<PinLease>,
+    ready: usize,
+    reason: Option<&'static str>,
+    retry: Option<Instant>,
+    attempts: u32,
+    cancel: CancellationToken,
+    hidden: bool,
+}
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+    }
+}
+
+impl Job {
+    fn new(path: String, sources: Sources, revision: Option<Revision>, hidden: bool) -> Self {
+        Self {
+            path,
+            sources,
+            revision,
+            version: None,
+            articles: Vec::new(),
+            lease: None,
+            ready: 0,
+            reason: None,
+            retry: None,
+            attempts: 0,
+            cancel: CancellationToken::new(),
+            hidden,
+        }
+    }
+
+    async fn reserve(
+        &mut self,
+        item: &Item,
+        vfs: &Vfs,
+        cache: &Cache,
+        restoring: bool,
+    ) -> Result<(), PinError> {
+        let Some(layout) = vfs
+            .pin_layout(item)
+            .await
+            .map_err(|_| PinError::Unavailable)?
+        else {
+            return Err(PinError::Missing);
+        };
+        let revision = (item.meta_blob.ok_or(PinError::Missing)?, layout.generation);
+        if self.revision.is_some_and(|v| v != revision) {
+            return Err(PinError::Conflict);
+        }
+        let lease = cache.reserve_pin(&layout.articles, restoring)?;
+        self.revision = Some(revision);
+        self.version = layout.version;
+        self.articles = layout.articles;
+        self.lease = Some(lease);
+        Ok(())
+    }
+
+    fn current(&self) -> bool {
+        self.version.as_ref().is_none_or(ReadVersion::is_current)
+    }
+
+    fn active(&self, now: i64) -> bool {
+        !self.hidden
+            && self.current()
+            && self.lease.is_some()
+            && self.ready < self.articles.len()
+            && self.sources.values().any(|d| d.is_none_or(|end| end > now))
+            && (self.reason.is_none() || self.retry.is_some_and(|t| Instant::now() >= t))
+    }
+
+    fn expire(&mut self, now: i64) -> bool {
+        self.sources
+            .retain(|_, deadline| deadline.is_none_or(|d| d > now));
+        !self.sources.is_empty()
+    }
+
+    fn reset(&mut self) {
+        self.ready = 0;
+        self.reason = None;
+        self.retry = None;
+        self.attempts = 0;
+    }
+}
+
+impl Pins {
+    /// Called before the first eviction. The scan may still be populating
+    /// the protected entries while ordinary playback starts.
+    pub async fn restore(cache: &Cache, vfs: &Vfs, rows: Vec<CachePin>) -> Self {
+        let mut jobs = BTreeMap::new();
+        for row in rows {
+            let id = ItemId(row.item_id);
+            let job = jobs.entry(id).or_insert_with(|| {
+                Job::new(
+                    row.path,
+                    Sources::new(),
+                    row.meta_blob.map(BlobId).zip(row.generation),
+                    row.hidden,
+                )
+            });
+            job.sources.insert(row.source, row.expires_at);
+            if row.failed {
+                job.reason = Some("An article is unavailable. Retry to check again.");
+            }
+        }
+        for (&id, job) in &mut jobs {
+            match vfs.db().item(id).await {
+                Ok(Some(item)) if item.meta_blob.is_some() => {
+                    if let Err(e) = job.reserve(&item, vfs, cache, true).await {
+                        job.reason = Some(api::reason(&e));
+                    }
+                }
+                _ => job.reason = Some("File metadata is unavailable."),
+            }
+        }
+        cache.finish_restoring_pins();
+        Self {
+            jobs: Arc::new(Mutex::new(jobs)),
+            wake: Notify::new(),
+        }
+    }
+
+    pub async fn check_settings(
+        &self,
+        old: &crate::config::Tuning,
+        new: &crate::config::Tuning,
+        cache: &Cache,
+    ) -> Result<(), crate::admin::Fail> {
+        let mut jobs = self.jobs.lock().await;
+        let now = now_ms();
+        jobs.retain(|_, job| job.expire(now));
+        if !jobs.is_empty()
+            && ((old.disk_cache_enabled && !new.disk_cache_enabled)
+                || old.disk_cache_dir != new.disk_cache_dir
+                || new.disk_cache_gb < old.disk_cache_gb
+                    && cache.stats().disk.is_some_and(|d| {
+                        u64::from(new.disk_cache_gb) * 1_000_000_000 < d.committed_bytes
+                    }))
+        {
+            return Err(crate::admin::Fail::Conflict("Release disk cache pins before disabling, moving or shrinking the cache below their size.".into()));
+        }
+        drop(jobs);
+        Ok(())
+    }
+
+    /// Reconcile cascading deletes, changed metadata, repairs and expiry.
+    async fn reconcile(
+        &self,
+        admin: &Admin,
+        check_damage: bool,
+    ) -> Result<(), infinidysk_db::Error> {
+        let mut jobs = self.jobs.lock().await;
+        if jobs.is_empty() {
+            return Ok(());
+        }
+        let now = now_ms();
+        let db = admin.vfs.db();
+        let due = jobs
+            .values()
+            .any(|j| j.sources.values().flatten().any(|&d| d <= now));
+        if due {
+            jobs.retain(|_, job| job.expire(now));
+            db.expire_cache_pins(now).await?;
+        }
+        let rows = db.cache_pins(now).await?;
+        let mut current = BTreeMap::new();
+        for row in &rows {
+            current.insert(ItemId(row.item_id), row);
+        }
+        jobs.retain(|id, _| current.contains_key(id));
+        for (&id, job) in jobs.iter_mut() {
+            let row = current[&id];
+            job.path.clone_from(&row.path);
+            let revision = row.meta_blob.map(BlobId).zip(row.generation);
+            if job.hidden != row.hidden || job.revision != revision || !job.current() {
+                let Some(item) = db.item(id).await? else {
+                    continue;
+                };
+                // Retire the old reservation before admitting a changed
+                // layout so a full cache can exchange its old articles.
+                if job.revision != revision {
+                    job.lease = None;
+                }
+                let mut next =
+                    Job::new(row.path.clone(), job.sources.clone(), revision, row.hidden);
+                if let Err(e) = next
+                    .reserve(&item, &admin.vfs, admin.live.cache(), false)
+                    .await
+                {
+                    next.reason = Some(api::reason(&e));
+                }
+                *job = next;
+            } else if check_damage
+                && job.reason.is_none()
+                && job.ready == job.articles.len()
+                && job.lease.as_ref().is_some_and(|lease| !lease.intact())
+            {
+                job.reset();
+            }
+        }
+        drop(jobs);
+        Ok(())
+    }
+
+    async fn next(&self, after: Option<ItemId>) -> Option<(ItemId, PinArticle, CancellationToken)> {
+        let jobs = self.jobs.lock().await;
+        let now = now_ms();
+        let (&id, job) = jobs
+            .iter()
+            .filter(|(_, job)| job.active(now))
+            .min_by_key(|(id, _)| (Some(**id) <= after, **id))?;
+        let work = (id, job.articles[job.ready].clone(), job.cancel.clone());
+        drop(jobs);
+        Some(work)
+    }
+
+    async fn complete(
+        &self,
+        admin: &Admin,
+        id: ItemId,
+        token: &CancellationToken,
+        result: Result<(), PinError>,
+    ) {
+        let mut jobs = self.jobs.lock().await;
+        let Some(job) = jobs.get_mut(&id) else { return };
+        if token.is_cancelled() || job.hidden || !job.active(now_ms()) {
+            return;
+        }
+        match result {
+            Ok(()) => {
+                job.reason = None;
+                job.retry = None;
+                job.attempts = 0;
+                if job.ready + 1 == job.articles.len() {
+                    if !job.lease.as_ref().is_some_and(PinLease::intact) {
+                        job.reset();
+                        return;
+                    }
+                    let revision = admin.vfs.db().item_meta_generation(id).await;
+                    if !matches!(revision, Ok(Some(r)) if Some(r) == job.revision) {
+                        job.reason = Some("File metadata changed. Retry the pin.");
+                        return;
+                    }
+                    let _lease = if let Some(version) = &job.version {
+                        let Some(lease) = version.try_read() else {
+                            return;
+                        };
+                        Some(lease)
+                    } else {
+                        None
+                    };
+                    admin.vfs.pin_ready(id);
+                }
+                job.ready += 1;
+            }
+            Err(e) => {
+                let reason = api::reason(&e);
+                if job.reason != Some(reason) {
+                    tracing::warn!(%id,reason,"could not finish disk cache pin");
+                }
+                job.reason = Some(reason);
+                if matches!(e, PinError::Missing | PinError::Conflict)
+                    && admin.vfs.db().fail_cache_pin(id).await.is_ok()
+                {
+                    if let Some(lease) = &mut job.lease {
+                        lease.release_missing();
+                    }
+                    job.retry = None;
+                } else {
+                    job.attempts = (job.attempts + 1).min(8);
+                    job.retry = Some(Instant::now() + Duration::from_secs(1 << job.attempts));
+                }
+            }
+        }
+        drop(jobs);
+    }
+
+    async fn monitor(&self, admin: &Admin) {
+        let mut damage = admin.live.cache().damage_epoch();
+        let mut warned = false;
+        loop {
+            let epoch = admin.live.cache().damage_epoch();
+            if let Err(e) = self.reconcile(admin, epoch != damage).await {
+                if !warned {
+                    tracing::warn!(reason=%e,"could not check disk cache pins");
+                }
+                warned = true;
+            } else {
+                damage = epoch;
+                warned = false;
+            }
+            self.wake.notify_one();
+            tokio::time::sleep(Duration::from_secs(2)).await;
+        }
+    }
+
+    async fn fill(&self, admin: &Admin) {
+        let cache = admin.live.cache();
+        while cache.stats().disk.is_some_and(|d| d.indexing) {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        for job in self
+            .jobs
+            .lock()
+            .await
+            .values_mut()
+            .filter(|j| j.reason.is_some())
+        {
+            if let Some(lease) = &mut job.lease {
+                lease.release_missing();
+            }
+        }
+        let mut last = None;
+        loop {
+            if let Some((id, article, cancel)) = self.next(last).await {
+                last = Some(id);
+                tokio::select! {
+                    () = cancel.cancelled() => (),
+                    result = cache.fill_pin(&admin.client, &article) => {
+                        self.complete(admin, id, &cancel, result).await;
+                    }
+                }
+            } else {
+                self.wake.notified().await;
+            }
+        }
+    }
+
+    pub async fn run(admin: Arc<Admin>) {
+        tokio::select! {
+            () = admin.cancel.cancelled() => (),
+            () = admin.pins.monitor(&admin) => (),
+            () = admin.pins.fill(&admin) => (),
+        }
+    }
+}
