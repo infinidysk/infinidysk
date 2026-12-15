@@ -34,7 +34,7 @@ use uuid::Uuid;
 pub use fence::{
     ArmedWrites, Publication, ReadFence, ReadLease, ReadVersion, RetiredWrites, WriteLease, Writers,
 };
-pub use reader::{PartsReader, Reader};
+pub use reader::{PartsReader, PinLayout, Reader};
 pub use session::{
     Delivery, FuseOp, FuseOps, Handle, OpInFlight, Origin, PendingOp, PendingRead, ReadStage,
     Request, Session, Sessions, Tracing,
@@ -212,6 +212,7 @@ pub type FaultReport = Arc<dyn Fn(ItemId, Option<ReadVersion>, usize, Fault) + S
 type GapEntries = Arc<Mutex<HashMap<ItemId, (Option<ReadVersion>, Arc<Gaps>)>>>;
 
 struct Opening {
+    generation: i64,
     /// The item the repair context came from, refreshed when the node had no NZB link.
     item: Item,
     meta: Arc<FileMeta>,
@@ -993,6 +994,7 @@ impl Vfs {
                     source,
                     version,
                     _lease,
+                    ..
                 } = self.opening(item).await?;
                 let session =
                     self.sessions
@@ -1028,6 +1030,7 @@ impl Vfs {
             source,
             version,
             _lease,
+            ..
         } = self.opening(item).await?;
         let mut reader = live::Opened {
             db: self.db.clone(),
@@ -1050,8 +1053,9 @@ impl Vfs {
 
     async fn opening(&self, item: &Item) -> Result<Opening, Error> {
         if !self.coordinates_repairs() {
-            let (_, meta) = self.meta(item).await?;
+            let (generation, meta) = self.meta(item).await?;
             return Ok(Opening {
+                generation,
                 item: item.clone(),
                 meta,
                 source: None,
@@ -1096,6 +1100,7 @@ impl Vfs {
                         continue;
                     };
                     return Ok(Opening {
+                        generation,
                         item: item.clone(),
                         meta,
                         source,
