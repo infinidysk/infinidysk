@@ -44,6 +44,23 @@ pub struct Provider {
     pub backbone: Option<String>,
 }
 
+/// The active attempt a playback hedge is racing. Its provider is a preference
+/// hint, while its connection must always be avoided.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HedgeHint {
+    pub provider: Option<u16>,
+    pub connection: Option<u32>,
+}
+
+impl From<Option<u32>> for HedgeHint {
+    fn from(connection: Option<u32>) -> Self {
+        Self {
+            provider: None,
+            connection,
+        }
+    }
+}
+
 /// Fetches bodies across providers by priority level, least busy first within a level,
 /// failing over on misses, corrupt articles and provider failures.
 // ponytail: providers are walked one at a time; add parallel STAT probing after the
@@ -123,23 +140,83 @@ struct Entry {
     stats: Arc<Stats>,
 }
 
+/// Resolve the observed provider against each route snapshot, including after retirement.
+struct Hedge<'a> {
+    head: &'a Entry,
+    connection: Option<u32>,
+    size: u32,
+}
+
+impl HedgeHint {
+    fn resolve(self, providers: &[Entry], size: u32) -> Option<Hedge<'_>> {
+        let id = self.provider?;
+        let head = providers.iter().find(|entry| entry.id == id)?;
+        Some(Hedge {
+            head,
+            connection: self.connection,
+            size,
+        })
+    }
+}
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+enum HedgeRank {
+    Ready {
+        probing: bool,
+        same_provider: bool,
+        same_backbone: bool,
+    },
+    Busy,
+    Ordinary,
+}
+
+/// Lower first. Priority always wins, including when only a fallback has spare capacity.
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Preference {
+    priority: u32,
+    open: bool,
+    hedge: HedgeRank,
+    probe_not_due: bool,
+    busy: usize,
+}
+
 impl Entry {
+    fn group(&self) -> &str {
+        self.provider
+            .backbone
+            .as_deref()
+            .unwrap_or(&self.provider.key)
+    }
+
     /// Whether this provider can serve new work right now.
     fn eligible(&self) -> bool {
         !self.breaker.is_open() && !self.provider.pool.exhausted() && !self.provider.pool.blocked()
     }
 
-    /// Request order: lower first.
-    fn preference(&self) -> (u32, bool, bool, usize) {
-        // A due probe goes first on its level, or a peer serving every request
-        // keeps it from ever being sent. So does the probe after a refused login.
-        let due = self.breaker.probe_due() || self.provider.pool.probe_due();
-        (
-            self.provider.priority,
-            self.breaker.is_open() && !due,
-            !due,
-            self.provider.pool.busy_permille(),
-        )
+    fn preference(&self, hedge: Option<&Hedge<'_>>) -> Preference {
+        let pool = &self.provider.pool;
+        let due = self.breaker.probe_due() || pool.probe_due();
+        let priority = self.provider.priority;
+        let rank = match hedge.filter(|h| h.head.provider.priority == priority) {
+            None => HedgeRank::Ordinary,
+            Some(h) if !pool.can_hedge(h.size, h.connection) => HedgeRank::Busy,
+            Some(h) => HedgeRank::Ready {
+                probing: due,
+                same_provider: self.id == h.head.id,
+                // A custom provider without a backbone forms its own group.
+                same_backbone: self.provider.backbone.is_some()
+                    && self.provider.backbone == h.head.provider.backbone,
+            },
+        };
+        Preference {
+            priority,
+            open: self.breaker.is_open() && !due,
+            hedge: rank,
+            // Ordinary requests put a due breaker or login probe first so a serving
+            // peer cannot starve recovery. A ready hedge prefers a serving peer.
+            probe_not_due: !due,
+            busy: pool.busy_permille(),
+        }
     }
 }
 
@@ -533,16 +610,34 @@ impl Client {
     /// a reservation, and no promise that the provider has the article.
     #[must_use]
     pub fn can_hedge(&self, size: u32) -> bool {
+        self.hedge_capacity(None, size, HedgeHint::default())
+    }
+
+    /// Whether a hedge for this article has spare capacity on the first level the
+    /// cascade would try. A busy level never makes a lower priority eligible.
+    #[must_use]
+    pub fn can_hedge_for(&self, message_id: &str, size: u32, hint: HedgeHint) -> bool {
+        !message_id.is_empty() && self.hedge_capacity(Some(message_id), size, hint)
+    }
+
+    fn hedge_capacity(&self, message_id: Option<&str>, size: u32, hint: HedgeHint) -> bool {
         let providers = self.snapshot();
+        let hedge = hint.resolve(&providers, size);
         providers
             .iter()
             .filter(|entry| {
                 !entry.provider.pool.exhausted()
                     && !entry.provider.pool.blocked()
-                    && (!entry.breaker.is_open() || entry.breaker.probe_due())
+                    && entry.breaker.may_attempt(false)
+                    && message_id.is_none_or(|id| !self.missing.peek(entry.group(), id))
             })
-            .min_by_key(|entry| entry.preference())
-            .is_some_and(|entry| entry.provider.pool.can_hedge(size))
+            .map(|entry| (entry, entry.preference(hedge.as_ref())))
+            .min_by(|(_, a), (_, b)| a.cmp(b))
+            .is_some_and(|(entry, preference)| match preference.hedge {
+                HedgeRank::Ready { .. } => true,
+                HedgeRank::Busy => false,
+                HedgeRank::Ordinary => entry.provider.pool.can_hedge(size, hint.connection),
+            })
     }
 
     /// Connection limit of the first priority level.
@@ -777,22 +872,21 @@ impl Client {
     }
 
     /// Like [`provider_hedge`](Self::provider_hedge), streaming decoded bytes to
-    /// `progress` when supplied and avoiding `avoid_connection` (the stalled socket being
-    /// raced).
+    /// `progress` when supplied. Pass the stalled socket or a full [`HedgeHint`]
+    /// to prefer a ready peer on the same priority level.
     pub async fn provider_hedge_with(
         &self,
         message_id: &str,
         probe: Option<&Probe>,
         progress: Option<&Progress>,
         expect: Option<Expect>,
-        avoid_connection: Option<u32>,
+        avoid: impl Into<HedgeHint>,
     ) -> Result<Body, Error> {
         let tag = Tag {
             probe: probe.cloned(),
             progress: progress.cloned(),
             expect,
-            fresh: true,
-            avoid_connection,
+            hedge: Some(avoid.into()),
             ..Tag::UNTRACKED
         };
         self.provider_body_tagged(message_id, tag).await
@@ -952,8 +1046,11 @@ impl Client {
             return (Err(Error::Unavailable), false);
         }
         let mut retired = false;
+        let hedge = base.hedge.and_then(|hint| {
+            hint.resolve(providers, base.probe.as_ref().map_or(0, |probe| probe.size))
+        });
         let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| entry.preference());
+        order.sort_by_cached_key(|entry| entry.preference(hedge.as_ref()));
 
         let mut last_error = None;
         let mut skipped = false;
@@ -974,7 +1071,7 @@ impl Client {
                 if backbone.is_some_and(|b| missed.contains(&b)) {
                     continue;
                 }
-                let group = backbone.unwrap_or(&entry.provider.key);
+                let group = entry.group();
                 if self.missing.contains(group, message_id) {
                     missed.extend(backbone);
                     first_miss.get_or_insert((entry.id, trace::Outcome::NotFound));
@@ -1202,6 +1299,151 @@ mod tests {
         }
     }
 
+    #[allow(clippy::unwrap_used)] // A test hedge must finish with a valid body.
+    async fn hedge_from(client: &Client, id: &str, observed: Option<u16>) -> Body {
+        let hint = HedgeHint {
+            provider: observed,
+            connection: None,
+        };
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            client.provider_hedge_with(id, None, None, None, hint),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn hedge_prefers_other_backbones_then_other_providers_on_the_same_level() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let mut servers = Vec::new();
+        for _ in 0..3 {
+            servers.push(
+                LoopbackServer::start(corpus.articles.clone())
+                    .await
+                    .unwrap(),
+            );
+        }
+        let downloads = Downloads::new(8);
+        let client = Client::new([]);
+        // Use stable ids across route changes. The observed provider can change
+        // before it gets a socket, and a retired provider can disappear entirely.
+        let configure = |backbones: [Option<&str>; 3], last_priority| {
+            let mut providers = Vec::new();
+            for (server, backbone) in servers.iter().zip(backbones) {
+                let mut entry = provider(server, &downloads);
+                entry.backbone = backbone.map(str::to_owned);
+                providers.push(entry);
+            }
+            providers[2].priority = last_priority;
+            client.retire(providers);
+        };
+        let check = async |observed, expected: usize| {
+            let before = servers[expected].body_commands();
+            let body = hedge_from(&client, id, observed).await;
+            assert_eq!(body.data, corpus.data);
+            assert_eq!(servers[expected].body_commands(), before + 1);
+        };
+        let shared = Some("shared");
+        configure([shared, shared, Some("other")], 0);
+        check(Some(0), 2).await;
+        check(Some(2), 0).await;
+        configure([shared, shared, shared], 0);
+        check(Some(0), 1).await;
+        configure([shared, shared, Some("other")], 1);
+        check(Some(0), 1).await;
+        configure([None, None, Some("other")], 0);
+        check(Some(0), 1).await;
+        check(None, 0).await;
+        client.retire([
+            provider(&servers[1], &downloads),
+            provider(&servers[0], &downloads),
+        ]);
+        check(Some(2), 1).await;
+        check(Some(1), 0).await;
+    }
+
+    #[tokio::test]
+    async fn hedge_capacity_stays_on_the_first_level_that_can_serve_the_article() {
+        let primary = LoopbackServer::start([]).await.unwrap();
+        let peer = LoopbackServer::start([]).await.unwrap();
+        let backup = LoopbackServer::start([]).await.unwrap();
+        let downloads = Downloads::new(4);
+        let mut fallback = provider(&backup, &downloads);
+        fallback.priority = 1;
+        let client = Client::new([
+            provider(&primary, &downloads),
+            provider(&peer, &downloads),
+            fallback,
+        ]);
+        let route = client.snapshot();
+        let id = "hedge@loopback";
+        let hint = HedgeHint {
+            provider: Some(0),
+            connection: None,
+        };
+        let held = tokio::time::timeout(
+            Duration::from_secs(1),
+            route[0]
+                .provider
+                .pool
+                .admission()
+                .acquire(crate::downloads::Request::Blocking, 2),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(client.can_hedge_for(id, 1024, hint));
+        let breaker = &route[1].breaker;
+        assert!(breaker.attempt(false).unwrap().finish(Outcome::Fatal));
+        assert!(!client.can_hedge_for(id, 1024, hint));
+        breaker.lapse();
+        assert!(client.can_hedge_for(id, 1024, hint));
+        assert!(
+            breaker.probe_due(),
+            "checking capacity must not reserve the probe"
+        );
+        client.missing.insert(route[1].group(), id);
+        assert!(!client.can_hedge_for(id, 1024, hint));
+        assert_eq!(client.missing_hits(), 0);
+        client.missing.insert(route[0].group(), id);
+        assert!(client.can_hedge_for(id, 1024, hint));
+        assert_eq!(client.missing_hits(), 0);
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn hedge_uses_the_original_provider_when_a_peer_has_no_permits() {
+        let corpus = Corpus::generate(1025, 1, 1024);
+        let id = &corpus.articles[0].message_id;
+        let a = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let b = LoopbackServer::start(corpus.articles.clone())
+            .await
+            .unwrap();
+        let busy = Downloads::new(1);
+        let client = Client::new([provider(&a, &Downloads::new(4)), provider(&b, &busy)]);
+        let held = tokio::time::timeout(
+            Duration::from_secs(1),
+            busy.acquire(crate::downloads::Request::Blocking, 1),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let hint = HedgeHint {
+            provider: Some(0),
+            connection: None,
+        };
+        assert!(client.can_hedge_for(id, 1024, hint));
+        let body = hedge_from(&client, id, hint.provider).await;
+        assert_eq!(body.data, corpus.data);
+        assert_eq!((a.body_commands(), b.body_commands()), (1, 0));
+        drop(held);
+    }
+
     #[allow(clippy::unwrap_used)] // Test helper; panics are the assertions.
     fn login_provider(
         server: &LoopbackServer,
@@ -1356,6 +1598,8 @@ mod tests {
         refusing.refuse_logins(None);
         client.snapshot()[1].provider.pool.lapse_pause();
         let logins = refusing.logins();
+        hedge_from(&client, id, Some(0)).await;
+        assert_eq!(refusing.logins(), logins, "a hedge prefers a serving peer");
         for _ in 0..8 {
             client.body(id, Workload::Stream, None).await.unwrap();
         }
@@ -1423,11 +1667,16 @@ mod tests {
         assert!(breaker.attempt(true).unwrap().finish(Outcome::Fatal));
         breaker.lapse();
 
+        hedge_from(&client, &corpus.articles[0].message_id, Some(0)).await;
+        assert!(
+            breaker.probe_due(),
+            "the hedge left recovery to the next ordinary read"
+        );
         client
             .body(&corpus.articles[0].message_id, Workload::Stream, None)
             .await
             .unwrap();
-        assert_eq!((tripped.body_commands(), peer.body_commands()), (1, 0));
+        assert_eq!((tripped.body_commands(), peer.body_commands()), (1, 1));
         assert!(!breaker.is_open());
     }
 

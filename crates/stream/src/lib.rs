@@ -19,7 +19,8 @@ use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
 use infinidysk_nntp::{
-    Blocker, Client, Demand, Error, Expect, Placement, Progress, RepairKey, Streamed, Workload,
+    Blocker, Client, Demand, Error, Expect, HedgeHint, Placement, Progress, RepairKey, Streamed,
+    Workload,
 };
 use tokio::io::{AsyncRead, AsyncSeek, ReadBuf};
 use tokio::runtime::Handle;
@@ -1196,7 +1197,6 @@ impl SegmentReader {
         head.waited = true;
         let started = head.started;
         let view = head.wait.as_ref().map(|wait| wait.view());
-        let avoid_connection = view.and_then(|v| v.connection);
 
         // Poll an active hedge first so a winning hedge is never aborted by a concurrent
         // failure on the stalled head fetch.
@@ -1340,12 +1340,18 @@ impl SegmentReader {
             later_finished && !ineligible && !cooling && !pacing && wire_elapsed >= delay;
         // With nothing behind the head (end of file) there is no later arrival to wait for.
         let later = self.pending.len() == 1 || later_finished;
+        let hint = HedgeHint {
+            provider: view.and_then(|v| v.provider),
+            connection: view.and_then(|v| v.connection),
+        };
         if slow_outlier
             || (is_due
                 && (later
                     || (can_use_spare
-                        && self.client.can_hedge(
+                        && self.client.can_hedge_for(
+                            &self.layout.segments[self.head].message_id,
                             u32::try_from(self.layout.segments[self.head].size).unwrap_or(u32::MAX),
+                            hint,
                         ))))
         {
             let (client, layout, cache, hole, index) = (
@@ -1375,7 +1381,7 @@ impl SegmentReader {
             self.hedge = Some(tokio::spawn(async move {
                 let source = Source::Hedge {
                     cache: cache.as_ref(),
-                    avoid_connection,
+                    hint,
                 };
                 fetch(
                     &client,
@@ -1741,7 +1747,7 @@ enum Source<'a> {
     /// From providers even when a fetch is in flight, keeping the result when cached.
     Hedge {
         cache: Option<&'a Arc<Cache>>,
-        avoid_connection: Option<u32>,
+        hint: HedgeHint,
     },
 }
 
@@ -2052,17 +2058,10 @@ async fn request(
         }
         Source::Hedge {
             cache: Some(cache),
-            avoid_connection,
-        } => {
-            cache
-                .hedge(client, id, expect, probe, avoid_connection)
-                .await
-        }
-        Source::Hedge {
-            cache: None,
-            avoid_connection,
-        } => client
-            .provider_hedge_with(id, probe, None, expect, avoid_connection)
+            hint,
+        } => cache.hedge(client, id, expect, probe, hint).await,
+        Source::Hedge { cache: None, hint } => client
+            .provider_hedge_with(id, probe, None, expect, hint)
             .await
             .map(|body| (body.data, true))
             .map_err(Arc::new),

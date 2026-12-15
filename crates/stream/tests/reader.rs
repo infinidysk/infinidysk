@@ -1588,6 +1588,105 @@ async fn playback_hedge_avoids_stalled_connection_for_cached_and_uncached_reads(
 }
 
 #[tokio::test]
+async fn playback_hedge_prefers_a_peer_even_when_the_stalled_provider_looks_less_busy() {
+    // One request on each provider occupies 1/8 of A and 1/4 of B.
+    check_playback_hedge([(4, 2), (2, 2)]).await;
+}
+
+#[tokio::test]
+async fn playback_hedge_finds_spare_capacity_beyond_the_first_provider() {
+    // A's only socket is stalled. Its empty pipeline slots make it look less busy
+    // than B, which has a whole socket free.
+    check_playback_hedge([(1, 4), (2, 1)]).await;
+}
+
+async fn check_playback_hedge(pools: [(usize, usize); 2]) {
+    for cached in [false, true] {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            let corpus = Corpus::generate(1025, 2, ARTICLE_SIZE);
+            let a = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let b = LoopbackServer::start(corpus.articles.clone())
+                .await
+                .unwrap();
+            let mut providers = Vec::new();
+            for (server, (max_connections, pipeline_depth)) in [&a, &b].into_iter().zip(pools) {
+                let port = server.addr().port();
+                let endpoint = Endpoint::new(
+                    "127.0.0.1",
+                    port,
+                    TlsMode::Plain,
+                    None,
+                    Duration::from_secs(10),
+                )
+                .unwrap();
+                let pool = Pool::with_own_downloads(
+                    endpoint,
+                    PoolConfig {
+                        max_connections,
+                        pipeline_depth,
+                        idle_timeout: Duration::from_secs(30),
+                        min_connections: 0,
+                    },
+                )
+                .unwrap();
+                pool.prewarm(max_connections).await;
+                providers.push(Provider {
+                    pool,
+                    key: port.to_string(),
+                    name: String::new(),
+                    priority: 0,
+                    backbone: Some(port.to_string()),
+                });
+            }
+            let client = Arc::new(Client::new(providers));
+            let (_, layout) = setup(&corpus, &a);
+            let trace = Arc::new(Trace::new(256));
+            let head = &corpus.articles[0].message_id;
+            let later = corpus.articles[1].message_id.clone();
+            let (started, _hold_head) = a.hold_article(head);
+            let (prefetched, _hold_later) = b.hold_article(&later);
+            let (release, gate) = tokio::sync::watch::channel(false);
+            let mut reader = SegmentReader::new(client, layout, 2)
+                .with_prewarm(false)
+                .with_trace(Arc::clone(&trace))
+                .with_access(Arc::new(move |id| {
+                    let wait = id == later;
+                    let mut gate = gate.clone();
+                    Box::pin(async move {
+                        if wait {
+                            gate.wait_for(|open| *open).await.unwrap();
+                        }
+                        Ok(())
+                    })
+                }));
+            if cached {
+                reader = reader.with_cache(Arc::new(Cache::new(true, 1_000_000)));
+            }
+            let mut out = vec![0; ARTICLE_SIZE];
+            let read = reader.read_exact(&mut out);
+            tokio::pin!(read);
+            tokio::select! {
+                result = &mut read => panic!("head finished before the stall: {result:?}"),
+                arrived = started => arrived.unwrap(),
+            }
+            // Keep both requests in flight. A second copy on A would stall too.
+            let (_duplicate, _hold_duplicate) = a.hold_article(head);
+            release.send_replace(true);
+            prefetched.await.unwrap();
+            read.await.unwrap();
+            assert_eq!(out, corpus.data[..ARTICLE_SIZE]);
+            assert_eq!(a.body_counts().get(head), Some(&1));
+            assert_eq!(b.body_counts().get(head), Some(&1));
+            assert_eq!(trace.summary().hedges_won, 1);
+        })
+        .await
+        .expect("the peer should rescue the head while read-ahead is held");
+    }
+}
+
+#[tokio::test]
 async fn mid_body_stall_is_hedged_even_before_later_segment_arrives() {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     use tokio::net::TcpListener;
