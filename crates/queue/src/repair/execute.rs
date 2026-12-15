@@ -7,13 +7,15 @@ use infinidysk_core::{
     ByteRange, PatchId,
     repair::{Patch, Source},
 };
-use infinidysk_nntp::{Body, Client, Error as ReadError};
-use infinidysk_par2::{Id, Reader, Repair, RepairSet, Verifier};
+use infinidysk_nntp::{Body, Client, Error as ReadError, MAX_DECODED_LEN};
+use infinidysk_par2::{Id, OwnedRecovery, Reader, Repair, RepairSet, Verifier};
 use sha2::{Digest as _, Sha256};
 use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 
-use super::{Budget, Context, Error, Layout, Limits, VerifiedSource, read_parity, resolve_budget};
+use super::{
+    Budget, Context, Error, Layout, Limits, VerifiedSource, read_recovery, resolve_budget,
+};
 use crate::nzb;
 
 static WORKER: LazyLock<Arc<Semaphore>> = LazyLock::new(|| Arc::new(Semaphore::new(1)));
@@ -77,7 +79,7 @@ pub async fn execute(
         let _permit = permit;
         runtime.block_on(run(
             &client,
-            &nzb,
+            nzb,
             &reader,
             set,
             limits,
@@ -89,10 +91,86 @@ pub async fn execute(
     .await?
 }
 
+struct PatchSpec {
+    source: usize,
+    first_slice: Option<usize>,
+    length: usize,
+    patch: Patch,
+}
+
+impl PatchSpec {
+    fn charge(&self) -> Result<usize, Error> {
+        self.length
+            .checked_add(1024)
+            .ok_or(Error::Limit("output memory"))
+    }
+
+    fn allocate(self, budget: &mut Budget) -> Result<(Patch, Vec<u8>), Error> {
+        budget.metadata(self.charge()?)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(self.length)
+            .map_err(|_| Error::Allocation)?;
+        Ok((self.patch, bytes))
+    }
+}
+
+/// Exact peak of `remaining_recovered_capacity + allocated_patch_charges` during Pass 4.
+/// Walks `specs` and `missing` linearly in the same order Pass 4 consumes them.
+fn pass4_peak_bytes(
+    set: &RepairSet<'_>,
+    missing: &[usize],
+    specs: &[PatchSpec],
+) -> Result<usize, Error> {
+    let slice_cap = set.slice_size();
+    let mut live = missing
+        .len()
+        .checked_mul(slice_cap)
+        .ok_or(Error::Limit("output memory"))?;
+    let mut peak = live;
+    let mut next_spec = 0usize;
+    let mut next_missing = 0usize;
+    for (source_idx, source) in set.sources().iter().enumerate() {
+        if source.slices.is_empty() && source.file.length > 0 {
+            while let Some(spec) = specs.get(next_spec) {
+                if spec.source != source_idx || spec.first_slice.is_some() {
+                    break;
+                }
+                live = live
+                    .checked_add(spec.charge()?)
+                    .ok_or(Error::Limit("output memory"))?;
+                next_spec += 1;
+            }
+            peak = peak.max(live);
+            continue;
+        }
+        for index in source.slices.clone() {
+            while let Some(spec) = specs.get(next_spec) {
+                if spec.first_slice != Some(index) {
+                    break;
+                }
+                live = live
+                    .checked_add(spec.charge()?)
+                    .ok_or(Error::Limit("output memory"))?;
+                next_spec += 1;
+            }
+            peak = peak.max(live);
+            if missing.get(next_missing) == Some(&index) {
+                live -= slice_cap;
+                next_missing += 1;
+            }
+        }
+    }
+    if next_spec != specs.len() {
+        return Err(Error::Unavailable("incomplete replacement article"));
+    }
+    Ok(peak)
+}
+
 #[allow(clippy::too_many_arguments)] // Mirrors admitted execution inputs.
 async fn run(
     client: &Arc<Client>,
-    nzb: &nzb::Nzb,
+    nzb: Arc<nzb::Nzb>,
     reader: &Reader,
     id: Id,
     limits: Limits,
@@ -105,7 +183,9 @@ async fn run(
     } else {
         reader.repair_set(id)?
     };
-    let (layouts, mut budget) = resolve_budget(client, nzb, &set, limits, context, cancel).await?;
+    let parity_files = context.parity.clone();
+    let (layouts, mut budget) =
+        resolve_budget(client, Arc::clone(&nzb), &set, limits, context, cancel).await?;
     budget.cancel = cancel.clone();
     if layouts.iter().all(|layout| layout.verified) && budget.legacy_ids.is_empty() {
         for source in set
@@ -138,26 +218,25 @@ async fn run(
         });
     }
     let inputs = set.inputs().ok_or(Error::Unavailable("slice checksums"))?;
-    let cached_article = layouts
-        .iter()
-        .flat_map(super::Layout::articles)
-        .map(|article| article.range.end - article.range.start)
-        .max()
-        .unwrap_or(0);
-    budget
-        .metadata(usize::try_from(cached_article).map_err(|_| Error::Limit("cached article"))?)?;
-    // Slice input, concatenation and the largest returned NNTP body can coexist.
-    budget.metadata(
-        set.slice_size()
-            .checked_mul(3)
-            .ok_or(Error::Limit("slice workspace"))?,
-    )?;
-    budget.metadata(
-        inputs
-            .len()
-            .checked_mul(32)
-            .ok_or(Error::Limit("slice metadata"))?,
-    )?;
+    let cached_article = usize::try_from(
+        layouts
+            .iter()
+            .flat_map(super::Layout::articles)
+            .map(|article| article.range.end - article.range.start)
+            .max()
+            .unwrap_or(0),
+    )
+    .map_err(|_| Error::Limit("cached article"))?;
+    let slice_bytes = set.slice_size();
+    let meta_work = inputs
+        .len()
+        .checked_mul(32)
+        .ok_or(Error::Limit("slice metadata"))?;
+    budget.metadata(cached_article)?;
+    budget.metadata(slice_bytes)?;
+    budget.metadata(meta_work)?;
+    // Pass 2 reads one article at a time (`width = 1`); reserve that body explicitly.
+    budget.metadata(MAX_DECODED_LEN)?;
     let mut fetching = Fetch {
         width: 1,
         source: usize::MAX,
@@ -210,6 +289,10 @@ async fn run(
             }
         }
     }
+    fetching.ready.clear();
+    budget.refund(MAX_DECODED_LEN);
+    cached = None;
+    budget.refund(cached_article);
     if verify_only && !missing.is_empty() {
         return Err(Error::Unavailable(
             "complete source verification found damaged slices",
@@ -230,7 +313,7 @@ async fn run(
     if damaged.len() > infinidysk_db::repair::MAX_PATCHES {
         return Err(Error::Limit("replacement article count"));
     }
-    let mut patches = Vec::new();
+    let mut specs = Vec::with_capacity(damaged.len());
     for &(source, article) in &damaged {
         let layout = layouts
             .iter()
@@ -244,19 +327,21 @@ async fn run(
             .retained_bytes
             .checked_sub(length as u64 + infinidysk_core::repair::MAX_HEADER_BYTES as u64)
             .ok_or(Error::Limit("retained byte"))?;
-        budget.metadata(
-            length
-                .checked_add(1024)
-                .ok_or(Error::Limit("output memory"))?,
-        )?;
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(length)
-            .map_err(|_| Error::Allocation)?;
         let total =
             u32::try_from(layout.articles().len()).map_err(|_| Error::Limit("part count"))?;
-        patches.push((
-            Patch {
+        let source_slices = &set.sources()[source].slices;
+        let first_slice = if source_slices.is_empty() {
+            None
+        } else {
+            let local = usize::try_from(part.range.start / set.slice_size() as u64)
+                .map_err(|_| Error::Limit("slice index"))?;
+            Some(source_slices.start + local)
+        };
+        specs.push(PatchSpec {
+            source,
+            first_slice,
+            length,
+            patch: Patch {
                 id: PatchId::new(),
                 source: Source {
                     set: id,
@@ -274,56 +359,79 @@ async fn run(
                 },
                 sha256: [0; 32],
             },
-            bytes,
-        ));
+        });
     }
-    let mut recovered = Vec::new();
+    let pass4_peak = pass4_peak_bytes(&set, &missing, &specs)?;
+    // Fail before fetching parity if Pass 4 cannot fit even with single-article reads.
+    let pass4_min = pass4_peak
+        .checked_add(MAX_DECODED_LEN)
+        .and_then(|bytes| bytes.checked_add(cached_article))
+        .ok_or(Error::Limit("output memory"))?;
+    if pass4_min > budget.available() {
+        return Err(Error::Memory {
+            required: pass4_min,
+            available: budget.available(),
+        });
+    }
+    let mut recovered = VecDeque::new();
+    let mut recovered_bytes = 0usize;
     if missing.is_empty() {
-        fetching.width = budget.admit_reads(client, 0)?;
+        budget.metadata(cached_article)?;
     } else {
-        let supplemental;
-        let rows;
         // Buffered rows may be fewer than the missing slices, or enough in number but
-        // dependent over them; either way read the remaining PAR2 volumes.
+        // dependent over them; either way read only the remaining needed rows.
         let rank_bytes =
             infinidysk_par2::Rank::bytes(missing.len()).ok_or(Error::Limit("PAR2 rank"))?;
         budget.metadata(rank_bytes)?;
         let mut rank = infinidysk_par2::Rank::new(&missing)?;
+        let mut owned_rows: Vec<OwnedRecovery> = Vec::new();
+        let mut owned_bytes = 0usize;
         for row in set.recovery() {
-            rank.add(row);
+            if rank.add(row) {
+                budget.metadata(set.slice_size())?;
+                let owned = row.to_owned_row()?;
+                let cap = owned.capacity();
+                if cap > set.slice_size() {
+                    budget.metadata(cap - set.slice_size())?;
+                }
+                owned_bytes += cap;
+                owned_rows.push(owned);
+                if rank.full() {
+                    break;
+                }
+            }
         }
-        let recovery = if rank.full() {
-            set.recovery()
-        } else {
-            supplemental = read_parity(
+        if !rank.full() {
+            let (extra_rows, extra_bytes) = read_recovery(
                 client,
-                nzb,
+                &nzb,
+                &layouts,
+                parity_files.as_deref(),
+                reader,
+                id,
+                set.slice_size(),
+                &mut rank,
                 &mut budget,
-                Some((id, set.slice_size(), &mut rank)),
             )
             .await?;
-            // Keep the rows already buffered: the provider may no longer serve them.
-            // The solver selects independent rows, so a repeated exponent adds nothing.
-            rows = set
-                .recovery()
-                .iter()
-                .copied()
-                .chain(supplemental.recovery_slices(id, set.slice_size())?)
-                .collect::<Vec<_>>();
-            rows.as_slice()
-        };
+            owned_rows.extend(extra_rows);
+            owned_bytes += extra_bytes;
+        }
         drop(rank);
-        budget.limits.memory_bytes += rank_bytes;
-        let mut solver = Repair::new(
+        budget.refund(rank_bytes);
+        budget.metadata(cached_article)?;
+        let mut solver = Repair::from_owned(
             set.slice_size(),
             inputs,
             &missing,
-            recovery,
-            budget.limits.memory_bytes,
+            owned_rows,
+            budget.available().saturating_add(owned_bytes),
             || cancel.is_cancelled(),
         )?;
-        budget.metadata(solver.workspace_bytes())?;
-        fetching.width = budget.admit_reads(client, 0)?;
+        let solver_overhead = solver.workspace_bytes().saturating_sub(owned_bytes);
+        budget.metadata(solver_overhead)?;
+        let (width, fetch_reserved) = budget.admit_reads(client, 0)?;
+        fetching.width = width;
         for index in 0..inputs.len() {
             if missing.binary_search(&index).is_ok() {
                 continue;
@@ -349,10 +457,21 @@ async fn run(
                     }
                 })?;
         }
-        recovered = solver.finish(|| cancel.is_cancelled())?;
+        fetching.ready.clear();
+        fetching.width = 1;
+        budget.refund(fetch_reserved);
+        let finished = solver.finish(|| cancel.is_cancelled())?;
+        budget.refund(solver_overhead);
+        recovered = finished.into();
+        recovered_bytes = owned_bytes;
     }
+    let pass4_extra_peak = pass4_peak.saturating_sub(recovered_bytes);
+    let (width, fetch_reserved) = budget.admit_reads(client, pass4_extra_peak)?;
+    fetching.width = width;
+    let mut pending_specs: VecDeque<PatchSpec> = specs.into();
+    let mut patches: Vec<(Patch, Vec<u8>)> = Vec::with_capacity(pending_specs.len());
     let mut verified_bytes = 0;
-    for source in set.sources() {
+    for (source_idx, source) in set.sources().iter().enumerate() {
         let file = &source.file;
         let mut verifier = Verifier::new(
             file.length,
@@ -361,6 +480,13 @@ async fn run(
             &file.slices,
         )?;
         if source.slices.is_empty() && file.length > 0 {
+            while pending_specs
+                .front()
+                .is_some_and(|spec| spec.source == source_idx && spec.first_slice.is_none())
+            {
+                let spec = pending_specs.pop_front().expect("checked front");
+                patches.push(spec.allocate(&mut budget)?);
+            }
             let layout = layouts
                 .iter()
                 .find(|layout| layout.file_id() == file.id)
@@ -382,8 +508,19 @@ async fn run(
         }
         for index in source.slices.clone() {
             budget.check()?;
+            while pending_specs
+                .front()
+                .is_some_and(|spec| spec.first_slice == Some(index))
+            {
+                let spec = pending_specs.pop_front().expect("checked front");
+                patches.push(spec.allocate(&mut budget)?);
+            }
+            let popped = recovered
+                .front()
+                .is_some_and(|repaired| repaired.index == index)
+                .then(|| recovered.pop_front().expect("checked front"));
             let fresh;
-            let bytes = if let Some(repaired) = recovered.iter().find(|r| r.index == index) {
+            let bytes = if let Some(repaired) = &popped {
                 &repaired.data
             } else {
                 fresh = slice(
@@ -420,8 +557,22 @@ async fn run(
                     );
                 }
             }
+            if let Some(repaired) = popped {
+                let freed = repaired.data.capacity();
+                drop(repaired);
+                budget.refund(freed);
+            }
         }
         verified_bytes += verifier.finish(|| cancel.is_cancelled())?.bytes;
+    }
+    fetching.ready.clear();
+    drop(cached);
+    budget.refund(fetch_reserved);
+    budget.refund(cached_article);
+    budget.refund(slice_bytes);
+    budget.refund(meta_work);
+    if !pending_specs.is_empty() {
+        return Err(Error::Unavailable("incomplete replacement article"));
     }
     for (patch, bytes) in &mut patches {
         if bytes.len() as u64 != patch.source.range.len() {
