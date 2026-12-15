@@ -1186,7 +1186,7 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
 }
 
 #[tokio::test]
-async fn a_stream_opening_shrinks_the_window_before_the_next_handoff() {
+async fn a_stream_opening_shrinks_the_window_before_a_free_grant_or_handoff() {
     use std::sync::atomic::AtomicBool;
 
     let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();
@@ -1199,7 +1199,14 @@ async fn a_stream_opening_shrinks_the_window_before_the_next_handoff() {
     tokio::time::timeout(Duration::from_secs(5), async {
         let checks = client.begin_import_checks();
         let mut slots = Vec::new();
-        for _ in 0..42 {
+        for _ in 0..16 {
+            slots.push(checks.acquire().await);
+        }
+        // No slot has returned since the sample started. The idle window still has room.
+        playing.store(true, Ordering::Relaxed);
+        assert!(futures_util::poll!(Box::pin(checks.acquire())).is_pending());
+        playing.store(false, Ordering::Relaxed);
+        for _ in 16..42 {
             slots.push(checks.acquire().await);
         }
         let mut next = Box::pin(checks.acquire());

@@ -68,6 +68,8 @@ impl ImportChecks<'_> {
     /// Queue one waiter at a time, before issuing the probe. The guard
     /// spans retries and fallback, but never owns a provider ticket.
     pub async fn acquire(&self) -> impl Drop + '_ {
+        // Playback can start while the initial burst still has room.
+        self.0.refresh_checks();
         let permit = self
             .0
             .checks
