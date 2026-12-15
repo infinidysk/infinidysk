@@ -135,10 +135,7 @@ pub(super) async fn import(
         "Decypharr import paused because a provider was unavailable. Check provider settings and retry to resume after {} files",
         imported.files
     );
-    let mut store =
-        ConfigStore::load_in(db.clone(), std::iter::empty(), default_cache_dir.to_owned()).await?;
-    store.save(saved).await?;
-    store.generate_missing_secrets().await?;
+    ConfigStore::save_import(db.clone(), saved, default_cache_dir).await?;
     let mut report = survey.to_string();
     for note in notes {
         let _ = writeln!(report, "  - {note}");
@@ -209,6 +206,34 @@ mod tests {
                 .iter()
                 .any(|n| n.starts_with("mount directory not carried over"))
         );
+    }
+
+    #[tokio::test]
+    async fn decypharr_saves_the_imported_mount_when_the_default_covers_config() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let cache = "/mnt/infinidysk/config/cache";
+        assert!(matches!(
+            Settings::default().validate_in(cache),
+            Err(config::Error::Invalid {
+                path: "mount.dir",
+                ..
+            })
+        ));
+        let mut saved = Settings::default();
+        saved.mount.dir = "/mnt/decypharr".into();
+        saved.validate_in(cache).unwrap();
+        let vars = [("INFINIDYSK__MOUNT__DIR".to_owned(), "/mnt/new".to_owned())];
+        let overrides = config::parse_overrides(vars).unwrap();
+        let effective = config::check_saved_with(&saved, &overrides, cache).unwrap();
+        assert_eq!(effective.mount.dir, "/mnt/new");
+
+        ConfigStore::save_import(db.clone(), saved, cache)
+            .await
+            .unwrap();
+        let store = ConfigStore::load_in(db, std::iter::empty(), cache.into())
+            .await
+            .unwrap();
+        assert_eq!(store.settings().mount.dir, "/mnt/decypharr");
     }
 
     #[tokio::test]

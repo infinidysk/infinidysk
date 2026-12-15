@@ -1052,10 +1052,7 @@ impl ConfigStore {
         default_cache_dir: String,
     ) -> Result<Self, Error> {
         let mut env = env.to_vec();
-        let mut stored = Map::new();
-        for (key, value) in db.config().await? {
-            stored.insert(key, serde_json::from_str(&value)?);
-        }
+        let stored = Self::stored_sections(&db).await?;
         let settings = effective(&stored, &env, &default_cache_dir)?;
         if let Some(old) = stored.get(DECYPHARR_MIXED_MOUNT) {
             check_mixed_mount(old.as_str().unwrap_or_default(), &settings.mount.dir).await?;
@@ -1075,6 +1072,33 @@ impl ConfigStore {
             default_cache_dir,
             revision: Uuid::new_v4(),
         })
+    }
+
+    async fn stored_sections(db: &Db) -> Result<Map<String, Value>, Error> {
+        let mut stored = Map::new();
+        for (key, value) in db.config().await? {
+            stored.insert(key, serde_json::from_str(&value)?);
+        }
+        Ok(stored)
+    }
+
+    /// A fresh destination's default mount may cover its config directory.
+    /// Validate the imported settings directly, without any runtime overrides.
+    pub(crate) async fn save_import(
+        db: Db,
+        settings: Settings,
+        default_cache_dir: &str,
+    ) -> Result<(), Error> {
+        let mut store = Self {
+            stored: Self::stored_sections(&db).await?,
+            db,
+            env: Vec::new(),
+            settings: settings.clone(),
+            default_cache_dir: default_cache_dir.to_owned(),
+            revision: Uuid::new_v4(),
+        };
+        store.save(settings).await?;
+        store.generate_missing_secrets().await
     }
 
     /// The token of the settings as they are now; a successful save replaces it.
