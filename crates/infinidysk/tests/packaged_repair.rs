@@ -261,14 +261,26 @@ async fn packaged_worker_recovers_missing_plain_and_encrypted_archive_headers() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
-async fn wait_ready(app: &mut Child, http: &reqwest::Client, base: &str) {
+async fn wait_webdav(app: &mut Child, http: &reqwest::Client, base: &str, fuse: bool) {
     time::timeout(Duration::from_secs(15), async {
         loop {
             assert!(app.try_wait().unwrap().is_none(), "packaged server exited");
-            if let Ok(response) = http.get(format!("{base}/healthz")).send().await
-                && response.status().is_success()
-            {
-                break;
+            if let Ok(response) = http.get(format!("{base}/healthz")).send().await {
+                if response.status().is_success() {
+                    break;
+                }
+                // A present device without mount permission keeps /healthz
+                // unhealthy. WebDAV can still publish after the attempt fails.
+                if fuse && response.status() == reqwest::StatusCode::SERVICE_UNAVAILABLE {
+                    let report = response.json::<Value>().await.unwrap();
+                    let checks = &report["checks"];
+                    if checks["mount"] == "fail"
+                        && checks["database"] == "pass"
+                        && checks["queue"] == "pass"
+                    {
+                        break;
+                    }
+                }
             }
             time::sleep(Duration::from_millis(20)).await;
         }
@@ -419,7 +431,7 @@ async fn resume_after_shutdown(fuse: bool) {
         .build()
         .unwrap();
     let mut app = start();
-    wait_ready(&mut app, &http, &base).await;
+    wait_webdav(&mut app, &http, &base, fuse).await;
     let status: Value = http
         .get(format!("{base}/api/v1/status"))
         .header("X-Api-Key", "fixture-admin")
@@ -484,7 +496,7 @@ async fn resume_after_shutdown(fuse: bool) {
 
     provider.stall_article(&stalled, 0, Duration::ZERO);
     app = start();
-    wait_ready(&mut app, &http, &base).await;
+    wait_webdav(&mut app, &http, &base, fuse).await;
     let repaired = wait_repair_result(&db, item.id, 3).await;
     let status = http
         .get(&action)
@@ -535,10 +547,16 @@ async fn resume_after_shutdown(fuse: bool) {
     }
     assert_eq!(logs.matches("repair did not finish").count(), 0);
     assert!(!logs.contains("panicked at") && !logs.contains("stack backtrace"));
-    assert!(
-        !logs.contains("ERROR"),
-        "unexpected error logged by packaged server"
-    );
+    // With a device but no mount permission the FUSE library reports
+    // EPERM on each mount attempt. No other errors are expected.
+    for line in logs.lines().filter(|line| line.contains("ERROR")) {
+        assert!(
+            fuse && line.contains("infinidysk_fuse::raw::session")
+                && line.contains("mount failed")
+                && line.contains("EPERM"),
+            "unexpected error logged by packaged server"
+        );
+    }
     db.close().await;
     drop(output);
     std::fs::remove_dir_all(root).unwrap();
