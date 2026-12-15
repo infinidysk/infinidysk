@@ -4036,3 +4036,43 @@ async fn a_replacement_requested_for_a_file_with_its_budget_spent_tries_par2() {
         .unwrap();
     assert!(job.is_some(), "a PAR2 repair was requested");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sportarr_category_protects_a_download_before_link_adoption() {
+    let (articles, len) = mkv("s");
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    for (owns, expected) in [
+        (None, Some(HealthState::Repairing)),
+        (Some(true), Some(HealthState::ActionNeeded)),
+        (Some(false), None),
+    ] {
+        let (db, item, _) = import(&server, &articles, len).await;
+        let (_tx, arr) = watch::channel(vec![Arr {
+            id: uuid::Uuid::nil(),
+            name: "sports".into(),
+            profile: Profile::Sportarr,
+            url: "http://127.0.0.1:9".into(),
+            api_key: "test".into(),
+        }]);
+        let (_settings_tx, settings) = watch::channel(Settings::default());
+        let health = Health::new(db.clone(), client(&server), arr, settings)
+            .unwrap()
+            .with_category_owner(move |_, folder| {
+                assert_eq!(folder, "tv");
+                owns
+            });
+        assert!(health.request_repair(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        assert_eq!(
+            db.health(item.id)
+                .await
+                .unwrap()
+                .map(|(_, status)| status.state),
+            expected
+        );
+        assert_eq!(
+            db.owner_instances(item.id).await.unwrap(),
+            Vec::<uuid::Uuid>::new()
+        );
+    }
+}

@@ -1,0 +1,226 @@
+//! Sportarr sends paths without file ids. Exercise the real webhook and native
+//! league listing against the same library, including an upgrade at a reused path.
+
+use std::collections::HashMap;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use axum::extract::Query;
+use axum::routing::get;
+use axum::{Json, Router};
+use infinidysk_arr::{Arr, Profile};
+use infinidysk_core::{ItemId, ItemKind, JobId};
+use infinidysk_db::{Db, HealthStatus, Item};
+use infinidysk_nntp::Client;
+use infinidysk_queue::Queue;
+use serde_json::json;
+use tokio::sync::RwLock;
+use uuid::Uuid;
+
+use crate::arr::{Discovery, Probes};
+use crate::config::{ConfigStore, LibraryDir, Settings};
+
+struct Library(PathBuf);
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+async fn sportarr(truncate: Arc<AtomicBool>) -> Arr {
+    let api = Router::new()
+        .route("/api/v3/system/status", get(|| async { Json(json!({"sportarrVersion":"4.1.13"})) }))
+        .route("/api/leagues", get(|| async { Json(json!([{"id":12}])) }))
+        .route("/api/leagues/12/events", get(move |Query(q): Query<HashMap<String, String>>| async move {
+            assert_eq!(q["showAll"], "true");
+            assert_eq!(q["includeMissing"], "true");
+            assert_eq!(q["pageSize"], "1000");
+            let page: usize = q["page"].parse().unwrap();
+            let records = match page {
+                1 => json!([{"files":[{"id":7,"filePath":"/data/a.mkv","exists":false}]}]),
+                2 if truncate.load(Ordering::Relaxed) => json!([]),
+                2 => json!([{"files":[{"id":8,"filePath":"/data/b.strm"}]}]),
+                _ => panic!("unexpected page"),
+            };
+            Json(json!({"page":page,"pageSize":1,"totalPages":2,"totalRecords":2,"records":records}))
+        }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move { axum::serve(listener, api).await.unwrap() });
+    Arr {
+        id: Uuid::now_v7(),
+        name: "sports".into(),
+        profile: Profile::Sportarr,
+        url: format!("http://{addr}"),
+        api_key: "test".into(),
+    }
+}
+
+async fn download(db: &Db, parent: &Item, name: &str) -> (Item, JobId) {
+    let dir = Item::child(parent, name, ItemKind::Directory).unwrap();
+    let file = Item::child(&dir, "a.mkv", ItemKind::NzbFile).unwrap();
+    db.import_items(
+        &[
+            (dir.clone(), HealthStatus::default()),
+            (file.clone(), HealthStatus::default()),
+        ],
+        &[],
+    )
+    .await
+    .unwrap();
+    let job = JobId(Uuid::now_v7());
+    db.stamp_jobs(&[(dir.path, job)]).await.unwrap();
+    (file, job)
+}
+
+async fn deliver(discovery: &Discovery, arr: &Arr, job: JobId) {
+    let body = json!({"eventType":"Download", "downloadId":job.to_string(),
+        "episodeFile":{"path":"/data/a.mkv"}, "deletedFiles":[{"path":"/data/a.mkv"}]});
+    assert!(
+        discovery
+            .apply(discovery.queue.db(), arr, body.to_string().as_bytes())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn sportarr_imports_follow_links_without_releasing_items() {
+    let lib = Library(std::env::temp_dir().join(format!("sports-{}", ItemId::new())));
+    fs::create_dir(&lib.0).unwrap();
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let category = Item::child(&content, "sports", ItemKind::Directory).unwrap();
+    db.import_items(&[(category.clone(), HealthStatus::default())], &[])
+        .await
+        .unwrap();
+    let (first, job) = download(&db, &category, "1").await;
+    let (next, replacement) = download(&db, &category, "2").await;
+    let (other, other_job) = download(&db, &category, "3").await;
+    let (absent, absent_job) = download(&db, &category, "4").await;
+    let mut store = ConfigStore::load_in(
+        db.clone(),
+        std::iter::empty(),
+        lib.0.join("cache").display().to_string(),
+    )
+    .await
+    .unwrap();
+    let mut settings = Settings::default();
+    settings.mount.dir = "/mnt/test".into();
+    settings.imports.library_dirs = vec![LibraryDir {
+        path: lib.0.display().to_string(),
+        arr_path: "/data".into(),
+    }];
+    store.save(settings).await.unwrap();
+    let queue = Arc::new(Queue::new(db.clone(), Arc::new(Client::new(Vec::new()))));
+    let discovery = Discovery::new(
+        Arc::new(RwLock::new(store)),
+        Arc::new(Probes::default()),
+        queue,
+    )
+    .unwrap();
+    discovery.discovered.send_replace(true);
+    let truncate = Arc::new(AtomicBool::new(true));
+    let arr = sportarr(Arc::clone(&truncate)).await;
+    let path = lib.0.join("a.mkv");
+    symlink(format!("/mnt/test/{}", first.id.ids_path()), &path).unwrap();
+    fs::write(
+        lib.0.join("b.strm"),
+        format!(
+            "http://localhost/view/{}?downloadKey=k",
+            other.id.ids_path()
+        ),
+    )
+    .unwrap();
+
+    deliver(&discovery, &arr, replacement).await;
+    assert_eq!(db.owners(arr.id).await.unwrap().len(), 0);
+    deliver(&discovery, &arr, job).await;
+    assert_eq!(db.owner_jobs(first.id).await.unwrap(), [(arr.id, job)]);
+    db.record_owner(
+        arr.id,
+        absent.id,
+        Some(9),
+        "/data/missing.mkv",
+        Some(absent_job),
+    )
+    .await
+    .unwrap();
+    let reconcile = || discovery.reconcile_each(vec![arr.clone()]);
+    assert_eq!(reconcile().await, [arr.id]);
+    assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), None);
+    truncate.store(false, Ordering::Relaxed);
+    assert_eq!(reconcile().await, Vec::<Uuid>::new());
+    assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), Some(7));
+    assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
+    assert_eq!(
+        db.owner_jobs(other.id).await.unwrap(),
+        [(arr.id, other_job)]
+    );
+    assert_eq!(db.owner_file(arr.id, absent.id).await.unwrap(), Some(9));
+    assert_eq!(discovery.held().await.len(), 0);
+    deliver(&discovery, &arr, job).await;
+    assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), Some(7));
+
+    fs::remove_file(&path).unwrap();
+    symlink(format!("/mnt/test/{}", next.id.ids_path()), &path).unwrap();
+    deliver(&discovery, &arr, replacement).await;
+    assert_eq!(
+        db.owner_jobs(next.id).await.unwrap(),
+        [(arr.id, replacement)]
+    );
+    assert_eq!(
+        db.owner_instances(first.id).await.unwrap(),
+        Vec::<Uuid>::new()
+    );
+    assert!(db.item(first.id).await.unwrap().is_some());
+    deliver(&discovery, &arr, job).await;
+    assert_eq!(db.owner_instances(next.id).await.unwrap(), [arr.id]);
+
+    fs::remove_file(&path).unwrap();
+    symlink(format!("/mnt/test/{}", first.id.ids_path()), &path).unwrap();
+    assert_eq!(reconcile().await, Vec::<Uuid>::new());
+    assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), Some(7));
+    assert_eq!(
+        db.owner_instances(next.id).await.unwrap(),
+        Vec::<Uuid>::new()
+    );
+    assert!(db.item(next.id).await.unwrap().is_some());
+
+    db.rename_owner(arr.id, Some(7), "/data/a.mkv", "/data/before.mkv")
+        .await
+        .unwrap();
+    assert_eq!(reconcile().await, Vec::<Uuid>::new());
+    let owners = db.owners(arr.id).await.unwrap();
+    assert!(
+        owners
+            .iter()
+            .any(|o| o.item == first.id && o.path == "/data/a.mkv")
+    );
+    // An upgrade can also name a different path. Ignore a path still in use.
+    let upgrade = json!({"eventType":"Download","downloadId":job.to_string(),
+        "episodeFile":{"path":"/data/a.mkv"},
+        "deletedFiles":[{"path":"/data/missing.mkv"},{"path":"/data/b.strm"}]});
+    assert!(
+        discovery
+            .apply(&db, &arr, upgrade.to_string().as_bytes())
+            .await
+            .is_ok()
+    );
+    assert_eq!(
+        db.owner_instances(absent.id).await.unwrap(),
+        Vec::<Uuid>::new()
+    );
+    assert!(db.item(absent.id).await.unwrap().is_some());
+    assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
+
+    // Another instance cannot adopt a download that already has a recorded owner.
+    let mut second = arr;
+    second.id = Uuid::now_v7();
+    deliver(&discovery, &second, job).await;
+    assert_eq!(db.owners(second.id).await.unwrap().len(), 0);
+}

@@ -109,7 +109,10 @@ pub enum Analysis {
 /// Analyzes one file's media (§5.7).
 pub type Analyzer = Arc<dyn Fn(Item) -> BoxFuture<'static, Analysis> + Send + Sync>;
 
+type CategoryOwner = Box<dyn Fn(&Arr, &str) -> Option<bool> + Send + Sync>;
+
 pub struct Health {
+    category_owner: CategoryOwner,
     db: Db,
     client: Arc<Client>,
     arr: watch::Receiver<Vec<Arr>>,
@@ -160,6 +163,7 @@ impl Health {
             client,
             arr,
             settings,
+            category_owner: Box::new(|_, _| Some(false)),
             importing: Box::new(|| false),
             streaming: Arc::new(|| false),
             in_use: Box::new(|_| false),
@@ -171,6 +175,17 @@ impl Health {
             wake: Notify::new(),
             par2: false,
         })
+    }
+
+    /// Checks whether a verified client uses the given category folder. `None`
+    /// means discovery is pending and a decision to delete must wait.
+    #[must_use]
+    pub fn with_category_owner(
+        mut self,
+        lookup: impl Fn(&Arr, &str) -> Option<bool> + Send + Sync + 'static,
+    ) -> Self {
+        self.category_owner = Box::new(lookup);
+        self
     }
 
     /// Pauses health work while `importing` and lowers probe concurrency while

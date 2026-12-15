@@ -6,9 +6,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
 
 use infinidysk_arr::inventory::{self, LibraryFile};
+use infinidysk_arr::webhook::File;
 use infinidysk_arr::{Arr, Import};
 use infinidysk_core::{ItemId, ItemKind, JobId};
-use infinidysk_db::{ArrOwner, Db, now_ms};
+use infinidysk_db::{ArrOwner, Db, OwnedFile, now_ms};
 use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
@@ -262,6 +263,33 @@ impl Discovery {
         {
             return Err("a library conversion waits for its rescans".to_owned());
         }
+        if arr.profile.link_only() {
+            // ponytail: a league walk can miss events without a league. Only enable
+            // removal once the API can enumerate the entire library.
+            if self
+                .config
+                .read()
+                .await
+                .settings()
+                .imports
+                .library_dirs
+                .is_empty()
+            {
+                return Ok(());
+            }
+            let files = inventory::link_candidates(&self.http, arr)
+                .await
+                .map_err(|e| e.to_string())?;
+            let files = files
+                .into_iter()
+                .map(|f| File {
+                    id: Some(f.id),
+                    path: f.path,
+                    source: None,
+                })
+                .collect::<Vec<_>>();
+            return self.adopt_pointers(arr, &files, None, &[]).await;
+        }
         // Read before the library, so files imported meanwhile are not taken for gone.
         let mut owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let categories = self.verified_categories(arr.id);
@@ -398,6 +426,119 @@ impl Discovery {
         Ok(adopted)
     }
 
+    /// A link proves which item is at a path, including after a rename or upgrade.
+    /// For a webhook it must also belong to the reported job.
+    pub(super) async fn adopt_pointers(
+        &self,
+        arr: &Arr,
+        files: &[File],
+        job: Option<JobId>,
+        replaced: &[File],
+    ) -> Result<(), String> {
+        let _guard = self.link_lock.lock().await;
+        let settings = self.config.read().await.settings().clone();
+        let candidates = files
+            .iter()
+            .enumerate()
+            .filter_map(|(i, f)| {
+                Some((i, library::local(&settings.imports.library_dirs, &f.path)?))
+            })
+            .collect::<Vec<_>>();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let db = self.queue.db();
+        let linked = self
+            .read_links(&settings, candidates, job.is_none())
+            .await?;
+        // Re-read the pointers on every pass, but avoid writing the whole library daily.
+        let mut current = HashMap::new();
+        if job.is_none() {
+            for owner in db.owners(arr.id).await.map_err(|e| e.to_string())? {
+                current.insert(owner.item, owner);
+            }
+        }
+        let mut seen = HashSet::new();
+        let mut recorded = false;
+        for (i, id) in linked {
+            let file = &files[i];
+            if !seen.insert(id)
+                || current
+                    .get(&id)
+                    .is_some_and(|o| o.file_id == file.id && o.path == file.path)
+            {
+                continue;
+            }
+            let Some(item) = db.item(id).await.map_err(|e| e.to_string())? else {
+                continue;
+            };
+            recorded |= db
+                .record_link_owner(arr.id, &item, file.id, &file.path, job)
+                .await
+                .map_err(|e| e.to_string())?;
+        }
+        if recorded {
+            // A late upgrade may name a path that has since been reused. The
+            // same-path case was settled with the insert. Never delete the item.
+            for old in replaced {
+                if files.iter().any(|f| f.path == old.path) {
+                    continue;
+                }
+                let Some(local) = library::local(&settings.imports.library_dirs, &old.path) else {
+                    continue;
+                };
+                match tokio::fs::symlink_metadata(local).await {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()))
+                            .await
+                            .map_err(|e| e.to_string())?;
+                    }
+                    Err(e) => return Err(format!("checking the previous library path: {e}")),
+                    Ok(_) => {}
+                }
+            }
+        }
+        Ok(())
+    }
+
+    async fn read_links(
+        &self,
+        settings: &crate::config::Settings,
+        candidates: Vec<(usize, PathBuf)>,
+        check_dirs: bool,
+    ) -> Result<Vec<(usize, ItemId)>, String> {
+        let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
+        let dirs = settings.imports.library_dirs.clone();
+        tokio::task::spawn_blocking(move || {
+            if check_dirs {
+                for d in &dirs {
+                    let mut entries = std::fs::read_dir(&d.path)
+                        .map_err(|e| format!("library folder {}: {e}", d.path))?;
+                    if entries
+                        .next()
+                        .transpose()
+                        .map_err(|e| e.to_string())?
+                        .is_none()
+                    {
+                        return Err(format!("library folder {} is empty", d.path));
+                    }
+                }
+            }
+            let mut linked = Vec::new();
+            for (i, local) in candidates {
+                if let Some(id) = resolver
+                    .pointed(&local)
+                    .map_err(|e| format!("reading a library pointer: {e}"))?
+                {
+                    linked.push((i, id));
+                }
+            }
+            Ok(linked)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    }
+
     /// Records `arr` as the owner of files with no download record that a library link or
     /// STRM it lists points at, such as files carried over from another install; returns
     /// how many. An unreadable or empty library folder fails, so a missing library never
@@ -408,7 +549,6 @@ impl Discovery {
             return Ok(0);
         }
         let db = self.queue.db();
-        let dirs = settings.imports.library_dirs.clone();
         let owners = db.owners(arr.id).await.map_err(|e| e.to_string())?;
         let owned_files: HashSet<i64> = owners.iter().filter_map(|o| o.file_id).collect();
         let owned_paths: HashSet<&str> = owners.iter().map(|o| o.path.as_str()).collect();
@@ -417,28 +557,14 @@ impl Discovery {
             .iter()
             .enumerate()
             .filter(|(_, f)| !owned_files.contains(&f.id) && !owned_paths.contains(f.path.as_str()))
-            .filter_map(|(i, f)| Some((i, library::local(&dirs, &f.path)?)))
+            .filter_map(|(i, f)| {
+                Some((i, library::local(&settings.imports.library_dirs, &f.path)?))
+            })
             .collect();
         if candidates.is_empty() {
             return Ok(0);
         }
-        // Loaded only with candidates: it reads the legacy pointer index.
-        let resolver = library::PointerResolver::load(db, &settings).await?;
-        let linked = tokio::task::spawn_blocking(move || {
-            for d in &dirs {
-                let mut entries = std::fs::read_dir(&d.path)
-                    .map_err(|e| format!("library folder {}: {e}", d.path))?;
-                if entries.next().is_none() {
-                    return Err(format!("library folder {} is empty", d.path));
-                }
-            }
-            Ok(candidates
-                .into_iter()
-                .filter_map(|(i, local)| Some((i, resolver.pointed(&local)?)))
-                .collect::<Vec<_>>())
-        })
-        .await
-        .map_err(|e| e.to_string())??;
+        let linked = self.read_links(&settings, candidates, true).await?;
         let mut adopted = 0;
         for (i, id) in linked {
             if owned_items.contains(&id) {

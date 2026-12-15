@@ -78,6 +78,13 @@ impl Profile {
         }
     }
 
+    /// Imports can be proved only by a library pointer. Neither history nor a
+    /// missing entry in this profile's inventory establishes ownership or removal.
+    #[must_use]
+    pub const fn link_only(self) -> bool {
+        matches!(self, Self::Sportarr)
+    }
+
     /// Health repair can ask it for a replacement.
     // ponytail: Sportarr (own API, no download ids in history) has no repair; add a
     // `repair::Shape` for it.

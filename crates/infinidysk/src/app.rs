@@ -494,8 +494,21 @@ pub async fn serve_with(
     queue.set_handoff(Arc::clone(&handoff) as _);
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
+    let config = Arc::new(RwLock::new(store));
+    let sab =
+        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
+    let discovery = Arc::new(
+        Discovery::new(
+            Arc::clone(&config),
+            Arc::clone(&sab.probes),
+            Arc::clone(&queue),
+        )
+        .context("building the Arr client")?,
+    );
+    let categories = Arc::clone(&discovery);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
-        .context("setting up health checks")?;
+        .context("setting up health checks")?
+        .with_category_owner(move |arr, folder| categories.owns_folder(arr, folder));
     let (health, busy) = gate_health(health, &queue, &vfs, analyzes, boot);
     let health_task = {
         let health = Arc::clone(&health);
@@ -514,17 +527,6 @@ pub async fn serve_with(
     let unread = crate::metrics::unread::Unread::load(&db, replaced)
         .await
         .context("loading read recording")?;
-    let config = Arc::new(RwLock::new(store));
-    let sab =
-        Sab::new(Arc::clone(&queue), Arc::clone(&config)).context("building the NZB fetcher")?;
-    let discovery = Arc::new(
-        Discovery::new(
-            Arc::clone(&config),
-            Arc::clone(&sab.probes),
-            Arc::clone(&queue),
-        )
-        .context("building the Arr client")?,
-    );
     // Installed before FUSE mounts so the first lookup and delete see the experiment.
     if infinidysk_core::experiment(crate::client_delete::EXPERIMENT) {
         vfs.set_remover(crate::client_delete::remover(crate::client_delete::Parts {

@@ -214,6 +214,8 @@ pub struct Discovery {
     /// Starts a discovery now.
     rediscover: Notify,
     install: OnceCell<String>,
+    /// Keep a link scan and a webhook from publishing the same path out of order.
+    link_lock: tokio::sync::Mutex<()>,
     /// Serializes updates of the held reconciliations.
     held_lock: tokio::sync::Mutex<()>,
     /// Whether a discovery pass has finished since start.
@@ -269,6 +271,7 @@ impl Discovery {
             wake: Notify::new(),
             rediscover: Notify::new(),
             install: OnceCell::new(),
+            link_lock: tokio::sync::Mutex::new(()),
             held_lock: tokio::sync::Mutex::default(),
             discovered: watch::channel(false).0,
             reconcile_requests: Mutex::default(),
@@ -361,7 +364,18 @@ impl Discovery {
                 Err(_) => None,
             };
             ok &= check_ok && !matches!(hook, Some(Err(_)));
+            // Populate existing libraries on the first successful discovery,
+            // even when today's cleanup ran before the upgrade.
+            let first = check_ok
+                && arr.profile.link_only()
+                && self
+                    .lock()
+                    .get(&arr.id)
+                    .is_some_and(|k| k.version.is_none());
             self.record(arr, found);
+            if first {
+                self.request_reconcile(arr.id);
+            }
             if let (Some(hook), Some(k)) = (hook, self.lock().get_mut(&arr.id)) {
                 (k.webhook_url, k.webhook_error) = match hook {
                     Ok(url) => (url, None),
@@ -703,6 +717,15 @@ impl Discovery {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Only verified clients protect downloads by category. An incomplete
+    /// discovery cannot establish that a category is safe to delete from.
+    pub(crate) fn owns_folder(&self, arr: &Arr, folder: &str) -> Option<bool> {
+        let config = self.config.try_read().ok()?;
+        self.lock()
+            .get(&arr.id)?
+            .owns_folder(arr, &config.settings().sab, folder)
+    }
+
     /// The categories that download clients of `enabled` Arrs use when they are, or may
     /// be, this installation (verified or unverified), for remove unread downloads; an
     /// empty one for a route that sends none.
@@ -738,6 +761,30 @@ fn unread_categories(
         }
     }
     Some(categories)
+}
+
+impl Known {
+    fn owns_folder(&self, arr: &Arr, sab: &crate::config::Sab, folder: &str) -> Option<bool> {
+        if self.arr != *arr
+            || self.sab_key != sab.api_key.0
+            || self.checking
+            || self.checked_at_ms.is_none()
+        {
+            return None;
+        }
+        let mut categories = Vec::new();
+        for (client, binding) in &self.clients {
+            if *binding == ArrBinding::Verified {
+                categories.extend(client.categories.iter().map(|(name, _)| name.clone()));
+                if client.uncategorized {
+                    categories.push(String::new());
+                }
+            }
+        }
+        let owns =
+            protected_folders(&categories, &sab.manual_category).contains(&folder.to_lowercase());
+        (owns || self.error.is_none()).then_some(owns)
+    }
 }
 
 /// The lowercased category folder names `categories` may use under `/content`: the
@@ -923,6 +970,41 @@ mod tests {
             queue_partial: false,
             warnings: Vec::new(),
         }
+    }
+
+    #[test]
+    fn sportarr_category_requires_a_current_verified_client() {
+        let arr = arr(Profile::Sportarr);
+        let sab = crate::config::Sab {
+            manual_category: "manual".into(),
+            ..Default::default()
+        };
+        let mut state = known(
+            &arr,
+            &sab.api_key.0,
+            &[
+                ("Sports", ArrBinding::Verified),
+                ("separate", ArrBinding::Other),
+                ("masked", ArrBinding::Unverified),
+                ("*", ArrBinding::Verified),
+            ],
+        );
+        assert_eq!(state.owns_folder(&arr, &sab, "sports"), Some(true));
+        assert_eq!(state.owns_folder(&arr, &sab, "manual"), Some(true));
+        for folder in ["separate", "masked", "unrelated"] {
+            assert_eq!(state.owns_folder(&arr, &sab, folder), Some(false));
+        }
+        state.clients[3].0.categories.clear();
+        state.clients[3].0.uncategorized = true;
+        assert_eq!(state.owns_folder(&arr, &sab, "manual"), Some(true));
+        state.checking = true;
+        assert_eq!(state.owns_folder(&arr, &sab, "unrelated"), None);
+        state.checking = false;
+        state.error = Some("offline".into());
+        assert_eq!(state.owns_folder(&arr, &sab, "sports"), Some(true));
+        assert_eq!(state.owns_folder(&arr, &sab, "unrelated"), None);
+        state.sab_key.push('x');
+        assert_eq!(state.owns_folder(&arr, &sab, "sports"), None);
     }
 
     #[test]

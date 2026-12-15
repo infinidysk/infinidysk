@@ -358,6 +358,27 @@ impl Discovery {
 
     async fn apply(&self, db: &Db, arr: &Arr, body: &[u8]) -> Result<(), Failure> {
         let event = webhook::parse(body).map_err(|e| Failure::Drop(e.to_string()))?;
+        if arr.profile.link_only() {
+            // A path-only delete may refer to the previous occupant of a reused path.
+            // Only the pointer on disk can establish the new owner.
+            match event {
+                Event::Imported {
+                    download_id: Some(id),
+                    files,
+                    replaced,
+                    ..
+                } => {
+                    if let Ok(job) = Uuid::parse_str(&id) {
+                        self.adopt_pointers(arr, &files, Some(JobId(job)), &replaced)
+                            .await
+                            .map_err(Failure::Retry)?;
+                    }
+                }
+                Event::Renamed(_) | Event::Reconcile => self.request_reconcile(arr.id),
+                _ => {}
+            }
+            return Ok(());
+        }
         match event {
             Event::Test | Event::Ignored => {}
             Event::Imported {
@@ -535,3 +556,6 @@ mod tests {
         assert_eq!(rel("/mnt/tv/Job/"), None);
     }
 }
+
+#[cfg(test)]
+mod sportarr;
