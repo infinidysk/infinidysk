@@ -440,8 +440,8 @@ impl Disk {
                     let disk = Arc::clone(self);
                     let message_id = message_id.to_owned();
                     tokio::spawn(async move {
-                        let changes = Arc::clone(&disk.changes).lock_owned().await;
-                        disk.recheck(key, &message_id, changes).await;
+                        let changes = Arc::clone(&disk.changes).lock_owned();
+                        disk.recheck(key, &message_id, changes.await).await;
                     });
                     return None;
                 }
