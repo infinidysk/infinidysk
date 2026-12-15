@@ -261,13 +261,14 @@ async fn packaged_worker_recovers_missing_plain_and_encrypted_archive_headers() 
     std::fs::remove_dir_all(root).unwrap();
 }
 
-async fn wait_webdav(app: &mut Child, http: &reqwest::Client, base: &str, fuse: bool) {
+async fn wait_webdav(app: &mut Child, http: &reqwest::Client, base: &str, fuse: bool) -> bool {
     time::timeout(Duration::from_secs(15), async {
         loop {
             assert!(app.try_wait().unwrap().is_none(), "packaged server exited");
             if let Ok(response) = http.get(format!("{base}/healthz")).send().await {
                 if response.status().is_success() {
-                    break;
+                    let report = response.json::<Value>().await.unwrap();
+                    break report["checks"]["mount"] == "pass";
                 }
                 // A present device without mount permission keeps /healthz
                 // unhealthy. WebDAV can still publish after the attempt fails.
@@ -278,7 +279,7 @@ async fn wait_webdav(app: &mut Child, http: &reqwest::Client, base: &str, fuse: 
                         && checks["database"] == "pass"
                         && checks["queue"] == "pass"
                     {
-                        break;
+                        break false;
                     }
                 }
             }
@@ -286,7 +287,7 @@ async fn wait_webdav(app: &mut Child, http: &reqwest::Client, base: &str, fuse: 
         }
     })
     .await
-    .unwrap();
+    .unwrap()
 }
 
 async fn wait_repair_result(db: &Db, item: ItemId, state: i16) -> Job {
@@ -496,7 +497,7 @@ async fn resume_after_shutdown(fuse: bool) {
 
     provider.stall_article(&stalled, 0, Duration::ZERO);
     app = start();
-    wait_webdav(&mut app, &http, &base, fuse).await;
+    let mounted = wait_webdav(&mut app, &http, &base, fuse).await;
     let repaired = wait_repair_result(&db, item.id, 3).await;
     let status = http
         .get(&action)
@@ -511,7 +512,7 @@ async fn resume_after_shutdown(fuse: bool) {
         .unwrap();
     assert_eq!(status["repair"]["state"], "repaired");
     assert_eq!(status["repair"]["stored_bytes"], 2 * ARTICLE);
-    if !fuse || !Path::new("/dev/fuse").exists() {
+    if !mounted {
         assert_eq!(status["repair"]["refresh_pending"], false);
     }
     assert_eq!(repaired.id, interrupted.id);

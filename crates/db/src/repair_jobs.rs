@@ -94,8 +94,8 @@ impl Db {
         Ok(())
     }
 
-    /// Playback preemption or shutdown: defer the job to `now` and return the claimed
-    /// attempt in the same statement, so neither is saved without the other.
+    /// Defer the job and refund its claimed attempt in one statement.
+    #[allow(clippy::too_many_arguments)] // Persist both byte counters and the actual stop and retry times.
     pub async fn yield_par2(
         &self,
         claim: Claim,
@@ -104,6 +104,7 @@ impl Db {
         transferred: i64,
         stored: i64,
         now: i64,
+        retry_at: i64,
     ) -> Result<(), Error> {
         self.settle_par2(
             claim,
@@ -112,7 +113,7 @@ impl Db {
             transferred,
             stored,
             now,
-            Some(now),
+            Some(retry_at),
             0,
             claimed_attempt,
         )

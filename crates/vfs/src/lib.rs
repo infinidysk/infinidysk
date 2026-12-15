@@ -565,7 +565,13 @@ impl Vfs {
         self.db.same_owner(db)
     }
 
-    /// A saved repair still waiting for the kernel to discard old pages.
+    /// Check known refresh conflicts before starting provider reads. The
+    /// final publication check also covers newly discovered shared articles.
+    pub fn repair_publication_busy(&self, nzb: BlobId) -> bool {
+        self.fences.refresh_busy(nzb)
+    }
+
+    /// A repair still waiting for the kernel to discard old pages.
     pub fn repair_refresh_pending(&self, nzb: BlobId) -> bool {
         self.fences.refreshing(nzb)
     }

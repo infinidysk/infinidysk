@@ -249,7 +249,7 @@ async fn lane_contract(db: &Db) {
     assert_eq!(manual.scan_at, None);
     assert_eq!(manual.checked_articles, 0);
     for _ in 0..2 {
-        db.yield_par2(manual.claim(), manual.attempts, "waiting", 0, 0, 1003)
+        db.yield_par2(manual.claim(), manual.attempts, "waiting", 0, 0, 1003, 1003)
             .await
             .unwrap();
     }
@@ -686,7 +686,7 @@ async fn stale_claims(db: &Db) {
     let current = db.claim_par2_lane(12, false, false).await.unwrap().unwrap();
     assert_eq!(old.attempts, current.attempts);
     assert!(current.claim_generation > old.claim_generation);
-    db.yield_par2(old.claim(), old.attempts, "stale", 999, 99, 13)
+    db.yield_par2(old.claim(), old.attempts, "stale", 999, 99, 13, 13)
         .await
         .unwrap();
     db.update_par2_progress(old.claim(), "stale", 999, 99, 13)

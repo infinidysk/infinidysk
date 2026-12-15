@@ -287,13 +287,15 @@ async fn deferred_refresh_still_protects_a_shared_article_across_nzbs() {
         .defer_refresh(&publication)
         .unwrap()
         .acknowledge_after(async { Ok(()) });
+    let other = BlobId::new();
+    assert!(!vfs.repair_publication_busy(other));
     assert_eq!(
-        vfs.begin_publication(BlobId::new(), &[patch])
-            .err()
-            .unwrap()
-            .kind(),
+        vfs.begin_publication(other, &[patch]).err().unwrap().kind(),
         std::io::ErrorKind::ResourceBusy
     );
+    assert!(vfs.repair_publication_busy(other));
+    assert!(!vfs.repair_refresh_pending(other));
+    assert!(!vfs.repair_publication_busy(BlobId::new()));
     let unrelated = Node::Item(items[2].clone());
     assert!(vfs.open(&unrelated, origin()).await.unwrap().is_some());
     let waiting = vfs.open(&alias, origin());
@@ -306,6 +308,7 @@ async fn deferred_refresh_still_protects_a_shared_article_across_nzbs() {
     finalize.await.unwrap();
     drop(writers);
     drop(publication);
+    assert!(!vfs.repair_publication_busy(other));
     assert!(
         tokio::time::timeout(Duration::from_secs(1), waiting)
             .await

@@ -1246,6 +1246,121 @@ async fn publication_refreshes_an_open_reader_after_draining_observations() {
 }
 
 #[tokio::test]
+async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verification() {
+    let f = Fixture::new().await;
+    let (repairs, vfs, _reader) = delivery(&f).await;
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    let owner = Owner::Item(item.id);
+    f.db.request_par2(owner, false, 10).await.unwrap().unwrap();
+    let job = f.db.claim_par2(11).await.unwrap().unwrap();
+    f.db.finish_par2(job.claim(), 3, "", 100, 50, 12, None, 0)
+        .await
+        .unwrap();
+    let publication = vfs.begin_publication(f.source.nzb(), &[]).unwrap();
+    let mut writers = publication.writers().await;
+    let refresh = infinidysk_vfs::WriteLease::arm(&mut writers)
+        .retire()
+        .unwrap()
+        .defer_refresh(&publication)
+        .unwrap()
+        .acknowledge_after(async { Ok(()) });
+    assert!(
+        matches!(api::enqueue(&repairs, &vfs, item.id.0, false).await,
+        Err(crate::admin::Fail::Conflict(reason)) if reason.contains("refresh"))
+    );
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!((saved.id, saved.state, saved.attempts), (job.id, 3, 1));
+    let view = serde_json::to_value(api::job_status(&vfs, saved)).unwrap();
+    assert_eq!(view["refresh_pending"], true);
+    assert_eq!(view["state"], "repaired");
+    let mut failed = job;
+    failed.state = 5;
+    failed.outcome = infinidysk_db::repair_jobs::EXHAUSTED;
+    failed.reason = "Commit error".into();
+    let view = serde_json::to_value(api::job_status(&vfs, failed)).unwrap();
+    assert_eq!(view["refresh_pending"], true);
+    assert_eq!(view["state"], "failed");
+    assert_eq!(
+        view["reason"],
+        "Waiting for the FUSE mount to refresh. Commit error"
+    );
+    assert!(matches!(
+        api::enqueue(&repairs, &vfs, item.id.0, true).await,
+        Ok(axum::http::StatusCode::ACCEPTED)
+    ));
+    refresh.await.unwrap();
+    drop(writers);
+    drop(publication);
+    assert!(matches!(
+        api::enqueue(&repairs, &vfs, item.id.0, false).await,
+        Ok(axum::http::StatusCode::ACCEPTED)
+    ));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn publication_conflict_defers_and_refunds_even_the_last_attempt() {
+    use tokio::sync::watch;
+    let f = Fixture::new().await;
+    let (repairs, vfs, _reader) = delivery(&f).await;
+    let client = Arc::new(Client::new([]));
+    let (_arr_tx, arr) = watch::channel(vec![]);
+    let (_health_tx, settings) = watch::channel(infinidysk_health::Settings::default());
+    let health = Arc::new(
+        infinidysk_health::Health::new(f.db.clone(), client.clone(), arr, settings).unwrap(),
+    );
+    let publisher = Publisher::new(repairs.clone(), vfs.clone()).unwrap();
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    let owner = Owner::Item(item.id);
+    f.db.request_par2(owner, false, 1).await.unwrap().unwrap();
+    for now in 1..=2 {
+        let job = f.db.claim_par2(now).await.unwrap().unwrap();
+        f.db.finish_par2(job.claim(), 4, "retry", 0, 0, now, Some(now + 1), 0)
+            .await
+            .unwrap();
+    }
+    let job = f.db.claim_par2(3).await.unwrap().unwrap();
+    assert_eq!(job.attempts, 3);
+    let publication = vfs.begin_publication(f.source.nzb(), &[]).unwrap();
+    let mut writers = publication.writers().await;
+    let refresh = infinidysk_vfs::WriteLease::arm(&mut writers)
+        .retire()
+        .unwrap()
+        .defer_refresh(&publication)
+        .unwrap()
+        .acknowledge_after(async { Ok(()) });
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let conflict = publisher
+        .publish(f.source.clone(), vec![], Some(vec![0]), &cancel)
+        .await
+        .unwrap_err();
+    assert!(conflict.is::<publish::RefreshBusy>());
+    let start = infinidysk_db::now_ms();
+    repairs
+        .attempt(&client, &publisher, &health, &job, &cancel)
+        .await;
+    let saved = f.db.par2_result(owner, false).await.unwrap().unwrap();
+    assert_eq!((saved.state, saved.attempts, saved.outcome), (4, 2, 0));
+    assert!(saved.next_at >= start + 60_000);
+    assert!(saved.next_at <= infinidysk_db::now_ms() + 60_000);
+    assert!(f.db.claim_par2(saved.next_at - 1).await.unwrap().is_none());
+    refresh.await.unwrap();
+    drop(writers);
+    drop(publication);
+    let retry = f.db.claim_par2(saved.next_at).await.unwrap().unwrap();
+    assert_eq!((retry.id, retry.attempts), (job.id, 3));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn publication_retires_readers_when_commit_returns_an_error() {
     use sqlx::Connection as _;
     let f = Fixture::new().await;

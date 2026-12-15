@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use infinidysk_core::{BlobId, FileMeta, ItemId, repair::Patch};
+use infinidysk_db::repair_jobs::QUEUE_CAPACITY;
 use tokio::sync::{OwnedRwLockReadGuard, OwnedRwLockWriteGuard, RwLock, watch};
 
 use crate::scope::{Effects, Scope};
@@ -21,9 +22,17 @@ struct State {
     blocked: HashMap<ItemId, Arc<Inner>>,
     // SQL has settled. These publications still own their item writers while
     // retrying kernel invalidation, but no longer need global admission.
-    refreshing: HashMap<BlobId, Vec<ItemId>>,
+    refreshing: HashMap<BlobId, Refresh>,
     stamp: u64,
     active: Option<Active>,
+}
+
+struct Refresh {
+    items: Vec<ItemId>,
+    // A shared article can hold up a different NZB. Remember the conflict
+    // only while this refresh owns it, to avoid fetching the release again.
+    waiting: BTreeSet<BlobId>,
+    done: watch::Sender<bool>,
 }
 
 struct Active {
@@ -102,7 +111,23 @@ pub struct RetiredWrites<'a> {
     writers: &'a mut [WriteLease],
 }
 
+impl State {
+    fn refresh_full(&self) -> bool {
+        i64::try_from(self.refreshing.len()).unwrap_or(i64::MAX) >= QUEUE_CAPACITY
+    }
+}
+
 impl Fences {
+    pub(crate) fn refresh_busy(&self, nzb: BlobId) -> bool {
+        let entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        entries.refresh_full()
+            || entries.refreshing.contains_key(&nzb)
+            || entries
+                .refreshing
+                .values()
+                .any(|refresh| refresh.waiting.contains(&nzb))
+    }
+
     pub(crate) fn refreshing(&self, nzb: BlobId) -> bool {
         self.entries
             .lock()
@@ -214,9 +239,7 @@ impl Fences {
         }
         // A broken mount must not accumulate unbounded background tasks.
         // Reserve a slot before SQL, while publication is still exclusive.
-        if i64::try_from(entries.refreshing.len()).unwrap_or(i64::MAX)
-            >= infinidysk_db::repair_jobs::QUEUE_CAPACITY
-        {
+        if entries.refresh_full() {
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "too many repairs are waiting for FUSE refresh",
@@ -246,19 +269,24 @@ impl Fences {
             .collect();
         // A retry already owns these writers. Waiting for it with global admission
         // closed would strand repairs of unrelated files.
-        let refreshing = |item| {
-            entries
-                .refreshing
-                .values()
-                .any(|items| items.contains(&item))
-        };
-        if entries.refreshing.contains_key(&nzb) || fences.iter().any(|f| refreshing(f.item())) {
+        if let Some((_, refresh)) = entries.refreshing.iter_mut().find(|(owner, refresh)| {
+            **owner == nzb || fences.iter().any(|f| refresh.items.contains(&f.item()))
+        }) {
+            if i64::try_from(refresh.waiting.len()).unwrap_or(i64::MAX) < QUEUE_CAPACITY {
+                refresh.waiting.insert(nzb);
+            }
             drop(entries);
             return Err(io::Error::new(
                 io::ErrorKind::ResourceBusy,
                 "a previous repair of this file is waiting for FUSE refresh",
             ));
         }
+        let refreshing = |item| {
+            entries
+                .refreshing
+                .values()
+                .any(|refresh| refresh.items.contains(&item))
+        };
         // Pick up abandoned blocks, including aliases no longer named by the patches.
         for inner in entries.blocked.values() {
             if !refreshing(inner.item)
@@ -337,14 +365,15 @@ impl Publication {
 impl Drop for Publication {
     fn drop(&mut self) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if entries.refreshing.remove(&self.nzb).is_some() {
-            return;
-        }
-        entries.stamp += 1;
-        let active = entries.active.take();
+        let done = if let Some(refresh) = entries.refreshing.remove(&self.nzb) {
+            Some(refresh.done)
+        } else {
+            entries.stamp += 1;
+            entries.active.take().map(|active| active.done)
+        };
         drop(entries);
-        if let Some(active) = active {
-            active.done.send_replace(true);
+        if let Some(done) = done {
+            done.send_replace(true);
         }
     }
 }
@@ -429,7 +458,7 @@ impl ReadVersion {
         self.fence.inner.blocked.load(Ordering::Acquire)
     }
 
-    /// The active publication that holds this item, if any.
+    /// Wait through both SQL publication and any subsequent kernel refresh.
     pub(crate) fn publication(&self) -> Option<watch::Receiver<bool>> {
         let registry = self.fence.inner.entries.upgrade()?;
         let entries = registry.lock().unwrap_or_else(PoisonError::into_inner);
@@ -438,6 +467,13 @@ impl ReadVersion {
             .as_ref()
             .filter(|active| active.items.contains(&self.fence.item()))
             .map(|active| active.done.subscribe())
+            .or_else(|| {
+                entries
+                    .refreshing
+                    .values()
+                    .find(|refresh| refresh.items.contains(&self.fence.item()))
+                    .map(|refresh| refresh.done.subscribe())
+            })
     }
 
     pub(crate) async fn track(&self, nzb: Option<BlobId>, meta: &Arc<FileMeta>) -> bool {
@@ -655,7 +691,15 @@ impl RetiredWrites<'_> {
             .active
             .take()
             .expect("this publication owns global admission until deferred");
-        entries.refreshing.insert(publication.nzb, active.items);
+        // Install the next notification before waking waiters on the global slot.
+        entries.refreshing.insert(
+            publication.nzb,
+            Refresh {
+                items: active.items,
+                waiting: BTreeSet::new(),
+                done: watch::channel(false).0,
+            },
+        );
         entries.stamp += 1;
         drop(entries);
         active.done.send_replace(true);

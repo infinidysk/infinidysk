@@ -116,14 +116,26 @@ pub struct Config {
 /// one warning and returns; the rest of the server keeps running.
 ///
 /// `state` holds what the kernel applied while mounted, otherwise why not mounted.
-pub async fn run(
+pub fn run(
+    vfs: Arc<Vfs>,
+    invalidator: Arc<Invalidator>,
+    config: Config,
+    state: watch::Sender<std::result::Result<Kernel, String>>,
+    cancel: CancellationToken,
+) -> impl Future<Output = ()> {
+    // Establish the initial session state before the caller spawns either
+    // the mount loop or a worker with a repair to resume.
+    invalidator.starting();
+    run_mount(vfs, invalidator, config, state, cancel)
+}
+
+async fn run_mount(
     vfs: Arc<Vfs>,
     invalidator: Arc<Invalidator>,
     config: Config,
     state: watch::Sender<std::result::Result<Kernel, String>>,
     cancel: CancellationToken,
 ) {
-    invalidator.starting();
     let dir = config.mount_dir.clone();
     if !Path::new("/dev/fuse").exists() {
         state.send_modify(|s| *s = Err("/dev/fuse is missing".to_owned()));

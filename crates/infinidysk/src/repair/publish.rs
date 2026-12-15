@@ -14,13 +14,18 @@ use tokio_util::task::TaskTracker;
 
 use super::Repairs;
 
+/// Only admission conflicts yield an attempt. Storage errors must still count.
+#[derive(Debug, thiserror::Error)]
+#[error("waiting for a previous FUSE refresh")]
+pub(super) struct RefreshBusy;
+
 #[derive(Clone)]
 pub struct Publisher {
     pub(super) claim: Option<infinidysk_db::repair_jobs::Claim>,
     tasks: TaskTracker,
     pub(super) shutdown: CancellationToken,
     repairs: Arc<Repairs>,
-    vfs: Arc<Vfs>,
+    pub(super) vfs: Arc<Vfs>,
     #[cfg(target_os = "linux")]
     mount: Option<Arc<infinidysk_mount::Invalidator>>,
 }
@@ -170,6 +175,9 @@ impl Publisher {
                         () = stopped.cancelled() => return Err(refused()),
                     };
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::ResourceBusy => {
+                    return Err(RefreshBusy.into());
+                }
                 Err(error) => return Err(error.into()),
             }
         };
@@ -203,18 +211,19 @@ impl Publisher {
                 .await;
             // Writes resume once SQL settles; delivery stays fenced until invalidation.
             drop(paused);
-            // Other publications, eviction and backups do not wait for invalidation.
-            drop(lifecycle);
             if matches!(committed, Ok(false)) {
                 native.abort();
                 return committed;
             }
             // A SQL error can leave the outcome uncertain. Reconcile those
             // writes too, independent of a caller cancelling after COMMIT.
+            let refresh = native.finish(&publication, &self.shutdown);
+            // Serialize manual restarts with registration, never with kernel I/O.
+            drop(lifecycle);
             if let Some(settle) = settle.take() {
                 let _ = settle.send(committed);
             }
-            native.finish(&publication, &self.shutdown).await?;
+            refresh?.await?;
             return Ok(true);
         }
         // The last point that may refuse. From here on the caller observes the result.

@@ -128,21 +128,29 @@ impl Invalidation<'_> {
 
     /// SQL may have committed. Retire once, even if later notifications fail.
     /// On shutdown, dropping the retired writes leaves delivery closed.
-    pub async fn finish(
+    /// Register the refresh before returning the future so a new request
+    /// cannot restart the job between SQL completion and the first poll.
+    pub fn finish(
         self,
         publication: &Publication,
         shutdown: &CancellationToken,
-    ) -> io::Result<()> {
+    ) -> io::Result<impl Future<Output = io::Result<()>>> {
         let Self {
             registry,
             mut mounted,
             mut aliases,
             writers,
         } = self;
-        let refresh = async {
+        let refresh = async move {
             let mut delay = Duration::from_millis(250);
             let mut warned = false;
             loop {
+                if let Ok(next) = registry.session()
+                    && !Arc::ptr_eq(&mounted, &next)
+                {
+                    aliases = next.aliases(&publication.items().collect());
+                    mounted = next;
+                }
                 let result = invalidate(registry, &mounted, &aliases).await;
                 let Err(error) = result else { return Ok(()) };
                 if registry.offline() {
@@ -155,23 +163,19 @@ impl Invalidation<'_> {
                 }
                 tokio::time::sleep(delay).await;
                 delay = (delay * 2).min(Duration::from_secs(5));
-                if let Ok(next) = registry.session()
-                    && !Arc::ptr_eq(&mounted, &next)
-                {
-                    aliases = next.aliases(&publication.items().collect());
-                    mounted = next;
-                }
             }
         };
         let finalize = writers
             .retire()?
             .defer_refresh(publication)?
             .acknowledge_after(refresh);
-        tokio::select! {
-            biased;
-            () = shutdown.cancelled() => Ok(()),
-            result = finalize => result,
-        }
+        Ok(async move {
+            tokio::select! {
+                biased;
+                () = shutdown.cancelled() => Ok(()),
+                result = finalize => result,
+            }
+        })
     }
 
     /// Retire reader buffers and invalidate every captured inode alias.
@@ -292,6 +296,46 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_remount_during_commit_refreshes_the_new_session_without_backoff() {
+        let vfs = vfs().await;
+        let item = ItemId::new();
+        vfs.read_fence(item).write().await.block();
+        let nzb = infinidysk_core::BlobId::new();
+        let publication = vfs.begin_publication(nzb, &[]).unwrap();
+        let mut writers = publication.writers().await;
+        let invalidator = Invalidator {
+            mounted: Mutex::new(Session::Ready(mounted(
+                Box::new(|_| Box::pin(async { Ok(()) })),
+                item,
+                &vfs,
+            ))),
+        };
+        let shutdown = CancellationToken::new();
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let refresh = {
+            let mut native = invalidator.prepare(&mut writers).unwrap();
+            native.block().await.unwrap();
+            let recorded = Arc::clone(&calls);
+            *lock(&invalidator.mounted) = Session::Ready(mounted(
+                Box::new(move |inode| {
+                    lock(&recorded).push(inode);
+                    Box::pin(async { Ok(()) })
+                }),
+                item,
+                &vfs,
+            ));
+            native.finish(&publication, &shutdown).unwrap()
+        };
+        assert!(vfs.repair_refresh_pending(nzb));
+        tokio::time::pause();
+        tokio::time::timeout(Duration::from_millis(100), refresh)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*lock(&calls), [11, 22]);
+    }
+
+    #[tokio::test]
     async fn stalled_refresh_retires_once_and_releases_unrelated_publications() {
         use infinidysk_core::BlobId;
 
@@ -337,7 +381,7 @@ mod tests {
             let mut finish = {
                 let mut native = invalidator.prepare(&mut writers).unwrap();
                 native.block().await.unwrap();
-                Box::pin(native.finish(&publication, &shutdown))
+                Box::pin(native.finish(&publication, &shutdown).unwrap())
             };
             assert!(
                 tokio::time::timeout(Duration::from_millis(5100), &mut finish)
