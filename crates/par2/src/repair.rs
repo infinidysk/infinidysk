@@ -561,17 +561,22 @@ impl<'a> Rank<'a> {
     /// `true` when `exponent` is linearly independent of `self` plus `extra` exponents,
     /// without modifying `self`. Stores only the reduced `extra` rows, never a copy of the
     /// basis, and refuses with [`Error::Memory`] when they need more than `limit` bytes.
+    /// An exponent already dependent on the basis, or equal (mod 65535) to an `extra`
+    /// exponent, is reported dependent before the memory check, without allocating.
     pub(crate) fn is_independent_with(
         &mut self,
-        extra: impl ExactSizeIterator<Item = u32>,
+        extra: impl ExactSizeIterator<Item = u32> + Clone,
         exponent: u32,
         limit: usize,
         cancelled: &impl Fn() -> bool,
     ) -> Result<bool, Error> {
-        if extra.len() == 0 {
-            return self.is_independent(exponent, cancelled);
+        // `is_independent` is `false` once the basis is full.
+        let independent_of_basis = self.is_independent(exponent, cancelled)?;
+        if extra.len() == 0 || !independent_of_basis {
+            return Ok(independent_of_basis);
         }
-        if self.full() {
+        // `FIELD.pow(c, e)` depends only on `e % 65535`, so equal residues give equal rows.
+        if extra.clone().any(|e| e % 65_535 == exponent % 65_535) {
             return Ok(false);
         }
         let count = self.missing.len();
@@ -809,5 +814,32 @@ mod tests {
             rank.is_independent_with([].into_iter(), 1, 0, &never),
             Ok(true)
         );
+    }
+
+    #[test]
+    fn independence_preview_reports_plainly_dependent_rows_without_memory() {
+        let missing = [0, 1, 5, 7];
+        let never = || false;
+        let mut rank = Rank::new(&missing).expect("missing indices are sorted and in range");
+        rank.add_exponent(0, &never).expect("never cancelled");
+        // Same exponent as a pending row, also via the 65535 wrap.
+        assert_eq!(
+            rank.is_independent_with([1, 2].into_iter(), 2, 0, &never),
+            Ok(false)
+        );
+        assert_eq!(
+            rank.is_independent_with([1, 2].into_iter(), 65_536, 0, &never),
+            Ok(false)
+        );
+        // Dependent on the basis alone.
+        assert_eq!(
+            rank.is_independent_with([1, 2].into_iter(), 65_535, 0, &never),
+            Ok(false)
+        );
+        // A row that needs the reduced extra rows still asks for memory.
+        assert!(matches!(
+            rank.is_independent_with([1, 2].into_iter(), 3, 0, &never),
+            Err(super::Error::Memory { .. })
+        ));
     }
 }
