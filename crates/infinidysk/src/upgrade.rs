@@ -3281,10 +3281,46 @@ mod tests {
         }
     }
 
+    fn parse_npgsql_ssl_mode(value: &str) -> Result<&'static str, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "disable" => Ok("Disable"),
+            "allow" => Ok("Allow"),
+            "prefer" => Ok("Prefer"),
+            "require" => Ok("Require"),
+            "verify-ca" | "verify-full" => Err(
+                "1.x PostgreSQL import test does not support sslmode=verify-ca or verify-full"
+                    .to_owned(),
+            ),
+            _ => Err("1.x PostgreSQL import test has an unrecognized sslmode".to_owned()),
+        }
+    }
+
     /// Translates `INFINIDYSK_TEST_POSTGRES_URL` into a 1.x Npgsql connection string targeting
-    /// `database`. Preserves supported SSL modes (defaulting to Npgsql's `Prefer` when unset)
-    /// and rejects unsupported certificate or connection overrides without leaking credentials.
+    /// `database`. Preserves supported SSL modes and `PGPORT`/`PGSSLMODE` fallbacks
+    /// (defaulting to Npgsql's `Prefer` when unset) and rejects unsupported certificate or
+    /// connection overrides without leaking credentials.
     fn npgsql_connection_string(url: &str, database: &str) -> Result<String, String> {
+        npgsql_connection_string_with(url, database, |key| std::env::var(key).ok())
+    }
+
+    fn npgsql_connection_string_with(
+        url: &str,
+        database: &str,
+        env: impl Fn(&str) -> Option<String>,
+    ) -> Result<String, String> {
+        for key in [
+            "PGSSLROOTCERT",
+            "PGSSLCERT",
+            "PGSSLKEY",
+            "PGHOSTADDR",
+            "PGOPTIONS",
+        ] {
+            if env(key).is_some_and(|v| !v.trim().is_empty()) {
+                return Err(format!(
+                    "1.x PostgreSQL import test does not support the `{key}` environment override"
+                ));
+            }
+        }
         let parsed = reqwest::Url::parse(url)
             .map_err(|_| "INFINIDYSK_TEST_POSTGRES_URL is not a valid PostgreSQL URL".to_owned())?;
         if !matches!(parsed.scheme(), "postgres" | "postgresql") {
@@ -3305,7 +3341,16 @@ mod tests {
             .strip_prefix('[')
             .and_then(|h| h.strip_suffix(']'))
             .unwrap_or(&decoded_host);
-        let port = parsed.port().unwrap_or(5432);
+        let port = match parsed.port() {
+            Some(port) => port,
+            None => match env("PGPORT").filter(|v| !v.trim().is_empty()) {
+                Some(raw) => raw.trim().parse::<u16>().map_err(|_| {
+                    "1.x PostgreSQL import test has an invalid `PGPORT` environment value"
+                        .to_owned()
+                })?,
+                None => 5432,
+            },
+        };
         let username = percent_encoding::percent_decode_str(parsed.username())
             .decode_utf8()
             .map_err(|_| "1.x PostgreSQL import test username is not valid UTF-8".to_owned())?;
@@ -3328,23 +3373,7 @@ mod tests {
             match key.as_ref() {
                 "dbname" | "database" | "application_name" => {}
                 "sslmode" | "ssl-mode" => {
-                    ssl_mode = Some(match value.trim().to_ascii_lowercase().as_str() {
-                        "disable" => "Disable",
-                        "allow" => "Allow",
-                        "prefer" => "Prefer",
-                        "require" => "Require",
-                        "verify-ca" | "verify-full" => {
-                            return Err(
-                                "1.x PostgreSQL import test does not support sslmode=verify-ca or verify-full"
-                                    .to_owned(),
-                            );
-                        }
-                        _ => {
-                            return Err(
-                                "1.x PostgreSQL import test has an unrecognized sslmode".to_owned()
-                            );
-                        }
-                    });
+                    ssl_mode = Some(parse_npgsql_ssl_mode(&value)?);
                 }
                 "sslrootcert" | "ssl-root-cert" | "ssl-ca" | "sslcert" | "ssl-cert" | "sslkey"
                 | "ssl-key" => {
@@ -3369,6 +3398,11 @@ mod tests {
                     );
                 }
             }
+        }
+        if ssl_mode.is_none()
+            && let Some(raw) = env("PGSSLMODE").filter(|v| !v.trim().is_empty())
+        {
+            ssl_mode = Some(parse_npgsql_ssl_mode(&raw)?);
         }
 
         let mut out = format!(
@@ -4690,11 +4724,13 @@ providers:
 
     #[test]
     fn npgsql_connection_string_preserves_supported_settings_and_rejects_unsupported_ssl() {
+        let no_env = |_: &str| None;
         // Omitting sslmode omits SSL Mode so 1.x uses its default (Prefer), not Disable.
         assert_eq!(
-            npgsql_connection_string(
+            npgsql_connection_string_with(
                 "postgres://alice:s%3Becret%3D1@db.example:5433/postgres?application_name=upgrade/test&dbname=postgres",
                 "tmp_db",
+                no_env,
             )
             .unwrap(),
             "Host=db.example;Port=5433;Database=tmp_db;Username=alice;Password=\"s;ecret=1\""
@@ -4702,17 +4738,50 @@ providers:
 
         // postgresql:// scheme, IPv6 host, default port, optional password, and explicit sslmode.
         assert_eq!(
-            npgsql_connection_string(
+            npgsql_connection_string_with(
                 "postgresql://alice@[::1]/postgres?sslmode=require",
-                "tmp_db"
+                "tmp_db",
+                no_env,
             )
             .unwrap(),
             "Host=::1;Port=5432;Database=tmp_db;Username=alice;SSL Mode=Require"
         );
         assert_eq!(
-            npgsql_connection_string("postgres://alice:pw@localhost?ssl-mode=disable", "tmp_db")
-                .unwrap(),
+            npgsql_connection_string_with(
+                "postgres://alice:pw@localhost?ssl-mode=disable",
+                "tmp_db",
+                no_env,
+            )
+            .unwrap(),
             "Host=localhost;Port=5432;Database=tmp_db;Username=alice;Password=pw;SSL Mode=Disable"
+        );
+
+        // PGPORT and PGSSLMODE apply when absent from the URL, while URL values take precedence.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice@localhost/postgres",
+                "tmp_db",
+                |key| match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("require".to_owned()),
+                    _ => None,
+                },
+            )
+            .unwrap(),
+            "Host=localhost;Port=5439;Database=tmp_db;Username=alice;SSL Mode=Require"
+        );
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice@localhost:5434/postgres?sslmode=disable",
+                "tmp_db",
+                |key| match key {
+                    "PGPORT" => Some("5439".to_owned()),
+                    "PGSSLMODE" => Some("verify-full".to_owned()),
+                    _ => None,
+                },
+            )
+            .unwrap(),
+            "Host=localhost;Port=5434;Database=tmp_db;Username=alice;SSL Mode=Disable"
         );
 
         // Unsupported certificate/SSL modes and overrides fail explicitly without leaking credentials.
@@ -4754,7 +4823,28 @@ providers:
                 "`host`",
             ),
         ] {
-            let err = npgsql_connection_string(&bad, "tmp_db").unwrap_err();
+            let err = npgsql_connection_string_with(&bad, "tmp_db", no_env).unwrap_err();
+            assert!(err.contains(want), "expected `{want}` in `{err}`");
+            assert!(
+                !err.contains(secret_user) && !err.contains(secret_pass),
+                "diagnostic leaked credentials: {err}"
+            );
+        }
+
+        let base_url = format!("postgres://{secret_user}:{secret_pass}@h/postgres");
+        for (var, val, want) in [
+            ("PGPORT", "not-a-port", "`PGPORT`"),
+            ("PGSSLMODE", "verify-full", "verify-ca or verify-full"),
+            ("PGSSLROOTCERT", "/etc/ssl/ca.pem", "`PGSSLROOTCERT`"),
+            ("PGSSLCERT", "/etc/ssl/client.crt", "`PGSSLCERT`"),
+            ("PGSSLKEY", "/etc/ssl/client.key", "`PGSSLKEY`"),
+            ("PGHOSTADDR", "127.0.0.1", "`PGHOSTADDR`"),
+            ("PGOPTIONS", "-c search_path=alt", "`PGOPTIONS`"),
+        ] {
+            let err = npgsql_connection_string_with(&base_url, "tmp_db", |key| {
+                (key == var).then(|| val.to_owned())
+            })
+            .unwrap_err();
             assert!(err.contains(want), "expected `{want}` in `{err}`");
             assert!(
                 !err.contains(secret_user) && !err.contains(secret_pass),
