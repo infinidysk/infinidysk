@@ -302,7 +302,7 @@ impl<S: Clone> Service<IncomingStream<'_, Listener>> for WithPeer<S> {
     fn call(&mut self, stream: IncomingStream<'_, Listener>) -> Self::Future {
         ready(Ok(Peer {
             inner: self.0.clone(),
-            peer: *stream.remote_addr(),
+            addr: *stream.remote_addr(),
             playback: stream.io().playback_flag(),
         }))
     }
@@ -312,7 +312,7 @@ impl<S: Clone> Service<IncomingStream<'_, Listener>> for WithPeer<S> {
 #[derive(Clone)]
 pub struct Peer<S> {
     inner: S,
-    peer: SocketAddr,
+    addr: SocketAddr,
     playback: Arc<AtomicBool>,
 }
 
@@ -328,7 +328,7 @@ impl<S: Service<Request>> Service<Request> for Peer<S> {
     fn call(&mut self, mut request: Request) -> Self::Future {
         self.playback.store(false, Ordering::Release);
         let extensions = request.extensions_mut();
-        extensions.insert(ConnectInfo(self.peer));
+        extensions.insert(ConnectInfo(self.addr));
         extensions.insert(PlaybackMark(Arc::clone(&self.playback)));
         self.inner.call(request)
     }
