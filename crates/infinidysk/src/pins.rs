@@ -269,6 +269,12 @@ impl Pins {
                 && job.lease.as_ref().is_some_and(|lease| !lease.intact())
             {
                 job.reset();
+            } else if check_damage && job.reason.is_some() && job.retry.is_none() {
+                // A permanent failure keeps only copies that are still on
+                // disk. One discarded since the failure stops charging space.
+                if let Some(lease) = &mut job.lease {
+                    lease.release_missing();
+                }
             }
         }
         drop(jobs);
