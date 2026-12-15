@@ -4760,15 +4760,13 @@ providers:
 
         // PGPORT and PGSSLMODE apply when absent from the URL, while URL values take precedence.
         assert_eq!(
-            npgsql_connection_string_with(
-                "postgres://alice@localhost/postgres",
-                "tmp_db",
-                |key| match key {
+            npgsql_connection_string_with("postgres://alice@localhost/postgres", "tmp_db", |key| {
+                match key {
                     "PGPORT" => Some("5439".to_owned()),
                     "PGSSLMODE" => Some("require".to_owned()),
                     _ => None,
-                },
-            )
+                }
+            })
             .unwrap(),
             "Host=localhost;Port=5439;Database=tmp_db;Username=alice;SSL Mode=Require"
         );
