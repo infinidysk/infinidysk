@@ -774,12 +774,17 @@ impl crate::Vfs {
         }))
     }
 
-    /// A previous reader can remember a hole that was since filled locally.
+    /// Keep the shared gap state registered for readers that outlive a pin.
     pub fn pin_ready(&self, id: infinidysk_core::ItemId) {
-        self.gaps
+        if let Some((version, gaps)) = self
+            .gaps
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .remove(&id);
+            .get(&id)
+            && version.as_ref().is_none_or(crate::ReadVersion::is_current)
+        {
+            gaps.clear_playback_gaps();
+        }
     }
 }
 

@@ -61,6 +61,11 @@ impl Gaps {
         state.budget = budget;
     }
 
+    /// A completed pin has recovered the holes discovered by playback.
+    pub fn clear_playback_gaps(&self) {
+        self.lock().clear_playback_gaps();
+    }
+
     /// Nothing happened for so long that the state may be dropped.
     pub fn stale(&self) -> bool {
         let state = self.lock();
@@ -198,12 +203,16 @@ impl Gaps {
 impl State {
     fn expire(&mut self) {
         if self.last_event.is_some_and(|at| at.elapsed() >= EXPIRY) {
-            self.found.clear();
-            self.filled.clear();
-            self.unresolved.clear();
-            self.in_a_row.clear();
-            self.last_event = None;
+            self.clear_playback_gaps();
         }
+    }
+
+    fn clear_playback_gaps(&mut self) {
+        self.found.clear();
+        self.filled.clear();
+        self.unresolved.clear();
+        self.in_a_row.clear();
+        self.last_event = None;
     }
 }
 
