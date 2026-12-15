@@ -17,7 +17,7 @@ use tracing::{info, warn};
 use super::gate::{Gated, Gates, folder_of};
 use super::{
     GRACE_MS, HOUR_MS, LegacyView, Library, Pointer, SWEEP_PACE, Sweep, Target, dir_exists,
-    folders, holds, link_item, mount_dirs, mount_up, normalize, parse_strm, put, stored,
+    folders, holds, link_item, mount_dirs, mount_up, parse_strm, put, resolve_link, stored,
     try_stored,
 };
 use crate::config::{LibraryDir, Settings};
@@ -114,13 +114,11 @@ impl AltmountMatcher {
         self
     }
 
-    /// Resolves a symlink at `path` with target `text` against `legacy_paths`, ignoring
-    /// symlinks that already point into `/.ids/`.
-    pub(crate) fn match_symlink(&self, path: &Path, target_text: &str) -> Option<ItemId> {
+    /// Match a resolved target against `legacy_paths`, ignoring native `/.ids/` links.
+    fn match_symlink(&self, resolved: &Path) -> Option<ItemId> {
         if !self.paths_enabled || self.legacy_paths.is_empty() {
             return None;
         }
-        let resolved = normalize(&path.parent()?.join(target_text));
         for mount in &self.mount_dirs {
             let Ok(rest) = resolved.strip_prefix(mount) else {
                 continue;
@@ -206,7 +204,7 @@ impl AltmountMatcher {
             }
             let text = fs::read_link(path)?.to_string_lossy().into_owned();
             return Ok(self
-                .match_symlink(path, &text)
+                .match_symlink(&resolve_link(path, &text, &self.mount_dirs)?)
                 .map(|item| AltmountMatch::Symlink { item, text }));
         }
         let is_strm = name
@@ -379,10 +377,9 @@ impl PointerResolver {
         })
     }
 
-    /// Resolves an imported symlink target directly (for maintenance walks that already
-    /// called `read_link`).
-    pub(crate) fn imported_link(&self, path: &Path, target: &str) -> Option<ItemId> {
-        self.altmount.as_ref()?.match_symlink(path, target)
+    /// Maintenance already walks a canonical root and resolves each link.
+    pub(crate) fn imported_link(&self, resolved: &Path) -> Option<ItemId> {
+        self.altmount.as_ref()?.match_symlink(resolved)
     }
 
     /// Resolves an altmount STRM body directly (for maintenance walks that already read the
@@ -2024,7 +2021,7 @@ fn collect_native_pointers(
                 continue;
             }
             let text = fs::read_link(&path)?.to_string_lossy().into_owned();
-            if let Some(item) = link_item(&path, &text, known) {
+            if let Some(item) = link_item(&resolve_link(&path, &text, &known.mount_dirs)?, known) {
                 out.push((path, Pointer::Link(text), item));
             }
         } else if include_strm
@@ -2352,7 +2349,9 @@ mod tests {
     async fn decypharr_sweep_rewrites_only_imported_links_and_rolls_back_to_all() {
         let h = Harness::new("", None, None).await;
         // The configured root may itself be a symlink. Don't follow links below it.
-        let real = h.lib_dir.with_extension("volume");
+        let volume = h.lib_dir.with_extension("volume");
+        fs::create_dir(&volume).unwrap();
+        let real = volume.join("library");
         fs::rename(&h.lib_dir, &real).unwrap();
         symlink(&real, &h.lib_dir).unwrap();
         let outside = h.lib_dir.with_extension("outside");
@@ -2389,16 +2388,15 @@ mod tests {
         let link = h.lib_dir.join("1.mkv");
         let other = h.lib_dir.join("2.mkv");
         let native = h.lib_dir.join("3.mkv");
-        symlink(&old, &link).unwrap();
+        // Resolve from the real parent, even though the old file is unavailable.
+        let relative = "../../altmount-mnt/nzbs/100/1.mkv";
+        symlink(relative, &link).unwrap();
         let untouched = outside.join("4.mkv");
         symlink(&old, &untouched).unwrap();
         symlink(&debrid, &other).unwrap();
         symlink(&new, &native).unwrap();
         assert_eq!(resolver.pointed(&link).unwrap(), Some(item.id));
-        assert_eq!(
-            resolver.imported_link(&link, old.to_str().unwrap()),
-            Some(item.id)
-        );
+        assert_eq!(resolver.imported_link(&old), Some(item.id));
         assert_eq!(resolver.pointed(&native).unwrap(), None);
         assert_eq!(resolver.pointed(&other).unwrap(), None);
         let cancel = CancellationToken::new();

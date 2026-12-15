@@ -2897,7 +2897,8 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Optio
     }
     if meta.file_type().is_symlink() {
         let text = fs::read_link(path)?.to_string_lossy().into_owned();
-        return Ok(link_item(path, &text, known).map(|item| Found {
+        let resolved = resolve_link(path, &text, &known.mount_dirs)?;
+        return Ok(link_item(&resolved, known).map(|item| Found {
             path: path.to_path_buf(),
             item,
             pointer: Pointer::Link(text),
@@ -2924,9 +2925,43 @@ fn classify(path: &Path, meta: &fs::Metadata, known: &Known) -> io::Result<Optio
     }))
 }
 
-/// The item a link at `path` reading `text` points to, when it points into a known `.ids`.
-fn link_item(path: &Path, text: &str, known: &Known) -> Option<ItemId> {
-    let resolved = normalize(&path.parent()?.join(text));
+/// A relative link starts at its physical parent, even when the configured
+/// library root is a symlink. The old mount and target need not exist.
+fn resolve_link(path: &Path, text: &str, mounts: &[String]) -> io::Result<PathBuf> {
+    let target = Path::new(text);
+    if target.is_absolute() {
+        return Ok(normalize(target));
+    }
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let real = fs::canonicalize(parent)?;
+    let resolved = normalize(&real.join(target));
+    if real == parent || mounts.iter().any(|m| resolved.starts_with(m)) {
+        return Ok(resolved);
+    }
+
+    // A shared ancestor can also be an alias (such as /var on macOS).
+    // Keep its configured spelling only if it identifies the same target.
+    for mount in mounts {
+        let mount = Path::new(mount);
+        if let Some(shared) = parent
+            .ancestors()
+            .find(|p| mount.starts_with(p) && p.parent().is_some())
+            && let Ok(rest) = resolved.strip_prefix(fs::canonicalize(shared)?)
+        {
+            let candidate = shared.join(rest);
+            if candidate.starts_with(mount) {
+                return Ok(candidate);
+            }
+        }
+    }
+    Ok(resolved)
+}
+
+/// The item a resolved link points to, when it points into a known `.ids`.
+fn link_item(resolved: &Path, known: &Known) -> Option<ItemId> {
     if known.mount_dirs.is_empty() {
         let s = resolved.to_string_lossy();
         let (_, ids) = s.rsplit_once("/.ids/")?;
@@ -3513,6 +3548,28 @@ mod tests {
             ..links.clone()
         };
         assert!(!moved.fits(&links));
+    }
+
+    #[test]
+    fn relative_links_respect_shared_aliases_without_crossing_into_an_unrelated_mount() {
+        let dir = temp();
+        let real = dir.join("volume");
+        fs::create_dir_all(real.join("nested/library")).unwrap();
+        let alias = dir.join("alias");
+        std::os::unix::fs::symlink(&real, &alias).unwrap();
+        std::os::unix::fs::symlink(real.join("nested/library"), alias.join("library")).unwrap();
+        let link = alias.join("library/1");
+        let mount = alias.join("old");
+        let mounts = [mount.display().to_string()];
+        assert_eq!(
+            resolve_link(&link, "../../old/1", &mounts).unwrap(),
+            mount.join("1")
+        );
+        assert_eq!(
+            resolve_link(&link, "../old/1", &mounts).unwrap(),
+            fs::canonicalize(real).unwrap().join("nested/old/1")
+        );
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
