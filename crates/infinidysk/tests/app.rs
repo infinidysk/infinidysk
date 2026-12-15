@@ -3420,3 +3420,301 @@ async fn sab_server_stats_reads_the_wired_metrics_store() {
     cancel.cancel();
     server.await.unwrap().unwrap();
 }
+
+struct ShutdownTempDir(std::path::PathBuf);
+
+impl ShutdownTempDir {
+    fn new(tag: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("infinidysk-{tag}-{}", ItemId::new()));
+        std::fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+impl Drop for ShutdownTempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// A graceful restart (`POST /api/v1/restart`) while both an active and a stalled `WebDAV`
+/// playback connection are open still returns 202, drains playback cleanly, persists the
+/// qualifying read time, clears the unread recording marker and preserves the observation
+/// window across the next start.
+#[tokio::test]
+async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window() {
+    use infinidysk_core::{BlobId, FileMeta, NzbFile, Segment, Segments, blob};
+    use infinidysk_testkit::{Corpus, LoopbackServer, post};
+
+    const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+    const RECORDING_KEY: &str = "maintenance.unread_recording";
+    const FLOOR: &str = "1000";
+    // 8 MiB: exceeds loopback TCP buffers for a stalled reader and streams many 256 KiB chunks.
+    const ARTICLE: usize = 32 * 1024;
+    const SEGMENTS: usize = 256;
+    // `admin:pw`
+    const BASIC: &str = "Basic YWRtaW46cHc=";
+
+    let data = Corpus::generate(1025, SEGMENTS, ARTICLE).data;
+    let articles = post("shut", "clip.mkv", &data, ARTICLE);
+    let nntp = LoopbackServer::start(articles.clone()).await.unwrap();
+
+    let home = ShutdownTempDir::new("unread-restart-playback");
+    let db_path = home.0.join("app.sqlite");
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "job", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            sizes_trusted: true,
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let blob_id = BlobId::new();
+    let meta_bytes = blob::encode_meta(&meta).unwrap();
+    let mut media = Item::child(&job, "clip.mkv", ItemKind::NzbFile).unwrap();
+    media.size = Some(meta.size());
+    media.meta_blob = Some(blob_id);
+    db.insert(&[tv], &[]).await.unwrap();
+    let history = HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "job.nzb".into(),
+        job_name: "job".into(),
+        category: "tv".into(),
+        status: JobStatus::Completed,
+        total_bytes: meta.size(),
+        download_seconds: 1,
+        fail_message: None,
+        download_dir: Some(job.id),
+        nzb_blob: None,
+        storage: None,
+    };
+    db.add_history(&history, &[job, media.clone()], &[(blob_id, &meta_bytes)])
+        .await
+        .unwrap();
+    db.write_config(&[(FLOOR_KEY, FLOOR)], &[RECORDING_KEY])
+        .await
+        .unwrap();
+    db.close().await;
+
+    let providers = json!([{
+        "id": uuid::Uuid::now_v7(),
+        "name": "loopback",
+        "hostname": "127.0.0.1",
+        "port": nntp.addr().port(),
+        "tls": false,
+        "username": "",
+        "password": "",
+        "max_connections": 4,
+        "pipeline_depth": 4,
+        "priority": 0,
+        "enabled": true
+    }])
+    .to_string();
+    let (addr, _cancel, server, database_url) = launch_at(
+        db_path.clone(),
+        None,
+        [("INFINIDYSK__PROVIDERS", providers.clone())],
+        false,
+    )
+    .await;
+
+    let req = format!(
+        "GET /content/tv/job/clip.mkv HTTP/1.1\r\nHost: x\r\nAuthorization: {BASIC}\r\nConnection: close\r\n\r\n"
+    );
+
+    // 1. Active playback: read headers + >1% of the 8 MiB file (qualifying read), then trickle.
+    let mut active = TcpStream::connect(addr).await.unwrap();
+    active.write_all(req.as_bytes()).await.unwrap();
+    let mut initial = vec![0_u8; 128 * 1024];
+    let mut got = 0;
+    while got < initial.len() {
+        let n = tokio::time::timeout(Duration::from_secs(5), active.read(&mut initial[got..]))
+            .await
+            .expect("active stream delivers initial bytes")
+            .unwrap();
+        assert!(n > 0, "active stream closed before initial read");
+        got += n;
+    }
+    assert!(initial.starts_with(b"HTTP/1.1 200 OK\r\n"));
+    let active_task = tokio::spawn(async move {
+        let mut total = got;
+        let mut buf = [0_u8; 16 * 1024];
+        loop {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            match active.read(&mut buf).await {
+                Ok(0) | Err(_) => return total,
+                Ok(n) => total += n,
+            }
+        }
+    });
+
+    // 2. Stalled playback: read only the status line, then stop draining the socket.
+    let mut stalled = TcpStream::connect(addr).await.unwrap();
+    stalled.write_all(req.as_bytes()).await.unwrap();
+    let mut status_line = [0_u8; 15];
+    tokio::time::timeout(Duration::from_secs(5), stalled.read_exact(&mut status_line))
+        .await
+        .expect("stalled stream receives status line")
+        .unwrap();
+    assert_eq!(&status_line, b"HTTP/1.1 200 OK");
+
+    // Wait until both WebDAV reads are registered before restarting.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        let (code, body) = send(addr, &admin_request("GET", "/api/v1/reads", "")).await;
+        assert_eq!(code, "HTTP/1.1 200 OK");
+        let reads: Vec<Value> = serde_json::from_str(&body).unwrap();
+        if reads.len() == 2 {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "expected 2 open reads, got {}",
+            reads.len()
+        );
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+
+    // Trigger graceful restart; acknowledgement must still succeed with 202.
+    let (code, _) = send(addr, &admin_request("POST", "/api/v1/restart", "")).await;
+    assert_eq!(code, "HTTP/1.1 202 Accepted");
+
+    let exit = tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .expect("server stopped promptly during playback")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, Exit::Restart);
+
+    let active_bytes = tokio::time::timeout(Duration::from_secs(5), active_task)
+        .await
+        .expect("active playback connection ended")
+        .unwrap();
+    assert!(
+        active_bytes < data.len(),
+        "active stream should be interrupted before finishing all {} bytes (got {active_bytes})",
+        data.len()
+    );
+    drop(stalled);
+
+    // Check database state: marker cleared, floor preserved, qualifying read persisted.
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(
+        config.get(FLOOR_KEY).map(String::as_str),
+        Some(FLOOR),
+        "observation floor must survive graceful restart during playback"
+    );
+    assert!(
+        !config.contains_key(RECORDING_KEY),
+        "recording marker must be cleared after clean shutdown"
+    );
+    let saved_read = db.note_external_read(media.id, 1).await.unwrap();
+    assert!(
+        saved_read.is_some_and(|t| t > 1),
+        "qualifying WebDAV read time must be saved before shutdown: {saved_read:?}"
+    );
+    db.close().await;
+
+    // A subsequent start keeps the stored floor instead of restarting the window.
+    let (_addr2, cancel2, server2, _) =
+        launch_at(db_path, None, [("INFINIDYSK__PROVIDERS", providers)], false).await;
+    cancel2.cancel();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(10), server2)
+            .await
+            .expect("second start stopped")
+            .unwrap()
+            .unwrap(),
+        Exit::Stopped
+    );
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(config.get(FLOOR_KEY).map(String::as_str), Some(FLOOR));
+    assert!(!config.contains_key(RECORDING_KEY));
+    db.close().await;
+}
+
+/// An unrelated slow HTTP request that outlives the 5 s HTTP drain does not reset the
+/// remove-unread observation window when no tracked media read remains open.
+#[tokio::test]
+async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
+    const FLOOR_KEY: &str = "maintenance.unread_observed_since_ms";
+    const RECORDING_KEY: &str = "maintenance.unread_recording";
+    const FLOOR: &str = "1000";
+    // `admin:pw`
+    const BASIC: &str = "Basic YWRtaW46cHc=";
+
+    let home = ShutdownTempDir::new("unread-unrelated-http");
+    let db_path = home.0.join("app.sqlite");
+    let db = infinidysk_db::Db::connect(&format!("sqlite:{}", db_path.display()))
+        .await
+        .unwrap();
+    db.write_config(&[(FLOOR_KEY, FLOOR)], &[RECORDING_KEY])
+        .await
+        .unwrap();
+    db.close().await;
+
+    let (addr, cancel, server, database_url) = launch_at(db_path, None, [], false).await;
+
+    // Hold open an unrelated PUT request body that never completes, forcing the 5 s HTTP
+    // drain to time out without opening any VFS read session.
+    let mut slow_upload = TcpStream::connect(addr).await.unwrap();
+    slow_upload
+        .write_all(
+            format!(
+                "PUT /nzbs/tv/slow.nzb HTTP/1.1\r\nHost: x\r\nAuthorization: {BASIC}\r\n\
+                 Content-Length: 1000\r\n\r\n"
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    // Confirm the server is accepting requests before triggering shutdown.
+    let (health, _) = send(
+        addr,
+        "GET /healthz HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n",
+    )
+    .await;
+    assert_eq!(health, "HTTP/1.1 200 OK");
+
+    cancel.cancel();
+    let exit = tokio::time::timeout(Duration::from_secs(15), server)
+        .await
+        .expect("server stopped after HTTP drain timeout")
+        .unwrap()
+        .unwrap();
+    assert_eq!(exit, Exit::Stopped);
+    drop(slow_upload);
+
+    let db = infinidysk_db::Db::connect(&database_url).await.unwrap();
+    let config: std::collections::HashMap<String, String> =
+        db.config().await.unwrap().into_iter().collect();
+    assert_eq!(
+        config.get(FLOOR_KEY).map(String::as_str),
+        Some(FLOOR),
+        "unrelated slow HTTP must not reset the observation window"
+    );
+    assert!(
+        !config.contains_key(RECORDING_KEY),
+        "recording marker must be cleared when no tracked reads remained open"
+    );
+    db.close().await;
+}

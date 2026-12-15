@@ -13,6 +13,8 @@ use std::future::{Future as _, Ready, ready};
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -20,6 +22,8 @@ use axum::extract::{ConnectInfo, Request};
 use axum::serve::IncomingStream;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::Notify;
+use tokio::sync::futures::OwnedNotified;
 use tokio::time::{Instant, Sleep};
 use tower::Service;
 
@@ -29,15 +33,57 @@ use tower::Service;
 // floor here if that shows up in Active Reads.
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// A TCP listener whose connections close when a write stalls for `timeout`.
+/// Shared lock-free cutoff for HTTP writes during graceful shutdown.
+///
+/// Happy-path writes check a single atomic boolean with no mutex contention; pending
+/// writes wake asynchronously when [`trigger`](Self::trigger) fires.
+#[derive(Clone, Default)]
+pub struct WriteCutoff {
+    triggered: Arc<AtomicBool>,
+    notify: Arc<Notify>,
+}
+
+impl WriteCutoff {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Ends all stalled writes immediately and rejects any further writes.
+    pub fn trigger(&self) {
+        self.triggered.store(true, Ordering::Release);
+        self.notify.notify_waiters();
+    }
+
+    /// Whether the shutdown write cutoff has fired (single atomic load, no lock).
+    #[must_use]
+    pub fn is_triggered(&self) -> bool {
+        self.triggered.load(Ordering::Acquire)
+    }
+}
+
+/// A TCP listener whose connections close when a write stalls for `timeout` or when a
+/// shared shutdown [`WriteCutoff`] fires.
 pub struct Listener {
     inner: TcpListener,
     timeout: Duration,
+    cutoff: WriteCutoff,
 }
 
 impl Listener {
-    pub const fn new(inner: TcpListener, timeout: Duration) -> Self {
-        Self { inner, timeout }
+    pub fn new(inner: TcpListener, timeout: Duration) -> Self {
+        Self {
+            inner,
+            timeout,
+            cutoff: WriteCutoff::new(),
+        }
+    }
+
+    /// Shares a shutdown write cutoff across every accepted connection.
+    #[must_use]
+    pub fn with_cutoff(mut self, cutoff: WriteCutoff) -> Self {
+        self.cutoff = cutoff;
+        self
     }
 }
 
@@ -47,7 +93,10 @@ impl axum::serve::Listener for Listener {
 
     async fn accept(&mut self) -> (Self::Io, Self::Addr) {
         let (io, peer) = axum::serve::Listener::accept(&mut self.inner).await;
-        (Conn::new(io, self.timeout, peer), peer)
+        (
+            Conn::new(io, self.timeout, peer).with_cutoff(self.cutoff.clone()),
+            peer,
+        )
     }
 
     fn local_addr(&self) -> io::Result<Self::Addr> {
@@ -55,33 +104,59 @@ impl axum::serve::Listener for Listener {
     }
 }
 
-/// A connection whose writes fail after `timeout` without progress.
+/// A connection whose writes fail after `timeout` without progress, or once its shared
+/// shutdown [`WriteCutoff`] fires.
 pub struct Conn<S> {
     inner: S,
     timeout: Duration,
     peer: SocketAddr,
+    cutoff: WriteCutoff,
     /// Boxed on the first stall and reset after, so connections that never stall do not
     /// allocate.
     timer: Option<Pin<Box<Sleep>>>,
+    /// Boxed on the first stall so pending writes wake when `cutoff` fires.
+    cutoff_wait: Option<Pin<Box<OwnedNotified>>>,
     /// A write is pending and `timer` holds its deadline.
     stalled: bool,
     expired: bool,
 }
 
 impl<S> Conn<S> {
-    pub const fn new(inner: S, timeout: Duration, peer: SocketAddr) -> Self {
+    pub fn new(inner: S, timeout: Duration, peer: SocketAddr) -> Self {
         Self {
             inner,
             timeout,
             peer,
+            cutoff: WriteCutoff::new(),
             timer: None,
+            cutoff_wait: None,
             stalled: false,
             expired: false,
         }
     }
 
+    /// Attaches a shared shutdown write cutoff to this connection.
+    #[must_use]
+    pub fn with_cutoff(mut self, cutoff: WriteCutoff) -> Self {
+        self.cutoff = cutoff;
+        self
+    }
+
+    fn shutdown_error(&mut self) -> io::Error {
+        if !self.expired {
+            self.expired = true;
+            tracing::debug!(
+                peer = %self.peer,
+                reason = "server shutting down",
+                "closing an open connection for shutdown"
+            );
+        }
+        io::Error::new(io::ErrorKind::TimedOut, "server shutting down")
+    }
+
     /// Passes `poll` through, failing it once the write it belongs to has stalled for
-    /// `timeout`. Any progress starts a new deadline.
+    /// `timeout` or the shutdown cutoff fires. Any progress starts a new normal deadline,
+    /// but never extends past the shared shutdown cutoff.
     fn deadline<T>(
         &mut self,
         cx: &mut Context<'_>,
@@ -90,6 +165,13 @@ impl<S> Conn<S> {
         if poll.is_ready() {
             self.stalled = false;
             return poll;
+        }
+        let wait = self
+            .cutoff_wait
+            .get_or_insert_with(|| Box::pin(Arc::clone(&self.cutoff.notify).notified_owned()));
+        wait.as_mut().enable();
+        if self.cutoff.is_triggered() || wait.as_mut().poll(cx).is_ready() {
+            return Poll::Ready(Err(self.shutdown_error()));
         }
         let timeout = self.timeout;
         let timer = self
@@ -135,6 +217,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Conn<S> {
         buf: &[u8],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.cutoff.is_triggered() {
+            return Poll::Ready(Err(this.shutdown_error()));
+        }
         let poll = Pin::new(&mut this.inner).poll_write(cx, buf);
         this.deadline(cx, poll)
     }
@@ -145,6 +230,9 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for Conn<S> {
         bufs: &[io::IoSlice<'_>],
     ) -> Poll<io::Result<usize>> {
         let this = self.get_mut();
+        if this.cutoff.is_triggered() {
+            return Poll::Ready(Err(this.shutdown_error()));
+        }
         let poll = Pin::new(&mut this.inner).poll_write_vectored(cx, bufs);
         this.deadline(cx, poll)
     }
@@ -285,6 +373,132 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(20), rx)
             .await
             .expect("the body is dropped once the write stalls")
+            .unwrap();
+        drop(client);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stalled_write_wakes_immediately_when_shutdown_cutoff_fires() {
+        let (near, _far) = tokio::io::duplex(64);
+        let cutoff = WriteCutoff::new();
+        let mut conn = Conn::new(near, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        let trigger = cutoff.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            trigger.trigger();
+        });
+        let started = Instant::now();
+        let error = conn.write_all(&[0; 1024]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "server shutting down");
+        assert_eq!(started.elapsed(), Duration::from_secs(1));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_late_stall_and_trickling_write_cannot_extend_past_shutdown_cutoff() {
+        let cutoff = WriteCutoff::new();
+
+        // A responsive write before the cutoff still succeeds cleanly (e.g. 202 Accepted).
+        let (near_ok, mut far_ok) = tokio::io::duplex(128);
+        let mut conn_ok = Conn::new(near_ok, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        conn_ok
+            .write_all(b"HTTP/1.1 202 Accepted\r\n\r\n")
+            .await
+            .unwrap();
+        let mut reply = [0; 25];
+        far_ok.read_exact(&mut reply).await.unwrap();
+        assert_eq!(&reply, b"HTTP/1.1 202 Accepted\r\n\r\n");
+
+        // A trickling peer making steady progress still stops when the shared cutoff fires.
+        let (near, mut far) = tokio::io::duplex(64);
+        let mut conn = Conn::new(near, WRITE_TIMEOUT, PEER).with_cutoff(cutoff.clone());
+        let reader = tokio::spawn(async move {
+            let mut buf = [0; 64];
+            loop {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if far.read(&mut buf).await.unwrap_or(0) == 0 {
+                    break;
+                }
+            }
+        });
+        let trigger = cutoff.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            trigger.trigger();
+        });
+        let started = Instant::now();
+        let error = conn.write_all(&[0; 4096]).await.unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(error.to_string(), "server shutting down");
+        assert_eq!(started.elapsed(), Duration::from_millis(250));
+        reader.abort();
+
+        // Vectored writes and brand-new connections fail immediately after the cutoff.
+        let vectored_err = conn
+            .write_vectored(&[io::IoSlice::new(b"more")])
+            .await
+            .unwrap_err();
+        assert_eq!(vectored_err.kind(), io::ErrorKind::TimedOut);
+
+        let (near_late, _far_late) = tokio::io::duplex(64);
+        let mut conn_late = Conn::new(near_late, WRITE_TIMEOUT, PEER).with_cutoff(cutoff);
+        let late_start = Instant::now();
+        let late_err = conn_late.write_all(&[0; 1024]).await.unwrap_err();
+        assert_eq!(late_err.kind(), io::ErrorKind::TimedOut);
+        assert_eq!(late_start.elapsed(), Duration::ZERO);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_stalled_client_drops_body_on_shutdown_cutoff() {
+        struct Dropped(Option<tokio::sync::oneshot::Sender<()>>);
+        impl Drop for Dropped {
+            fn drop(&mut self) {
+                if let Some(tx) = self.0.take() {
+                    let _ = tx.send(());
+                }
+            }
+        }
+
+        static CHUNK: [u8; 64 * 1024] = [0; 64 * 1024];
+        let (drop_tx, drop_rx) = tokio::sync::oneshot::channel();
+        let (sent_tx, sent_rx) = tokio::sync::oneshot::channel();
+        let guard = Arc::new(std::sync::Mutex::new(Some(Dropped(Some(drop_tx)))));
+        let first_sent = Arc::new(std::sync::Mutex::new(Some(sent_tx)));
+        let app = axum::Router::new().route(
+            "/",
+            axum::routing::get(move || {
+                let dropped = guard.lock().unwrap().take();
+                let first_sent = Arc::clone(&first_sent);
+                let chunks = futures_util::stream::repeat_with(move || {
+                    let _ = &dropped;
+                    if let Some(tx) = first_sent.lock().unwrap().take() {
+                        let _ = tx.send(());
+                    }
+                    Ok::<_, Infallible>(axum::body::Bytes::from_static(&CHUNK))
+                });
+                async move { axum::body::Body::from_stream(chunks) }
+            }),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = tcp.local_addr().unwrap();
+        let cutoff = WriteCutoff::new();
+        // Normal WRITE_TIMEOUT is 60 s; only `cutoff` can drop the body within 5 s.
+        let listener = Listener::new(tcp, WRITE_TIMEOUT).with_cutoff(cutoff.clone());
+        tokio::spawn(async move { axum::serve(listener, WithPeer(app)).await });
+
+        let mut client = TcpStream::connect(addr).await.unwrap();
+        client
+            .write_all(b"GET / HTTP/1.1\r\nhost: test\r\n\r\n")
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), sent_rx)
+            .await
+            .expect("handler started streaming")
+            .unwrap();
+        cutoff.trigger();
+        tokio::time::timeout(Duration::from_secs(5), drop_rx)
+            .await
+            .expect("the body drops promptly once the shutdown cutoff fires")
             .unwrap();
         drop(client);
     }

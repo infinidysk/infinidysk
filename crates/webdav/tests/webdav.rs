@@ -20,7 +20,9 @@ use infinidysk_queue::Queue;
 use infinidysk_stream::Budget;
 use infinidysk_testkit::{LoopbackServer, post};
 use infinidysk_vfs::{Delivery, Node, Origin, Removal, Vfs};
-use infinidysk_webdav::{Access, AltmountStrm, Auth, WebDav, router, sign_view, strm_key};
+use infinidysk_webdav::{
+    Access, AltmountStrm, Auth, Shutdown, WebDav, router, router_with_shutdown, sign_view, strm_key,
+};
 use sha2::{Digest as _, Sha256};
 use tower::ServiceExt;
 use tracing::Level;
@@ -1079,4 +1081,251 @@ async fn altmount_stream_resolves_literal_plus_ampersand_and_embedded_key_collis
     .await;
     assert_eq!(r.status(), StatusCode::OK);
     assert_eq!(body(r).await, bytes_amp);
+}
+
+async fn setup_with_shutdown(data: &[u8]) -> (LoopbackServer, Router, Item, Arc<Vfs>, Shutdown) {
+    let articles = post("shut", "a.mkv", data, ARTICLE);
+    let server = LoopbackServer::start(articles.clone()).await.unwrap();
+    let endpoint = Endpoint::new(
+        "127.0.0.1",
+        server.addr().port(),
+        TlsMode::Plain,
+        None,
+        Duration::from_secs(5),
+    )
+    .unwrap();
+    let config = PoolConfig {
+        max_connections: 4,
+        pipeline_depth: 4,
+        idle_timeout: Duration::from_secs(5),
+        min_connections: 0,
+    };
+    let pool = Pool::new(endpoint, config, Downloads::new(32)).unwrap();
+    let client = Arc::new(Client::new([Provider {
+        pool,
+        key: String::new(),
+        name: String::new(),
+        priority: 0,
+        backbone: None,
+    }]));
+
+    let path = std::env::temp_dir().join(format!("infinidysk-webdav-{}.sqlite", ItemId::new()));
+    let db = Db::connect(&format!("sqlite:{}", path.display()))
+        .await
+        .unwrap();
+    let content = db.item(ItemId::CONTENT).await.unwrap().unwrap();
+    let tv = Item::child(&content, "tv", ItemKind::Directory).unwrap();
+    let job = Item::child(&tv, "my job", ItemKind::Directory).unwrap();
+    let meta = FileMeta::Nzb(NzbFile {
+        segments: Segments {
+            items: articles
+                .iter()
+                .enumerate()
+                .map(|(i, a)| Segment {
+                    id: a.message_id.clone(),
+                    size: u32::try_from(ARTICLE.min(data.len() - i * ARTICLE)).unwrap(),
+                    fallbacks: Vec::new(),
+                })
+                .collect(),
+            ..Segments::default()
+        },
+        proof: None,
+    });
+    let mut file = Item::child(&job, "a.mkv", ItemKind::NzbFile).unwrap();
+    let blob_id = BlobId::new();
+    file.size = Some(meta.size());
+    file.meta_blob = Some(blob_id);
+    let encoded = blob::encode_meta(&meta).unwrap();
+    db.insert(std::slice::from_ref(&tv), &[]).await.unwrap();
+    let history = HistoryEntry {
+        id: JobId::new(),
+        created_at: 1,
+        file_name: "job.nzb".into(),
+        job_name: "my job".into(),
+        category: "tv".into(),
+        status: JobStatus::Completed,
+        total_bytes: 0,
+        download_seconds: 0,
+        fail_message: None,
+        download_dir: Some(job.id),
+        nzb_blob: None,
+        storage: None,
+    };
+    db.add_history(&history, &[job, file.clone()], &[(blob_id, &encoded)])
+        .await
+        .unwrap();
+
+    let vfs = Arc::new(
+        Vfs::new(
+            db.clone(),
+            Arc::clone(&client),
+            Budget::new(1 << 20),
+            1 << 20,
+            "/mnt",
+        )
+        .with_repair_publisher(),
+    );
+    let shutdown = Shutdown::new();
+    let dav = Arc::new(WebDav {
+        vfs: Arc::clone(&vfs),
+        queue: Arc::new(Queue::new(db, client)),
+        access: RwLock::new(Access {
+            auth: Auth::Basic {
+                user: "user".into(),
+                password: "pass".into(),
+            },
+            download_key: Some("key".into()),
+            link_key: None,
+            strm_key: None,
+            previous_strm: Vec::new(),
+            legacy_strm: None,
+            altmount_strm: None,
+            trusted_proxies: Vec::new(),
+        }),
+    });
+    let app = router_with_shutdown(dav, shutdown.clone());
+    (server, app, file, vfs, shutdown)
+}
+
+#[tokio::test]
+async fn shutdown_cancels_active_stream_and_refuses_late_opens() {
+    // Larger than one 256 KiB WebDAV chunk so the body streams across multiple frames.
+    let data = vec![0x5a_u8; 600 * 1024];
+    let (_server, app, _file, vfs, shutdown) = setup_with_shutdown(&data).await;
+
+    let response = send(
+        &app,
+        "GET",
+        "/content/tv/my%20job/a.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(vfs.sessions().open().len(), 1);
+    let mut body = response.into_body();
+    let first = body
+        .frame()
+        .await
+        .expect("first frame")
+        .expect("first frame ok")
+        .into_data()
+        .expect("data frame");
+    assert!(!first.is_empty());
+    assert_eq!(vfs.sessions().open().len(), 1);
+
+    shutdown.trigger();
+    let next = tokio::time::timeout(Duration::from_secs(5), body.frame())
+        .await
+        .expect("stream ends promptly on shutdown");
+    assert!(
+        matches!(next, Some(Err(_))),
+        "truncated stream must end with an error, got {next:?}"
+    );
+    // Inner reader, session guard and budget release immediately even before `body` drops.
+    assert!(vfs.sessions().open().is_empty());
+    let ended = vfs.sessions().take_ended();
+    assert_eq!(ended.len(), 1);
+    assert!(ended[0].served() >= first.len() as u64);
+    let budget = vfs.budget();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while budget.available() != budget.capacity() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("read-ahead budget released after shutdown");
+    drop(body);
+
+    // Late requests after shutdown get a retryable 503 and open no session.
+    let late = send(
+        &app,
+        "GET",
+        "/content/tv/my%20job/a.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(late.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        late.headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    assert!(vfs.sessions().open().is_empty());
+    assert!(vfs.sessions().take_ended().is_empty());
+}
+
+#[tokio::test]
+async fn shutdown_interrupts_blocked_read_fence_before_and_during_stream() {
+    let data = vec![0x3c_u8; 600 * 1024];
+
+    // 1. Blocked before headers while awaiting `vfs.open` / `fence.read()`.
+    let (_server, app, file, vfs, shutdown) = setup_with_shutdown(&data).await;
+    let write = vfs.read_fence(file.id).write().await;
+    let mut req = Box::pin(send(
+        &app,
+        "GET",
+        "/content/tv/my%20job/a.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    ));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut req)
+            .await
+            .is_err(),
+        "request is blocked on the read fence"
+    );
+    shutdown.trigger();
+    let response = tokio::time::timeout(Duration::from_secs(5), req)
+        .await
+        .expect("blocked open returns promptly on shutdown");
+    assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok()),
+        Some("5")
+    );
+    assert!(vfs.sessions().open().is_empty());
+    drop(write);
+
+    // 2. Blocked mid-stream on the second chunk while awaiting `fence.read()`.
+    let (_server2, app2, file2, vfs2, shutdown2) = setup_with_shutdown(&data).await;
+    let response = send(
+        &app2,
+        "GET",
+        "/content/tv/my%20job/a.mkv",
+        &[("authorization", BASIC)],
+        Vec::new(),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let first = body
+        .frame()
+        .await
+        .expect("first frame")
+        .expect("first frame ok");
+    // Drop the first chunk so its `ReadLease` releases before acquiring the write fence.
+    drop(first);
+    let write2 = tokio::time::timeout(Duration::from_secs(5), vfs2.read_fence(file2.id).write())
+        .await
+        .expect("write fence acquired once first chunk dropped");
+    let mut next_frame = Box::pin(body.frame());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(20), &mut next_frame)
+            .await
+            .is_err(),
+        "second chunk is blocked on the read fence"
+    );
+    shutdown2.trigger();
+    let next = tokio::time::timeout(Duration::from_secs(5), next_frame)
+        .await
+        .expect("blocked mid-stream chunk wakes on shutdown");
+    assert!(matches!(next, Some(Err(_))));
+    assert!(vfs2.sessions().open().is_empty());
+    drop(write2);
 }

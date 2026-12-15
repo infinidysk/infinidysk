@@ -10,9 +10,10 @@
 //! (first start, or after a restore) and moves forward whenever a read may have been
 //! missed: too many unsaved reads, or more finished reads than the session list keeps.
 //! A start after a shutdown that did not save every read (a crash, a final save that
-//! failed or timed out, or a connection still open when the server stopped) starts the
-//! floor over too: [`RECORDING_KEY`] is set just before FUSE or `WebDAV` starts serving reads and
-//! cleared only after the last one is saved.
+//! failed or timed out, an unexpected HTTP server error, or a tracked read still open when
+//! final accounting sealed) starts the floor over too: [`RECORDING_KEY`] is set just before
+//! FUSE or `WebDAV` starts serving reads and cleared only after every tracked read has ended
+//! and been saved.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -401,8 +402,8 @@ impl Unread {
 /// The one task that saves read times; [`finish`](Self::finish) saves what is left.
 pub(crate) struct UnreadSaver {
     stop: CancellationToken,
-    /// Set before `stop` when nothing can serve a read anymore.
-    drained: Arc<AtomicBool>,
+    /// Set before `stop` when HTTP serving ended without an unexpected server error.
+    server_ok: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
 
@@ -411,23 +412,24 @@ impl UnreadSaver {
     /// save the last reads after everything that reads files has stopped.
     pub(crate) fn start(db: Db, unread: Arc<Unread>, sessions: Arc<Sessions>) -> Self {
         let stop = CancellationToken::new();
-        let drained = Arc::new(AtomicBool::new(false));
+        let server_ok = Arc::new(AtomicBool::new(false));
         let task = tokio::spawn({
-            let (stop, drained) = (stop.clone(), Arc::clone(&drained));
-            async move { write(&db, &unread, &sessions, &stop, &drained).await }
+            let (stop, server_ok) = (stop.clone(), Arc::clone(&server_ok));
+            async move { write(&db, &unread, &sessions, &stop, &server_ok).await }
         });
         Self {
             stop,
-            drained,
+            server_ok,
             task,
         }
     }
 
-    /// Stops the writer after it saved what is left, waiting at most `within`. Only
-    /// `drained`, when every connection that served reads has ended, lets the next start
-    /// keep the floor: one left open may still serve a read no one records.
-    pub(crate) async fn finish(mut self, within: Duration, drained: bool) {
-        self.drained.store(drained, Ordering::Release);
+    /// Stops the writer after sealing the session registry and saving what is left, waiting
+    /// at most `within`. The next start keeps the observation floor only when `server_ok`
+    /// is true, sealing confirmed no tracked read remained open, and every pending read and
+    /// floor update saved cleanly.
+    pub(crate) async fn finish(mut self, within: Duration, server_ok: bool) {
+        self.server_ok.store(server_ok, Ordering::Release);
         self.stop.cancel();
         match tokio::time::timeout(within, &mut self.task).await {
             Ok(Ok(())) => {}
@@ -459,7 +461,7 @@ async fn write(
     unread: &Unread,
     sessions: &Sessions,
     stop: &CancellationToken,
-    drained: &AtomicBool,
+    server_ok: &AtomicBool,
 ) {
     loop {
         let job = unread.lock().next();
@@ -476,7 +478,10 @@ async fn write(
             }
         }
     }
-    // Everything that reads files has stopped: take the last finished reads and save all.
+    // Atomically refuse any future tracked read and verify none is still open before
+    // draining ended reads. When `reads_stopped` is true, every tracked read is in
+    // `take_ended` (or already noted) and none can follow.
+    let reads_stopped = sessions.seal_and_check_empty();
     drop(unread.take_ended(sessions, now_ms()));
     loop {
         let job = unread.lock().next();
@@ -486,14 +491,15 @@ async fn write(
             return;
         }
     }
-    if !drained.load(Ordering::Acquire) {
-        warn!(
-            reason = "open responses did not finish in time",
-            "{UNSAVED}"
-        );
+    if !server_ok.load(Ordering::Acquire) {
+        warn!(reason = "HTTP server exited with an error", "{UNSAVED}");
         return;
     }
-    // Every read is saved and none can follow: the next start may keep the floor.
+    if !reads_stopped {
+        warn!(reason = "open reads did not finish in time", "{UNSAVED}");
+        return;
+    }
+    // Every tracked read is saved and none can follow: the next start may keep the floor.
     let _permit = db.write_permit().await;
     if let Err(error) = db.write_config(&[], &[RECORDING_KEY]).await {
         warn!(reason = %error, "{UNSAVED}");
@@ -714,20 +720,20 @@ mod tests {
             "a start after a clean finish keeps the floor"
         );
 
-        // A connection still open at shutdown may have served an unrecorded read.
+        // An unexpected HTTP server error prevents clearing the recording marker.
         let saver =
             UnreadSaver::start(db.clone(), Arc::clone(&next), Arc::new(Sessions::default()));
         saver.finish(Duration::from_secs(10), false).await;
         let undrained = started(&db, false).await.expect("load");
         assert!(
             undrained.lock().floor > floor,
-            "a shutdown with an open connection starts over"
+            "a shutdown after an HTTP server error starts over"
         );
         keep_floor(true).await;
         let saver = UnreadSaver::start(db.clone(), undrained, Arc::new(Sessions::default()));
         saver.finish(Duration::from_secs(10), true).await;
         let next = started(&db, false).await.expect("load");
-        assert_eq!(next.lock().floor, floor, "a drained shutdown keeps it");
+        assert_eq!(next.lock().floor, floor, "a clean shutdown keeps it");
 
         // The config reads, but the marker cannot be saved: the start stops before any
         // read is recorded, so a later start may keep the floor.
@@ -765,6 +771,161 @@ mod tests {
             started(&db, false).await.is_err(),
             "no recording starts without the marker saved"
         );
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+
+    #[tokio::test]
+    async fn unread_finish_keeps_marker_while_a_read_stays_open_and_saves_ended_reads() {
+        use infinidysk_core::{BlobId, FileMeta, ItemKind, NzbFile, Segment, Segments, blob};
+        use infinidysk_db::Item;
+        use infinidysk_nntp::{Client, Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use infinidysk_stream::Budget;
+        use infinidysk_testkit::{LoopbackServer, post};
+        use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
+        use tokio::io::AsyncReadExt as _;
+
+        let data = vec![0x42_u8; 4096];
+        let articles = post("u", "f.mkv", &data, 4096);
+        let server = LoopbackServer::start(articles.clone()).await.unwrap();
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            TlsMode::Plain,
+            None,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let pool = Pool::new(
+            endpoint,
+            PoolConfig {
+                max_connections: 2,
+                pipeline_depth: 2,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            },
+            Downloads::new(4),
+        )
+        .unwrap();
+        let client = Arc::new(Client::new([Provider {
+            pool,
+            key: String::new(),
+            name: String::new(),
+            priority: 0,
+            backbone: None,
+        }]));
+
+        let path = std::env::temp_dir().join(format!("infinidysk-unread-{}.sqlite", ItemId::new()));
+        let db = Db::connect(&format!("sqlite:{}", path.display()))
+            .await
+            .expect("connect");
+        let content = db
+            .item_by_path("/content")
+            .await
+            .expect("query")
+            .expect("seeded");
+        let meta = FileMeta::Nzb(NzbFile {
+            segments: Segments {
+                items: vec![Segment {
+                    id: articles[0].message_id.clone(),
+                    size: 4096,
+                    fallbacks: Vec::new(),
+                }],
+                sizes_trusted: true,
+                ..Segments::default()
+            },
+            proof: None,
+        });
+        let blob_id = BlobId::new();
+        let encoded = blob::encode_meta(&meta).expect("encode");
+        let mut file = Item::child(&content, "f.mkv", ItemKind::NzbFile).expect("valid");
+        file.size = Some(4096);
+        file.meta_blob = Some(blob_id);
+        db.insert(std::slice::from_ref(&file), &[(blob_id, &encoded)])
+            .await
+            .expect("insert");
+
+        let floor = 1_000;
+        let reset_floor_state = async || {
+            let floor_str = floor.to_string();
+            db.write_config(&[(FLOOR_KEY, &floor_str)], &[RECORDING_KEY])
+                .await
+                .expect("write");
+        };
+        let origin = || Origin {
+            delivery: Delivery::WebDav,
+            client: "test".into(),
+            player: None,
+        };
+
+        // 1. Even with `server_ok = true`, an open tracked read keeps the marker set and
+        // sealing refuses further opens.
+        reset_floor_state().await;
+        let unread = started(&db, false).await.expect("start");
+        let vfs = Vfs::new(
+            db.clone(),
+            Arc::clone(&client),
+            Budget::new(64 * 1024),
+            64 * 1024,
+            "/mnt",
+        );
+        let handle = vfs
+            .open(&Node::Item(file.clone()), origin())
+            .await
+            .expect("open")
+            .expect("file");
+        let saver = UnreadSaver::start(db.clone(), Arc::clone(&unread), Arc::clone(vfs.sessions()));
+        saver.finish(Duration::from_secs(10), true).await;
+        assert!(
+            matches!(
+                vfs.open(&Node::Item(file.clone()), origin()).await,
+                Err(infinidysk_vfs::Error::ShuttingDown)
+            ),
+            "finish seals the session registry"
+        );
+        drop(handle);
+        let after_open = started(&db, false).await.expect("reload");
+        assert!(
+            after_open.lock().floor > floor,
+            "an open read at finish keeps the marker so the next start resets the floor"
+        );
+
+        // 2. When a qualifying read ends before finish, final accounting saves its read
+        // time from `take_ended`, seals the registry and clears the marker.
+        reset_floor_state().await;
+        let unread = started(&db, false).await.expect("start");
+        let vfs = Vfs::new(
+            db.clone(),
+            Arc::clone(&client),
+            Budget::new(64 * 1024),
+            64 * 1024,
+            "/mnt",
+        );
+        let mut handle = vfs
+            .open(&Node::Item(file.clone()), origin())
+            .await
+            .expect("open")
+            .expect("file");
+        let mut buf = [0_u8; 64]; // >= 1% of 4096 bytes -> qualifies as a read.
+        handle.read_exact(&mut buf).await.expect("read");
+        drop(handle);
+        let saver = UnreadSaver::start(db.clone(), Arc::clone(&unread), Arc::clone(vfs.sessions()));
+        saver.finish(Duration::from_secs(10), true).await;
+        let saved_stamp = db
+            .note_external_read(file.id, 1)
+            .await
+            .expect("query")
+            .expect("qualifying ended read was persisted");
+        assert!(saved_stamp > 1);
+        let next = started(&db, false).await.expect("reload");
+        assert_eq!(
+            next.lock().floor,
+            floor,
+            "clean finish with no open reads clears the marker and keeps the floor"
+        );
+
+        db.close().await;
         for suffix in ["", "-wal", "-shm"] {
             let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
         }
