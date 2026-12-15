@@ -299,6 +299,7 @@ impl Health {
         if !follow_up {
             return Ok(());
         }
+        let committed = next;
         next.next_check = routine;
         let mut retry = Recheck::None;
         // Pending work absorbs new damage. A job that found the release whole or repaired
@@ -324,8 +325,10 @@ impl Health {
         if wants_probe {
             self.db.request_media_probe(item.id, now).await?;
         }
+        // Only the schedule is restored, so a newer write (a playback report, a patch
+        // eviction) keeps its state and due time.
         self.db
-            .set_health_recheck(item.id, &next, Recheck::Deferred, retry)
+            .reschedule_health(item.id, &committed, next.next_check, retry)
             .await?;
         Ok(())
     }

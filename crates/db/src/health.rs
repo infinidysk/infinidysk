@@ -734,6 +734,42 @@ impl Db {
         Ok(())
     }
 
+    /// Replaces the retry date a committed step left on `id` with `next_check`, and its
+    /// deferred retry with `pending`. Only the schedule is written, and only while the
+    /// file still holds `committed`: its state, its retry date and its request revision.
+    /// A newer report, eviction or wake-up keeps its state and due time. Returns false
+    /// without writing when one came in.
+    pub async fn reschedule_health(
+        &self,
+        id: ItemId,
+        committed: &HealthStatus,
+        next_check: Option<i64>,
+        pending: Recheck,
+    ) -> Result<bool, Error> {
+        // A file without a retry date was not left one by the step, so it is not written.
+        let sql = "UPDATE items SET next_health_check = $2, \
+                   recheck_requested = CASE WHEN recheck_requested = $6 THEN $7 \
+                   ELSE recheck_requested END \
+                   WHERE id = $1 AND repair_request = $3 AND health_state = $4 \
+                   AND next_health_check = $5";
+        let changed = on!(self, pool => sqlx::query(sql)
+            .bind(id.0)
+            .bind(next_check)
+            .bind(committed.repair_request)
+            .bind(committed.state as i16)
+            .bind(committed.next_check)
+            .bind(Recheck::Deferred as i16)
+            .bind(pending as i16)
+            .execute(pool)
+            .await?
+            .rows_affected());
+        if changed == 0 {
+            return Ok(false);
+        }
+        self.notify(Change::Health);
+        Ok(true)
+    }
+
     /// Asks for a check of `id` ahead of its schedule; a more urgent pending reason wins.
     pub async fn request_recheck(&self, id: ItemId, reason: Recheck) -> Result<(), Error> {
         let sql = "UPDATE items SET recheck_requested = $2 \

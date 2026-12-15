@@ -184,6 +184,47 @@ pub(super) async fn first_checks(db: &Db) {
         (manual.recheck, manual.next_check),
         (Recheck::Deferred, Some(20))
     );
+
+    // A restored schedule replaces only the retry date its step left. A newer write that
+    // moved the date (an eviction, a wake-up) or the request revision keeps its schedule.
+    for stale in [
+        HealthStatus {
+            next_check: Some(19),
+            ..manual
+        },
+        HealthStatus {
+            repair_request: manual.repair_request - 1,
+            ..manual
+        },
+        HealthStatus {
+            state: HealthState::Healthy,
+            ..manual
+        },
+    ] {
+        assert!(
+            !db.reschedule_health(id, &stale, Some(99), Recheck::None)
+                .await
+                .expect("reschedule stale step")
+        );
+        assert_eq!(
+            db.health(id).await.expect("query").expect("stored").1,
+            manual
+        );
+    }
+    assert!(
+        db.reschedule_health(id, &manual, Some(99), Recheck::None)
+            .await
+            .expect("reschedule current step")
+    );
+    let (_, restored) = db.health(id).await.expect("query").expect("stored");
+    assert_eq!(
+        restored,
+        HealthStatus {
+            next_check: Some(99),
+            recheck: Recheck::None,
+            ..manual
+        }
+    );
 }
 
 #[tokio::test]
