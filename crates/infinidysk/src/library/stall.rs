@@ -874,6 +874,7 @@ async fn replay_waits_for_the_keys_that_recognize_an_equivalent_target() {
     assert!(source.is_symlink());
 
     f.library.store(KEYS_KEY, &keys).await;
+    f.library.publish_keys(&keys);
     let mut pass = f.pass().await;
     let replay = f
         .library
