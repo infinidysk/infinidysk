@@ -532,6 +532,11 @@ impl Sessions {
         self.lock().ops.clone()
     }
 
+    /// Whether any file session is open, without copying the session list.
+    pub fn has_open(&self) -> bool {
+        !self.lock().open.is_empty()
+    }
+
     pub fn open(&self) -> Vec<Arc<Session>> {
         self.lock().open.clone()
     }

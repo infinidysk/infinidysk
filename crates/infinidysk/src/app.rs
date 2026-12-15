@@ -492,6 +492,10 @@ pub async fn serve_with(
         &settings,
     ));
     queue.set_handoff(Arc::clone(&handoff) as _);
+    client.set_check_streaming({
+        let sessions = Arc::clone(vfs.sessions());
+        move || sessions.has_open()
+    });
     let analyzes = crate::probe::available(&boot.ffprobe).await;
     let worker = start_worker(&queue, health_rx.clone(), analyzes);
     let health = Health::new(db.clone(), Arc::clone(&client), arr_rx, health_rx)
@@ -1158,7 +1162,7 @@ fn gate_health(
     };
     let streaming = {
         let vfs = Arc::clone(vfs);
-        move || !vfs.sessions().open().is_empty()
+        move || vfs.sessions().has_open()
     };
     let in_use = {
         let vfs = Arc::clone(vfs);

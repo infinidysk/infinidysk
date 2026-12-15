@@ -2939,3 +2939,48 @@ async fn retired_idle_backup_budget_stays_tracked_for_in_flight_cascade() {
     .await
     .expect("new totals appear once the cascaded request finishes");
 }
+
+#[tokio::test]
+async fn import_checks_share_one_fifo_across_replacements_and_cancellation() {
+    use std::task::{Context, Waker};
+
+    let mut cx = Context::from_waker(Waker::noop());
+    let pools = |limit| {
+        let shared = Downloads::new(limit);
+        [
+            provider(1, 0, None, &shared),
+            provider(2, 0, None, &shared),
+            provider(3, 1, None, &Downloads::new(4)),
+        ]
+    };
+    let client = Client::new(pools(1));
+    let a = client.begin_import_checks();
+    let b = client.begin_import_checks();
+    let mut first = Box::pin(a.acquire());
+    let std::task::Poll::Ready(held) = first.as_mut().poll(&mut cx) else {
+        panic!("one slot should be available");
+    };
+    let mut next = Box::pin(b.acquire());
+    let mut last = Box::pin(a.acquire());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+
+    // Growth must grant the first waiter without waiting for an old slot.
+    client.replace(pools(2));
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+    let std::task::Poll::Ready(second) = next.as_mut().poll(&mut cx) else {
+        panic!("replacement did not wake the first waiter");
+    };
+    client.replace(pools(1));
+    drop(held);
+    assert!(last.as_mut().poll(&mut cx).is_pending());
+    drop(last);
+    let mut waiting = Box::pin(b.acquire());
+    assert!(waiting.as_mut().poll(&mut cx).is_pending());
+    drop(second);
+    // Cancel after the grant but before the waiter consumes it.
+    drop(waiting);
+    client.retire([]);
+    let mut recovery = Box::pin(a.acquire());
+    assert!(recovery.as_mut().poll(&mut cx).is_ready());
+}

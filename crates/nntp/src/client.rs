@@ -17,6 +17,9 @@ use crate::pool::{Command, Failure, Guarded, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
 use crate::{ArticleFuture, Error, Progress};
 
+mod checks;
+pub use checks::ImportChecks;
+
 /// Sees every body a request returns, with the message-id, who asked, and whether the
 /// caller had already left (the reply was drained to keep the connection in sync).
 pub type BodySink = Box<dyn Fn(&str, Workload, &Body, bool) + Send + Sync>;
@@ -52,6 +55,7 @@ pub struct Client {
     /// Requests work on a snapshot, so a swap never cuts off transfers in flight; the old
     /// pools close once their last request finishes.
     providers: RwLock<Arc<[Entry]>>,
+    checks: checks::Checks,
     /// Every provider ever configured; the index is its id.
     known: Mutex<Vec<Known>>,
     missing: Missing,
@@ -148,6 +152,7 @@ impl Client {
     pub fn new(providers: impl IntoIterator<Item = Provider>) -> Self {
         let client = Self {
             providers: RwLock::new(Arc::new([])),
+            checks: checks::Checks::default(),
             known: Mutex::default(),
             missing: Missing::default(),
             sink: Arc::default(),
@@ -227,6 +232,7 @@ impl Client {
             retire_budget(entry.provider.pool.admission());
         }
         drop(retired);
+        self.refresh_checks();
         previous
     }
 
@@ -398,6 +404,14 @@ impl Client {
         if providers.is_empty() {
             return None;
         }
+        Some(Self::sum_permits(
+            &Self::active_level(providers),
+            shared,
+            pool,
+        ))
+    }
+
+    fn active_level(providers: &[Entry]) -> Vec<&Entry> {
         // Snapshot eligibility once so a mid-call state change cannot pick a level
         // and then drop every provider on it.
         let mut active: Vec<&Entry> = Vec::with_capacity(providers.len());
@@ -414,9 +428,14 @@ impl Client {
                 active.push(entry);
             }
         }
-        if active.is_empty() {
-            return Some(0);
-        }
+        active
+    }
+
+    fn sum_permits(
+        active: &[&Entry],
+        shared: impl Fn(&Downloads) -> usize,
+        pool: impl Fn(&Pool) -> usize,
+    ) -> usize {
         let mut total = 0;
         let mut shared_groups: Vec<(*const Downloads, usize, usize)> = Vec::new();
         for entry in active {
@@ -438,7 +457,7 @@ impl Client {
         for (_, cap, group_sum) in shared_groups {
             total += group_sum.min(cap);
         }
-        Some(total)
+        total
     }
 
     /// Download permits not in use on the active priority level; `None` without providers.

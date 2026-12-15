@@ -692,12 +692,9 @@ async fn omitted_import_checks_and_member_reads_keep_distinct_posted_identities(
     ));
 }
 
-#[tokio::test]
-async fn a_full_check_fails_at_the_first_missing_video_segment() {
-    use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-    use infinidysk_testkit::LoopbackServer;
+fn check_client(server: &infinidysk_testkit::LoopbackServer, connections: usize) -> Arc<Client> {
+    use infinidysk_nntp::{Endpoint, Pool, PoolConfig, Provider, TlsMode};
 
-    let server = LoopbackServer::start(Vec::new()).await.unwrap();
     let endpoint = Endpoint::new(
         "127.0.0.1",
         server.addr().port(),
@@ -707,38 +704,41 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
     )
     .unwrap();
     let config = PoolConfig {
-        max_connections: 4,
+        max_connections: connections,
         pipeline_depth: 4,
         idle_timeout: Duration::from_secs(5),
         min_connections: 0,
     };
     let client = Client::new([Provider {
-        pool: Pool::new(endpoint, config, Downloads::new(32)).unwrap(),
+        pool: Pool::with_own_downloads(endpoint, config).unwrap(),
         key: "test".to_owned(),
         name: String::new(),
         priority: 0,
         backbone: None,
     }]);
-    let job = Arc::new(Job {
-        client: Arc::new(client),
-        source: None,
-        repair: false,
-        requests: Semaphore::new(CONCURRENCY),
-        progress: Arc::new(Progress::default()),
-        blocklist: Vec::new(),
-        bodies: Mutex::default(),
-        password: None,
-        keys: Mutex::default(),
-        waits: Mutex::default(),
-        inspection: None,
-    });
-    let output = Output {
+    Arc::new(client)
+}
+
+fn check_job(client: &Arc<Client>) -> Arc<Job> {
+    job(
+        client,
+        &Rules::default(),
+        None,
+        Arc::default(),
+        None,
+        None,
+        false,
+    )
+}
+
+fn sample_output(prefix: &str, count: usize) -> Output {
+    Output {
         path: vec!["media.mkv".to_owned()],
         meta: FileMeta::Nzb(NzbFile {
             segments: Segments {
-                items: (0..200)
+                items: (0..count)
                     .map(|index| Segment {
-                        id: format!("missing-{index}@loopback"),
+                        id: format!("{prefix}-{index}@loopback"),
                         size: 1000,
                         ..Segment::default()
                     })
@@ -749,13 +749,170 @@ async fn a_full_check_fails_at_the_first_missing_video_segment() {
             proof: None,
         }),
         origin: POSTED,
-    };
+    }
+}
 
+#[tokio::test]
+async fn a_full_check_fails_at_the_first_missing_video_segment() {
+    let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();
+    let job = check_job(&check_client(&server, 4));
+    let output = sample_output("missing", 200);
     let error = check_articles(&job, vec![output], 100).await.unwrap_err();
     assert!(matches!(&error, Error::Missing(_)), "{error}");
     assert_eq!(error.to_string(), missing("media.mkv").to_string());
     let issued = job.progress.issued.load(Ordering::Relaxed);
-    assert!(issued > 0 && issued <= CONCURRENCY as u64, "{issued}");
+    assert!(issued > 0 && issued <= 12, "{issued}");
+}
+
+#[tokio::test]
+async fn a_late_import_gets_a_turn_while_playback_bypasses_the_check_window() {
+    use infinidysk_nntp::Workload;
+    use infinidysk_testkit::{LoopbackServer, post};
+
+    tokio::time::timeout(Duration::from_secs(10), async {
+        let server = LoopbackServer::start(
+            post("long", "media.mkv", &[1; 50], 1)
+                .into_iter()
+                .chain(post("short", "media.mkv", &[2; 1], 1)),
+        )
+        .await
+        .unwrap();
+        let client = check_client(&server, 50);
+        client.prewarm(50).await;
+        let mut holds: Vec<_> = (0..50)
+            .map(|i| server.hold_stat(&format!("long-{i}@loopback")))
+            .collect();
+        let long = check_job(&client);
+        let task = tokio::spawn({
+            let job = Arc::clone(&long);
+            async move { check_articles(&job, vec![sample_output("long", 50)], 100).await }
+        });
+        for (arrived, _) in &mut holds[..42] {
+            arrived.await.unwrap();
+        }
+        assert_eq!(long.progress.issued.load(Ordering::Relaxed), 42);
+        assert_eq!(long.requests.available_permits(), CONCURRENCY);
+        assert_eq!(client.background_free_permits(), Some(196 - 42));
+        assert!(!long.progress.only_waiting_for_check());
+        let short = check_job(&client);
+        let mut check = Box::pin(check_articles(&short, vec![sample_output("short", 1)], 100));
+        assert!(futures_util::poll!(&mut check).is_pending());
+        assert!(short.progress.only_waiting_for_check());
+        assert_eq!(short.progress.issued.load(Ordering::Relaxed), 0);
+        let body = client
+            .body("short-0@loopback", Workload::Stream, None)
+            .await
+            .unwrap();
+        assert_eq!(body.data.as_ref(), &[2]);
+        client
+            .stat("short-0@loopback", Workload::Health, None)
+            .await
+            .unwrap();
+
+        // The long job already had one refill queued before the short job.
+        let (arrived, release) = holds.remove(42);
+        holds.remove(0).1.send(()).unwrap();
+        arrived.await.unwrap();
+        assert!(futures_util::poll!(&mut check).is_pending());
+        holds.remove(0).1.send(()).unwrap();
+        assert_eq!(check.await.unwrap().len(), 1);
+        assert!(!short.progress.only_waiting_for_check());
+        assert!(!task.is_finished());
+        task.abort();
+        assert!(task.await.unwrap_err().is_cancelled());
+        assert!(!long.progress.only_waiting_for_check());
+        assert_ne!(client.background_free_permits(), Some(196));
+        drop(release);
+        drop(holds);
+        while client.background_free_permits() != Some(196) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn a_wide_sample_still_bounds_local_repair_reads() {
+    let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();
+    let client = check_client(&server, 50);
+    let gate = Arc::new(Semaphore::new(0));
+    client.set_repairs(Box::new({
+        let gate = Arc::clone(&gate);
+        move |_| {
+            let gate = Arc::clone(&gate);
+            Some(Box::pin(async move {
+                let _permit = gate.acquire().await.unwrap();
+                Ok(Some(infinidysk_nntp::Body {
+                    announced: 1,
+                    data: Bytes::from_static(&[1]),
+                    offset: 0,
+                    file_size: 1,
+                    part: None,
+                    total: None,
+                }))
+            }))
+        }
+    }));
+    let job = check_job(&client);
+    let mut check = Box::pin(check_articles(
+        &job,
+        vec![sample_output("repaired", 50)],
+        100,
+    ));
+    assert!(futures_util::poll!(&mut check).is_pending());
+    assert_eq!(job.progress.issued.load(Ordering::Relaxed), 42);
+    assert!(!job.progress.only_waiting_for_check());
+    assert_eq!(job.requests.available_permits(), 0);
+    gate.add_permits(1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(job.progress.answered(), 50);
+    assert_eq!(server.stat_commands(), 0);
+}
+
+#[tokio::test]
+async fn repair_errors_keep_the_first_sample_error_and_the_retry_policy() {
+    use infinidysk_nntp::Error as E;
+    let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();
+    let client = check_client(&server, 50);
+    let first = Arc::new(Semaphore::new(0));
+    client.set_repairs(Box::new({
+        let first = Arc::clone(&first);
+        move |key| {
+            let wait = Arc::clone(&first);
+            let quota = matches!(
+                key,
+                infinidysk_nntp::RepairKey::Article("sample-1@loopback")
+            );
+            Some(Box::pin(async move {
+                if quota {
+                    return Err(E::QuotaExhausted);
+                }
+                let _permit = wait.acquire().await.unwrap();
+                Err(E::DamagedRepair(0))
+            }))
+        }
+    }));
+    let job = check_job(&client);
+    let mut check = Box::pin(check_articles(&job, vec![sample_output("sample", 2)], 100));
+    assert!(futures_util::poll!(&mut check).is_pending());
+    assert_eq!(job.progress.answered(), 1);
+    first.add_permits(1);
+    assert!(matches!(
+        tokio::time::timeout(Duration::from_secs(5), check)
+            .await
+            .unwrap(),
+        Err(Error::Retry(E::DamagedRepair(0)))
+    ));
+    assert_eq!(job.progress.answered(), 1 + STAT_ATTEMPTS as u64);
+    assert_eq!(server.stat_commands(), 0);
 }
 
 #[tokio::test]
@@ -1026,4 +1183,39 @@ async fn join_all_admits_a_bounded_window_and_keeps_order() {
     until(|| started.load(Ordering::SeqCst) >= WINDOW).await;
     task.abort();
     until(|| dropped.load(Ordering::SeqCst) == started.load(Ordering::SeqCst)).await;
+}
+
+#[tokio::test]
+async fn a_stream_opening_shrinks_the_window_before_the_next_handoff() {
+    use std::sync::atomic::AtomicBool;
+
+    let server = infinidysk_testkit::LoopbackServer::start([]).await.unwrap();
+    let client = check_client(&server, 50);
+    let playing = Arc::new(AtomicBool::new(false));
+    client.set_check_streaming({
+        let playing = Arc::clone(&playing);
+        move || playing.load(Ordering::Relaxed)
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let checks = client.begin_import_checks();
+        let mut slots = Vec::new();
+        for _ in 0..42 {
+            slots.push(checks.acquire().await);
+        }
+        let mut next = Box::pin(checks.acquire());
+        assert!(futures_util::poll!(&mut next).is_pending());
+        playing.store(true, Ordering::Relaxed);
+        slots.truncate(16);
+        assert!(futures_util::poll!(&mut next).is_pending());
+        slots.truncate(15);
+        slots.push(next.await);
+        playing.store(false, Ordering::Relaxed);
+        slots.truncate(15);
+        for _ in 15..42 {
+            slots.push(checks.acquire().await);
+        }
+        assert!(futures_util::poll!(Box::pin(checks.acquire())).is_pending());
+    })
+    .await
+    .unwrap();
 }
