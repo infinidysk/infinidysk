@@ -1613,7 +1613,7 @@
     "pin": "Pin to disk cache",
     "pinned": "Pinned",
     "pinning": "Pinning",
-    "progress": "{{percent, number}}%",
+    "progress": "{{percent}}%",
     "queued": "Queued",
     "retry": "Retry",
     "settings": "Open Performance settings",

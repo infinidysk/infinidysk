@@ -8,9 +8,9 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { api, body, type Schemas } from "./api/client";
-import { bytes, stamp } from "./format";
+import { bytes, fixed, stamp } from "./format";
 import type { MessageKey } from "./i18n";
-import { Failure, Loading, PAGE, Pager, Status } from "./ui";
+import { Failure, Field, Loading, PAGE, Pager, Status } from "./ui";
 
 const labels: Record<Schemas["PinState"], MessageKey> = {
   unpinned: "pins.unpinned",
@@ -64,12 +64,12 @@ export function FilePin({ id }: { id: string }) {
         {value && <PinBadge state={value.state} />}
         {value?.state === "pinning" && value.segments_total > 0 && (
           <span className="text-muted-foreground tabular-nums" aria-live="polite">
-            {t("pins.progress", { percent: Math.floor(value.segments_ready * 100 / value.segments_total) })}
+            {t("pins.progress", { percent: fixed(Math.floor(value.segments_ready * 100 / value.segments_total)) })}
           </span>
         )}
       </div>
       {query.isPending && <Loading />}
-      {query.isError && <Failure error={query.error} />}
+      {query.isError && <div lang="en"><Failure error={query.error} /></div>}
       {value && (
         <>
           <p className="text-muted-foreground">{t("pins.hint")}</p>
@@ -104,24 +104,25 @@ export function FilePin({ id }: { id: string }) {
                   <SelectItem value="custom">{t("pins.custom")}</SelectItem>
                 </SelectContent>
               </Select>
-              {period === "custom" && (
-                <label className="flex items-center gap-2">
-                  <Input type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
-                    aria-invalid={!valid} onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
-                  {t("pins.unit")}
-                </label>
-              )}
-              <Button size="sm" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
+              <Button size="sm" variant="outline" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
                 <Pin />{value.sources.length ? t("pins.keep") : t("pins.pin")}
               </Button>
             </div>
           )}
-          {!manual && !valid && <p role="alert" className="text-destructive">{t("pins.invalid")}</p>}
+          {!manual && period === "custom" && (
+            <Field id={`pin-days-${id}`} label={t("pins.custom")} error={valid ? undefined : t("pins.invalid")}>
+              <span className="flex items-center gap-2">
+                <Input id={`pin-days-${id}`} type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
+                  onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
+                {t("pins.unit")}
+              </span>
+            </Field>
+          )}
         </>
       )}
       {change.isError && (
         <div role="alert" className="space-y-1">
-          <Failure error={change.error} />
+          <div lang="en"><Failure error={change.error} /></div>
           <Link className="text-primary inline-flex min-h-6 items-center underline" to="/settings/performance">{t("pins.settings")}</Link>
         </div>
       )}
@@ -156,21 +157,21 @@ export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
             <DialogDescription>{t("pins.list_hint")}</DialogDescription>
           </DialogHeader>
           {page.isPending && <Loading />}
-          {page.isError && <Failure error={page.error} />}
+          {page.isError && <div lang="en"><Failure error={page.error} /></div>}
           {page.data && (
             <>
               {!page.data.entries.length && <p className="text-muted-foreground">{t("pins.empty")}</p>}
               <div className="max-h-[50dvh] divide-y overflow-y-auto">
                 {page.data.entries.map((pin) => (
                   <Link key={pin.item_id} to={`/explorer?item=${pin.item_id}`} className="flex flex-wrap items-center gap-2 py-3 text-sm hover:underline">
-                    <span className="min-w-0 flex-1 break-words">{pin.path}</span>
+                    <span className="min-w-0 flex-1 font-mono break-words">{pin.path}</span>
                     <PinBadge state={pin.state} />
                   </Link>
                 ))}
               </div>
-              <Pager offset={offset} more={offset + PAGE < page.data.total} onChange={setOffset} />
             </>
           )}
+          <Pager offset={offset} more={page.data != null && offset + PAGE < page.data.total} onChange={setOffset} />
         </DialogContent>
       </Dialog>
     </div>
