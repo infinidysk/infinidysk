@@ -8,10 +8,11 @@ use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
 use infinidysk_db::{Db, HealthStatus, Item, now_ms};
 use infinidysk_nntp::Client;
 use sha2::{Digest as _, Sha256};
+use tracing::info;
 
 use super::{
-    Config, ConversionError, Error, MAX_META_BYTES, Survey, codec, convert, is_safe_component,
-    read_regular_limited, survey,
+    Config, ConversionError, Error, MAX_META_BYTES, Survey, codec, convert, read_regular_limited,
+    survey,
 };
 use crate::writer::{Imported, ItemBatch, Progress, Stage};
 
@@ -163,6 +164,7 @@ impl Install {
         let mut batch = ItemBatch::default();
         let root = db.item(ItemId::CONTENT).await?.ok_or(Error::NoContent)?;
         let mut dirs = HashMap::new();
+        let mut mapped = HashSet::new();
         progress(Progress::at(Stage::Files, 0, total));
         for (id, job) in &self.manifest.jobs {
             let source = self.manifest.root.clone();
@@ -184,14 +186,16 @@ impl Install {
                     result.files += 1;
                     continue;
                 }
-                let category = if file.category.is_empty() {
-                    "uncategorized"
-                } else {
-                    &file.category
-                };
-                if !is_safe_component(category) {
-                    result.skip(legacy, "invalid category".into());
-                    continue;
+                let category = destination_category(&file.category);
+                if category != file.category
+                    && !file.category.is_empty()
+                    && mapped.insert(file.category.clone())
+                {
+                    info!(
+                        from = %file.category,
+                        to = %category,
+                        "Decypharr category mapped to a single content folder"
+                    );
                 }
                 let converted =
                     match convert::convert_counted(src, client, &mut result.fetched).await {
@@ -208,7 +212,7 @@ impl Install {
                         }
                     };
                 let mut parent = root.clone();
-                for name in [category, file.folder.as_str()] {
+                for name in [category.as_str(), file.folder.as_str()] {
                     let path = format!("{}/{name}", parent.path);
                     if let Some(dir) = dirs.get(&path) {
                         parent = Item::clone(dir);
@@ -266,5 +270,24 @@ impl Install {
             progress(Progress::counting(Stage::Finishing));
         }
         Ok(result)
+    }
+}
+
+/// The `/content` folder for a Decypharr category. A nested label such as `tv/hd` becomes
+/// `tv_hd`, the folder the queue gives the same SAB category, so its files still import.
+fn destination_category(category: &str) -> String {
+    infinidysk_queue::names::sanitize(category).unwrap_or_else(|| "uncategorized".to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::destination_category;
+
+    #[test]
+    fn nested_and_empty_categories_map_to_one_safe_folder() {
+        assert_eq!(destination_category("tv"), "tv");
+        assert_eq!(destination_category("tv/hd"), "tv_hd");
+        assert_eq!(destination_category(""), "uncategorized");
+        assert_eq!(destination_category(".."), "uncategorized");
     }
 }
