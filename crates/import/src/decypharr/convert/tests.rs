@@ -250,7 +250,7 @@ async fn estimated_full_articles_are_corrected_for_short_and_uniform_posts() {
             .unwrap();
         let source = file("media", slices);
         let meta = convert(&source, &loopback_client(&server)).await.unwrap();
-        assert_eq!(server.body_commands(), 2);
+        assert_eq!(server.body_commands(), slices.len());
         playback(&server, &meta, posted, &[P, length - 1000]).await;
     }
 }
@@ -271,13 +271,17 @@ async fn variable_articles_play_across_measured_plain_and_archive_boundaries() {
         )
     });
     let server = LoopbackServer::start(articles).await.unwrap();
-    for (kind, start, end) in [("rar", 100, 401), ("media", 0, 1000)] {
+    for (kind, start, end, sizes) in [
+        ("rar", 100, 401, [4096, 4200, 3992]),
+        ("media", 0, 1000, [4096, 4200, 3992]),
+        ("media", 0, 1000, [4000; 3]),
+    ] {
         let source = file(
             kind,
             &[
-                (1, "a-0", start, 4096 - start),
-                (2, "a-1", 0, 4200),
-                (3, "a-2", 0, 3992),
+                (1, "a-0", start, sizes[0] - start),
+                (2, "a-1", 0, sizes[1]),
+                (3, "a-2", 0, sizes[2]),
                 (4, "a-3", 0, end),
             ],
         );

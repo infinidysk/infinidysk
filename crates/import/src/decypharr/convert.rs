@@ -110,22 +110,24 @@ impl<'a> Probes<'a> {
             ));
         }
 
-        // Only repeated, uniform plain sizes corroborated by the tail can
-        // supply the first article without a probe.
-        let (offset, stride) = if plain
-            && !measure_all
-            && body.len() >= 2
-            && last.bytes <= first.bytes
-            && (body.len() as u64).checked_mul(u64::from(first.bytes)) == Some(tail.offset)
-        {
-            (0, first.bytes)
-        } else {
-            let head = self.get(first.id).await?;
-            if head.file_size != tail.file_size || (plain && head.offset != 0) {
-                return Err(Invalid("inconsistent posted article headers"));
-            }
-            (head.offset, head.len)
-        };
+        // If the tail disproves a uniform estimate, the measured head alone
+        // cannot establish the remaining boundaries.
+        let measure_all = measure_all
+            || (plain
+                && (body.len() as u64).checked_mul(u64::from(first.bytes)) != Some(tail.offset));
+        if measure_all && run.len() > MAX_PROBES {
+            return Err(ConversionError::ProbeLimit);
+        }
+        let (offset, stride) =
+            if plain && !measure_all && body.len() >= 2 && last.bytes <= first.bytes {
+                (0, first.bytes)
+            } else {
+                let head = self.get(first.id).await?;
+                if head.file_size != tail.file_size || (plain && head.offset != 0) {
+                    return Err(Invalid("inconsistent posted article headers"));
+                }
+                (head.offset, head.len)
+            };
         let mut segments = Segments {
             sizes_trusted: true,
             ..Segments::default()

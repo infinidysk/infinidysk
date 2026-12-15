@@ -182,7 +182,7 @@ pub(super) enum Run<'a> {
 }
 
 /// Both callers validate the entire file before any provider work. The estimate
-/// counts distinct required articles. A bad plain stride may need one more.
+/// counts distinct required articles. A bad plain stride can require the entire run.
 pub(super) struct Plan<'a> {
     pub(super) runs: Vec<Run<'a>>,
     estimated_probes: u64,
