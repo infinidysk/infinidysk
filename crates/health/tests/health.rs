@@ -337,6 +337,11 @@ async fn a_degraded_item_queues_par2_without_asking_arr_to_replace_it() {
     assert!(health.step().await.unwrap());
     let (_, status) = db.health(item.id).await.unwrap().unwrap();
     assert_eq!(status.state, HealthState::Degraded);
+    assert_eq!(
+        status.recheck,
+        Recheck::None,
+        "the queued job clears the retry kept until it was requested"
+    );
     assert!(calls.0.lock().unwrap().is_empty());
     assert_eq!(
         db.par2_result(infinidysk_db::repair::Owner::Item(item.id), false)

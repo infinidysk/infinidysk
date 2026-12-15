@@ -256,6 +256,20 @@ impl Health {
         // A file that passes needs no repair, so the repair it had (none was asked for
         // since this check read the file) has ended.
         let passed = matches!(kept, Some(HealthResult::Healthy | HealthResult::Degraded));
+        let wants_par2 =
+            passed && next.state == HealthState::Degraded && self.par2 && settings.auto_repair;
+        let wants_probe = passed
+            && settings.media_probe
+            && self.analyzer.is_some()
+            && media::is_analyzable(&item.name)
+            && wants_analysis(&probe);
+        // Follow-up work is requested only once the verdict commits, so a superseded check
+        // requests none. Until it is requested the verdict keeps a retry, so a failed
+        // request brings the check back, also with routine checks off.
+        let follow_up = wants_par2 || wants_probe;
+        if follow_up {
+            pending = Recheck::Deferred;
+        }
         let finish = Finish {
             metadata,
             check: history.as_ref(),
@@ -272,37 +286,36 @@ impl Health {
         }
         self.count(counter);
         self.log_check(item, &outcome, next.state, history.as_ref());
-        if passed {
-            // Pending work absorbs new damage. A job that found the release whole or
-            // repaired it before this check began cannot have covered what it found.
-            if next.state == HealthState::Degraded && self.par2 && settings.auto_repair {
-                let owner = infinidysk_db::repair::Owner::Item(item.id);
-                let requested = match self.db.par2_result(owner, false).await? {
-                    Some(job) if matches!(job.state, 2 | 3) && job.updated_at < started => {
-                        self.db.retry_par2(job.claim(), now).await.map(drop)
-                    }
-                    Some(_) => Ok(()),
-                    None => self.db.request_par2(owner, false, now).await.map(drop),
-                };
-                match requested {
-                    Ok(()) => {}
-                    Err(infinidysk_db::Error::RepairQueueFull) => {
-                        next.next_check = Some(now + MINUTE_MS);
-                        self.db
-                            .set_health_recheck(item.id, &next, Recheck::None, Recheck::Deferred)
-                            .await?;
-                    }
-                    Err(error) => return Err(error.into()),
+        if !follow_up {
+            return Ok(());
+        }
+        let mut retry = Recheck::None;
+        // Pending work absorbs new damage. A job that found the release whole or repaired
+        // it before this check began cannot have covered what it found.
+        if wants_par2 {
+            let owner = infinidysk_db::repair::Owner::Item(item.id);
+            let requested = match self.db.par2_result(owner, false).await? {
+                Some(job) if matches!(job.state, 2 | 3) && job.updated_at < started => {
+                    self.db.retry_par2(job.claim(), now).await.map(drop)
                 }
-            }
-            if settings.media_probe
-                && self.analyzer.is_some()
-                && media::is_analyzable(&item.name)
-                && wants_analysis(&probe)
-            {
-                self.db.request_media_probe(item.id, now).await?;
+                Some(_) => Ok(()),
+                None => self.db.request_par2(owner, false, now).await.map(drop),
+            };
+            match requested {
+                Ok(()) => {}
+                Err(infinidysk_db::Error::RepairQueueFull) => {
+                    next.next_check = Some(now + MINUTE_MS);
+                    retry = Recheck::Deferred;
+                }
+                Err(error) => return Err(error.into()),
             }
         }
+        if wants_probe {
+            self.db.request_media_probe(item.id, now).await?;
+        }
+        self.db
+            .set_health_recheck(item.id, &next, Recheck::Deferred, retry)
+            .await?;
         Ok(())
     }
 
