@@ -3472,29 +3472,48 @@ mod tests {
         Some((admin, admin_url, name, connection))
     }
 
-    /// `pairs` plus the process's `PGPASSWORD` and the password file SQLx would read, so
-    /// the importer authenticates like SQLx does when the test URL has no password. A URL
-    /// password still wins: the connection string's `Password` key comes first in the
+    /// `pairs` plus the process's `PGPASSWORD` and the password files `SQLx` would read,
+    /// so the importer authenticates like `SQLx` does when the test URL has no password. A
+    /// URL password still wins: the connection string's `Password` key comes first in the
     /// importer.
     ///
-    /// Like SQLx, a `PGPASSFILE` that names no file falls back to `~/.pgpass`, and a
-    /// missing file is skipped. The file goes in as `PGPASSFILE`, never as `HOME`: `HOME`
-    /// would also turn on the importer's default `~/.postgresql` client certificate,
-    /// which SQLx does not use.
-    fn vars_with_pg_auth(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+    /// `SQLx` reads `PGPASSFILE` first and falls back to `~/.pgpass` when that file is
+    /// missing, unreadable or has no matching line. The importer reads one file, so both
+    /// are copied, in that order, into one file in `dir`: the first matching line wins in
+    /// both. The file goes in as `PGPASSFILE`, never as `HOME`: `HOME` would also turn on
+    /// the importer's default `~/.postgresql` client certificate, which `SQLx` does not use.
+    fn vars_with_pg_auth(dir: &std::path::Path, pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+
         let mut out = vars(pairs);
         if let Ok(value) = std::env::var("PGPASSWORD") {
             out.push(("PGPASSWORD".to_owned(), value));
         }
-        let passfile = std::env::var_os("PGPASSFILE")
-            .map(std::path::PathBuf::from)
-            .filter(|path| path.is_file())
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(|home| std::path::PathBuf::from(home).join(".pgpass"))
-                    .filter(|path| path.is_file())
-            });
-        if let Some(path) = passfile {
+        let files = [
+            std::env::var_os("PGPASSFILE").map(std::path::PathBuf::from),
+            std::env::var_os("HOME").map(|home| std::path::PathBuf::from(home).join(".pgpass")),
+        ];
+        let mut combined = String::new();
+        for text in files
+            .into_iter()
+            .flatten()
+            .filter_map(|path| std::fs::read_to_string(path).ok())
+        {
+            combined.push_str(text.trim_start_matches('\u{feff}'));
+            if !combined.ends_with('\n') {
+                combined.push('\n');
+            }
+        }
+        if !combined.is_empty() {
+            let path = dir.join("test.pgpass");
+            std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .and_then(|mut file| file.write_all(combined.as_bytes()))
+                .unwrap();
             out.push(("PGPASSFILE".to_owned(), path.display().to_string()));
         }
         out
@@ -3521,11 +3540,14 @@ mod tests {
         let dir = v1_dir();
         // The cache folder this import checks; a 1.x mount at /config/cache does not hold it.
         let cache = dir.join("cache").display().to_string();
-        let vars = vars_with_pg_auth(&[
-            ("DATABASE_PROVIDER", "postgres"),
-            ("DATABASE_CONNECTION_STRING", &connection),
-            ("MOUNT_DIR", "/config/cache"),
-        ]);
+        let vars = vars_with_pg_auth(
+            &dir,
+            &[
+                ("DATABASE_PROVIDER", "postgres"),
+                ("DATABASE_CONNECTION_STRING", &connection),
+                ("MOUNT_DIR", "/config/cache"),
+            ],
+        );
         let target = format!("infinidysk_test_{}", uuid::Uuid::new_v4().simple());
         let target_url = crate::database::test_postgres_url(&admin_url, &target);
         sqlx::query(sqlx::AssertSqlSafe(format!("CREATE DATABASE {target}")))
@@ -3614,10 +3636,13 @@ mod tests {
             };
             let dir = v1_dir();
             let cache = dir.join("cache").display().to_string();
-            let vars = vars_with_pg_auth(&[
-                ("DATABASE_PROVIDER", "postgres"),
-                ("DATABASE_CONNECTION_STRING", &connection),
-            ]);
+            let vars = vars_with_pg_auth(
+                &dir,
+                &[
+                    ("DATABASE_PROVIDER", "postgres"),
+                    ("DATABASE_CONNECTION_STRING", &connection),
+                ],
+            );
             let db = Db::connect("sqlite::memory:").await.unwrap();
             let review = || async {
                 let config: HashMap<String, String> =
