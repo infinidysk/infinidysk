@@ -56,6 +56,7 @@ pub struct Survey {
     pub default_download_action: String,
     pub url_base: String,
     pub strm_enabled: bool,
+    pub strm_ready: bool,
     pub strm_delivery_mode: String,
     pub debrid_accounts: u64,
     pub providers: ProviderCatalogSummary,
@@ -178,6 +179,7 @@ enum EntrySlot {
 }
 
 struct PendingFile {
+    file_id: String,
     category: String,
     added: i64,
     folder: String,
@@ -241,6 +243,7 @@ pub(super) fn survey_blocking(
         default_download_action: config.default_download_action().to_owned(),
         url_base: config.url_base.clone(),
         strm_enabled: config.strm.enabled,
+        strm_ready: config.strm_active() && config.can_sign_streams(),
         strm_delivery_mode: config.strm.delivery_mode.clone(),
         debrid_accounts: u64::try_from(config.debrids.len()).unwrap_or(u64::MAX),
         providers: config.provider_catalog_summary(),
@@ -466,6 +469,7 @@ pub(super) fn survey_blocking(
                 .entry(rec.entry.info_hash.clone())
                 .or_default()
                 .push(PendingFile {
+                    file_id: entry_file.id.clone(),
                     folder: folder.to_owned(),
                     filename: filename.to_owned(),
                     size: file_size,
@@ -525,7 +529,7 @@ pub(super) fn survey_blocking(
     Ok(s)
 }
 
-fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
+pub(super) fn read_config(root_canon: &Path, path: &Path) -> Result<Config, Error> {
     let bytes =
         read_regular_limited(root_canon, path, MAX_CONFIG_BYTES).map_err(|e| match e.kind() {
             std::io::ErrorKind::NotFound => Error::NoConfig(path.to_owned()),
@@ -870,6 +874,8 @@ fn classify_job(
                 job_id,
                 digest,
                 Candidate {
+                    file_id: pending.file_id.clone(),
+                    filename: pending.filename.clone(),
                     index,
                     folder: pending.folder.clone(),
                     category: category.clone(),
@@ -1197,9 +1203,11 @@ impl fmt::Display for Survey {
                 "direct mount mode (action=none) detected: switch to symlinks before migrating",
             );
         }
-        if self.strm_enabled {
+        if self.strm_enabled && !self.strm_ready {
+            notes.push("STRM export needs the original signing secret, export path and a valid URL base in config.json");
+        } else if self.strm_ready {
             notes.push(
-                "STRM export is enabled: STRM cutover is not yet supported by symlink migration",
+                "STRM export is enabled. Use a separate writable copy of the export as a library folder. Check the source signing key and URL base before cutover.",
             );
         }
         if custom_url_base_of(&self.url_base).is_some() {

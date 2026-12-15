@@ -11,7 +11,9 @@ mod config;
 mod convert;
 mod meta;
 mod proto;
+mod strm;
 mod survey;
+pub use strm::rollback_config;
 
 use std::fs::File as FsFile;
 use std::io::Read as _;
@@ -37,6 +39,10 @@ pub enum Error {
     Write(#[from] infinidysk_db::Error),
     #[error("encoding a metadata blob: {0}")]
     Blob(#[from] infinidysk_core::blob::Error),
+    #[error(
+        "Decypharr STRM requires a valid URL base, the original signing secret and unique job/file IDs in the snapshot"
+    )]
+    Streams,
     #[error("Decypharr metadata changed during import. Restore the stopped source and retry")]
     Changed,
     #[error("the destination content folder is missing")]

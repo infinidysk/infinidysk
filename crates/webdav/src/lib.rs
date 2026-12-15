@@ -5,6 +5,8 @@
 //! files whose body is the link target.
 
 mod body;
+mod decypharr;
+pub use decypharr::DecypharrStreams;
 
 use std::fmt::Write as _;
 use std::future::Future as _;
@@ -80,6 +82,7 @@ pub const ALTMOUNT_RETIRED_BIT: u64 = 1 << 63;
 /// counts each served request so the route can retire once unused.
 #[derive(Clone, Debug)]
 pub struct AltmountStrm {
+    pub decypharr: Option<Arc<DecypharrStreams>>,
     pub key_hashes: Vec<String>,
     pub uses: Arc<AtomicU64>,
 }
@@ -407,6 +410,9 @@ async fn altmount_stream(
     let Some(strm) = dav.access().altmount_strm.clone() else {
         return StatusCode::NOT_FOUND.into_response();
     };
+    if strm.decypharr.is_some() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     let params = parse_altmount_stream_query(uri.query().unwrap_or(""));
     let allowed = params
         .download_key
@@ -418,14 +424,44 @@ async fn altmount_stream(
     if params.paths.is_empty() {
         return StatusCode::BAD_REQUEST.into_response();
     }
+    serve_imported(
+        state,
+        method,
+        &headers,
+        &extensions,
+        strm,
+        ImportedTarget::Paths(params.paths),
+    )
+    .await
+}
+
+enum ImportedTarget {
+    Paths(Vec<String>),
+    Item(infinidysk_core::ItemId),
+}
+
+async fn serve_imported(
+    state: RouterState,
+    method: Method,
+    headers: &HeaderMap,
+    extensions: &Extensions,
+    strm: AltmountStrm,
+    target: ImportedTarget,
+) -> Response {
+    let dav = &state.dav;
     let head = method == Method::HEAD;
     let lookup = async {
-        for candidate in &params.paths {
-            if let Some(node) = dav.vfs.lookup_legacy_stream(candidate).await? {
-                return Ok(Some(node));
+        match target {
+            ImportedTarget::Item(item) => resolve(&dav.vfs, &format!("/{}", item.ids_path())).await,
+            ImportedTarget::Paths(paths) => {
+                for candidate in &paths {
+                    if let Some(node) = dav.vfs.lookup_legacy_stream(candidate).await? {
+                        return Ok(Some(node));
+                    }
+                }
+                Ok(None)
             }
         }
-        Ok(None)
     };
     let Some(resolved) = unless_stopped(&state.shutdown, head, lookup).await else {
         return shutting_down_response();
@@ -444,11 +480,11 @@ async fn altmount_stream(
     if !admitted {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let client = client(&headers, peer(&extensions), &dav.access().trusted_proxies);
+    let client = client(headers, peer(extensions), &dav.access().trusted_proxies);
     get(
         &dav.vfs,
         &node,
-        &headers,
+        headers,
         head,
         None,
         client,
@@ -534,6 +570,25 @@ fn decode_form(value: &str) -> Option<String> {
 
 async fn dav(State(state): State<RouterState>, request: Request) -> Response {
     let dav = &state.dav;
+    if matches!(*request.method(), Method::GET | Method::HEAD)
+        && request.uri().path().contains("/stream/")
+    {
+        let strm = dav.access().altmount_strm.clone();
+        if let Some(strm) = strm
+            && let Some(streams) = &strm.decypharr
+            && let Some(item) = streams.resolve(request.uri())
+        {
+            return serve_imported(
+                state,
+                request.method().clone(),
+                request.headers(),
+                request.extensions(),
+                strm,
+                ImportedTarget::Item(item),
+            )
+            .await;
+        }
+    }
     if !authorized(&dav.access().auth, request.headers()) {
         return (
             StatusCode::UNAUTHORIZED,

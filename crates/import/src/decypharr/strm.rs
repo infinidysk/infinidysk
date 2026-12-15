@@ -1,0 +1,63 @@
+//! Source credentials live only for the duration of import or rollback.
+use std::fmt::Write as _;
+use std::path::Path;
+
+use hmac::{Hmac, KeyInit as _, Mac as _};
+use sha2::Sha256;
+
+use super::{Config, Error, survey};
+
+pub fn rollback_config(dir: &Path) -> Result<Config, Error> {
+    let root = dir.canonicalize().map_err(|source| Error::Io {
+        path: dir.to_owned(),
+        source,
+    })?;
+    survey::read_config(&root, &root.join("config.json"))
+}
+
+impl Config {
+    #[must_use]
+    pub fn can_sign_streams(&self) -> bool {
+        !self.strm.secret.is_empty() && self.stream_prefix().is_some()
+    }
+
+    /// Decypharr signs the original entry ID and stable file ID, never the display name.
+    #[must_use]
+    pub fn stream_signature(&self, identity: &str) -> Option<String> {
+        let (job, file) = identity.split_once('/')?;
+        if self.strm.secret.is_empty()
+            || [job, file].iter().any(|id| {
+                id.is_empty()
+                    || id.len() > 128
+                    || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            })
+        {
+            return None;
+        }
+        let mut mac = Hmac::<Sha256>::new_from_slice(self.strm.secret.as_bytes()).ok()?;
+        mac.update(identity.as_bytes());
+        let mut sig = String::with_capacity(64);
+        for byte in mac.finalize().into_bytes() {
+            let _ = write!(sig, "{byte:02x}");
+        }
+        Some(sig)
+    }
+
+    /// The request path prefix before /stream. An empty prefix serves at the root.
+    #[must_use]
+    pub fn stream_prefix(&self) -> Option<String> {
+        let base = self.url_base.trim_matches('/');
+        if base.is_empty() {
+            return Some(String::new());
+        }
+        if base.split('/').any(|part| {
+            matches!(part, "" | "." | "..")
+                || !part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
+        }) {
+            return None;
+        }
+        Some(format!("/{base}"))
+    }
+}

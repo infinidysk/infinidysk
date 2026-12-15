@@ -17,6 +17,8 @@ use super::{
 use crate::writer::{Imported, ItemBatch, Progress, Stage};
 
 pub(super) struct Candidate {
+    pub file_id: String,
+    pub filename: String,
     pub index: usize,
     pub folder: String,
     pub category: String,
@@ -67,6 +69,41 @@ impl Manifest {
             .push((format!("__all__/{folder}/{file}"), reason.to_owned()));
     }
 
+    fn streams(&self) -> Result<Vec<(String, String, String)>, Error> {
+        let config = &self.config;
+        if !config.strm_active() {
+            return Ok(Vec::new());
+        }
+        if !config.can_sign_streams() {
+            return Err(Error::Streams);
+        }
+        let mut rows = Vec::new();
+        let mut seen = HashSet::new();
+        for (job, metadata) in &self.jobs {
+            for file in &metadata.files {
+                if file.file_id.is_empty() {
+                    continue;
+                }
+                let identity = format!("{job}/{}", file.file_id);
+                if !seen.insert(identity.clone()) {
+                    return Err(Error::Streams);
+                }
+                let sig = config.stream_signature(&identity).ok_or(Error::Streams)?;
+                let mut verifier = String::with_capacity(64);
+                for byte in Sha256::digest(sig.as_bytes()) {
+                    use std::fmt::Write as _;
+                    let _ = write!(verifier, "{byte:02x}");
+                }
+                rows.push((
+                    format!("__all__/{}/{}", file.folder, file.filename),
+                    identity,
+                    verifier,
+                ));
+            }
+        }
+        Ok(rows)
+    }
+
     // Exclude the snapshot location and credentials so the same stopped copy
     // can be remounted and provider credentials corrected on retry.
     fn fingerprint(&self) -> String {
@@ -92,6 +129,9 @@ impl Manifest {
             cfg.strm.enabled,
             cfg.categories.len()
         ));
+        if cfg.strm_active() {
+            field(&cfg.strm.secret);
+        }
         for cat in &cfg.categories {
             field(cat);
         }
@@ -115,6 +155,7 @@ pub struct Install {
     pub survey: Survey,
     pub source_id: String,
     manifest: Manifest,
+    streams: Vec<(String, String, String)>,
 }
 
 pub async fn prepare(dir: &Path, progress: impl Fn(Progress)) -> Result<Install, Error> {
@@ -123,10 +164,12 @@ pub async fn prepare(dir: &Path, progress: impl Fn(Progress)) -> Result<Install,
         let mut manifest = Manifest::default();
         let survey = survey::survey_blocking(&root, &[], tx, Some(&mut manifest))?;
         let source_id = manifest.fingerprint();
+        let streams = manifest.streams()?;
         Ok(Install {
             survey,
             source_id,
             manifest,
+            streams,
         })
     })
     .await
@@ -136,6 +179,14 @@ impl Install {
     #[must_use]
     pub const fn config(&self) -> &Config {
         &self.manifest.config
+    }
+
+    /// Match the signed identities to the exact same files selected by the survey.
+    pub async fn install_streams(&self, db: &Db) -> Result<u64, Error> {
+        if self.streams.is_empty() {
+            return Ok(0);
+        }
+        Ok(db.import_decypharr_streams(&self.streams).await?)
     }
 
     /// Reopen one bounded job at a time and verify the exact bytes we surveyed.
