@@ -3244,6 +3244,7 @@ async fn altmount_flagged_read_paths_and_strm_play_and_persist_usage_at_shutdown
     let strm_flag = serde_json::to_string(&AltmountStrm {
         version: ALTMOUNT_STRM_VERSION,
         origin: "http://altmount:8080".to_owned(),
+        decypharr_export: None,
         key_hashes: vec![key_verifier],
         uses: 0,
         last_used_ms: None,
