@@ -3274,7 +3274,10 @@ mod tests {
 
     /// Quotes a value for a 1.x Npgsql keyword-value connection string when needed.
     fn quote_npgsql(value: &str) -> String {
-        if value.contains([';', '"', '\'', '=']) || value.trim() != value {
+        if value.contains([';', '"', '\'', '='])
+            || value.contains(char::is_control)
+            || value.trim() != value
+        {
             format!("\"{}\"", value.replace('"', "\"\""))
         } else {
             value.to_owned()
@@ -4772,6 +4775,16 @@ providers:
             )
             .unwrap(),
             "Host=db.example;Port=5433;Database=tmp_db;Username=alice;Password=\"s;ecret=1\""
+        );
+        // A decoded control character is quoted: the 1.x parser rejects it unquoted.
+        assert_eq!(
+            npgsql_connection_string_with(
+                "postgres://alice:p%0Aq@db.example/postgres",
+                "tmp_db",
+                no_env
+            )
+            .unwrap(),
+            "Host=db.example;Port=5432;Database=tmp_db;Username=alice;Password=\"p\nq\""
         );
 
         // postgresql:// scheme, IPv6 host, default port, optional password, and explicit sslmode.
