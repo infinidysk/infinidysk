@@ -3492,10 +3492,16 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     item.meta_blob = Some(blob);
     item.size = Some(data.len() as u64);
     let mut exact = Item::child(&parent, "exact.bin", ItemKind::NzbFile).unwrap();
+    exact.id = ItemId(uuid::Uuid::from_u128(42));
+    assert!(
+        exact.id < item.id,
+        "the failed job must sort first on restart"
+    );
     let exact_blob = BlobId::new();
     exact.meta_blob = Some(exact_blob);
     exact.size = item.size;
-    let strict = format!("/api/v1/files/{}/pin?source=manual", exact.id);
+    let exact_id = exact.id;
+    let strict = format!("/api/v1/files/{exact_id}/pin?source=manual");
     let mut strict_meta = meta.clone();
     strict_meta.segment_lists_mut()[0].sizes_trusted = true;
     db.insert(
@@ -3607,10 +3613,23 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
         .await,
         "HTTP/1.1 409 Conflict"
     );
-    drop(db);
     cancel.cancel();
     server.await.unwrap().unwrap();
     drop(provider);
+    // A failed request can share the first two copies, but its shorter
+    // final length must not disqualify the ready file during restoration.
+    strict_meta.segment_lists_mut()[0].items[2].size -= 1;
+    db.update_blob(exact_blob, &blob::encode_meta(&strict_meta).unwrap())
+        .await
+        .unwrap();
+    let revision = db.item_meta_generation(exact_id).await.unwrap().unwrap();
+    assert!(
+        db.save_cache_pin(exact_id, "manual", None, revision)
+            .await
+            .unwrap()
+    );
+    db.fail_cache_pin(exact_id).await.unwrap();
+    drop(db);
     let (addr, cancel, server, _) = launch_at(path, None, [], false).await;
     wait_ready(addr, &pin).await;
     for (range, expected) in [("", data), ("Range: bytes=932-1111\r\n", &data[932..1112])] {
@@ -3622,6 +3641,16 @@ async fn cache_pin_serves_offline_after_restart_and_releases_only_the_last_sourc
     }
     assert_eq!(
         status(addr, &admin_request("DELETE", &manual, "")).await,
+        "HTTP/1.1 204 No Content"
+    );
+    let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    let view: Value = serde_json::from_str(&body).unwrap();
+    let retained = view["disk_cache"]["committed_bytes"].as_u64().unwrap();
+    // All three articles have equal length and equal-length IDs.
+    let used = view["disk_cache"]["used_bytes"].as_u64().unwrap();
+    assert_eq!(retained * 3, used * 2);
+    assert_eq!(
+        status(addr, &admin_request("DELETE", &strict, "")).await,
         "HTTP/1.1 204 No Content"
     );
     let (_, body) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;

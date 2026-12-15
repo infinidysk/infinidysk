@@ -4,7 +4,7 @@ pub(crate) mod api;
 
 use infinidysk_core::{BlobId, ItemId};
 use infinidysk_db::{CachePin, Item, now_ms};
-use infinidysk_stream::{Cache, PinArticle, PinError, PinLease};
+use infinidysk_stream::{Cache, PinArticle, PinError, PinLease, PinMode};
 use infinidysk_vfs::{ReadVersion, Vfs};
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -68,7 +68,7 @@ impl Job {
         item: &Item,
         vfs: &Vfs,
         cache: &Cache,
-        restoring: bool,
+        mode: PinMode,
     ) -> Result<(), PinError> {
         let Some(layout) = vfs
             .pin_layout(item)
@@ -81,11 +81,14 @@ impl Job {
         if self.revision.is_some_and(|v| v != revision) {
             return Err(PinError::Conflict);
         }
-        let lease = cache.reserve_pin(&layout.articles, restoring)?;
+        // Failed pins released their missing articles. Wait for the scan
+        // before retaining any of them, after all active pins have priority.
+        if self.reason.is_none() {
+            self.lease = Some(cache.reserve_pin(&layout.articles, mode).await?);
+        }
         self.revision = Some(revision);
         self.version = layout.version;
         self.articles = layout.articles;
-        self.lease = Some(lease);
         Ok(())
     }
 
@@ -139,14 +142,16 @@ impl Pins {
         for (&id, job) in &mut jobs {
             match vfs.db().item(id).await {
                 Ok(Some(item)) if item.meta_blob.is_some() => {
-                    if let Err(e) = job.reserve(&item, vfs, cache, true).await {
+                    if let Err(e) = job.reserve(&item, vfs, cache, PinMode::Restore).await {
                         job.reason = Some(api::reason(&e));
                     }
                 }
                 _ => job.reason = Some("File metadata is unavailable."),
             }
         }
-        cache.finish_restoring_pins();
+        if jobs.values().all(|job| job.reason.is_none()) {
+            cache.finish_restoring_pins();
+        }
         Self {
             jobs: Arc::new(Mutex::new(jobs)),
             wake: Notify::new(),
@@ -216,7 +221,7 @@ impl Pins {
                 let mut next =
                     Job::new(row.path.clone(), job.sources.clone(), revision, row.hidden);
                 if let Err(e) = next
-                    .reserve(&item, &admin.vfs, admin.live.cache(), false)
+                    .reserve(&item, &admin.vfs, admin.live.cache(), PinMode::New)
                     .await
                 {
                     next.reason = Some(api::reason(&e));
@@ -369,12 +374,14 @@ impl Pins {
             .lock()
             .await
             .values_mut()
-            .filter(|j| j.reason.is_some())
+            .filter(|j| j.reason.is_some() && !j.articles.is_empty())
         {
-            if let Some(lease) = &mut job.lease {
-                lease.release_missing();
+            match cache.reserve_pin(&job.articles, PinMode::CachedOnly).await {
+                Ok(lease) => job.lease = Some(lease),
+                Err(e) => job.reason = Some(api::reason(&e)),
             }
         }
+        cache.finish_restoring_pins();
         let mut last = None;
         loop {
             if let Some((id, article, cancel)) = self.next(last).await {

@@ -29,7 +29,7 @@ use tokio::time::{Instant, Sleep, sleep_until};
 
 use cache::Priority;
 pub use cache::{Cache, CacheConfig, CacheStats, DiskConfig};
-pub use disk::{DiskStats, PinArticle, PinError, PinLease, free_space};
+pub use disk::{DiskStats, PinArticle, PinError, PinLease, PinMode, free_space};
 pub use gaps::Gaps;
 
 /// Least segments fetched ahead right after opening or a far seek. Until the first one is

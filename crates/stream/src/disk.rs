@@ -14,7 +14,7 @@ mod pins;
 use bytes::Bytes;
 use infinidysk_core::trace::{Probe, Step};
 use pins::Protected;
-pub use pins::{PinArticle, PinError, PinLease};
+pub use pins::{PinArticle, PinError, PinLease, PinMode};
 use sha2::{Digest, Sha256};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
@@ -605,6 +605,18 @@ fn checksum(file: &[u8]) -> u32 {
     hasher.finalize()
 }
 
+fn posted_from_header(header: &[u8]) -> Posted {
+    let u64_at = |at: usize| {
+        let mut bytes = [0; 8];
+        bytes.copy_from_slice(&header[at..at + 8]);
+        u64::from_le_bytes(bytes)
+    };
+    Posted {
+        offset: u64_at(16),
+        announced: u64_at(24),
+    }
+}
+
 /// The body in `file` and where it is posted, if it is intact and belongs to
 /// `message_id`. The body shares `file`'s buffer instead of being copied out of it.
 fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable> {
@@ -628,11 +640,6 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
     };
     let id_len = usize::from(u16_at(6));
     let (id, data) = rest.split_at_checked(id_len).ok_or(Damaged("truncated"))?;
-    let u64_at = |at: usize| {
-        let mut bytes = [0; 8];
-        bytes.copy_from_slice(&header[at..at + 8]);
-        u64::from_le_bytes(bytes)
-    };
     if u32::try_from(data.len()).ok() != Some(u32_at(8)) {
         return Err(Damaged("length does not match its header"));
     }
@@ -643,10 +650,7 @@ fn decode(file: Vec<u8>, message_id: &str) -> Result<(Bytes, Posted), Unreadable
     if id != message_id.as_bytes() {
         return Err(Damaged("holds another article"));
     }
-    let posted = Posted {
-        offset: u64_at(16),
-        announced: u64_at(24),
-    };
+    let posted = posted_from_header(header);
     Ok((Bytes::from(file).slice(HEADER + id_len..), posted))
 }
 

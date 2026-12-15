@@ -7,7 +7,7 @@ use axum::{
 };
 use infinidysk_core::ItemId;
 use infinidysk_db::{HealthState, now_ms};
-use infinidysk_stream::PinError;
+use infinidysk_stream::{PinError, PinMode};
 use infinidysk_vfs::Node;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -245,7 +245,7 @@ pub(crate) async fn put_pin(
                 false,
             );
             if let Err(e) = job
-                .reserve(&item, &admin.vfs, admin.live.cache(), false)
+                .reserve(&item, &admin.vfs, admin.live.cache(), PinMode::New)
                 .await
             {
                 return Ok(refused(&e));

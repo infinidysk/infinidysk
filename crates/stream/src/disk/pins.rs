@@ -23,6 +23,14 @@ impl PinArticle {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum PinMode {
+    New,
+    Restore,
+    /// A failed pin keeps only existing copies compatible with active pins.
+    CachedOnly,
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum PinError {
     Disabled,
@@ -183,12 +191,38 @@ impl Index {
 }
 
 impl Disk {
-    pub(crate) fn reserve(
+    // Only retain matching copies for failed pins. A header is enough to
+    // exclude a wrong placement, never to declare an article verified.
+    fn matches_cached(&self, k: u128, article: &PinArticle) -> bool {
+        use std::io::Read;
+        let index = self.lock();
+        let Some(entry) = index.entry(k) else {
+            return false;
+        };
+        let Some(payload) = entry.bytes.checked_sub((HEADER + article.id.len()) as u64) else {
+            return false;
+        };
+        let required = index.pins.get(&k).map(Protected::required);
+        drop(index);
+        let mut header = [0; HEADER];
+        if std::fs::File::open(self.path(k))
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_err()
+            || header[..4] != *super::MAGIC
+            || header[4..6] != super::VERSION.to_le_bytes()
+        {
+            return false;
+        }
+        let offset = super::posted_from_header(&header).offset;
+        article.expect.admits(offset, payload) && required.is_none_or(|e| e.admits(offset, payload))
+    }
+
+    pub(crate) async fn reserve(
         self: &Arc<Self>,
         articles: &[PinArticle],
-        restoring: bool,
+        mode: PinMode,
     ) -> Result<PinLease, PinError> {
-        if !restoring
+        if mode == PinMode::New
             && (self.indexing.load(Ordering::Acquire) || self.restoring.load(Ordering::Acquire))
         {
             return Err(PinError::Indexing);
@@ -208,6 +242,18 @@ impl Disk {
                 return Err(PinError::Conflict);
             }
             a.expect = overlap(a.expect, article.expect)?;
+        }
+        // A writer may already have checked this key and be renaming a
+        // larger ordinary copy. Charge its final size before promoting it.
+        let _changes = self.changes.lock().await;
+        if mode == PinMode::CachedOnly {
+            let disk = Arc::clone(self);
+            distinct = tokio::task::spawn_blocking(move || {
+                distinct.retain(|&k, a| disk.matches_cached(k, a));
+                distinct
+            })
+            .await
+            .map_err(|_| PinError::Unavailable)?;
         }
         let free = free_space(&self.dir);
         let mut index = self.lock();
@@ -231,7 +277,7 @@ impl Disk {
                 missing = missing.saturating_add(bytes);
             }
         }
-        if !restoring {
+        if mode != PinMode::Restore {
             index.check_room(
                 self.max_bytes.load(Ordering::Relaxed),
                 free.ok_or(PinError::Unavailable)?,
@@ -409,7 +455,10 @@ mod tests {
         .unwrap();
         let k = key(&a.id);
         disk.lock().entries.get_mut(&k).unwrap().used = 1;
-        let mut lease = disk.reserve(&[a.clone(), b.clone()], false).unwrap();
+        let mut lease = disk
+            .reserve(&[a.clone(), b.clone()], PinMode::New)
+            .await
+            .unwrap();
         assert!(disk.verify(&a).await.unwrap());
         assert!(!disk.verify(&b).await.unwrap());
         lease.release_missing();
@@ -417,13 +466,26 @@ mod tests {
         drop(lease);
         assert_eq!(disk.lock().entries[&k].used, 1);
 
+        // A failed pin must not claim an ordinary copy of the right size
+        // at another offset and block its real owner.
+        let mut misplaced = a.clone();
+        misplaced.expect.offset = 1;
+        let _failed = disk
+            .reserve(&[misplaced], PinMode::CachedOnly)
+            .await
+            .unwrap();
+        assert_eq!(disk.stats().committed_bytes, 0);
+
         // Leave the header and file length intact. Only the checksum can
         // distinguish this copy from a ready one after restart.
         let path = disk.path(k);
         let mut file = std::fs::read(&path).unwrap();
         *file.last_mut().unwrap() ^= 1;
         std::fs::write(&path, file).unwrap();
-        let mut lease = disk.reserve(std::slice::from_ref(&a), false).unwrap();
+        let mut lease = disk
+            .reserve(std::slice::from_ref(&a), PinMode::New)
+            .await
+            .unwrap();
         assert!(!disk.verify(&a).await.unwrap());
         assert!(!lease.intact());
         lease.release_missing();
@@ -447,9 +509,28 @@ mod tests {
         })
         .await
         .unwrap();
-        let first = disk.reserve(std::slice::from_ref(&a), false).unwrap();
+        // An ordinary writer already owns the key. Admission must see its
+        // final length even if the minimum would fit exactly.
+        let writer = disk.changes.lock().await;
+        let (admission, ()) = tokio::join!(
+            biased;
+            disk.reserve(std::slice::from_ref(&a), PinMode::New),
+            async {
+                disk.lock().insert(key(&a.id), Entry { bytes: minimum + 1, used: 1 });
+                drop(writer);
+            }
+        );
+        assert!(
+            matches!(admission, Err(PinError::Capacity { required, available, disk: false })
+            if required == minimum + 1 && available == minimum)
+        );
+        disk.lock().remove(key(&a.id));
+        let first = disk
+            .reserve(std::slice::from_ref(&a), PinMode::New)
+            .await
+            .unwrap();
         assert!(matches!(
-            disk.reserve(&[b], false),
+            disk.reserve(&[b], PinMode::New).await,
             Err(PinError::Capacity {
                 available: 0,
                 disk: false,
@@ -460,10 +541,13 @@ mod tests {
         let mut conflict = a.clone();
         conflict.expect = Expect::exact(1, 4);
         assert!(matches!(
-            disk.reserve(&[conflict], false),
+            disk.reserve(&[conflict], PinMode::New).await,
             Err(PinError::Conflict)
         ));
-        let second = disk.reserve(&[a.clone(), a.clone()], false).unwrap();
+        let second = disk
+            .reserve(&[a.clone(), a.clone()], PinMode::New)
+            .await
+            .unwrap();
         let posted = Posted {
             offset: 0,
             announced: 4,
@@ -481,7 +565,10 @@ mod tests {
         assert_eq!(disk.stats().bytes, 0);
         disk.set_limits(minimum + 1, 3600);
         let exact = article("a");
-        let whole = disk.reserve(std::slice::from_ref(&exact), false).unwrap();
+        let whole = disk
+            .reserve(std::slice::from_ref(&exact), PinMode::New)
+            .await
+            .unwrap();
         assert_eq!(disk.stats().committed_bytes, minimum + 1);
         assert_eq!(first.required(&a.id), Some(exact.expect));
         // The exact owner joined after the fetch started and left after
@@ -494,13 +581,16 @@ mod tests {
         assert!(first.stale(&a, &rejected));
         assert_eq!(disk.stats().committed_bytes, minimum);
         disk.write_pin(&a, posted, body).await.unwrap();
-        let whole = disk.reserve(std::slice::from_ref(&exact), false).unwrap();
+        let whole = disk
+            .reserve(std::slice::from_ref(&exact), PinMode::New)
+            .await
+            .unwrap();
         assert!(whole.intact());
         drop(whole);
         let mut too_short = exact;
         too_short.expect = Expect::exact(0, 3);
         assert!(matches!(
-            disk.reserve(&[too_short], false),
+            disk.reserve(&[too_short], PinMode::New).await,
             Err(PinError::Conflict)
         ));
         assert_eq!(disk.stats().committed_bytes, minimum + 1);

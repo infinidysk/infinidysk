@@ -19,7 +19,7 @@ use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
-use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, Posted};
+use crate::disk::{Disk, DiskStats, PinArticle, PinError, PinLease, PinMode, Posted};
 
 /// Typical article size, to size the cache's index up front.
 const TYPICAL_SEGMENT: u64 = 700 * 1024;
@@ -198,14 +198,15 @@ pub struct CacheStats {
 }
 
 impl Cache {
-    pub fn reserve_pin(
+    pub async fn reserve_pin(
         &self,
         articles: &[PinArticle],
-        restoring: bool,
+        mode: PinMode,
     ) -> Result<PinLease, PinError> {
         self.disk()
             .ok_or(PinError::Disabled)?
-            .reserve(articles, restoring)
+            .reserve(articles, mode)
+            .await
     }
 
     pub fn finish_restoring_pins(&self) {
