@@ -495,6 +495,40 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_pin_write_does_not_evict_for_space_it_already_reserved() {
+        let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
+        let ordinary = article("o");
+        let pinned = article("p");
+        let limit = ordinary.bytes(None) + pinned.bytes(None);
+        let disk = Disk::open(dir.clone(), limit, 3600).await.unwrap();
+        let posted = Posted {
+            offset: 0,
+            announced: 4,
+        };
+        disk.offer(&ordinary.id, posted, Bytes::from_static(b"abcd"));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while disk.stats().indexing || disk.stats().items != 1 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        let _lease = disk
+            .reserve(std::slice::from_ref(&pinned), PinMode::New)
+            .await
+            .unwrap();
+        disk.write_pin(&pinned, posted, Bytes::from_static(b"abcd"))
+            .await
+            .unwrap();
+        assert!(
+            disk.lock().entries.contains_key(&key(&ordinary.id)),
+            "the pin's bytes were already charged when it was reserved"
+        );
+        assert_eq!(disk.stats().items, 2);
+        tokio::fs::remove_dir_all(dir).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn shared_pins_charge_once_and_outlive_eviction() {
         let dir = std::env::temp_dir().join(format!("pin-{}", infinidysk_core::ItemId::new()));
         let mut a = article("a");

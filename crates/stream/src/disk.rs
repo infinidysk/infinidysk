@@ -856,9 +856,12 @@ impl Disk {
                 return Ok(());
             }
             // Count the incoming file, so a cache exactly at its limit
-            // makes room instead of failing the free-space check below.
-            if ordinary.saturating_add(bytes) > remaining {
-                self.trim(bytes).await;
+            // makes room instead of failing the free-space check below. A
+            // pin article is already in `committed`. `capacity` lowers
+            // `remaining` when the volume is short, so a pin still trims.
+            let incoming = if pin { 0 } else { bytes };
+            if ordinary.saturating_add(incoming) > remaining {
+                self.trim(incoming).await;
             }
             if free_space(&self.dir).is_none_or(|free| free < RESERVE + bytes) {
                 return Err(PinError::Unavailable);
