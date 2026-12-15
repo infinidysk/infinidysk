@@ -150,6 +150,7 @@ async fn run_mount(
         return;
     }
     warn_if_private(&dir).await;
+    let mut recovery = stale::Recovery::default();
     let mut delay = Duration::from_secs(1);
     loop {
         let started = Instant::now();
@@ -157,19 +158,12 @@ async fn run_mount(
             Arc::clone(&vfs),
             Arc::clone(&invalidator),
             &config,
+            &mut recovery,
             cancel.child_token(),
         )
         .await
         {
             Err(_) if cancel.is_cancelled() => return,
-            // The timed-out statfs worker still owns the recovery lock.
-            Err(error)
-                if error.kind() == std::io::ErrorKind::WouldBlock
-                    && state
-                        .borrow()
-                        .as_ref()
-                        .err()
-                        .is_some_and(|reason| reason == stale::PROBE_TIMEOUT) => {}
             Err(error) => {
                 let reason = error.to_string();
                 if state.borrow().as_ref().err() != Some(&reason) {
@@ -282,13 +276,13 @@ async fn mount(
     vfs: Arc<Vfs>,
     invalidator: Arc<Invalidator>,
     config: &Config,
+    recovery: &mut stale::Recovery,
     stopping: CancellationToken,
 ) -> std::io::Result<(MountHandle, oneshot::Receiver<()>)> {
     let _recovery_lock = tokio::select! {
         () = stopping.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
-        result = stale::clear(&config.mount_dir) => result?,
+        result = recovery.clear(&config.mount_dir) => result?,
     };
-    tokio::fs::create_dir_all(&config.mount_dir).await?;
     // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
     // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
     // a `/completed-symlinks` target comes from the item id, so a replaced item changes
