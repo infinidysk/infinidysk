@@ -6,8 +6,8 @@ use std::time::Duration;
 
 use infinidysk_core::trace::{Probe, SlotTracker};
 use infinidysk_nntp::{
-    Client, Downloads, Endpoint, Error, Expect, Phase, Pool, PoolConfig, Progress, Provider,
-    TlsMode, Usage, Workload,
+    Client, Downloads, Endpoint, Error, Expect, HedgeHint, Phase, Pool, PoolConfig, Progress,
+    Provider, TlsMode, Usage, Workload,
 };
 use infinidysk_testkit::{Article, Corpus, Impairment, LoopbackServer, placed, post};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1575,6 +1575,11 @@ async fn used_up_quota_falls_back_and_is_never_forced() {
     );
 
     client.replace([metered()]);
+    let hint = HedgeHint {
+        provider: Some(0),
+        connection: None,
+    };
+    assert!(!client.can_hedge_for(&corpus.articles[0].message_id, 1024, hint));
     assert!(matches!(
         body(&client, &corpus.articles[0].message_id).await,
         Err(Error::QuotaExhausted)

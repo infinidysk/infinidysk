@@ -15,7 +15,9 @@ use bytes::Bytes;
 use futures_util::future::{BoxFuture, FutureExt, Shared, WeakShared};
 use infinidysk_core::trace::{Event, Probe, Step, Tier};
 use infinidysk_core::wait::Wait;
-use infinidysk_nntp::{Body, Client, Demand, Error, Expect, FollowGuard, Progress, Workload};
+use infinidysk_nntp::{
+    Body, Client, Demand, Error, Expect, FollowGuard, HedgeHint, Progress, Workload,
+};
 use quick_cache::sync::DefaultLifecycle;
 use quick_cache::{OptionsBuilder, Weighter};
 
@@ -593,12 +595,12 @@ impl Cache {
         message_id: &str,
         expect: Option<Expect>,
         probe: Option<&Probe>,
-        avoid_connection: Option<u32>,
+        hint: HedgeHint,
     ) -> Served {
         let fetched = self
             .provided(message_id, expect, false, async {
                 client
-                    .provider_hedge_with(message_id, probe, None, expect, avoid_connection)
+                    .provider_hedge_with(message_id, probe, None, expect, hint)
                     .await
             })
             .await;

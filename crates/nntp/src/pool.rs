@@ -12,7 +12,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::article::{Body, Expect};
 use crate::breaker::{Attempt, Breaker, Outcome as BreakerOutcome};
-use crate::client::BodySink;
+use crate::client::{BodySink, HedgeHint};
 use crate::connection::{ConnectionStats, Link, Phase, Timing, validate_message_id};
 use crate::downloads::{self, Demand, Downloads, Lane, Permit};
 use crate::stats::{PauseKind, Paused, Stats, Workload, outcome};
@@ -340,12 +340,8 @@ pub(crate) struct Tag {
     pub(crate) expect: Option<Expect>,
     /// Gets bodies whose caller left before they arrived.
     pub(crate) sink: Option<Arc<OnceLock<BodySink>>>,
-    /// Waits for a connection with nothing in flight rather than pipeline behind
-    /// another request: a hedge queued behind a slow article is as slow as it.
-    pub(crate) fresh: bool,
-    /// Connection id of the stalled attempt this hedge is racing, avoided when choosing
-    /// a worker.
-    pub(crate) avoid_connection: Option<u32>,
+    /// A hedge waits for a fresh connection and avoids the stalled socket.
+    pub(crate) hedge: Option<HedgeHint>,
     /// A provider's miss is remembered, so later requests skip that provider.
     pub(crate) remember: bool,
     /// Blocking vs read-ahead priority for playback stream requests; `None` treats a
@@ -363,8 +359,7 @@ impl Tag {
         progress: None,
         expect: None,
         sink: None,
-        fresh: false,
-        avoid_connection: None,
+        hedge: None,
         remember: true,
         demand: None,
     };
@@ -1004,8 +999,8 @@ impl Pool {
     }
 
     /// Whether a playback request of `size` bytes on `lane` would get a permit and an
-    /// idle or new connection right now. A snapshot, not a reservation.
-    pub(crate) fn stream_ready(&self, lane: Lane, size: Option<u32>) -> bool {
+    /// idle or new connection other than `avoid`. A snapshot, not a reservation.
+    pub(crate) fn stream_ready(&self, lane: Lane, size: Option<u32>, avoid: Option<u32>) -> bool {
         self.sync_admission();
         let weight = self.weight(size);
         if !self.admission.can_acquire(lane, weight) {
@@ -1020,10 +1015,9 @@ impl Pool {
         if state.closing {
             return false;
         }
-        let idle = state
-            .workers
-            .iter()
-            .any(|w| !w.tx.is_closed() && w.load.load(Ordering::Relaxed) == 0);
+        let idle = state.workers.iter().any(|w| {
+            !w.tx.is_closed() && avoid != Some(w.link.id) && w.load.load(Ordering::Relaxed) == 0
+        });
         let spare = !idle && {
             let open = state.slots;
             let backed_off = open == 0
@@ -1037,12 +1031,6 @@ impl Pool {
         };
         drop(state);
         idle || spare
-    }
-
-    /// Whether a playback hedge of `size` bytes would get a permit and an idle or new
-    /// connection right now. A snapshot, not a reservation.
-    pub(crate) fn can_hedge(&self, size: u32) -> bool {
-        self.stream_ready(Lane::Blocking, Some(size))
     }
 
     /// Download permits not in use on this pool (bounded by both per-pool admission and
@@ -1238,15 +1226,15 @@ impl Pool {
             // Its playback deadline covers the permit and worker waits as one interval;
             // a background probe keeps waiting in its own lane.
             budget.probing = probing_retry;
-            let fresh = tag.fresh.then(|| {
-                let wait_limit = if tag.avoid_connection.is_some() {
+            let fresh = tag.hedge.map(|hedge| {
+                let wait_limit = if hedge.connection.is_some() {
                     FRESH_FALLBACK_WAIT
                 } else {
                     FRESH_IDLE_WAIT
                 }
                 .min(self.endpoint.timeout() / 2);
                 Fresh {
-                    avoid: tag.avoid_connection,
+                    avoid: hedge.connection,
                     fallback_at: tokio::time::Instant::now() + wait_limit,
                 }
             });
@@ -4100,6 +4088,8 @@ mod tests {
         );
 
         drop(load);
+        assert!(pool.stream_ready(Lane::Blocking, Some(1024), None));
+        assert!(!pool.stream_ready(Lane::Blocking, Some(1024), Some(id)));
         assert!(
             pool.has_fresh_fallback(None, STALL_SUSPECT_AGE),
             "sole recovered idle socket must be accepted when avoided id is unknown"
@@ -4110,6 +4100,25 @@ mod tests {
         );
 
         pool.abort();
+    }
+
+    #[tokio::test]
+    async fn hedge_capacity_requires_the_article_weight_on_both_budgets() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let pool = stat_pool(&listener);
+        for budget in [pool.admission(), pool.downloads()] {
+            let held = tokio::time::timeout(
+                Duration::from_secs(1),
+                budget.acquire(downloads::Request::Blocking, budget.available_permits() - 1),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_000), None));
+            assert!(!pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+            drop(held);
+            assert!(pool.stream_ready(Lane::Blocking, Some(1_000_001), None));
+        }
     }
 
     #[tokio::test]
