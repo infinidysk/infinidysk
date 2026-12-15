@@ -395,6 +395,7 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
   );
   if (!v) return null;
   const paths = v.decypharr_paths ?? v.altmount_paths;
+  const stopPaths = v.decypharr_paths ? stopDecypharrPaths : stopAltmountPaths;
   const source = v.decypharr_paths ? "Decypharr" : "altmount";
   // The newest failure shows, so an earlier failed action does not hide a later one.
   const failed = [cancel, check, revoke, stop, stopAltmountPaths, stopDecypharrPaths, stopAltmountStrm]
@@ -533,11 +534,17 @@ export function LibraryPanel({ onPreview }: { onPreview: (req: PreviewRequest) =
           </span>
           <ConfirmButton
             variant="outline"
-            label={t("library.imported_paths.stop_label")}
+            disabled={stopPaths.isPending}
+            label={
+              <>
+                {stopPaths.isPending && <Loader2 className="animate-spin" />}
+                {t("library.imported_paths.stop_label")}
+              </>
+            }
             title={t("library.imported_paths.stop_title", { source })}
             message={v.decypharr_paths ? t("library.imported_paths.stop_decypharr") : t("library.imported_paths.stop_altmount")}
             confirm={t("library.imported_paths.stop_confirm")}
-            onConfirm={() => (v.decypharr_paths ? stopDecypharrPaths : stopAltmountPaths).mutate()}
+            onConfirm={() => stopPaths.mutate()}
           />
         </div>
       )}
