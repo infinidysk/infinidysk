@@ -57,7 +57,9 @@ fn settings(install: &Install, notes: &mut Vec<String>) -> Settings {
     settings
 }
 
-// Pick a mount that remains safe when the runtime override is removed.
+// Pick a mount that remains safe when the runtime override is removed. The last
+// fallback sits at the root, so it stays clear of a config folder and an old mount
+// that together cover both /mnt and /media.
 async fn mixed_mount(old: &str, cache: &str, default: &str) -> anyhow::Result<String> {
     let config_dir = Path::new(cache)
         .parent()
@@ -66,6 +68,7 @@ async fn mixed_mount(old: &str, cache: &str, default: &str) -> anyhow::Result<St
         default,
         "/mnt/infinidysk-usenet",
         "/media/infinidysk-usenet",
+        "/infinidysk-usenet",
     ] {
         let path = Path::new(candidate);
         if !config::mounts_overlap(config_dir, path).await?
@@ -283,6 +286,10 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(saved, "/media/infinidysk-usenet");
+
+        // Config under /mnt and the old mount at /media rule out both folders.
+        let saved = mixed_mount("/media", "/mnt/cache", &default).await.unwrap();
+        assert_eq!(saved, "/infinidysk-usenet");
     }
 
     #[tokio::test]
