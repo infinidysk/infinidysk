@@ -222,12 +222,14 @@ async fn a_check_keeps_its_result_when_another_blob_changes_during_provider_read
 #[tokio::test]
 async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
     for par2 in [false, true] {
-        let (articles, len) = mkv("playback-race");
+        let (mut articles, len) = mkv("playback-race");
         let server = LoopbackServer::start(articles.clone()).await.unwrap();
         let (db, item, _) = import(&server, &articles, len).await;
         let (_arr, arr) = watch::channel(Vec::new());
         let (_settings, settings) = watch::channel(Settings::default());
-        let health = Health::new(db.clone(), client(&server), arr, settings).unwrap();
+        let health = Health::new(db.clone(), client(&server), arr.clone(), settings.clone())
+            .unwrap()
+            .with_analyzer(Arc::new(|_| panic!("playback recheck must run first")));
         let health = Arc::new(if par2 { health.with_par2() } else { health });
         db.request_recheck(item.id, Recheck::User).await.unwrap();
         let (meta, generation) = db.item_meta_generation(item.id).await.unwrap().unwrap();
@@ -264,6 +266,7 @@ async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
                 Some((meta, generation + 1))
             );
             assert_eq!(health.stats().healthy, 0);
+            assert_eq!(db.media_probe(item.id).await.unwrap().requested_at, None);
         }
         assert!(health.step().await.unwrap());
         assert_eq!(
@@ -275,6 +278,22 @@ async fn a_check_cannot_clear_a_new_or_repeated_playback_report() {
             (status.state, status.recheck),
             (HealthState::Healthy, Recheck::None)
         );
+        assert!(db.next_media_probe().await.unwrap().is_some());
+        health.report(item.id, &[1], &[]).await.unwrap();
+        assert!(db.next_media_probe().await.unwrap().is_none());
+        articles.remove(1);
+        let partial = LoopbackServer::start(articles).await.unwrap();
+        let miss = Health::new(db.clone(), client(&partial), arr, settings).unwrap();
+        assert!(miss.step().await.unwrap());
+        let (_, status) = db.health(item.id).await.unwrap().unwrap();
+        assert_eq!(
+            (status.state, status.recheck),
+            (HealthState::Suspect, Recheck::None)
+        );
+        assert!(db.next_media_probe().await.unwrap().is_none());
+        assert!(health.request_check(item.id).await.unwrap());
+        assert!(health.step().await.unwrap());
+        assert!(db.next_media_probe().await.unwrap().is_some());
     }
 }
 

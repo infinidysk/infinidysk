@@ -261,19 +261,11 @@ impl Health {
         // A file that passes needs no repair, so the repair it had (none was asked for
         // since this check read the file) has ended.
         let passed = matches!(kept, Some(HealthResult::Healthy | HealthResult::Degraded));
-        let wants_par2 =
-            passed && next.state == HealthState::Degraded && self.par2 && settings.auto_repair;
-        let wants_probe = passed
-            && settings.media_probe
-            && self.analyzer.is_some()
-            && media::is_analyzable(&item.name)
-            && wants_analysis(&probe);
-        // Follow-up work is requested only once the verdict commits, so a superseded check
-        // requests none. Until it is requested the verdict keeps a retry, so a failed
-        // request brings the check back, also with routine checks off.
-        let follow_up = wants_par2 || wants_probe;
+        let wants_par2 = kept == Some(HealthResult::Degraded) && self.par2 && settings.auto_repair;
+        // Analysis commits with the verdict. PAR2 admission follows it, so keep a
+        // retry until admission succeeds even with routine checks off.
         let routine = next.next_check;
-        if follow_up {
+        if wants_par2 {
             pending = Recheck::Deferred;
             // The retry is due soon, so a restart before the work is queued does not
             // wait for the routine check. The routine date returns once it is queued.
@@ -283,6 +275,11 @@ impl Health {
         }
         let finish = Finish {
             metadata,
+            analyze: passed
+                && settings.media_probe
+                && self.analyzer.is_some()
+                && media::is_analyzable(&item.name)
+                && wants_analysis(&probe),
             check: history.as_ref(),
             ends_repair: passed,
             verdict: kept.map(check_verdict),
@@ -297,40 +294,25 @@ impl Health {
         }
         self.count(counter);
         self.log_check(item, &outcome, next.state, history.as_ref());
-        if !follow_up {
-            return Ok(());
-        }
-        let committed = next;
-        next.next_check = routine;
-        let mut retry = Recheck::None;
-        // Pending work absorbs new damage. A job that found the release whole or repaired
-        // it before this check began cannot have covered what it found.
         if wants_par2 {
             let owner = infinidysk_db::repair::Owner::Item(item.id);
-            let requested = match self.db.par2_result(owner, false).await? {
-                Some(job) if matches!(job.state, 2 | 3) && job.updated_at < started => {
-                    self.db.retry_par2(job.claim(), now).await.map(drop)
-                }
-                Some(_) => Ok(()),
-                None => self.db.request_par2(owner, false, now).await.map(drop),
+            let check = infinidysk_db::repair_jobs::DegradedCheck {
+                started,
+                repair_request: status.repair_request,
+                metadata: (blob_id, generation + i64::from(changed.is_some())),
             };
-            match requested {
-                Ok(()) => {}
+            let (date, retry) = match self.db.queue_repair(owner, now, Some(check)).await {
+                Ok(_) => (routine, Recheck::None),
                 Err(infinidysk_db::Error::RepairQueueFull) => {
-                    next.next_check = Some(now_ms() + MINUTE_MS);
-                    retry = Recheck::Deferred;
+                    (Some(now_ms() + MINUTE_MS), Recheck::Deferred)
                 }
                 Err(error) => return Err(error.into()),
-            }
+            };
+            // Restore only the schedule so a newer report or eviction stays due.
+            self.db
+                .reschedule_health(item.id, &next, date, retry)
+                .await?;
         }
-        if wants_probe {
-            self.db.request_media_probe(item.id, now).await?;
-        }
-        // Only the schedule is restored, so a newer write (a playback report, a patch
-        // eviction) keeps its state and due time.
-        self.db
-            .reschedule_health(item.id, &committed, next.next_check, retry)
-            .await?;
         Ok(())
     }
 

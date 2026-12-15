@@ -121,6 +121,11 @@ impl TryFrom<MediaProbeRow> for MediaProbe {
     }
 }
 
+pub(crate) const REQUEST: &str = "INSERT INTO media_probes (item_id, requested_at) \
+    SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
+    ON CONFLICT (item_id) DO UPDATE \
+    SET requested_at = COALESCE(media_probes.requested_at, excluded.requested_at)";
+
 impl Db {
     /// `id`'s media analysis state; default when never analyzed.
     pub async fn media_probe(&self, id: ItemId) -> Result<MediaProbe, Error> {
@@ -138,11 +143,7 @@ impl Db {
     /// Asks for an analysis of `id`; a pending request keeps its place. `false` if the
     /// item is gone.
     pub async fn request_media_probe(&self, id: ItemId, now: i64) -> Result<bool, Error> {
-        let sql = "INSERT INTO media_probes (item_id, requested_at) \
-                   SELECT $1, $2 WHERE EXISTS (SELECT 1 FROM items WHERE id = $1) \
-                   ON CONFLICT (item_id) DO UPDATE \
-                   SET requested_at = COALESCE(media_probes.requested_at, excluded.requested_at)";
-        let result = on!(self, pool => sqlx::query(sql)
+        let result = on!(self, pool => sqlx::query(REQUEST)
             .bind(id.0)
             .bind(now)
             .execute(pool)
@@ -159,8 +160,8 @@ impl Db {
         Ok(accepted)
     }
 
-    /// The oldest pending analysis of a file that is not being repaired or replaced, with
-    /// its request time.
+    /// The oldest eligible analysis and its request time. A playback report
+    /// takes priority, including while a suspect file waits for confirmation.
     pub async fn next_media_probe(&self) -> Result<Option<(Item, i64)>, Error> {
         #[derive(sqlx::FromRow)]
         struct Row {
@@ -168,12 +169,12 @@ impl Db {
             item: ItemRow,
             requested_at: i64,
         }
-        // 4 = repairing, 5 = hidden.
+        // Preserve coalesced user requests while suspect (3), repairing (4) or hidden (5).
         let sql = concat!(
             "SELECT ",
             item_columns!(),
             ", requested_at FROM items JOIN media_probes ON item_id = id \
-             WHERE requested_at IS NOT NULL AND health_state NOT IN (4, 5) \
+             WHERE requested_at IS NOT NULL AND health_state NOT IN (3, 4, 5) AND recheck_requested <> 2 \
              ORDER BY requested_at LIMIT 1"
         );
         let row: Option<Row> = on!(self, pool => sqlx::query_as(sql).fetch_optional(pool).await?);

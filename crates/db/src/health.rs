@@ -206,6 +206,8 @@ pub struct HealthMetadata<'a> {
 pub struct Finish<'a> {
     /// Check the observation even when a clean check leaves the blob unchanged.
     pub metadata: Option<HealthMetadata<'a>>,
+    /// Queue media analysis with the passing verdict.
+    pub analyze: bool,
     /// The step's history row.
     pub check: Option<&'a HealthCheck>,
     /// The step ends the file's repair: a check found it whole, or the repair gave up.
@@ -603,6 +605,7 @@ impl Db {
         };
         let Finish {
             metadata,
+            analyze,
             check,
             ends_repair,
             verdict,
@@ -680,6 +683,10 @@ impl Db {
                 bind_structural!(sqlx::query(SET_STRUCTURAL), id, structural)
                     .execute(&mut *tx)
                     .await?;
+            }
+            if analyze {
+                sqlx::query(crate::media_probe::REQUEST).bind(id.0).bind(now)
+                    .execute(&mut *tx).await?;
             }
             if let Some(verdict) = verdict
                 && let Some((path, _, _)) = &before
