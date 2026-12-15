@@ -896,7 +896,8 @@ fn scan_library_dirs(
     let mut visited_dirs: HashSet<(u64, u64)> = HashSet::new();
 
     for root in roots {
-        let Ok(meta) = std::fs::symlink_metadata(root) else {
+        // A configured root can be a symlink. Never descend through one below it.
+        let Ok(meta) = std::fs::metadata(root) else {
             out.roots_unreadable += 1;
             continue;
         };

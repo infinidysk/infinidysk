@@ -289,7 +289,9 @@ async fn library_dir_scan_matches_importable_links_and_isolates_debrid_and_dir_s
     // Pass `lib` as a relative path AND overlap it with `show_dir` to ensure directory
     // deduplication prevents double-counting links across overlapping roots.
     let cwd = std::env::current_dir().unwrap();
-    let rel_lib = relative_path(&cwd, &lib);
+    let root_alias = tmp.path().join("library-alias");
+    symlink(&lib, &root_alias).unwrap();
+    let rel_lib = relative_path(&cwd, &root_alias);
     assert!(rel_lib.is_relative(), "{}", rel_lib.display());
 
     let report = survey_with_library_dirs(

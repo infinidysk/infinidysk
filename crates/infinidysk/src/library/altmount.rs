@@ -411,7 +411,7 @@ async fn walk_altmount(
     let (dir, matcher, skip) = (PathBuf::from(root), matcher.clone(), skip.to_vec());
     gates
         .run(Path::new(root), move |progress| {
-            if matcher.decypharr_mount.is_some() && !fs::symlink_metadata(&dir)?.is_dir() {
+            if matcher.decypharr_mount.is_some() && !fs::metadata(&dir)?.is_dir() {
                 return Err(io::Error::other("library root is not a directory"));
             }
             let mut out = AltmountWalk::default();
@@ -1731,11 +1731,7 @@ pub async fn rollback_imported(
     let mut needs_strm_key = false;
 
     for root in &roots {
-        match if decypharr {
-            fs::symlink_metadata(root)
-        } else {
-            fs::metadata(root)
-        } {
+        match fs::metadata(root) {
             Ok(meta) if meta.is_dir() => {}
             Ok(_) => anyhow::bail!("library folder {} is not a directory", root.display()),
             Err(e) => anyhow::bail!("library folder {}: {e}", root.display()),
@@ -2366,6 +2362,13 @@ mod tests {
     #[tokio::test]
     async fn decypharr_sweep_rewrites_only_imported_links_and_rolls_back_to_all() {
         let h = Harness::new("", None, None).await;
+        // The configured root may itself be a symlink. Don't follow links below it.
+        let real = h.lib_dir.with_extension("volume");
+        fs::rename(&h.lib_dir, &real).unwrap();
+        symlink(&real, &h.lib_dir).unwrap();
+        let outside = h.lib_dir.with_extension("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, h.lib_dir.join("nested")).unwrap();
         let item = h.add_item("1.mkv", "__all__/100/1.mkv").await;
         let state = serde_json::to_string(&AltmountPaths {
             mount_dir: h.old_mount_dir.display().to_string(),
@@ -2398,6 +2401,8 @@ mod tests {
         let other = h.lib_dir.join("2.mkv");
         let native = h.lib_dir.join("3.mkv");
         symlink(&old, &link).unwrap();
+        let untouched = outside.join("4.mkv");
+        symlink(&old, &untouched).unwrap();
         symlink(&debrid, &other).unwrap();
         symlink(&new, &native).unwrap();
         assert_eq!(resolver.pointed(&link).unwrap(), Some(item.id));
@@ -2413,6 +2418,7 @@ mod tests {
         assert!(rewritten.starts_with(h.mount_dir.join(".ids")));
         assert_eq!(fs::read_link(&other).unwrap(), debrid);
         assert_eq!(fs::read_link(&native).unwrap(), new);
+        assert_eq!(fs::read_link(&untouched).unwrap(), old);
         let view = library.view().await.ok().unwrap();
         assert!(view.altmount_paths.is_none());
         let paths = view.decypharr_paths.unwrap();
