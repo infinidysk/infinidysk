@@ -7,7 +7,7 @@ use axum::{
 };
 use infinidysk_core::ItemId;
 use infinidysk_db::{HealthState, now_ms};
-use infinidysk_stream::{PinError, PinMode};
+use infinidysk_stream::{PinError, PinLease, PinMode};
 use infinidysk_vfs::Node;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -156,12 +156,18 @@ pub(crate) struct PinStatus {
 }
 
 impl Job {
+    /// Every article was filled and its local copy is still verified. A read
+    /// error clears `verified` before the monitor resets the job.
+    fn pinned(&self) -> bool {
+        self.ready == self.articles.len() && self.lease.as_ref().is_some_and(PinLease::intact)
+    }
+
     fn state(&self) -> PinState {
         if self.hidden || self.reason.is_some() {
             PinState::Failed
         } else if self.ready == 0 || !self.current() {
             PinState::Queued
-        } else if self.ready == self.articles.len() {
+        } else if self.pinned() {
             PinState::Pinned
         } else {
             PinState::Pinning
@@ -226,7 +232,7 @@ pub(crate) async fn put_pin(
     tokio::spawn(async move {
         let db = admin.vfs.db();
         let now = now_ms();
-        let expiry = req.expiry(now)?;
+        req.expiry(now)?;
         jobs.retain(|_, job| job.expire(now));
         let revision = db.item_meta_generation(id).await?.ok_or(Fail::NotFound)?;
         let existing = jobs.get(&id);
@@ -234,7 +240,11 @@ pub(crate) async fn put_pin(
             return Err(Fail::Bad("A file can have at most 64 pin sources.".into()));
         }
         let replace = existing.is_none_or(|job| {
-            job.reason.is_some() || job.hidden || !job.current() || job.revision != Some(revision)
+            job.reason.is_some()
+                || job.hidden
+                || !job.current()
+                || job.revision != Some(revision)
+                || job.ready == job.articles.len() && !job.pinned()
         });
         let mut pending = None;
         if replace {
@@ -252,6 +262,8 @@ pub(crate) async fn put_pin(
             }
             pending = Some(job);
         }
+        // Start the duration after the reservation and admission waits.
+        let expiry = req.expiry(now_ms())?;
         if !db.save_cache_pin(id, &source, expiry, revision).await? {
             return Err(Fail::NotFound);
         }
