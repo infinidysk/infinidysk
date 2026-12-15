@@ -26,15 +26,23 @@ impl Default for Checks {
     }
 }
 
-fn width(connections: usize, permits: usize, jobs: usize, streaming: bool) -> usize {
+fn width(
+    total_connections: usize,
+    background_connections: usize,
+    permits: usize,
+    jobs: usize,
+    streaming: bool,
+) -> usize {
     // Preserve the previous aggregate allowance during playback and on small
     // pools where checks rely on pipelining. Otherwise spread across sockets,
-    // leaving room for the reader's first eight requests (one already reserved).
+    // leaving eight connections free across the active level for playback startup.
     let baseline = jobs.saturating_mul(16);
     let spread = if streaming {
         0
     } else {
-        connections.saturating_sub(7)
+        total_connections
+            .saturating_sub(8)
+            .min(background_connections)
     };
     baseline.max(spread).min(permits).clamp(1, MAX_CHECKS)
 }
@@ -120,16 +128,26 @@ impl Client {
                 Downloads::background_total_permits,
                 Pool::background_total_permits,
             );
-            let connections =
+            let total_connections = Self::sum_permits(&active, Downloads::total_permits, |p| {
+                // The permit pass synced the throttle. Divide before applying
+                // a shared budget, which may be smaller than a single depth.
+                p.admission().total_permits() / p.pipeline_depth()
+            });
+            let background_connections =
                 Self::sum_permits(&active, Downloads::background_total_permits, |p| {
-                    // The permit pass synced the throttle. Divide before applying
-                    // a shared budget, which may be smaller than a single depth.
                     p.admission().background_total_permits() / p.pipeline_depth()
                 });
             let streaming = self.checks.streaming.get().is_some_and(|f| f());
-            self.checks
-                .slots
-                .update_limits(width(connections, permits, *jobs, streaming), 0)
+            self.checks.slots.update_limits(
+                width(
+                    total_connections,
+                    background_connections,
+                    permits,
+                    *jobs,
+                    streaming,
+                ),
+                0,
+            )
         };
         if grew {
             self.checks.slots.wake_waiters();
@@ -143,21 +161,27 @@ mod tests {
 
     #[test]
     fn check_windows_preserve_small_pool_pipelining_and_leave_playback_room() {
-        for (connections, permits, jobs, idle, streaming) in [
-            (0, 0, 1, 1, 1),
-            (1, 1, 1, 1, 1),
-            (3, 12, 1, 12, 12),
-            (9, 36, 1, 16, 16),
-            (9, 36, 2, 32, 32),
-            (9, 36, 10, 36, 36),
-            (31, 31, 1, 24, 16),
-            (49, 196, 1, 42, 16),
-            (49, 196, 2, 42, 32),
-            (99, 396, 1, 92, 16),
-            (999, 3996, 1, 256, 16),
+        for (total, background, permits, jobs, idle, streaming) in [
+            (0, 0, 0, 1, 1, 1),
+            (1, 1, 1, 1, 1, 1),
+            (3, 3, 12, 1, 12, 12),
+            (10, 9, 36, 1, 16, 16),
+            (10, 9, 36, 2, 32, 32),
+            (10, 9, 36, 10, 36, 36),
+            (32, 31, 31, 1, 24, 16),
+            // Two equal-priority pools (16+16 and 20+20) reserve eight total connections,
+            // not eight plus one per pool.
+            (32, 30, 120, 1, 24, 16),
+            (40, 38, 152, 1, 32, 16),
+            // Many narrow pools still cap spread at background-admittable connections.
+            (40, 30, 30, 1, 30, 16),
+            (50, 49, 196, 1, 42, 16),
+            (50, 49, 196, 2, 42, 32),
+            (100, 99, 396, 1, 92, 16),
+            (1000, 999, 3996, 1, 256, 16),
         ] {
-            assert_eq!(width(connections, permits, jobs, false), idle);
-            assert_eq!(width(connections, permits, jobs, true), streaming);
+            assert_eq!(width(total, background, permits, jobs, false), idle);
+            assert_eq!(width(total, background, permits, jobs, true), streaming);
         }
     }
 
@@ -206,7 +230,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             let checks = client.begin_import_checks();
             let capacity = || client.checks.slots.total_permits();
-            // 15 from the shared group, plus 20 from c, less seven for startup.
+            // 15 from the shared group, plus 21 from c (36 total, 35 background), less eight for startup.
             assert_eq!(capacity(), 28);
             let slot = checks.acquire().await;
             usage.set_used(1);
@@ -224,5 +248,39 @@ mod tests {
         })
         .await
         .unwrap();
+    }
+
+    #[tokio::test]
+    async fn two_equal_priority_pools_reserve_eight_total_connections() {
+        use crate::{Client, Endpoint, Pool, PoolConfig, Provider, TlsMode};
+        use std::time::Duration;
+
+        let make = |key: &str, max_connections, pipeline_depth| {
+            let endpoint =
+                Endpoint::new("127.0.0.1", 1, TlsMode::Plain, None, Duration::from_secs(5))
+                    .unwrap();
+            let config = PoolConfig {
+                max_connections,
+                pipeline_depth,
+                idle_timeout: Duration::from_secs(5),
+                min_connections: 0,
+            };
+            Provider {
+                pool: Pool::with_own_downloads(endpoint, config).unwrap(),
+                priority: 0,
+                key: key.into(),
+                name: key.into(),
+                backbone: None,
+            }
+        };
+        let client = Client::new([make("a", 20, 4), make("b", 20, 4)]);
+        let _checks = client.begin_import_checks();
+        assert_eq!(client.checks.slots.total_permits(), 32);
+
+        client.replace([make("a", 16, 4), make("b", 16, 4)]);
+        assert_eq!(client.checks.slots.total_permits(), 24);
+
+        client.replace((0..10).map(|i| make(&format!("p{i}"), 4, 1)));
+        assert_eq!(client.checks.slots.total_permits(), 30);
     }
 }
