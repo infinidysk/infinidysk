@@ -1955,6 +1955,12 @@ impl Library {
                         }
                         Ok(Step::Ready)
                     }
+                    // Closing the row drops its retry record, so the target must
+                    // still play under the keys `/view` accepts now.
+                    None if may_have_removed && !plays()? => Ok(Step::Held(Step::conflict_reason(
+                        &target,
+                        "the source is gone and the target's STRM key is no longer accepted",
+                    ))),
                     None if may_have_removed => Ok(Step::Ready),
                     None => Ok(Step::conflict(&target, "the source disappeared")),
                     Some(false) => Ok(Step::conflict(&target, "the source changed")),
