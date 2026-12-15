@@ -1277,6 +1277,12 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     let view = serde_json::to_value(api::job_status(&vfs, saved)).unwrap();
     assert_eq!(view["refresh_pending"], true);
     assert_eq!(view["state"], "repaired");
+    // File details keep reporting the refresh, also when stale coverage hides the job.
+    let status = api::par2_status(&f.db, &vfs, item.id.0).await.ok().unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["refresh_pending"],
+        true
+    );
     let mut failed = job;
     failed.state = 5;
     failed.outcome = infinidysk_db::repair_jobs::EXHAUSTED;
@@ -1295,6 +1301,11 @@ async fn publication_refresh_blocks_manual_repair_but_preserves_result_and_verif
     refresh.await.unwrap();
     drop(writers);
     drop(publication);
+    let status = api::par2_status(&f.db, &vfs, item.id.0).await.ok().unwrap();
+    assert_eq!(
+        serde_json::to_value(status).unwrap()["refresh_pending"],
+        false
+    );
     assert!(matches!(
         api::enqueue(&repairs, &vfs, item.id.0, false).await,
         Ok(axum::http::StatusCode::ACCEPTED)

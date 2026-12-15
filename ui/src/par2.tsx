@@ -127,6 +127,8 @@ const PENDING: readonly string[] = [Par2State.Queued, Par2State.Running, Par2Sta
 
 const pending = (job?: Schemas["Par2Job"] | null) => !!job && PENDING.includes(job.state);
 const watching = (job?: Schemas["Par2Job"] | null) => pending(job) || job?.refresh_pending === true;
+/** A pending refresh outlives stale repair coverage, so the status reports it on its own too. */
+const refreshing = (status?: Schemas["Par2Status"]) => watching(status?.repair) || status?.refresh_pending === true;
 
 function JobProgress({ job }: { job: Schemas["Par2Job"] }) {
   const { t } = useTranslation();
@@ -173,7 +175,8 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
   const status = useQuery({
     queryKey: ["par2", id],
     queryFn: () => body(api.GET("/api/v1/files/{id}/par2", { params: { path: { id } } })),
-    refetchInterval: (q) => (watching(q.state.data?.repair) || pending(q.state.data?.verification) ? 2000 : false),
+    refetchInterval: (q) =>
+      refreshing(q.state.data) || pending(q.state.data?.verification) ? 2000 : false,
   });
   const act = useMutation({
     mutationFn: ({ verify, cancel = false }: { verify: boolean; cancel?: boolean }) => {
@@ -210,13 +213,16 @@ export function Par2Actions({ id, hasNzb }: { id: string; hasNzb: boolean }) {
           title={t("par2.actions.repair_title")}
           message={t("par2.actions.repair_message")}
           confirm={t("par2.actions.repair")}
-          disabled={!enabled || !hasNzb || act.isPending || watching(status.data?.repair)}
+          disabled={!enabled || !hasNzb || act.isPending || refreshing(status.data)}
           onConfirm={() => act.mutate({ verify: false })}
         />
       </div>
       {act.isError && <Failure error={act.error} />}
       {!enabled && <EnableHint className="text-muted-foreground text-xs" />}
       {!hasNzb && <p className="text-muted-foreground text-xs">{t("par2.actions.needs_nzb")}</p>}
+      {status.data?.refresh_pending && !status.data.repair && (
+        <p className="text-muted-foreground text-xs">{t("par2.actions.refresh_pending")}</p>
+      )}
       <div role="status" className="text-muted-foreground space-y-1 text-xs">
         {([false, true] as const).map((verify) => {
           const job = verify ? status.data?.verification : status.data?.repair;

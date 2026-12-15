@@ -107,6 +107,9 @@ pub struct Par2Status {
     enabled: bool,
     repair: Option<Par2Job>,
     verification: Option<Par2Job>,
+    /// A saved repair still waits for the FUSE mount to refresh, even when
+    /// `repair` is absent because its coverage is stale. Repairs wait for it.
+    refresh_pending: bool,
 }
 
 async fn owner(db: &infinidysk_db::Db, id: Uuid) -> Result<(Owner, Option<BlobId>), Fail> {
@@ -124,16 +127,26 @@ pub async fn get_par2_status(
     State(admin): State<Arc<Admin>>,
     Path(id): Path<Uuid>,
 ) -> Result<Json<Par2Status>, Fail> {
-    let (owner, _) = owner(admin.queue.db(), id).await?;
-    let db = admin.queue.db();
-    Ok(Json(Par2Status {
+    par2_status(admin.queue.db(), &admin.vfs, id)
+        .await
+        .map(Json)
+}
+
+pub(super) async fn par2_status(
+    db: &infinidysk_db::Db,
+    vfs: &Vfs,
+    id: Uuid,
+) -> Result<Par2Status, Fail> {
+    let (owner, nzb) = owner(db, id).await?;
+    Ok(Par2Status {
         enabled: infinidysk_core::experiment("par2-repair"),
         repair: db
             .par2_result(owner, false)
             .await?
-            .map(|job| job_status(&admin.vfs, job)),
+            .map(|job| job_status(vfs, job)),
         verification: db.par2_result(owner, true).await?.map(Into::into),
-    }))
+        refresh_pending: nzb.is_some_and(|nzb| vfs.repair_refresh_pending(nzb)),
+    })
 }
 
 async fn request(admin: &Admin, id: Uuid, verify: bool) -> Result<StatusCode, Fail> {

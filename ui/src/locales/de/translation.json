@@ -1391,6 +1391,7 @@
       "check_title": "Artikelverfügbarkeit prüfen?",
       "label": "Artikelverfügbarkeit und PAR2-Reparatur",
       "needs_nzb": "Die Rekonstruktion braucht die Original-NZB. Verfügbarkeitsprüfungen brauchen keinen PAR2-Nachweis.",
+      "refresh_pending": "Eine gespeicherte Reparatur wartet auf die Aktualisierung des FUSE-Mounts.",
       "repair": "Mit PAR2 reparieren",
       "repair_message": "Dabei kann ein vollständiger Wiederherstellungssatz gelesen werden; verifizierte Ersatzartikel werden in deinem Konfigurationsordner gespeichert. Vorhandene Bibliothekspfade bleiben unverändert.",
       "repair_title": "Originalartikel reparieren?"
