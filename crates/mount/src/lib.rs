@@ -162,6 +162,14 @@ async fn run_mount(
         .await
         {
             Err(_) if cancel.is_cancelled() => return,
+            // The timed-out statfs worker still owns the recovery lock.
+            Err(error)
+                if error.kind() == std::io::ErrorKind::WouldBlock
+                    && state
+                        .borrow()
+                        .as_ref()
+                        .err()
+                        .is_some_and(|reason| reason == stale::PROBE_TIMEOUT) => {}
             Err(error) => {
                 let reason = error.to_string();
                 if state.borrow().as_ref().err() != Some(&reason) {
