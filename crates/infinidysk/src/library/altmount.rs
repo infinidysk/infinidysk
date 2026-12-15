@@ -109,9 +109,7 @@ impl AltmountMatcher {
 
     fn with_source(mut self, source: PathSource, paths: Option<&AltmountPaths>) -> Self {
         if source == PathSource::Decypharr {
-            self.decypharr_mount = paths
-                .map(|p| p.mount_dir.trim_end_matches('/').to_owned())
-                .filter(|p| !p.is_empty());
+            self.decypharr_mount = paths.map(|p| p.mount_dir.trim_end_matches('/').to_owned());
         }
         self
     }
@@ -412,7 +410,12 @@ async fn walk_altmount(
                 return Err(io::Error::other("library root is not a directory"));
             }
             let mut out = AltmountWalk::default();
-            walk_dir(&dir, &matcher, &skip, &mut out, progress).map(|()| out)
+            let populated = walk_dir(&dir, &matcher, &skip, &mut out, progress)?;
+            // An offline volume can leave an empty directory at its mount point.
+            if matcher.decypharr_mount.is_some() && !populated {
+                return Err(io::Error::other("library root is empty"));
+            }
+            Ok(out)
         })
         .await
 }
@@ -423,12 +426,13 @@ fn walk_dir(
     skip: &[PathBuf],
     out: &mut AltmountWalk,
     progress: &AtomicUsize,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     let mut paths = Vec::new();
     for entry in fs::read_dir(dir)? {
         paths.push(entry?.path());
         progress.fetch_add(1, Ordering::Relaxed);
     }
+    let populated = !paths.is_empty();
     paths.sort();
     for path in paths {
         if skip.contains(&path) {
@@ -444,7 +448,8 @@ fn walk_dir(
         if meta.is_dir() {
             match walk_dir(&path, matcher, skip, out, progress) {
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                other => other?,
+                Ok(_) => {}
+                Err(e) => return Err(e),
             }
         } else {
             match matcher.classify_entry(&path, &meta) {
@@ -459,7 +464,7 @@ fn walk_dir(
             }
         }
     }
-    Ok(())
+    Ok(populated)
 }
 
 impl Library {
@@ -2382,10 +2387,29 @@ mod tests {
         library.sweep_altmount(&cancel).await;
         library.wake_altmount_sweeps().await;
         library.sweep_altmount(&cancel).await;
-        let now = now_ms();
-        library.tick_altmount(now).await;
+        library.tick_altmount(now_ms()).await;
+        let view = library.altmount_paths_view().await.unwrap();
+        let deadline = view.retires_ms.unwrap();
+        let offline = h.lib_dir.with_extension("offline");
+        fs::rename(&h.lib_dir, &offline).unwrap();
+        fs::create_dir(&h.lib_dir).unwrap();
+        library.wake_altmount_sweeps().await;
+        library.sweep_altmount(&cancel).await;
+        library.tick_altmount(deadline).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
-        library.tick_altmount(now + GRACE_MS + 1).await;
+        assert_eq!(
+            library.altmount_paths_view().await.unwrap().retires_ms,
+            None
+        );
+        fs::remove_dir(&h.lib_dir).unwrap();
+        fs::rename(offline, &h.lib_dir).unwrap();
+        library.wake_altmount_sweeps().await;
+        library.sweep_altmount(&cancel).await;
+        let view = library.altmount_paths_view().await.unwrap();
+        let deadline = view.retires_ms.unwrap();
+        library.tick_altmount(deadline - 1).await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
+        library.tick_altmount(deadline).await;
         assert!(!h.db.has_legacy_paths().await.unwrap());
         assert!(!h.vfs.legacy_paths_enabled());
         saver.finish(std::time::Duration::from_secs(5)).await;

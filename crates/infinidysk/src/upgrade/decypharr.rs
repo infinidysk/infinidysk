@@ -97,7 +97,7 @@ pub(super) async fn import(
     let overrides = config::parse_overrides(vars.iter().cloned())?;
     let effective = config::check_saved_with(&saved, &overrides, default_cache_dir)?;
     if survey.is_mixed_library() {
-        config::check_mixed_mount(old, &effective.mount.dir)?;
+        config::check_mixed_mount(old, &effective.mount.dir).await?;
     } else if old.is_empty() {
         notes.push("Missing Decypharr mount path. Old nzbs links cannot be identified and symlink rollback is unavailable.".into());
     }
