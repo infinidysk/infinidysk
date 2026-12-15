@@ -67,6 +67,10 @@ impl Config {
             .connections
             .checked_mul(self.depth)
             .ok_or("connections times depth is too large")?;
+        // `Client::prewarm` multiplies the count by the pool size, which is the same number.
+        self.connections
+            .checked_mul(self.connections)
+            .ok_or("connection count is too large")?;
         let target = if name == "paced-short" { 3 } else { 7 };
         let corpus = Corpus::generate(SEED, COUNT, self.size);
         let id = &corpus.articles[target].message_id;
