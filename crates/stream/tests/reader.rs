@@ -2582,6 +2582,23 @@ async fn an_early_winner_cannot_replace_a_different_prefix_already_read() {
     .await
     .unwrap();
     proof.notify_one();
+    // The later fetch must finish on the wire before it can prove the target silent.
+    timeout(Duration::from_secs(2), async {
+        while !trace.records().0.iter().any(|r| {
+            matches!(
+                r.event,
+                Event::Segment {
+                    segment: 2,
+                    step: Step::Done { .. },
+                    ..
+                }
+            )
+        }) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
     sleep(Duration::from_millis(1550)).await;
     reader.read_exact(&mut [0]).await.unwrap();
     assert_eq!(trace.summary().hedges, 1);

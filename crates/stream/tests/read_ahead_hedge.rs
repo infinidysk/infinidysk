@@ -5,7 +5,7 @@ use std::io::SeekFrom;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use infinidysk_core::trace::{Event, Rescue, Trace};
+use infinidysk_core::trace::{Event, Rescue, Step, Trace};
 use infinidysk_core::wait::Watch;
 use infinidysk_nntp::{Client, Downloads, Endpoint, Expect, Pool, PoolConfig, Provider, TlsMode};
 use infinidysk_stream::{Access, Budget, Cache, Fault, Layout, Segment, SegmentReader};
@@ -154,6 +154,18 @@ impl Fixture {
         if let Some((arrived, release)) = proof {
             timeout(LIMIT, arrived).await.unwrap().unwrap();
             release.send(()).unwrap();
+            // The later fetch must finish on the wire before it can prove the target silent.
+            let later = u32::try_from(target + 1).unwrap();
+            timeout(LIMIT, async {
+                while !trace.records().0.iter().any(|r| {
+                    matches!(r.event,
+                        Event::Segment { segment, step: Step::Done { .. }, .. } if segment == later)
+                }) {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .expect("the later segment finished on the wire");
         }
         // No polling during the silence. A later success is never a timer by itself.
         sleep(Duration::from_millis(1550)).await;
