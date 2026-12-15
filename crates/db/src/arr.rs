@@ -426,17 +426,20 @@ impl Db {
     }
 
     /// Gives `owner` of Arr `instance` library file id `file_id`, unless it changed since
-    /// it was read.
+    /// it was read or a library conversion still waits to restore it. Returns whether the
+    /// owner took the id.
     pub async fn refile_owner(
         &self,
         instance: Uuid,
         owner: &ArrOwner,
         file_id: i64,
-    ) -> Result<(), Error> {
-        let sql = "UPDATE arr_owners SET file_id = $5, remap_pending = FALSE \
+    ) -> Result<bool, Error> {
+        // A pending owner settles only through the conversion, after it restores the
+        // saved details and monitoring.
+        let sql = "UPDATE arr_owners SET file_id = $5 \
                    WHERE instance_id = $1 AND item_id = $2 AND file_id IS DISTINCT FROM $5 \
-                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4";
-        on!(self, pool => {
+                   AND file_id IS NOT DISTINCT FROM $3 AND path = $4 AND remap_pending = FALSE";
+        let updated = on!(self, pool => {
             sqlx::query(sql)
                 .bind(instance)
                 .bind(owner.item.0)
@@ -444,9 +447,10 @@ impl Db {
                 .bind(&owner.path)
                 .bind(file_id)
                 .execute(pool)
-                .await?;
+                .await?
+                .rows_affected()
         });
-        Ok(())
+        Ok(updated > 0)
     }
 
     /// Every Arr file that is `item`, with its instance.

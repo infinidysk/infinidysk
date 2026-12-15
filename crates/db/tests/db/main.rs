@@ -802,7 +802,7 @@ async fn exercise(db: &Db) {
         db.owners(a).await.expect("query"),
         std::slice::from_ref(&cleared)
     );
-    db.refile_owner(a, &cleared, 12).await.expect("refile");
+    assert!(db.refile_owner(a, &cleared, 12).await.expect("refile"));
     // A rename for an unknown id never hijacks an owner that still holds its own id.
     db.rename_owner(a, Some(13), "/tv/S/g.mkv", "/tv/S/h.mkv")
         .await
@@ -845,7 +845,19 @@ async fn exercise(db: &Db) {
         None,
         "changed since read"
     );
-    db.refile_owner(a, &owner, 10).await.expect("refile");
+    // A conversion's pending owner settles only after its restore, never by a refile.
+    db.move_owner(a, ep.id, Some(9), "/tv/x.mkv", "/tv/x.mkv", true)
+        .await
+        .expect("pending");
+    assert!(
+        !db.refile_owner(a, &owner, 10).await.expect("refile"),
+        "a pending owner waits for its conversion"
+    );
+    assert!(db.item_remap_pending(ep.id).await.expect("still pending"));
+    db.move_owner(a, ep.id, Some(9), "/tv/x.mkv", "/tv/x.mkv", false)
+        .await
+        .expect("settled");
+    assert!(db.refile_owner(a, &owner, 10).await.expect("refile"));
     let owner = ArrOwner {
         file_id: Some(10),
         ..owner

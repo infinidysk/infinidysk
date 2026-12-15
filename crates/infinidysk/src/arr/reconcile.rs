@@ -351,14 +351,21 @@ impl Discovery {
             .await
             .map_err(|e| e.to_string())?;
         let (moves, kept) = follow(moves, &owners, &jobs, &importers);
+        let mut followed = 0;
         for &(i, id) in &moves {
-            db.refile_owner(arr.id, &owners[i], id)
+            // A skipped write leaves the owner as stored: changed since it was read,
+            // or waiting for a library conversion to restore it.
+            if db
+                .refile_owner(arr.id, &owners[i], id)
                 .await
-                .map_err(|e| e.to_string())?;
-            owners[i].file_id = Some(id);
+                .map_err(|e| e.to_string())?
+            {
+                owners[i].file_id = Some(id);
+                followed += 1;
+            }
         }
-        if !moves.is_empty() {
-            tracing::info!(arr = %arr.name, files = moves.len(), "followed re-imported files to their new ids");
+        if followed > 0 {
+            tracing::info!(arr = %arr.name, files = followed, "followed re-imported files to their new ids");
         }
         if kept > 0 {
             tracing::info!(
