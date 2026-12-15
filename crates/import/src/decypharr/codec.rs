@@ -18,8 +18,8 @@ const MAX_SEGMETA_DECODED: usize = 128 << 20;
 const MAX_MSGIDS_DECODED: usize = 128 << 20;
 const MAX_FILES: usize = 100_000;
 const MAX_GROUPS: usize = 100_000;
-const MAX_SEGMENTS: usize = 1_000_000;
-const MAX_MSGID_BYTES: usize = 64 << 20;
+pub(super) const MAX_SEGMENTS: usize = 1_000_000;
+pub(super) const MAX_MSGID_BYTES: usize = 64 << 20;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NzbMeta {

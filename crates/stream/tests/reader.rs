@@ -3438,3 +3438,134 @@ fn assert_retained_prefetch_was_not_hedged(trace: &Trace) {
         "retained prefetch stalled on the ended head's gate"
     );
 }
+
+#[tokio::test]
+async fn strict_tail_reads_only_a_verified_prefix_at_the_requested_offset() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, _) = setup(&corpus, &server);
+    for cache in [None, Some(Arc::new(Cache::new(true, 1 << 20)))] {
+        for (size, expect, valid) in [
+            (7, Expect::at_least(0, 7), true),
+            (7, Expect::at_least(1, 7), false),
+            (7, Expect::exact(0, 7), false),
+            (7, Expect::at(0), false),
+            (16_385, Expect::at_least(0, 16_385), false),
+        ] {
+            let layout = Arc::new(Layout::new(vec![Segment {
+                message_id: corpus.articles[0].message_id.clone(),
+                size,
+                expect: Some(expect),
+                trusted: false,
+            }]));
+            let mut reader = SegmentReader::new(Arc::clone(&client), layout, 1).with_strict();
+            if let Some(cache) = &cache {
+                reader = reader.with_cache(Arc::clone(cache));
+            }
+            let mut got = Vec::new();
+            let result = reader.read_to_end(&mut got).await;
+            if valid {
+                assert_eq!(result.unwrap(), 7);
+                assert_eq!(&got, &corpus.data[..7]);
+            } else {
+                assert!(result.is_err(), "{expect:?}");
+                assert_eq!(got, [] as [u8; 0]);
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn strict_reads_reject_same_length_misplaced_articles_without_retry() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let id = &corpus.articles[0].message_id;
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: id.clone(),
+        size: ARTICLE_SIZE as u64,
+        expect: Some(Expect::exact(1, u32::try_from(ARTICLE_SIZE).unwrap())),
+        trusted: false,
+    }]));
+    for repaired in [false, true] {
+        let (client, _) = setup(&corpus, &server);
+        if repaired {
+            client.set_repairs(Box::new(|_| {
+                Some(Box::pin(async {
+                    let mut body = kept(0, bytes::Bytes::from(vec![1; ARTICLE_SIZE]));
+                    body.file_size = ARTICLE_SIZE as u64;
+                    Ok(Some(body))
+                }))
+            }));
+        }
+        let before = server.body_commands();
+        let mut reader = SegmentReader::new(client, Arc::clone(&layout), 1).with_strict();
+        let mut got = Vec::new();
+        let result = reader.read_to_end(&mut got).await;
+        assert_eq!(server.body_commands() - before, 1);
+        assert_eq!(result.unwrap_err().kind(), std::io::ErrorKind::Other);
+        assert_eq!(got, [] as [u8; 0]);
+    }
+}
+
+#[tokio::test]
+async fn strict_repair_refetch_keeps_the_offset_after_a_short_cache_hit() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start(corpus.articles.clone())
+        .await
+        .unwrap();
+    let (client, _) = setup(&corpus, &server);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            Err(infinidysk_nntp::Error::Repair("unreadable repair"))
+        }))
+    }));
+    let id = &corpus.articles[0].message_id;
+    let cache = Arc::new(Cache::new(true, 1 << 20));
+    cache.insert(id, &kept(1, bytes::Bytes::from_static(b"short")));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: id.clone(),
+        size: ARTICLE_SIZE as u64,
+        expect: Some(Expect::at(1)),
+        trusted: false,
+    }]));
+    let mut reader = SegmentReader::new(client, layout, 1)
+        .with_cache(cache)
+        .with_strict();
+    let mut got = Vec::new();
+    let error = reader.read_to_end(&mut got).await.unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "local repair unavailable: unreadable repair"
+    );
+    assert_eq!(server.body_commands(), 1);
+    assert_eq!(got, [] as [u8; 0]);
+}
+
+#[tokio::test]
+async fn strict_reads_use_a_verified_prefix_of_a_local_repair() {
+    let corpus = Corpus::generate(1025, 1, ARTICLE_SIZE);
+    let server = LoopbackServer::start([]).await.unwrap();
+    let (client, _) = setup(&corpus, &server);
+    client.set_repairs(Box::new(|_| {
+        Some(Box::pin(async {
+            let mut body = kept(100, bytes::Bytes::from_static(b"abcdef"));
+            body.file_size = 106;
+            Ok(Some(body))
+        }))
+    }));
+    let layout = Arc::new(Layout::new(vec![Segment {
+        message_id: corpus.articles[0].message_id.clone(),
+        size: 3,
+        expect: Some(Expect::at_least(100, 3)),
+        trusted: false,
+    }]));
+    let mut reader = SegmentReader::new(client, layout, 1).with_strict();
+    let mut got = Vec::new();
+    reader.read_to_end(&mut got).await.unwrap();
+    assert_eq!(got, b"abc");
+    assert_eq!(server.body_commands(), 0);
+}

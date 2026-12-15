@@ -130,8 +130,8 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
         // nzo-2 multi-volume RAR (24_365)
         assert_eq!(report.offline_untrusted_tail, 1, "{version}");
         assert_eq!(report.offline_untrusted_tail_bytes, 24_365, "{version}");
-        // nzo-1 (20_380, 1 probe) + nzo-6/8.mkv (6_096, 1 probe)
-        // + nzo-3 estimated plain (10_200, 2 probes) + nzo-4 repeated msg-id (3_500, 2 probes)
+        // nzo-1 (20_380, 1 probe) + nzo-6/8.mkv (6_096, 2 probes)
+        // + nzo-3 estimated plain (10_200, 2 probes) + nzo-4 repeated msg-id (3_500, 1 probe)
         assert_eq!(report.needs_probe, 4, "{version}");
         assert_eq!(report.needs_probe_bytes, 40_176, "{version}");
         assert_eq!(report.estimated_probes, 6, "{version}");

@@ -7,6 +7,7 @@
 mod appendstore;
 mod codec;
 mod config;
+mod convert;
 mod meta;
 mod proto;
 mod survey;
@@ -15,7 +16,9 @@ use std::fs::File as FsFile;
 use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
+pub use self::codec::{NzbFileMeta, NzbSegmentMeta};
 pub use self::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary};
+pub use self::convert::{ConversionError, convert};
 pub use self::meta::{Outcome, Skip};
 pub use self::survey::{LibraryLinks, Survey, survey, survey_with_library_dirs};
 

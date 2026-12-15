@@ -6,6 +6,7 @@ pub mod csharp;
 pub mod decypharr;
 pub mod model;
 mod pg_copy;
+mod probe;
 pub mod writer;
 
 pub use crate::csharp::{

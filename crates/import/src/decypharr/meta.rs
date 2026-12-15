@@ -1,14 +1,14 @@
 //! Validation and classification of Decypharr `.meta` file segment maps into native
 //! [`FileMeta`] layouts.
 //!
-//! Shared by the read-only survey and (in later phases) the apply path so survey counts
-//! match what apply imports.
+//! The survey and playback conversion use the same validation and run boundaries.
 
 use std::collections::HashSet;
 
 use infinidysk_core::{ByteRange, FileMeta, FilePart, MultipartFile, Segment, Segments};
 
-use super::codec::NzbFileMeta;
+use super::codec::{MAX_MSGID_BYTES, MAX_SEGMENTS, NzbFileMeta};
+use super::convert::{ConversionError, MAX_PROBES};
 
 /// Maximum Usenet message-id length accepted by `infinidysk-nntp` (without angle brackets).
 const MAX_MESSAGE_ID_LEN: usize = 250;
@@ -55,11 +55,11 @@ pub enum Outcome {
     Failed(&'static str),
 }
 
-struct ValidSeg<'a> {
+pub(super) struct ValidSeg<'a> {
     number: i64,
-    id: &'a str,
-    bytes: u32,
-    data_start: u64,
+    pub(super) id: &'a str,
+    pub(super) bytes: u32,
+    pub(super) data_start: u64,
 }
 
 /// Strips a single outer `<...>` pair if present and validates against `infinidysk-nntp`'s
@@ -81,66 +81,77 @@ fn normalize_message_id(raw: &str) -> Option<&str> {
     Some(trimmed)
 }
 
-/// Validates and classifies one [`NzbFileMeta`] from a decoded codec v2 `.meta` file.
-#[must_use]
-pub fn classify(file: &NzbFileMeta) -> Outcome {
+pub(super) fn validate(file: &NzbFileMeta) -> Result<Vec<ValidSeg<'_>>, ConversionError> {
+    const RANGE_ERROR: ConversionError =
+        ConversionError::Invalid("segment size or range is out of bounds");
+    if file.is_deleted {
+        return Err(ConversionError::Invalid("file is deleted"));
+    }
     let is_archive = match file.file_type.as_str() {
         "media" => false,
         "rar" | "7z" | "zip" => true,
-        _ => return Outcome::Skipped(Skip::UnsupportedFileType),
+        _ => return Err(ConversionError::Skipped(Skip::UnsupportedFileType)),
     };
 
     if file.is_encrypted {
-        return Outcome::Skipped(Skip::Encrypted);
+        return Err(ConversionError::Skipped(Skip::Encrypted));
     }
     // Decypharr's processMediaFile leaves IsStored = false on plain media files.
     // Only archive members carry compression state in IsStored.
     if is_archive && !file.is_stored {
-        return Outcome::Skipped(Skip::CompressedArchive);
+        return Err(ConversionError::Skipped(Skip::CompressedArchive));
     }
 
     if file.segments.is_empty() {
-        return Outcome::Failed("file has no segments");
+        return Err(ConversionError::Invalid("file has no segments"));
+    }
+    if file.segments.len() > MAX_SEGMENTS {
+        return Err(ConversionError::Invalid("too many file segments"));
     }
     let Some(file_size) = u64::try_from(file.size).ok().filter(|&n| n > 0) else {
-        return Outcome::Failed("file size is out of bounds");
+        return Err(ConversionError::Invalid("file size is out of bounds"));
     };
 
     let mut segs = Vec::with_capacity(file.segments.len());
     let mut cursor = 0u64;
+    let mut id_budget = MAX_MSGID_BYTES;
     for raw in &file.segments {
         let Some(id) = normalize_message_id(&raw.message_id) else {
-            return Outcome::Failed("segment has invalid message-id");
+            return Err(ConversionError::Invalid("segment has invalid message-id"));
         };
-        let Some(bytes) = u32::try_from(raw.bytes).ok().filter(|&n| n > 0) else {
-            return Outcome::Failed("segment size or range is out of bounds");
-        };
-        let Ok(start_offset) = u64::try_from(raw.start_offset) else {
-            return Outcome::Failed("segment size or range is out of bounds");
-        };
-        let Ok(end_offset) = u64::try_from(raw.end_offset) else {
-            return Outcome::Failed("segment size or range is out of bounds");
-        };
-        let Ok(data_start) = u64::try_from(raw.segment_data_start) else {
-            return Outcome::Failed("segment size or range is out of bounds");
-        };
+        id_budget = id_budget
+            .checked_sub(id.len())
+            .ok_or(ConversionError::Invalid("too many message-id bytes"))?;
+        let bytes = u32::try_from(raw.bytes)
+            .ok()
+            .filter(|&n| n > 0)
+            .ok_or(RANGE_ERROR)?;
+        let start_offset = u64::try_from(raw.start_offset).map_err(|_| RANGE_ERROR)?;
+        let end_offset = u64::try_from(raw.end_offset).map_err(|_| RANGE_ERROR)?;
+        let data_start = u64::try_from(raw.segment_data_start).map_err(|_| RANGE_ERROR)?;
         if start_offset != cursor {
-            return Outcome::Failed("segment ranges are not contiguous");
+            return Err(ConversionError::Invalid(
+                "segment ranges are not contiguous",
+            ));
         }
         let expected_end = start_offset
             .checked_add(u64::from(bytes))
             .and_then(|e| e.checked_sub(1));
         if expected_end != Some(end_offset) {
-            return Outcome::Failed("segment length disagrees with byte range");
+            return Err(ConversionError::Invalid(
+                "segment length disagrees with byte range",
+            ));
         }
         if data_start
             .checked_add(u64::from(bytes))
             .is_none_or(|end| u32::try_from(end).is_err())
         {
-            return Outcome::Failed("segment size or range is out of bounds");
+            return Err(RANGE_ERROR);
         }
         let Some(next) = cursor.checked_add(u64::from(bytes)) else {
-            return Outcome::Failed("segment ranges overflow file size");
+            return Err(ConversionError::Invalid(
+                "segment ranges overflow file size",
+            ));
         };
         cursor = next;
         segs.push(ValidSeg {
@@ -152,85 +163,124 @@ pub fn classify(file: &NzbFileMeta) -> Outcome {
     }
 
     if cursor != file_size {
-        return Outcome::Failed("segment ranges do not add up to the file size");
+        return Err(ConversionError::Invalid(
+            "segment ranges do not add up to the file size",
+        ));
     }
 
-    let single_unclipped_post = !is_archive
-        && (segs[0].number == 0 || segs[0].number == 1)
-        && segs.iter().all(|s| s.data_start == 0)
-        && segs
-            .windows(2)
-            .all(|w| w[1].number == w[0].number.saturating_add(1) && w[1].id != w[0].id);
-
-    if single_unclipped_post {
-        return classify_plain(&segs);
-    }
-
-    classify_multipart(&segs, file.segment_size, is_archive)
+    Ok(segs)
 }
 
-fn classify_plain(segs: &[ValidSeg<'_>]) -> Outcome {
-    if segs.len() == 1 {
-        // A single segment cannot distinguish an exact yEnc size from a 0.97 estimate.
-        return Outcome::Probe {
-            estimated_probes: 1,
-        };
-    }
-
-    // Decypharr's `getNZBSegments` can fall back to `0.97 * encoded` on the final segment
-    // even when preceding segments are uniform, and sets `file.size` from the same sum.
-    // Probing the last segment (1 probe) verifies both `(n-1) * part_size` via `=ypart`
-    // and the exact final segment length; non-uniform runs probe first + last (2 probes).
-    let part_size = segs[0].bytes;
-    let last = &segs[segs.len() - 1];
-    let uniform =
-        segs[..segs.len() - 1].iter().all(|s| s.bytes == part_size) && last.bytes <= part_size;
-    Outcome::Probe {
-        estimated_probes: if uniform { 1 } else { 2 },
-    }
+/// A run borrows the validated map. Only the conversion path resolves probes.
+pub(super) enum Run<'a> {
+    Offline(Box<FilePart>),
+    Plain {
+        segments: &'a [ValidSeg<'a>],
+        probe_head: bool,
+    },
+    Slice(&'a [ValidSeg<'a>]),
 }
 
-fn classify_multipart(segs: &[ValidSeg<'_>], hint_segment_size: i64, is_archive: bool) -> Outcome {
-    let runs = split_runs(segs);
-    let mut parts = Vec::with_capacity(runs.len());
-    let mut probes_needed = 0u64;
+/// Both callers validate the entire file before any provider work. The estimate
+/// counts distinct required articles. A bad plain stride may need one more.
+pub(super) struct Plan<'a> {
+    pub(super) runs: Vec<Run<'a>>,
+    estimated_probes: u64,
+}
 
-    for (idx, run) in runs.iter().enumerate() {
-        let split_after = idx + 1 < runs.len();
-        if is_archive && let Some(part) = offline_part(run, hint_segment_size, split_after) {
-            parts.push(part);
+pub(super) fn plan<'a>(
+    file: &NzbFileMeta,
+    segs: &'a [ValidSeg<'a>],
+) -> Result<Plan<'a>, ConversionError> {
+    let plain = file.file_type == "media" && segs.iter().all(|s| s.data_start == 0);
+    let groups = split_runs(segs, plain);
+    let count = groups.len();
+    let mut runs = Vec::new();
+    let mut probes = HashSet::new();
+    for (idx, run) in groups.into_iter().enumerate() {
+        let first = &run[0];
+        let (last, body) = run.split_last().expect("runs are nonempty");
+        if run.len() > 2 {
+            // Adjacent repeats already form separate runs.
+            let mut ids = HashSet::with_capacity(run.len());
+            if !run.iter().all(|s| ids.insert(s.id)) {
+                return Err(ConversionError::Invalid(
+                    "article repeats within one posted run",
+                ));
+            }
+            // The first slice must reach the end of its article. The probe checks
+            // that length. Check every interior stride too, since errors can cancel.
+            let stride = first.data_start + u64::from(first.bytes);
+            if !plain && body[1..].iter().any(|s| u64::from(s.bytes) != stride) {
+                return Err(ConversionError::Invalid(
+                    "archive middle segment disagrees with article size",
+                ));
+            }
+        }
+        if plain {
+            // A single full segment cannot establish a repeated stride.
+            let probe_head = body.len() == 1
+                || last.bytes > first.bytes
+                || body.iter().any(|s| s.bytes != first.bytes);
+            if probe_head {
+                probes.insert(first.id);
+            }
+            runs.push(Run::Plain {
+                segments: run,
+                probe_head,
+            });
+        } else if file.file_type != "media"
+            && let Some(part) = offline_part(run, file.segment_size, idx + 1 < count)
+        {
+            runs.push(Run::Offline(Box::new(part)));
+            continue;
         } else {
-            // Joined plain media has no archive header to confirm each volume's tail, so
-            // every run requires probing (1 probe if uniform/single-segment, else 2).
-            let uniform_run = run.len() >= 2
-                && run[0].data_start == 0
-                && run[..run.len() - 1]
-                    .iter()
-                    .all(|s| s.data_start == 0 && s.bytes == run[0].bytes)
-                && run[run.len() - 1].data_start == 0
-                && run[run.len() - 1].bytes <= run[0].bytes;
-            probes_needed =
-                probes_needed.saturating_add(if run.len() == 1 || (!is_archive && uniform_run) {
-                    1
-                } else {
-                    2
-                });
+            probes.insert(first.id);
+            runs.push(Run::Slice(run));
+        }
+        probes.insert(last.id);
+        if probes.len() > MAX_PROBES {
+            return Err(ConversionError::ProbeLimit);
         }
     }
+    Ok(Plan {
+        runs,
+        estimated_probes: probes.len() as u64,
+    })
+}
 
-    if probes_needed > 0 {
-        return Outcome::Probe {
-            estimated_probes: probes_needed,
-        };
+/// Classify without contacting providers.
+pub fn classify(file: &NzbFileMeta) -> Outcome {
+    let result = validate(file).and_then(|segs| {
+        let plan = plan(file, &segs)?;
+        if plan.estimated_probes > 0 {
+            return Ok(Outcome::Probe {
+                estimated_probes: plan.estimated_probes,
+            });
+        }
+        let parts = plan
+            .runs
+            .into_iter()
+            .filter_map(|run| match run {
+                Run::Offline(part) => Some(*part),
+                _ => None,
+            })
+            .collect();
+        Ok(Outcome::OfflineUntrustedTail(FileMeta::Multipart(
+            MultipartFile { parts, crypt: None },
+        )))
+    });
+    match result {
+        Ok(outcome) => outcome,
+        Err(ConversionError::Skipped(skip)) => Outcome::Skipped(skip),
+        Err(error) => Outcome::Failed(error.reason()),
     }
-
-    Outcome::OfflineUntrustedTail(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
 }
 
 /// Splits a validated segment list into runs whenever part numbers stop advancing by 1,
 /// a segment clips its start (`data_start > 0`), a message-id repeats, or the preceding
 /// non-initial segment was shorter than the run's established part size (tail clip).
-fn split_runs<'a>(segs: &'a [ValidSeg<'a>]) -> Vec<&'a [ValidSeg<'a>]> {
+fn split_runs<'a>(segs: &'a [ValidSeg<'a>], plain: bool) -> Vec<&'a [ValidSeg<'a>]> {
     let mut runs = Vec::new();
     let mut start = 0usize;
     let mut run_part: Option<u32> = None;
@@ -247,7 +297,7 @@ fn split_runs<'a>(segs: &'a [ValidSeg<'a>]) -> Vec<&'a [ValidSeg<'a>]> {
         let boundary = cur.number != prev.number.saturating_add(1)
             || cur.data_start > 0
             || cur.id == prev.id
-            || (run_len >= 2 && run_part.is_some_and(|p| prev.bytes < p));
+            || (!plain && run_len >= 2 && run_part.is_some_and(|p| prev.bytes < p));
 
         if boundary {
             runs.push(&segs[start..i]);
@@ -285,22 +335,9 @@ fn offline_part(
         return None;
     }
 
-    if m >= 3 {
-        if !run[1..m - 1]
-            .iter()
-            .all(|s| s.data_start == 0 && s.bytes == part_size)
-        {
-            return None;
-        }
-    } else if last.bytes != part_size && hint_segment_size != i64::from(part_size) {
+    if m == 2 && last.bytes != part_size && hint_segment_size != i64::from(part_size) {
         // With only two segments and a shorter tail, require the file's recorded
         // segment_size to corroborate `part_size` before trusting it offline.
-        return None;
-    }
-
-    // One article cannot occupy two positions in the same posted volume.
-    let mut seen_ids = HashSet::with_capacity(m);
-    if !run.iter().all(|s| seen_ids.insert(s.id)) {
         return None;
     }
 
@@ -518,11 +555,11 @@ mod tests {
         assert_eq!(
             classify(&file),
             Outcome::Probe {
-                estimated_probes: 2
+                estimated_probes: 1
             }
         );
 
-        // Non-adjacent duplicate IDs (A, B, A) in one volume run must also probe, not go offline.
+        // A non-adjacent repeat within a run would place one article at two offsets.
         let p = 750_000;
         let non_adjacent = base_file(
             "rar",
@@ -535,9 +572,7 @@ mod tests {
         );
         assert_eq!(
             classify(&non_adjacent),
-            Outcome::Probe {
-                estimated_probes: 2
-            }
+            Outcome::Failed("article repeats within one posted run")
         );
     }
 

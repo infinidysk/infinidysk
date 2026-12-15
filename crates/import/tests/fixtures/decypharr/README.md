@@ -26,3 +26,28 @@ Every name is numeric and every secret is a placeholder. Message IDs follow
 | `nzo-8` | `107/10.mkv` | Incomplete `.meta` (`status=downloading`) with active row in `queue.db` |
 | `nzo-deleted` | `108/11.mkv` | Tombstoned in `entries.db`, leaving an unmatched `.meta` file on disk |
 | `nzo-queued.queued` | `usenet/nzbs/` | Staged queued NZB file |
+
+## Stored ZIP playback in `playback/`
+
+`1.zip` contains one stored numeric member with 653 bytes, byte `i` equal to
+`i % 251`. Go's `archive/zip` wrote it. Decypharr v2.7.2 (`d6f8df09`)
+`ZIPParser.Process` read it from 256-byte articles with one-based segment
+numbers and IDs `zip-0@loopback` through `zip-3@loopback`. Its
+`encodeNZBV2` wrote the resulting file map to `12.meta`. The payload starts
+35 bytes into the first article and ends within the third.
+
+## Stored RAR and 7z playback
+
+The files in `playback/` use the same upstream tag and article size as the ZIP
+case. The queue tests' `rar4_set`, `rar5_set` and `sevenzip` helpers wrote a
+1,310-byte numeric member with byte `i` equal to `i % 251`. Each RAR set has
+two volumes of 655 payload bytes. Decypharr's `RARParser.Process` and
+`SevenZParser.Process` read these volumes. Its `encodeNZBV2` wrote the maps
+in `4.meta`, `5.meta` and `7.meta`. The article ID prefixes are the map number
+followed by the zero-based volume index.
+
+For `8.meta` the two RAR5 volumes were stored together in a 7z file.
+The upstream parser reported the full member length but mapped only the
+first 655 bytes. This is a negative fixture. The importer must reject the
+incomplete map before probing. The two valid windows of a shared article
+are exercised separately by `nzo-4.meta`.

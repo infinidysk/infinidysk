@@ -1825,14 +1825,25 @@ async fn fetch(
     let size = usize::try_from(segment.size)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "segment too large"))?;
     let id = &segment.message_id;
-    let expect = hole
-        .expect
-        .resolve(segment, hole.gaps.as_deref(), hole.index);
-    // Placed by offset on trusted runs, as before; the size decides below.
-    let placed = segment.expect.filter(|_| segment.trusted);
+    // Strict reads always enforce the layout, even if earlier playback stopped
+    // checking an untrusted guess. Only normal playback can retry without it.
+    let expect = if strict {
+        segment.expect
+    } else {
+        hole.expect
+            .resolve(segment, hole.gaps.as_deref(), hole.index)
+    };
+    let allow_unplaced = !strict && !segment.trusted && !hole.speculative;
+    let strict_prefix = strict
+        && !segment.trusted
+        && expect.is_some_and(|e| {
+            e.min_len != 0 && u64::from(e.min_len) == segment.size && e.max_len == u32::MAX
+        });
     let repaired = match &hole.omitted {
         Some(key) => client.repaired_omitted(key).await,
+        None if strict => client.repaired(id, expect).await,
         None => {
+            let placed = segment.expect.filter(|_| segment.trusted);
             client
                 .repaired(id, placed.map(|expect| Expect::at(expect.offset)))
                 .await
@@ -1847,7 +1858,10 @@ async fn fetch(
     // A repair that misses an untrusted guess is a copy as posted: a provider copy that
     // fits is preferred, and the repair plays when no provider has one.
     let mut as_posted = None;
-    if let Some(body) = repaired {
+    if let Some(mut body) = repaired {
+        if strict_prefix {
+            body.data.truncate(size);
+        }
         if body.data.len() == size {
             if let Some(gaps) = &hole.gaps {
                 gaps.repaired(hole.index);
@@ -1875,8 +1889,12 @@ async fn fetch(
         let resend = progress.clone();
         let body = request(client, source, id, &priority, expect, probe, progress).await;
         match body {
+            Ok((mut data, from_provider)) if strict_prefix => {
+                data.truncate(size);
+                Ok((data, false, from_provider))
+            }
             // No provider has a copy that fits an untrusted guess: play one as posted.
-            Err(error) if !segment.trusted && !hole.speculative => match &*error {
+            Err(error) if allow_unplaced => match &*error {
                 Error::Placement(placement) => {
                     unresolved(segment, hole, expect, placement);
                     hole.expect.set(None);
@@ -1907,7 +1925,7 @@ async fn fetch(
                     .await
                 {
                     // As above: no copy fits an untrusted guess, so play one as posted.
-                    Err(Error::Placement(placement)) if !segment.trusted && !hole.speculative => {
+                    Err(Error::Placement(placement)) if allow_unplaced => {
                         unresolved(segment, hole, expect, &placement);
                         hole.expect.set(None);
                         priority
