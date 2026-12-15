@@ -447,3 +447,33 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         assert_eq!(report.failures.get("unreadable .meta file"), Some(&1));
     }
 }
+
+#[tokio::test]
+async fn resume_allows_remount_and_password_rotation_but_rechecks_planned_metadata() {
+    use infinidysk_import::decypharr::prepare;
+
+    let source = fixture_dir("v272");
+    let original = prepare(&source, |_| {}).await.unwrap();
+    let copy = TempDir::new();
+    copy_dir_recursive(&source, copy.path());
+    let config = copy.path().join("config.json");
+    let mut value: serde_json::Value = serde_json::from_slice(&fs::read(&config).unwrap()).unwrap();
+    value["usenet"]["providers"][0]["password"] = "rotated".into();
+    fs::write(config, serde_json::to_vec(&value).unwrap()).unwrap();
+    let install = prepare(copy.path(), |_| {}).await.unwrap();
+    assert_eq!(original.source_id, install.source_id);
+
+    let meta = copy.path().join("usenet/meta/nzo-1.meta");
+    let mut bytes = fs::read(&meta).unwrap();
+    bytes.pop();
+    fs::write(meta, bytes).unwrap();
+    let changed = prepare(copy.path(), |_| {}).await.unwrap();
+    assert_ne!(changed.source_id, install.source_id);
+    let db = infinidysk_db::Db::connect("sqlite::memory:").await.unwrap();
+    let client = infinidysk_nntp::Client::new([]);
+    assert!(matches!(
+        install.apply(&db, &client, |_| {}).await,
+        Err(Error::Changed)
+    ));
+    assert!(!db.has_legacy_paths().await.unwrap());
+}

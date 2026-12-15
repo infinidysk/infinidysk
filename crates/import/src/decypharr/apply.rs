@@ -1,0 +1,270 @@
+//! Import only the files selected by the survey. Retain indices and digests,
+//! not an entire library's decoded article lists.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use infinidysk_core::{BlobId, FileMeta, ItemId, ItemKind, blob};
+use infinidysk_db::{Db, HealthStatus, Item, now_ms};
+use infinidysk_nntp::Client;
+use sha2::{Digest as _, Sha256};
+
+use super::{
+    Config, ConversionError, Error, MAX_META_BYTES, Survey, codec, convert, is_safe_component,
+    read_regular_limited, survey,
+};
+use crate::writer::{Imported, ItemBatch, Progress, Stage};
+
+pub(super) struct Candidate {
+    pub index: usize,
+    pub folder: String,
+    pub category: String,
+    pub added: i64,
+}
+
+struct Job {
+    digest: [u8; 32],
+    files: Vec<Candidate>,
+}
+
+#[derive(Default)]
+pub(super) struct Manifest {
+    pub root: PathBuf,
+    pub config: Config,
+    identity: Sha256,
+    jobs: BTreeMap<String, Job>,
+    skipped: Vec<(String, String)>,
+}
+
+impl Manifest {
+    pub fn record(&mut self, key: &str, value: &[u8]) {
+        for part in [key.as_bytes(), value] {
+            self.identity.update(part.len().to_le_bytes());
+            self.identity.update(part);
+        }
+    }
+
+    pub fn metadata(&mut self, job: &str, bytes: &[u8]) -> [u8; 32] {
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        self.record(job, &digest);
+        digest
+    }
+
+    pub fn select(&mut self, job: &str, digest: [u8; 32], file: Candidate) {
+        self.jobs
+            .entry(job.to_owned())
+            .or_insert_with(|| Job {
+                digest,
+                files: Vec::new(),
+            })
+            .files
+            .push(file);
+    }
+
+    pub fn skip(&mut self, folder: &str, file: &str, reason: &str) {
+        self.skipped
+            .push((format!("__all__/{folder}/{file}"), reason.to_owned()));
+    }
+
+    // Exclude the snapshot location and credentials so the same stopped copy
+    // can be remounted and provider credentials corrected on retry.
+    fn fingerprint(&self) -> String {
+        let cfg = &self.config;
+        let mut hash = self.identity.clone();
+        let mut field = |s: &str| {
+            hash.update(s.len().to_le_bytes());
+            hash.update(s.as_bytes());
+        };
+        for s in [
+            cfg.mount_dir(),
+            cfg.folder_naming().as_str(),
+            cfg.default_download_action(),
+            &cfg.url_base,
+            &cfg.mount.kind,
+            &cfg.strm.path,
+        ] {
+            field(s);
+        }
+        field(&format!(
+            "{}:{}:{}",
+            cfg.debrids.len(),
+            cfg.strm.enabled,
+            cfg.categories.len()
+        ));
+        for cat in &cfg.categories {
+            field(cat);
+        }
+        for p in cfg.model_providers() {
+            field(&p.host);
+            field(&p.storage_group);
+            field(&format!(
+                "{}:{}:{}:{}:{:?}",
+                p.port, p.use_ssl, p.max_connections, p.priority, p.kind
+            ));
+        }
+        for a in &cfg.arrs {
+            field(&a.name);
+            field(&a.host);
+        }
+        base64::Engine::encode(&base64::engine::general_purpose::STANDARD, hash.finalize())
+    }
+}
+
+pub struct Install {
+    pub survey: Survey,
+    pub source_id: String,
+    manifest: Manifest,
+}
+
+pub async fn prepare(dir: &Path, progress: impl Fn(Progress)) -> Result<Install, Error> {
+    let root = dir.to_owned();
+    survey::checking(progress, move |tx| {
+        let mut manifest = Manifest::default();
+        let survey = survey::survey_blocking(&root, &[], tx, Some(&mut manifest))?;
+        let source_id = manifest.fingerprint();
+        Ok(Install {
+            survey,
+            source_id,
+            manifest,
+        })
+    })
+    .await
+}
+
+impl Install {
+    #[must_use]
+    pub const fn config(&self) -> &Config {
+        &self.manifest.config
+    }
+
+    /// Reopen one bounded job at a time and verify the exact bytes we surveyed.
+    pub async fn apply(
+        &self,
+        db: &Db,
+        client: &Client,
+        progress: impl Fn(Progress),
+    ) -> Result<Imported, Error> {
+        let mut result = Imported::default();
+        for (reason, count) in &self.survey.failures {
+            result.skip_reasons.insert((*reason).to_owned(), *count);
+        }
+        for (skip, count) in &self.survey.skipped {
+            result.skip_reasons.insert(skip.reason().to_owned(), *count);
+        }
+        result.skipped_count = result.skip_reasons.values().sum();
+        result.skipped.clone_from(&self.manifest.skipped);
+        let pre_skipped = result.skipped_count;
+        let existing: HashSet<_> = db.legacy_paths().await?.into_iter().collect();
+        let total = self
+            .survey
+            .importable_files()
+            .saturating_sub(existing.len() as u64);
+        let mut written = 0;
+        let mut batch = ItemBatch::default();
+        let root = db.item(ItemId::CONTENT).await?.ok_or(Error::NoContent)?;
+        let mut dirs = HashMap::new();
+        progress(Progress::at(Stage::Files, 0, total));
+        for (id, job) in &self.manifest.jobs {
+            let source = self.manifest.root.clone();
+            let path = source.join("usenet/meta").join(format!("{id}.meta"));
+            let digest = job.digest;
+            let meta = tokio::task::spawn_blocking(move || {
+                let bytes = read_regular_limited(&source, &path, MAX_META_BYTES)
+                    .map_err(|source| Error::Io { path, source })?;
+                if Sha256::digest(&bytes)[..] != digest {
+                    return Err(Error::Changed);
+                }
+                codec::decode_v2(&bytes).map_err(|_| Error::Changed)
+            })
+            .await??;
+            for file in &job.files {
+                let src = meta.files.get(file.index).ok_or(Error::Changed)?;
+                let legacy = format!("__all__/{}/{}", file.folder, src.name);
+                if existing.contains(&legacy) {
+                    result.files += 1;
+                    continue;
+                }
+                let category = if file.category.is_empty() {
+                    "uncategorized"
+                } else {
+                    &file.category
+                };
+                if !is_safe_component(category) {
+                    result.skip(legacy, "invalid category".into());
+                    continue;
+                }
+                let converted =
+                    match convert::convert_counted(src, client, &mut result.fetched).await {
+                        Ok(m) => m,
+                        Err(ConversionError::Provider) => {
+                            result.provider_errors += 1;
+                            result.retryable_failures += 1;
+                            // An outage must not block independent offline files.
+                            continue;
+                        }
+                        Err(err) => {
+                            result.skip(legacy, err.reason().to_owned());
+                            continue;
+                        }
+                    };
+                let mut parent = root.clone();
+                for name in [category, file.folder.as_str()] {
+                    let path = format!("{}/{name}", parent.path);
+                    if let Some(dir) = dirs.get(&path) {
+                        parent = Item::clone(dir);
+                        continue;
+                    }
+                    parent = if let Some(dir) = db.item_by_path(&path).await? {
+                        if dir.kind != ItemKind::Directory {
+                            return Err(Error::Changed);
+                        }
+                        dir
+                    } else {
+                        let dir = Item::child(&parent, name, ItemKind::Directory)?;
+                        batch.push(dir.clone(), HealthStatus::default(), None, None);
+                        result.directories += 1;
+                        dir
+                    };
+                    dirs.insert(path, parent.clone());
+                }
+                let kind = if matches!(converted, FileMeta::Nzb(_)) {
+                    ItemKind::NzbFile
+                } else {
+                    ItemKind::Multipart
+                };
+                let mut item = Item::child(&parent, &src.name, kind)?;
+                let blob_id = BlobId::new();
+                item.meta_blob = Some(blob_id);
+                item.size = Some(converted.size());
+                if file.added > 0 {
+                    item.created_at = file.added.saturating_mul(1000);
+                }
+                item.release_date =
+                    (meta.date_posted_unix > 0).then(|| meta.date_posted_unix.saturating_mul(1000));
+                batch.push(
+                    item,
+                    HealthStatus {
+                        next_check: Some(now_ms()),
+                        ..HealthStatus::default()
+                    },
+                    Some((blob_id, blob::encode_meta(&converted)?)),
+                    Some(legacy),
+                );
+                result.files += 1;
+                written += 1;
+                if batch.is_full() {
+                    batch.flush(db).await?;
+                }
+            }
+            progress(Progress {
+                skipped: result.skipped_count - pre_skipped + result.retryable_failures,
+                ..Progress::at(Stage::Files, written, total)
+            });
+        }
+        batch.flush(db).await?;
+        if result.retryable_failures == 0 {
+            progress(Progress::counting(Stage::Finishing));
+        }
+        Ok(result)
+    }
+}

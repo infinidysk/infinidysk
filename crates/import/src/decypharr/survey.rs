@@ -11,6 +11,7 @@ use std::os::unix::fs::MetadataExt as _;
 use std::path::{Component, Path, PathBuf};
 
 use super::appendstore::{StoreIndex, read_value_from};
+use super::apply::{Candidate, Manifest};
 use super::codec::{self, DecodeError};
 use super::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary, custom_url_base_of};
 use super::meta::{self, Outcome, Skip};
@@ -130,12 +131,23 @@ pub async fn survey_with_library_dirs(
     library_dirs: &[PathBuf],
     progress: impl Fn(Progress),
 ) -> Result<Survey, Error> {
-    progress(Progress::counting(Stage::Checking));
     let dir = dir.to_owned();
     let library_dirs = library_dirs.to_vec();
+    checking(progress, move |tx| {
+        survey_blocking(&dir, &library_dirs, tx, None)
+    })
+    .await
+}
 
-    let (tx, mut rx) = tokio::sync::watch::channel((0u64, None::<u64>));
-    let work = tokio::task::spawn_blocking(move || survey_blocking(&dir, &library_dirs, &tx));
+type JobProgress = tokio::sync::watch::Sender<(u64, Option<u64>)>;
+
+pub(super) async fn checking<T: Send + 'static>(
+    progress: impl Fn(Progress),
+    scan: impl FnOnce(&JobProgress) -> Result<T, Error> + Send + 'static,
+) -> Result<T, Error> {
+    progress(Progress::counting(Stage::Checking));
+    let (tx, mut rx) = tokio::sync::watch::channel((0, None));
+    let work = tokio::task::spawn_blocking(move || scan(&tx));
 
     while rx.changed().await.is_ok() {
         let (done, total) = *rx.borrow_and_update();
@@ -158,15 +170,18 @@ enum EntrySlot {
 }
 
 struct PendingFile {
+    category: String,
+    added: i64,
     folder: String,
     filename: String,
     size: i64,
 }
 
-fn survey_blocking(
+pub(super) fn survey_blocking(
     dir: &Path,
     library_dirs: &[PathBuf],
-    progress: &tokio::sync::watch::Sender<(u64, Option<u64>)>,
+    progress: &JobProgress,
+    mut manifest: Option<&mut Manifest>,
 ) -> Result<Survey, Error> {
     let raw_config_path = dir.join("config.json");
     let root_canon = std::fs::canonicalize(dir).map_err(|e| {
@@ -252,6 +267,9 @@ fn survey_blocking(
     for key in entry_keys {
         let live = &entries_store.entries[key];
         let raw = read_value_from(&mut entries_reader, live, "entries")?;
+        if let Some(m) = &mut manifest {
+            m.record(key, &raw);
+        }
         let entry = proto::decode_entry(&raw).map_err(|reason| Error::Database {
             name: "entries",
             reason,
@@ -296,6 +314,9 @@ fn survey_blocking(
     for item_key in item_keys {
         let live = &items_store.entries[item_key];
         let raw = read_value_from(&mut items_reader, live, "items")?;
+        if let Some(m) = &mut manifest {
+            m.record(item_key, &raw);
+        }
         let item = proto::decode_entry_item(&raw).map_err(|reason| Error::Database {
             name: "items",
             reason,
@@ -414,10 +435,16 @@ fn survey_blocking(
 
             if rec.entry.action.eq_ignore_ascii_case("download") {
                 s.record_skip(Skip::LocalDownload, file_size);
+                if let Some(m) = &mut manifest {
+                    m.skip(folder, filename, Skip::LocalDownload.reason());
+                }
                 continue;
             }
             if file_proto.has_byte_range || entry_file.has_byte_range {
                 s.record_skip(Skip::UnexpectedByteRange, file_size);
+                if let Some(m) = &mut manifest {
+                    m.skip(folder, filename, Skip::UnexpectedByteRange.reason());
+                }
                 continue;
             }
 
@@ -428,6 +455,16 @@ fn survey_blocking(
                     folder: folder.to_owned(),
                     filename: filename.to_owned(),
                     size: file_size,
+                    category: rec.entry.category.clone(),
+                    added: [
+                        file_proto.added_on_unix,
+                        entry_file.added_on_unix,
+                        rec.entry.added_on_unix,
+                        rec.entry.created_at_unix,
+                    ]
+                    .into_iter()
+                    .find(|&t| t > 0)
+                    .unwrap_or_default(),
                 });
         }
     }
@@ -446,6 +483,7 @@ fn survey_blocking(
             &files,
             &mut s,
             &mut importable_paths,
+            manifest.as_deref_mut(),
         );
         let done = u64::try_from(idx + 1).unwrap_or(u64::MAX);
         if done.is_multiple_of(32) || done == total_jobs {
@@ -466,6 +504,10 @@ fn survey_blocking(
         s.library_links = Some(scan_library_dirs(library_dirs, mount, &importable_paths));
     }
 
+    if let Some(m) = manifest {
+        m.root = root_canon;
+        m.config = config;
+    }
     Ok(s)
 }
 
@@ -625,6 +667,20 @@ fn scan_meta_dir(meta_canon: &Path, s: &mut Survey) -> HashSet<String> {
     stems
 }
 
+fn fail_job(
+    s: &mut Survey,
+    files: &[PendingFile],
+    mut manifest: Option<&mut Manifest>,
+    reason: &'static str,
+) {
+    for file in files {
+        s.record_failure(reason);
+        if let Some(m) = &mut manifest {
+            m.skip(&file.folder, &file.filename, reason);
+        }
+    }
+}
+
 fn classify_job(
     root_canon: &Path,
     meta_canon: &Path,
@@ -632,15 +688,14 @@ fn classify_job(
     files: &[PendingFile],
     s: &mut Survey,
     importable_paths: &mut HashSet<(String, String)>,
+    mut manifest: Option<&mut Manifest>,
 ) {
     if !is_safe_component(job_id) {
         tracing::warn!(
             reason = "unsafe job id in entries database",
             "skipping Decypharr job"
         );
-        for _ in files {
-            s.record_failure("unsafe job id in entries database");
-        }
+        fail_job(s, files, manifest, "unsafe job id in entries database");
         return;
     }
 
@@ -654,13 +709,12 @@ fn classify_job(
                 "unreadable .meta file"
             };
             tracing::warn!(job_id = %job_id, reason, "skipping Decypharr job");
-            for _ in files {
-                s.record_failure(reason);
-            }
+            fail_job(s, files, manifest, reason);
             return;
         }
     };
 
+    let digest = manifest.as_mut().map(|m| m.metadata(job_id, &bytes));
     let nzb_meta = match codec::decode_v2(&bytes) {
         Ok(m) => m,
         Err(DecodeError::LegacyProto) => {
@@ -671,14 +725,19 @@ fn classify_job(
             );
             for file in files {
                 s.record_skip(Skip::LegacyMetaFormat, file.size);
+                if let Some(m) = &mut manifest {
+                    m.skip(
+                        &file.folder,
+                        &file.filename,
+                        Skip::LegacyMetaFormat.reason(),
+                    );
+                }
             }
             return;
         }
         Err(DecodeError::Corrupt(reason)) => {
             tracing::warn!(job_id = %job_id, reason, "skipping Decypharr job");
-            for _ in files {
-                s.record_failure(reason);
-            }
+            fail_job(s, files, manifest, reason);
             return;
         }
     };
@@ -686,9 +745,7 @@ fn classify_job(
     if !nzb_meta.id.is_empty() && !nzb_meta.id.eq_ignore_ascii_case(job_id) {
         const REASON: &str = "job id in .meta disagrees with entry";
         tracing::warn!(job_id = %job_id, reason = REASON, "skipping Decypharr job");
-        for _ in files {
-            s.record_failure(REASON);
-        }
+        fail_job(s, files, manifest, REASON);
         return;
     }
 
@@ -704,15 +761,18 @@ fn classify_job(
         );
         for file in files {
             s.record_skip(Skip::IncompleteJob, file.size);
+            if let Some(m) = &mut manifest {
+                m.skip(&file.folder, &file.filename, Skip::IncompleteJob.reason());
+            }
         }
         return;
     }
 
     // Index non-deleted files by exact name, flagging duplicates so we never silently pick
     // between two conflicting segment maps.
-    let mut live_files: HashMap<&str, Option<&codec::NzbFileMeta>> = HashMap::new();
+    let mut live_files: HashMap<&str, Option<usize>> = HashMap::new();
     let mut deleted_names: HashSet<&str> = HashSet::new();
-    for meta_file in &nzb_meta.files {
+    for (index, meta_file) in nzb_meta.files.iter().enumerate() {
         if meta_file.is_deleted {
             deleted_names.insert(meta_file.name.as_str());
             continue;
@@ -720,7 +780,7 @@ fn classify_job(
         live_files
             .entry(meta_file.name.as_str())
             .and_modify(|slot| *slot = None)
-            .or_insert(Some(meta_file));
+            .or_insert(Some(index));
     }
 
     for pending in files {
@@ -729,16 +789,32 @@ fn classify_job(
                 s.visible_files_deleted += 1;
                 s.visible_files_nzb = s.visible_files_nzb.saturating_sub(1);
             } else {
-                s.record_failure("file missing from .meta");
+                fail_job(
+                    s,
+                    std::slice::from_ref(pending),
+                    manifest.as_deref_mut(),
+                    "file missing from .meta",
+                );
             }
             continue;
         };
-        let Some(meta_file) = slot else {
-            s.record_failure("duplicate file name in .meta");
+        let Some(&index) = slot.as_ref() else {
+            fail_job(
+                s,
+                std::slice::from_ref(pending),
+                manifest.as_deref_mut(),
+                "duplicate file name in .meta",
+            );
             continue;
         };
+        let meta_file = &nzb_meta.files[index];
         if pending.size > 0 && meta_file.size != pending.size {
-            s.record_failure("file size in items.db disagrees with .meta");
+            fail_job(
+                s,
+                std::slice::from_ref(pending),
+                manifest.as_deref_mut(),
+                "file size in items.db disagrees with .meta",
+            );
             continue;
         }
 
@@ -747,7 +823,6 @@ fn classify_job(
                 s.offline_untrusted_tail += 1;
                 s.offline_untrusted_tail_bytes =
                     s.offline_untrusted_tail_bytes.saturating_add(fm.size());
-                importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
             }
             Outcome::Probe { estimated_probes } => {
                 s.needs_probe += 1;
@@ -755,10 +830,44 @@ fn classify_job(
                     s.needs_probe_bytes = s.needs_probe_bytes.saturating_add(n);
                 }
                 s.estimated_probes = s.estimated_probes.saturating_add(estimated_probes);
-                importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
             }
-            Outcome::Skipped(skip) => s.record_skip(skip, meta_file.size),
-            Outcome::Failed(reason) => s.record_failure(reason),
+            Outcome::Skipped(skip) => {
+                s.record_skip(skip, meta_file.size);
+                if let Some(m) = &mut manifest {
+                    m.skip(&pending.folder, &pending.filename, skip.reason());
+                }
+                continue;
+            }
+            Outcome::Failed(reason) => {
+                s.record_failure(reason);
+                if let Some(m) = &mut manifest {
+                    m.skip(&pending.folder, &pending.filename, reason);
+                }
+                continue;
+            }
+        }
+        if let (Some(m), Some(digest)) = (&mut manifest, digest) {
+            let category = if pending.category.is_empty() {
+                &nzb_meta.category
+            } else {
+                &pending.category
+            };
+            m.select(
+                job_id,
+                digest,
+                Candidate {
+                    index,
+                    folder: pending.folder.clone(),
+                    category: category.clone(),
+                    added: if pending.added > 0 {
+                        pending.added
+                    } else {
+                        nzb_meta.added_on_unix
+                    },
+                },
+            );
+        } else {
+            importable_paths.insert((pending.folder.clone(), pending.filename.clone()));
         }
     }
 }
@@ -1290,7 +1399,7 @@ mod tests {
         write_test_store(&dir.join("db/items.db"), &[("300", &item.encode_to_vec())]);
 
         let (tx, _rx) = tokio::sync::watch::channel((0, None));
-        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let report = survey_blocking(&dir, &[], &tx, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(
@@ -1395,7 +1504,7 @@ mod tests {
         );
 
         let (tx, _rx) = tokio::sync::watch::channel((0, None));
-        let report = survey_blocking(&dir, &[], &tx).unwrap();
+        let report = survey_blocking(&dir, &[], &tx, None).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
 
         assert_eq!(report.visible_files_nzb, 6);
