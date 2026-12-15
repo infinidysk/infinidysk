@@ -3469,15 +3469,30 @@ mod tests {
         Some((admin, admin_url, name, connection))
     }
 
-    /// `pairs` plus the process's `PGPASSWORD`, `PGPASSFILE` and `HOME`, so the importer
-    /// authenticates like SQLx does when the test URL has no password. A URL password
-    /// still wins: the connection string's `Password` key comes first in the importer.
+    /// `pairs` plus the process's `PGPASSWORD` and the password file SQLx would read, so
+    /// the importer authenticates like SQLx does when the test URL has no password. A URL
+    /// password still wins: the connection string's `Password` key comes first in the
+    /// importer.
+    ///
+    /// Like SQLx, a `PGPASSFILE` that names no file falls back to `~/.pgpass`, and a
+    /// missing file is skipped. The file goes in as `PGPASSFILE`, never as `HOME`: `HOME`
+    /// would also turn on the importer's default `~/.postgresql` client certificate,
+    /// which SQLx does not use.
     fn vars_with_pg_auth(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         let mut out = vars(pairs);
-        for key in ["PGPASSWORD", "PGPASSFILE", "HOME"] {
-            if let Ok(value) = std::env::var(key) {
-                out.push((key.to_owned(), value));
-            }
+        if let Ok(value) = std::env::var("PGPASSWORD") {
+            out.push(("PGPASSWORD".to_owned(), value));
+        }
+        let passfile = std::env::var_os("PGPASSFILE")
+            .map(std::path::PathBuf::from)
+            .filter(|path| path.is_file())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(|home| std::path::PathBuf::from(home).join(".pgpass"))
+                    .filter(|path| path.is_file())
+            });
+        if let Some(path) = passfile {
+            out.push(("PGPASSFILE".to_owned(), path.display().to_string()));
         }
         out
     }
