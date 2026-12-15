@@ -18,6 +18,12 @@ use crate::admin::Admin;
 type Revision = (BlobId, i64);
 type Sources = BTreeMap<String, Option<i64>>;
 
+/// Holds pin admission back while a checked settings change is saved and
+/// applied, so no reservation lands between the check and the new limit.
+pub(crate) struct SettingsHold<'a> {
+    _jobs: tokio::sync::MutexGuard<'a, BTreeMap<ItemId, Job>>,
+}
+
 #[derive(Default)]
 pub(crate) struct Pins {
     jobs: Arc<Mutex<BTreeMap<ItemId, Job>>>,
@@ -193,12 +199,13 @@ impl Pins {
         }
     }
 
+    /// Keep the returned hold until the new settings are applied.
     pub async fn check_settings(
         &self,
         old: &crate::config::Tuning,
         new: &crate::config::Tuning,
         cache: &Cache,
-    ) -> Result<(), crate::admin::Fail> {
+    ) -> Result<SettingsHold<'_>, crate::admin::Fail> {
         let mut jobs = self.jobs.lock().await;
         let now = now_ms();
         jobs.retain(|_, job| job.expire(now));
@@ -212,8 +219,7 @@ impl Pins {
         {
             return Err(crate::admin::Fail::Conflict("Release disk cache pins before disabling, moving or shrinking the cache below their size.".into()));
         }
-        drop(jobs);
-        Ok(())
+        Ok(SettingsHold { _jobs: jobs })
     }
 
     /// Reconcile cascading deletes, changed metadata, repairs and expiry.

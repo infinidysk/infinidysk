@@ -214,7 +214,7 @@ pub(super) async fn write_settings(
         ));
     }
     let dir = admin.live.default_cache_dir();
-    admin
+    let pins = admin
         .pins
         .check_settings(
             &crate::app::effective_tuning(&store.settings().performance, dir),
@@ -227,6 +227,7 @@ pub(super) async fn write_settings(
     if let Err(error) = admin.live.apply(store.settings()).await {
         return Err(Fail::Bad(format!("saved, but could not apply: {error:#}")));
     }
+    drop(pins);
     let view = view(admin, &store);
     drop(store);
     Ok(Json(view))
