@@ -788,14 +788,14 @@ impl Known {
             }
             categories
         };
-        let matches = |categories: &[String]| {
-            protected_folders(categories, &sab.manual_category).contains(&folder)
-        };
-        let verified = categories(ArrBinding::Verified);
         // SAB files `*` or no category under the manual category of the time. After
         // `manual_category` changes, older downloads sit in a folder we cannot name,
         // so any folder may be one (like `client_delete`).
-        if verified.iter().any(|c| c == "*" || c.trim().is_empty()) || matches(&verified) {
+        let matches = |categories: &[String]| {
+            categories.iter().any(|c| c == "*" || c.trim().is_empty())
+                || protected_folders(categories, &sab.manual_category).contains(&folder)
+        };
+        if matches(&categories(ArrBinding::Verified)) {
             return CategoryMatch::Owned;
         }
         match &self.error {
@@ -1031,6 +1031,14 @@ mod tests {
         state.clients[3].0.uncategorized = true;
         for folder in ["manual", "old-manual"] {
             assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Owned);
+        }
+        // A masked key leaves the same folders uncertain instead of owned.
+        state.clients[3].1 = ArrBinding::Unverified;
+        for folder in ["manual", "old-manual", "unrelated"] {
+            assert!(matches!(
+                state.owns_folder(&arr, &sab, folder),
+                CategoryMatch::Failed(_)
+            ));
         }
         state.clients.truncate(3);
         state.checking = true;
