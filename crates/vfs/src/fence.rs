@@ -19,6 +19,9 @@ struct State {
     entries: HashMap<ItemId, Weak<Inner>>,
     // Failed or cancelled publications outlive their delivery handles.
     blocked: HashMap<ItemId, Arc<Inner>>,
+    // SQL has settled. These publications still own their item writers while
+    // retrying kernel invalidation, but no longer need global admission.
+    refreshing: HashMap<BlobId, Vec<ItemId>>,
     stamp: u64,
     active: Option<Active>,
 }
@@ -34,6 +37,7 @@ struct Active {
 pub struct Publication {
     entries: Arc<Entries>,
     fences: Vec<ReadFence>,
+    nzb: BlobId,
 }
 
 pub(crate) enum Admission {
@@ -99,6 +103,14 @@ pub struct RetiredWrites<'a> {
 }
 
 impl Fences {
+    pub(crate) fn refreshing(&self, nzb: BlobId) -> bool {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .refreshing
+            .contains_key(&nzb)
+    }
+
     pub(crate) fn repair_pins(
         &self,
         cached_gap: impl Fn(ItemId) -> bool,
@@ -200,6 +212,16 @@ impl Fences {
                 "repair publication is already active",
             ));
         }
+        // A broken mount must not accumulate unbounded background tasks.
+        // Reserve a slot before SQL, while publication is still exclusive.
+        if i64::try_from(entries.refreshing.len()).unwrap_or(i64::MAX)
+            >= infinidysk_db::repair_jobs::QUEUE_CAPACITY
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "too many repairs are waiting for FUSE refresh",
+            ));
+        }
         entries
             .stamp
             .checked_add(2)
@@ -222,11 +244,26 @@ impl Fences {
                 inner: Arc::clone(inner),
             })
             .collect();
-        // Retry contract: every publication reacquires items an unfinished one left
-        // blocked, so its retirement and invalidation reopen them even when its own
-        // patches no longer select them.
+        // A retry already owns these writers. Waiting for it with global admission
+        // closed would strand repairs of unrelated files.
+        let refreshing = |item| {
+            entries
+                .refreshing
+                .values()
+                .any(|items| items.contains(&item))
+        };
+        if entries.refreshing.contains_key(&nzb) || fences.iter().any(|f| refreshing(f.item())) {
+            drop(entries);
+            return Err(io::Error::new(
+                io::ErrorKind::ResourceBusy,
+                "a previous repair of this file is waiting for FUSE refresh",
+            ));
+        }
+        // Pick up abandoned blocks, including aliases no longer named by the patches.
         for inner in entries.blocked.values() {
-            if !fences.iter().any(|fence| Arc::ptr_eq(&fence.inner, inner)) {
+            if !refreshing(inner.item)
+                && !fences.iter().any(|fence| Arc::ptr_eq(&fence.inner, inner))
+            {
                 fences.push(ReadFence {
                     inner: Arc::clone(inner),
                 });
@@ -244,6 +281,7 @@ impl Fences {
         Ok(Publication {
             entries: Arc::clone(&self.entries),
             fences,
+            nzb,
         })
     }
 }
@@ -280,6 +318,10 @@ impl<'w> IntoIterator for &'w mut Writers<'_> {
 }
 
 impl Publication {
+    pub fn items(&self) -> impl Iterator<Item = ItemId> + '_ {
+        self.fences.iter().map(ReadFence::item)
+    }
+
     pub async fn writers(&self) -> Writers<'_> {
         let mut leases = Vec::with_capacity(self.fences.len());
         for fence in &self.fences {
@@ -295,6 +337,9 @@ impl Publication {
 impl Drop for Publication {
     fn drop(&mut self) {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
+        if entries.refreshing.remove(&self.nzb).is_some() {
+            return;
+        }
         entries.stamp += 1;
         let active = entries.active.take();
         drop(entries);
@@ -585,6 +630,38 @@ impl<'a> ArmedWrites<'a> {
 }
 
 impl RetiredWrites<'_> {
+    /// After SQL and reader retirement, only the affected items need to stay
+    /// closed. A fresh open of any other item will see the new database state.
+    pub fn defer_refresh(self, publication: &Publication) -> io::Result<Self> {
+        if publication.fences.len() != self.writers.len()
+            || publication
+                .fences
+                .iter()
+                .zip(self.writers.iter())
+                .any(|(fence, writer)| !Arc::ptr_eq(&fence.inner, &writer.fence.inner))
+        {
+            return Err(io::Error::other(
+                "retired writers do not match this publication",
+            ));
+        }
+        let mut entries = publication
+            .entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if entries.refreshing.contains_key(&publication.nzb) {
+            return Ok(self);
+        }
+        let active = entries
+            .active
+            .take()
+            .expect("this publication owns global admission until deferred");
+        entries.refreshing.insert(publication.nzb, active.items);
+        entries.stamp += 1;
+        drop(entries);
+        active.done.send_replace(true);
+        Ok(self)
+    }
+
     /// Acknowledgement is reachable only after retirement and successful native
     /// invalidation of the whole batch. Errors and cancellation retain the block.
     pub async fn acknowledge_after(

@@ -26,7 +26,7 @@ infinidysk-nntp.workspace = true
 infinidysk-stream.workspace = true
 infinidysk-testkit.workspace = true
 nix = { workspace = true, features = ["fs"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync"] }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "sync", "test-util"] }
 
 [lints]
 workspace = true

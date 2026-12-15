@@ -565,6 +565,11 @@ impl Vfs {
         self.db.same_owner(db)
     }
 
+    /// A saved repair still waiting for the kernel to discard old pages.
+    pub fn repair_refresh_pending(&self, nzb: BlobId) -> bool {
+        self.fences.refreshing(nzb)
+    }
+
     /// Close admission only for this NZB and globally shared named articles.
     pub fn begin_publication(
         &self,

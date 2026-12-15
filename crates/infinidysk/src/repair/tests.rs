@@ -1246,6 +1246,59 @@ async fn publication_refreshes_an_open_reader_after_draining_observations() {
 }
 
 #[tokio::test]
+async fn publication_retires_readers_when_commit_returns_an_error() {
+    use sqlx::Connection as _;
+    let f = Fixture::new().await;
+    let (repairs, vfs, _reader) = delivery(&f).await;
+    let item =
+        f.db.item_by_path("/content/source.bin")
+            .await
+            .unwrap()
+            .unwrap();
+    let fence = vfs.read_fence(item.id);
+    let before = fence.version();
+    let receipt = repairs
+        .store(1_000_000)
+        .unwrap()
+        .write(&f.patch, DATA, || false)
+        .unwrap();
+    // Delay a constraint error until COMMIT. An error reaching the publisher
+    // does not prove rollback, so readers must discard their old buffers.
+    let mut connection =
+        sqlx::SqliteConnection::connect(&crate::app::sqlite_url(&f.root.join("data.sqlite")))
+            .await
+            .unwrap();
+    sqlx::raw_sql(
+        "CREATE TABLE missing(id INTEGER PRIMARY KEY);
+        CREATE TABLE delayed(id INTEGER REFERENCES missing(id) DEFERRABLE INITIALLY DEFERRED);
+        CREATE TRIGGER defer_error AFTER INSERT ON repair_patches
+        BEGIN INSERT INTO delayed VALUES (1); END;",
+    )
+    .execute(&mut connection)
+    .await
+    .unwrap();
+    connection.close().await.unwrap();
+    let publisher = Publisher::new(repairs, vfs).unwrap();
+    let error = publisher
+        .publish(
+            f.source.clone(),
+            vec![receipt],
+            None,
+            &tokio_util::sync::CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("FOREIGN KEY"));
+    assert!(!before.is_current());
+    assert!(fence.try_read().is_ok());
+    assert_eq!(
+        f.db.article_repairs("repair@loopback").await.unwrap(),
+        Vec::<Patch>::new()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn publication_rejects_changed_sources_without_losing_durable_files() {
     let f = Fixture::new().await;
     let (repairs, vfs, _reader) = delivery(&f).await;
@@ -1262,6 +1315,7 @@ async fn publication_rejects_changed_sources_without_losing_durable_files() {
     let id = item.meta_blob.unwrap();
     let same = f.db.blob(id).await.unwrap().unwrap();
     f.db.update_blob(id, &same).await.unwrap();
+    let before = vfs.read_fence(item.id).version();
     let publisher = Publisher::new(Arc::clone(&repairs), vfs).unwrap();
     assert!(
         !publisher
@@ -1273,6 +1327,10 @@ async fn publication_rejects_changed_sources_without_losing_durable_files() {
             )
             .await
             .unwrap()
+    );
+    assert!(
+        before.try_read().is_some(),
+        "a clean rollback keeps the original reader valid"
     );
     assert_eq!(
         f.db.article_repairs("repair@loopback").await.unwrap(),

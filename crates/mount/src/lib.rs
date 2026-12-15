@@ -123,6 +123,7 @@ pub async fn run(
     state: watch::Sender<std::result::Result<Kernel, String>>,
     cancel: CancellationToken,
 ) {
+    invalidator.starting();
     let dir = config.mount_dir.clone();
     if !Path::new("/dev/fuse").exists() {
         state.send_modify(|s| *s = Err("/dev/fuse is missing".to_owned()));

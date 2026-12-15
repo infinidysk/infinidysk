@@ -7,7 +7,7 @@ use axum::{
     extract::{Path, State},
     http::StatusCode,
 };
-use infinidysk_core::ItemId;
+use infinidysk_core::{BlobId, ItemId};
 use infinidysk_db::{
     repair::Owner,
     repair_jobs::{DAMAGED, EXHAUSTED, Job},
@@ -23,6 +23,7 @@ pub struct Par2Job {
     id: Uuid,
     state: &'static str,
     reason: String,
+    refresh_pending: bool,
     attempts: i32,
     verify_only: bool,
     transferred_bytes: i64,
@@ -57,6 +58,7 @@ impl From<Job> for Par2Job {
                 _ => "failed",
             },
             reason: job.reason,
+            refresh_pending: false,
             attempts: job.attempts,
             verify_only: job.verify_only,
             transferred_bytes: job.transferred_bytes,
@@ -79,6 +81,21 @@ impl From<Job> for Par2Job {
             missing_requests: job.missing_requests,
         }
     }
+}
+
+// Delivery can still be waiting for kernel acknowledgement after a durable
+// success. Keep this process-local detail out of the persisted job outcome.
+fn job_status(admin: &Admin, job: Job) -> Par2Job {
+    let nzb = job.nzb_blob;
+    let mut view = Par2Job::from(job);
+    if !view.verify_only
+        && matches!(view.state, "verified" | "repaired")
+        && nzb.is_some_and(|id| admin.vfs.repair_refresh_pending(BlobId(id)))
+    {
+        view.refresh_pending = true;
+        "Repair saved. Waiting for the FUSE mount to refresh.".clone_into(&mut view.reason);
+    }
+    view
 }
 
 #[derive(Serialize, ToSchema)]
@@ -112,7 +129,10 @@ pub async fn get_par2_status(
     let db = admin.queue.db();
     Ok(Json(Par2Status {
         enabled: infinidysk_core::experiment("par2-repair"),
-        repair: db.par2_result(owner, false).await?.map(Into::into),
+        repair: db
+            .par2_result(owner, false)
+            .await?
+            .map(|job| job_status(&admin, job)),
         verification: db.par2_result(owner, true).await?.map(Into::into),
     }))
 }
@@ -229,7 +249,7 @@ pub async fn get_par2_jobs(State(admin): State<Arc<Admin>>) -> Result<Json<Par2J
             .par2_jobs()
             .await?
             .into_iter()
-            .map(Into::into)
+            .map(|job| job_status(&admin, job))
             .collect(),
         storage_used_bytes: admin
             .repairs

@@ -10,12 +10,15 @@ use infinidysk_nntp::patch::Durable;
 use infinidysk_vfs::{Vfs, WriteLease};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use super::Repairs;
 
 #[derive(Clone)]
 pub struct Publisher {
     pub(super) claim: Option<infinidysk_db::repair_jobs::Claim>,
+    tasks: TaskTracker,
+    pub(super) shutdown: CancellationToken,
     repairs: Arc<Repairs>,
     vfs: Arc<Vfs>,
     #[cfg(target_os = "linux")]
@@ -37,6 +40,8 @@ impl Publisher {
         );
         Ok(Self {
             claim: None,
+            tasks: TaskTracker::new(),
+            shutdown: CancellationToken::new(),
             repairs,
             vfs,
             #[cfg(target_os = "linux")]
@@ -49,6 +54,13 @@ impl Publisher {
     pub fn with_mount(mut self, mount: Arc<infinidysk_mount::Invalidator>) -> Self {
         self.mount = Some(mount);
         self
+    }
+
+    /// Stop retrying kernel notifications and drain admitted commits.
+    pub(super) async fn shutdown(&self) {
+        self.shutdown.cancel();
+        self.tasks.close();
+        self.tasks.wait().await;
     }
 
     /// Publish one job's repaired articles and refreshed metadata under one fence.
@@ -68,17 +80,19 @@ impl Publisher {
         );
         let (publisher, stopped) = (self.clone(), stopped.clone());
         let (settle, settled) = oneshot::channel();
-        tokio::spawn(async move {
+        self.tasks.spawn(async move {
             let mut settle = Some(settle);
             let result = publisher
                 .complete(source, receipts, metadata, &stopped, &mut settle)
                 .await;
-            if let Err(error) = &result {
+            // The worker reports pre-commit failures. Report an error here only
+            // if it happened after handoff or the worker stopped listening.
+            let undelivered = match settle {
+                Some(sender) => sender.send(result).err(),
+                None => Some(result),
+            };
+            if let Some(Err(error)) = undelivered {
                 tracing::warn!(reason = %error, "repair publication did not finish");
-            }
-            if let Some(settle) = settle {
-                // The caller may have stopped waiting; the publication stands either way.
-                let _ = settle.send(result);
             }
         });
         settled
@@ -164,7 +178,9 @@ impl Publisher {
             () = stopped.cancelled() => return Err(refused()),
         };
         #[cfg(target_os = "linux")]
-        if let Some(mount) = &self.mount {
+        if let Some(mount) = &self.mount
+            && !mount.offline()
+        {
             let mut native = mount.prepare(&mut writers)?;
             let blocked = tokio::select! {
                 result = native.block() => result,
@@ -189,29 +205,17 @@ impl Publisher {
             drop(paused);
             // Other publications, eviction and backups do not wait for invalidation.
             drop(lifecycle);
-            // Report the SQL result before invalidation. Only these items' writers wait for
-            // it, so their old bytes stay fenced; shutdown drops this task and them.
-            let mut committed = Some(committed);
-            if let (Some(settle), Some(committed)) = (settle.take(), committed.take()) {
+            if matches!(committed, Ok(false)) {
+                native.abort();
+                return committed;
+            }
+            // A SQL error can leave the outcome uncertain. Reconcile those
+            // writes too, independent of a caller cancelling after COMMIT.
+            if let Some(settle) = settle.take() {
                 let _ = settle.send(committed);
             }
-            // An uncertain COMMIT may be visible. Reconcile delivery even on SQL errors.
-            let mut result = native.apply().await;
-            if let Err(error) = &result {
-                tracing::warn!(reason = %error, "repair publication is waiting for FUSE invalidation");
-            }
-            while result.is_err() {
-                tokio::time::sleep(Duration::from_millis(250)).await;
-                result = match mount.prepare(&mut writers) {
-                    Ok(plan) => plan.apply().await,
-                    Err(error) => Err(error),
-                };
-            }
-            // Wake affected new opens only after every old delivery has retired.
-            drop(writers);
-            drop(publication);
-            // `None`: the result was already reported above.
-            return committed.unwrap_or(Ok(true));
+            native.finish(&publication, &self.shutdown).await?;
+            return Ok(true);
         }
         // The last point that may refuse. From here on the caller observes the result.
         anyhow::ensure!(!stopped.is_cancelled(), "repair stopped before publication");
@@ -221,7 +225,11 @@ impl Publisher {
             .await;
         drop(paused);
         drop(lifecycle);
-        armed.retire()?.acknowledge_after(async { Ok(()) }).await?;
+        if matches!(committed, Ok(false)) {
+            armed.abort();
+        } else {
+            armed.retire()?.acknowledge_after(async { Ok(()) }).await?;
+        }
         drop(writers);
         drop(publication);
         committed

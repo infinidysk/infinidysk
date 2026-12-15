@@ -244,10 +244,13 @@ impl Repairs {
             tracing::warn!(reason = %error, "repair requests could not be resumed");
             tokio::select! { () = cancel.cancelled() => return, () = tokio::time::sleep(Duration::from_secs(5)) => {} }
         }
+        // A dropped worker must also release any pending kernel refreshes.
+        let _stop_refresh = publisher.shutdown.clone().drop_guard();
         tokio::join!(
             self.run_lane(&client, &publisher, &health, &cancel, true),
             self.run_lane(&client, &publisher, &health, &cancel, false),
         );
+        publisher.shutdown().await;
     }
 
     async fn run_lane(

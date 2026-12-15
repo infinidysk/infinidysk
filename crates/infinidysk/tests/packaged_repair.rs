@@ -1,4 +1,5 @@
-//! Run inside a disposable release image with /dev/fuse and mount permission.
+//! Run inside a disposable release image. Run the `WebDAV` case again without
+//! /dev/fuse to cover the default mount setting on a WebDAV-only host.
 #![cfg(target_os = "linux")]
 #![allow(clippy::unwrap_used)] // Test setup and behavioral assertions.
 
@@ -198,15 +199,9 @@ async fn packaged_worker_recovers_missing_plain_and_encrypted_archive_headers() 
             .json::<Value>()
             .await
             .unwrap();
-        assert_eq!(status["repair"]["state"], "repaired");
-        assert_eq!(status["repair"]["stored_bytes"], 2 * ARTICLE);
-        let completed = status["repair"]["completed_requests"].as_u64().unwrap();
-        let missing = status["repair"]["missing_requests"].as_u64().unwrap();
-        assert!(completed > missing && missing > 0);
-        assert_eq!(
-            status["repair"]["verified_bytes"],
-            PLAIN.len() + ENCRYPTED.len()
-        );
+        // Import repaired the archive before these members existed. The job
+        // cannot certify a file that was outside its coverage at claim time.
+        assert_eq!(status.get("repair"), Some(&Value::Null));
         let dav = http
             .get(format!("{base}{path}"))
             .basic_auth("admin", Some("fixture-dav"))
@@ -237,7 +232,15 @@ async fn packaged_worker_recovers_missing_plain_and_encrypted_archive_headers() 
         .unwrap();
     assert_eq!(jobs["enabled"], true);
     assert!(jobs["storage_used_bytes"].as_u64().unwrap() >= (2 * ARTICLE) as u64);
-    assert!(jobs["jobs"][0]["id"].is_string());
+    assert_eq!(jobs["jobs"].as_array().unwrap().len(), 1);
+    let repair = &jobs["jobs"][0];
+    assert_eq!(repair["state"], "repaired");
+    assert_eq!(repair["stored_bytes"], 2 * ARTICLE);
+    let completed = repair["completed_requests"].as_u64().unwrap();
+    let missing = repair["missing_requests"].as_u64().unwrap();
+    assert!(completed > missing && missing > 0);
+    assert_eq!(repair["verified_bytes"], PLAIN.len() + ENCRYPTED.len());
+    assert!(repair["id"].is_string());
     db.close().await;
     let pid = app.id().unwrap().to_string();
     assert!(
@@ -319,6 +322,16 @@ async fn terminate(app: &mut Child) -> Duration {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs the packaged binary inside a disposable image"]
 async fn packaged_worker_resumes_after_shutdown() {
+    resume_after_shutdown(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the packaged binary inside a disposable image, with or without /dev/fuse"]
+async fn packaged_worker_publishes_on_webdav_with_fuse_enabled() {
+    resume_after_shutdown(true).await;
+}
+
+async fn resume_after_shutdown(fuse: bool) {
     let files = headers();
     let missing = [
         files[0].2[0].message_id.clone(),
@@ -389,7 +402,7 @@ async fn packaged_worker_resumes_after_shutdown() {
             .env("INFINIDYSK_LISTEN", addr.to_string())
             .env("INFINIDYSK_DATABASE_URL", &database)
             .env("INFINIDYSK_EXPERIMENTS", "par2-repair")
-            .env("INFINIDYSK__MOUNT__FUSE", "false")
+            .env("INFINIDYSK__MOUNT__FUSE", fuse.to_string())
             .env("INFINIDYSK__MOUNT__DIR", root.join("mount"))
             .env("INFINIDYSK__HEALTH__ENABLED", "false")
             .env("INFINIDYSK__PROVIDERS", &providers)
@@ -473,6 +486,22 @@ async fn packaged_worker_resumes_after_shutdown() {
     app = start();
     wait_ready(&mut app, &http, &base).await;
     let repaired = wait_repair_result(&db, item.id, 3).await;
+    let status = http
+        .get(&action)
+        .header("X-Api-Key", "fixture-admin")
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(status["repair"]["state"], "repaired");
+    assert_eq!(status["repair"]["stored_bytes"], 2 * ARTICLE);
+    if !fuse || !Path::new("/dev/fuse").exists() {
+        assert_eq!(status["repair"]["refresh_pending"], false);
+    }
     assert_eq!(repaired.id, interrupted.id);
     assert_eq!(repaired.attempts, 1);
     assert_eq!(repaired.stored_bytes, i64::try_from(2 * ARTICLE).unwrap());
@@ -501,6 +530,9 @@ async fn packaged_worker_resumes_after_shutdown() {
     );
     terminate(&mut app).await;
     let logs = std::fs::read_to_string(root.join("output.log")).unwrap();
+    if fuse && !Path::new("/dev/fuse").exists() {
+        assert!(logs.contains("/dev/fuse is missing"));
+    }
     assert_eq!(logs.matches("repair did not finish").count(), 0);
     assert!(!logs.contains("panicked at") && !logs.contains("stack backtrace"));
     assert!(

@@ -8,7 +8,7 @@ use infinidysk_core::{
 use infinidysk_db::{Db, Item};
 use infinidysk_nntp::Client;
 use infinidysk_stream::Budget;
-use infinidysk_vfs::{Delivery, Node, Origin, Vfs};
+use infinidysk_vfs::{Delivery, Node, Origin, Vfs, WriteLease};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
@@ -270,4 +270,47 @@ async fn a_retry_without_the_shared_patch_reacquires_a_blocked_alias() {
     drop(writers);
     drop(publication);
     assert!(vfs.open(&alias, origin()).await.unwrap().is_some());
+}
+
+#[tokio::test]
+async fn deferred_refresh_still_protects_a_shared_article_across_nzbs() {
+    let (vfs, items, nzb, patch) = setup().await;
+    let alias = Node::Item(items[1].clone());
+    let _reader = vfs.open(&alias, origin()).await.unwrap().unwrap();
+    let publication = vfs
+        .begin_publication(nzb, std::slice::from_ref(&patch))
+        .unwrap();
+    let mut writers = publication.writers().await;
+    let finalize = WriteLease::arm(&mut writers)
+        .retire()
+        .unwrap()
+        .defer_refresh(&publication)
+        .unwrap()
+        .acknowledge_after(async { Ok(()) });
+    assert_eq!(
+        vfs.begin_publication(BlobId::new(), &[patch])
+            .err()
+            .unwrap()
+            .kind(),
+        std::io::ErrorKind::ResourceBusy
+    );
+    let unrelated = Node::Item(items[2].clone());
+    assert!(vfs.open(&unrelated, origin()).await.unwrap().is_some());
+    let waiting = vfs.open(&alias, origin());
+    tokio::pin!(waiting);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(10), &mut waiting)
+            .await
+            .is_err()
+    );
+    finalize.await.unwrap();
+    drop(writers);
+    drop(publication);
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), waiting)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_some()
+    );
 }

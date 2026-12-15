@@ -3845,6 +3845,7 @@ export interface components {
             /** Format: int64 */
             next_at: number;
             reason: string;
+            refresh_pending: boolean;
             state: string;
             /** Format: int64 */
             stored_bytes: number;
