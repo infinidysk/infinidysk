@@ -798,6 +798,77 @@ impl Client {
         self.provider_body_tagged(message_id, tag).await
     }
 
+    /// Duplicates a silent BODY on an idle socket of its current provider.
+    /// Admission and dispatch are synchronous. A skip has no side effects on
+    /// the provider's health or missing-article cache.
+    pub fn try_read_ahead_hedge(
+        &self,
+        message_id: &str,
+        probe: Probe,
+        expect: Option<Expect>,
+        provider: u16,
+        connection: u32,
+        silence: Duration,
+    ) -> Option<impl Future<Output = Result<Body, Error>> + Send + use<>> {
+        validate_message_id(message_id).ok()?;
+        let _gate = self.gate.try_read().ok()?;
+        let providers = self.providers.try_read().ok()?;
+        let entry = providers.iter().find(|e| e.id == provider)?;
+        let pool = &entry.provider.pool;
+        let group = entry
+            .provider
+            .backbone
+            .as_deref()
+            .unwrap_or(&entry.provider.key);
+        if self.missing.contains(group, message_id) {
+            return None;
+        }
+        let shared_headroom = providers
+            .iter()
+            .map(|e| &e.provider.pool)
+            .filter(|p| Arc::ptr_eq(p.downloads(), pool.downloads()))
+            .map(Pool::pipeline_depth)
+            .max()?;
+        let attempt = entry.breaker.speculative()?;
+        let stats = Arc::clone(&entry.stats);
+        let sink = Arc::clone(&self.sink);
+        let tag = Tag {
+            provider,
+            probe: Some(probe),
+            attempt: Some(attempt.clone()),
+            stats: Some(Arc::clone(&stats)),
+            expect,
+            avoid_connection: Some(connection),
+            // A drained duplicate never passes the reader's exact-size check.
+            sink: None,
+            remember: false,
+            ..Tag::UNTRACKED
+        };
+        let admitted = Load::acquire(&self.admitted);
+        let rx = pool.try_early_body(message_id, tag, silence, shared_headroom)?;
+        drop(providers);
+        let id = message_id.to_owned();
+        Some(async move {
+            let _admitted = admitted;
+            let result = rx.await.map_err(|_| Error::Closed)?;
+            let outcome = match &result {
+                Ok(Some(_)) => Outcome::Success,
+                Ok(None) | Err(Error::NotFound) => Outcome::Miss,
+                Err(error) if error.is_bad_copy() => Outcome::Miss,
+                Err(Error::Status { code: 502, .. }) => Outcome::Fatal,
+                Err(_) => Outcome::Failure,
+            };
+            if attempt.finish(outcome) {
+                stats.tripped();
+            }
+            let body = result?.ok_or(Error::Protocol)?;
+            if let Some(sink) = sink.get() {
+                sink(&id, Workload::Stream, &body, false);
+            }
+            Ok(body)
+        })
+    }
+
     async fn body_tagged(&self, message_id: &str, tag: Tag) -> Result<Body, Error> {
         let local = match self.repaired(message_id, tag.expect).await {
             Ok(Some(body)) => return Ok(body),

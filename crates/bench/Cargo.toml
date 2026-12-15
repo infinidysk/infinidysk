@@ -19,7 +19,7 @@ infinidysk-db.workspace = true
 infinidysk-health.workspace = true
 infinidysk-nntp.workspace = true
 infinidysk-queue.workspace = true
-infinidysk-stream.workspace = true
+infinidysk-stream = { workspace = true, features = ["bench"] }
 infinidysk-testkit.workspace = true
 infinidysk-vfs.workspace = true
 infinidysk-webdav.workspace = true

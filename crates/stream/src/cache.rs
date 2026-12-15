@@ -484,6 +484,12 @@ impl Cache {
         .await
     }
 
+    /// Keep only an accepted early winner, without replacing the shared flight.
+    pub(super) fn early_winner(&self, message_id: &str, body: &Body, checked: bool) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+        self.keep(message_id, &Entry::new(body), checked, false);
+    }
+
     /// Races a slow fetch from providers outside any shared flight, keeping the result.
     pub(crate) async fn hedge(
         &self,

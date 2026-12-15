@@ -82,11 +82,20 @@ impl Breaker {
             token
         });
         drop(state);
-        Some(Attempt(Arc::new(AttemptInner {
+        Some(self.admitted(probe))
+    }
+
+    /// A speculative duplicate cannot claim the probe after a cooldown.
+    pub(crate) fn speculative(self: &Arc<Self>) -> Option<Attempt> {
+        (!self.is_open()).then(|| self.admitted(None))
+    }
+
+    fn admitted(self: &Arc<Self>, probe: Option<u64>) -> Attempt {
+        Attempt(Arc::new(AttemptInner {
             breaker: Arc::clone(self),
             probe,
             done: AtomicBool::new(false),
-        })))
+        }))
     }
 
     /// Closes the circuit and restarts the cooldown ladder: a connection to the
@@ -237,6 +246,18 @@ impl State {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_requests_leave_recovery_probes_for_normal_traffic() {
+        let breaker = Arc::new(Breaker::new());
+        assert!(breaker.speculative().is_some());
+        breaker.lock().open_until = Some(Instant::now());
+        assert!(breaker.speculative().is_none());
+        assert!(breaker.probe_due());
+        let _probe = breaker.attempt(false).unwrap();
+        assert!(!breaker.probe_due());
+        assert!(breaker.speculative().is_none());
+    }
 
     #[test]
     fn trips_probes_and_backs_off() {
