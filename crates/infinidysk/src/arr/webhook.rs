@@ -369,9 +369,15 @@ impl Discovery {
                     ..
                 } => {
                     if let Ok(job) = Uuid::parse_str(&id) {
-                        self.adopt_pointers(arr, &files, Some(JobId(job)), &replaced)
+                        let adoption = self
+                            .adopt_pointers(arr, &files, Some(JobId(job)), &replaced)
                             .await
                             .map_err(Failure::Retry)?;
+                        // ponytail: a scan finds only events its leagues list; persist the
+                        // unreadable pointers if league-less events must recover too.
+                        if !adoption.complete(arr) {
+                            self.request_reconcile(arr.id);
+                        }
                     }
                 }
                 Event::Renamed(_) | Event::Reconcile => self.request_reconcile(arr.id),

@@ -28,7 +28,7 @@ pub(super) struct Adoption {
 }
 
 impl Adoption {
-    fn complete(&self, arr: &Arr) -> bool {
+    pub(super) fn complete(&self, arr: &Arr) -> bool {
         if self.recorded > 0 {
             tracing::info!(arr = %arr.name, files = self.recorded, "recorded the owner of linked files");
         }
