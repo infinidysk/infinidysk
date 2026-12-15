@@ -11,7 +11,7 @@ use tokio_util::sync::CancellationToken;
 use crate::article::{Body, Expect, Placement};
 use crate::breaker::{Breaker, Outcome};
 use crate::connection::validate_message_id;
-use crate::downloads::{Demand, Downloads};
+use crate::downloads::{Demand, Downloads, Lane};
 use crate::missing::Missing;
 use crate::pool::{Command, Failure, Guarded, Load, Pool, Tag, join_all};
 use crate::stats::{self, ProviderStats, Rescue, Stats, Workload};
@@ -134,15 +134,40 @@ impl Entry {
     }
 
     /// Request order: lower first.
-    fn preference(&self) -> (u32, bool, bool, usize) {
+    fn preference(
+        &self,
+        workload: Workload,
+        lane: Lane,
+        size: Option<u32>,
+    ) -> (u32, bool, bool, bool, usize, usize) {
         // A due probe goes first on its level, or a peer serving every request
         // keeps it from ever being sent. So does the probe after a refused login.
         let due = self.breaker.probe_due() || self.provider.pool.probe_due();
+        // Background load on other sockets does not slow a stream read that has a
+        // free permit and socket; fall back to total load only when saturated.
+        let (saturated, primary_load, fallback_load) = match workload {
+            Workload::Stream => {
+                let saturated = !self.provider.pool.stream_ready(lane, size);
+                let fallback = if saturated {
+                    self.provider.pool.busy_permille()
+                } else {
+                    0
+                };
+                (
+                    saturated,
+                    self.provider.pool.stream_busy_permille(),
+                    fallback,
+                )
+            }
+            Workload::Queue | Workload::Health => (false, self.provider.pool.busy_permille(), 0),
+        };
         (
             self.provider.priority,
             self.breaker.is_open() && !due,
             !due,
-            self.provider.pool.busy_permille(),
+            saturated,
+            primary_load,
+            fallback_load,
         )
     }
 }
@@ -560,7 +585,7 @@ impl Client {
                     && !entry.provider.pool.blocked()
                     && (!entry.breaker.is_open() || entry.breaker.probe_due())
             })
-            .min_by_key(|entry| entry.preference())
+            .min_by_key(|entry| entry.preference(Workload::Stream, Lane::Blocking, Some(size)))
             .is_some_and(|entry| entry.provider.pool.can_hedge(size))
     }
 
@@ -971,8 +996,14 @@ impl Client {
             return (Err(Error::Unavailable), false);
         }
         let mut retired = false;
+        let lane = if base.fresh || base.demand.as_ref().is_none_or(Demand::is_blocking) {
+            Lane::Blocking
+        } else {
+            Lane::ReadAhead
+        };
+        let size = base.probe.as_ref().map(|probe| probe.size);
         let mut order: Vec<_> = providers.iter().collect();
-        order.sort_by_cached_key(|entry| entry.preference());
+        order.sort_by_cached_key(|entry| entry.preference(workload, lane, size));
 
         let mut last_error = None;
         let mut skipped = false;
