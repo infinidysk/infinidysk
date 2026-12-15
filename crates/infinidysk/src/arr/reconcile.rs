@@ -525,6 +525,13 @@ impl Discovery {
                     continue;
                 };
                 match tokio::fs::symlink_metadata(&local).await {
+                    // An unmounted or moved library root also answers `NotFound`.
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::NotFound
+                            && !root_populated(&settings.imports.library_dirs, &local).await =>
+                    {
+                        tracing::warn!(path = %local.display(), "kept the owner of a previous library path in an unavailable library folder");
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         db.forget_owners(arr.id, &OwnedFile::Path(old.path.clone()))
                             .await
@@ -786,6 +793,18 @@ async fn forget(db: &Db, arr: &Arr, gone: &[ArrOwner]) -> Result<usize, infinidy
     Ok(deleted)
 }
 
+/// Whether the library folder holding `local` lists at least one entry. Only then
+/// does a missing path mean the pointer was removed.
+async fn root_populated(dirs: &[crate::config::LibraryDir], local: &std::path::Path) -> bool {
+    let Some(root) = dirs.iter().find(|d| local.starts_with(&d.path)) else {
+        return false;
+    };
+    match tokio::fs::read_dir(&root.path).await {
+        Ok(mut entries) => matches!(entries.next_entry().await, Ok(Some(_))),
+        Err(_) => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -803,6 +822,26 @@ mod tests {
             id: n,
             path: format!("/lib/{n}.mkv"),
         }
+    }
+
+    #[tokio::test]
+    async fn a_missing_path_counts_only_in_a_populated_library_folder() {
+        let root = std::env::temp_dir().join(format!("infinidysk-root-{}", ItemId::new()));
+        let dirs = [crate::config::LibraryDir {
+            path: root.display().to_string(),
+            arr_path: "/tv".to_owned(),
+        }];
+        let local = root.join("show/a.mkv");
+        // An unmounted root: the folder is gone.
+        assert!(!root_populated(&dirs, &local).await);
+        // An empty mount point.
+        std::fs::create_dir(&root).unwrap();
+        assert!(!root_populated(&dirs, &local).await);
+        std::fs::create_dir(root.join("show")).unwrap();
+        assert!(root_populated(&dirs, &local).await);
+        // A path outside every library folder is never taken for removed.
+        assert!(!root_populated(&dirs, std::path::Path::new("/elsewhere/a.mkv")).await);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]
