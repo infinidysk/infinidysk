@@ -202,7 +202,7 @@ pub(super) async fn convert_counted(
     client: &Client,
     fetched: &mut u64,
 ) -> Result<FileMeta, ConversionError> {
-    let segs = meta::validate(file)?;
+    let (segs, crypt) = meta::validate(file)?;
     let plan = meta::plan(file, &segs)?;
     let count = plan.runs.len();
     let mut probes = Probes {
@@ -232,7 +232,7 @@ pub(super) async fn convert_counted(
         part.split_after = index + 1 < count;
         parts.push(part);
     }
-    Ok(FileMeta::Multipart(MultipartFile { parts, crypt: None }))
+    Ok(FileMeta::Multipart(MultipartFile { parts, crypt }))
 }
 
 #[cfg(test)]

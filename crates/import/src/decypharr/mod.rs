@@ -20,7 +20,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 
 pub use self::apply::{Install, prepare};
-pub use self::codec::{NzbFileMeta, NzbSegmentMeta};
+pub use self::codec::{Encryption, NzbFileMeta, NzbSegmentMeta};
 pub use self::config::{ArrSummary, Config, FolderNaming, ProviderCatalogSummary};
 pub use self::convert::{ConversionError, convert};
 pub use self::meta::{Outcome, Skip};

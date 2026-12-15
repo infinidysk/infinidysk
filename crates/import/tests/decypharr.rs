@@ -132,19 +132,20 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
         assert_eq!(report.offline_untrusted_tail_bytes, 24_365, "{version}");
         // nzo-1 (20_380, 1 probe) + nzo-6/8.mkv (6_096, 2 probes)
         // + nzo-3 estimated plain (10_200, 3 probes) + nzo-4 repeated msg-id (3_500, 1 probe)
-        assert_eq!(report.needs_probe, 4, "{version}");
-        assert_eq!(report.needs_probe_bytes, 40_176, "{version}");
-        assert_eq!(report.estimated_probes, 7, "{version}");
+        // + nzo-5 encrypted stored RAR (4_096, 1 probe)
+        assert_eq!(report.needs_probe, 5, "{version}");
+        assert_eq!(report.needs_probe_bytes, 44_272, "{version}");
+        assert_eq!(report.estimated_probes, 8, "{version}");
 
-        assert_eq!(report.importable_files(), 5, "{version}");
-        assert_eq!(report.importable_bytes(), 64_541, "{version}");
+        assert_eq!(report.importable_files(), 6, "{version}");
+        assert_eq!(report.importable_bytes(), 68_637, "{version}");
 
         assert_eq!(
             report.skipped.get(&Skip::CompressedArchive),
             Some(&1),
             "{version}"
         );
-        assert_eq!(report.skipped.get(&Skip::Encrypted), Some(&1), "{version}");
+        assert_eq!(report.skipped.get(&Skip::Encrypted), None, "{version}");
         assert_eq!(
             report.skipped.get(&Skip::LocalDownload),
             Some(&1),
@@ -155,7 +156,7 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
             Some(&1),
             "{version}"
         );
-        assert_eq!(report.skipped_bytes, 16_384, "{version}");
+        assert_eq!(report.skipped_bytes, 12_288, "{version}");
         assert!(
             report.failures.is_empty(),
             "{version}: {:?}",
@@ -190,7 +191,7 @@ async fn golden_v25_and_v272_fixtures_survey_identically_and_never_mutate_source
                 "{version} leaked {forbidden}"
             );
         }
-        assert!(rendered.contains("64.5 KB"), "{rendered}");
+        assert!(rendered.contains("68.6 KB"), "{rendered}");
     }
 }
 
@@ -391,7 +392,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         )
         .unwrap();
         let report = survey(tmp.path(), |_| {}).await.unwrap();
-        assert_eq!(report.needs_probe, 3);
+        assert_eq!(report.needs_probe, 4);
         assert_eq!(report.failures.values().sum::<u64>(), 1);
     }
 
@@ -403,7 +404,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         let report = survey(tmp.path(), |_| {}).await.unwrap();
         assert_eq!(report.meta_legacy_files, 1);
         assert_eq!(report.skipped.get(&Skip::LegacyMetaFormat), Some(&1));
-        assert_eq!(report.needs_probe, 3);
+        assert_eq!(report.needs_probe, 4);
     }
 
     // 5b. Empty 0-byte .meta is reported as unreadable/corrupt, never as legacy.
@@ -416,7 +417,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         assert_eq!(report.meta_unreadable_files, 1);
         assert!(!report.skipped.contains_key(&Skip::LegacyMetaFormat));
         assert_eq!(report.failures.get("empty .meta file"), Some(&1));
-        assert_eq!(report.needs_probe, 3);
+        assert_eq!(report.needs_probe, 4);
     }
 
     // 6. Symlinked config.json, intermediate usenet/, or .meta inside source dir is never followed.
@@ -445,7 +446,7 @@ async fn hostile_and_corrupt_inputs_fail_safely_or_isolate_per_job() {
         fs::rename(tmp.path().join("usenet/meta/nzo-1.meta"), &real_meta).unwrap();
         symlink(&real_meta, tmp.path().join("usenet/meta/nzo-1.meta")).unwrap();
         let report = survey(tmp.path(), |_| {}).await.unwrap();
-        assert_eq!(report.needs_probe, 3);
+        assert_eq!(report.needs_probe, 4);
         assert_eq!(report.failures.get("unreadable .meta file"), Some(&1));
     }
 }
@@ -537,4 +538,40 @@ async fn signed_streams_use_entry_file_ids_and_resume_without_storing_credential
         );
     }
     assert_eq!(before, snapshot_tree(copy.path()));
+}
+
+#[tokio::test]
+async fn encrypted_rar5_import_persists_plaintext_length_and_encryption() {
+    let source = TempDir::new();
+    let root = source.path();
+    fs::create_dir_all(root.join("db")).unwrap();
+    fs::create_dir_all(root.join("usenet/meta")).unwrap();
+    fs::copy(
+        fixture_dir("v272").join("config.json"),
+        root.join("config.json"),
+    )
+    .unwrap();
+    for (from, to) in [
+        ("13.entries.db", "db/entries.db"),
+        ("13.items.db", "db/items.db"),
+        ("13.meta", "usenet/meta/13.meta"),
+    ] {
+        fs::copy(fixture_dir("playback").join(from), root.join(to)).unwrap();
+    }
+    let install = infinidysk_import::decypharr::prepare(root, |_| {})
+        .await
+        .unwrap();
+    assert_eq!(install.survey.importable_files(), 1, "{}", install.survey);
+    let db = infinidysk_db::Db::connect("sqlite::memory:").await.unwrap();
+    let client = infinidysk_nntp::Client::new([]);
+    let result = install.apply(&db, &client, |_| {}).await.unwrap();
+    assert_eq!(result.files, 1);
+    let id = db.legacy_path("__all__/13/1.mkv").await.unwrap().unwrap();
+    let item = db.item(id).await.unwrap().unwrap();
+    assert!(item.encrypted);
+    assert_eq!(item.size, Some(1310));
+    let bytes = db.blob(item.meta_blob.unwrap()).await.unwrap().unwrap();
+    let meta = infinidysk_core::blob::decode_meta(&bytes).unwrap();
+    assert!(meta.encrypted());
+    assert_eq!(meta.size(), 1310);
 }

@@ -8,6 +8,8 @@
 
 use std::io::Read as _;
 
+use infinidysk_core::crypt::{BLOCK, Key};
+
 /// Leading magic byte of codec v2 `.meta` files (`pkg/usenet/nzbcodec.go:codecMagicV2`).
 pub const CODEC_MAGIC_V2: u8 = 0xB1;
 
@@ -36,6 +38,29 @@ pub struct NzbMeta {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Encryption {
+    Clear,
+    Aes256 { key: Key, iv: [u8; BLOCK] },
+    Unsupported,
+}
+
+impl Encryption {
+    fn decode(encrypted: bool, key: &[u8], iv: &[u8]) -> Self {
+        // Decypharr may save the archive header key even for clear members.
+        if !encrypted {
+            return Self::Clear;
+        }
+        match (key.try_into(), iv.try_into()) {
+            (Ok(key), Ok(iv)) => Self::Aes256 {
+                key: Key::Aes256(key),
+                iv,
+            },
+            _ => Self::Unsupported,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NzbFileMeta {
     pub name: String,
     pub internal_path: String,
@@ -45,7 +70,7 @@ pub struct NzbFileMeta {
     pub is_deleted: bool,
     pub is_stored: bool,
     pub segment_size: i64,
-    pub is_encrypted: bool,
+    pub encryption: Encryption,
     pub segments: Vec<NzbSegmentMeta>,
 }
 
@@ -176,9 +201,9 @@ fn decode_header(buf: &[u8]) -> Result<(NzbMeta, Vec<usize>), &'static str> {
         let is_deleted = r.boolean()?;
         let is_stored = r.boolean()?;
         let segment_size = r.varint()?;
-        r.skip_span()?; // encryption_key
-        r.skip_span()?; // encryption_iv
-        let is_encrypted = r.boolean()?;
+        let key = r.span()?;
+        let iv = r.span()?;
+        let encryption = Encryption::decode(r.boolean()?, key, iv);
         let seg_count = usize::try_from(r.uvarint()?)
             .ok()
             .filter(|&n| n <= MAX_SEGMENTS)
@@ -192,7 +217,7 @@ fn decode_header(buf: &[u8]) -> Result<(NzbMeta, Vec<usize>), &'static str> {
             is_deleted,
             is_stored,
             segment_size,
-            is_encrypted,
+            encryption,
             segments: Vec::new(),
         });
         counts.push(seg_count);
@@ -414,6 +439,20 @@ mod tests {
     fn push_str(out: &mut Vec<u8>, s: &str) {
         push_uvarint(out, s.len() as u64);
         out.extend_from_slice(s.as_bytes());
+    }
+
+    #[test]
+    fn only_explicit_member_encryption_with_complete_parameters_is_usable() {
+        assert_eq!(
+            Encryption::decode(false, &[1; 32], &[2; 16]),
+            Encryption::Clear
+        );
+        for (key, iv) in [(0, 0), (31, 16), (33, 16), (32, 15), (32, 17)] {
+            assert_eq!(
+                Encryption::decode(true, &vec![1; key], &vec![2; iv]),
+                Encryption::Unsupported
+            );
+        }
     }
 
     #[test]
