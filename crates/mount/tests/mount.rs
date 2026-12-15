@@ -625,3 +625,80 @@ async fn busy_unmount_retries_until_open_file_closes() {
     db.close().await;
     std::fs::remove_dir_all(&tmp).ok();
 }
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs /dev/fuse"]
+async fn restart_waits_for_a_live_mount_then_clears_it_with_a_directory_still_open() {
+    let mount = std::env::temp_dir().join(format!("infinidysk busy {}", ItemId::new()));
+    let db = Db::connect("sqlite::memory:").await.unwrap();
+    let start = || {
+        let cancel = CancellationToken::new();
+        let (state, kernel) = tokio::sync::watch::channel(Err(String::new()));
+        let task = tokio::spawn(run(
+            Arc::new(Vfs::new(
+                db.clone(),
+                Arc::new(Client::new([])),
+                Budget::new(1 << 20),
+                1 << 20,
+                mount.to_str().unwrap(),
+            )),
+            Arc::new(infinidysk_mount::Invalidator::default()),
+            Config {
+                mount_dir: mount.clone(),
+                uid: nix::unistd::geteuid().as_raw(),
+                gid: nix::unistd::getegid().as_raw(),
+                max_read: 1 << 20,
+                max_readahead: 1_000_000,
+                max_background: 16,
+                epoch_times: false,
+            },
+            state,
+            cancel.clone(),
+        ));
+        (cancel, kernel, task)
+    };
+    let limit = Duration::from_secs(10);
+    let (stop, mut first, old) = start();
+    tokio::time::timeout(limit, first.wait_for(Result::is_ok))
+        .await
+        .unwrap()
+        .unwrap();
+    let held = tokio::time::timeout(limit, tokio::fs::File::open(&mount))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let (cancel, mut second, new) = start();
+    tokio::time::timeout(limit, second.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        second
+            .borrow()
+            .as_ref()
+            .unwrap_err()
+            .contains("active infinidysk mount")
+    );
+    tokio::time::timeout(limit, tokio::fs::metadata(mount.join("README")))
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Keep the descriptor past the entire retry budget and through the next mount.
+    stop.cancel();
+    tokio::time::timeout(limit, old).await.unwrap().unwrap();
+    tokio::time::timeout(limit, second.wait_for(Result::is_ok))
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::timeout(limit, tokio::fs::metadata(mount.join("README")))
+        .await
+        .unwrap()
+        .unwrap();
+    drop(held);
+    cancel.cancel();
+    tokio::time::timeout(limit, new).await.unwrap().unwrap();
+    db.close().await;
+    std::fs::remove_dir(mount).unwrap();
+}
