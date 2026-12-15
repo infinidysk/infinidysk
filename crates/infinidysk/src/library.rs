@@ -2942,22 +2942,26 @@ fn resolve_link(path: &Path, text: &str, mounts: &[String]) -> io::Result<PathBu
         return Ok(resolved);
     }
 
-    // A shared ancestor can also be an alias (such as /var on macOS).
-    // Keep its configured spelling only if it identifies the same target.
+    // The mount can be an alias too (a symlink, or /var on macOS). Compare the
+    // target with each mount's real location and keep its configured spelling.
     for mount in mounts {
         let mount = Path::new(mount);
-        if let Some(shared) = parent
-            .ancestors()
-            .find(|p| mount.starts_with(p) && p.parent().is_some())
-            && let Ok(rest) = resolved.strip_prefix(fs::canonicalize(shared)?)
+        if let Some(real) = real_prefix(mount)
+            && let Ok(rest) = resolved.strip_prefix(&real)
         {
-            let candidate = shared.join(rest);
-            if candidate.starts_with(mount) {
-                return Ok(candidate);
-            }
+            return Ok(mount.join(rest));
         }
     }
     Ok(resolved)
+}
+
+/// `path` with symlinks resolved in its deepest ancestor that resolves. The old mount
+/// need not exist, and a stopped FUSE mount cannot be resolved itself.
+fn real_prefix(path: &Path) -> Option<PathBuf> {
+    path.ancestors().find_map(|ancestor| {
+        let real = fs::canonicalize(ancestor).ok()?;
+        Some(real.join(path.strip_prefix(ancestor).ok()?))
+    })
 }
 
 /// The item a resolved link points to, when it points into a known `.ids`.
@@ -3568,6 +3572,23 @@ mod tests {
         assert_eq!(
             resolve_link(&link, "../old/1", &mounts).unwrap(),
             fs::canonicalize(real).unwrap().join("nested/old/1")
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn relative_links_match_a_mount_that_is_a_symlink_beside_a_symlinked_library() {
+        let dir = temp();
+        let physical = dir.join("physical");
+        fs::create_dir_all(physical.join("lib")).unwrap();
+        fs::create_dir_all(physical.join("old")).unwrap();
+        std::os::unix::fs::symlink(physical.join("lib"), dir.join("lib")).unwrap();
+        std::os::unix::fs::symlink(physical.join("old"), dir.join("old")).unwrap();
+        let mount = dir.join("old");
+        let mounts = [mount.display().to_string()];
+        assert_eq!(
+            resolve_link(&dir.join("lib/a.mkv"), "../old/__all__/100/a.mkv", &mounts).unwrap(),
+            mount.join("__all__/100/a.mkv")
         );
         fs::remove_dir_all(dir).unwrap();
     }
