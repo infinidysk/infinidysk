@@ -1,0 +1,114 @@
+//! Durable file pin requests. Coverage is checked against the disk at startup.
+
+use crate::{Db, Error, HealthState, Pool, on};
+use infinidysk_core::{BlobId, ItemId};
+use uuid::Uuid;
+
+#[derive(sqlx::FromRow)]
+pub struct CachePin {
+    pub item_id: Uuid,
+    pub source: String,
+    pub expires_at: Option<i64>,
+    pub failed: bool,
+    pub path: String,
+    pub meta_blob: Option<Uuid>,
+    pub generation: Option<i64>,
+    pub hidden: bool,
+}
+
+impl Db {
+    pub async fn cache_pins(&self, now: i64) -> Result<Vec<CachePin>, Error> {
+        let sql = "SELECT p.item_id, p.source, p.expires_at, p.failed, i.path, i.meta_blob, \
+                   b.generation, (i.health_state = $1) AS hidden FROM cache_pins p \
+                   JOIN items i ON p.item_id = i.id LEFT JOIN blobs b ON b.id = i.meta_blob \
+                   WHERE p.expires_at IS NULL OR p.expires_at > $2 ORDER BY p.item_id, p.source";
+        Ok(on!(self, pool => sqlx::query_as(sql)
+            .bind(HealthState::Hidden as i16).bind(now).fetch_all(pool).await?))
+    }
+
+    /// The layout must still be the one for which we reserved space.
+    pub async fn save_cache_pin(
+        &self,
+        item: ItemId,
+        source: &str,
+        expiry: Option<i64>,
+        revision: (BlobId, i64),
+    ) -> Result<bool, Error> {
+        let _writing = self.write_permit().await;
+        let sql = "INSERT INTO cache_pins (item_id, source, expires_at) \
+                   SELECT i.id, $2, $3 FROM items i JOIN blobs b ON i.meta_blob = b.id \
+                   WHERE i.id = $1 AND b.id = $4 AND b.generation = $5 AND i.health_state <> $6 \
+                   ON CONFLICT(item_id,source) DO UPDATE SET expires_at = excluded.expires_at";
+        Ok(on!(self, pool => {
+            let mut tx = pool.begin().await?;
+            let saved = sqlx::query(sql).bind(item.0).bind(source).bind(expiry)
+                .bind(revision.0.0).bind(revision.1).bind(HealthState::Hidden as i16)
+                .execute(&mut *tx).await?.rows_affected() != 0;
+            if saved {
+                sqlx::query("UPDATE cache_pins SET failed = FALSE WHERE item_id = $1 AND failed")
+                    .bind(item.0).execute(&mut *tx).await?;
+            }
+            tx.commit().await?;
+            saved
+        }))
+    }
+
+    pub async fn fail_cache_pin(&self, item: ItemId) -> Result<(), Error> {
+        let _writing = self.write_permit().await;
+        on!(self, pool => sqlx::query("UPDATE cache_pins SET failed = TRUE WHERE item_id = $1")
+            .bind(item.0).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+
+    pub async fn remove_cache_pin(&self, item: ItemId, source: &str) -> Result<(), Error> {
+        let _writing = self.write_permit().await;
+        on!(self, pool => sqlx::query("DELETE FROM cache_pins WHERE item_id = $1 AND source = $2")
+            .bind(item.0).bind(source).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+
+    pub async fn expire_cache_pins(&self, now: i64) -> Result<(), Error> {
+        let _writing = self.write_permit().await;
+        on!(self, pool => sqlx::query("DELETE FROM cache_pins WHERE expires_at <= $1")
+            .bind(now).execute(pool).await?.rows_affected());
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Item;
+    use infinidysk_core::ItemKind;
+
+    #[tokio::test]
+    async fn cache_pin_sources_expire_retry_and_follow_item_deletion() {
+        let db = Db::connect("sqlite::memory:").await.unwrap();
+        let root = db.item_by_path("/content").await.unwrap().unwrap();
+        let mut file = Item::child(&root, "item", ItemKind::NzbFile).unwrap();
+        let id = file.id;
+        let blob = BlobId::new();
+        file.meta_blob = Some(blob);
+        db.insert(&[file], &[(blob, b"data")]).await.unwrap();
+        let rev = db.item_meta_generation(id).await.unwrap().unwrap();
+        assert!(
+            !db.save_cache_pin(id, "old", None, (rev.0, rev.1 + 1))
+                .await
+                .unwrap()
+        );
+        assert!(db.save_cache_pin(id, "manual", None, rev).await.unwrap());
+        assert!(db.save_cache_pin(id, "app", Some(5), rev).await.unwrap());
+        db.fail_cache_pin(id).await.unwrap();
+        assert!(db.cache_pins(0).await.unwrap().iter().all(|p| p.failed));
+        assert!(db.save_cache_pin(id, "app", Some(10), rev).await.unwrap());
+        let live = db.cache_pins(5).await.unwrap();
+        assert_eq!(live.len(), 2);
+        assert!(live.iter().all(|p| !p.failed));
+        db.expire_cache_pins(10).await.unwrap();
+        let left = db.cache_pins(0).await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].source, "manual");
+        db.delete_item(id).await.unwrap();
+        assert!(db.cache_pins(0).await.unwrap().is_empty());
+    }
+}

@@ -1,0 +1,9 @@
+-- One request per file and automation. The disk index owns the actual bytes.
+CREATE TABLE cache_pins (
+    item_id UUID NOT NULL REFERENCES items (id) ON DELETE CASCADE,
+    source TEXT NOT NULL,
+    expires_at BIGINT,
+    failed BOOLEAN NOT NULL DEFAULT FALSE,
+    PRIMARY KEY (item_id, source)
+);
+CREATE INDEX cache_pins_expiry ON cache_pins (expires_at) WHERE expires_at IS NOT NULL;
