@@ -5,6 +5,7 @@ use super::{
     make_provider, sleep,
 };
 use infinidysk_core::trace::Rescue;
+use infinidysk_nntp::MAX_DECODED_LEN;
 use infinidysk_stream::{Budget, ReadAheadHedge};
 use tokio::io::AsyncSeekExt;
 
@@ -58,6 +59,14 @@ impl Config {
         if self.size == 0 || self.connections == 0 || self.depth == 0 {
             return Err("article size, depth and connection count must be positive".into());
         }
+        // The cap also keeps the corpus size (`COUNT` articles) far from overflow.
+        if self.size > MAX_DECODED_LEN {
+            return Err(format!("article size must be at most {MAX_DECODED_LEN} bytes").into());
+        }
+        let permits = self
+            .connections
+            .checked_mul(self.depth)
+            .ok_or("connections times depth is too large")?;
         let target = if name == "paced-short" { 3 } else { 7 };
         let corpus = Corpus::generate(SEED, COUNT, self.size);
         let id = &corpus.articles[target].message_id;
@@ -84,7 +93,6 @@ impl Config {
             "paced-reply" => Some(server.hold_article(id)),
             _ => Some(server.drop_midway(id)),
         };
-        let permits = self.connections * self.depth;
         let downloads = Downloads::new(permits);
         let client = Arc::new(Client::new([make_provider(
             "p0",
