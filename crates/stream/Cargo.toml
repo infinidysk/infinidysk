@@ -8,6 +8,10 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+# Expose the head-only control and observation mode to stall-bench.
+bench = []
+
 [dependencies]
 bytes.workspace = true
 crc32fast.workspace = true

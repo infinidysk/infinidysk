@@ -2,6 +2,7 @@
 
 mod cache;
 mod disk;
+mod early;
 mod gaps;
 
 use std::collections::{HashMap, VecDeque};
@@ -14,7 +15,6 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
-use futures_util::FutureExt;
 use infinidysk_core::repair::Omitted;
 use infinidysk_core::trace::{Event, Probe, Step, Trace};
 use infinidysk_core::wait::{Stage, Wait, Watch};
@@ -31,6 +31,9 @@ use tokio::time::{Instant, Sleep, sleep_until};
 use cache::Priority;
 pub use cache::{Cache, CacheConfig, CacheStats, DiskConfig};
 pub use disk::{DiskStats, PinArticle, PinError, PinLease, PinMode, free_space};
+#[cfg(feature = "bench")]
+pub use early::ReadAheadHedge;
+use early::{Completed, Early, FetchTask};
 pub use gaps::Gaps;
 
 /// Least segments fetched ahead right after opening or a far seek. Until the first one is
@@ -233,6 +236,20 @@ pub struct Budget {
 }
 
 impl Budget {
+    fn hold(&self, permit: OwnedSemaphorePermit, watch: Option<Arc<Watch>>) -> Held {
+        let bytes = permit.num_permits() as u64;
+        if let Some(watch) = &watch {
+            watch.hold(bytes);
+        }
+        self.held.fetch_add(permit.num_permits(), Ordering::Relaxed);
+        Held {
+            permit,
+            bytes,
+            watch,
+            leased: Arc::clone(&self.held),
+        }
+    }
+
     pub fn new(bytes: usize) -> Self {
         let bytes = bytes.clamp(1, Semaphore::MAX_PERMITS);
         Self {
@@ -339,21 +356,7 @@ impl Lease {
             () = urgent.notified() => None,
         };
         let _ = acquired.send(());
-        let bytes = u64::from(bytes);
-        permit.map(|permit| {
-            if let Some(watch) = &watch {
-                watch.hold(bytes);
-            }
-            budget
-                .held
-                .fetch_add(permit.num_permits(), Ordering::Relaxed);
-            Held {
-                permit,
-                bytes,
-                watch,
-                leased: budget.held,
-            }
-        })
+        permit.map(|permit| budget.hold(permit, watch))
     }
 }
 
@@ -385,9 +388,11 @@ struct Fetch {
     gap_epoch: u64,
     /// Also yields how long the request itself took and whether it hit a provider, for
     /// the hedge threshold.
-    task: JoinHandle<io::Result<(Fetched, Duration, bool)>>,
-    /// Error from `task` when it failed while an active rescue hedge was still running.
-    failed: Option<io::Error>,
+    task: FetchTask,
+    /// One early decision per scheduled primary, independent of head hedging.
+    checked: bool,
+    /// Primary error deferred during a race and whether it still gets a demand retry.
+    failed: Option<(io::Error, bool)>,
     started: Instant,
     /// Active placement expectation of this head attempt, reused by its hedge.
     expect: Arc<Mutex<Option<Expect>>>,
@@ -460,7 +465,14 @@ impl Partial {
     }
 
     /// Records that the reader took `range` of the streamed bytes.
-    fn serve(&mut self, range: std::ops::Range<usize>) {
+    fn serve(&mut self, range: std::ops::Range<usize>, trace: Option<&Trace>, index: usize) {
+        if self.served.is_empty()
+            && let Some(trace) = trace
+        {
+            trace.record(Event::Partial {
+                segment: segment_id(index),
+            });
+        }
         self.served.push(range);
         self.served.sort_unstable_by_key(|r| r.start);
         self.served.dedup_by(|next, kept| {
@@ -529,6 +541,7 @@ pub struct SegmentReader {
     cached_hedge_delay: Duration,
     /// Duplicate request racing a slow head fetch; unbudgeted.
     hedge: Option<JoinHandle<io::Result<(Bytes, bool, bool)>>>,
+    early: Early,
     recheck: Option<Pin<Box<Sleep>>>,
     recheck_at: Option<Instant>,
     /// Earliest time another hedge may start after one failed on this head.
@@ -584,6 +597,7 @@ impl SegmentReader {
             latencies: VecDeque::with_capacity(LATENCY_SAMPLES),
             cached_hedge_delay: MIN_HEDGE_DELAY,
             hedge: None,
+            early: Early::default(),
             recheck: None,
             recheck_at: None,
             hedge_after: None,
@@ -638,6 +652,9 @@ impl SegmentReader {
             0 => 0,
             end => self.layout.locate(end - 1) + 1,
         };
+        if self.early_target().is_some_and(|target| target >= self.end) {
+            self.cancel_early();
+        }
     }
 
     /// Records every segment's fetch steps and the reader's waits into `trace`.
@@ -764,6 +781,9 @@ impl SegmentReader {
 
     /// Drops fetches before `index`, or all of them when `index` is outside the window.
     fn align(&mut self, index: usize) {
+        if self.early_target().is_some_and(|target| target < index) {
+            self.cancel_early();
+        }
         if index < self.head || index > self.next {
             self.abort_all();
             (self.head, self.next, self.consumed) = (index, index, 0);
@@ -790,14 +810,22 @@ impl SegmentReader {
     fn cancel(&self, mut fetch: Fetch, index: usize) {
         let size = usize::try_from(self.layout.segments[index].size).unwrap_or(usize::MAX);
         let streamed = fetch.partial.is_some_and(|p| p.received() >= size);
-        let error = if let Some(error) = fetch.failed {
+        let error = if let Some((error, _)) = fetch.failed {
             error
         } else {
-            match (&mut fetch.task).now_or_never() {
-                Some(Ok(Err(error))) => error,
-                Some(_) => return,
-                None if streamed => return self.detach_for_crc(fetch.task, index, fetch.gap_epoch),
-                None => return fetch.task.abort(),
+            match fetch.task.take_ready() {
+                Some(Err(error)) => error,
+                Some(Ok(_)) => return,
+                None => {
+                    if let FetchTask::Running(task) = fetch.task {
+                        if streamed {
+                            self.detach_for_crc(task, index, fetch.gap_epoch);
+                        } else {
+                            task.abort();
+                        }
+                    }
+                    return;
+                }
             }
         };
         if !self.strict
@@ -921,7 +949,8 @@ impl SegmentReader {
                 };
                 self.pending.push_back(Fetch {
                     gap_epoch: hole.gap_epoch,
-                    task: tokio::spawn(async move {
+                    checked: false,
+                    task: FetchTask::Running(tokio::spawn(async move {
                         let started = Instant::now();
                         let (data, filled, from_provider) = fetch(
                             &client,
@@ -933,8 +962,12 @@ impl SegmentReader {
                             mode,
                         )
                         .await?;
-                        Ok(((data, None, filled), started.elapsed(), from_provider))
-                    }),
+                        Ok(Completed::primary(
+                            (data, None, filled),
+                            started,
+                            from_provider,
+                        ))
+                    })),
                     failed: None,
                     started: Instant::now(),
                     expect,
@@ -993,7 +1026,8 @@ impl SegmentReader {
             let release_gate = ReleaseGate(is_head.then(|| demand.clone()).flatten());
             self.pending.push_back(Fetch {
                 gap_epoch: hole.gap_epoch,
-                task: tokio::spawn(async move {
+                checked: false,
+                task: FetchTask::Running(tokio::spawn(async move {
                     let _release_gate = release_gate;
                     if let Some(gate) = gate {
                         let _ =
@@ -1028,8 +1062,12 @@ impl SegmentReader {
                         mode,
                     )
                     .await?;
-                    Ok(((data, permit, filled), started.elapsed(), from_provider))
-                }),
+                    Ok(Completed::primary(
+                        (data, permit, filled),
+                        started,
+                        from_provider,
+                    ))
+                })),
                 failed: None,
                 started: Instant::now(),
                 expect,
@@ -1061,6 +1099,7 @@ impl SegmentReader {
     }
 
     fn abort_all(&mut self) {
+        self.cancel_early();
         for (i, fetch) in std::mem::take(&mut self.pending).into_iter().enumerate() {
             self.cancel(fetch, self.head + i);
         }
@@ -1170,7 +1209,11 @@ impl SegmentReader {
                     Mode::Stream(demand),
                 )
                 .await?;
-                Ok(((data, None, filled), started.elapsed(), from_provider))
+                Ok(Completed::primary(
+                    (data, None, filled),
+                    started,
+                    from_provider,
+                ))
             }
         });
         self.drop_hedge();
@@ -1180,7 +1223,8 @@ impl SegmentReader {
         }
         self.pending.push_front(Fetch {
             gap_epoch,
-            task,
+            task: FetchTask::Running(task),
+            checked: true,
             failed: None,
             started: Instant::now(),
             expect,
@@ -1197,6 +1241,10 @@ impl SegmentReader {
 
     /// Polls the head or its hedge. The caller removes the head once either wins.
     fn poll_head(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<Fetched>> {
+        if self.early_target() == Some(self.head) {
+            self.reap_early(Some(cx));
+        }
+        let racing = self.early_target() == Some(self.head);
         let now = Instant::now();
         let head = self
             .pending
@@ -1212,8 +1260,15 @@ impl SegmentReader {
             head.blocker = Some(demand.block());
         }
         let first = !head.waited;
-        if first && let Some(watch) = &self.watch {
-            watch.set_head(Some((segment_id(self.head), head.wait.clone())));
+        if first {
+            if let Some(trace) = &self.trace {
+                trace.record(Event::Demand {
+                    segment: segment_id(self.head),
+                });
+            }
+            if let Some(watch) = &self.watch {
+                watch.set_head(Some((segment_id(self.head), head.wait.clone())));
+            }
         }
         head.waited = true;
         let started = head.started;
@@ -1248,7 +1303,9 @@ impl SegmentReader {
         // If the head already failed while a rescue hedge was running and no hedge
         // remains (it failed, or a seek cancelled it), settle the deferred head error.
         if self.hedge.is_none()
-            && let Some(head_err) = self.pending.front_mut().and_then(|head| head.failed.take())
+            && !racing
+            && let Some((head_err, _)) =
+                self.pending.front_mut().and_then(|head| head.failed.take())
         {
             self.recheck_at = None;
             self.hedge_after = None;
@@ -1264,20 +1321,27 @@ impl SegmentReader {
             .failed
             .is_some();
         if !head_failed
-            && let Poll::Ready(result) =
-                Pin::new(&mut self.pending.front_mut().expect("head checked above").task).poll(cx)
+            && let Poll::Ready(result) = self
+                .pending
+                .front_mut()
+                .expect("head checked above")
+                .task
+                .poll(cx)
         {
-            match result.map_err(io::Error::other).and_then(|r| r) {
-                Ok((fetched, took, from_provider)) => {
+            match result {
+                Ok(Completed { fetched, provider }) => {
+                    if racing {
+                        self.cancel_early();
+                    }
                     self.drop_hedge();
                     self.clear_head();
-                    if !fetched.2 && from_provider {
+                    if let Some((_, took)) = provider {
                         self.record_latency(took);
                     }
                     return Poll::Ready(Ok(fetched));
                 }
                 Err(error) => {
-                    if self.hedge.is_some() {
+                    if self.hedge.is_some() || racing {
                         // Keep the active rescue hedge running instead of failing now. The
                         // failed copy serves no more bytes; what it served stays for the
                         // hedge's comparison, and abandoning this fetch still reports a gap.
@@ -1285,7 +1349,11 @@ impl SegmentReader {
                         if let Some(partial) = head.partial.as_mut() {
                             partial.stopped = true;
                         }
-                        head.failed = Some(error);
+                        let retry = racing
+                            && first
+                            && is_transient(&error)
+                            && head.partial.as_ref().is_none_or(|p| p.served.is_empty());
+                        head.failed = Some((error, retry));
                         return Poll::Pending;
                     }
                     self.drop_hedge();
@@ -1295,7 +1363,7 @@ impl SegmentReader {
                 }
             }
         }
-        if self.strict || self.hedge.is_some() {
+        if self.strict || self.hedge.is_some() || racing {
             return Poll::Pending;
         }
         // Do not hedge before the fetch has cleared budget, permit, disk or shared queue.
@@ -1379,6 +1447,7 @@ impl SegmentReader {
                 expect: ExpectPolicy::Fixed(head_expect),
                 ..hole
             };
+            self.cancel_early();
             tracing::debug!(segment = index, "hedging slow segment");
             self.note(Event::Hedge {
                 segment: segment_id(index),
@@ -1463,7 +1532,9 @@ impl SegmentReader {
         }
         self.align(index);
         self.schedule(index);
-        let first = !self.pending[0].waited;
+        // An early race may have deferred the error from the first demand.
+        let head = &self.pending[0];
+        let retry_on_demand = !head.waited || matches!(head.failed, Some((_, true)));
         let Poll::Ready(result) = self.poll_head(cx) else {
             return Poll::Pending;
         };
@@ -1478,7 +1549,7 @@ impl SegmentReader {
         // after a pin made a new local copy available to a waiting reader.
         if let Err(error) = &result
             && !self.strict
-            && (first || self.gap_epoch() != gap_epoch)
+            && (retry_on_demand || self.gap_epoch() != gap_epoch)
             && is_transient(error)
         {
             return self.refetch_head(cx, index, partial);
@@ -1565,6 +1636,9 @@ impl SegmentReader {
             self.sampled = None;
             self.sample();
             self.waiting = Some((index, Instant::now()));
+            self.note(Event::Blocked {
+                segment: segment_id(index),
+            });
         }
     }
 
@@ -1605,6 +1679,7 @@ impl SegmentReader {
             Poll::Pending => {
                 if self.read_partial(cx, index, buf, cap) {
                     self.end_partial_stall(index);
+                    self.after_read(index);
                     return Poll::Ready(Ok(()));
                 }
                 self.record_stall(index);
@@ -1617,6 +1692,7 @@ impl SegmentReader {
         let n = cap.min(data.len() - offset);
         buf.put_slice(&data[offset..offset + n]);
         self.pos += n as u64;
+        self.after_read(index);
         Poll::Ready(Ok(()))
     }
 
@@ -1638,6 +1714,7 @@ impl SegmentReader {
             Poll::Pending => {
                 if let Some(chunk) = self.read_partial_chunk(cx, index, max) {
                     self.end_partial_stall(index);
+                    self.after_read(index);
                     return Poll::Ready(Ok(Some(chunk)));
                 }
                 self.record_stall(index);
@@ -1650,6 +1727,7 @@ impl SegmentReader {
         let n = max.min(data.len() - offset);
         let slice = data.slice(offset..offset + n);
         self.pos += n as u64;
+        self.after_read(index);
         Poll::Ready(Ok(Some(slice)))
     }
 
@@ -1687,7 +1765,7 @@ impl SegmentReader {
         if !copied {
             return false;
         }
-        partial.serve(offset..offset + n);
+        partial.serve(offset..offset + n, self.trace.as_deref(), index);
         self.pos += n as u64;
         true
     }
@@ -1707,7 +1785,7 @@ impl SegmentReader {
         let body = partial.body.as_ref().filter(|_| available > offset)?;
         let n = cap.min(available - offset);
         let chunk = body.with(|data| data.get(offset..offset + n).map(Bytes::copy_from_slice))?;
-        partial.serve(offset..offset + n);
+        partial.serve(offset..offset + n, self.trace.as_deref(), index);
         self.pos += n as u64;
         Some(chunk)
     }
@@ -1723,7 +1801,13 @@ impl AsyncSeek for SegmentReader {
         let pos = pos.ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidInput, "seek before start of file")
         })?;
-        if self.pos != pos {
+        if pos != self.pos {
+            self.early.last = None;
+            if let Some(target) = self.early_target()
+                && (pos >= self.layout.len() || self.layout.locate(pos) != target)
+            {
+                self.cancel_early();
+            }
             self.continuing = None;
             self.pos = pos;
         }
@@ -2204,6 +2288,7 @@ mod tests {
 
     #[tokio::test]
     async fn pin_completion_supersedes_queued_filler_and_late_gap_reports() {
+        use futures_util::FutureExt;
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let gaps = Arc::new(Gaps::default());
         let cache = Arc::new(Cache::new(true, 1024));
@@ -2255,8 +2340,9 @@ mod tests {
         held.rewind().await.unwrap();
         held.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"abc");
-        waiting.pending[0].task =
-            tokio::spawn(async { Err(io::Error::other(Arc::new(Error::Timeout))) });
+        waiting.pending[0].task = FetchTask::Running(tokio::spawn(async {
+            Err(io::Error::other(Arc::new(Error::Timeout)))
+        }));
         waiting.read_exact(&mut data).await.unwrap();
         assert_eq!(&data, b"abc");
         paused.read_exact(&mut data).await.unwrap();

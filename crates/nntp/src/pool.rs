@@ -146,6 +146,8 @@ struct State {
     next_pick: usize,
     /// Fresh hedges waiting for an idle socket, each with the connection it avoids.
     fresh_waiters: Vec<Option<u32>>,
+    /// Set under the pool lock, released by the worker after completion or drain.
+    early: Arc<AtomicUsize>,
 }
 
 struct Pause {
@@ -479,6 +481,7 @@ struct Ticket {
     _download: Permit,
     _load: Load,
     _busy: Load,
+    _early: Option<Load>,
 }
 
 /// An admission wait counted in its requester's [`Probe::held`] until a permit is
@@ -1033,6 +1036,85 @@ impl Pool {
         idle || spare
     }
 
+    /// Dispatch a single speculative BODY. No connects, reservations for a
+    /// future worker, pipeline fallback, retry or waiting for permits.
+    pub(crate) fn try_early_body(
+        &self,
+        message_id: &str,
+        tag: Tag,
+        silence: Duration,
+        shared_headroom: usize,
+    ) -> Option<tokio::sync::oneshot::Receiver<Reply>> {
+        let avoided = tag.hedge?.connection?;
+        let probe = tag.probe.as_ref()?;
+        let weight = self.weight(Some(probe.size));
+        self.sync_admission();
+        let state = self.lock();
+        if self.retired.is_cancelled()
+            || state.closing
+            || state.pause.is_some()
+            || state.early.load(Ordering::Relaxed) != 0
+            || !state.fresh_waiters.is_empty()
+            || self.limit(&state) < 3
+            || self.exhausted()
+            || !state.workers.iter().any(|w| {
+                w.link.id == avoided
+                    && w.load.load(Ordering::Relaxed) != 0
+                    && w.link.is_suspected_stalled(silence)
+            })
+        {
+            return None;
+        }
+        let mut idle = state.workers.iter().filter(|w| {
+            w.link.id != avoided && !w.tx.is_closed() && w.load.load(Ordering::Relaxed) == 0
+        });
+        let worker = idle.next()?;
+        // Leave one idle worker for a head, including one arriving just after us.
+        idle.next()?;
+        let slot = worker.tx.try_reserve().ok()?;
+        let download = self
+            .admission
+            .try_spare(weight, self.config.pipeline_depth)?;
+        let shared = if Arc::ptr_eq(&self.admission, &self.downloads) {
+            None
+        } else {
+            Some(self.downloads.try_spare(weight, shared_headroom)?)
+        };
+        let connection = worker.link.id;
+        let ticket = Ticket {
+            _held: Held::count(Some(probe), tag.provider, &download, shared.as_ref()),
+            _stream_busy: Some(Load::acquire(&self.stream_busy)),
+            _shared_download: shared,
+            _download: download,
+            _load: Load::watched(&worker.load, &self.changed),
+            _busy: Load::acquire(&self.busy),
+            _early: Some(Load::acquire(&state.early)),
+        };
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        probe.record(infinidysk_core::trace::Event::Hedge {
+            segment: probe.segment,
+        });
+        tag.step(Step::Permitted {
+            provider: tag.provider,
+        });
+        tag.step(Step::Connected {
+            provider: tag.provider,
+            ahead: 0,
+            connection,
+        });
+        slot.send(Request {
+            command: Command::Body,
+            message_id: message_id.to_owned(),
+            reply: Some(tx),
+            tag,
+            started: Instant::now(),
+            recorded: false,
+            _ticket: ticket,
+        });
+        drop(state);
+        Some(rx)
+    }
+
     /// Download permits not in use on this pool (bounded by both per-pool admission and
     /// shared budget).
     pub(crate) fn free_permits(&self) -> usize {
@@ -1370,6 +1452,7 @@ impl Pool {
                 connection,
             });
             let ticket = Ticket {
+                _early: None,
                 _held: held,
                 _stream_busy: stream_busy,
                 _shared_download: shared_download,
@@ -2864,6 +2947,85 @@ mod tests {
             }),
             ..Tag::UNTRACKED
         }
+    }
+
+    #[tokio::test]
+    async fn early_admission_rolls_back_and_holds_the_pool_cap_through_drain() {
+        let corpus = infinidysk_testkit::Corpus::generate(1025, 1, 64_000);
+        let id = corpus.articles[0].message_id.clone();
+        let server = infinidysk_testkit::LoopbackServer::start(corpus.articles)
+            .await
+            .unwrap();
+        let limit = Duration::from_secs(5);
+        let endpoint = Endpoint::new(
+            "127.0.0.1",
+            server.addr().port(),
+            crate::TlsMode::Plain,
+            None,
+            limit,
+        )
+        .unwrap();
+        let downloads = Downloads::new(4);
+        let pool = Arc::new(
+            Pool::new(
+                endpoint,
+                PoolConfig {
+                    max_connections: 4,
+                    pipeline_depth: 1,
+                    idle_timeout: Duration::from_secs(60),
+                    min_connections: 0,
+                },
+                Arc::clone(&downloads),
+            )
+            .unwrap(),
+        );
+        pool.prewarm(4).await;
+        let (seen, primary) = server.hold_article(&id);
+        let read = tokio::spawn({
+            let pool = Arc::clone(&pool);
+            let id = id.clone();
+            async move { pool.body(&id).await }
+        });
+        tokio::time::timeout(limit, seen).await.unwrap().unwrap();
+        let trace = Arc::new(infinidysk_core::trace::Trace::new(100));
+        let mut tag = traced(&trace, 1);
+        tag.workload = Workload::Stream;
+        tag.probe.as_mut().unwrap().hedge = true;
+        tag.hedge = Some(HedgeHint {
+            provider: Some(tag.provider),
+            connection: pool
+                .lock()
+                .workers
+                .iter()
+                .find(|w| w.load.load(Ordering::Relaxed) != 0)
+                .map(|w| w.link.id),
+        });
+        let attempt = |reserve| pool.try_early_body(&id, tag.clone(), Duration::ZERO, reserve);
+        // Local admission succeeds, but shared admission would leave no headroom.
+        assert!(attempt(3).is_none());
+        assert_eq!(pool.admission.available_permits(), 3);
+        assert_eq!(downloads.available_permits(), 3);
+        assert_eq!(pool.stream_busy(), 1);
+        assert_eq!(pool.lock().early.load(Ordering::Relaxed), 0);
+        let (seen, duplicate) = server.hold_article(&id);
+        let rx = attempt(1).unwrap();
+        tokio::time::timeout(limit, seen).await.unwrap().unwrap();
+        drop(rx);
+        tokio::task::yield_now().await;
+        assert!(attempt(1).is_none());
+        assert_eq!(pool.lock().early.load(Ordering::Relaxed), 1);
+        assert_eq!(pool.stream_busy(), 2);
+        assert_eq!(downloads.available_permits(), 2);
+        assert_eq!(server.body_commands(), 2);
+        duplicate.send(()).unwrap();
+        primary.send(()).unwrap();
+        read.await.unwrap().unwrap();
+        released(&pool, &[&tag]).await;
+        assert_eq!(downloads.available_permits(), 4);
+        assert_eq!(pool.stream_busy(), 0);
+        assert_eq!(pool.lock().early.load(Ordering::Relaxed), 0);
+        let (grants, outcomes) = attempts(&trace, 1);
+        assert_eq!((grants, outcomes.len()), (1, 1));
     }
 
     /// Each attempt of `segment`: its permit grant and how it ended, exactly once each.
