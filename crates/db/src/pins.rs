@@ -38,15 +38,17 @@ impl Db {
         revision: (BlobId, i64),
     ) -> Result<Option<Option<i64>>, Error> {
         let _writing = self.write_permit().await;
-        // The caller checked `ttl_ms` against an earlier clock. Only a TTL within
-        // the admission wait of the timestamp limit saturates.
-        let expiry = ttl_ms.map(|ms| crate::now_ms().saturating_add(ms));
         let sql = "INSERT INTO cache_pins (item_id, source, expires_at) \
                    SELECT i.id, $2, $3 FROM items i JOIN blobs b ON i.meta_blob = b.id \
                    WHERE i.id = $1 AND b.id = $4 AND b.generation = $5 AND i.health_state <> $6 \
                    ON CONFLICT(item_id,source) DO UPDATE SET expires_at = excluded.expires_at";
         Ok(on!(self, pool => {
-            let mut tx = pool.begin().await?;
+            // Taking the write lock first starts the deadline after any wait for
+            // another writer. The caller checked `ttl_ms` against an earlier
+            // clock, so only a TTL within that wait of the timestamp limit
+            // saturates.
+            let mut tx = pool.begin_with(self.begin_write()).await?;
+            let expiry = ttl_ms.map(|ms| crate::now_ms().saturating_add(ms));
             let saved = sqlx::query(sql).bind(item.0).bind(source).bind(expiry)
                 .bind(revision.0.0).bind(revision.1).bind(HealthState::Hidden as i16)
                 .execute(&mut *tx).await?.rows_affected() != 0;
