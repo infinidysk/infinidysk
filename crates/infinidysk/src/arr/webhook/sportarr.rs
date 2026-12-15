@@ -166,12 +166,13 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     )
     .await
     .unwrap();
-    let reconcile = || discovery.reconcile_each(vec![arr.clone()]);
+    let reconcile = || discovery.reconcile(vec![arr.clone()]);
     assert_eq!(reconcile().await, [arr.id]);
     assert_eq!(db.owner_file(arr.id, first.id).await.unwrap(), None);
     truncate.store(false, Ordering::Relaxed);
     // A bad pointer leaves the scan due for retry without losing other adoptions.
-    assert_eq!(discovery.reconcile(vec![arr.clone()]).await, [arr.id]);
+    let mut retry = reconcile().await;
+    assert_eq!(retry, [arr.id]);
     assert_eq!(db.owner_file(arr.id, other.id).await.unwrap(), Some(8));
     let backfilled = || async {
         db.config()
@@ -182,14 +183,17 @@ async fn sportarr_imports_follow_links_without_releasing_items() {
     };
     assert!(!backfilled().await);
     fs::remove_file(lib.0.join("blocked")).unwrap();
-    // A daily run covers the startup request for this instance only.
+    // A requested scan can complete the pending daily retry for this instance.
     discovery.request_reconcile(arr.id);
     let unrelated = Uuid::now_v7();
     discovery.request_reconcile(unrelated);
     assert_eq!(
-        discovery.reconcile(vec![arr.clone()]).await,
+        discovery
+            .reconcile_each(vec![arr.clone()], &mut retry)
+            .await,
         Vec::<Uuid>::new()
     );
+    assert_eq!(retry, Vec::<Uuid>::new());
     assert!(backfilled().await);
     assert_eq!(
         *discovery.reconcile_requests.lock().unwrap(),

@@ -214,20 +214,13 @@ impl Discovery {
     /// Reconciles each of `arrs` once, after the first discovery found their clients;
     /// returns those that failed.
     pub async fn reconcile(&self, arrs: Vec<Arr>) -> Vec<Uuid> {
-        let any = !arrs.is_empty();
-        let failed = self.reconcile_each(arrs).await;
-        if any && failed.is_empty() {
-            let now = now_ms().to_string();
-            let key = infinidysk_health::BACKFILLED_KEY;
-            if let Err(error) = self.queue.db().write_config(&[(key, &now)], &[]).await {
-                tracing::warn!(reason = %error, "could not record the Arr reconciliation");
-            }
-        }
-        failed
+        let mut daily = arrs.iter().map(|arr| arr.id).collect();
+        self.reconcile_each(arrs, &mut daily).await
     }
 
-    /// Reconciles each of `arrs` once; returns those that failed.
-    pub async fn reconcile_each(&self, arrs: Vec<Arr>) -> Vec<Uuid> {
+    /// A successful requested scan also satisfies a pending daily retry.
+    pub async fn reconcile_each(&self, arrs: Vec<Arr>, daily: &mut Vec<Uuid>) -> Vec<Uuid> {
+        let pending = !daily.is_empty();
         // Cannot fail: `self` holds the sender.
         let _ = self.discovered.subscribe().wait_for(|d| *d).await;
         let mut failed = Vec::new();
@@ -239,13 +232,23 @@ impl Discovery {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .remove(&arr.id);
             match self.reconcile_one(&arr).await {
-                Ok(true) => continue,
+                Ok(true) => {
+                    daily.retain(|id| *id != arr.id);
+                    continue;
+                }
                 Ok(false) => {} // Unreadable paths were logged individually.
                 Err(error) => {
                     tracing::warn!(arr = %arr.name, reason = %error, "skipped reconciling with the Arr library");
                 }
             }
             failed.push(arr.id);
+        }
+        if pending && daily.is_empty() {
+            let now = now_ms().to_string();
+            let key = infinidysk_health::BACKFILLED_KEY;
+            if let Err(error) = self.queue.db().write_config(&[(key, &now)], &[]).await {
+                tracing::warn!(reason = %error, "could not record the Arr reconciliation");
+            }
         }
         failed
     }
@@ -539,28 +542,28 @@ impl Discovery {
     async fn read_links(
         &self,
         settings: &crate::config::Settings,
-        candidates: Vec<(usize, PathBuf)>,
+        mut candidates: Vec<(usize, PathBuf)>,
         check_dirs: bool,
     ) -> Result<(Vec<(usize, ItemId)>, usize), String> {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
         let dirs = settings.imports.library_dirs.clone();
         tokio::task::spawn_blocking(move || {
+            let mut unreadable = 0;
             if check_dirs {
                 for d in &dirs {
-                    let mut entries = std::fs::read_dir(&d.path)
-                        .map_err(|e| format!("library folder {}: {e}", d.path))?;
-                    if entries
-                        .next()
-                        .transpose()
-                        .map_err(|e| e.to_string())?
-                        .is_none()
+                    let reason = match std::fs::read_dir(&d.path)
+                        .and_then(|mut entries| entries.next().transpose())
                     {
-                        return Err(format!("library folder {} is empty", d.path));
-                    }
+                        Ok(Some(_)) => continue,
+                        Ok(None) => "folder is empty".to_owned(),
+                        Err(error) => error.to_string(),
+                    };
+                    tracing::warn!(path = %d.path, %reason, "skipped a library folder");
+                    unreadable += 1;
+                    candidates.retain(|(_, path)| !path.starts_with(&d.path));
                 }
             }
             let mut linked = Vec::new();
-            let mut unreadable = 0;
             for (i, local) in candidates {
                 match resolver.pointed(&local) {
                     Ok(Some(id)) => linked.push((i, id)),
@@ -571,16 +574,16 @@ impl Discovery {
                     }
                 }
             }
-            Ok((linked, unreadable))
+            (linked, unreadable)
         })
         .await
-        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
     }
 
     /// Records `arr` as the owner of files with no download record that a library link or
     /// STRM it lists points at, such as files carried over from another install; reports
     /// the recorded and unreadable counts. An unreadable or empty library folder
-    /// fails the run, so a missing library never leaves files looking unowned.
+    /// keeps the scan incomplete while the other folders can still contribute.
     async fn adopt_linked(&self, arr: &Arr, files: &[LibraryFile]) -> Result<Adoption, String> {
         let settings = self.config.read().await.settings().clone();
         if settings.imports.library_dirs.is_empty() {
@@ -1110,6 +1113,10 @@ mod tests {
             path: lib.display().to_string(),
             arr_path: "/tv".to_owned(),
         }];
+        settings.imports.library_dirs.push(LibraryDir {
+            path: tmp.0.join("offline").display().to_string(),
+            arr_path: "/offline".to_owned(),
+        });
         store.save(settings).await.unwrap();
 
         symlink(
@@ -1167,7 +1174,7 @@ mod tests {
         ];
 
         let adopted = discovery.adopt_linked(&arr, &files).await.unwrap();
-        assert_eq!((adopted.recorded, adopted.unreadable), (3, 1));
+        assert_eq!((adopted.recorded, adopted.unreadable), (3, 2));
         let owners = db.owners(arr.id).await.unwrap();
         assert_eq!(owners.len(), 3);
         // Every item still exists (zero deletions).

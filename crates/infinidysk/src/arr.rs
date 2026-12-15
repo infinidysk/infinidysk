@@ -718,8 +718,8 @@ impl Discovery {
         self.known.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Only verified clients protect downloads by category. An incomplete
-    /// discovery cannot establish that a category is safe to delete from.
+    /// Only verified clients own a category. An incomplete discovery or a
+    /// masked key cannot establish that a category is safe to delete from.
     pub(crate) fn owns_folder(&self, arr: &Arr, folder: &str) -> CategoryMatch {
         let Ok(config) = self.config.try_read() else {
             return CategoryMatch::Pending;
@@ -777,19 +777,24 @@ impl Known {
         {
             return CategoryMatch::Pending;
         }
-        let mut categories = Vec::new();
-        for (client, binding) in &self.clients {
-            if *binding == ArrBinding::Verified {
+        let folder = folder.to_lowercase();
+        let matches = |binding| {
+            let mut categories = Vec::new();
+            for (client, _) in self.clients.iter().filter(|(_, b)| *b == binding) {
                 categories.extend(client.categories.iter().map(|(name, _)| name.clone()));
                 if client.uncategorized {
                     categories.push(String::new());
                 }
             }
-        }
-        if protected_folders(&categories, &sab.manual_category).contains(&folder.to_lowercase()) {
+            protected_folders(&categories, &sab.manual_category).contains(&folder)
+        };
+        if matches(ArrBinding::Verified) {
             return CategoryMatch::Owned;
         }
         match &self.error {
+            None if matches(ArrBinding::Unverified) => CategoryMatch::Failed(
+                "cannot verify category ownership because the SAB API key is masked".into(),
+            ),
             None => CategoryMatch::Other,
             Some(error) if error.is_transient() => CategoryMatch::Pending,
             Some(error) => CategoryMatch::Failed(error.to_string()),
@@ -1007,7 +1012,11 @@ mod tests {
             state.owns_folder(&arr, &sab, "manual"),
             CategoryMatch::Owned
         );
-        for folder in ["separate", "masked", "unrelated"] {
+        assert!(matches!(
+            state.owns_folder(&arr, &sab, "masked"),
+            CategoryMatch::Failed(_)
+        ));
+        for folder in ["separate", "unrelated"] {
             assert_eq!(state.owns_folder(&arr, &sab, folder), CategoryMatch::Other);
         }
         state.clients[3].0.categories.clear();
