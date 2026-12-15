@@ -16,6 +16,8 @@ use tokio_util::sync::CancellationToken;
 use crate::admin::Admin;
 
 type Revision = (BlobId, i64);
+
+const SAVED_FAILURE: &str = "The pin could not finish. Retry to check again.";
 type Sources = BTreeMap<String, Option<i64>>;
 
 /// Holds pin admission back while a checked settings change is saved and
@@ -169,7 +171,7 @@ impl Pins {
             });
             job.sources.insert(row.source, row.expires_at);
             if row.failed {
-                job.reason = Some("The pin could not finish. Retry to check again.");
+                job.reason = Some(SAVED_FAILURE);
             }
         }
         for (&id, job) in &mut jobs {
@@ -250,6 +252,16 @@ impl Pins {
             let row = current[&id];
             job.path.clone_from(&row.path);
             let revision = row.meta_blob.map(BlobId).zip(row.generation);
+            if row.failed
+                && job.revision == revision
+                && job.reason.is_some()
+                && job.retry.is_none()
+            {
+                // The saved failure still applies to this revision. A
+                // visibility change alone keeps the job and its matching
+                // copies; only a retry or a new revision rebuilds it.
+                job.hidden = row.hidden;
+            }
             if job.hidden != row.hidden
                 || job.revision != revision
                 || !job.current()
@@ -270,11 +282,20 @@ impl Pins {
                 };
                 let mut next =
                     Job::new(row.path.clone(), job.sources.clone(), revision, row.hidden);
+                // A failure saved for this revision stays, as on restore. A new
+                // revision clears it.
+                if row.failed {
+                    next.reason = Some(SAVED_FAILURE);
+                }
                 if let Err(e) = next
                     .reserve(&item, &admin.vfs, admin.live.cache(), PinMode::New)
                     .await
                 {
-                    next.refuse(&e, attempts);
+                    if row.failed {
+                        next.reason = Some(api::reason(&e));
+                    } else {
+                        next.refuse(&e, attempts);
+                    }
                 }
                 *job = next;
             } else if check_damage
