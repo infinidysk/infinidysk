@@ -122,8 +122,9 @@ impl Health {
         // Publication can change a patch without changing the metadata blob. A newer
         // write of the blob, such as a playback report, makes this check stale: skip the
         // container walk. The step's write still rejects a write that lands after this.
-        if self.db.repair_epoch() != repair_epoch
-            || self.db.item_meta_generation(item.id).await? != Some((blob_id, generation))
+        // The epoch is read after the query, so an eviction during it is seen.
+        if self.db.item_meta_generation(item.id).await? != Some((blob_id, generation))
+            || self.db.repair_epoch() != repair_epoch
         {
             return Ok(());
         }
