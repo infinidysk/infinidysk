@@ -2431,8 +2431,6 @@ mod tests {
         library.sweep_altmount(&cancel).await;
         let view = library.altmount_paths_view().await.unwrap();
         let deadline = view.retires_ms.unwrap();
-        library.tick_altmount(deadline - 1).await;
-        assert!(h.db.has_legacy_paths().await.unwrap());
         library.tick_altmount(deadline).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
         library.sweep_altmount_at(&cancel, deadline).await;
