@@ -276,10 +276,10 @@ async fn mount(
     config: &Config,
     stopping: CancellationToken,
 ) -> std::io::Result<(MountHandle, oneshot::Receiver<()>)> {
-    tokio::select! {
+    let _recovery_lock = tokio::select! {
         () = stopping.cancelled() => return Err(std::io::ErrorKind::Interrupted.into()),
         result = stale::clear(&config.mount_dir) => result?,
-    }
+    };
     tokio::fs::create_dir_all(&config.mount_dir).await?;
     // Every opt-in INIT capability stays off. The mount is read-only, so atomic O_TRUNC,
     // POSIX ACLs and NFS export have nothing to serve. Symlink caching would be wrong:
