@@ -3579,7 +3579,12 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
     // Wait until both WebDAV reads are registered before restarting.
     let deadline = std::time::Instant::now() + Duration::from_secs(5);
     loop {
-        let (code, body) = send(addr, &admin_request("GET", "/api/v1/reads", "")).await;
+        let (code, body) = tokio::time::timeout_at(
+            deadline.into(),
+            send(addr, &admin_request("GET", "/api/v1/reads", "")),
+        )
+        .await
+        .expect("reads request answered before the deadline");
         assert_eq!(code, "HTTP/1.1 200 OK");
         let reads: Vec<Value> = serde_json::from_str(&body).unwrap();
         if reads.len() == 2 {
@@ -3594,7 +3599,12 @@ async fn graceful_restart_during_webdav_playback_keeps_unread_observation_window
     }
 
     // Trigger graceful restart; acknowledgement must still succeed with 202.
-    let (code, _) = send(addr, &admin_request("POST", "/api/v1/restart", "")).await;
+    let (code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr, &admin_request("POST", "/api/v1/restart", "")),
+    )
+    .await
+    .expect("restart request answered");
     assert_eq!(code, "HTTP/1.1 202 Accepted");
 
     let exit = tokio::time::timeout(Duration::from_secs(15), server)
@@ -3714,9 +3724,15 @@ async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
         .await
         .unwrap();
     // Confirm the server is accepting requests before triggering shutdown.
-    let (ready_code, _) = send(addr, &admin_request("GET", "/api/v1/status", "")).await;
+    let (ready_code, _) = tokio::time::timeout(
+        Duration::from_secs(10),
+        send(addr, &admin_request("GET", "/api/v1/status", "")),
+    )
+    .await
+    .expect("status request answered");
     assert_eq!(ready_code, "HTTP/1.1 200 OK");
 
+    let stopping = std::time::Instant::now();
     cancel.cancel();
     let exit = tokio::time::timeout(Duration::from_secs(15), server)
         .await
@@ -3724,6 +3740,13 @@ async fn unrelated_slow_http_request_past_drain_still_keeps_unread_window() {
         .unwrap()
         .unwrap();
     assert_eq!(exit, Exit::Stopped);
+    // Only an in-flight request holds graceful shutdown for the whole 5 s drain; an idle or
+    // undispatched connection closes at once. So this proves the drain deadline fired.
+    assert!(
+        stopping.elapsed() >= Duration::from_millis(4_500),
+        "the slow PUT must hold shutdown until the HTTP drain deadline, stopped after {:?}",
+        stopping.elapsed()
+    );
     drop(slow_upload);
 
     let db = infinidysk_db::Db::connect(&database_url).await.unwrap();

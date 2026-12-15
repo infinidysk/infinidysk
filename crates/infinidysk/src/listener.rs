@@ -564,13 +564,23 @@ mod tests {
             .write_all(b"GET /short-play HTTP/1.1\r\nhost: test\r\n\r\n")
             .await
             .unwrap();
-        let mut first_buf = [0_u8; 256];
-        let n = reuse.read(&mut first_buf).await.unwrap();
-        assert!(
-            std::str::from_utf8(&first_buf[..n])
-                .unwrap()
-                .ends_with("ok")
-        );
+        // TCP keeps no write boundaries: read until the headers and the 2-byte body are in,
+        // without waiting for EOF so the connection stays open for `/api`.
+        let mut first = Vec::new();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut buf = [0_u8; 256];
+            while !first.ends_with(b"\r\n\r\nok") {
+                let n = reuse.read(&mut buf).await.unwrap();
+                assert!(
+                    n > 0,
+                    "connection closed before the /short-play response ended"
+                );
+                first.extend_from_slice(&buf[..n]);
+            }
+        })
+        .await
+        .expect("/short-play response arrives");
+        assert!(first.starts_with(b"HTTP/1.1 200 OK\r\n"));
 
         cutoff.trigger();
         tokio::time::timeout(Duration::from_secs(5), drop_rx)
