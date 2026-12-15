@@ -3344,7 +3344,9 @@ mod tests {
         let port = match parsed.port() {
             Some(port) => port,
             None => match env("PGPORT").filter(|v| !v.trim().is_empty()) {
-                Some(raw) => raw.trim().parse::<u16>().map_err(|_| {
+                // SQLx parses `PGPORT` untrimmed and falls back to 5432 on a padded
+                // value, so reject padding instead of disagreeing about the port.
+                Some(raw) => raw.parse::<u16>().map_err(|_| {
                     "1.x PostgreSQL import test has an invalid `PGPORT` environment value"
                         .to_owned()
                 })?,
@@ -4834,6 +4836,7 @@ providers:
         let base_url = format!("postgres://{secret_user}:{secret_pass}@h/postgres");
         for (var, val, want) in [
             ("PGPORT", "not-a-port", "`PGPORT`"),
+            ("PGPORT", " 5439 ", "`PGPORT`"),
             ("PGSSLMODE", "verify-full", "verify-ca or verify-full"),
             ("PGSSLROOTCERT", "/etc/ssl/ca.pem", "`PGSSLROOTCERT`"),
             ("PGSSLCERT", "/etc/ssl/client.crt", "`PGSSLCERT`"),
