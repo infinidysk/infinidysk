@@ -384,17 +384,7 @@ pub(crate) async fn resolve_file(
     State(admin): State<Arc<Admin>>,
     Query(q): Query<Resolve>,
 ) -> Result<Json<ResolvedFile>, Fail> {
-    let path = q
-        .path
-        .strip_prefix(admin.live.mount_dir().trim_end_matches('/'))
-        .filter(|p| p.starts_with('/'))
-        .unwrap_or(&q.path);
-    if !["/content/", "/.ids/", "/completed-symlinks/"]
-        .iter()
-        .any(|root| path.starts_with(root))
-    {
-        return Err(Fail::NotFound);
-    }
+    let path = virtual_path(admin.live.mount_dir(), &q.path).ok_or(Fail::NotFound)?;
     let node = admin.vfs.lookup(path).await.map_err(|_| Fail::Internal)?;
     let Some(Node::Item(item) | Node::IdFile(item) | Node::Link { item, .. }) = node else {
         return Err(Fail::NotFound);
@@ -403,6 +393,19 @@ pub(crate) async fn resolve_file(
         return Err(Fail::NotFound);
     }
     Ok(Json(ResolvedFile { item_id: item.id.0 }))
+}
+
+/// Strip the mount directory only when the rest is a virtual root. A mount
+/// at `/content` must not turn `/content/a.bin` into `/a.bin`.
+fn virtual_path<'a>(mount_dir: &str, path: &'a str) -> Option<&'a str> {
+    let rooted = |p: &str| {
+        ["/content/", "/.ids/", "/completed-symlinks/"]
+            .iter()
+            .any(|root| p.starts_with(root))
+    };
+    path.strip_prefix(mount_dir.trim_end_matches('/'))
+        .filter(|p| rooted(p))
+        .or_else(|| rooted(path).then_some(path))
 }
 
 impl super::Pins {
@@ -423,5 +426,29 @@ impl super::Pins {
                 entry.pin_state = Some(job.state());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::virtual_path;
+
+    #[test]
+    fn mount_prefix_is_stripped_only_before_a_virtual_root() {
+        assert_eq!(
+            virtual_path("/mnt/dysk/", "/mnt/dysk/content/a.bin"),
+            Some("/content/a.bin")
+        );
+        assert_eq!(
+            virtual_path("/mnt/dysk", "/content/a.bin"),
+            Some("/content/a.bin")
+        );
+        assert_eq!(
+            virtual_path("/content", "/content/a.bin"),
+            Some("/content/a.bin")
+        );
+        assert_eq!(virtual_path("/content", "/content/.ids/a"), Some("/.ids/a"));
+        assert_eq!(virtual_path("/mnt/dysk", "/mnt/dysk/etc/passwd"), None);
+        assert_eq!(virtual_path("/mnt/dysk", "/nzbs/a.nzb"), None);
     }
 }
