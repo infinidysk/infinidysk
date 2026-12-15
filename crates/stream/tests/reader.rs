@@ -2456,9 +2456,33 @@ async fn recent_status_fragments_and_body_bytes_prevent_read_ahead_hedges() {
             .with_cache(Arc::clone(&cache))
             .with_budget(Budget::new(2_000_000))
             .with_trace(Arc::clone(&trace));
+        let done = |segment: u32| {
+            trace.records().0.iter().any(|r| {
+                matches!(
+                    r.event,
+                    Event::Segment {
+                        segment: s,
+                        step: Step::Done { .. },
+                        ..
+                    } if s == segment
+                )
+            })
+        };
         let mut data = vec![0; 2];
+        let start = tokio::time::Instant::now();
         reader.read_exact(&mut data[..1]).await.unwrap();
         sleep(Duration::from_millis(1650)).await;
+        // Segment 3 must finish on the wire first, so the only thing blocking a hedge is the
+        // recent fragment. Its last fragment left at least 1.2 s after `start`, so before
+        // 2.6 s its silence is still under the 1.5 s floor.
+        timeout(Duration::from_secs(1), async {
+            while !done(3) {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert!(start.elapsed() < Duration::from_millis(2600));
         reader.read_exact(&mut data[1..]).await.unwrap();
         assert_eq!(trace.summary().hedges, 0);
         release.notify_one();
