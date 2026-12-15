@@ -756,13 +756,20 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         })
         .await;
         assert_eq!(view["progress"]["rescans_total"], 0);
-        assert!(
-            db.item_owners(removed.id)
-                .await
-                .unwrap()
-                .iter()
-                .any(|(id, file)| *id == instance && file.path == "/tv/c.strm")
-        );
+        let mut owners: Vec<_> = db
+            .item_owners(removed.id)
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(id, file)| (id, file.path, file.file_id))
+            .collect();
+        owners.sort();
+        let mut expected = vec![
+            (instance, "/tv/c.strm".to_owned(), Some(14)),
+            (late, "/tv/c.mkv".to_owned(), Some(16)),
+        ];
+        expected.sort();
+        assert_eq!(owners, expected, "the late import keeps its own file");
         assert_eq!(
             db.item_owners(original.id).await.unwrap()[0].1.path,
             "/tv/z.mkv"
