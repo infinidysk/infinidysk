@@ -489,6 +489,10 @@ impl Library {
     /// via CAS before writing to the database, so no concurrent or in-flight hit can slip
     /// past automatic retirement.
     pub(super) async fn tick_altmount(&self, now: i64) {
+        self.tick_compatibility(now, None).await;
+    }
+
+    async fn tick_compatibility(&self, now: i64, completed_scan: Option<u64>) {
         let _uses = ALTMOUNT_USES.lock().await;
         let _guard = self.altmount.lock().await;
         if let Some(uses) = self.parts.vfs.legacy_paths_uses() {
@@ -505,7 +509,14 @@ impl Library {
                 .is_some_and(|clean| clean.max(state.last_used_ms.unwrap_or(0)) + GRACE_MS <= now)
             && let Some(counter) = self.parts.vfs.legacy_paths_uses()
         {
-            if counter
+            // The regular tick precedes the scan. At expiry, force a fresh pass
+            // and retire only from that pass, unless another scan was requested.
+            if self.parts.path_source == PathSource::Decypharr
+                && completed_scan != Some(self.altmount_wake_gen.load(Ordering::Acquire))
+            {
+                self.altmount_paths_sweep
+                    .store(SWEEP_UNVERIFIED, Ordering::Release);
+            } else if counter
                 .compare_exchange(
                     0,
                     infinidysk_webdav::ALTMOUNT_RETIRED_BIT,
@@ -838,13 +849,16 @@ impl Library {
     /// URLs in place while nothing streams or imports, sharing one walk per folder when
     /// both sweeps are due.
     pub(super) async fn sweep_altmount(&self, cancel: &CancellationToken) {
+        self.sweep_altmount_at(cancel, now_ms()).await;
+    }
+
+    async fn sweep_altmount_at(&self, cancel: &CancellationToken, now: i64) {
         let paths_on = self.altmount_paths_accepted();
         let strm_on = self.altmount_strm_accepted();
         if (!paths_on && !strm_on) || (self.parts.busy)() {
             return;
         }
         let wake_gen = self.altmount_wake_gen.load(Ordering::Acquire);
-        let now = now_ms();
         let paths_guard = self.altmount_paths_sweep.load(Ordering::Acquire);
         let strm_guard = self.altmount_strm_sweep.load(Ordering::Acquire);
         let mut paths_state: Sweep = if paths_on {
@@ -1320,6 +1334,15 @@ impl Library {
             SweepSave::Completed,
         )
         .await;
+        if paths_due
+            && self.parts.path_source == PathSource::Decypharr
+            && paths_state
+                .clean_ms
+                .is_some_and(|clean| clean + GRACE_MS <= now)
+        {
+            let _writing = self.parts.db.write_permit().await;
+            self.tick_compatibility(now, Some(wake_gen)).await;
+        }
     }
 
     async fn defer_altmount_sweeps(
@@ -2393,9 +2416,10 @@ mod tests {
         let offline = h.lib_dir.with_extension("offline");
         fs::rename(&h.lib_dir, &offline).unwrap();
         fs::create_dir(&h.lib_dir).unwrap();
-        library.wake_altmount_sweeps().await;
-        library.sweep_altmount(&cancel).await;
+        // Production ticks before sweeping, even when the last scan was clean.
         library.tick_altmount(deadline).await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
+        library.sweep_altmount_at(&cancel, deadline).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
         assert_eq!(
             library.altmount_paths_view().await.unwrap().retires_ms,
@@ -2410,6 +2434,8 @@ mod tests {
         library.tick_altmount(deadline - 1).await;
         assert!(h.db.has_legacy_paths().await.unwrap());
         library.tick_altmount(deadline).await;
+        assert!(h.db.has_legacy_paths().await.unwrap());
+        library.sweep_altmount_at(&cancel, deadline).await;
         assert!(!h.db.has_legacy_paths().await.unwrap());
         assert!(!h.vfs.legacy_paths_enabled());
         saver.finish(std::time::Duration::from_secs(5)).await;
