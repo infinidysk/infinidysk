@@ -17,7 +17,7 @@ use infinidysk_core::crypt::{BLOCK, ChainError, Chains, Crypt, Key};
 use infinidysk_core::{
     ByteRange, FileMeta, FilePart, MultipartFile, NzbFile, Segment, Segments, Slice, SlicedFile,
 };
-use infinidysk_nntp::{Body, Client, Workload};
+use infinidysk_nntp::{Body, Client};
 use prost::Message as _;
 
 use super::proto::{
@@ -1463,30 +1463,17 @@ async fn fetch_article(
     fetched: &mut u64,
     provider_errors: &mut u64,
 ) -> Result<Body, FetchError> {
-    use infinidysk_nntp::Error as E;
     *fetched += 1;
-    let res = client.body(id, Workload::Queue, None).await;
-    match res {
-        Ok(body) => Ok(body),
-        Err(error) => {
-            let is_provider = !matches!(
-                error,
-                E::NotFound
-                    | E::Yenc(_)
-                    | E::CrcMismatch { .. }
-                    | E::TooLarge
-                    | E::Placement(_)
-                    | E::InvalidArgument(_)
-            );
-            if is_provider {
-                *provider_errors += 1;
-            }
-            Err(FetchError {
-                message: format!("probing article failed: {error}"),
-                is_provider,
-            })
+    crate::probe::article(client, id).await.map_err(|error| {
+        let is_provider = crate::probe::is_provider_error(&error);
+        if is_provider {
+            *provider_errors += 1;
         }
-    }
+        FetchError {
+            message: format!("probing article failed: {error}"),
+            is_provider,
+        }
+    })
 }
 
 /// Fetches `id` once per file, reusing `cache` when the same article supplies both a
@@ -2260,6 +2247,7 @@ async fn probe_multipart_parts(
 mod tests {
     use super::*;
     use crate::altmount::proto::{HoleRun, NzbFileEntry, NzbSeg};
+    use crate::probe::loopback_client;
 
     fn dir() -> PathBuf {
         let dir =
@@ -2641,33 +2629,6 @@ mod tests {
             "the file has too many segments"
         );
         std::fs::remove_dir_all(dir).unwrap();
-    }
-
-    fn loopback_client(server: &infinidysk_testkit::LoopbackServer) -> Client {
-        use infinidysk_nntp::{Downloads, Endpoint, Pool, PoolConfig, Provider, TlsMode};
-        use std::time::Duration;
-        let endpoint = Endpoint::new(
-            "127.0.0.1",
-            server.addr().port(),
-            TlsMode::Plain,
-            None,
-            Duration::from_secs(5),
-        )
-        .unwrap();
-        let config = PoolConfig {
-            max_connections: 2,
-            pipeline_depth: 1,
-            idle_timeout: Duration::from_secs(5),
-            min_connections: 0,
-        };
-        let pool = Pool::new(endpoint, config, Downloads::new(32)).unwrap();
-        Client::new([Provider {
-            pool,
-            key: String::new(),
-            name: "loopback".to_owned(),
-            priority: 0,
-            backbone: None,
-        }])
     }
 
     #[tokio::test]
