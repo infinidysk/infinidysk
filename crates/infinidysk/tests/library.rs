@@ -585,14 +585,23 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             "b.mkv",
             "c.mkv",
             "z.mkv",
+            "d.mkv",
             "replacement.mkv",
             "other.mkv",
         ]
         .map(|name| Item::child(&parent, name, ItemKind::NzbFile).unwrap());
         db.insert(&items, &[]).await.unwrap();
-        let [published, written, removed, original, replacement, other] = &items;
+        let [
+            published,
+            written,
+            removed,
+            original,
+            lost,
+            replacement,
+            other,
+        ] = &items;
         let pointer = |item: &Item| format!("{}/{}", mount.display(), item.id.ids_path());
-        for item in &items[..4] {
+        for item in &items[..5] {
             link(&lib.join(&item.name), &pointer(item));
         }
         convert(addr, json!({ "strategy": "strm" })).await;
@@ -678,13 +687,34 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             .await
             .unwrap();
         }
+        // The source was unlinked, then the target went missing. The row and its
+        // owner wait for the target instead of rolling back to a missing source.
+        let lost_target = lib.join("d.strm");
+        db.record_owner(instance, lost.id, Some(18), "/tv/d.strm", None)
+            .await
+            .unwrap();
+        db.put_conversion(&Conversion {
+            source: lib.join(&lost.name).display().to_string(),
+            target: lost_target.display().to_string(),
+            item: lost.id,
+            state: 3,
+            from_link: true,
+            to_link: false,
+            original: pointer(lost),
+            written: fs::read_to_string(&lost_target).unwrap(),
+            owners: json!([owner(instance, "d", 18)]).to_string(),
+            reason: None,
+        })
+        .await
+        .unwrap();
+        fs::rename(&lost_target, root.join("lost.strm")).unwrap();
         let old = fs::read(lib.join("z.strm")).unwrap();
         link(&lib.join(&other.name), &pointer(other));
         let (addr, shutdown, server) = boot(&root, &mount).await;
         let expected = if cancelled { "cancelled" } else { "idle" };
         let view = until(addr, "recovered", |v| {
             v["state"] == expected
-                && v["progress"]["problems_total"] == 2
+                && v["progress"]["problems_total"] == 3
                 && v["pending_remaps"] == 0
         })
         .await;
@@ -714,8 +744,21 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
             assert_eq!(lib.join(&item.name).is_symlink(), item == written);
             assert!(lib.join(&item.name).with_extension("strm").exists());
         }
-        assert_eq!(db.conversions().await.unwrap().len(), 0);
+        let held = db.conversions().await.unwrap();
+        assert_eq!(held.len(), 1);
+        assert_eq!(held[0].item, lost.id);
+        let lost_owner = |owners: Vec<(_, infinidysk_db::ArrOwner)>| {
+            owners
+                .into_iter()
+                .map(|(id, file)| (id, file.path, file.file_id))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            lost_owner(db.item_owners(lost.id).await.unwrap()),
+            [(instance, "/tv/d.strm".to_owned(), Some(18))]
+        );
 
+        fs::rename(root.join("lost.strm"), &lost_target).unwrap();
         fs::rename(lib.join("z.strm"), root.join("saved.strm")).unwrap();
         admin(addr, "POST", "/api/v1/library/check", "").await;
         let view = until(addr, "retried", |v| v["state"] == "idle").await;
@@ -733,6 +776,10 @@ async fn restart_keeps_a_replacement_until_check_can_retry_the_move() {
         assert!(fs::symlink_metadata(lib.join("z.mkv")).is_err());
         assert!(lib.join("other.strm").exists());
         assert_eq!(db.conversions().await.unwrap().len(), 0);
+        assert_eq!(
+            lost_owner(db.item_owners(lost.id).await.unwrap()),
+            [(instance, "/tv/d.strm".to_owned(), Some(18))]
+        );
         shutdown.cancel();
         server.await.unwrap().unwrap();
         db.close().await;

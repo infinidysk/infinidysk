@@ -1816,7 +1816,9 @@ impl Library {
                     };
                 }
                 // The name landed, but it may not be durable. Keep the intent.
-                Ok(Step::Published(reason)) => return Err(Fault::File(reason)),
+                Ok(Step::Published(reason) | Step::Held(reason)) => {
+                    return Err(Fault::File(reason));
+                }
                 Err(error) => {
                     // A stalled worker may still publish. A failed first write
                     // that never landed has nothing to resume.
@@ -1907,6 +1909,16 @@ impl Library {
                 // A durable target can still be moved or replaced by another writer.
                 // Never rely on the journal alone, even when the source is gone.
                 let previous = match destination(&root, &target, &to, item, &known)? {
+                    // The owners point at the target and the source may be gone. Rolling
+                    // back would point them at a missing path and drop the retry record.
+                    Check::Missing | Check::Different
+                        if holds(&root, &source, &from)?.is_none() =>
+                    {
+                        return Ok(Step::Held(Step::conflict_reason(
+                            &target,
+                            "the source is gone and the target is missing or different",
+                        )));
+                    }
                     Check::Missing => return Ok(Step::conflict(&target, "the target is missing")),
                     Check::Different => return Ok(Step::conflict(&target, "the target changed")),
                     Check::PreviousKey(index) if state == MOVED && retained != Some(index) => {
@@ -3286,14 +3298,20 @@ enum Step {
     Stopped(Option<String>),
     /// The target is in place but its directory may be unsynced.
     Published(String),
+    /// Keep the row and its owner moves for a later retry.
+    Held(String),
 }
 
 impl Step {
     fn conflict(target: &Path, reason: &str) -> Self {
-        Self::Stopped(Some(format!(
+        Self::Stopped(Some(Self::conflict_reason(target, reason)))
+    }
+
+    fn conflict_reason(target: &Path, reason: &str) -> String {
+        format!(
             "Could not finish the move to {} because {reason}. Check both paths and run Check library.",
             target.display()
-        )))
+        )
     }
 }
 
