@@ -172,7 +172,7 @@ impl Invalidation<'_> {
                 }
                 // The kernel write runs on a blocking thread. A timeout can
                 // check the session, but must not launch a second write.
-                let mut batch = std::pin::pin!(send_batch(registry, &mounted, &aliases));
+                let mut batch = std::pin::pin!(send_batch(registry, &mounted, &aliases, None));
                 loop {
                     let (error, retry) =
                         match tokio::time::timeout(REFRESH_TIMEOUT, &mut batch).await {
@@ -227,27 +227,37 @@ impl Invalidation<'_> {
     }
 }
 
+/// How long one kernel notification may take before the refresh counts as stalled.
 const REFRESH_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Each notification gets its own `REFRESH_TIMEOUT`, so a large alias batch
+/// that keeps making progress does not fail; a stalled notification still does.
 async fn invalidate(
     registry: &Invalidator,
     mounted: &Arc<Mounted>,
     aliases: &BTreeSet<Inode>,
 ) -> io::Result<()> {
-    tokio::time::timeout(REFRESH_TIMEOUT, send_batch(registry, mounted, aliases))
-        .await
-        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "FUSE cache refresh timed out"))?
+    send_batch(registry, mounted, aliases, Some(REFRESH_TIMEOUT)).await
 }
 
+/// `limit` bounds each notification. Without it, the caller owns the timeout.
 async fn send_batch(
     registry: &Invalidator,
     mounted: &Arc<Mounted>,
     aliases: &BTreeSet<Inode>,
+    limit: Option<Duration>,
 ) -> io::Result<()> {
     for &inode in aliases {
         current(registry, mounted)?;
+        let send = (mounted.send)(inode);
+        let sent = match limit {
+            Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                io::Error::new(io::ErrorKind::TimedOut, "FUSE cache refresh timed out")
+            })?,
+            None => send.await,
+        };
         // An evicted inode has no kernel pages left to invalidate.
-        if let Err(error) = (mounted.send)(inode).await
+        if let Err(error) = sent
             && error.raw_os_error() != Some(nix::libc::ENOENT)
         {
             return Err(error);
@@ -531,6 +541,39 @@ mod tests {
             vfs.read_fence(item).read().await.is_err(),
             "refills after the unfinished publication must reach the closed fence"
         );
+    }
+
+    #[tokio::test]
+    async fn a_slow_batch_that_keeps_progressing_is_not_a_stalled_refresh() {
+        let vfs = vfs().await;
+        tokio::time::pause();
+        for stalled in [false, true] {
+            let item = ItemId::new();
+            let mount = mounted(
+                Box::new(move |inode| {
+                    Box::pin(async move {
+                        // Two aliases at 4 s each pass the 5 s limit in total.
+                        if stalled && inode == 22 {
+                            std::future::pending::<()>().await;
+                        }
+                        tokio::time::sleep(REFRESH_TIMEOUT * 4 / 5).await;
+                        Ok(())
+                    })
+                }),
+                item,
+                &vfs,
+            );
+            let invalidator = Invalidator {
+                mounted: Mutex::new(Session::Ready(mount)),
+            };
+            let mut writers = vec![vfs.read_fence(item).write().await];
+            let blocked = invalidator.prepare(&mut writers).unwrap().block().await;
+            if stalled {
+                assert_eq!(blocked.unwrap_err().kind(), io::ErrorKind::TimedOut);
+            } else {
+                blocked.unwrap();
+            }
+        }
     }
 
     #[tokio::test]
