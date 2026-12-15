@@ -61,6 +61,7 @@ import {
   Status,
 } from "../ui";
 import { copyStreamLink, download, playable, Player } from "./player";
+import { FilePin, PinBadge } from "../pins";
 import { Par2Actions } from "../par2";
 
 type Entry = Schemas["FileEntry"];
@@ -162,6 +163,7 @@ function Name({ entry, detail }: { entry: Entry; detail?: ReactNode }) {
         <span className="block truncate" title={entry.name}>
           <ReleaseName name={entry.name} />
         </span>
+        {entry.pin_state && <PinBadge state={entry.pin_state} />}
         {detail}
       </span>
     </span>
@@ -196,6 +198,7 @@ function TreeRows({
     queryKey: ["files", { path, ...sort, limit }],
     queryFn: () => files({ path, ...sort, limit }),
     placeholderData: keepPreviousData,
+    refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const depthVar = { "--depth": depth } as CSSProperties;
   if (page.isPending || page.isError)
@@ -808,6 +811,7 @@ function Details({
                       {t("explorer.action.remove")}
                     </Button>
                   </div>
+                  {file && <FilePin key={id} id={id} />}
                   {file && <Par2Actions id={id} hasNzb={has_nzb} />}
                   <div className="grid gap-6">
                     <dl className="grid grid-cols-[auto_1fr] content-start gap-x-4 gap-y-1.5">
@@ -995,6 +999,7 @@ export function Explorer() {
     queryFn: () => files(listQuery),
     enabled: flat,
     placeholderData: keepPreviousData,
+    refetchInterval: (q) => q.state.data?.entries.some((e) => e.pin_state === "pinning" || e.pin_state === "queued") ? 5000 : 30000,
   });
   const [pick, setPick] = useState(params.has("search") && !params.has("item"));
   if (pick && list.data && !list.isPlaceholderData) {

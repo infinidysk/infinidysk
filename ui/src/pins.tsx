@@ -1,0 +1,178 @@
+import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Pin, PinOff } from "lucide-react";
+import { useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Link } from "react-router";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Input } from "@/components/ui/input";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { api, body, type Schemas } from "./api/client";
+import { bytes, stamp } from "./format";
+import type { MessageKey } from "./i18n";
+import { Failure, Loading, PAGE, Pager, Status } from "./ui";
+
+const labels: Record<Schemas["PinState"], MessageKey> = {
+  unpinned: "pins.unpinned",
+  queued: "pins.queued",
+  pinning: "pins.pinning",
+  pinned: "pins.pinned",
+  failed: "pins.failed",
+};
+
+export function PinBadge({ state }: { state: Schemas["PinState"] }) {
+  const { t } = useTranslation();
+  return (
+    <Status compact tone={state === "failed" ? "warning" : state === "pinned" ? "success" : "muted"}>
+      {t(labels[state])}
+    </Status>
+  );
+}
+
+const DAY = 86400;
+
+export function FilePin({ id }: { id: string }) {
+  const { t } = useTranslation();
+  const client = useQueryClient();
+  const [period, setPeriod] = useState("forever");
+  const [custom, setCustom] = useState("7");
+  const query = useQuery({
+    queryKey: ["pins", "file", id],
+    queryFn: () => body(api.GET("/api/v1/files/{id}/pin", { params: { path: { id } } })),
+    refetchInterval: (q) => q.state.data?.state === "pinning" || q.state.data?.state === "queued" ? 2000 : 10000,
+  });
+  const change = useMutation({
+    mutationFn: async ({ source, seconds, remove }: { source: string; seconds?: number; remove?: boolean }) => {
+      const params = { path: { id }, query: { source } };
+      if (remove) await body(api.DELETE("/api/v1/files/{id}/pin", { params }));
+      else await body(api.PUT("/api/v1/files/{id}/pin", { params, body: seconds == null ? {} : { ttl_seconds: seconds } }));
+    },
+    onSuccess: () => Promise.all(
+      ["pins", "files", "file", "status"].map((key) => client.invalidateQueries({ queryKey: [key] })),
+    ),
+  });
+  const value = query.data;
+  const days = Number(period === "custom" ? custom : period);
+  const forever = period === "forever";
+  const valid = forever || (Number.isSafeInteger(days) && days > 0 && days <= 36500);
+  const manual = value?.sources.some((s) => s.name === "manual");
+  const busy = change.isPending;
+  return (
+    <section className="grid gap-2 rounded-lg border p-3 text-sm">
+      <div className="flex flex-wrap items-center gap-2">
+        <h3 className="font-medium">{t("pins.title")}</h3>
+        {value && <PinBadge state={value.state} />}
+        {value?.state === "pinning" && value.segments_total > 0 && (
+          <span className="text-muted-foreground tabular-nums" aria-live="polite">
+            {t("pins.progress", { percent: Math.floor(value.segments_ready * 100 / value.segments_total) })}
+          </span>
+        )}
+      </div>
+      {query.isPending && <Loading />}
+      {query.isError && <Failure error={query.error} />}
+      {value && (
+        <>
+          <p className="text-muted-foreground">{t("pins.hint")}</p>
+          {value.reason && <p className="text-warning-text break-words" lang="en" role="alert">{value.reason}</p>}
+          {value.sources.map((s) => (
+            <div key={s.name} className="flex flex-wrap items-center gap-2">
+              <div className="min-w-0 flex-1 break-words">
+                <span className="font-medium">{s.name === "manual" ? t("pins.manual") : s.name}</span>
+                <p className="text-muted-foreground text-xs">
+                  {s.expires_at == null ? t("pins.forever") : t("pins.expires", { date: stamp(s.expires_at) })}
+                </p>
+              </div>
+              {value.state === "failed" && (
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => change.mutate({
+                  source: s.name, seconds: s.expires_at == null ? undefined : Math.max(1, Math.ceil((s.expires_at - Date.now()) / 1000)),
+                })}>{t("pins.retry")}</Button>
+              )}
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => change.mutate({ source: s.name, remove: true })}>
+                <PinOff />{t("pins.unpin")}
+              </Button>
+            </div>
+          ))}
+          {!manual && (
+            <div className="flex flex-wrap items-center gap-2">
+              <Select disabled={busy} value={period} onValueChange={(p) => { change.reset(); setPeriod(p); }}>
+                <SelectTrigger aria-label={t("pins.duration")}><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="forever">{t("pins.forever")}</SelectItem>
+                  <SelectItem value="1">{t("pins.days", { count: 1 })}</SelectItem>
+                  <SelectItem value="7">{t("pins.days", { count: 7 })}</SelectItem>
+                  <SelectItem value="30">{t("pins.days", { count: 30 })}</SelectItem>
+                  <SelectItem value="custom">{t("pins.custom")}</SelectItem>
+                </SelectContent>
+              </Select>
+              {period === "custom" && (
+                <label className="flex items-center gap-2">
+                  <Input type="number" className="w-24" min={1} max={36500} value={custom} disabled={busy}
+                    aria-invalid={!valid} onChange={(e) => { change.reset(); setCustom(e.target.value); }} />
+                  {t("pins.unit")}
+                </label>
+              )}
+              <Button size="sm" disabled={!valid || busy} onClick={() => change.mutate({ source: "manual", seconds: forever ? undefined : days * DAY })}>
+                <Pin />{value.sources.length ? t("pins.keep") : t("pins.pin")}
+              </Button>
+            </div>
+          )}
+          {!manual && !valid && <p role="alert" className="text-destructive">{t("pins.invalid")}</p>}
+        </>
+      )}
+      {change.isError && (
+        <div role="alert" className="space-y-1">
+          <Failure error={change.error} />
+          <Link className="text-primary inline-flex min-h-6 items-center underline" to="/settings/performance">{t("pins.settings")}</Link>
+        </div>
+      )}
+    </section>
+  );
+}
+
+export function PinList({ cache }: { cache: Schemas["DiskCacheStatus"] }) {
+  const { t } = useTranslation();
+  const [open, setOpen] = useState(false);
+  const [offset, setOffset] = useState(0);
+  const page = useQuery({
+    queryKey: ["pins", "page", offset],
+    queryFn: () => body(api.GET("/api/v1/pins", { params: { query: { limit: PAGE, offset } } })),
+    enabled: open,
+    refetchInterval: 5000,
+  });
+  return (
+    <div className="mt-2 flex flex-wrap items-center justify-between gap-2">
+      {!cache.reason && (
+        <span className="text-muted-foreground text-xs tabular-nums">
+          {t("pins.space", { protected: bytes(cache.protected_bytes), reserved: bytes(Math.max(0, cache.committed_bytes - cache.protected_bytes)), available: bytes(cache.available_bytes) })}
+        </span>
+      )}
+      <Button size="sm" variant="outline" onClick={() => { setOffset(0); setOpen(true); }}>
+        <Pin />{t("pins.manage")}
+      </Button>
+      <Dialog open={open} onOpenChange={setOpen}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>{t("pins.manage")}</DialogTitle>
+            <DialogDescription>{t("pins.list_hint")}</DialogDescription>
+          </DialogHeader>
+          {page.isPending && <Loading />}
+          {page.isError && <Failure error={page.error} />}
+          {page.data && (
+            <>
+              {!page.data.entries.length && <p className="text-muted-foreground">{t("pins.empty")}</p>}
+              <div className="max-h-[50dvh] divide-y overflow-y-auto">
+                {page.data.entries.map((pin) => (
+                  <Link key={pin.item_id} to={`/explorer?item=${pin.item_id}`} className="flex flex-wrap items-center gap-2 py-3 text-sm hover:underline">
+                    <span className="min-w-0 flex-1 break-words">{pin.path}</span>
+                    <PinBadge state={pin.state} />
+                  </Link>
+                ))}
+              </div>
+              <Pager offset={offset} more={offset + PAGE < page.data.total} onChange={setOffset} />
+            </>
+          )}
+        </DialogContent>
+      </Dialog>
+    </div>
+  );
+}
