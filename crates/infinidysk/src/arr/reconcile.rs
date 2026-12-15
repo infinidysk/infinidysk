@@ -548,7 +548,7 @@ impl Discovery {
         let resolver = library::PointerResolver::load(self.queue.db(), settings).await?;
         let dirs = settings.imports.library_dirs.clone();
         tokio::task::spawn_blocking(move || {
-            let mut unreadable = 0;
+            let mut failed_dirs = Vec::new();
             if check_dirs {
                 for d in &dirs {
                     let reason = match std::fs::read_dir(&d.path)
@@ -559,10 +559,10 @@ impl Discovery {
                         Err(error) => error.to_string(),
                     };
                     // A known pointer can still be readable when listing the folder is denied.
-                    tracing::warn!(path = %d.path, %reason, "could not confirm the library folder is populated");
-                    unreadable += 1;
+                    failed_dirs.push((&d.path, reason, 0_usize));
                 }
             }
+            let mut unreadable = failed_dirs.len();
             let mut linked = Vec::new();
             for (i, local) in candidates {
                 match resolver.pointed(&local) {
@@ -570,9 +570,19 @@ impl Discovery {
                     Ok(None) => {}
                     Err(reason) => {
                         unreadable += 1;
-                        tracing::warn!(path = %local.display(), %reason, "skipped an unreadable library pointer");
+                        if let Some((_, _, count)) = failed_dirs
+                            .iter_mut()
+                            .find(|(dir, ..)| local.starts_with(dir))
+                        {
+                            *count += 1;
+                        } else {
+                            tracing::warn!(path = %local.display(), %reason, "skipped an unreadable library pointer");
+                        }
                     }
                 }
+            }
+            for (path, reason, unreadable_pointers) in failed_dirs {
+                tracing::warn!(%path, %reason, unreadable_pointers, "could not confirm the library folder is populated");
             }
             (linked, unreadable)
         })
