@@ -175,60 +175,75 @@ pub fn refresh_metadata(
     sources: &[VerifiedSource],
     covered: &mut Vec<bool>,
 ) -> bool {
-    let old = meta.clone();
-    let matched = match meta {
-        FileMeta::Nzb(file) => {
-            let end = file.segments.size();
-            vec![refresh(
-                &mut file.segments,
-                &mut file.proof,
-                0,
-                end,
-                sources,
-                true,
-            )]
-        }
-        FileMeta::Multipart(_) | FileMeta::Sliced(_) => meta
-            .file_parts_mut()
-            .into_iter()
-            .map(|part| {
-                let end = part.data.end;
-                refresh(
-                    &mut part.segments,
-                    &mut part.proof,
-                    part.offset,
-                    end,
-                    sources,
-                    false,
-                )
-            })
-            .collect(),
-    };
-    if meta.size() != old.size() {
-        *meta = old;
-        return false;
-    }
-    covered.resize(matched.len(), false);
-    for (covered, matched) in covered.iter_mut().zip(matched) {
-        *covered |= matched;
-    }
-    *meta != old
+    refresh_metadata_bounded(meta, sources, covered, usize::MAX)
+        .expect("proof buffers of a materialized file fit the address space")
 }
 
-/// Takes the sizes of the one source that posted `segments` at `offset`, if they still
-/// reach `end`. A `whole` file must be the entire source; a multipart part may be a
-/// window of the volume its proof describes.
-fn refresh(
-    segments: &mut Segments,
-    proof: &mut Option<Par2Proof>,
-    offset: u64,
-    end: u64,
+/// Admit replacement proofs before copying them. On failure the caller must discard
+/// the private metadata snapshot, including any parts refreshed earlier in this pass.
+pub fn refresh_metadata_bounded(
+    meta: &mut FileMeta,
     sources: &[VerifiedSource],
-    whole: bool,
-) -> bool {
-    let matches = sources
-        .iter()
-        .filter_map(|source| {
+    covered: &mut Vec<bool>,
+    available: usize,
+) -> Result<bool, Error> {
+    let mut refresh = Refresh {
+        sources,
+        available,
+        changed: false,
+    };
+    if let FileMeta::Nzb(file) = meta {
+        let end = file.segments.size();
+        covered.resize(1, false);
+        covered[0] |= refresh.apply(&mut file.segments, &mut file.proof, 0, end, true)?;
+    } else {
+        // Multipart and sliced sizes depend on playable ranges and encryption,
+        // which this operation never changes.
+        let mut index = 0;
+        let visit = |part: &mut infinidysk_core::FilePart| -> Result<(), Error> {
+            if index == covered.len() {
+                covered.push(false);
+            }
+            covered[index] |= refresh.apply(
+                &mut part.segments,
+                &mut part.proof,
+                part.offset,
+                part.data.end,
+                false,
+            )?;
+            index += 1;
+            Ok(())
+        };
+        match meta {
+            FileMeta::Multipart(file) => file.parts.iter_mut().try_for_each(visit)?,
+            FileMeta::Sliced(file) => file
+                .slices
+                .iter_mut()
+                .flat_map(|s| &mut s.parts)
+                .try_for_each(visit)?,
+            FileMeta::Nzb(_) => unreachable!("handled above"),
+        }
+        covered.truncate(index);
+    }
+    Ok(refresh.changed)
+}
+
+struct Refresh<'a> {
+    sources: &'a [VerifiedSource],
+    available: usize,
+    changed: bool,
+}
+
+impl Refresh<'_> {
+    fn apply(
+        &mut self,
+        segments: &mut Segments,
+        proof: &mut Option<Par2Proof>,
+        offset: u64,
+        end: u64,
+        whole: bool,
+    ) -> Result<bool, Error> {
+        let mut matches = self.sources.iter().filter_map(|source| {
             if whole && source.segments.items.len() != segments.items.len() {
                 return None;
             }
@@ -250,21 +265,43 @@ fn refresh(
                         && p.set_id.is_none_or(|set| source.proof.set_id == Some(set))
                 }))
             .then_some((source, items))
-        })
-        .collect::<Vec<_>>();
-    if let [(source, items)] = matches.as_slice() {
-        let reach = items.iter().map(|s| u64::from(s.size)).sum::<u64>();
-        if offset.saturating_add(reach) < end {
-            return false;
+        });
+        let (Some((source, items)), None) = (matches.next(), matches.next()) else {
+            return Ok(false);
+        };
+        let reach = offset.saturating_add(items.iter().map(|s| u64::from(s.size)).sum::<u64>());
+        if reach < end || (whole && reach != end) {
+            return Ok(false);
         }
-        for (current, verified) in segments.items.iter_mut().zip(*items) {
+        if proof.as_ref() != Some(&source.proof) {
+            let required = source
+                .proof
+                .slice_md5
+                .len()
+                .saturating_mul(16)
+                .saturating_add(source.proof.slice_crc32.len().saturating_mul(4));
+            self.available = self.available.checked_sub(required).ok_or(Error::Memory {
+                required,
+                available: self.available,
+            })?;
+            let old = proof.replace(source.proof.clone());
+            if let Some(old) = old {
+                self.available = self
+                    .available
+                    .saturating_add(old.slice_md5.capacity() * 16)
+                    .saturating_add(old.slice_crc32.capacity() * 4);
+            }
+            self.changed = true;
+        }
+        for (current, verified) in segments.items.iter_mut().zip(items) {
+            self.changed |= current.size != verified.size;
             current.size = verified.size;
         }
+        self.changed |=
+            !segments.sizes_trusted || !segments.missing.is_empty() || !segments.corrupt.is_empty();
         segments.sizes_trusted = true;
         segments.missing.clear();
         segments.corrupt.clear();
-        *proof = Some(source.proof.clone());
-        return true;
+        Ok(true)
     }
-    false
 }

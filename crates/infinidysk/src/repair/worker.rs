@@ -678,8 +678,24 @@ impl Repairs {
             if let Some(metadata) = &mut context.metadata {
                 let metadata = Arc::get_mut(metadata)
                     .context(unavailable("metadata snapshot is still in use"))?;
-                metadata_changed |=
-                    repair::refresh_metadata(metadata, &result.sources, &mut covered);
+                // Execution returns the patch allowance before the worker deduplicates
+                // the buffers. They are still live during this refresh.
+                let spare = result
+                    .patches
+                    .iter()
+                    .try_fold(limits.memory_bytes, |left, (_, data)| {
+                        left.checked_sub(data.capacity())
+                    })
+                    .context(unavailable(
+                        "reconstructed articles exceed the memory allowance",
+                    ))?;
+                metadata_changed |= repair::refresh_metadata_bounded(
+                    metadata,
+                    &result.sources,
+                    &mut covered,
+                    spare,
+                )
+                .map_err(classify)?;
                 let updated = file_meta_heap_bytes(metadata);
                 if updated >= meta_bytes {
                     limits.memory_bytes = limits
@@ -778,7 +794,12 @@ impl Repairs {
             );
             let mut covered = Vec::new();
             for sources in &verified_sets {
-                repair::refresh_metadata(&mut metadata, sources, &mut covered);
+                let spare = limits
+                    .memory_bytes
+                    .checked_sub(file_meta_heap_bytes(&metadata))
+                    .context(unavailable("file metadata exceeds the memory allowance"))?;
+                repair::refresh_metadata_bounded(&mut metadata, sources, &mut covered, spare)
+                    .map_err(classify)?;
             }
             anyhow::ensure!(
                 !covered.is_empty() && covered.iter().all(|covered| *covered),

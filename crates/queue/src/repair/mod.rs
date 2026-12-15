@@ -6,7 +6,7 @@ mod layout;
 mod metadata;
 
 pub use execute::{Execution, check_release_size, execute};
-pub use metadata::{VerifiedSource, refresh_metadata};
+pub use metadata::{VerifiedSource, refresh_metadata, refresh_metadata_bounded};
 
 /// PAR2 classification recorded during discovery so supplemental recovery skips
 /// positively non-PAR2 postings and tries target-set volumes before unknown or other sets.

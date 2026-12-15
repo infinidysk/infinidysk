@@ -913,6 +913,31 @@ async fn bounded_execution_verifies_whole_sources_before_returning_replacement_a
         proof: None,
     });
     let mut covered = Vec::new();
+    let proof_bytes = source.proof.slice_md5.len() * 16 + source.proof.slice_crc32.len() * 4;
+    let before = target.clone();
+    assert!(matches!(
+        infinidysk_queue::repair::refresh_metadata_bounded(&mut target, &result.sources, &mut covered, proof_bytes - 1),
+        Err(Error::Memory { required, available }) if required == proof_bytes && available == proof_bytes - 1
+    ));
+    assert_eq!(target, before);
+    assert!(
+        infinidysk_queue::repair::refresh_metadata_bounded(
+            &mut target,
+            &result.sources,
+            &mut covered,
+            proof_bytes
+        )
+        .unwrap()
+    );
+    assert!(
+        !infinidysk_queue::repair::refresh_metadata_bounded(
+            &mut target,
+            &result.sources,
+            &mut covered,
+            0
+        )
+        .unwrap()
+    );
     infinidysk_queue::repair::refresh_metadata(&mut target, &result.sources, &mut covered);
     assert_eq!(covered, [true]);
     // A standalone file holding only the source's first article is not that source.
